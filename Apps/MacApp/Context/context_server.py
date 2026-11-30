@@ -292,7 +292,8 @@ class ContextService:
 
                         if url.path == "/v1/voiceprints/profiles":
                             if self.command == "GET":
-                                self.respond(200, {"profiles": vp.list_profiles()}); return
+                                compact = query.get("compact", ["0"])[0] == "1"
+                                self.respond(200, {"profiles": vp.list_profiles(compact=compact)}); return
                             if self.command == "POST":
                                 body = json.loads(self._read_body_bytes(65_536) or b"{}")
                                 prof = vp.create_or_update_profile(
@@ -425,6 +426,8 @@ class ContextService:
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/summaries":
                             result = recording_summary.enqueue(store, body)
+                        elif url.path == "/v1/summaries/resolve":
+                            result = recording_summary.resolve_batch(store, body)
                         elif url.path == "/v1/memories/forget":
                             identity, revision = body["id"], body.get("base_revision")
                             if isinstance(identity, str) and identity.startswith("momo-page-") and revision is None:

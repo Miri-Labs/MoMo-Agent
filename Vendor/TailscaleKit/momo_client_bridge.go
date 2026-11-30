@@ -215,13 +215,29 @@ type pacedBulkReader struct {
 	ctx               context.Context
 	rc                io.ReadCloser
 	activeInteractive *atomic.Int32
+	initialYielded    bool
 }
 
 func (p *pacedBulkReader) Read(buf []byte) (int, error) {
 	if p.activeInteractive.Load() > 0 {
-		deadline := time.Now().Add(4 * time.Second)
-		for p.activeInteractive.Load() > 0 && time.Now().Before(deadline) {
-			timer := time.NewTimer(25 * time.Millisecond)
+		if !p.initialYielded {
+			p.initialYielded = true
+			// Yield briefly once per bulk upload so short interactive RPCs clear the DERP
+			// queue first, without ever starving a 200 KiB chunk into an HTTP timeout.
+			deadline := time.Now().Add(400 * time.Millisecond)
+			for p.activeInteractive.Load() > 0 && time.Now().Before(deadline) {
+				timer := time.NewTimer(25 * time.Millisecond)
+				select {
+				case <-p.ctx.Done():
+					timer.Stop()
+					return 0, p.ctx.Err()
+				case <-timer.C:
+				}
+			}
+		} else {
+			// Gentle pacing while a longer interactive RPC runs (~230 KiB/s = 8 KiB / 35ms),
+			// keeping a 200 KiB audio upload under ~1.3s while leaving DERP headroom.
+			timer := time.NewTimer(35 * time.Millisecond)
 			select {
 			case <-p.ctx.Done():
 				timer.Stop()

@@ -211,6 +211,9 @@ class ContextStore:
                     self.db.execute('ALTER TABLE recording_summaries ADD COLUMN auto_background INTEGER NOT NULL DEFAULT 0')
                 if 'window_end_at' not in summary_cols:
                     self.db.execute('ALTER TABLE recording_summaries ADD COLUMN window_end_at REAL')
+                if 'normalized_fp' not in summary_cols:
+                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN normalized_fp TEXT')
+                self.db.execute('CREATE INDEX IF NOT EXISTS recording_summaries_norm_fp ON recording_summaries(state, normalized_fp)')
             initialized_id = _db_identity(db_path)
             if initialized_id is not None:
                 with _CACHE_LOCK:
@@ -450,11 +453,13 @@ class ContextStore:
         library_id = str(uuid.UUID(payload["library_id"]))
         groups = natural_groups(spans, day_start_hour)
         latest_span_at = max((float(span["recorded_at"]) for span in spans), default=0.0)
+        import recording_summary
         win_skeletons = []
         for g in groups:
             texts = g["texts"]
             w_text = "\n\n".join(texts)
             fp = digest(w_text)
+            norm_fp = recording_summary.normalized_digest(w_text)
             can_enqueue = sum(1 for c in w_text if c.isalnum()) >= 20 and len(w_text.encode()) <= 2_000_000
             w_preview = "  ".join(texts)[:256].replace("\n", " ")
             win_skeletons.append({
@@ -468,6 +473,7 @@ class ContextStore:
                 "total_characters": g["end"] - g["offset"],
                 "preview": w_preview,
                 "fp": fp,
+                "norm_fp": norm_fp,
                 "can_enqueue": can_enqueue,
                 "span_start_idx": g["span_start_idx"],
                 "span_end_idx": g["span_end_idx"],
@@ -483,12 +489,13 @@ class ContextStore:
 
     def _load_summary_index(self):
         srows = self.db.execute(
-            "SELECT id, fingerprint, state FROM recording_summaries WHERE state IN ('done','pending','running')"
+            "SELECT id, fingerprint, normalized_fp, state FROM recording_summaries WHERE state IN ('done','pending','running')"
         ).fetchall()
         active_fps = {r["fingerprint"] for r in srows}
+        active_norm_fps = {r["normalized_fp"] for r in srows if r["normalized_fp"]}
         done_ids = [r["id"] for r in srows if r["state"] == "done"]
         if not done_ids:
-            return {}, {}, active_fps
+            return {}, {}, active_fps, active_norm_fps
         db_id = self._db_id
         cached_entries = {}
         missing_ids = []
@@ -496,22 +503,34 @@ class ContextStore:
             with _CACHE_LOCK:
                 for sid in done_ids:
                     entry = _DONE_SUMMARY_CACHE.get((*db_id, sid))
-                    if entry is not None:
+                    if entry is not None and len(entry) == 5:
                         cached_entries[sid] = entry
                     else:
                         missing_ids.append(sid)
         else:
             missing_ids = done_ids
         if missing_ids:
+            import recording_summary
             fetched_entries = {}
+            backfill_updates = []
             for batch_start in range(0, len(missing_ids), 400):
                 chunk_ids = missing_ids[batch_start:batch_start + 400]
                 placeholders = ",".join("?" for _ in chunk_ids)
                 for drow in self.db.execute(
-                    f"SELECT id, fingerprint, input, result FROM recording_summaries WHERE id IN ({placeholders})",
+                    f"SELECT id, fingerprint, normalized_fp, stage, parts, input, result FROM recording_summaries WHERE id IN ({placeholders})",
                     chunk_ids,
                 ).fetchall():
                     res = drow["result"]
+                    nfp = drow["normalized_fp"]
+                    if nfp is None:
+                        if drow["stage"] == 0:
+                            try:
+                                nfp = recording_summary.normalized_digest("".join(json.loads(drow["parts"])))
+                            except Exception:
+                                nfp = ""
+                        else:
+                            nfp = ""
+                        backfill_updates.append((nfp, drow["id"]))
                     lib, w_start = None, None
                     if res:
                         try:
@@ -520,7 +539,16 @@ class ContextStore:
                             w_start = int(info["window_id"].rsplit("-", 1)[0])
                         except Exception:
                             lib, w_start = None, None
-                    fetched_entries[drow["id"]] = (drow["fingerprint"], lib, w_start, res or "")
+                    fetched_entries[drow["id"]] = (drow["fingerprint"], nfp or "", lib, w_start, res or "")
+            if backfill_updates:
+                try:
+                    with self.write():
+                        self.db.executemany(
+                            "UPDATE recording_summaries SET normalized_fp=? WHERE id=? AND normalized_fp IS NULL",
+                            backfill_updates,
+                        )
+                except Exception:
+                    pass
             if db_id is not None and fetched_entries:
                 with _CACHE_LOCK:
                     if len(_DONE_SUMMARY_CACHE) >= 8_192:
@@ -528,17 +556,18 @@ class ContextStore:
                     for sid, entry in fetched_entries.items():
                         _DONE_SUMMARY_CACHE[(*db_id, sid)] = entry
             cached_entries.update(fetched_entries)
-        done_by_fp, done_by_window = {}, {}
+        done_by_fp, done_by_norm_fp = {}, {}
         for sid in done_ids:
             entry = cached_entries.get(sid)
             if not entry:
                 continue
-            fp, lib, w_start, res = entry
+            fp, nfp, _lib, _w_start, res = entry
             if res:
                 done_by_fp[fp] = res
-                if lib is not None and w_start is not None:
-                    done_by_window.setdefault(lib, []).append((w_start, res))
-        return done_by_fp, done_by_window, active_fps
+                if nfp:
+                    done_by_norm_fp[nfp] = res
+                    active_norm_fps.add(nfp)
+        return done_by_fp, done_by_norm_fp, active_fps, active_norm_fps
 
     def list_sources(self, after="", limit=50, summarize=False, include_organization=True, metadata_only=False, order="id"):
         if not 1 <= limit <= 200:
@@ -654,7 +683,7 @@ class ContextStore:
                     for (sid, rev, updated), skel in built.items():
                         _SOURCE_SKELETON_CACHE[(*db_id, sid, rev, updated, day_start_hour, local_zone)] = skel
 
-        done_by_fp, done_by_window, active_fps = self._load_summary_index()
+        done_by_fp, done_by_norm_fp, active_fps, active_norm_fps = self._load_summary_index()
         page_ids = [hrow["id"] for hrow in page_rows]
         id_placeholders = ",".join("?" for _ in page_ids)
         excluded_ids = {
@@ -685,15 +714,17 @@ class ContextStore:
             windows = []
             for w in skel["windows"]:
                 fp = w["fp"]
+                norm_fp = w.get("norm_fp") or ""
                 w_summary = None
                 if not excluded:
-                    w_summary = done_by_fp.get(fp)
+                    w_summary = done_by_fp.get(fp) or (done_by_norm_fp.get(norm_fp) if norm_fp else None)
                     if (
                         w_summary is None
                         and summarize
                         and w["can_enqueue"]
                         and w["recorded_at"] >= cutoff
                         and fp not in active_fps
+                        and (not norm_fp or norm_fp not in active_norm_fps)
                         and library_id is not None
                     ):
                         import recording_summary
@@ -707,13 +738,17 @@ class ContextStore:
                         tz_offset = int(_dt.datetime.fromtimestamp(w["recorded_at"]).astimezone().utcoffset().total_seconds())
                         win_key = f"{int(w['recorded_at'])}-{tz_offset}"
                         try:
-                            recording_summary.enqueue(
+                            enqueued = recording_summary.enqueue(
                                 self,
                                 {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                                 auto_background=True,
                                 window_end_at=w["end_at"],
                             )
                             active_fps.add(fp)
+                            if norm_fp:
+                                active_norm_fps.add(norm_fp)
+                            if enqueued.get("state") == "done" and enqueued.get("text"):
+                                w_summary = enqueued["text"]
                         except Exception:
                             pass
                 windows.append({

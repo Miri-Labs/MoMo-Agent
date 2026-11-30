@@ -1,9 +1,12 @@
+import CryptoKit
 import Foundation
 import Observation
 import MoMoAgentClient
 import MoMoArchive
 
-/// A phone outbox/cache only. Accepted jobs run to completion on Mac without a phone connection.
+/// A thin frontend cache/puller for Mac-computed recording summaries.
+/// Resolves already-finished Mac summaries in one lightweight batch RPC (zero transcript upload),
+/// and only falls back to uploading transcript text for windows Mac has not seen yet.
 @MainActor @Observable
 final class PhoneRecordingSummaries {
     private(set) var failure: String?
@@ -21,6 +24,10 @@ final class PhoneRecordingSummaries {
     nonisolated private static func isTerminal(_ state: String?) -> Bool {
         guard let state else { return false }
         return terminalStates.contains(state)
+    }
+
+    nonisolated private static func textFingerprint(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private struct Item: Codable {
@@ -126,6 +133,14 @@ final class PhoneRecordingSummaries {
         active = false; polling?.cancel(); polling = nil
         inFlight?.cancel() // Detaches only. Never cancels a Mac run.
     }
+
+    /// Fast single-RTT batch pull for Mac-ready summaries (zero transcript text uploaded).
+    /// Safe to invoke from background delivery passes or immediately after Mac transcript sync.
+    func resolveReadySummaries(timeout: TimeInterval = 10) async {
+        guard hasActiveItems else { return }
+        _ = try? await resolveBatchPass(timeout: timeout)
+    }
+
     private func refresh() {
         guard inFlight == nil, hasActiveItems else { return }
         inFlight = Task { [weak self] in
@@ -141,14 +156,15 @@ final class PhoneRecordingSummaries {
             }
         }
     }
-    private func synchronize() async throws {
+
+    private func orderedValidPendingRevisions() async throws -> [String] {
         var pendingWindows: [String: TimelineWindow] = [:]
         for (revision, item) in saved.items where !Self.isTerminal(item.receipt?.state) {
             if let window = item.window {
                 pendingWindows[revision] = window
             }
         }
-        guard !pendingWindows.isEmpty else { return }
+        guard !pendingWindows.isEmpty else { return [] }
         let valid = try await archive.validTimelineSummaryRevisions(Array(pendingWindows.values))
         var updated = saved
         var dirty = false
@@ -156,19 +172,102 @@ final class PhoneRecordingSummaries {
             updated.items[revision] = nil
             dirty = true
         }
-        if dirty { try commit(updated); dirty = false }
-        let orderedRevisions = pendingWindows.keys.filter { valid.contains($0) && saved.items[$0] != nil }.sorted { lhs, rhs in
+        if dirty { try commit(updated) }
+        return pendingWindows.keys.filter { valid.contains($0) && saved.items[$0] != nil }.sorted { lhs, rhs in
             let lStart = saved.items[lhs]?.windowID.start ?? .distantPast
             let rStart = saved.items[rhs]?.windowID.start ?? .distantPast
             return lStart == rStart ? lhs < rhs : lStart > rStart
         }
+    }
+
+    private func resolveBatchPass(timeout: TimeInterval = 15) async throws -> (orderedRevisions: [String], inProgress: Set<String>, resolvedAll: Bool) {
+        let orderedRevisions = try await orderedValidPendingRevisions()
+        guard !orderedRevisions.isEmpty else { return ([], [], true) }
+        var inProgress = Set<String>()
+        var anyCompleted = false
+        var dirty = false
+        var batchSucceeded = true
+
+        var offset = 0
+        while offset < orderedRevisions.count {
+            try Task.checkCancellation()
+            let batchRevisions = Array(orderedRevisions[offset..<min(orderedRevisions.count, offset + 32)])
+            offset += batchRevisions.count
+            let queries: [RemoteSummaryResolveQuery] = batchRevisions.compactMap { revision in
+                guard let item = saved.items[revision], let window = item.window else { return nil }
+                return RemoteSummaryResolveQuery(
+                    windowID: window.id.key,
+                    revision: revision,
+                    textFingerprint: Self.textFingerprint(window.text)
+                )
+            }
+            guard !queries.isEmpty else { continue }
+            do {
+                let response = try await client.resolveRecordingSummaries(
+                    libraryID: saved.libraryID,
+                    items: queries,
+                    timeout: timeout
+                )
+                for rev in response.in_progress { inProgress.insert(rev) }
+                for revision in batchRevisions {
+                    guard let receipt = response.receipts[revision],
+                          let item = saved.items[revision],
+                          let window = item.window else { continue }
+                    guard receipt.revision == revision,
+                          ["pending", "running", "done", "needs_review", "superseded"].contains(receipt.state),
+                          receipt.state != "done" || receipt.text?.isEmpty == false else { continue }
+                    let current = try await archive.validTimelineSummaryRevisions([window])
+                    guard current.contains(revision), saved.items[revision] != nil else { continue }
+                    if saved.items[revision]?.receipt != receipt {
+                        saved.items[revision]?.receipt = receipt
+                        if Self.isTerminal(receipt.state) {
+                            saved.items[revision]?.window = nil
+                        }
+                        dirty = true
+                        if receipt.state == "done" { anyCompleted = true }
+                    }
+                }
+            } catch let AgentClientError.http(status, _, _, _) where status == 404 {
+                // Older Mac without /v1/summaries/resolve: gracefully fall back to legacy per-item sync.
+                batchSucceeded = false
+                break
+            } catch is CancellationError {
+                if dirty { try? commit(saved) }
+                if anyCompleted { onChanged?() }
+                throw CancellationError()
+            } catch {
+                if dirty { try? commit(saved) }
+                if anyCompleted { onChanged?() }
+                throw error
+            }
+        }
+        if dirty { try commit(saved) }
+        if anyCompleted { onChanged?() }
+        return (orderedRevisions, inProgress, batchSucceeded)
+    }
+
+    private func synchronize() async throws {
+        // 1. Pull every Mac-ready summary in ONE tiny interactive batch RPC (zero transcript upload).
+        let (orderedRevisions, inProgress, batchSupported) = try await resolveBatchPass(timeout: 15)
+        guard !orderedRevisions.isEmpty else { return }
+
+        // 2. Fallback submit/poll ONLY for windows Mac has never seen (or legacy Mac without batch resolve).
+        // Never upload transcript text when Mac is already summarizing the exact same window (`inProgress`).
         var firstError: Error?
         var anyCompleted = false
+        var dirty = false
         for revision in orderedRevisions {
             try Task.checkCancellation()
             guard let item = saved.items[revision],
                   let window = item.window,
                   !Self.isTerminal(item.receipt?.state) else { continue }
+            if batchSupported && inProgress.contains(revision) {
+                continue
+            }
+            if batchSupported && item.receipt != nil {
+                // Batch resolve already refreshed this receipt's latest pending/running status.
+                continue
+            }
             do {
                 let receipt: RemoteSummaryReceipt
                 if let id = item.receipt?.id {
@@ -193,6 +292,10 @@ final class PhoneRecordingSummaries {
                     }
                     dirty = true
                     if receipt.state == "done" { anyCompleted = true }
+                    // Persist incrementally so background suspension never discards progress.
+                    try? commit(saved)
+                    dirty = false
+                    if receipt.state == "done" { onChanged?() }
                 }
             } catch is CancellationError {
                 if dirty { try? commit(saved) }

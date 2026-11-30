@@ -144,7 +144,7 @@ class AccessService:
                     resp_headers[fwd] = response.headers[fwd]
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type,
                 zlib_executor_size=64 * 1024, headers=resp_headers)
-            if path in {
+            if (path in {
                 '/momo/v1/conversation/snapshot',
                 '/momo/v1/conversation/works',
                 '/momo/v1/conversation/messages',
@@ -152,8 +152,10 @@ class AccessService:
                 '/context/v1/source',
                 '/context/v1/memories',
                 '/context/v1/summaries',
+                '/context/v1/summaries/resolve',
                 '/context/v1/audio/chunks/batch-status',
-            } and response.status == 200:
+                '/context/v1/voiceprints/profiles',
+            } or (path.startswith('/context/v1/voiceprints/profiles/') and not path.endswith('/audio'))) and response.status == 200:
                 outgoing.headers['Vary'] = 'Accept-Encoding'
                 accept_enc = request.headers.get('Accept-Encoding', '').lower()
                 if 'gzip' in accept_enc and 'gzip;q=0' not in accept_enc.replace(' ', ''):
@@ -307,6 +309,9 @@ def public_application(service):
               '/momo/v1/conversation/messages', '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
               '/momo/v1/conversation/works',
               '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
+              '/context/v1/summaries', '/context/v1/summaries/resolve',
+              '/context/v1/voiceprints/profiles', '/context/v1/voiceprints/bind-transcript',
+              '/context/v1/voiceprints/reject',
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream',
               '/context/v1/transcription/status'}

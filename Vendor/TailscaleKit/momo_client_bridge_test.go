@@ -330,4 +330,23 @@ func TestPacedBulkReaderYieldsWhileInteractiveRPCActive(t *testing.T) {
 	if isLongLivedInteractiveStream(rpcReq) {
 		t.Fatalf("expected bounded source RPC to count as active interactive RPC")
 	}
+
+	// Regression: sustained interactive traffic must pace bulk uploads gently without starving
+	// a 200 KiB audio chunk into a 20s timeout (previously waited 4s per 8 KiB = 100s!).
+	active.Store(1)
+	largePayload := strings.Repeat("b", 200*1024)
+	largeReader := &pacedBulkReader{
+		ctx:               context.Background(),
+		rc:                io.NopCloser(strings.NewReader(largePayload)),
+		activeInteractive: &active,
+	}
+	t0 := time.Now()
+	all, err := io.ReadAll(largeReader)
+	dur := time.Since(t0)
+	if err != nil || len(all) != len(largePayload) {
+		t.Fatalf("expected full 200 KiB read under active interactive, got len=%d err=%v", len(all), err)
+	}
+	if dur < 400*time.Millisecond || dur > 3*time.Second {
+		t.Fatalf("expected gentle pacing (~0.4s..3s) for 200 KiB upload, got %v", dur)
+	}
 }

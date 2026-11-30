@@ -229,7 +229,74 @@ class VoiceprintStore:
     # Profile CRUD & Sample Management
     # ------------------------------------------------------------------
 
-    def list_profiles(self) -> list[dict[str, Any]]:
+    def _serialize_profile_row(self, r: sqlite3.Row, *, compact: bool = False) -> dict[str, Any]:
+        if compact:
+            clip_samples = self.db.execute(
+                """
+                SELECT id, source_kind, source_device, clean_seconds, snr_db,
+                       clip_relative_path, origin_source_id, origin_span_id, created_at
+                FROM voice_embeddings
+                WHERE profile_id = ? AND clip_relative_path IS NOT NULL AND clip_relative_path != ''
+                ORDER BY created_at DESC
+                LIMIT 12
+                """,
+                (r["id"],),
+            ).fetchall()
+            auto_samples = self.db.execute(
+                """
+                SELECT id, source_kind, source_device, clean_seconds, snr_db,
+                       clip_relative_path, origin_source_id, origin_span_id, created_at
+                FROM voice_embeddings
+                WHERE profile_id = ? AND (clip_relative_path IS NULL OR clip_relative_path = '')
+                ORDER BY created_at DESC
+                LIMIT 3
+                """,
+                (r["id"],),
+            ).fetchall()
+            samples = list(clip_samples) + list(auto_samples)
+        else:
+            samples = self.db.execute(
+                """
+                SELECT id, source_kind, source_device, clean_seconds, snr_db,
+                       clip_relative_path, origin_source_id, origin_span_id, created_at
+                FROM voice_embeddings
+                WHERE profile_id = ?
+                ORDER BY created_at DESC
+                """,
+                (r["id"],),
+            ).fetchall()
+        rej_count = self.db.execute(
+            "SELECT COUNT(*) FROM voice_rejections WHERE profile_id = ?", (r["id"],)
+        ).fetchone()[0]
+        return {
+            "id": r["id"],
+            "name": r["name"],
+            "is_owner": bool(r["is_owner"]),
+            "aliases": json.loads(r["aliases"] or "[]"),
+            "memory_file": r["memory_file"],
+            "notes": r["notes"] or "",
+            "sample_count": int(r["sample_count"]),
+            "total_clean_seconds": round(float(r["total_clean_seconds"]), 2),
+            "rejection_count": int(rej_count),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+            "samples": [
+                {
+                    "id": s["id"],
+                    "source_kind": s["source_kind"],
+                    "source_device": s["source_device"],
+                    "clean_seconds": round(float(s["clean_seconds"]), 2),
+                    "snr_db": round(float(s["snr_db"]), 1),
+                    "has_clip": bool(s["clip_relative_path"]),
+                    "origin_source_id": s["origin_source_id"],
+                    "origin_span_id": s["origin_span_id"],
+                    "created_at": s["created_at"],
+                }
+                for s in samples
+            ],
+        }
+
+    def list_profiles(self, *, compact: bool = False) -> list[dict[str, Any]]:
         rows = self.db.execute(
             """
             SELECT p.*,
@@ -241,57 +308,24 @@ class VoiceprintStore:
             ORDER BY p.is_owner DESC, p.updated_at DESC, p.name ASC
             """
         ).fetchall()
-        profiles = []
-        for r in rows:
-            samples = self.db.execute(
-                """
-                SELECT id, source_kind, source_device, clean_seconds, snr_db,
-                       clip_relative_path, origin_source_id, origin_span_id, created_at
-                FROM voice_embeddings
-                WHERE profile_id = ?
-                ORDER BY created_at DESC
-                """,
-                (r["id"],),
-            ).fetchall()
-            rej_count = self.db.execute(
-                "SELECT COUNT(*) FROM voice_rejections WHERE profile_id = ?", (r["id"],)
-            ).fetchone()[0]
-            profiles.append(
-                {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "is_owner": bool(r["is_owner"]),
-                    "aliases": json.loads(r["aliases"] or "[]"),
-                    "memory_file": r["memory_file"],
-                    "notes": r["notes"] or "",
-                    "sample_count": int(r["sample_count"]),
-                    "total_clean_seconds": round(float(r["total_clean_seconds"]), 2),
-                    "rejection_count": int(rej_count),
-                    "created_at": r["created_at"],
-                    "updated_at": r["updated_at"],
-                    "samples": [
-                        {
-                            "id": s["id"],
-                            "source_kind": s["source_kind"],
-                            "source_device": s["source_device"],
-                            "clean_seconds": round(float(s["clean_seconds"]), 2),
-                            "snr_db": round(float(s["snr_db"]), 1),
-                            "has_clip": bool(s["clip_relative_path"]),
-                            "origin_source_id": s["origin_source_id"],
-                            "origin_span_id": s["origin_span_id"],
-                            "created_at": s["created_at"],
-                        }
-                        for s in samples
-                    ],
-                }
-            )
-        return profiles
+        return [self._serialize_profile_row(r, compact=compact) for r in rows]
 
     def get_profile(self, profile_id: str) -> dict[str, Any] | None:
-        for p in self.list_profiles():
-            if p["id"] == profile_id:
-                return p
-        return None
+        r = self.db.execute(
+            """
+            SELECT p.*,
+                   COUNT(e.id) AS sample_count,
+                   COALESCE(SUM(e.clean_seconds), 0.0) AS total_clean_seconds
+            FROM voice_profiles p
+            LEFT JOIN voice_embeddings e ON e.profile_id = p.id
+            WHERE p.id = ?
+            GROUP BY p.id
+            """,
+            (profile_id,),
+        ).fetchone()
+        if not r:
+            return None
+        return self._serialize_profile_row(r, compact=False)
 
     def find_profile_by_name(self, name: str, is_owner: bool | None = None) -> dict[str, Any] | None:
         clean = str(name or "").strip()
@@ -965,32 +999,65 @@ class VoiceprintStore:
                         """,
                         (profile["id"] if profile else None, resolved_name, now, source_id, c["cluster_key"]),
                     )
-                    if enroll_voiceprint and profile:
+                if enroll_voiceprint and profile:
+                    # Pick up to 3 diverse, highest-quality clusters from this bind instead of
+                    # inserting dozens of near-identical embeddings from one long recording.
+                    candidates = []
+                    for c in clusters_to_update:
+                        clean_sec = float(c["clean_seconds"] or 0.0)
+                        if clean_sec < 1.2:
+                            continue
                         vec = unpack_embedding(c["embedding"])
-                        if vec and float(c["clean_seconds"] or 0.0) >= 1.2:
-                            sid = str(uuid.uuid4())
-                            self.db.execute(
-                                """
-                                INSERT INTO voice_embeddings(
-                                    id, profile_id, source_kind, source_device, embedding, dim,
-                                    clean_seconds, snr_db, origin_source_id, origin_span_id, created_at
-                                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                                """,
-                                (
-                                    sid,
-                                    profile["id"],
-                                    "transcript_bind",
-                                    "mac",
-                                    c["embedding"],
-                                    EMBEDDING_DIM,
-                                    float(c["clean_seconds"] or 0.0),
-                                    float(c["snr_db"] or 0.0),
-                                    source_id,
-                                    (all_span_ids[0] if all_span_ids else None),
-                                    now,
-                                ),
+                        if vec:
+                            candidates.append((clean_sec, float(c["snr_db"] or 0.0), c, vec))
+                    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    enrolled_vecs: list[list[float]] = []
+                    for clean_sec, snr_db, c, vec in candidates:
+                        if enrolled_samples >= 3:
+                            break
+                        if any(cosine(vec, prev) >= 0.96 for prev in enrolled_vecs):
+                            continue
+                        sid = str(uuid.uuid4())
+                        self.db.execute(
+                            """
+                            INSERT INTO voice_embeddings(
+                                id, profile_id, source_kind, source_device, embedding, dim,
+                                clean_seconds, snr_db, origin_source_id, origin_span_id, created_at
+                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                            """,
+                            (
+                                sid,
+                                profile["id"],
+                                "transcript_bind",
+                                "mac",
+                                c["embedding"],
+                                EMBEDDING_DIM,
+                                clean_sec,
+                                snr_db,
+                                source_id,
+                                (all_span_ids[0] if all_span_ids else None),
+                                now,
+                            ),
+                        )
+                        enrolled_vecs.append(vec)
+                        enrolled_samples += 1
+                    # Keep clip-less auto-bind embeddings bounded (top 24 newest/cleanest) so
+                    # subcenter clustering and profile payloads stay fast over months of use.
+                    if enrolled_samples > 0:
+                        self.db.execute(
+                            """
+                            DELETE FROM voice_embeddings
+                            WHERE id IN (
+                                SELECT id FROM voice_embeddings
+                                WHERE profile_id = ?
+                                  AND source_kind = 'transcript_bind'
+                                  AND (clip_relative_path IS NULL OR clip_relative_path = '')
+                                ORDER BY created_at DESC, clean_seconds DESC
+                                LIMIT -1 OFFSET 24
                             )
-                            enrolled_samples += 1
+                            """,
+                            (profile["id"],),
+                        )
                 if enrolled_samples > 0 and profile:
                     self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, profile["id"]))
                 self.store.advance()

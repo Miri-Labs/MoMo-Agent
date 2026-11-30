@@ -212,6 +212,34 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
     public let createdAt: Double
     public let updatedAt: Double
     public let samples: [VoiceprintSample]
+
+    public init(
+        id: String,
+        name: String,
+        isOwner: Bool,
+        aliases: [String] = [],
+        memoryFile: String? = nil,
+        notes: String = "",
+        sampleCount: Int = 0,
+        totalCleanSeconds: Double = 0,
+        rejectionCount: Int = 0,
+        createdAt: Double = Date().timeIntervalSince1970,
+        updatedAt: Double = Date().timeIntervalSince1970,
+        samples: [VoiceprintSample] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.isOwner = isOwner
+        self.aliases = aliases
+        self.memoryFile = memoryFile
+        self.notes = notes
+        self.sampleCount = sampleCount
+        self.totalCleanSeconds = totalCleanSeconds
+        self.rejectionCount = rejectionCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.samples = samples
+    }
 }
 
 public struct VoiceprintProfilesResponse: Codable, Sendable {
@@ -471,9 +499,15 @@ extension AgentClient {
 
     // MARK: - Voiceprints API
 
-    public func voiceprintProfiles() async throws -> [VoiceprintProfile] {
-        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles"], method: "GET")
+    public func voiceprintProfiles(compact: Bool = false, timeout: TimeInterval = 15) async throws -> [VoiceprintProfile] {
+        let query: [URLQueryItem] = compact ? [URLQueryItem(name: "compact", value: "1")] : []
+        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles"], method: "GET", query: query, timeout: timeout)
         return try Self.speechDecoder().decode(VoiceprintProfilesResponse.self, from: data).profiles
+    }
+
+    public func voiceprintProfile(id: String, timeout: TimeInterval = 15) async throws -> VoiceprintProfile {
+        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles", id], method: "GET", timeout: timeout)
+        return try Self.speechDecoder().decode(VoiceprintProfile.self, from: data)
     }
 
     public func createVoiceprintProfile(
@@ -481,7 +515,8 @@ extension AgentClient {
         isOwner: Bool = false,
         aliases: [String] = [],
         memoryFile: String? = nil,
-        notes: String = ""
+        notes: String = "",
+        timeout: TimeInterval = 25
     ) async throws -> VoiceprintProfile {
         struct Payload: Encodable {
             let name: String
@@ -493,7 +528,7 @@ extension AgentClient {
         let body = try Self.speechEncoder().encode(
             Payload(name: name, isOwner: isOwner, aliases: aliases, memoryFile: memoryFile, notes: notes)
         )
-        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles"], method: "POST", body: body)
+        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles"], method: "POST", body: body, timeout: timeout)
         return try Self.speechDecoder().decode(VoiceprintProfile.self, from: data)
     }
 
@@ -503,7 +538,8 @@ extension AgentClient {
         isOwner: Bool,
         aliases: [String],
         memoryFile: String? = nil,
-        notes: String = ""
+        notes: String = "",
+        timeout: TimeInterval = 25
     ) async throws -> VoiceprintProfile {
         struct Payload: Encodable {
             let name: String
@@ -515,12 +551,12 @@ extension AgentClient {
         let body = try Self.speechEncoder().encode(
             Payload(name: name, isOwner: isOwner, aliases: aliases, memoryFile: memoryFile, notes: notes)
         )
-        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles", id], method: "PATCH", body: body)
+        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles", id], method: "PATCH", body: body, timeout: timeout)
         return try Self.speechDecoder().decode(VoiceprintProfile.self, from: data)
     }
 
-    public func deleteVoiceprintProfile(id: String) async throws {
-        _ = try await rawRequest(path: ["v1", "voiceprints", "profiles", id], method: "DELETE")
+    public func deleteVoiceprintProfile(id: String, timeout: TimeInterval = 25) async throws {
+        _ = try await rawRequest(path: ["v1", "voiceprints", "profiles", id], method: "DELETE", timeout: timeout)
     }
 
     public func enrollVoiceprintSample(
@@ -545,10 +581,11 @@ extension AgentClient {
         return try Self.speechDecoder().decode(VoiceprintSampleEnrollResponse.self, from: data)
     }
 
-    public func deleteVoiceprintSample(profileID: String, sampleID: String) async throws {
+    public func deleteVoiceprintSample(profileID: String, sampleID: String, timeout: TimeInterval = 25) async throws {
         _ = try await rawRequest(
             path: ["v1", "voiceprints", "profiles", profileID, "samples", sampleID],
-            method: "DELETE"
+            method: "DELETE",
+            timeout: timeout
         )
     }
 
@@ -574,7 +611,8 @@ extension AgentClient {
         isOwner: Bool = false,
         enrollVoiceprint: Bool = false,
         rematchHistory: Bool = true,
-        scope: String = "cluster"
+        scope: String = "cluster",
+        timeout: TimeInterval = 25
     ) async throws -> VoiceprintBindResponse {
         struct Payload: Encodable {
             let sourceId: String
@@ -600,7 +638,7 @@ extension AgentClient {
                 scope: scope
             )
         )
-        let data = try await rawRequest(path: ["v1", "voiceprints", "bind-transcript"], method: "POST", body: body)
+        let data = try await rawRequest(path: ["v1", "voiceprints", "bind-transcript"], method: "POST", body: body, timeout: timeout)
         return try Self.speechDecoder().decode(VoiceprintBindResponse.self, from: data)
     }
 
@@ -609,7 +647,8 @@ extension AgentClient {
         profileID: String? = nil,
         speakerName: String? = nil,
         spanIDs: [String]? = nil,
-        clusterKey: String? = nil
+        clusterKey: String? = nil,
+        timeout: TimeInterval = 25
     ) async throws -> VoiceprintRejectResponse {
         struct Payload: Encodable {
             let sourceId: String
@@ -627,7 +666,7 @@ extension AgentClient {
                 clusterKey: clusterKey
             )
         )
-        let data = try await rawRequest(path: ["v1", "voiceprints", "reject"], method: "POST", body: body)
+        let data = try await rawRequest(path: ["v1", "voiceprints", "reject"], method: "POST", body: body, timeout: timeout)
         return try Self.speechDecoder().decode(VoiceprintRejectResponse.self, from: data)
     }
 

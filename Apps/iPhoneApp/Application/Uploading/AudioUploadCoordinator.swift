@@ -1437,13 +1437,14 @@ final class AudioUploadCoordinator {
     /// Strictly serialized across callers so concurrent syncs never race on `cacheMacRemoteTranscript` version numbers.
     func syncRemoteTranscriptsFromMac(
         force: Bool = false,
+        prioritySourceID: String? = nil,
         maxWait: Duration? = nil,
         cancelOnTimeout: Bool = false,
         quickBackground: Bool = false
     ) async {
         if let existing = syncTask {
             await Self.awaitTaskWithBudget(existing, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
-            if !force || Task.isCancelled { return }
+            if (!force && prioritySourceID == nil) || Task.isCancelled { return }
             if let stillRunning = syncTask {
                 await Self.awaitTaskWithBudget(stillRunning, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
                 if syncTask != nil || Task.isCancelled { return }
@@ -1452,7 +1453,11 @@ final class AudioUploadCoordinator {
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.syncTask = nil }
-            await self.runSerializedTranscriptSync(force: force, quickBackground: quickBackground)
+            await self.runSerializedTranscriptSync(
+                force: force,
+                prioritySourceID: prioritySourceID,
+                quickBackground: quickBackground
+            )
         }
         syncTask = task
         await Self.awaitTaskWithBudget(task, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
@@ -1521,7 +1526,11 @@ final class AudioUploadCoordinator {
         }
     }
 
-    private func runSerializedTranscriptSync(force: Bool, quickBackground: Bool) async {
+    private func runSerializedTranscriptSync(
+        force: Bool,
+        prioritySourceID: String? = nil,
+        quickBackground: Bool
+    ) async {
         guard let client = dataClientProvider() else { return }
         if !hydratedSourceRevisions {
             if let persisted = try? await archive.macSyncedSourceRevisions() {
@@ -1536,15 +1545,17 @@ final class AudioUploadCoordinator {
         let localVersions = (try? await archive.localSessionVersions()) ?? [:]
         let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
         let libPrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
-        let sourcesTimeout: TimeInterval = quickBackground ? 8 : 20
-        let sourceTextTimeout: TimeInterval = quickBackground ? 10 : 25
-        let maxSourcesPages = quickBackground ? 1 : 32
-        let maxUpdatedSessions = quickBackground ? 2 : Int.max
+        let normalizedPrioritySource = prioritySourceID?.lowercased()
+        let isTargeted = normalizedPrioritySource != nil
+        let sourcesTimeout: TimeInterval = (quickBackground || isTargeted) ? 12 : 20
+        let sourceTextTimeout: TimeInterval = (quickBackground || isTargeted) ? 15 : 25
+        let maxSourcesPages = isTargeted ? 2 : (quickBackground ? 1 : 32)
+        let maxUpdatedSessions = isTargeted ? 1 : (quickBackground ? 2 : Int.max)
 
         do {
-            // 1. Pull updated transcripts FIRST via lightweight metadata_only + updated_desc + compact 4k pages
-            // (~10 KB gzipped/page) BEFORE settling `"done"` chunk statuses, so a session NEVER disappears from
-            // the timeline if its transcript pull fails or times out partway through.
+            // 1. Pull updated transcripts FIRST via lightweight metadata_only + updated_desc + compact 16k pages
+            // BEFORE settling `"done"` chunk statuses, so a session NEVER disappears from the timeline
+            // if its transcript pull fails or times out partway through.
             var cursor: String? = nil
             var seenCursors = Set<String>()
             var fetchedPages = 0
@@ -1555,7 +1566,7 @@ final class AudioUploadCoordinator {
                 let page = try await client.sources(
                     after: cursor,
                     summarize: false,
-                    limit: quickBackground ? 25 : 100,
+                    limit: (quickBackground || isTargeted) ? 25 : 100,
                     metadataOnly: true,
                     order: "updated_desc",
                     timeout: sourcesTimeout
@@ -1568,9 +1579,12 @@ final class AudioUploadCoordinator {
                 var sawNewOrChangedInPage = false
                 for src in page.items where src.id.hasPrefix(libPrefix) {
                     if Task.isCancelled { break }
+                    if let targetID = normalizedPrioritySource, src.id.lowercased() != targetID {
+                        continue
+                    }
                     let sessionStr = String(src.id.dropFirst(libPrefix.count))
                     guard let sessionUUID = UUID(uuidString: sessionStr) else { continue }
-                    if !force && knownSourceRevisions[src.id] == src.revision {
+                    if !force && !isTargeted && knownSourceRevisions[src.id] == src.revision {
                         syncedOrCurrentSessions.insert(sessionUUID)
                         continue
                     }
@@ -1582,6 +1596,7 @@ final class AudioUploadCoordinator {
 
                     let (macGen, macVer) = Self.parseRevision(src.revision)
                     if !force,
+                       !isTargeted,
                        !macOwnedSessions.contains(sessionUUID),
                        local.transcriptVersion > 0,
                        let mg = macGen, let mv = macVer,
@@ -1597,33 +1612,55 @@ final class AudioUploadCoordinator {
                     if syncedUpdatedSessions >= maxUpdatedSessions { break }
                     sawNewOrChangedInPage = true
                     do {
+                        var activeSource = src
                         var allRawSpans: [SourceTextSpan] = []
-                        var seenSpanIDs = Set<String>()
-                        var textOffset = 0
-                        var pageGuard = 0
                         var completedAllPages = false
-                        while pageGuard < 512 {
-                            if Task.isCancelled { break }
-                            pageGuard += 1
-                            // Compact 16,000-char pages stay ~35-42 KB gzipped (~3 x 16 KiB HTTP/2 frames),
-                            // pulling a 2+ hour recording in just 2 DERP round-trips without slow-link stalls.
-                            let textPage = try await client.sourceText(
-                                src,
-                                offset: textOffset,
-                                limit: 16_000,
-                                compact: true,
-                                timeout: sourceTextTimeout
-                            )
-                            if let batchSpans = textPage.spans {
-                                for sp in batchSpans where seenSpanIDs.insert(sp.id).inserted {
-                                    allRawSpans.append(sp)
+                        // Retry once on HTTP 409 (active recording updated mid-pagination) using a fresh revision.
+                        for revisionAttempt in 0..<2 {
+                            allRawSpans.removeAll(keepingCapacity: true)
+                            var seenSpanIDs = Set<String>()
+                            var textOffset = 0
+                            var pageGuard = 0
+                            completedAllPages = false
+                            do {
+                                while pageGuard < 512 {
+                                    if Task.isCancelled { break }
+                                    pageGuard += 1
+                                    // Compact 16,000-char pages stay ~35-42 KB gzipped (~3 x 16 KiB HTTP/2 frames),
+                                    // pulling a 2+ hour recording in just 2 DERP round-trips without slow-link stalls.
+                                    let textPage = try await client.sourceText(
+                                        activeSource,
+                                        offset: textOffset,
+                                        limit: 16_000,
+                                        compact: true,
+                                        timeout: sourceTextTimeout
+                                    )
+                                    if let batchSpans = textPage.spans {
+                                        for sp in batchSpans where seenSpanIDs.insert(sp.id).inserted {
+                                            allRawSpans.append(sp)
+                                        }
+                                    }
+                                    if let next = textPage.nextOffset, next > textOffset {
+                                        textOffset = next
+                                    } else {
+                                        completedAllPages = true
+                                        break
+                                    }
                                 }
-                            }
-                            if let next = textPage.nextOffset, next > textOffset {
-                                textOffset = next
-                            } else {
-                                completedAllPages = true
                                 break
+                            } catch let AgentClientError.http(status, _, _, _) where status == 409 && revisionAttempt == 0 {
+                                let freshPage = try await client.sources(
+                                    after: nil,
+                                    summarize: false,
+                                    limit: 15,
+                                    metadataOnly: true,
+                                    order: "updated_desc",
+                                    timeout: sourcesTimeout
+                                )
+                                guard let refreshed = freshPage.items.first(where: { $0.id == activeSource.id }) else {
+                                    throw AgentClientError.http(status: 409, code: "revision_conflict", message: nil, retryAfter: nil)
+                                }
+                                activeSource = refreshed
                             }
                         }
 
@@ -1633,10 +1670,11 @@ final class AudioUploadCoordinator {
                             continue
                         }
 
+                        let (activeGen, activeVer) = Self.parseRevision(activeSource.revision)
                         guard !allRawSpans.isEmpty else {
-                            knownSourceRevisions[src.id] = src.revision
+                            knownSourceRevisions[activeSource.id] = activeSource.revision
                             syncedOrCurrentSessions.insert(sessionUUID)
-                            try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
+                            try? await archive.setMacSyncedSourceRevision(sourceID: activeSource.id, revision: activeSource.revision)
                             continue
                         }
 
@@ -1659,13 +1697,13 @@ final class AudioUploadCoordinator {
                             try await archive.cacheMacRemoteTranscript(
                                 sessionID: sessionUUID,
                                 spans: inputs,
-                                macGeneration: macGen,
-                                macVersion: macVer
+                                macGeneration: activeGen,
+                                macVersion: activeVer
                             )
-                            knownSourceRevisions[src.id] = src.revision
+                            knownSourceRevisions[activeSource.id] = activeSource.revision
                             syncedOrCurrentSessions.insert(sessionUUID)
                             syncedUpdatedSessions += 1
-                            try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
+                            try? await archive.setMacSyncedSourceRevision(sourceID: activeSource.id, revision: activeSource.revision)
                             // Publish immediately after each updated session so active transcripts appear right away.
                             pendingUIRefresh = false
                             await onTranscriptsUpdated()
@@ -1676,7 +1714,6 @@ final class AudioUploadCoordinator {
                             throw error
                         }
                         failedTranscriptSessions.insert(sessionUUID)
-                        // Isolate per-source HTTP 409 (active recording updated mid-pagination) so remaining sources still sync.
                         logger.debug("Skipped source \(src.id, privacy: .public) during sync: \(error.localizedDescription, privacy: .public)")
                         continue
                     }
@@ -1684,7 +1721,7 @@ final class AudioUploadCoordinator {
                 if Task.isCancelled || fetchedPages >= maxSourcesPages || syncedUpdatedSessions >= maxUpdatedSessions {
                     cursor = nil
                 } else if let next = page.nextCursor, seenCursors.insert(next).inserted {
-                    if !force, !sawNewOrChangedInPage, next.contains("|") {
+                    if !force, !isTargeted, !sawNewOrChangedInPage, next.contains("|") {
                         // Server confirmed `updated_desc` ordering and this entire page was already
                         // up-to-date locally; older pages do not need to be fetched.
                         cursor = nil
@@ -1695,6 +1732,15 @@ final class AudioUploadCoordinator {
                     cursor = nil
                 }
             } while cursor != nil
+
+            // Targeted single-source refresh (e.g. right after speaker labeling) skips chunk settlement
+            // and queue status probes so the edited transcript lands in 1-2 RTTs.
+            if isTargeted {
+                if pendingUIRefresh && !Task.isCancelled {
+                    await onTranscriptsUpdated()
+                }
+                return
+            }
 
             // 2. Settle uploaded chunks (`done` / `silent` / `failed`, plus re-queue if Mac reports `uploaded: false`).
             // Only settle `"done"` for sessions whose transcripts are confirmed synced (or already present locally)

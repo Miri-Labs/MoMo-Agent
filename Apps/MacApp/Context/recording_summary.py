@@ -13,6 +13,76 @@ RESULT_BYTES = 8_000
 MAX_INPUT_BYTES = 2_000_000
 LIVE_WINDOW_SETTLE_SECONDS = 300.0
 RECOMPUTE_COOLDOWN_SECONDS = 1800.0
+_SPEAKER_BRACKET_RE = re.compile(r'^\[[^\]\n]{1,40}\]\s*')
+
+
+def strip_speaker_brackets(text):
+    """Strip leading `[speaker] ` tags per paragraph so Mac and iPhone share summary cache hits."""
+    return '\n\n'.join(_SPEAKER_BRACKET_RE.sub('', p) for p in text.split('\n\n'))
+
+
+def normalized_digest(text):
+    return digest(strip_speaker_brackets(text))
+
+
+def _backfill_normalized_fp_locked(store, library, window_id=None, limit=128):
+    rows = []
+    if window_id:
+        rows.extend(
+            store.db.execute(
+                """SELECT id, stage, parts FROM recording_summaries
+                   WHERE normalized_fp IS NULL AND state IN ('done','pending','running')
+                     AND json_extract(input,'$.library_id')=? AND json_extract(input,'$.window_id')=?
+                   ORDER BY rowid DESC LIMIT 12""",
+                (library, window_id),
+            ).fetchall()
+        )
+    seen = {r['id'] for r in rows}
+    recent = store.db.execute(
+        """SELECT id, stage, parts FROM recording_summaries
+           WHERE normalized_fp IS NULL AND state IN ('done','pending','running')
+             AND json_extract(input,'$.library_id')=?
+           ORDER BY rowid DESC LIMIT ?""",
+        (library, limit),
+    ).fetchall()
+    for r in recent:
+        if r['id'] not in seen:
+            rows.append(r)
+            seen.add(r['id'])
+    for r in rows:
+        if r['stage'] != 0:
+            nfp = ''
+        else:
+            try:
+                text = ''.join(json.loads(r['parts']))
+                nfp = normalized_digest(text)
+            except Exception:
+                nfp = ''
+        store.db.execute('UPDATE recording_summaries SET normalized_fp=? WHERE id=?', (nfp, r['id']))
+
+
+def _find_reusable_done_locked(store, library, norm_fp):
+    if not norm_fp:
+        return None
+    return store.db.execute(
+        """SELECT id, result, finished FROM recording_summaries
+           WHERE state='done' AND normalized_fp=? AND result IS NOT NULL AND result!=''
+             AND json_extract(input,'$.library_id')=?
+           ORDER BY finished DESC, rowid DESC LIMIT 1""",
+        (norm_fp, library),
+    ).fetchone()
+
+
+def _find_active_by_norm_fp_locked(store, library, norm_fp):
+    if not norm_fp:
+        return None
+    return store.db.execute(
+        """SELECT id, state, auto_background FROM recording_summaries
+           WHERE state IN ('pending','running') AND normalized_fp=?
+             AND json_extract(input,'$.library_id')=?
+           ORDER BY rowid DESC LIMIT 1""",
+        (norm_fp, library),
+    ).fetchone()
 POLICY = '''你正在为 MoMo Agent 的录音详情生成总结。只输出简洁的中文 Markdown 总结，直接写内容，不寒暄、不说明正在总结。
 严格按以下固定结构输出（总长尽量在 250–550 字以内）：
 1. 第一行必须是二级标题：`## <8–18 字的简短主题标题>`（直指核心主题，不加书名号、引号或句号）。
@@ -51,6 +121,7 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None):
         raise ValueError('Recording exceeds 2 MB; nothing was truncated or accepted')
     identity = str(uuid.uuid5(uuid.NAMESPACE_URL, 'momo-summary-v1:' + library + ':' + revision))
     fingerprint = digest(text)
+    norm_fp = normalized_digest(text)
     end_ts = float(window_end_at) if isinstance(window_end_at, (int, float)) else None
     with store.write():
         previous = store.db.execute('SELECT * FROM recording_summaries WHERE id=?', (identity,)).fetchone()
@@ -59,26 +130,141 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None):
         store.db.execute("""UPDATE recording_summaries SET state='superseded' WHERE id!=? AND state='pending'
             AND first_attempt IS NULL AND json_extract(input,'$.library_id')=? AND json_extract(input,'$.window_id')=?""",
                          (identity, library, window))
+        reusable = None
+        if not previous or previous['state'] in ('superseded', 'pending'):
+            needs_backfill = store.db.execute(
+                """SELECT 1 FROM recording_summaries WHERE normalized_fp IS NULL
+                   AND state IN ('done','pending','running')
+                   AND json_extract(input,'$.library_id')=? LIMIT 1""",
+                (library,),
+            ).fetchone()
+            if needs_backfill:
+                _backfill_normalized_fp_locked(store, library, window_id=window)
+            reusable = _find_reusable_done_locked(store, library, norm_fp)
         if not previous:
-            store.db.execute(
-                'INSERT OR IGNORE INTO recording_summaries(id,fingerprint,input,parts,auto_background,window_end_at) VALUES(?,?,?,?,?,?)',
-                (
-                    identity,
-                    fingerprint,
-                    canonical({'library_id': library, 'revision': revision, 'window_id': window}),
-                    canonical(chunks(text)),
-                    int(bool(auto_background)),
-                    end_ts,
-                ),
-            )
+            if reusable:
+                store.db.execute(
+                    """INSERT OR IGNORE INTO recording_summaries(
+                           id,fingerprint,normalized_fp,input,state,parts,result,finished,auto_background,window_end_at
+                       ) VALUES(?,?,?,?,'done',?,?,?,?,?)""",
+                    (
+                        identity,
+                        fingerprint,
+                        norm_fp,
+                        canonical({'library_id': library, 'revision': revision, 'window_id': window}),
+                        canonical(chunks(text)),
+                        reusable['result'],
+                        reusable['finished'] or time.time(),
+                        int(bool(auto_background)),
+                        end_ts,
+                    ),
+                )
+            else:
+                store.db.execute(
+                    'INSERT OR IGNORE INTO recording_summaries(id,fingerprint,normalized_fp,input,parts,auto_background,window_end_at) VALUES(?,?,?,?,?,?,?)',
+                    (
+                        identity,
+                        fingerprint,
+                        norm_fp,
+                        canonical({'library_id': library, 'revision': revision, 'window_id': window}),
+                        canonical(chunks(text)),
+                        int(bool(auto_background)),
+                        end_ts,
+                    ),
+                )
         elif previous['state'] == 'superseded':
-            store.db.execute(
-                "UPDATE recording_summaries SET state='pending',error=NULL,auto_background=?,window_end_at=COALESCE(?,window_end_at) WHERE id=?",
-                (int(bool(auto_background)), end_ts, identity),
-            )
-        elif not auto_background and previous['state'] == 'pending' and previous['auto_background']:
-            store.db.execute("UPDATE recording_summaries SET auto_background=0 WHERE id=?", (identity,))
+            if reusable:
+                store.db.execute(
+                    "UPDATE recording_summaries SET state='done',result=?,finished=?,error=NULL,normalized_fp=? WHERE id=?",
+                    (reusable['result'], reusable['finished'] or time.time(), norm_fp, identity),
+                )
+            else:
+                store.db.execute(
+                    "UPDATE recording_summaries SET state='pending',error=NULL,normalized_fp=?,auto_background=?,window_end_at=COALESCE(?,window_end_at) WHERE id=?",
+                    (norm_fp, int(bool(auto_background)), end_ts, identity),
+                )
+        elif previous['state'] == 'pending':
+            if reusable and previous['first_attempt'] is None:
+                store.db.execute(
+                    "UPDATE recording_summaries SET state='done',result=?,finished=?,error=NULL,normalized_fp=? WHERE id=?",
+                    (reusable['result'], reusable['finished'] or time.time(), norm_fp, identity),
+                )
+            elif not auto_background and previous['auto_background']:
+                store.db.execute("UPDATE recording_summaries SET auto_background=0,normalized_fp=COALESCE(normalized_fp,?) WHERE id=?", (norm_fp, identity))
     return read(store, identity)
+
+
+def resolve_batch(store, body):
+    """Lightweight batch lookup by (library_id, revision, text_fingerprint) with zero transcript upload."""
+    library = str(uuid.UUID(body['library_id']))
+    items = body.get('items')
+    if not isinstance(items, list) or len(items) > 64:
+        raise ValueError('items must be a list of at most 64 summary queries')
+    receipts = {}
+    in_progress = []
+    with store.write():
+        needs_backfill = store.db.execute(
+            """SELECT 1 FROM recording_summaries WHERE normalized_fp IS NULL
+               AND state IN ('done','pending','running')
+               AND json_extract(input,'$.library_id')=? LIMIT 1""",
+            (library,),
+        ).fetchone()
+        if needs_backfill:
+            _backfill_normalized_fp_locked(store, library, limit=160)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            revision = item.get('revision')
+            if not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision):
+                continue
+            text_fp = item.get('text_fingerprint')
+            if not isinstance(text_fp, str) or not re.fullmatch(r'[a-f0-9]{64}', text_fp):
+                text_fp = None
+            identity = str(uuid.uuid5(uuid.NAMESPACE_URL, 'momo-summary-v1:' + library + ':' + revision))
+            exact = store.db.execute('SELECT * FROM recording_summaries WHERE id=?', (identity,)).fetchone()
+            if exact and exact['state'] == 'done' and exact['result']:
+                receipts[revision] = {
+                    'id': exact['id'],
+                    'revision': revision,
+                    'state': 'done',
+                    'text': exact['result'],
+                    'error': None,
+                }
+                continue
+            if text_fp:
+                reusable = _find_reusable_done_locked(store, library, text_fp)
+                if reusable:
+                    if exact and exact['state'] == 'pending' and exact['first_attempt'] is None:
+                        store.db.execute(
+                            "UPDATE recording_summaries SET state='done',result=?,finished=?,error=NULL,normalized_fp=? WHERE id=?",
+                            (reusable['result'], reusable['finished'] or time.time(), text_fp, exact['id']),
+                        )
+                    receipts[revision] = {
+                        'id': exact['id'] if exact else identity,
+                        'revision': revision,
+                        'state': 'done',
+                        'text': reusable['result'],
+                        'error': None,
+                    }
+                    continue
+            if exact:
+                if exact['state'] == 'pending' and exact['auto_background']:
+                    store.db.execute("UPDATE recording_summaries SET auto_background=0 WHERE id=?", (exact['id'],))
+                receipts[revision] = {
+                    'id': exact['id'],
+                    'revision': revision,
+                    'state': exact['state'],
+                    'text': exact['result'],
+                    'error': exact['error'],
+                }
+                continue
+            if text_fp:
+                active = _find_active_by_norm_fp_locked(store, library, text_fp)
+                if active:
+                    if active['state'] == 'pending' and active['auto_background']:
+                        store.db.execute("UPDATE recording_summaries SET auto_background=0 WHERE id=?", (active['id'],))
+                    in_progress.append(revision)
+    return {'receipts': receipts, 'in_progress': in_progress}
 
 
 def read(store, identity):

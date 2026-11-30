@@ -18,9 +18,10 @@ struct SpeakerProfilesView: View {
     var uploader: AudioUploadCoordinator? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
 
-    @State private var macProfiles: [VoiceprintProfile] = []
+    @State private var macProfiles: [VoiceprintProfile]
     @State private var localPeople: [SpeakerProfile] = []
-    @State private var loaded = false
+    @State private var loaded: Bool
+    @State private var refreshing = false
     @State private var rematching = false
     @State private var rematchMessage: String?
     @State private var failure: String?
@@ -34,6 +35,21 @@ struct SpeakerProfilesView: View {
     @State private var playingProfileID: String?
     @State private var listPlayer: AVAudioPlayer?
     @State private var listPlayerDelegate = SampleClipPlayerDelegate()
+
+    init(
+        archive: ArchiveStore,
+        remoteAgent: PhoneRemoteAgent? = nil,
+        uploader: AudioUploadCoordinator? = nil,
+        onSpeakersChanged: (() async -> Void)? = nil
+    ) {
+        self.archive = archive
+        self.remoteAgent = remoteAgent
+        self.uploader = uploader
+        self.onSpeakersChanged = onSpeakersChanged
+        let cached = remoteAgent?.cachedVoiceprintProfiles ?? []
+        _macProfiles = State(initialValue: cached)
+        _loaded = State(initialValue: !cached.isEmpty || remoteAgent?.hasLoadedVoiceprintProfiles == true)
+    }
 
     private var isConnectedToMac: Bool { remoteAgent?.speechDataClient != nil }
     private var ownerProfile: VoiceprintProfile? { macProfiles.first(where: \.isOwner) }
@@ -105,7 +121,7 @@ struct SpeakerProfilesView: View {
                             showingOnboarding = false
                             Task {
                                 await reload()
-                                await uploader?.syncRemoteTranscriptsFromMac(force: true)
+                                await uploader?.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
                                 await onSpeakersChanged?()
                             }
                         },
@@ -121,12 +137,16 @@ struct SpeakerProfilesView: View {
         }
         .sheet(isPresented: $showingNewPerson) {
             if let client = remoteAgent?.speechDataClient {
-                MacNewVoiceprintPersonSheet(client: client) { created in
+                MacNewVoiceprintPersonSheet(client: client, remoteAgent: remoteAgent) { created in
                     showingNewPerson = false
-                    Task {
-                        await reload()
-                        selectedProfile = created
+                    if let idx = macProfiles.firstIndex(where: { $0.id == created.id }) {
+                        macProfiles[idx] = created
+                    } else {
+                        macProfiles.append(created)
                     }
+                    loaded = true
+                    selectedProfile = created
+                    Task { await reload(silent: true) }
                 }
             }
         }
@@ -137,9 +157,11 @@ struct SpeakerProfilesView: View {
                     client: client,
                     profile: profile,
                     onChanged: {
-                        await reload()
-                        await uploader?.syncRemoteTranscriptsFromMac(force: true)
-                        await onSpeakersChanged?()
+                        await reload(silent: true)
+                        Task {
+                            await uploader?.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
+                            await onSpeakersChanged?()
+                        }
                     }
                 )
             }
@@ -345,21 +367,30 @@ struct SpeakerProfilesView: View {
         }
     }
 
-    private func reload() async {
-        if let client = remoteAgent?.speechDataClient {
+    private func reload(silent: Bool = false) async {
+        if let remoteAgent, remoteAgent.speechDataClient != nil {
+            refreshing = true
+            defer { refreshing = false }
             do {
-                macProfiles = try await client.voiceprintProfiles()
+                macProfiles = try await remoteAgent.refreshVoiceprintProfiles(compact: true, timeout: 15)
                 loaded = true
                 return
             } catch {
-                failure = error.localizedDescription
+                // Keep any cached roster visible instead of blanking the screen on a transient DERP hiccup.
+                if !silent && macProfiles.isEmpty {
+                    failure = error.localizedDescription
+                }
+                if !macProfiles.isEmpty {
+                    loaded = true
+                    return
+                }
             }
         }
         do {
             localPeople = try await archive.speakerProfiles()
             loaded = true
         } catch {
-            failure = error.localizedDescription
+            if !silent { failure = error.localizedDescription }
             loaded = true
         }
     }
@@ -367,12 +398,21 @@ struct SpeakerProfilesView: View {
     private func deleteMacProfile(_ profile: VoiceprintProfile) async {
         guard let client = remoteAgent?.speechDataClient else { return }
         stopListPlayback()
+        let previous = macProfiles
+        macProfiles.removeAll { $0.id == profile.id }
+        remoteAgent?.removeCachedVoiceprintProfile(id: profile.id)
         do {
-            try await client.deleteVoiceprintProfile(id: profile.id)
-            await reload()
-            await uploader?.syncRemoteTranscriptsFromMac(force: true)
-            await onSpeakersChanged?()
+            try await client.deleteVoiceprintProfile(id: profile.id, timeout: 25)
+            Task {
+                await reload(silent: true)
+                await uploader?.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
+                await onSpeakersChanged?()
+            }
         } catch {
+            macProfiles = previous
+            if let remoteAgent {
+                for p in previous { remoteAgent.upsertCachedVoiceprintProfile(p) }
+            }
             failure = error.localizedDescription
         }
     }
@@ -385,8 +425,10 @@ struct SpeakerProfilesView: View {
         do {
             let summary = try await client.rematchVoiceprints()
             rematchMessage = String(format: "已匹配 %d 处（%.1f ms）", summary.updatedSpans, summary.elapsedMs)
-            await uploader?.syncRemoteTranscriptsFromMac(force: true)
-            await onSpeakersChanged?()
+            Task {
+                await uploader?.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(10))
+                await onSpeakersChanged?()
+            }
         } catch {
             failure = error.localizedDescription
         }
@@ -395,6 +437,7 @@ struct SpeakerProfilesView: View {
 
 private struct MacNewVoiceprintPersonSheet: View {
     let client: AgentClient
+    let remoteAgent: PhoneRemoteAgent?
     let onCreated: (VoiceprintProfile) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -448,6 +491,7 @@ private struct MacNewVoiceprintPersonSheet: View {
             .filter { !$0.isEmpty }
         do {
             let profile = try await client.createVoiceprintProfile(name: trimmed, isOwner: false, aliases: aliases)
+            remoteAgent?.upsertCachedVoiceprintProfile(profile)
             onCreated(profile)
         } catch {
             self.error = error.localizedDescription
@@ -500,29 +544,29 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 }
 
                 Section("声音") {
-                    ForEach(profile.samples) { sample in
+                    let playableSamples = profile.samples.filter(\.hasClip)
+                    let autoLearnedCount = max(0, profile.sampleCount - playableSamples.count)
+                    ForEach(playableSamples) { sample in
                         HStack(spacing: 12) {
-                            if sample.hasClip {
-                                Button {
-                                    Task { await toggleSamplePlayback(sample) }
-                                } label: {
-                                    Group {
-                                        if loadingSampleID == sample.id {
-                                            ProgressView().controlSize(.small)
-                                        } else {
-                                            Image(systemName: playingSampleID == sample.id ? "stop.circle.fill" : "play.circle.fill")
-                                                .font(.title3)
-                                                .foregroundStyle(playingSampleID == sample.id ? MoMoPalette.success : MoMoPalette.ink)
-                                        }
+                            Button {
+                                Task { await toggleSamplePlayback(sample) }
+                            } label: {
+                                Group {
+                                    if loadingSampleID == sample.id {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: playingSampleID == sample.id ? "stop.circle.fill" : "play.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(playingSampleID == sample.id ? MoMoPalette.success : MoMoPalette.ink)
                                     }
-                                    .frame(width: 34, height: 34)
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(playingSampleID == sample.id ? "停止试听" : "试听")
-                                .accessibilityIdentifier("voiceprint.sample.play.\(sample.id)")
-                                .disabled(loadingSampleID != nil && loadingSampleID != sample.id)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(playingSampleID == sample.id ? "停止试听" : "试听")
+                            .accessibilityIdentifier("voiceprint.sample.play.\(sample.id)")
+                            .disabled(loadingSampleID != nil && loadingSampleID != sample.id)
                             Text(String(format: "%.1fs", sample.cleanSeconds))
                                 .monospacedDigit()
                             Spacer()
@@ -536,6 +580,17 @@ private struct MacVoiceprintPersonDetailSheet: View {
                             } label: {
                                 Label("删除", systemImage: "trash")
                             }
+                        }
+                    }
+
+                    if autoLearnedCount > 0 {
+                        HStack {
+                            Label("录音自动学习", systemImage: "waveform.badge.plus")
+                                .foregroundStyle(MoMoPalette.muted)
+                            Spacer()
+                            Text("\(autoLearnedCount) 段 · \(String(format: "%.0fs", max(1, profile.totalCleanSeconds)))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.tertiary)
                         }
                     }
 
@@ -583,6 +638,12 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 aliasesText = profile.aliases.joined(separator: ", ")
                 notes = profile.notes
             }
+            .task(id: profile.id) {
+                if let fresh = try? await client.voiceprintProfile(id: profile.id, timeout: 15) {
+                    profile = fresh
+                    remoteAgent.upsertCachedVoiceprintProfile(fresh)
+                }
+            }
             .onDisappear { stopSamplePlayback() }
             .sheet(isPresented: $showingRecorder) {
                 NavigationStack {
@@ -592,8 +653,9 @@ private struct MacVoiceprintPersonDetailSheet: View {
                         onFinish: {
                             showingRecorder = false
                             Task {
-                                if let fresh = try? await client.voiceprintProfiles().first(where: { $0.id == profile.id }) {
+                                if let fresh = try? await client.voiceprintProfile(id: profile.id, timeout: 15) {
                                     profile = fresh
+                                    remoteAgent.upsertCachedVoiceprintProfile(fresh)
                                 }
                                 await onChanged()
                             }
@@ -644,6 +706,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 memoryFile: profile.memoryFile,
                 notes: notes
             )
+            remoteAgent.upsertCachedVoiceprintProfile(profile)
             await onChanged()
         } catch {
             self.error = error.localizedDescription
@@ -688,6 +751,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 sourceDevice: device
             )
             profile = res.profile
+            remoteAgent.upsertCachedVoiceprintProfile(res.profile)
             statusBanner = res.rematch.updatedSpans > 0 ? "已记住 · 更新 \(res.rematch.updatedSpans) 处" : "已记住"
             await onChanged()
         } catch {
@@ -700,9 +764,9 @@ private struct MacVoiceprintPersonDetailSheet: View {
         defer { saving = false }
         do {
             try await client.deleteVoiceprintSample(profileID: profile.id, sampleID: sample.id)
-            let updated = try await client.voiceprintProfiles()
-            if let fresh = updated.first(where: { $0.id == profile.id }) {
+            if let fresh = try? await client.voiceprintProfile(id: profile.id, timeout: 15) {
                 profile = fresh
+                remoteAgent.upsertCachedVoiceprintProfile(fresh)
             }
             await onChanged()
         } catch {

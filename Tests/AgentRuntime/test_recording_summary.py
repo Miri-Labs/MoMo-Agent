@@ -218,5 +218,59 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertIsNotNone(immediate)
         self.assertEqual(rev4['id'], immediate['id'])
 
+    def test_mac_auto_summary_reused_by_iphone_enqueue_and_resolve_batch(self):
+        # 1. Mac auto-summarizes with `[speaker]` prefixes.
+        mac_text = '[说话人 1] 讨论发布节奏。\n\n[我] 周五下午三点上线。'
+        iphone_text = '讨论发布节奏。\n\n周五下午三点上线。'
+        mac_job = summary.enqueue(
+            self.store,
+            {**self.body, 'revision': digest(mac_text), 'text': mac_text},
+            auto_background=True,
+            window_end_at=1_795_000_000.0,
+        )
+        # While Mac job is still pending in settle window, iPhone batch-resolve marks it in_progress
+        # AND promotes auto_background -> 0 so Mac starts it immediately without waiting 5 minutes.
+        iphone_rev = digest('iphone-window-rev-1')
+        iphone_fp = digest(iphone_text)
+        res_pending = summary.resolve_batch(
+            self.store,
+            {
+                'library_id': self.body['library_id'],
+                'items': [{'window_id': self.body['window_id'], 'revision': iphone_rev, 'text_fingerprint': iphone_fp}],
+            },
+        )
+        self.assertEqual({}, res_pending['receipts'])
+        self.assertEqual([iphone_rev], res_pending['in_progress'])
+        promoted = summary.next_job(self.store, now=1_795_000_010.0)
+        self.assertIsNotNone(promoted)
+        self.assertEqual(mac_job['id'], promoted['id'])
+
+        # 2. Once Mac finishes, iPhone batch-resolve returns `done` immediately with ZERO text upload.
+        summary.advance(self.store, promoted, self.native)
+        self.assertEqual(1, len(self.native.runs))
+        res_done = summary.resolve_batch(
+            self.store,
+            {
+                'library_id': self.body['library_id'],
+                'items': [{'window_id': self.body['window_id'], 'revision': iphone_rev, 'text_fingerprint': iphone_fp}],
+            },
+        )
+        self.assertIn(iphone_rev, res_done['receipts'])
+        self.assertEqual('done', res_done['receipts'][iphone_rev]['state'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', res_done['receipts'][iphone_rev]['text'])
+
+        # 3. Direct iPhone enqueue for a new revision with stripped text ALSO reuses Mac's done summary
+        # without invoking a second LLM run.
+        iphone_rev2 = digest('iphone-window-rev-2')
+        reused = summary.enqueue(
+            self.store,
+            {**self.body, 'revision': iphone_rev2, 'text': iphone_text},
+            auto_background=False,
+        )
+        self.assertEqual('done', reused['state'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', reused['text'])
+        self.assertIsNone(summary.next_job(self.store))
+        self.assertEqual(1, len(self.native.runs))
+
 
 if __name__ == '__main__': unittest.main()

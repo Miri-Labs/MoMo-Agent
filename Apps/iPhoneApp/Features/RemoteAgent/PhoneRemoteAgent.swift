@@ -42,6 +42,10 @@ final class PhoneRemoteAgent {
     private(set) var desktopClient: AgentClient?
     private(set) var speechDataClient: AgentClient?
     private(set) var desktopClientID = UUID()
+    private(set) var cachedVoiceprintProfiles: [VoiceprintProfile] = []
+    private(set) var hasLoadedVoiceprintProfiles = false
+    @ObservationIgnored private var voiceprintRefreshTask: Task<[VoiceprintProfile], Error>?
+    @ObservationIgnored private var voiceprintCacheFile: URL { directory.appendingPathComponent("voiceprint-profiles.json") }
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
@@ -84,6 +88,9 @@ final class PhoneRemoteAgent {
             } catch {
                 if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
                 throw error
+            }
+            if self.hasBackgroundBudget(minimumSeconds: 5) {
+                await context.recordingSummaries?.resolveReadySummaries(timeout: 8)
             }
             if context.needsDelivery { try await context.synchronize(includeMemories: false) }
             let sourceRevision = context.sourceChangeRevision
@@ -133,6 +140,11 @@ final class PhoneRemoteAgent {
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protection)
         try? FileManager.default.setAttributes(protection, ofItemAtPath: directory.path)
+        if let rawProfiles = try? Data(contentsOf: directory.appendingPathComponent("voiceprint-profiles.json")),
+           let decoded = try? JSONDecoder().decode([VoiceprintProfile].self, from: rawProfiles) {
+            cachedVoiceprintProfiles = decoded
+            hasLoadedVoiceprintProfiles = true
+        }
         pairing = try PhonePairing(directory: directory)
         notifications.agent = self
         let setupFile = directory.appendingPathComponent("onboarding.json")
@@ -285,7 +297,11 @@ final class PhoneRemoteAgent {
             }
         }
         let scene = sceneGeneration, owner = UUID(), confirmation = connectionConfirmation
-        recoveryID = owner; recovering = true; failure = nil
+        let shouldShowConnecting = userInitiated
+            || store.connectionState != .ready
+            || failure != nil
+            || (connection.network == "tailscale" && tailnet.state != "Running")
+        recoveryID = owner; recovering = shouldShowConnecting; failure = nil
         tailnet.diagnostics.recordLink("recovery", "started", details: ["attempt": owner.uuidString,
             "generation": scene.uuidString, "trigger": userInitiated ? "manual" : trigger])
         let sync = context
@@ -319,11 +335,17 @@ final class PhoneRemoteAgent {
                     sync?.resumeAfterCredentialVerification()
                     if self.active { store.foreground(); sync?.foreground() }
                 }
+                // Capabilities succeeded: Mac is reachable and authenticated right now.
+                // Clear `recovering` immediately so the UI shows "已连接" instead of staying stuck
+                // on "正在连接" while multi-page memories & chat history refresh in the background.
                 self.connectionConfirmed(store)
                 if userInitiated { try sync?.allowSourceDeliveryRetry(); self.contextDelivery.request() }
-                async let chat: Void = store.retryConnection(ifNeeded: true)
-                async let memories: Void = sync?.refreshMemories() ?? ()
-                await chat; await memories
+                Task { [weak self, weak store, weak sync] in
+                    guard let self, self.sceneGeneration == scene, !Task.isCancelled else { return }
+                    async let chat: Void = store?.retryConnection(ifNeeded: true) ?? ()
+                    async let memories: Void = sync?.refreshMemories() ?? ()
+                    _ = await (chat, memories)
+                }
                 guard self.sceneGeneration == scene, self.recoveryID == owner, !Task.isCancelled else { return }
             } catch {
                 guard self.sceneGeneration == scene, self.recoveryID == owner, self.store === store,
@@ -346,6 +368,7 @@ final class PhoneRemoteAgent {
         connectionConfirmation &+= 1
         autoReconnectTask?.cancel(); autoReconnectTask = nil
         autoReconnectAttempt = 0
+        recovering = false
         failure = nil
         guard !ancillaryStarted else { return }
         ancillaryStarted = true
@@ -355,6 +378,77 @@ final class PhoneRemoteAgent {
         lifeIllustrations.startPolling()
         contextDelivery.request()
         onConnectionConfirmed?()
+        // Silently pre-warm the compact voiceprint roster and pull any Mac-ready summaries in the background
+        // so opening "人物与声纹" or speaker labeling renders instantly with zero blank spinner.
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.refreshVoiceprintProfiles(compact: true, timeout: 15)
+            await self.context?.recordingSummaries?.resolveReadySummaries(timeout: 12)
+        }
+    }
+
+    func resolveReadySummariesSoon() {
+        Task { [weak self] in
+            await self?.context?.recordingSummaries?.resolveReadySummaries(timeout: 12)
+        }
+    }
+
+    @discardableResult
+    func refreshVoiceprintProfiles(compact: Bool = true, timeout: TimeInterval = 15) async throws -> [VoiceprintProfile] {
+        guard let client = speechDataClient else { return cachedVoiceprintProfiles }
+        if let existing = voiceprintRefreshTask {
+            return try await existing.value
+        }
+        let task = Task<[VoiceprintProfile], Error> {
+            try await client.voiceprintProfiles(compact: compact, timeout: timeout)
+        }
+        voiceprintRefreshTask = task
+        defer { voiceprintRefreshTask = nil }
+        let fresh = try await task.value
+        storeVoiceprintProfilesCache(fresh)
+        return fresh
+    }
+
+    func upsertCachedVoiceprintProfile(_ profile: VoiceprintProfile) {
+        var updated = cachedVoiceprintProfiles
+        if let idx = updated.firstIndex(where: { $0.id == profile.id }) {
+            updated[idx] = profile
+        } else {
+            updated.append(profile)
+        }
+        storeVoiceprintProfilesCache(updated)
+    }
+
+    func applyOptimisticVoiceprintProfile(name: String, isOwner: Bool) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isOwner {
+            guard !cachedVoiceprintProfiles.contains(where: \.isOwner) else { return }
+        } else if cachedVoiceprintProfiles.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return
+        }
+        let placeholder = VoiceprintProfile(
+            id: "optimistic-\(UUID().uuidString.lowercased())",
+            name: trimmed,
+            isOwner: isOwner
+        )
+        var updated = cachedVoiceprintProfiles
+        if isOwner { updated.insert(placeholder, at: 0) } else { updated.append(placeholder) }
+        storeVoiceprintProfilesCache(updated)
+    }
+
+    func removeCachedVoiceprintProfile(id: String) {
+        var updated = cachedVoiceprintProfiles
+        updated.removeAll { $0.id == id }
+        storeVoiceprintProfilesCache(updated)
+    }
+
+    private func storeVoiceprintProfilesCache(_ profiles: [VoiceprintProfile]) {
+        cachedVoiceprintProfiles = profiles
+        hasLoadedVoiceprintProfiles = true
+        if let encoded = try? JSONEncoder().encode(profiles) {
+            try? encoded.write(to: voiceprintCacheFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     private func hasBackgroundBudget(minimumSeconds: TimeInterval) -> Bool {

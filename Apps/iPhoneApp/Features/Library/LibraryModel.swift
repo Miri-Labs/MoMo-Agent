@@ -9,6 +9,7 @@ struct PendingSpeakerOverride: Equatable {
     let baseVersion: Int64
     let spanIDs: Set<UUID>
     let clusterID: UUID?
+    let previousSpeaker: String?
     let speaker: String?
     let attribution: SpeakerAttribution?
 }
@@ -296,6 +297,12 @@ final class LibraryModel {
                 }
                 return (override.speaker, clusterAttribution)
             }
+            if defaultAttribution?.clusterID == nil,
+               let previousSpeaker = override.previousSpeaker,
+               !previousSpeaker.isEmpty,
+               defaultSpeaker == previousSpeaker {
+                return (override.speaker, override.attribution)
+            }
         }
         return (defaultSpeaker, defaultAttribution)
     }
@@ -377,6 +384,7 @@ final class LibraryModel {
                     baseVersion: maxBaseVersion,
                     spanIDs: spanSet,
                     clusterID: scope == .cluster ? clusterID : nil,
+                    previousSpeaker: nil,
                     speaker: optimisticSpeaker,
                     attribution: optimisticAttribution
                 )
@@ -465,6 +473,59 @@ final class LibraryModel {
                 self.pendingSpeakerOverrides.removeAll { $0.editID == editID }
                 self.speakerFeedbackFailure = error.localizedDescription
                 await self.refresh()
+            }
+        }
+    }
+
+    /// Applies an instant optimistic speaker update in memory and executes the Mac voiceprint RPC +
+    /// targeted single-source incremental sync asynchronously off the sheet's lifetime.
+    func enqueueMacSpeakerMutation(
+        sources: [SourceReference],
+        previousSpeaker: String?,
+        optimisticSpeaker: String?,
+        optimisticAttribution: SpeakerAttribution?,
+        scope: SpeakerFeedbackScope,
+        clusterID: UUID?,
+        operation: @escaping @MainActor () async throws -> Void,
+        onSynced: (@MainActor () async -> Void)? = nil
+    ) {
+        let editID = UUID()
+        inFlightSpeakerFeedbackCount += 1
+        if let first = sources.first {
+            let maxBaseVersion = sources.filter { $0.sessionID == first.sessionID }.map(\.transcriptVersion).max() ?? first.transcriptVersion
+            let spanSet = Set(sources.filter { $0.sessionID == first.sessionID }.map(\.spanID))
+            let matchPrevious: String? = (scope == .cluster && previousSpeaker != String(localized: "说话人")) ? previousSpeaker : nil
+            pendingSpeakerOverrides.append(
+                PendingSpeakerOverride(
+                    editID: editID,
+                    sessionID: first.sessionID,
+                    generation: first.generation,
+                    baseVersion: maxBaseVersion,
+                    spanIDs: spanSet,
+                    clusterID: scope == .cluster ? clusterID : nil,
+                    previousSpeaker: matchPrevious,
+                    speaker: optimisticSpeaker,
+                    attribution: optimisticAttribution
+                )
+            )
+        }
+        let previous = speakerFeedbackChain
+        speakerFeedbackChain = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                self.inFlightSpeakerFeedbackCount = max(0, self.inFlightSpeakerFeedbackCount - 1)
+            }
+            do {
+                try await operation()
+                self.speakerFeedbackFailure = nil
+                await onSynced?()
+                self.pendingSpeakerOverrides.removeAll { $0.editID == editID }
+            } catch is CancellationError {
+                self.pendingSpeakerOverrides.removeAll { $0.editID == editID }
+            } catch {
+                self.pendingSpeakerOverrides.removeAll { $0.editID == editID }
+                self.speakerFeedbackFailure = error.localizedDescription
             }
         }
     }

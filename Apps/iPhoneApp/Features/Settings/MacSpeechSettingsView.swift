@@ -7,11 +7,21 @@ struct MacSpeechSettingsView: View {
     var uploader: AudioUploadCoordinator?
 
     @State private var status: MacTranscriptionStatus?
-    @State private var settings = MacSpeechSettings()
-    @State private var hotwordsText = ""
+    @State private var settings: MacSpeechSettings
+    @State private var hotwordsText: String
     @State private var showAdvanced = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var error: String?
+
+    init(remoteAgent: PhoneRemoteAgent, uploader: AudioUploadCoordinator? = nil) {
+        self.remoteAgent = remoteAgent
+        self.uploader = uploader
+        let cached = uploader?.macStatus
+        _status = State(initialValue: cached)
+        _settings = State(initialValue: cached?.settings ?? MacSpeechSettings())
+        _hotwordsText = State(initialValue: cached?.settings.customHotwords.joined(separator: ", ") ?? "")
+        _loaded = State(initialValue: cached != nil)
+    }
 
     var body: some View {
         Form {

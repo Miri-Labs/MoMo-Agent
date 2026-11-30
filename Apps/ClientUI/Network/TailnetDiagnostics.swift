@@ -187,6 +187,12 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/sources": return "sources"
         case "/context/v1/source": return "source-text"
         case "/context/v1/memories": return "memories"
+        case "/context/v1/summaries": return "summaries"
+        case "/context/v1/summaries/resolve": return "summaries-resolve"
+        case "/context/v1/voiceprints/profiles": return "voiceprints-profiles"
+        case "/context/v1/voiceprints/bind-transcript": return "voiceprints-bind"
+        case "/context/v1/voiceprints/reject": return "voiceprints-reject"
+        case "/context/v1/voiceprints/rematch": return "voiceprints-rematch"
         default:
             if path.hasPrefix("/desktop/") {
                 return ["frame", "frames", "status"].contains(url?.lastPathComponent ?? "") ? "desktop-" + (url?.lastPathComponent ?? "") : "desktop-control"

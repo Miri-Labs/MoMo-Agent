@@ -1401,7 +1401,7 @@ struct DesktopSourceReader: View {
 
     private var recordedAt: Double? { window?.recordedAt ?? source.recordedAt }
     private var endAt: Double? { window?.endAt ?? recordedAt }
-    private var summary: String? { window?.summary ?? source.summary }
+    private var summary: String? { window != nil ? window?.summary : source.summary }
     private var startOffset: Int { window?.offset ?? 0 }
     private var endOffset: Int { window?.end ?? source.totalCharacters }
     private var documentID: String { "\(source.id)|\(window?.id ?? "full")" }
@@ -2123,7 +2123,17 @@ private enum MacSourceTranscriptComposer {
                     spanRanges[span.id] = NSRange(location: spanStart, length: result.length - spanStart)
                     continue
                 }
-                result.append(NSAttributedString(string: (span.text ?? "") + "\n", attributes: bodyAttrs))
+                let rawSpanText = span.text ?? ""
+                let displayedSpanText: String = {
+                    guard hasSpeaker else { return rawSpanText }
+                    let bracketPrefix = "[\(trimmedSpeaker)]"
+                    if rawSpanText.hasPrefix(bracketPrefix) {
+                        let rest = rawSpanText.dropFirst(bracketPrefix.count).drop(while: { $0 == " " || $0 == "\t" })
+                        if !rest.isEmpty { return String(rest) }
+                    }
+                    return rawSpanText
+                }()
+                result.append(NSAttributedString(string: displayedSpanText + "\n", attributes: bodyAttrs))
                 spanRanges[span.id] = NSRange(location: spanStart, length: result.length - spanStart)
             }
         } else if !fallbackText.isEmpty {
@@ -2344,18 +2354,32 @@ private final class MacSourceDocumentTextView: NSTextView {
            abs(cachedSummaryOrigin.y - origin.y) < 0.5 {
             return cached
         }
+        // Force full glyph & line-fragment layout across the entire summary card range before
+        // measuring, because `boundingRect(forGlyphRange:in:)` can truncate wrapped multi-paragraph
+        // bullet lists when non-contiguous layout hasn't laid out the trailing lines yet.
+        lm.ensureLayout(forCharacterRange: cardRange)
         let glyphRange = lm.glyphRange(forCharacterRange: cardRange, actualCharacterRange: nil)
-        let rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-        guard rect.height > 4 else { return nil }
+        guard glyphRange.length > 0 else { return nil }
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        lm.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, usedRect, _, fragGlyphRange, _ in
+            guard fragGlyphRange.length > 0 else { return }
+            let effectiveRect = usedRect.height > 0 ? usedRect : lineRect
+            minY = min(minY, effectiveRect.minY)
+            maxY = max(maxY, max(effectiveRect.maxY, lineRect.maxY))
+        }
+        guard minY < maxY, (maxY - minY) > 4 else { return nil }
         let bgRect = NSRect(
             x: origin.x,
-            y: origin.y + rect.minY - 18,
+            y: origin.y + minY - 18,
             width: cw,
-            height: rect.height + 36
+            height: (maxY - minY) + 32
         )
-        cachedSummaryCardRect = bgRect
-        cachedSummaryWidth = cw
-        cachedSummaryOrigin = origin
+        if cw > 20, lm.firstUnlaidCharacterIndex() >= NSMaxRange(cardRange) {
+            cachedSummaryCardRect = bgRect
+            cachedSummaryWidth = cw
+            cachedSummaryOrigin = origin
+        }
         return bgRect
     }
 
@@ -2671,6 +2695,7 @@ private struct MacSourceTranscriptReader: NSViewRepresentable {
                 textView.setSelectedRange(NSRange(location: 0, length: 0))
             }
             textView.textStorage?.setAttributedString(composed.attributedString)
+            textView.summaryCardRange = composed.summaryCardRange
             textView.needsDisplay = true
             if documentChanged {
                 scrollView.contentView.scroll(to: .zero)

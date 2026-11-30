@@ -99,6 +99,7 @@ final class PhoneRuntime {
             guard let self else { return }
             if !self.libraryPresentationDeferred {
                 await self.refresh(reconcileFiles: false)
+                self.remoteAgent.resolveReadySummariesSoon()
             }
         }
         remoteAgent.hasPendingAudioUpload = { [weak uploader] in
@@ -354,13 +355,15 @@ final class PhoneRuntime {
     }
 
     func didMutateSpeakers() async {
-        await uploader.syncRemoteTranscriptsFromMac(force: true)
+        // Mac's VoiceprintStore increments `revision` & `updated` on every modified source;
+        // normal incremental sync fetches only changed recordings without wiping historical cache.
+        await uploader.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
         await library.refresh()
         remoteAgent.sourcesChanged()
     }
 
     func didCommitTargetedSpeakerFeedback() async {
-        await uploader.syncRemoteTranscriptsFromMac(force: true)
+        await uploader.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
         await library.refresh()
         remoteAgent.sourcesChanged()
     }
