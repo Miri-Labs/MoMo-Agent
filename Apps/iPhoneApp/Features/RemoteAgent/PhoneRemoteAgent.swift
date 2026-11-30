@@ -44,6 +44,7 @@ final class PhoneRemoteAgent {
     var speechDataClient: AgentClient? { speechStatus?.client }
     private(set) var desktopClientID = UUID()
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
+    @ObservationIgnored var onMessageDeliveryActivity: (@MainActor (Bool) -> Void)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
@@ -602,6 +603,13 @@ final class PhoneRemoteAgent {
         telemetry?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
         health?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
         sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        lifeIllustrations.setChatDeliveryActive(false)
+        onMessageDeliveryActivity?(false)
+        tasks.onMessageDeliveryActivity = { [weak self, weak tasks] active in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.lifeIllustrations.setChatDeliveryActive(active)
+            self.onMessageDeliveryActivity?(active)
+        }
         tasks.prepareSubmission = { task in
             try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? [])
         }

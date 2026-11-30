@@ -363,42 +363,24 @@ struct RecordingDetailView: View {
                     else { await library.refresh() }
                 }
                 Spacer(minLength: 0)
-                if locations[span.id]?.audioAvailable == true {
-                    Button {
-                        playbackSpanID = span.id
-                        playbackRequestFailure = nil
-                        Task {
-                            do {
-                                try await playback.toggle(.readingTurn(span))
-                            } catch is CancellationError {
-                                // A newer playback request owns the player.
-                            } catch {
-                                playbackRequestFailure = await AudioPlaybackFailure.message(for: error, source: span.source, archive: library.archive)
-                                await library.refresh()
-                            }
-                        }
-                    } label: {
-                        Image(systemName: playback.activeTarget == .readingTurn(span) && playback.playbackState == .playing ? "pause" : "play")
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(playback.activeTarget == .readingTurn(span) && playback.playbackState == .playing ? String(localized: "暂停回听") : String(localized: "回听"))
-                    .accessibilityIdentifier("transcript.play.\(span.id)")
-                    .disabled(deleting)
-                } else if locations[span.id] != nil {
-                    Text("原音不可用").phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                }
             }
-            Text(span.text).phoneText(.transcript).textSelection(.enabled)
-                .accessibilityIdentifier("transcript.text.\(span.id)")
-            if playbackSpanID == span.id, let error = playbackRequestFailure ?? playback.failure {
-                Text(error).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                    .accessibilityIdentifier("transcript.playback.failure")
+            ForEach(span.paragraphs) { sentence in
+                TranscriptClipRow(paragraph: sentence, playback: playback) { error in
+                    playbackSpanID = sentence.id
+                    playbackRequestFailure = await AudioPlaybackFailure.message(for: error, source: sentence.source, archive: library.archive)
+                }
+                .disabled(deleting)
+                if playbackSpanID == sentence.id, let error = playbackRequestFailure, playback.playbackState == .failed {
+                    Text(error).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                        .accessibilityIdentifier("transcript.playback.failure")
+                }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var recordingAudioUnavailable: String? {
         if fileIssue != nil { return String(localized: "资料文件需要处理，修复后可回听原音。") }
+        if locations.values.contains(where: \.audioAvailable) { return nil }
         switch recording?.audioState {
         case .expired: return String(localized: "原音已按保留设置清理，转录文字仍可阅读。")
         case .expiryPending: return String(localized: "原音正在清理，转录文字仍可阅读。")
@@ -585,4 +567,35 @@ private nonisolated struct TranscriptLoadIdentity: Hashable, Sendable {
 private nonisolated struct RecordingReadingLayout: Equatable, Sendable {
     let loadIdentity: TranscriptLoadIdentity
     let identity: UUID
+}
+
+/// Speaker editing stays scoped to a turn. Each playback control owns one timestamped span.
+struct TranscriptClipRow: View {
+    let paragraph: TimelineParagraph
+    let playback: AudioPlaybackController
+    let onError: @MainActor (Error) async -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            TranscriptParagraphText(text: paragraph.text, accessibilityID: "transcript.text.\(paragraph.id)")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if paragraph.audioAvailable {
+                let active = playback.activeTarget == .transcript(paragraph.source)
+                let playing = active && playback.playbackState == .playing
+                PlaybackToggleButton(playing: playing, loading: active && playback.playbackState == .loading,
+                    label: playing ? String(localized: "暂停回听这段文字")
+                        : active && playback.playbackState == .paused ? String(localized: "继续回听这段文字") : String(localized: "回听这段文字"),
+                    size: 28, identifier: "transcript.play.\(paragraph.id)") {
+                    Task {
+                        do { try await playback.toggle(paragraph.source) }
+                        catch is CancellationError { }
+                        catch { await onError(error) }
+                    }
+                }
+            } else {
+                Image(systemName: "speaker.slash").foregroundStyle(MoMoPalette.muted)
+                    .accessibilityLabel(Text("原音不可用"))
+            }
+        }
+    }
 }

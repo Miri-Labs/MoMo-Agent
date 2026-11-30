@@ -37,6 +37,7 @@ final class AudioPlaybackController {
     private nonisolated static let remoteCacheMaxBytes: Int64 = 64 * 1024 * 1024
     @ObservationIgnored private var timeline: PlaybackTimeline?
     @ObservationIgnored private var activePart: AudioPlaybackPart?
+    @ObservationIgnored private var remoteLoading: (id: UUID, part: ArchivedPlaybackPart, task: Task<AudioPlaybackPart, Error>)?
     @ObservationIgnored private var activeIndex: Int?
     @ObservationIgnored private var sessionAttempt: UInt64?
     @ObservationIgnored private var playbackTask: Task<Void, Never>?
@@ -473,37 +474,66 @@ final class AudioPlaybackController {
 
     private func acquireRemoteMacPlaybackPart(_ part: ArchivedPlaybackPart, in member: ArchivedPlaybackTimeline) async throws -> AudioPlaybackPart {
         try await archive.validatePlaybackTimeline(member)
-        let chunkID = part.manifest.chunkID
-        let cacheDir = remoteCacheDirectory
-        let existingURL = Self.existingCachedRemoteAudioURL(chunkID: chunkID, in: cacheDir)
-        let cachedURL: URL
-        if let existingURL {
-            cachedURL = existingURL
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: existingURL.path)
-        } else {
-            guard let client = remoteClientProvider() else {
-                throw PlaybackError.macAudioUnavailable
-            }
-            let data: Data
-            do {
-                data = try await client.fetchAudioChunkStream(chunkID: chunkID.uuidString.lowercased(), timeout: 30)
-            } catch {
-                if error is CancellationError { throw error }
-                throw PlaybackError.macAudioUnavailable
-            }
-            guard !data.isEmpty else { throw PlaybackError.macAudioUnavailable }
-            cachedURL = try await Task.detached(priority: .userInitiated) {
-                try Self.persistRemoteAudioCache(data: data, chunkID: chunkID, in: cacheDir)
-            }.value
-            try await archive.validatePlaybackTimeline(member)
-        }
-        return try await Task.detached(priority: .userInitiated) {
-            try Self.buildRemotePlaybackPart(for: part, fileURL: cachedURL)
-        }.value
+        let load = loadRemotePart(part)
+        defer { if remoteLoading?.id == load.id { remoteLoading = nil } }
+        let result = try await load.task.value
+        try await archive.validatePlaybackTimeline(member)
+        return result
     }
 
-    private nonisolated static func existingCachedRemoteAudioURL(chunkID: UUID, in directory: URL) -> URL? {
-        let base = chunkID.uuidString.lowercased()
+    private func loadRemotePart(_ part: ArchivedPlaybackPart) -> (id: UUID, task: Task<AudioPlaybackPart, Error>) {
+        if let load = remoteLoading, load.part == part { return (load.id, load.task) }
+        remoteLoading?.task.cancel()
+        let cache = remoteCacheDirectory
+        let client = remoteClientProvider()
+        let id = UUID()
+        let task = Task.detached(priority: .userInitiated) {
+            do { return try await Self.fetchRemotePart(part, client: client, directory: cache) }
+            catch {
+                if Task.isCancelled || AgentTransportFailure.isCancelled(error) { throw CancellationError() }
+                throw PlaybackError.macAudioUnavailable
+            }
+        }
+        remoteLoading = (id, part, task)
+        return (id, task)
+    }
+
+    private nonisolated static func fetchRemotePart(_ part: ArchivedPlaybackPart, client: AgentClient?, directory: URL) async throws -> AudioPlaybackPart {
+        let manifest = part.manifest
+        let base = manifest.chunkID.uuidString.lowercased()
+        func cached(_ key: String) -> URL? {
+            guard let url = existingCachedRemoteAudioURL(key: key, in: directory) else { return nil }
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+            return url
+        }
+        if let file = cached(base) { return try buildRemotePlaybackPart(for: part, fileURL: file) }
+        if part.frames != manifest.frames, manifest.representation == .full, manifest.primingFrames == 0, manifest.paddingFrames == 0,
+           Double(part.frames.count) / manifest.timebaseHz <= 8,
+           Double(part.frames.end - manifest.frames.start) / manifest.timebaseHz <= 86_400 {
+            let key = "\(base)-\(part.frames.start)-\(part.frames.count)"
+            if let file = cached(key) { return try buildRemotePlaybackPart(for: part, fileURL: file, clip: true) }
+            guard let client else { throw PlaybackError.macAudioUnavailable }
+            func microseconds(_ frame: Int64) -> Int64 {
+                Int64((Double(frame - manifest.frames.start) / manifest.timebaseHz * 1_000_000).rounded())
+            }
+            do {
+                let data = try await client.fetchAudioClip(chunkID: manifest.chunkID,
+                    startMicroseconds: microseconds(part.frames.start), endMicroseconds: microseconds(part.frames.end))
+                try Task.checkCancellation()
+                let file = try persistRemoteAudioCache(data: data, key: key, in: directory)
+                return try buildRemotePlaybackPart(for: part, fileURL: file, clip: true)
+            } catch AgentClientError.http(404, _, _, _) {
+                // Paired Macs predating clip support can still supply the complete original.
+            }
+        }
+        guard let client else { throw PlaybackError.macAudioUnavailable }
+        let data = try await client.fetchAudioChunkStream(chunkID: base, timeout: 30)
+        try Task.checkCancellation()
+        let file = try persistRemoteAudioCache(data: data, key: base, in: directory)
+        return try buildRemotePlaybackPart(for: part, fileURL: file)
+    }
+
+    private nonisolated static func existingCachedRemoteAudioURL(key base: String, in directory: URL) -> URL? {
         for ext in ["m4a", "wav"] {
             let candidate = directory.appendingPathComponent("\(base).\(ext)")
             if FileManager.default.fileExists(atPath: candidate.path) {
@@ -513,7 +543,7 @@ final class AudioPlaybackController {
         return nil
     }
 
-    private nonisolated static func persistRemoteAudioCache(data: Data, chunkID: UUID, in directory: URL) throws -> URL {
+    private nonisolated static func persistRemoteAudioCache(data: Data, key: String, in directory: URL) throws -> URL {
         let fm = FileManager.default
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protection)
@@ -523,7 +553,7 @@ final class AudioPlaybackController {
         try? dirURL.setResourceValues(values)
 
         let ext = data.prefix(4) == Data("RIFF".utf8) ? "wav" : "m4a"
-        let finalURL = directory.appendingPathComponent("\(chunkID.uuidString.lowercased()).\(ext)")
+        let finalURL = directory.appendingPathComponent("\(key).\(ext)")
         try data.write(to: finalURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         // Validate container readability before returning so corrupt responses never pollute cache.
         do {
@@ -560,12 +590,12 @@ final class AudioPlaybackController {
         }
     }
 
-    private nonisolated static func buildRemotePlaybackPart(for part: ArchivedPlaybackPart, fileURL: URL) throws -> AudioPlaybackPart {
+    private nonisolated static func buildRemotePlaybackPart(for part: ArchivedPlaybackPart, fileURL: URL, clip: Bool = false) throws -> AudioPlaybackPart {
         let file = try AVAudioFile(forReading: fileURL, commonFormat: .pcmFormatFloat32, interleaved: false)
         let orig = part.manifest
         let adaptedManifest: ChunkManifest
         let adaptedFrames: FrameRange
-        if file.processingFormat.sampleRate == orig.sampleRate,
+        if !clip, file.processingFormat.sampleRate == orig.sampleRate,
            Int(file.processingFormat.channelCount) == orig.channels,
            file.length == orig.decodedFrameCount {
             adaptedManifest = orig
@@ -575,7 +605,7 @@ final class AudioPlaybackController {
             let ch = max(1, min(2, Int(file.processingFormat.channelCount)))
             let len = max(1, file.length)
             let scaledCount = max(1, Int64((Double(len) / max(1.0, sr) * orig.timebaseHz).rounded()))
-            let newRange = try FrameRange(start: orig.frames.start, count: scaledCount)
+            let newRange = try FrameRange(start: clip ? part.frames.start : orig.frames.start, count: scaledCount)
             let clippedStart = min(max(part.frames.start, newRange.start), max(newRange.start, newRange.end - 1))
             let clippedEnd = max(clippedStart + 1, min(part.frames.end, newRange.end))
             adaptedFrames = try FrameRange(start: clippedStart, count: clippedEnd - clippedStart)
@@ -637,6 +667,10 @@ final class AudioPlaybackController {
         snapshot?.position = segment.start + progress.currentTime
         snapshot?.state = .playing
         failure = nil
+        if let next = initialTimeline.segments.dropFirst(index + 1).first(where: { $0.part.audioAvailable }),
+           next.part.remoteMacAvailable {
+            _ = loadRemotePart(next.part)
+        }
         playbackTask = Task { [weak self] in await self?.observe(attempt: attempt) }
         validationTask = Task { [weak self] in await self?.observeIdentity(attempt: attempt) }
     }
@@ -775,7 +809,11 @@ final class AudioPlaybackController {
     /// Detach resources before suspension, but retain the cleanup until its lease is released.
     /// A concurrent stop/play must join cleanup already started by the observation task.
     private func clearNative(cancelObservation: Bool = true) async {
-        if cancelObservation { playbackTask?.cancel() }
+        if cancelObservation {
+            playbackTask?.cancel()
+            remoteLoading?.task.cancel()
+            remoteLoading = nil
+        }
         playbackTask = nil
         validationTask?.cancel()
         validationTask = nil

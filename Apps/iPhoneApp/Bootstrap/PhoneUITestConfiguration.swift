@@ -93,8 +93,14 @@ struct PhoneUITestConfiguration {
         let marker = rootURL.appendingPathComponent("timeline-fixture-staged")
         guard !FileManager.default.fileExists(atPath: marker.path) else { return }
         guard let audioURL = Bundle.main.url(forResource: "zh", withExtension: "wav", subdirectory: "TestFixtures") else { throw FixtureError.missingAudio }
-        let audio = try AVAudioFile(forReading: audioURL)
-        let bytes = try Data(contentsOf: audioURL)
+        // Give accessibility taps, scrolling and drag synthesis time to observe a running native clock.
+        var timelineAudio = audioURL
+        if playerInteractionFixture {
+            timelineAudio = rootURL.appendingPathComponent("player-fixture.wav")
+            try writePCMFixture(matching: audioURL, to: timelineAudio)
+        }
+        let audio = try AVAudioFile(forReading: timelineAudio)
+        let bytes = try Data(contentsOf: timelineAudio)
         let offset = TimeZone.current.secondsFromGMT()
         let now = Date().timeIntervalSince1970
         // Keep all synthetic windows in the selected recording day, including runs between midnight and dayStartHour.
@@ -270,7 +276,8 @@ struct PhoneUITestConfiguration {
 
     private func writePCMFixture(matching source: URL, to destination: URL) throws {
         let reference = try AVAudioFile(forReading: source, commonFormat: .pcmFormatFloat32, interleaved: false)
-        let frames = reference.length + (padSpeechForPlayback ? 90 * 16_000 : 0)
+        let padded = padSpeechForPlayback || playerInteractionFixture
+        let frames = reference.length + (padded ? 90 * 16_000 : 0)
         guard reference.length > 0, reference.length <= 20 * 16_000,
               let buffer = AVAudioPCMBuffer(pcmFormat: reference.processingFormat, frameCapacity: AVAudioFrameCount(frames)),
               let samples = buffer.floatChannelData else { throw FixtureError.invalidAudio }
@@ -278,7 +285,7 @@ struct PhoneUITestConfiguration {
         for channel in 0..<Int(buffer.format.channelCount) {
             samples[channel].update(repeating: 0, count: Int(buffer.frameLength))
         }
-        if padSpeechForPlayback {
+        if padded {
             try reference.read(into: buffer, frameCount: AVAudioFrameCount(reference.length))
             buffer.frameLength = buffer.frameCapacity
         }

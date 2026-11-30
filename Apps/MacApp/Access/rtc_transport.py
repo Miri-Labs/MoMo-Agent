@@ -81,7 +81,7 @@ def permitted_route(method, path):
         suffix = target.removeprefix('/v1/audio/')
         if method == 'POST' and suffix in ('chunks', 'chunks/batch', 'chunks/batch-status'):
             return target + ('?' + parts.query if parts.query else ''), True, False
-        if method == 'GET' and suffix in ('chunks', 'stream'):
+        if method == 'GET' and suffix in ('chunks', 'stream', 'clip'):
             return target + ('?' + parts.query if parts.query else ''), True, False
         return None
     if context and target.startswith('/v1/transcription/'):

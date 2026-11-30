@@ -1,5 +1,6 @@
 import Foundation
 import MoMoArchive
+import MoMoContracts
 
 enum AudioPlaybackTarget: Equatable, Sendable {
     case recording(UUID, Int64)
@@ -86,6 +87,30 @@ struct PlaybackTimeline: Sendable {
         let end: Double
         var archiveIndex = 0
     }
+    /// Each remote interval can start playing before the remaining original is transferred.
+    private static func playbackSegments(_ segments: [Segment]) -> [Segment] {
+        segments.flatMap { segment -> [Segment] in
+            let part = segment.part
+            let rate = part.manifest.timebaseHz
+            guard part.remoteMacAvailable, part.manifest.representation == .full,
+                  part.manifest.primingFrames == 0, part.manifest.paddingFrames == 0, (1...192_000).contains(rate),
+                  Double(part.frames.count) / rate <= 86_400 else { return [segment] }
+            let step = Int64((rate * 8).rounded(.down))
+            guard part.frames.count > step else { return [segment] }
+            var slices: [Segment] = []
+            var start = part.frames.start
+            while start < part.frames.end {
+                guard let frames = try? FrameRange(start: start, count: min(step, part.frames.end - start)) else { return [segment] }
+                let slice = ArchivedPlaybackPart(manifest: part.manifest, manifestSHA256: part.manifestSHA256,
+                    frames: frames, audioAvailable: true, remoteMacAvailable: true)
+                slices.append(Segment(part: slice, start: segment.start + Double(start - part.frames.start) / rate,
+                    end: frames.end == part.frames.end ? segment.end : segment.start + Double(frames.end - part.frames.start) / rate,
+                    archiveIndex: segment.archiveIndex))
+                start = frames.end
+            }
+            return slices
+        }
+    }
     let archives: [ArchivedPlaybackTimeline]
     var archive: ArchivedPlaybackTimeline { archives[0] }
     let segments: [Segment]
@@ -112,7 +137,7 @@ struct PlaybackTimeline: Sendable {
             result.append(Segment(part: part, start: start, end: end))
             cursor = max(cursor, end)
         }
-        segments = result
+        segments = Self.playbackSegments(result)
         duration = cursor > 0 && cursor.isFinite ? cursor : nil
         if let first = archive.parts.first {
             recordedAt = first.manifest.wallClockAnchor.addingTimeInterval(Double(first.frames.start) / first.manifest.timebaseHz)
@@ -147,7 +172,7 @@ struct PlaybackTimeline: Sendable {
             cursor = base + Double(source.frames.count) / source.timebaseHz
             if cursor > through { missing.append(through...cursor) }
         }
-        segments = result
+        segments = Self.playbackSegments(result)
         gaps = missing
         duration = cursor > 0 && cursor.isFinite ? cursor : nil
         recordedAt = windows.first?.windowSource?.recordedAt

@@ -160,7 +160,21 @@ def natural_projection(item, evidence):
                 timezone_offset=int(local.utcoffset().total_seconds()), date_evidence='saved_window'))
             cursor = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), zone).timestamp()
     anchors.sort(key=lambda value: (value['recorded_at'], value['day'], value.get('span_id') or ''))
-    days = list(dict.fromkeys(anchor['day'] for anchor in anchors))
+    # Clients navigate to the first source on each date. Keep its original
+    # sentence start as well when that sentence continues across midnight.
+    first_by_day = {}
+    first_by_span = {}
+    for index, anchor in enumerate(anchors):
+        first_by_day.setdefault(anchor['day'], index)
+        if anchor.get('span_id'):
+            first_by_span.setdefault((anchor.get('source_id'), anchor['span_id']), index)
+    selected = set(first_by_day.values())
+    for index in first_by_day.values():
+        anchor = anchors[index]
+        if anchor.get('span_id'):
+            selected.add(first_by_span[(anchor.get('source_id'), anchor['span_id'])])
+    days = list(first_by_day)
+    anchors = [anchors[index] for index in sorted(selected)]
     # Keep unresolvable legacy metadata instead of assigning a guessed date.
     return dict(item, legacy_logical_day=item['logical_day'],
         logical_day=days[0] if days else item['logical_day'], source_days=days or [item['logical_day']],

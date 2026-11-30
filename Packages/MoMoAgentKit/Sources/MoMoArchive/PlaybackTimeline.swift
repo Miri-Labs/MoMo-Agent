@@ -139,7 +139,7 @@ extension ArchiveStore {
             try validatePlaybackIdentity(sessionID: source.sessionID, generation: source.generation, source: nil)
             // A short timeline selection must not decode every manifest in a day-long recording.
             let rows = try database.rows("""
-                SELECT c.manifest,c.manifest_hash,c.retention,c.relative_path,COALESCE(u.upload_state,'')
+                SELECT c.manifest,c.manifest_hash,c.retention,c.relative_path,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>'')
                 FROM chunks c
                 LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
                 WHERE c.session_id=? AND c.epoch_id=?
@@ -181,7 +181,7 @@ extension ArchiveStore {
         if let ranges {
             rows = try Set(ranges.map(\.chunkID)).flatMap { id in
                 try database.rows("""
-                    SELECT c.manifest,c.manifest_hash,c.retention,c.relative_path,COALESCE(u.upload_state,'')
+                    SELECT c.manifest,c.manifest_hash,c.retention,c.relative_path,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>'')
                     FROM chunks c
                     LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
                     WHERE c.id=? AND c.session_id=?
@@ -189,7 +189,7 @@ extension ArchiveStore {
             }
         } else {
           rows = try database.rows("""
-            SELECT c.manifest,c.manifest_hash,c.retention,c.relative_path,COALESCE(u.upload_state,'') FROM chunks c
+            SELECT c.manifest,c.manifest_hash,c.retention,c.relative_path,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>'') FROM chunks c
             JOIN epochs e ON e.id=c.epoch_id
             LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
             WHERE c.session_id=?
@@ -218,7 +218,7 @@ extension ArchiveStore {
             let relativePath = try row.requireString(3)
             let localAvailable = row.string(2) == "present"
                 && files.fileExists(atPath: rootURL.appendingPathComponent(relativePath).path)
-            let remoteAvailable = !localAvailable && row.string(4) == "uploaded"
+            let remoteAvailable = !localAvailable && row.integer(4) == 1
             return ArchivedPlaybackPart(manifest: envelope.manifest, manifestSHA256: envelope.manifestSHA256,
                                         frames: envelope.manifest.frames, audioAvailable: localAvailable || remoteAvailable,
                                         remoteMacAvailable: remoteAvailable)

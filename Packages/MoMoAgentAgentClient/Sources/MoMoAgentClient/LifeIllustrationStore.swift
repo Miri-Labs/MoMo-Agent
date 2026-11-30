@@ -23,6 +23,7 @@ public final class LifeIllustrationStore {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var refreshedAt = Date.distantPast
+    @ObservationIgnored private var chatDeliveryActive = false
     @ObservationIgnored private var mutating = false
     @ObservationIgnored private var synchronizationFailure: Error?
 
@@ -94,11 +95,16 @@ public final class LifeIllustrationStore {
         polling?.cancel(); polling = nil
     }
 
+    public func setChatDeliveryActive(_ active: Bool) {
+        chatDeliveryActive = active
+        if active { cancelSynchronization() }
+    }
+
     public func cancelSynchronization() { refreshTask?.cancel() }
 
     /// Background owners need a confirmed disk commit, rather than a UI refresh that reports errors in state.
     public func synchronize() async throws {
-        guard !mutating, isConfigured else { throw LifeIllustrationError.unavailable }
+        guard !mutating, !chatDeliveryActive, isConfigured else { throw LifeIllustrationError.unavailable }
         let owner = revision
         await refresh()
         try checkCurrent(owner)
@@ -121,11 +127,11 @@ public final class LifeIllustrationStore {
     public func refresh(minimumInterval: TimeInterval = 0) async {
         if let hydrateTask { await hydrateTask.value }
         if let existingTask = refreshTask {
-            let waitStartedAt = Date()
             await existingTask.value
-            if !existingTask.isCancelled, error == nil, hasLoadedSettings, refreshedAt >= waitStartedAt { return }
+            return
         }
-        guard !mutating, let client, let cache, Date().timeIntervalSince(refreshedAt) >= minimumInterval else { return }
+        guard !mutating, !chatDeliveryActive, let client, let cache,
+              Date().timeIntervalSince(refreshedAt) >= minimumInterval else { return }
         let revision = revision
         isRefreshing = true
         synchronizationFailure = nil
@@ -149,11 +155,19 @@ public final class LifeIllustrationStore {
                     publish(snapshot)
                 }
                 var cursor = snapshot.cursor
+                var pageSize = 100
                 var seen = Set<String>()
                 var latest: [String: LifeIllustrationChange] = [:]
                 repeat {
                     try checkCurrent(revision)
-                    let page = try await client.lifeIllustrationManifest(cursor: cursor)
+                    let page: LifeIllustrationManifest
+                    do {
+                        page = try await client.lifeIllustrationManifest(cursor: cursor, limit: pageSize)
+                    } catch AgentClientError.responseTooLarge where pageSize > 1 {
+                        // Older Macs included every sentence anchor. Retry the same cursor.
+                        pageSize = max(1, pageSize / 4)
+                        continue
+                    }
                     try checkCurrent(revision)
                     guard let previous = Int64(cursor), let next = Int64(page.nextCursor), next >= previous,
                           !page.hasMore || next > previous && seen.insert(page.nextCursor).inserted else {
@@ -184,12 +198,31 @@ public final class LifeIllustrationStore {
                     publish(snapshot)
                     pruneAssetURLs()
                 }
+                // A clock/geography backfill often changes hundreds of records without changing
+                // a single image. Commit their verified metadata together instead of rewriting
+                // the entire on-device manifest for every unchanged pair of files.
+                var metadataOnly: [LifeIllustrationChange] = []
+                var transfers: [LifeIllustration] = []
+                for item in illustrationItems {
+                    let hashes: Set<String> = [item.thumbnailSha256, item.assetSha256]
+                    if hashes.isSubset(of: assetURLs.keys), await cache.allVerified(hashes: hashes) {
+                        metadataOnly.append(.illustration(item))
+                    } else {
+                        transfers.append(item)
+                    }
+                }
+                try checkCurrent(revision)
+                if !metadataOnly.isEmpty {
+                    snapshot = try await cache.apply(metadataOnly, keepHashes: protectedHashes)
+                    try checkCurrent(revision)
+                    publish(snapshot)
+                }
                 var assetDownloadFailure: Error?
-                if !illustrationItems.isEmpty {
-                    let maxConcurrency = 4
+                if !transfers.isEmpty {
+                    let maxConcurrency = 2
                     await withTaskGroup(of: Result<(LifeIllustration, [String: URL]), Error>.self) { group in
-                        var iterator = illustrationItems.makeIterator()
-                        for _ in 0..<min(maxConcurrency, illustrationItems.count) {
+                        var iterator = transfers.makeIterator()
+                        for _ in 0..<min(maxConcurrency, transfers.count) {
                             if let nextItem = iterator.next() {
                                 group.addTask {
                                     do {

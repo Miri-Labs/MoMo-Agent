@@ -77,13 +77,19 @@ extension ArchiveStore {
     }
 
     func spanLocations(_ spans: [TranscriptSpan], sessionID: UUID, generation: Int64) throws -> [UUID: TranscriptSpanLocation] {
-        let rows = try database.rows("SELECT id,epoch_id,wall_clock_anchor,timebase_hz,retention,timezone_offset FROM chunks WHERE session_id=?", [.text(sessionID.uuidString)])
+        let rows = try database.rows("""
+            SELECT c.id,c.epoch_id,c.wall_clock_anchor,c.timebase_hz,c.retention,c.timezone_offset,
+                   (u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>''),c.relative_path
+            FROM chunks c LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
+            WHERE c.session_id=?
+            """, [.text(sessionID.uuidString)])
         var chunks: [UUID: (epochID: UUID, wallClockAnchor: Date, timebaseHz: Double, present: Bool, offset: Int?)] = [:]
         chunks.reserveCapacity(rows.count)
         for row in rows {
             let chunkID = try row.requireUUID(0)
             let epochID = try row.requireUUID(1)
-            let present = try row.requireString(4) == "present"
+            let present = row.integer(6) == 1 || (row.string(4) == "present"
+                && row.string(7).map { files.fileExists(atPath: rootURL.appendingPathComponent($0).path) } == true)
             if let anchor = row.double(2), let rate = row.double(3), rate > 0 {
                 chunks[chunkID] = (epochID, Date(timeIntervalSince1970: anchor), rate, present, row.integer(5).map(Int.init))
             } else if let mRow = try database.rows("SELECT manifest FROM chunks WHERE id=?", [.text(chunkID.uuidString)]).first {

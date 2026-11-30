@@ -202,8 +202,9 @@ extension ArchiveStore {
 
             let epochIDText = anchor.epochID.uuidString
             let chunkRows = try database.rows("""
-                SELECT c.id,c.start_frame,c.end_frame,c.retention,c.relative_path,j.state,j.error_code
+                SELECT c.id,c.start_frame,c.end_frame,c.retention,c.relative_path,j.state,j.error_code,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>'')
                 FROM chunks c LEFT JOIN transcription_jobs j ON j.chunk_id=c.id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
                 WHERE c.epoch_id=? AND c.end_frame > ? AND c.start_frame < ?
                 ORDER BY c.start_frame
                 """, [.text(epochIDText), .integer(firstFrame), .integer(throughFrame)])
@@ -226,7 +227,7 @@ extension ArchiveStore {
                     isAvail = false
                 }
                 audioAvailable.append(isAvail)
-                chunkAudioByID[cid] = isAvail
+                chunkAudioByID[cid] = isAvail || chunkRow.integer(7) == 1
             }
 
             let marginFrames = max(1, Int64((rate * 2).rounded(.up)))
@@ -249,12 +250,18 @@ extension ArchiveStore {
                         let slice = idList[batchStart..<min(batchStart + 200, idList.count)]
                         let placeholders = slice.map { _ in "?" }.joined(separator: ",")
                         let extraRows = try database.rows(
-                            "SELECT id,retention,relative_path FROM chunks WHERE epoch_id=? AND id IN (\(placeholders))",
+                            """
+                            SELECT c.id,c.retention,c.relative_path,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>'')
+                            FROM chunks c LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
+                            WHERE c.epoch_id=? AND c.id IN (\(placeholders))
+                            """,
                             [.text(epochIDText)] + slice.map { .text($0.uuidString) }
                         )
                         for extra in extraRows {
                             let cid = try extra.requireUUID(0)
-                            if extra.string(1) == "present" {
+                            if extra.integer(3) == 1 {
+                                chunkAudioByID[cid] = true
+                            } else if extra.string(1) == "present" {
                                 let path = try extra.requireString(2)
                                 chunkAudioByID[cid] = audioFileExists(relativePath: path, rootPrefix: rootPrefix, localDirectories: &localAudioDirectories)
                             } else {

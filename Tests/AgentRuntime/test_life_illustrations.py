@@ -109,6 +109,15 @@ class IllustrationTests(unittest.TestCase):
         self.assertEqual('2026-11-16', result['source_anchors'][1]['day'])
         self.assertEqual(item['created_at'], result['created_at'])
 
+    def test_long_single_day_transcript_only_sends_its_navigation_anchor(self):
+        from life_illustrations import natural_projection
+        start = dt.datetime(2026, 11, 15, tzinfo=dt.timezone.utc).timestamp()
+        spans = [dict(id=str(i), recorded_at=start + i, timezone_offset=0) for i in range(3000)]
+        item = dict(logical_day='2026-11-15', timezone='UTC', window_start=start, window_end=start + 3000)
+        result = natural_projection(item, dict(passages=[dict(source_id='recording', spans=spans)]))
+        self.assertEqual(['0'], [anchor['span_id'] for anchor in result['source_anchors']])
+        self.assertLess(len(json.dumps(result)), 1000)
+
     def legacy_ready_at(self, at, saved_timezone):
         self.start = at - 60
         self.payload.update(version=2, recorded_at=at)

@@ -206,9 +206,12 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let device = UUID()
+        let session = UUID()
+        let clock = Date().addingTimeInterval(-3600)
+        let checkPlayback = env["MOMO_PLAYBACK_E2E"] == "1"
         do {
             let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
-            _ = try await stagePCMChunk(in: archive, root: root, sessionID: UUID(), seconds: 2, wallClock: Date())
+            _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: checkPlayback ? 20 : 2, wallClock: clock)
             let probe = MacSpeechStatusProbe(client: client)
             let uploader = AudioUploadCoordinator(archive: archive, deviceID: device, speechStatusProvider: { probe })
             await uploader.drainUploadQueue()
@@ -223,6 +226,34 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         let counts = try await reopened.macAudioUploadCounts()
         XCTAssertEqual(counts.uploaded, 1)
         XCTAssertEqual(counts.failed, 0)
+        guard checkPlayback else { return }
+        let spans = [3.0, 13.0].map { offset in
+            MacRemoteTranscriptSpanInput(id: UUID(), text: "Test sentence", recordedAt: clock.addingTimeInterval(offset),
+                endAt: clock.addingTimeInterval(offset + 0.75), speaker: nil, isOwner: false, timezoneOffset: 28800)
+        }
+        try await reopened.cacheMacRemoteTranscript(sessionID: session, spans: spans, macGeneration: 0, macVersion: 1)
+        let reclaimed = try await reopened.pruneUploadedMacAudio(keepRecentSeconds: 0, maxUploadedLocalBytes: 0, limit: 2)
+        XCTAssertEqual(reclaimed.count, 1)
+        let snapshot = try await reopened.transcriptSnapshot(sessionID: session)
+        XCTAssertTrue(snapshot.locations.values.allSatisfy(\.audioAvailable))
+        XCTAssertEqual(snapshot.document.spans.count, 2)
+        let sources = snapshot.document.spans.map { snapshot.document.source(for: $0) }
+        let window = try await reopened.timelineWindow(containing: sources[0])
+        XCTAssertEqual(window?.paragraphs.filter(\.audioAvailable).count, 2)
+        let player = AudioPlaybackController(archive: reopened)
+        player.remoteClientProvider = { client }
+        try await player.playRecording(sessionID: session, generation: snapshot.document.generation)
+        XCTAssertEqual(player.playbackState, .playing)
+        for source in sources {
+            try await player.toggle(source)
+            XCTAssertEqual(player.activeTarget, .transcript(source))
+            XCTAssertEqual(player.snapshot?.duration ?? 0, 0.75, accuracy: 0.01)
+        }
+        for _ in 0..<50 where player.playbackState == .playing { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(player.playbackState, .ended)
+        XCTAssertEqual(player.snapshot?.position ?? 0, 0.75, accuracy: 0.01)
+        await player.stop()
+
     }
 
     func testStatusResponsePreservesScheduledUploadRetry() async throws {
