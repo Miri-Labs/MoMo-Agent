@@ -148,9 +148,9 @@ func newMoMoServedProxy(localPort int) *momoServedProxy {
 	// streams over a single warm TCP connection without per-request DERP handshakes.
 	h2s := &http2.Server{
 		MaxConcurrentStreams:         256,
-		MaxUploadBufferPerConnection: 4 << 20, // 4 MiB connection upload window for high-RTT DERP BDP
-		MaxUploadBufferPerStream:     1 << 20, // 1 MiB per-stream upload window (16x Go's 64 KiB default)
-		MaxReadFrameSize:             16 << 10, // Keep 16 KiB frames to avoid readLoop head-of-line blocking on slow DERP
+		MaxUploadBufferPerConnection: 256 << 10, // Keep bounded flow-control window so bulk uploads never bloat slow DERP queues
+		MaxUploadBufferPerStream:     64 << 10,  // 64 KiB per-stream upload window prevents 200 KB single-burst DERP starvation
+		MaxReadFrameSize:             16 << 10,  // Keep 16 KiB frames to avoid readLoop head-of-line blocking on slow DERP
 		IdleTimeout:                  120 * time.Second,
 		ReadIdleTimeout:              45 * time.Second,
 		PingTimeout:                  15 * time.Second,
