@@ -152,9 +152,14 @@ class AccessService:
                 '/context/v1/source',
                 '/context/v1/memories',
                 '/context/v1/summaries',
+                '/context/v1/audio/chunks/batch-status',
             } and response.status == 200:
                 outgoing.headers['Vary'] = 'Accept-Encoding'
-                outgoing.enable_compression()
+                accept_enc = request.headers.get('Accept-Encoding', '').lower()
+                if 'gzip' in accept_enc and 'gzip;q=0' not in accept_enc.replace(' ', ''):
+                    outgoing.enable_compression(web.ContentCoding.gzip)
+                else:
+                    outgoing.enable_compression()
             return outgoing
 
     async def desktop_frames(self, request):

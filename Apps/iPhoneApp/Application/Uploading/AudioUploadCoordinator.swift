@@ -309,6 +309,7 @@ final class AudioUploadCoordinator {
     /// and throws on transient/auth failures so `PhoneContextDelivery` reports `success = false`
     /// and keeps `BGProcessingTask` scheduled.
     func deliverInBackgroundPass() async throws {
+        let passStartedAt = ContinuousClock.now
         // Prevent any active foreground pass's defer from spawning an extra foreground grant behind our back.
         retryScheduled = false
         while let existing = uploadTask {
@@ -344,6 +345,18 @@ final class AudioUploadCoordinator {
         try Task.checkCancellation()
         if let failure {
             throw failure
+        }
+        // Best-effort quick transcript pull using the remaining time in the 25s OS background grant
+        // so Watch recordings automatically pull Mac transcripts without waiting for foreground open.
+        let elapsed = passStartedAt.duration(to: .now)
+        let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        let remainingBudget = min(14.0, max(0.0, 22.0 - elapsedSeconds))
+        if !Task.isCancelled && remainingBudget >= 4.0 {
+            await syncRemoteTranscriptsFromMac(
+                maxWait: .milliseconds(Int(remainingBudget * 1000)),
+                cancelOnTimeout: true,
+                quickBackground: true
+            )
         }
     }
 
@@ -1400,21 +1413,93 @@ final class AudioUploadCoordinator {
 
     /// Pulls Mac-authoritative MOSS + ReDimNet2+ transcripts and chunk statuses into local iPhone SQLite cache.
     /// Strictly serialized across callers so concurrent syncs never race on `cacheMacRemoteTranscript` version numbers.
-    func syncRemoteTranscriptsFromMac(force: Bool = false) async {
+    func syncRemoteTranscriptsFromMac(
+        force: Bool = false,
+        maxWait: Duration? = nil,
+        cancelOnTimeout: Bool = false,
+        quickBackground: Bool = false
+    ) async {
         if let existing = syncTask {
-            await existing.value
-            if !force { return }
+            await Self.awaitTaskWithBudget(existing, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
+            if !force || Task.isCancelled { return }
+            if let stillRunning = syncTask {
+                await Self.awaitTaskWithBudget(stillRunning, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
+                if syncTask != nil || Task.isCancelled { return }
+            }
         }
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.syncTask = nil }
-            await self.runSerializedTranscriptSync(force: force)
+            await self.runSerializedTranscriptSync(force: force, quickBackground: quickBackground)
         }
         syncTask = task
-        await task.value
+        await Self.awaitTaskWithBudget(task, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
     }
 
-    private func runSerializedTranscriptSync(force: Bool) async {
+    private static func awaitTaskWithBudget(
+        _ task: Task<Void, Never>,
+        maxWait: Duration?,
+        cancelOnTimeout: Bool
+    ) async {
+        guard let maxWait else {
+            await task.value
+            return
+        }
+        final class ResumeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var finished = false
+            private var timer: Task<Void, Never>?
+
+            func attach(_ cont: CheckedContinuation<Void, Never>, timer: Task<Void, Never>) {
+                let resumeImmediately: Bool = lock.withLock {
+                    self.timer = timer
+                    if finished { return true }
+                    self.continuation = cont
+                    return false
+                }
+                if resumeImmediately {
+                    timer.cancel()
+                    cont.resume()
+                }
+            }
+
+            func finish() {
+                let (cont, timer): (CheckedContinuation<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+                    guard !finished else { return (nil, nil) }
+                    finished = true
+                    let c = continuation
+                    let t = self.timer
+                    continuation = nil
+                    self.timer = nil
+                    return (c, t)
+                }
+                timer?.cancel()
+                cont?.resume()
+            }
+        }
+        let gate = ResumeGate()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let timer = Task {
+                    try? await Task.sleep(for: maxWait)
+                    guard !Task.isCancelled else { return }
+                    if cancelOnTimeout { task.cancel() }
+                    gate.finish()
+                }
+                gate.attach(continuation, timer: timer)
+                Task {
+                    await task.value
+                    gate.finish()
+                }
+            }
+        } onCancel: {
+            if cancelOnTimeout { task.cancel() }
+            gate.finish()
+        }
+    }
+
+    private func runSerializedTranscriptSync(force: Bool, quickBackground: Bool) async {
         guard let client = dataClientProvider() else { return }
         if !hydratedSourceRevisions {
             if let persisted = try? await archive.macSyncedSourceRevisions() {
@@ -1423,96 +1508,50 @@ final class AudioUploadCoordinator {
             hydratedSourceRevisions = true
         }
         var pendingUIRefresh = false
+        var clearedRevisionsForForce = false
+        var syncedOrCurrentSessions = Set<UUID>()
+        var failedTranscriptSessions = Set<UUID>()
+        let localVersions = (try? await archive.localSessionVersions()) ?? [:]
+        let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
+        let libPrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
+        let sourcesTimeout: TimeInterval = quickBackground ? 8 : 20
+        let sourceTextTimeout: TimeInterval = quickBackground ? 10 : 25
+        let maxSourcesPages = quickBackground ? 1 : 32
+        let maxUpdatedSessions = quickBackground ? 2 : Int.max
+
         do {
-            // Probe reachability best-effort: do not let a transient status timeout block
-            // chunk-status settlement or transcript pull, but still confirm reachability before
-            // clearing persisted revisions on `force: true`.
-            do {
-                let status = try await client.transcriptionStatus()
-                macStatus = status
-                if force {
-                    knownSourceRevisions.removeAll()
-                    try? await archive.clearMacSyncedSourceRevisions()
-                }
-                // Mac is confirmed reachable right now: silently release transient upload backoff
-                // so failed chunks resume automatically without any manual sync button.
-                if !isUploading && failedCount > 0 {
-                    try? await archive.resetTransientMacAudioUploadBackoff()
-                    await refreshCounts()
-                    requestUpload()
-                }
-            } catch {
-                if case AgentClientError.http(401, _, _, _) = error {
-                    throw error
-                }
-                if force {
-                    throw error
-                }
-                logger.debug("Transcription status probe skipped: \(error.localizedDescription, privacy: .public)")
-            }
-
-            // 1. Paginate ALL unsettled uploaded chunks (`done` / `silent` / `failed`, plus re-queue if Mac reports `uploaded: false`).
-            var unsettledOffset = 0
-            var requeuedAny = false
-            for _ in 0..<16 {
-                guard let unsettled = try? await archive.uploadedUnsettledMacAudioChunkIDs(limit: 64, offset: unsettledOffset),
-                      !unsettled.isEmpty else { break }
-                let batch = try await client.audioChunkBatchStatus(chunkIDs: unsettled.map { $0.uuidString.lowercased() })
-                var statusUpdates: [UUID: String] = [:]
-                var missingOnMac: [UUID] = []
-                for cid in unsettled {
-                    let key = cid.uuidString.lowercased()
-                    guard let entry = batch.statuses[key] else { continue }
-                    if !entry.uploaded {
-                        missingOnMac.append(cid)
-                    } else if let txState = entry.transcriptionStatus,
-                              txState == "done" || txState == "silent" || txState == "failed" {
-                        statusUpdates[cid] = txState
-                    }
-                }
-                var settledThisPage = 0
-                if !statusUpdates.isEmpty {
-                    let count = (try? await archive.markMacAudioChunksStatus(statusUpdates)) ?? 0
-                    settledThisPage += count
-                    if count > 0 { pendingUIRefresh = true }
-                }
-                if !missingOnMac.isEmpty {
-                    let count = (try? await archive.requeueMissingRemoteMacAudioChunks(missingOnMac)) ?? 0
-                    settledThisPage += count
-                    if count > 0 {
-                        requeuedAny = true
-                        pendingUIRefresh = true
-                    }
-                }
-                if unsettled.count < 64 { break }
-                // Advance past chunks still genuinely pending/processing on Mac.
-                unsettledOffset += max(0, unsettled.count - settledThisPage)
-            }
-            if requeuedAny {
-                await refreshCounts()
-                requestUpload()
-            }
-
-            // 2. Fetch lightweight metadata ordered newest-updated-first so active live recordings sync
-            // immediately (~2.5 KB gzipped) without downloading megabytes of unchanged October history.
-            let localVersions = (try? await archive.localSessionVersions()) ?? [:]
-            let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
-            let libPrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
+            // 1. Pull updated transcripts FIRST via lightweight metadata_only + updated_desc + compact 4k pages
+            // (~10 KB gzipped/page) BEFORE settling `"done"` chunk statuses, so a session NEVER disappears from
+            // the timeline if its transcript pull fails or times out partway through.
             var cursor: String? = nil
             var seenCursors = Set<String>()
+            var fetchedPages = 0
+            var syncedUpdatedSessions = 0
             repeat {
+                if Task.isCancelled { break }
+                fetchedPages += 1
                 let page = try await client.sources(
                     after: cursor,
                     summarize: false,
-                    limit: 100,
+                    limit: quickBackground ? 25 : 100,
                     metadataOnly: true,
-                    order: "updated_desc"
+                    order: "updated_desc",
+                    timeout: sourcesTimeout
                 )
+                if force && !clearedRevisionsForForce {
+                    clearedRevisionsForForce = true
+                    knownSourceRevisions.removeAll()
+                    try? await archive.clearMacSyncedSourceRevisions()
+                }
                 var sawNewOrChangedInPage = false
                 for src in page.items where src.id.hasPrefix(libPrefix) {
-                    if !force && knownSourceRevisions[src.id] == src.revision { continue }
+                    if Task.isCancelled { break }
                     let sessionStr = String(src.id.dropFirst(libPrefix.count))
                     guard let sessionUUID = UUID(uuidString: sessionStr) else { continue }
+                    if !force && knownSourceRevisions[src.id] == src.revision {
+                        syncedOrCurrentSessions.insert(sessionUUID)
+                        continue
+                    }
                     guard let local = localVersions[sessionUUID] else {
                         // Session does not exist on this iPhone; cacheMacRemoteTranscript would no-op.
                         knownSourceRevisions[src.id] = src.revision
@@ -1528,10 +1567,12 @@ final class AudioUploadCoordinator {
                         // Pre-migration historical recording is already up-to-date locally; record revision
                         // without transferring megabytes of old transcripts over mobile/DERP links.
                         knownSourceRevisions[src.id] = src.revision
+                        syncedOrCurrentSessions.insert(sessionUUID)
                         try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
                         continue
                     }
 
+                    if syncedUpdatedSessions >= maxUpdatedSessions { break }
                     sawNewOrChangedInPage = true
                     do {
                         var allRawSpans: [SourceTextSpan] = []
@@ -1540,8 +1581,17 @@ final class AudioUploadCoordinator {
                         var pageGuard = 0
                         var completedAllPages = false
                         while pageGuard < 512 {
+                            if Task.isCancelled { break }
                             pageGuard += 1
-                            let textPage = try await client.sourceText(src, offset: textOffset, limit: 24_000)
+                            // Compact 12,000-char pages stay ~25-35 KB gzipped (~2 x 16 KiB HTTP/2 frames),
+                            // cutting DERP RTTs 3x while staying well clear of slow-link readLoop stalls.
+                            let textPage = try await client.sourceText(
+                                src,
+                                offset: textOffset,
+                                limit: 12_000,
+                                compact: true,
+                                timeout: sourceTextTimeout
+                            )
                             if let batchSpans = textPage.spans {
                                 for sp in batchSpans where seenSpanIDs.insert(sp.id).inserted {
                                     allRawSpans.append(sp)
@@ -1556,10 +1606,14 @@ final class AudioUploadCoordinator {
                         }
 
                         // Never cache truncated pages or persist revision if pagination did not reach the end.
-                        guard completedAllPages else { continue }
+                        guard completedAllPages else {
+                            failedTranscriptSessions.insert(sessionUUID)
+                            continue
+                        }
 
                         guard !allRawSpans.isEmpty else {
                             knownSourceRevisions[src.id] = src.revision
+                            syncedOrCurrentSessions.insert(sessionUUID)
                             try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
                             continue
                         }
@@ -1587,21 +1641,27 @@ final class AudioUploadCoordinator {
                                 macVersion: macVer
                             )
                             knownSourceRevisions[src.id] = src.revision
+                            syncedOrCurrentSessions.insert(sessionUUID)
+                            syncedUpdatedSessions += 1
                             try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
                             // Publish immediately after each updated session so active transcripts appear right away.
                             pendingUIRefresh = false
                             await onTranscriptsUpdated()
                         }
                     } catch {
+                        if Task.isCancelled || AgentTransportFailure.isCancelled(error) { break }
                         if case AgentClientError.http(401, _, _, _) = error {
                             throw error
                         }
+                        failedTranscriptSessions.insert(sessionUUID)
                         // Isolate per-source HTTP 409 (active recording updated mid-pagination) so remaining sources still sync.
                         logger.debug("Skipped source \(src.id, privacy: .public) during sync: \(error.localizedDescription, privacy: .public)")
                         continue
                     }
                 }
-                if let next = page.nextCursor, seenCursors.insert(next).inserted {
+                if Task.isCancelled || fetchedPages >= maxSourcesPages || syncedUpdatedSessions >= maxUpdatedSessions {
+                    cursor = nil
+                } else if let next = page.nextCursor, seenCursors.insert(next).inserted {
                     if !force, !sawNewOrChangedInPage, next.contains("|") {
                         // Server confirmed `updated_desc` ordering and this entire page was already
                         // up-to-date locally; older pages do not need to be fetched.
@@ -1614,7 +1674,84 @@ final class AudioUploadCoordinator {
                 }
             } while cursor != nil
 
-            lastSyncedTranscriptsAt = Date()
+            // 2. Settle uploaded chunks (`done` / `silent` / `failed`, plus re-queue if Mac reports `uploaded: false`).
+            // Only settle `"done"` for sessions whose transcripts are confirmed synced (or already present locally)
+            // so pending recordings never vanish from the timeline before their transcript spans arrive.
+            if !Task.isCancelled {
+                var unsettledOffset = 0
+                var requeuedAny = false
+                let maxBatchPages = quickBackground ? 1 : 16
+                for _ in 0..<maxBatchPages {
+                    if Task.isCancelled { break }
+                    guard let unsettled = try? await archive.uploadedUnsettledMacAudioChunks(limit: 64, offset: unsettledOffset),
+                          !unsettled.isEmpty else { break }
+                    let batch = try await client.audioChunkBatchStatus(chunkIDs: unsettled.map { $0.chunkID.uuidString.lowercased() })
+                    var statusUpdates: [UUID: String] = [:]
+                    var missingOnMac: [UUID] = []
+                    for item in unsettled {
+                        let key = item.chunkID.uuidString.lowercased()
+                        guard let entry = batch.statuses[key] else { continue }
+                        if !entry.uploaded {
+                            missingOnMac.append(item.chunkID)
+                        } else if let txState = entry.transcriptionStatus {
+                            if txState == "silent" || txState == "failed" {
+                                statusUpdates[item.chunkID] = txState
+                            } else if txState == "done" {
+                                let transcriptReady = !failedTranscriptSessions.contains(item.sessionID)
+                                    && (syncedOrCurrentSessions.contains(item.sessionID) || (localVersions[item.sessionID]?.transcriptVersion ?? 0) > 0)
+                                if transcriptReady {
+                                    statusUpdates[item.chunkID] = txState
+                                }
+                            }
+                        }
+                    }
+                    var settledThisPage = 0
+                    if !statusUpdates.isEmpty {
+                        let count = (try? await archive.markMacAudioChunksStatus(statusUpdates)) ?? 0
+                        settledThisPage += count
+                        if count > 0 { pendingUIRefresh = true }
+                    }
+                    if !missingOnMac.isEmpty {
+                        let count = (try? await archive.requeueMissingRemoteMacAudioChunks(missingOnMac)) ?? 0
+                        settledThisPage += count
+                        if count > 0 {
+                            requeuedAny = true
+                            pendingUIRefresh = true
+                        }
+                    }
+                    if unsettled.count < 64 { break }
+                    // Advance past chunks still genuinely pending/processing on Mac.
+                    unsettledOffset += max(0, unsettled.count - settledThisPage)
+                }
+                if requeuedAny && !quickBackground {
+                    await refreshCounts()
+                    requestUpload()
+                }
+            }
+
+            // 3. Best-effort foreground Mac queue status probe (non-blocking for transcripts).
+            if !quickBackground && !Task.isCancelled {
+                do {
+                    let status = try await client.transcriptionStatus()
+                    macStatus = status
+                    // Mac is confirmed reachable right now: silently release transient upload backoff
+                    // so failed chunks resume automatically without any manual sync button.
+                    if !isUploading && failedCount > 0 {
+                        try? await archive.resetTransientMacAudioUploadBackoff()
+                        await refreshCounts()
+                        requestUpload()
+                    }
+                } catch {
+                    if case AgentClientError.http(401, _, _, _) = error {
+                        throw error
+                    }
+                    logger.debug("Transcription status probe skipped: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
+            if !Task.isCancelled {
+                lastSyncedTranscriptsAt = Date()
+            }
         } catch {
             if case AgentClientError.http(401, _, _, _) = error {
                 onAuthenticationRequired(error)

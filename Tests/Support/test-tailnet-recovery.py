@@ -683,9 +683,32 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                          "Remapped TailnetError.unavailable must be treated as transient")
         }
 
-        // Regression 8: Two cold pre-response failures recover transparently on attempt 3, and a transient
-        // needsRestart within the 60s rebuild cooldown recovers in-place once the node returns to Running
-        // instead of bricking start() with TailnetError.unavailable for 60 seconds!
+        // Regression 8: Two cold pre-response failures recover transparently on attempt 3, and a single
+        // pre-header interactive timeout must be counted ONCE (never double-counted by both
+        // TailnetChunkStream.didCompleteWithError and EmbeddedTailnetTransport.openOnce).
+        zombieNet.sessionProtocolClasses = [TransientPeerProtocol.self]
+        let interactiveBeforeSingleTimeout = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        var nonIdempotentPost = URLRequest(url: endpoint.appendingPathComponent("context/v1/audio/chunks/batch-status"))
+        nonIdempotentPost.httpMethod = "POST"
+        nonIdempotentPost.httpBody = Data("{}".utf8)
+        TransientPeerProtocol.reset(failures: 1, code: .timedOut)
+        do {
+            _ = try await transport.open(nonIdempotentPost)
+            preconditionFailure("Expected single non-idempotent pre-header timeout to throw")
+        } catch let error as URLError where error.code == .timedOut {}
+        let interactiveAfterSingleTimeout = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        precondition(interactiveAfterSingleTimeout === interactiveBeforeSingleTimeout,
+                     "Single interactive pre-header timeout must NOT be double-counted into pool rotation")
+        // A second consecutive interactive timeout DOES rotate the session.
+        TransientPeerProtocol.reset(failures: 1, code: .timedOut)
+        do {
+            _ = try await transport.open(nonIdempotentPost)
+            preconditionFailure("Expected second consecutive timeout to throw")
+        } catch let error as URLError where error.code == .timedOut {}
+        let interactiveAfterTwoTimeouts = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        precondition(interactiveAfterTwoTimeouts !== interactiveBeforeSingleTimeout,
+                     "Two consecutive interactive timeouts must rotate the interactive session")
+
         TransientPeerProtocol.reset(failures: 2, code: .cannotConnectToHost)
         let twoRetryStream = try await transport.open(memReq)!
         for try await _ in twoRetryStream.chunks {}

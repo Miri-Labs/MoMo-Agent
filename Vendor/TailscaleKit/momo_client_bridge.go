@@ -61,9 +61,9 @@ func newMoMoLaneTransport(dial momoDialFunc) *momoLaneTransport {
 			DialTLSContext: func(ctx context.Context, _ string, addr string, _ *tls.Config) (net.Conn, error) {
 				return dial(ctx, "tcp", addr)
 			},
-			ReadIdleTimeout:            15 * time.Second,
-			PingTimeout:                10 * time.Second,
-			MaxReadFrameSize:           256 << 10,
+			ReadIdleTimeout:            30 * time.Second,
+			PingTimeout:                15 * time.Second,
+			MaxReadFrameSize:           16 << 10, // Keep 16 KiB frames so large responses never block PING/interactive streams over slow DERP
 			DisableCompression:         true,
 			StrictMaxConcurrentStreams: false,
 		},

@@ -341,4 +341,17 @@ class ContextTests(unittest.TestCase):
         page2 = self.store.list_sources(after=page1['next_cursor'], limit=2, metadata_only=True, order='updated_desc')
         self.assertEqual([created_ids[0]], [i['id'] for i in page2['items'][:1]])
 
+    def test_read_source_compact_strips_redundant_fields_preserving_spans_and_pagination(self):
+        full = self.store.read_source(self.receipt['source_id'], self.receipt['source_revision'], offset=0, limit=12_000, compact=False)
+        compact = self.store.read_source(self.receipt['source_id'], self.receipt['source_revision'], offset=0, limit=12_000, compact=True)
+        self.assertEqual('', compact['text'])
+        self.assertEqual([], compact['location_context'])
+        self.assertEqual(full['total_characters'], compact['total_characters'])
+        self.assertEqual(full['next_offset'], compact['next_offset'])
+        self.assertEqual(len(full['spans']), len(compact['spans']))
+        self.assertEqual(full['spans'][0]['text'], compact['spans'][0]['text'])
+        self.assertEqual(full['spans'][0]['id'], compact['spans'][0]['id'])
+        self.assertIn('citation_url', full['spans'][0])
+        self.assertNotIn('citation_url', compact['spans'][0])
+
 if __name__=='__main__': unittest.main()

@@ -363,7 +363,12 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
         }
         if let error = reportTransportError {
             diagnostics.recordFailure(error, request: originalRequest)
-            onTransportFailure(error)
+            // When `headWaiter != nil`, resuming it throws into `openOnce`'s `catch` block,
+            // which already invokes `network.failedRequest(error, session: session)`. Only report
+            // post-header stream failures here so a single pre-header timeout is never double-counted.
+            if headWaiter == nil {
+                onTransportFailure(error)
+            }
         }
         if let headWaiter {
             headWaiter.resume(throwing: error ?? URLError(.networkConnectionLost))
