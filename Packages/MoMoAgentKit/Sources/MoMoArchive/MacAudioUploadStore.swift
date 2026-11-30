@@ -15,6 +15,7 @@ public struct PendingMacAudioChunk: Sendable, Identifiable, Equatable {
     public let audioSHA256: String
     public let audioURL: URL
     public let byteCount: Int64
+    public let isRetry: Bool
 
     public var id: UUID { chunkID }
 }
@@ -80,7 +81,7 @@ extension ArchiveStore {
     public func pendingMacAudioUploads(limit: Int = 16, now: Date = Date()) throws -> [PendingMacAudioChunk] {
         guard (1...128).contains(limit) else { throw ArchiveError.invalidQuery }
         let rows = try database.rows("""
-            SELECT c.id, c.session_id, c.manifest, c.relative_path
+            SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0)
             FROM chunks c
             JOIN sessions s ON s.id = c.session_id
             LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
@@ -126,7 +127,8 @@ extension ArchiveStore {
                 sampleRate: Int(manifest.sampleRate),
                 audioSHA256: manifest.audioSHA256,
                 audioURL: url,
-                byteCount: manifest.byteCount
+                byteCount: manifest.byteCount,
+                isRetry: (row.integer(4) ?? 0) > 0
             ))
         }
         return out

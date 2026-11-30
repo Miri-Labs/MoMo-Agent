@@ -40,19 +40,18 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private let deviceID: UUID
     private(set) var store: RemoteTaskStore?
     private(set) var desktopClient: AgentClient?
-    private(set) var speechDataClient: AgentClient?
+    private(set) var speechStatus: MacSpeechStatusProbe?
+    var speechDataClient: AgentClient? { speechStatus?.client }
     private(set) var desktopClientID = UUID()
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
-    @ObservationIgnored var onNetworkPathRecovered: (@MainActor () -> Void)?
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
     private(set) var connection: AgentConnection?
     var failure: String?
     @ObservationIgnored private(set) var readingPosition: ChatReadingPosition?
-    var connecting: Bool { pairingInProgress || recovering }
+    var connecting: Bool { pairingInProgress || connectionManager.state == .checking }
     private(set) var pairingInProgress = false
-    private var recovering = false
     let notifications = PhoneNotifications()
     let pairing: PhonePairing
     let tailnet: EmbeddedTailnet
@@ -61,16 +60,20 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private var active = false
     @ObservationIgnored private var backgroundInboxReads = 0
-    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var autoReconnectTask: Task<Void, Never>?
-    @ObservationIgnored private var autoReconnectAttempt = 0
-    @ObservationIgnored private var sceneGeneration = UUID()
-    @ObservationIgnored private var recoveryID = UUID()
     @ObservationIgnored private var ancillaryStarted = false
-    @ObservationIgnored private var queuedRecovery: Bool?
-    @ObservationIgnored private var connectionConfirmation: UInt64 = 0
-    @ObservationIgnored private var pathMonitor: NWPathMonitor?
-    @ObservationIgnored private var lastPathSignature: String?
+    @ObservationIgnored private var contentRefresh: Task<Void, Never>?
+    @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
+        canProbe: { [weak self] manual in
+            guard let self, let store = self.store, self.desktopClient != nil, !self.pairingInProgress else { return false }
+            return manual || store.canContactServer
+        },
+        probe: { [weak self] trigger in
+            guard let self else { throw CancellationError() }
+            try await self.probeMac(trigger)
+        },
+        onFailure: { [weak self] error in self?.macProbeFailed(error) },
+        onRestored: { [weak self] in self?.startConnectedServices() }
+    )
     @ObservationIgnored lazy var contextDelivery = PhoneContextDelivery(
         needsDelivery: { [weak self] in
             guard let self, self.store?.canContactServer != false else { return false }
@@ -151,7 +154,8 @@ final class PhoneRemoteAgent {
                 if let connection {
                     let key = try Self.readKey(connection.instanceID)
                     let restored = try makeStore(connection, key: key)
-                    store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; desktopClient = restored.desktop; speechDataClient = restored.dataClient
+                    store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; desktopClient = restored.desktop; speechStatus = restored.speechStatus
+                    if !restored.tasks.canContactServer { connectionManager.reset(authenticationRequired: true) }
                     if let pending = pairing.pending, pending.invitation.canReuseCredential(from: connection), pending.credential == key {
                         try? pairing.clear()
                         if setupStep == .connect { advanceSetup(.completed) }
@@ -164,7 +168,7 @@ final class PhoneRemoteAgent {
     @discardableResult
     func connect(configuration: String, credential: String, requestConfiguration: URLSessionConfiguration = .ephemeral) async -> Bool {
         guard !pairingInProgress else { return false }
-        cancelRecovery()
+        connectionManager.reset()
         pairingInProgress = true
         defer { pairingInProgress = false }
         do {
@@ -197,14 +201,16 @@ final class PhoneRemoteAgent {
                 if let previousKey { try Self.writeKey(previousKey, id: proposed.instanceID) }
                 throw error
             }
-            cancelRecovery()
+            contentRefresh?.cancel()
+            connectionManager.reset(clearHistory: true)
+            ancillaryStarted = false
             contextDelivery.expire()
             store?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
-            connection = proposed; store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; desktopClient = restored.desktop; speechDataClient = restored.dataClient; failure = nil
+            connection = proposed; store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; desktopClient = restored.desktop; speechStatus = restored.speechStatus; failure = nil
             desktopClientID = UUID()
             notifications.start()
             pairingInProgress = false
-            if active { beginRecovery() }
+            if active { connectionManager.request(.foreground) }
             onSummariesChanged?()
             sourcesChanged()
             return true
@@ -231,130 +237,77 @@ final class PhoneRemoteAgent {
     }
 
     func reconnect() async {
-        let scene = sceneGeneration
-        beginRecovery(userInitiated: true)
-        while !Task.isCancelled, sceneGeneration == scene, let current = recoveryTask {
-            await current.value
-        }
+        let restored = connectionManager.restorationCount
+        guard let store, let task = connectionManager.request(.manual) else { return }
+        await task.value
+        guard !Task.isCancelled, self.store === store, connectionManager.state == .ready else { return }
+        if restored == connectionManager.restorationCount { refreshConnectedContent() }
+        do {
+            try context?.allowSourceDeliveryRetry()
+            contextDelivery.request()
+        } catch { failure = error.localizedDescription }
     }
 
-    private func cancelRecovery() {
-        if recoveryTask != nil {
-            tailnet.diagnostics.recordLink("recovery", "cancelled", details: ["attempt": recoveryID.uuidString])
-        }
-        sceneGeneration = UUID(); recoveryID = UUID()
-        recoveryTask?.cancel(); recoveryTask = nil
-        autoReconnectTask?.cancel(); autoReconnectTask = nil
-        autoReconnectAttempt = 0
-        queuedRecovery = nil
-        ancillaryStarted = false
-        recovering = false
+    private func macProbeFailed(_ error: Error) {
+        tailnet.diagnostics.recordLink("recovery", "failed", details: connectionManager.traceIDs, error: error)
+        store?.recordConnectionFailure(error)
+        failure = AgentTransportFailure.isTransient(error)
+            ? String(localized: "暂时无法连接 Mac，正在自动重连…") : error.localizedDescription
     }
 
-    private func scheduleAutoReconnect() {
-        guard active, autoReconnectTask == nil, let store, store.canContactServer else { return }
-        let scene = sceneGeneration
-        let step = min(autoReconnectAttempt, 4)
-        autoReconnectAttempt += 1
-        let delaySeconds = min(15.0, 1.5 * pow(2.0, Double(step)))
-        autoReconnectTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delaySeconds)) } catch { return }
-            guard let self, !Task.isCancelled, self.active, self.sceneGeneration == scene else { return }
-            self.autoReconnectTask = nil
-            guard self.store?.canContactServer == true,
-                  (self.failure != nil || !self.ancillaryStarted || self.store?.connectionState != .ready) else { return }
-            self.beginRecovery(trigger: "auto-retry")
-        }
-    }
-
-    private func beginRecovery(userInitiated: Bool = false, trigger: String = "foreground") {
-        guard let connection, let store, let client = desktopClient else { return }
-        if recoveryTask != nil {
-            queuedRecovery = (queuedRecovery ?? false) || userInitiated
-            return
-        }
-        guard !connecting else { return }
-        guard store.canContactServer || userInitiated else { return }
-        autoReconnectTask?.cancel(); autoReconnectTask = nil
-        if userInitiated { autoReconnectAttempt = 0 }
-        ancillaryStarted = false
-        if connection.network != "tailscale" {
-            network?.resume()
-            if active, store.canContactServer {
-                store.foreground(); context?.foreground()
-            }
-        }
-        let scene = sceneGeneration, owner = UUID(), confirmation = connectionConfirmation
-        recoveryID = owner; recovering = true; failure = nil
-        tailnet.diagnostics.recordLink("recovery", "started", details: ["attempt": owner.uuidString,
-            "generation": scene.uuidString, "trigger": userInitiated ? "manual" : trigger])
+    private func probeMac(_ trigger: PhoneMacConnectionManager.Trigger) async throws {
+        guard let connection, let store, let client = desktopClient else { throw CancellationError() }
         let sync = context
-        recoveryTask = Task { [weak self, weak store, weak sync] in
-            guard let self, let store else { return }
-            defer {
-                if self.recoveryID == owner {
-                    self.recoveryTask = nil; self.recovering = false
-                    if let manual = self.queuedRecovery {
-                        self.queuedRecovery = nil
-                        if self.active || manual { self.beginRecovery(userInitiated: manual, trigger: "coalesced") }
-                    }
-                }
-            }
-            do {
-                if connection.network == "tailscale" {
-                    await self.tailnet.ensureForegroundReady(peer: connection.baseURL.host)
-                    try Task.checkCancellation()
-                    guard self.sceneGeneration == scene, self.recoveryID == owner, self.store === store else { return }
-                    if self.active, store.canContactServer {
-                        store.foreground(); sync?.foreground()
-                    }
-                }
-                let probeTimeout: Duration = (connection.network == "tailscale" && self.tailnet.state != "Running")
-                    ? .seconds(25) : .seconds(12)
-                try await Self.probeCapabilities(client, timeout: probeTimeout)
-                try Task.checkCancellation()
-                guard self.sceneGeneration == scene, self.recoveryID == owner, self.store === store else { return }
-                if !store.canContactServer {
-                    store.resumeAfterCredentialVerification()
-                    sync?.resumeAfterCredentialVerification()
-                    if self.active { store.foreground(); sync?.foreground() }
-                }
-                self.connectionConfirmed(store)
-                if userInitiated { try sync?.allowSourceDeliveryRetry(); self.contextDelivery.request() }
-                async let chat: Void = store.retryConnection(ifNeeded: true)
-                async let memories: Void = sync?.refreshMemories() ?? ()
-                await chat; await memories
-                guard self.sceneGeneration == scene, self.recoveryID == owner, !Task.isCancelled else { return }
-            } catch {
-                guard self.sceneGeneration == scene, self.recoveryID == owner, self.store === store,
-                      !Task.isCancelled, !AgentTransportFailure.isCancelled(error) else { return }
-                // A late failed probe cannot undo newer authenticated traffic on the same scene.
-                if AgentTransportFailure.isTransient(error), self.connectionConfirmation != confirmation { return }
-                self.tailnet.diagnostics.recordLink("recovery", "failed", details: ["attempt": owner.uuidString], error: error)
-                store.recordConnectionFailure(error)
-                self.failure = AgentTransportFailure.isTransient(error)
-                    ? String(localized: "暂时无法连接 Mac，正在自动重连…") : error.localizedDescription
-                if AgentTransportFailure.isTransient(error) {
-                    self.scheduleAutoReconnect()
-                }
-            }
+        failure = nil
+        var trace = connectionManager.traceIDs
+        trace["trigger"] = trigger.rawValue
+        tailnet.diagnostics.recordLink("recovery", "started", details: trace)
+        if connection.network == "tailscale" {
+            // A single data request can fail on a healthy session. Probe it before waking the tunnel.
+            if trigger != .requestFailure { await tailnet.ensureForegroundReady(peer: connection.baseURL.host) }
+            try Task.checkCancellation()
+        } else {
+            network?.resume()
+        }
+        guard self.store === store else { throw CancellationError() }
+        if active, store.canContactServer { store.foreground(); sync?.foreground() }
+        let timeout: Duration = connection.network == "tailscale" && tailnet.state != "Running" ? .seconds(25) : .seconds(12)
+        try await Self.probeCapabilities(client, timeout: timeout)
+        try Task.checkCancellation()
+        guard self.store === store else { throw CancellationError() }
+        if !store.canContactServer {
+            store.resumeAfterCredentialVerification()
+            sync?.resumeAfterCredentialVerification()
+            if active { store.foreground(); sync?.foreground() }
         }
     }
 
     private func connectionConfirmed(_ confirmedStore: RemoteTaskStore) {
-        guard store === confirmedStore, active, confirmedStore.canContactServer else { return }
-        connectionConfirmation &+= 1
-        autoReconnectTask?.cancel(); autoReconnectTask = nil
-        autoReconnectAttempt = 0
+        guard store === confirmedStore else { return }
+        connectionManager.confirmed()
+    }
+
+    private func startConnectedServices() {
         failure = nil
-        guard !ancillaryStarted else { return }
-        ancillaryStarted = true
-        tailnet.diagnostics.recordLink("recovery", "authenticated", details: ["attempt": recoveryID.uuidString,
-            "generation": sceneGeneration.uuidString])
-        deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground(); notifications.foreground()
-        lifeIllustrations.startPolling()
-        contextDelivery.request()
+        tailnet.diagnostics.recordLink("recovery", "authenticated", details: connectionManager.traceIDs)
+        if !ancillaryStarted {
+            ancillaryStarted = true
+            deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground(); notifications.foreground()
+            lifeIllustrations.startPolling()
+            contextDelivery.request()
+        }
+        refreshConnectedContent()
         onConnectionConfirmed?()
+    }
+
+    private func refreshConnectedContent() {
+        contentRefresh?.cancel()
+        contentRefresh = Task { [weak store, weak sync = context] in
+            guard let store, !Task.isCancelled else { return }
+            async let chat: Void = store.retryConnection(ifNeeded: true)
+            async let memories: Void = sync?.refreshMemories() ?? ()
+            await chat; await memories
+        }
     }
 
     private func hasBackgroundBudget(minimumSeconds: TimeInterval) -> Bool {
@@ -401,16 +354,16 @@ final class PhoneRemoteAgent {
     func foreground() {
         guard !active else { return }
         active = true
-        sceneGeneration = UUID(); ancillaryStarted = false
+        ancillaryStarted = false
         replyContinuation.foreground()
-        startPathMonitor()
-        beginRecovery()
+        connectionManager.foreground()
         onSummariesChanged?()
     }
     func leavingForeground() {
         active = false
-        cancelRecovery()
-        stopPathMonitor()
+        contentRefresh?.cancel()
+        connectionManager.background()
+        ancillaryStarted = false
         context?.stopPolling(); deviceTelemetry?.background(); health?.background(); sources?.background(); notifications.background()
         lifeIllustrations.stopPolling()
         replyContinuation.leavingForeground()
@@ -453,31 +406,6 @@ final class PhoneRemoteAgent {
             return
         }
         if !active || ancillaryStarted { contextDelivery.request() }
-    }
-
-    private func startPathMonitor() {
-        guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor()
-        pathMonitor = monitor
-        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
-            let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
-                .map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
-            let signature = "\(path.status):\(interfaces)"
-            Task { @MainActor [weak self, weak monitor] in
-                guard let self, let monitor, self.pathMonitor === monitor, self.active else { return }
-                let previous = self.lastPathSignature
-                self.lastPathSignature = signature
-                guard path.status == .satisfied, previous != nil, previous != signature,
-                      self.store?.canContactServer != false else { return }
-                self.beginRecovery(trigger: "network-path")
-                self.onNetworkPathRecovered?()
-            }
-        }
-        monitor.start(queue: DispatchQueue(label: "com.momoagent.remote.path"))
-    }
-
-    private func stopPathMonitor() {
-        pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil
     }
 
     func rememberReadingPosition(_ position: ChatReadingPosition) {
@@ -617,7 +545,7 @@ final class PhoneRemoteAgent {
         return data
     }
 
-    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, desktop: AgentClient, dataClient: AgentClient?) {
+    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
         let network = connection.network == nil ? try AgentRTCTransport(connection: connection, credential: key) : nil
         let route = try transport(for: connection) ?? network
         let client = try AgentClient(baseURL: connection.baseURL, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
@@ -644,10 +572,18 @@ final class PhoneRemoteAgent {
         }
         let tasks = try Self.openTaskStore(file: directory.appendingPathComponent("tasks.json"), connection: connection, client: client)
         tasks.onRunSettled = { [weak sync] in Task { await sync?.refreshMemories() } }
-        tasks.onConnectionDiagnostic = tailnet.diagnostics.recordChat
+        tasks.onConnectionDiagnostic = { [weak self, weak tasks] operation, state, error, retryAt in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.tailnet.diagnostics.recordChat(operation, state: state, error: error, retryAt: retryAt)
+            if state == .retrying, let error {
+                self.connectionManager.requestFailed(error)
+            }
+        }
         tasks.onAuthenticationRequired = { [weak self, weak tasks, weak sync] in
             guard let self, let tasks, self.store === tasks else { return }
-            self.cancelRecovery()
+            self.contentRefresh?.cancel()
+            self.connectionManager.reset(authenticationRequired: true)
+            self.ancillaryStarted = false
             sync?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
             self.lifeIllustrations.stopPolling()
             self.lifeIllustrations.invalidateSupport()
@@ -669,15 +605,23 @@ final class PhoneRemoteAgent {
         tasks.prepareSubmission = { task in
             try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? [])
         }
-        let dataClient: AgentClient?
+        let speechStatus: MacSpeechStatusProbe?
         if let endpoint = connection.dataURL {
             let dc = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
             lifeIllustrations.configure(client: dc, scope: connection.workspaceID.uuidString)
-            dataClient = dc
+            speechStatus = MacSpeechStatusProbe(client: dc, onResult: { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
+                if let error {
+                    if case AgentClientError.http(401, _, _, _) = error { tasks.recordConnectionFailure(error) }
+                    else { self.connectionManager.requestFailed(error) }
+                } else {
+                    self.connectionConfirmed(tasks)
+                }
+            })
         } else {
-            dataClient = nil
+            speechStatus = nil
         }
-        return (tasks, sync, telemetry, health, sources, network, client, dataClient)
+        return (tasks, sync, telemetry, health, sources, network, client, speechStatus)
     }
 
     private static func openTaskStore(file: URL, connection: AgentConnection, client: AgentClient) throws -> RemoteTaskStore {
@@ -735,5 +679,73 @@ final class PhoneRemoteAgent {
             case .unsupported: String(localized: "这台 Mac 尚未提供持久任务能力，请更新 Mac 运行程序。")
             }
         }
+    }
+}
+
+@Observable @MainActor
+final class MacSpeechStatusProbe {
+    enum State: Equatable {
+        case checking
+        case connected(MacTranscriptionStatus)
+        case failed(String)
+    }
+
+    let client: AgentClient
+    private(set) var state = State.checking
+    private(set) var lastResponseAt: Date?
+    @ObservationIgnored private var freshUntil: ContinuousClock.Instant?
+    @ObservationIgnored private var pending: Task<MacTranscriptionStatus, Error>?
+
+    private let onResult: (Error?) -> Void
+
+    init(client: AgentClient, onResult: @escaping (Error?) -> Void = { _ in }) {
+        self.client = client
+        self.onResult = onResult
+    }
+
+    func refresh(force: Bool = false) async throws -> MacTranscriptionStatus {
+        try Task.checkCancellation()
+        if let pending { return try await pending.value }
+        if !force, let freshUntil, .now < freshUntil, case .connected(let value) = state { return value }
+        if case .failed = state { state = .checking }
+        let request = Task {
+            do {
+                let response = try await client.transcriptionStatus()
+                try Task.checkCancellation()
+                lastResponseAt = Date()
+                freshUntil = .now.advanced(by: .seconds(5))
+                state = .connected(response)
+                pending = nil
+                onResult(nil)
+                return response
+            } catch {
+                try Task.checkCancellation()
+                pending = nil
+                if (error as? URLError)?.code == .timedOut {
+                    state = .failed(String(localized: "连接超时，请重试。"))
+                } else if AgentTransportFailure.isSocketOrLinkFailure(error) {
+                    state = .failed(String(localized: "无法连接服务。请检查网络或代理后重试。"))
+                } else {
+                    state = .failed(error.localizedDescription)
+                }
+                onResult(error)
+                throw error
+            }
+        }
+        pending = request
+        return try await request.value
+    }
+
+    func updateSettings(_ settings: MacSpeechSettings) async throws -> MacSpeechSettings {
+        let saved = try await client.updateSpeechSettings(settings)
+        onResult(nil)
+        pending?.cancel()
+        pending = nil
+        freshUntil = nil
+        if case .connected(var response) = state {
+            response.settings = saved
+            state = .connected(response)
+        }
+        return saved
     }
 }

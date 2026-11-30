@@ -17,7 +17,7 @@ struct SettingsView: View {
     private var macSpeechRowValue: String {
         if remoteAgent.speechDataClient == nil { return String(localized: "未连接") }
         if uploader?.macStatus?.settings.paused == true { return String(localized: "已暂停") }
-        return "Mac Core ML"
+        return remoteAgent.connectionManager.state.label
     }
 
     var body: some View {
@@ -70,8 +70,8 @@ struct SettingsView: View {
                     }
                 }
                 settingsLink("Mac 转录设置", symbol: "waveform", value: macSpeechRowValue, id: "settings.speech.mac") {
-                    MacSpeechSettingsView(client: remoteAgent.speechDataClient, paired: remoteAgent.connection != nil,
-                                          connectionState: remoteAgent.store?.connectionState, uploader: uploader)
+                    MacSpeechSettingsView(probe: remoteAgent.speechStatus, paired: remoteAgent.connection != nil,
+                                          connectionManager: remoteAgent.connectionManager, uploader: uploader)
                         .id(remoteAgent.desktopClientID)
                 }
                 settingsLink("人物与声纹", symbol: "person.wave.2", id: "settings.speakers") {

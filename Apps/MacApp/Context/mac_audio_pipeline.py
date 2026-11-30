@@ -443,6 +443,19 @@ class MacAudioPipeline:
                 except OSError:
                     pass
 
+    @staticmethod
+    def _file_matches_receipt(path: Path, size: int, sha256: str) -> bool:
+        try:
+            if not path.is_file():
+                return False
+            with path.open("rb") as audio:
+                return (
+                    os.fstat(audio.fileno()).st_size == size
+                    and hashlib.file_digest(audio, "sha256").hexdigest() == sha256
+                )
+        except OSError:
+            return False
+
     def _verify_or_repair_existing_chunk(
         self,
         *,
@@ -452,20 +465,15 @@ class MacAudioPipeline:
         audio_bytes: bytes,
     ) -> dict[str, Any]:
         chunk_id = existing["chunk_id"]
+        if existing["source_id"] != source_id:
+            raise ValueError("Chunk already belongs to another source")
         if existing["sha256"] != actual_sha:
             raise ValueError(
                 f"Conflicting audio payload for chunk_id {chunk_id}: "
                 f"existing {existing['sha256'][:12]} != incoming {actual_sha[:12]}"
             )
         existing_file = self.store.directory / existing["relative_path"]
-        try:
-            intact = (
-                existing_file.is_file()
-                and existing_file.stat().st_size == len(audio_bytes)
-                and hashlib.sha256(existing_file.read_bytes()).hexdigest() == actual_sha
-            )
-        except OSError:
-            intact = False
+        intact = self._file_matches_receipt(existing_file, len(audio_bytes), actual_sha)
         repaired = False
         tx_status = existing["transcription_status"]
         if not intact:
@@ -530,7 +538,7 @@ class MacAudioPipeline:
         source_id = f"{library_id}/{session_id}"
         # Identify chunks strictly by immutable chunk_id so out-of-order Watch delivery never overwrites another chunk.
         existing = self.db.execute(
-            "SELECT chunk_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+            "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
             (chunk_id,),
         ).fetchone()
         if existing:
@@ -595,7 +603,7 @@ class MacAudioPipeline:
         except sqlite3.IntegrityError:
             # Concurrent duplicate upload raced past the pre-check; fall back to verify/repair instead of HTTP 500.
             raced = self.db.execute(
-                "SELECT chunk_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+                "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
                 (chunk_id,),
             ).fetchone()
             if raced:
@@ -699,7 +707,7 @@ class MacAudioPipeline:
             uniq_ids = list(dict.fromkeys(candidate_ids))
             placeholders = ",".join("?" for _ in uniq_ids)
             for row in self.db.execute(
-                f"SELECT chunk_id, sha256, vad_status, transcription_status, relative_path, error "
+                f"SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error "
                 f"FROM audio_chunks WHERE chunk_id IN ({placeholders})",
                 tuple(uniq_ids),
             ).fetchall():
@@ -735,7 +743,7 @@ class MacAudioPipeline:
                 continue
             if cid in seen_new_ids:
                 prev = seen_new_ids[cid]
-                if prev["actual_sha"] != item["actual_sha"]:
+                if prev["actual_sha"] != item["actual_sha"] or prev["source_id"] != item["source_id"]:
                     results[idx] = {
                         "accepted": False,
                         "deduplicated": False,
@@ -831,7 +839,7 @@ class MacAudioPipeline:
 
             for item in raced_items:
                 raced = self.db.execute(
-                    "SELECT chunk_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+                    "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
                     (item["chunk_id"],),
                 ).fetchone()
                 if raced:
@@ -856,13 +864,15 @@ class MacAudioPipeline:
 
         return {"results": [r for r in results if r is not None]}
 
-    def batch_chunk_status(self, chunk_ids: list[str]) -> dict[str, Any]:
+    def batch_chunk_status(self, chunk_ids: list[str], *, verify_files: bool = False) -> dict[str, Any]:
+        if verify_files and len(chunk_ids) > 24:
+            raise ValueError("At most 24 audio files can be verified per request")
         clean = [str(cid).strip() for cid in chunk_ids if str(cid).strip()][:200]
         if not clean:
             return {"statuses": {}}
         placeholders = ",".join("?" for _ in clean)
         rows = self.db.execute(
-            f"SELECT chunk_id, sha256, vad_status, transcription_status, speech_seconds, error FROM audio_chunks WHERE chunk_id IN ({placeholders})",
+            f"SELECT chunk_id, sha256, vad_status, transcription_status, speech_seconds, error, relative_path, byte_size, source_id FROM audio_chunks WHERE chunk_id IN ({placeholders})",
             tuple(clean),
         ).fetchall()
         found = {
@@ -876,7 +886,15 @@ class MacAudioPipeline:
             }
             for r in rows
         }
-        return {"statuses": {cid: found.get(cid, {"uploaded": False}) for cid in clean}}
+        if verify_files:
+            for row in rows:
+                path = self.store.directory / row["relative_path"]
+                if self._file_matches_receipt(path, row["byte_size"], row["sha256"]):
+                    found[row["chunk_id"]]["verified_source_id"] = row["source_id"]
+        response = {"statuses": {cid: found.get(cid, {"uploaded": False}) for cid in clean}}
+        if verify_files:
+            response["files_verified"] = True
+        return response
 
     def transcription_status(self, speech_bridge: MacSpeechBridgeClient | None = None) -> dict[str, Any]:
         counts = dict(

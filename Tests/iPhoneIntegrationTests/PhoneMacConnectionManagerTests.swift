@@ -1,0 +1,104 @@
+import XCTest
+import MoMoAgentClient
+@testable import MoMoAgent
+
+@MainActor
+final class PhoneMacConnectionManagerTests: XCTestCase {
+    func testConcurrentTriggersJoinOneProbeAndLateTimeoutPreservesConfirmedLink() async throws {
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        var reply: CheckedContinuation<Void, Error>?
+        let started = expectation(description: "one host probe")
+        started.assertForOverFulfill = true
+        var restorations = 0
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { trigger in
+            starts.append(trigger)
+            try await withCheckedThrowingContinuation { reply = $0; started.fulfill() }
+        }, onFailure: { _ in XCTFail("A newer authenticated response wins") }, onRestored: { restorations += 1 })
+
+        manager.foreground(monitor: nil)
+        let task = try XCTUnwrap(manager.request(.manual))
+        await fulfillment(of: [started], timeout: 2)
+        manager.pathChanged(signature: "wifi", satisfied: true)
+        manager.pathChanged(signature: "cellular", satisfied: true)
+        manager.request(.requestFailure)
+        manager.confirmed()
+        manager.confirmed()
+        reply?.resume(throwing: URLError(.timedOut))
+        await task.value
+        XCTAssertEqual(starts, [.foreground])
+        XCTAssertEqual(restorations, 1)
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertNotNil(manager.lastConfirmedAt)
+        manager.background()
+    }
+
+    func testOfflineAndAuthenticationWaitForTheRightRecoverySignal() async throws {
+        var allowed = false
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        var failures = 0
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { trigger in
+            starts.append(trigger)
+            if !allowed { throw AgentClientError.http(status: 401, code: nil, message: nil) }
+        }, onFailure: { _ in failures += 1 }, onRestored: {})
+
+        manager.foreground(monitor: nil)
+        let initial = try XCTUnwrap(manager.request(.manual))
+        await initial.value
+        XCTAssertEqual(manager.state, .authenticationRequired)
+        manager.pathChanged(signature: "no-network", satisfied: false)
+        manager.pathChanged(signature: "wifi", satisfied: true)
+        XCTAssertNil(manager.request(.requestFailure))
+        allowed = true
+        let manual = try XCTUnwrap(manager.request(.manual))
+        await manual.value
+        XCTAssertEqual(manager.state, .ready)
+        manager.pathChanged(signature: "no-network", satisfied: false)
+        XCTAssertEqual(manager.state, .waitingForNetwork)
+        XCTAssertFalse(manager.permitsTransfers)
+        XCTAssertNil(manager.request(.requestFailure))
+        manager.pathChanged(signature: "cellular", satisfied: true)
+        let recovery = try XCTUnwrap(manager.request(.networkPath))
+        await recovery.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertTrue(manager.permitsTransfers)
+        XCTAssertEqual(starts, [.foreground, .manual, .networkPath])
+        XCTAssertEqual(failures, 1)
+        manager.background()
+    }
+
+    func testTransientFailureSchedulesOneRetryAndServiceErrorsStayLocal() async throws {
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        let restored = expectation(description: "bounded retry succeeds")
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { trigger in
+            starts.append(trigger)
+            if trigger == .foreground { throw URLError(.networkConnectionLost) }
+        }, onFailure: { _ in }, onRestored: { restored.fulfill() })
+        manager.foreground(monitor: nil)
+        let first = try XCTUnwrap(manager.request(.requestFailure))
+        await first.value
+        XCTAssertEqual(manager.state, .retrying)
+        XCTAssertNil(manager.request(.requestFailure))
+        await fulfillment(of: [restored], timeout: 4)
+        manager.requestFailed(URLError(.networkConnectionLost))
+        manager.requestFailed(AgentClientError.http(status: 503, code: nil, message: nil))
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(starts, [.foreground, .retry])
+        manager.background()
+    }
+
+    func testBackgroundDiscardsReplyFromPreviousGeneration() async throws {
+        var reply: CheckedContinuation<Void, Never>?
+        let started = expectation(description: "old connection started")
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { _ in
+            await withCheckedContinuation { reply = $0; started.fulfill() }
+        }, onFailure: { _ in XCTFail("Stale failure") }, onRestored: { XCTFail("Stale restoration") })
+        manager.foreground(monitor: nil)
+        let old = try XCTUnwrap(manager.request(.manual))
+        await fulfillment(of: [started], timeout: 2)
+        manager.background()
+        reply?.resume()
+        await old.value
+        XCTAssertEqual(manager.state, .idle)
+        XCTAssertNil(manager.lastConfirmedAt)
+    }
+}

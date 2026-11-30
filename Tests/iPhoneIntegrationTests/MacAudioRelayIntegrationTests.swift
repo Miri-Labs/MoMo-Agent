@@ -162,7 +162,7 @@ final class MacAudioRelayIntegrationTests: XCTestCase {
         let uploader = AudioUploadCoordinator(
             archive: archive,
             deviceID: deviceID,
-            dataClientProvider: { client },
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe },
             onTranscriptsUpdated: { transcriptUpdateCallbacks += 1 }
         )
 

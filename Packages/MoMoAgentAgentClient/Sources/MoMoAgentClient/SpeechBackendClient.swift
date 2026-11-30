@@ -72,6 +72,7 @@ public struct AudioChunkBatchUploadResponse: Codable, Sendable, Equatable {
 
 public struct AudioChunkStatusEntry: Codable, Sendable, Equatable {
     public let uploaded: Bool
+    public let verifiedSourceId: String?
     public let sha256: String?
     public let vadStatus: String?
     public let transcriptionStatus: String?
@@ -81,6 +82,7 @@ public struct AudioChunkStatusEntry: Codable, Sendable, Equatable {
 
 public struct AudioChunkBatchStatusResponse: Codable, Sendable {
     public let statuses: [String: AudioChunkStatusEntry]
+    public let filesVerified: Bool?
 }
 
 public struct SourceAudioChunkItem: Codable, Sendable, Identifiable, Equatable {
@@ -172,7 +174,7 @@ public struct MacTranscriptionStatus: Codable, Sendable, Equatable {
         public let thermalState: String?
         public let error: String?
     }
-    public let settings: MacSpeechSettings
+    public var settings: MacSpeechSettings
     public let queue: Queue
     public let storage: Storage
     public let engine: EngineHealth?
@@ -368,20 +370,23 @@ extension AgentClient {
         return try Self.speechDecoder().decode(AudioChunkBatchUploadResponse.self, from: data)
     }
 
-    public func audioChunkBatchStatus(chunkIDs: [String]) async throws -> AudioChunkBatchStatusResponse {
-        struct Payload: Encodable { let chunkIds: [String] }
-        let body = try Self.speechEncoder().encode(Payload(chunkIds: chunkIDs))
-        let data = try await rawRequest(
+    public func audioChunkBatchStatus(chunkIDs: [String], verifyFiles: Bool = false) async throws -> AudioChunkBatchStatusResponse {
+        struct Payload: Encodable {
+            let chunkIds: [String]
+            let verifyFiles: Bool?
+        }
+        let body = try Self.speechEncoder().encode(Payload(chunkIds: chunkIDs, verifyFiles: verifyFiles ? true : nil))
+        let data = try await readSpeechState(
             path: ["v1", "audio", "chunks", "batch-status"],
             method: "POST",
             body: body,
             extraHeaders: ["Idempotency-Key": "batch-status-\(UUID().uuidString.lowercased())"],
-            timeout: 20
+            timeout: verifyFiles ? 5 : 20
         )
         // Decode outer `statuses` dictionary preserving raw chunk_id keys (do not snake-case-convert UUID/ID keys)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawStatuses = root["statuses"] as? [String: Any] else {
-            return AudioChunkBatchStatusResponse(statuses: [:])
+            return AudioChunkBatchStatusResponse(statuses: [:], filesVerified: nil)
         }
         let entryDecoder = Self.speechDecoder()
         var decoded: [String: AudioChunkStatusEntry] = [:]
@@ -392,7 +397,7 @@ extension AgentClient {
                 decoded[key] = entry
             }
         }
-        return AudioChunkBatchStatusResponse(statuses: decoded)
+        return AudioChunkBatchStatusResponse(statuses: decoded, filesVerified: root["files_verified"] as? Bool)
     }
 
     public func sourceAudioChunks(sourceID: String) async throws -> SourceAudioChunksResponse {
@@ -429,10 +434,16 @@ extension AgentClient {
     }
 
     func transcriptionStatus(timeout: TimeInterval) async throws -> MacTranscriptionStatus {
+        let data = try await readSpeechState(path: ["v1", "transcription", "status"], timeout: timeout)
+        return try Self.speechDecoder().decode(MacTranscriptionStatus.self, from: data)
+    }
+
+    private func readSpeechState(path: [String], method: String = "GET", body: Data? = nil,
+                                 extraHeaders: [String: String] = [:], timeout: TimeInterval) async throws -> Data {
         // Include transport setup and retries in the same budget as the status read.
-        let data = try await withThrowingTaskGroup(of: Data.self) { group in
+        try await withThrowingTaskGroup(of: Data.self) { group in
             group.addTask {
-                try await rawRequest(path: ["v1", "transcription", "status"], method: "GET", timeout: timeout)
+                try await rawRequest(path: path, method: method, body: body, extraHeaders: extraHeaders, timeout: timeout)
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(timeout))
@@ -442,7 +453,6 @@ extension AgentClient {
             guard let response = try await group.next() else { throw CancellationError() }
             return response
         }
-        return try Self.speechDecoder().decode(MacTranscriptionStatus.self, from: data)
     }
 
     public func requestRetranscribe(sourceID: String) async throws {
