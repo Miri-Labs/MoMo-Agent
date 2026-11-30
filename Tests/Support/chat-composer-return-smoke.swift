@@ -6,6 +6,26 @@ import SwiftUI
 @main
 @MainActor
 struct ComposerReturnSmoke {
+    final class SmokeKeyPanel: NSPanel {
+        static weak var simulatedKeyPanel: SmokeKeyPanel?
+        override var canBecomeKey: Bool { true }
+        var hasWindowServerKey: Bool { super.isKeyWindow }
+        override var isKeyWindow: Bool { super.isKeyWindow || Self.simulatedKeyPanel === self }
+        override func makeKey() { super.makeKey(); Self.simulatedKeyPanel = self }
+        override func makeKeyAndOrderFront(_ sender: Any?) { super.makeKeyAndOrderFront(sender); Self.simulatedKeyPanel = self }
+        override func close() { if Self.simulatedKeyPanel === self { Self.simulatedKeyPanel = nil }; super.close() }
+    }
+
+    final class SmokeKeyEquivalentMenu: NSMenu {
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            nonisolated(unsafe) let ev = event
+            return MainActor.assumeIsolated {
+                guard let panel = SmokeKeyPanel.simulatedKeyPanel, !panel.hasWindowServerKey else { return false }
+                return panel.performKeyEquivalent(with: ev)
+            }
+        }
+    }
+
     static var checks = 0
 
     static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -19,11 +39,12 @@ struct ComposerReturnSmoke {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        app.mainMenu = SmokeKeyEquivalentMenu()
         app.finishLaunching()
         let state = FixtureState()
         // A nonactivating panel can own native keyboard focus without activating a command-line app.
-        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 260),
-                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        let window = SmokeKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 260),
+                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let hosting = NSHostingView(rootView: Fixture(state: state))
         window.contentView = hosting
@@ -85,7 +106,7 @@ struct ComposerReturnSmoke {
         pump()
         check(field.frame.height == fiveLineHeight, "Existing five-line display limit must remain intact")
         state.text = "short"
-        pump()
+        pump(0.35)
         check(field.frame.height == oneLineHeight, "Field must shrink when the draft becomes short")
         print("PASS: Return, keypad, Shift newline, modifiers, repeat, Command+Return, multiline sizing")
 
@@ -128,8 +149,8 @@ struct ComposerReturnSmoke {
 
         editor = focus(field)
         pump()
-        let foreignWindow = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 80),
-                                    styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        let foreignWindow = SmokeKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 80),
+                                          styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
         foreignWindow.isReleasedWhenClosed = false
         let foreignField = NSTextField(string: "foreign")
         foreignWindow.contentView = foreignField
@@ -138,8 +159,8 @@ struct ComposerReturnSmoke {
         app.sendEvent(event(in: foreignWindow))
         check(state.sent.count == countBeforeFocus, "Another window must not send the composer")
         // Exercise rejection branches on the same production coordinator, using real native controls.
-        let handler = ComposerReturnKeyHandler<EmptyView>.Coordinator()
-        handler.view = field.superview!
+        let handler = ComposerReturnKeyProbe.Coordinator()
+        handler.probe = field.superview!
         handler.send = { check(false, "Rejected event must not send") }
         check(handler.handle(event()) != nil, "An inactive composer window must pass the event through")
         foreignWindow.close()
@@ -151,12 +172,12 @@ struct ComposerReturnSmoke {
         }
         check(handler.handle(event(229)) != nil, "229 is not an AppKit Return key")
         check(handler.handle(event(type: .keyUp)) != nil, "Key-up must pass through")
-        handler.view!.isHidden = true
+        handler.probe!.isHidden = true
         check(handler.handle(event()) != nil, "A hidden input must pass through")
-        handler.view!.isHidden = false
+        handler.probe!.isHidden = false
         _ = focus(other)
         check(handler.handle(event()) != nil, "A shared field editor must be checked against its owning control")
-        handler.view = nil
+        handler.probe = nil
         check(handler.handle(event()) != nil, "A detached handler must pass through")
         print("PASS: immediate focus loss, other field, no responder, other/inactive window and unrelated keys")
 
@@ -206,11 +227,65 @@ struct ComposerReturnSmoke {
         pump()
         press()
         check(state.sent.count == countBeforeRemoval + 1, "Remount must install exactly one handler")
+
+        // Verify continuous typing across compact -> expanded resize keeps native focus, field identity, caret, and IME marked text.
+        state.hasAttachment = false
+        state.text = ""
+        pump()
+        let adaptiveField = fields(in: hosting).first { $0.placeholderString == "Message" }!
+        let adaptiveEditor = focus(adaptiveField)
+        pump()
+        check(state.composerFocused, "Composer must start focused before continuous typing")
+        check(!state.isExpanded, "Empty draft must start in compact layout")
+        for idx in 1...55 {
+            let token = idx % 10 == 0 ? "字" : "a"
+            adaptiveEditor.insertText(token, replacementRange: adaptiveEditor.selectedRange())
+            pump(0.015)
+            let currentField = fields(in: hosting).first { $0.placeholderString == "Message" }
+            check(currentField === adaptiveField, "TextField NSView identity must remain stable at char \(idx)")
+            check(window.firstResponder === adaptiveEditor, "Field editor must stay firstResponder across resize at char \(idx)")
+            check(state.composerFocused, "SwiftUI FocusState must stay true across resize at char \(idx)")
+        }
+        check(state.isExpanded, "55-char draft must transition composer into expanded layout")
+        adaptiveEditor.insertText("继续输入无需重按", replacementRange: adaptiveEditor.selectedRange())
+        pump()
+        check(state.text.hasSuffix("继续输入无需重按"), "Typing immediately after expansion must append at end without re-clicking")
+        check(window.firstResponder === adaptiveEditor && state.composerFocused, "Focus must stay intact as multiline text wraps")
+
+        // Verify Chinese IME commit crossing the 52-char expansion threshold keeps focus for the very next IME composition.
+        state.text = String(repeating: "中", count: 50)
+        pump(0.35)
+        check(!state.isExpanded, "50-char draft must be compact before IME composition")
+        adaptiveEditor.setSelectedRange(NSRange(location: (adaptiveEditor.string as NSString).length, length: 0))
+        let marked = "拼音候选词"
+        adaptiveEditor.setMarkedText(marked, selectedRange: NSRange(location: (marked as NSString).length, length: 0),
+                                     replacementRange: NSRange(location: NSNotFound, length: 0))
+        adaptiveEditor.insertText(marked, replacementRange: adaptiveEditor.markedRange())
+        pump()
+        check(state.isExpanded, "50 chars + 5-char IME commit must cross 52-char expansion threshold")
+        check(window.firstResponder === adaptiveEditor && state.composerFocused,
+              "IME commit crossing expansion threshold must retain firstResponder")
+        let nextMarked = "继续打字"
+        adaptiveEditor.setMarkedText(nextMarked, selectedRange: NSRange(location: (nextMarked as NSString).length, length: 0),
+                                     replacementRange: NSRange(location: NSNotFound, length: 0))
+        check(adaptiveEditor.hasMarkedText() && window.firstResponder === adaptiveEditor,
+              "Immediate next IME composition after resize must work without re-clicking")
+        adaptiveEditor.insertText(nextMarked, replacementRange: adaptiveEditor.markedRange())
+        pump()
+        check(!adaptiveEditor.hasMarkedText() && state.text.hasSuffix("拼音候选词继续打字"), "Second IME commit after expansion must succeed")
+
+        // Verify shrinking back from expanded -> compact also preserves focus.
+        state.text = "short again"
+        pump()
+        check(!state.isExpanded, "Shortened draft must return to compact layout")
+        check(window.firstResponder === adaptiveEditor && state.composerFocused,
+              "Shrinking from expanded back to compact must also keep focus")
+        print("PASS: focus retention across compact/expanded resize, multiline growth, and IME composition")
         print("PASS: removal and remount; \(checks) native behavior assertions")
     }
 
-    static func pump() {
-        let deadline = Date(timeIntervalSinceNow: 0.1)
+    static func pump(_ seconds: TimeInterval = 0.1) {
+        let deadline = Date(timeIntervalSinceNow: seconds)
         while Date() < deadline,
               let event = NSApp.nextEvent(matching: .any, until: deadline, inMode: .default, dequeue: true) {
             NSApp.sendEvent(event)
@@ -232,6 +307,7 @@ struct ComposerReturnSmoke {
         var parentDisabled = false
         var composerFocused = false
         var showComposer = true
+        var isExpanded: Bool { hasAttachment || text.contains("\n") || text.count > 52 }
         var canSend: Bool { (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachment) && !disabled }
         func send(version: Int) {
             if canSend {
@@ -246,21 +322,34 @@ struct ComposerReturnSmoke {
         @FocusState private var focused: Bool
         var body: some View {
             let version = state.callbackVersion
+            let expanded = state.isExpanded
             VStack {
                 if state.showComposer {
-                    ComposerReturnKeyHandler(send: { state.send(version: version) }) {
-                        TextField("Message", text: $state.text, axis: .vertical)
-                            .phoneText(.body)
-                            .lineLimit(1...5).textFieldStyle(.plain)
-                            .focused($focused)
-                            .onChange(of: focused) { state.composerFocused = focused }
+                    MacComposerAdaptiveLayout(
+                        expanded: expanded,
+                        hasAttachmentControl: true,
+                        hasTopAccessories: state.hasAttachment
+                    ) {
+                        Color.clear.frame(width: 30, height: 30)
+                        ComposerReturnKeyHandler(send: { state.send(version: version) }) {
+                            TextField("Message", text: $state.text, axis: .vertical)
+                                .phoneText(.body)
+                                .lineLimit(1...5).textFieldStyle(.plain)
+                                .focused($focused)
+                                .onChange(of: focused) { state.composerFocused = focused }
+                        }
+                        Text("⇧⏎")
+                            .font(.system(size: 11))
+                            .opacity(expanded ? 1 : 0)
+                            .allowsHitTesting(false)
+                        Button("Send") { state.send(version: version) }
+                            .disabled(!state.canSend)
+                            .keyboardShortcut(.return, modifiers: .command)
                     }
+                    .animation(.spring(duration: 0.22, bounce: 0.0), value: expanded)
                 }
                 TextField("Other", text: $state.other, axis: .vertical)
                     .lineLimit(1...5).textFieldStyle(.plain)
-                Button("Send") { state.send(version: version) }
-                    .disabled(!state.canSend)
-                    .keyboardShortcut(.return, modifiers: .command)
             }
             .padding()
             .disabled(state.parentDisabled)

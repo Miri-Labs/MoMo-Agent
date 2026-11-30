@@ -185,47 +185,35 @@ struct ClientComposer: View {
                     .momoElevatedCard(cornerRadius: 999, shadowStrength: 0.8)
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
             }
-            Group {
-                if expanded {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if !attachments.isEmpty {
-                            ClientAttachmentStrip(attachments: attachments, remove: { store?.removeAttachment($0) },
-                                                  preview: { onPreviewAttachment?($0) })
-                                .padding(.top, 5)
-                        }
-                        if importingAttachments {
-                            Text("正在读取附件…").phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                                .padding(.horizontal, 16).padding(.top, 8)
-                        }
-                        ComposerReturnKeyHandler(send: { if canSend { send() } }) {
-                            inputField
-                        }
-                        .padding(.horizontal, 15)
-                        .padding(.top, attachments.isEmpty && !importingAttachments ? 13 : 4)
-                        HStack(spacing: 8) {
-                            if store != nil { attachmentButton }
-                            Spacer(minLength: 8)
-                            Text("⇧⏎ 换行")
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.58))
-                                .accessibilityHidden(true)
-                            sendControl
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 7)
+            VStack(alignment: .leading, spacing: 0) {
+                if !attachments.isEmpty {
+                    ClientAttachmentStrip(attachments: attachments, remove: { store?.removeAttachment($0) },
+                                          preview: { onPreviewAttachment?($0) })
+                        .padding(.top, 5)
+                        .padding(.bottom, 4)
+                }
+                if importingAttachments {
+                    Text("正在读取附件…").phoneText(.caption).foregroundStyle(MoMoPalette.muted)
+                        .padding(.horizontal, 16)
+                        .padding(.top, attachments.isEmpty ? 8 : 4)
+                        .padding(.bottom, 4)
+                }
+                MacComposerAdaptiveLayout(
+                    expanded: expanded,
+                    hasAttachmentControl: store != nil,
+                    hasTopAccessories: !attachments.isEmpty || importingAttachments
+                ) {
+                    if store != nil { attachmentButton }
+                    ComposerReturnKeyHandler(send: { if canSend { send() } }) {
+                        inputField
                     }
-                } else {
-                    HStack(alignment: .center, spacing: 7) {
-                        if store != nil { attachmentButton }
-                        ComposerReturnKeyHandler(send: { if canSend { send() } }) {
-                            inputField
-                        }
-                        .padding(.leading, store == nil ? 10 : 2)
-                        .padding(.vertical, 8)
-                        sendControl
-                    }
-                    .padding(.horizontal, 7)
-                    .frame(minHeight: 44)
+                    Text("⇧⏎ 换行")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.58))
+                        .opacity(expanded ? 1 : 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    sendControl
                 }
             }
             .momoElevatedCard(
