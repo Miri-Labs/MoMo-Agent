@@ -218,16 +218,33 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         stored_file = self.store.directory / row["relative_path"]
         self.assertTrue(stored_file.is_file())
 
+        def verified_source():
+            status = self.pipeline.batch_chunk_status([chunk_id], verify_files=True)
+            self.assertTrue(status["files_verified"])
+            return status["statuses"][chunk_id].get("verified_source_id")
+
+        self.assertEqual(verified_source(), f"{lib_id}/{sess_id}")
+        other_source = dict(meta, session_id=str(uuid.uuid4()))
+        with self.assertRaisesRegex(ValueError, "another source"):
+            self.pipeline.ingest_audio_chunk(meta=other_source, audio_bytes=wav_bytes)
+        rejected = self.pipeline.ingest_audio_chunks_batch([(other_source, wav_bytes)])
+        self.assertFalse(rejected["results"][0]["accepted"])
+        self.assertNotIn("verified_source_id", self.pipeline.batch_chunk_status([chunk_id])["statuses"][chunk_id])
+        with self.assertRaises(ValueError):
+            self.pipeline.batch_chunk_status([chunk_id] * 25, verify_files=True)
+
         # Case A: File vanishes on disk -> retransmission must restore it!
         stored_file.unlink()
         self.assertFalse(stored_file.is_file())
+        self.assertIsNone(verified_source())
         second = self.pipeline.ingest_audio_chunk(meta=meta, audio_bytes=wav_bytes)
         self.assertTrue(second["accepted"])
         self.assertTrue(stored_file.is_file(), "Retransmission must restore missing audio file on disk")
         self.assertEqual(stored_file.read_bytes(), wav_bytes)
 
         # Case B: File is truncated/corrupted on disk AND VAD already marked failed -> retransmission must repair AND re-queue!
-        stored_file.write_bytes(b"CORRUPT")
+        stored_file.write_bytes(bytes(len(wav_bytes)))
+        self.assertIsNone(verified_source())
         with self.store.write():
             self.store.db.execute(
                 "UPDATE audio_chunks SET vad_status='error', transcription_status='failed', error='Missing audio file' WHERE chunk_id=?",
@@ -236,6 +253,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         third = self.pipeline.ingest_audio_chunk(meta=meta, audio_bytes=wav_bytes)
         self.assertTrue(third["accepted"])
         self.assertTrue(third["repaired"])
+        self.assertEqual(verified_source(), f"{lib_id}/{sess_id}")
         self.assertEqual(third["transcription_status"], "pending", "Repaired failed chunk must reset to pending for VAD/transcription")
         self.assertEqual(stored_file.read_bytes(), wav_bytes, "Retransmission must repair corrupted audio file on disk")
 

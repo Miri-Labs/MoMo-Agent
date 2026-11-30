@@ -84,12 +84,16 @@ final class PhoneRuntime {
         uploader = AudioUploadCoordinator(
             archive: archive,
             deviceID: deviceID,
-            dataClientProvider: { [weak remoteAgent] in
-                guard let remoteAgent, remoteAgent.store?.canContactServer != false else { return nil }
-                return remoteAgent.speechDataClient
+            speechStatusProvider: { [weak remoteAgent] in
+                guard let remoteAgent, remoteAgent.store?.canContactServer != false,
+                      remoteAgent.connectionManager.permitsTransfers else { return nil }
+                return remoteAgent.speechStatus
             },
             onTranscriptsUpdated: {
                 await refreshCallback?()
+            },
+            onLinkFailure: { [weak remoteAgent] error in
+                remoteAgent?.connectionManager.requestFailed(error)
             },
             onAuthenticationRequired: { [weak remoteAgent] error in
                 remoteAgent?.store?.recordConnectionFailure(error)
@@ -109,9 +113,6 @@ final class PhoneRuntime {
         }
         remoteAgent.onAudioRelayCancel = { [weak uploader] in
             uploader?.cancelUpload()
-        }
-        remoteAgent.onNetworkPathRecovered = { [weak uploader] in
-            uploader?.handleNetworkPathRecovered()
         }
         remoteAgent.onConnectionConfirmed = { [weak uploader] in
             uploader?.handleNetworkPathRecovered()

@@ -251,7 +251,9 @@ class ContextService:
                             self.respond(200, {"source_id": sid, "chunks": pipeline.list_source_audio_chunks(sid)}); return
                         if url.path == "/v1/audio/chunks/batch-status" and self.command == "POST":
                             body = json.loads(self._read_body_bytes(262_144) or b"{}")
-                            self.respond(200, pipeline.batch_chunk_status(body.get("chunk_ids") or [])); return
+                            self.respond(200, pipeline.batch_chunk_status(
+                                body.get("chunk_ids") or [], verify_files=body.get("verify_files") is True
+                            )); return
                         if url.path == "/v1/audio/stream" and self.command == "GET":
                             chunk_id = query.get("chunk_id", [None])[0]
                             source_id = query.get("source_id", [None])[0]

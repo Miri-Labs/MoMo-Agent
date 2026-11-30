@@ -458,14 +458,9 @@ struct PhoneMacConnectionView: View {
 
     private var needsPairing: Bool { agent.connection == nil || agent.store?.connectionState == .authenticationRequired }
     private var connectionLabel: String {
-        if agent.connecting { return String(localized: "正在连接") }
-        switch agent.store?.connectionState {
-        case .ready: return String(localized: "已连接")
-        case .retrying: return String(localized: "正在重连")
-        case .authenticationRequired: return String(localized: "需要重新配对")
-        case .unavailable: return String(localized: "暂时无法同步")
-        case nil: return String(localized: "暂未连接")
-        }
+        if agent.pairingInProgress { return String(localized: "正在连接") }
+        guard agent.connection != nil else { return String(localized: "暂未连接") }
+        return agent.connectionManager.state.label
     }
 }
 
