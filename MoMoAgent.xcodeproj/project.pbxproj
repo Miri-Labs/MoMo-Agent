@@ -1824,7 +1824,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"\nuv run --no-project --python 3.14 python \"$SRCROOT/Scripts/bundle-agent-desktop.py\"\n";
+			shellScript = "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\nuv run --no-project --python 3.14 python \"$SRCROOT/Scripts/bundle-agent-desktop.py\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

@@ -443,6 +443,7 @@ def _write_runner_manifest(runner: Path) -> None:
     (stub_dir / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
     manifest = {
         "name": "momo-superagent-runner",
+        "packageManager": "pnpm@10.33.0",
         "private": True,
         "type": "module",
         "dependencies": {
@@ -477,6 +478,9 @@ def prepare_superagent(
     pnpm = shutil.which("pnpm", path=env["PATH"])
     if not node or not pnpm:
         raise ValueError("SuperAgent engine requires Node.js (>=22) and pnpm on this Mac")
+    # This installation has no terminal. pnpm may need to replace modules left
+    # by a previous package manager when recovering an interrupted preparation.
+    env["CI"] = "true"
     runner = superagent_runner_dir(data)
     marker = runner / "prepared.json"
     expected = superagent_fingerprint()

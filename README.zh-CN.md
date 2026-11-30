@@ -88,41 +88,53 @@ Gmail 和 Outlook 是可选的数据源。启用后，Composio 托管邮箱 OAut
 
 完整的真机签名、端侧语音模型下载与常见问题排查，请参阅 [**`install.md`**](./install.md)。
 
+**Mac 上已经装好了 MoMo？** GitHub Releases 提供 Mac 安装包。仓库目前没有列出公开的 TestFlight 邀请链接。请按下面的第 1、3 步安装 iPhone 和手表 App。
+
 #### 准备条件
 1. **设备**：一台 Mac（`macOS 15.0+`，推荐 Apple Silicon）、一部 iPhone（`iOS 18.0+`），以及一块 Apple Watch（`watchOS 10.0+`，或蓝牙耳机）。
-2. **构建工具**：Xcode 16+ 与 `xcodegen`（`brew install xcodegen`）。
+2. **构建工具**：Xcode（工程使用 Xcode 27）、`uv` 和 Go（工具链版本见 `Vendor/TailscaleKit/go.mod`）。
 3. **AI 订阅（任选其一）**：**OpenAI Codex**（ChatGPT Plus / Pro）、**Claude**（Claude Pro / Max），或任意兼容自定义 API。
 4. **Tailscale** *(可选，外网直连推荐)*：免费注册 [Tailscale](https://tailscale.com) 账号。
 
-#### 1. 克隆仓库并配置签名
+#### 1. 准备工程和设备签名
 
 ```bash
 git clone https://github.com/Miri-Labs/MoMo-Agent.git
 cd MoMo-Agent
-cp Config/Local.xcconfig.example Config/Local.xcconfig
 ```
 
-在 `Config/Local.xcconfig` 中填入你的 Apple 开发者 Team ID 与自定义前缀：
+创建 `Config/Local.xcconfig`。将示例值换成你的 Apple 开发团队 ID、唯一的 iPhone Bundle ID，以及团队为手表和小组件注册的 App Group。Xcode 从 iPhone Bundle ID 生成手表和小组件的 Bundle ID。
 
 ```xcconfig
-MOMO_DEVELOPMENT_TEAM = 你的_TEAM_ID
-MOMO_BUNDLE_ID_PREFIX = com.yourname.momoagent
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+MOMO_PHONE_BUNDLE_ID = com.example.yourname.momo
+MOMO_WATCH_APP_GROUP = group.com.example.yourname.momo.watch
 ```
 
-#### 2. 启动 Mac 端中枢 (`MoMoAgentMac`)
-
-> 你也可以直接在 [**Releases**](https://github.com/Miri-Labs/MoMo-Agent/releases) 下载打包好的 **`MoMo-Agent-Mac-Apple-Silicon-*.zip`** 开箱运行。
+打开 Xcode 工程前，在仓库根目录准备语音框架、模型和网络框架。
 
 ```bash
-xcodegen generate
+uv run Native/SpeechVendor/prepare-runtime.py --scratch-directory tmp_agent_output/runtime-download
+uv run Native/SpeechVendor/prepare-models.py Models/Speech --scratch-directory tmp_agent_output/model-download
+bash Scripts/build-tailscale-kit.sh
+```
+
+#### 2. 启动 Mac 端
+
+如果 MoMo Agent 已经在运行，打开配对二维码。首次安装的 Apple Silicon 用户可从 [Releases](https://github.com/Miri-Labs/MoMo-Agent/releases) 下载 Mac 安装包。
+
+如需从源码构建 Mac App，先完成第 1 步，再运行以下命令。
+
+```bash
 xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Release build
 ```
 
-打开 Mac 上的 **MoMo Agent**，选择 **Codex**、**Claude** 或 **自定义 API** 完成登录，并展示 **配对二维码**。
+#### 3. 安装 iPhone 和手表 App
 
-#### 3. 安装 iPhone 与 Apple Watch 端 (`MoMoAgent`)
-
-用 Xcode 打开 `MoMoAgent.xcodeproj`，选择 **`MoMoAgent`** Scheme 并在你的真机 iPhone 上按下 **`⌘R`** 运行（会自动同步安装手表端）。打开手机扫码配对、录入一次个人声纹，即可开始无感记录。
+1. 在 Xcode 中登录 Apple 开发者账号。在 iPhone 和配对的 Apple Watch 上启用开发者模式。
+2. 打开 `MoMoAgent.xcodeproj`，选择 `MoMoAgent` scheme 和你的 iPhone，按 **⌘R** 运行。
+3. 如果手表没有自动安装，在 iPhone 上打开 Watch App，在「可用 App」中找到 MoMo Agent，点「安装」。
+4. 在 iPhone 上打开 MoMo Agent，扫描 Mac 上的配对二维码。
 
 ---
 

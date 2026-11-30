@@ -175,13 +175,15 @@ CODE_SIGN_STYLE = Automatic
 
 `Config/App.xcconfig` 统一管理手机、手表与 Widget 的版本。用户看到的版本为 `x.x.x`；内部构建号用于系统识别。交付新产物时按 [版本规则](AGENTS.md#应用版本管理) 更新，不通过命令行临时覆盖。
 
-首次构建先准备 sherpa 运行库，再准备模型。运行库脚本通过已登录的 GitHub CLI 下载本仓库的固定发行附件；CI 使用只读 `GH_TOKEN`。两份脚本都会校验和复用有效资源，说明见[语音依赖](Native/SpeechVendor/README.md)：
+首次构建先准备 sherpa 运行库，再准备模型。运行库脚本从公开的 sherpa-onnx 和 ONNX Runtime 归档构建 iOS 和 macOS 框架。两份脚本都会校验和复用有效资源，说明见[语音依赖](Native/SpeechVendor/README.md)：
 
 ```sh
 uv run Native/SpeechVendor/prepare-runtime.py --scratch-directory "$momo_run/runtime-download"
 uv run Native/SpeechVendor/prepare-models.py Models/Speech \
   --scratch-directory "$momo_run/model-download"
 ```
+
+Mac 源码开发模式还需要 Node.js（22.19 或更高的 22.x，或 24 及以上）和 pnpm。运行目录固定使用 pnpm 10.33.0，可用 `npm install -g pnpm@10.33.0` 安装对应版本。准备中断后，可在 App 中重试。
 
 仓库已保存生成的 Xcode 工程。只有修改工程配置或文件组织时，才按项目约定用 XcodeGen 2.46.0 重新生成。普通安装无需重新生成工程。
 

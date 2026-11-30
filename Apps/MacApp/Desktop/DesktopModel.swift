@@ -556,7 +556,13 @@ final class DesktopModel {
             try await command(runtimePython.path, prefix + ["prepare", "--data-dir", dataDirectory.path, "--progress"])
             return
         }
-        let uv = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let shellPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        let directories = shellPaths.filter { $0.hasPrefix("/") } + [
+            "\(home)/.local/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"
+        ]
+        let uv = directories.map { URL(fileURLWithPath: $0).appendingPathComponent("uv").path }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
         guard let uv else { throw DesktopError.message(String(localized: "未找到 uv，请先安装运行环境。")) }
         if !FileManager.default.fileExists(atPath: dataDirectory.appendingPathComponent("connection.json").path) {
             let port = Bundle.main.object(forInfoDictionaryKey: "MoMoLocalPort") as? String ?? "8765"
@@ -779,6 +785,10 @@ final class DesktopModel {
             let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
             p.standardInput = FileHandle.nullDevice; p.standardOutput = terminal; p.standardError = terminal
             p.environment = ProcessInfo.processInfo.environment
+            if URL(fileURLWithPath: executable).lastPathComponent == "uv" {
+                let directory = URL(fileURLWithPath: executable).deletingLastPathComponent().path
+                p.environment?["PATH"] = directory + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")
+            }
             p.environment?["TERM"] = "xterm-256color"; p.environment?["COLUMNS"] = "240"
             p.environment?["NO_COLOR"] = nil; p.environment?["RUST_LOG"] = nil
             p.environment?["UV_NO_PROGRESS"] = nil; p.environment?["JPY_SESSION_NAME"] = nil
