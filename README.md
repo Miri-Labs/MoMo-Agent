@@ -163,8 +163,4 @@ MoMo Agent's original application source is licensed under **[AGPL-3.0-only](LIC
 
 ### Developer WeChat Group
 
-Scan the QR code in WeChat to join the MoMo Agent developer group.
-
-<p align="center">
-  <img src="docs/assets/wechat-developer-group.png" width="360" alt="WeChat invitation QR code for the MoMo Agent developer group, valid before November 20, 2026." />
-</p>
+For an invitation to the MoMo Agent developer group, add `18780170056` on WeChat. Include `MoMo` in your friend request.

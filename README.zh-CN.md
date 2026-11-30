@@ -163,8 +163,4 @@ MoMo Agent 原创应用源码采用 **[AGPL-3.0-only](LICENSE)**。第三方组�
 
 ### 开发者微信群
 
-用微信扫码，加入 MoMo Agent 开发者交流群。
-
-<p align="center">
-  <img src="docs/assets/wechat-developer-group.png" width="360" alt="MoMo Agent 开发者交流群二维码，2026 年 11 月 20 日前有效" />
-</p>
+想加入 MoMo Agent 开发者交流群，请在微信添加好友 `18780170056`，并在好友申请中备注「MoMo」。
