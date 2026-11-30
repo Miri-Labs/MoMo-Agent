@@ -33,8 +33,6 @@ def main():
     zone = ZoneInfo('Asia/Shanghai')
     now = dt.datetime.now(zone)
     boundary = now.replace(hour=8, minute=0, second=0, microsecond=0)
-    if now < boundary:
-        boundary -= dt.timedelta(days=1)
     assets, items = {}, []
     journey = json.loads((args.samples / 'journey_generation_evidence.json').read_text())
 

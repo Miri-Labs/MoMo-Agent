@@ -8,6 +8,16 @@ import AppKit
 typealias PlatformIllustrationImage = NSImage
 #endif
 
+extension Image {
+    init(illustration: PlatformIllustrationImage) {
+        #if os(iOS)
+        self.init(uiImage: illustration)
+        #else
+        self.init(nsImage: illustration)
+        #endif
+    }
+}
+
 final class LifeIllustrationImageCache: @unchecked Sendable {
     static let shared = LifeIllustrationImageCache()
     private let cache: NSCache<NSURL, PlatformIllustrationImage> = {
@@ -23,11 +33,7 @@ final class LifeIllustrationImageCache: @unchecked Sendable {
 
     func swiftUIImage(_ url: URL) -> Image? {
         guard let img = cached(url) else { return nil }
-        #if os(iOS)
-        return Image(uiImage: img)
-        #else
-        return Image(nsImage: img)
-        #endif
+        return Image(illustration: img)
     }
 
     func load(_ url: URL) async -> PlatformIllustrationImage? {
@@ -52,20 +58,24 @@ final class LifeIllustrationImageCache: @unchecked Sendable {
         return decoded
     }
 
-    #if os(macOS)
-    private let artworkCache: NSCache<NSURL, NSImage> = {
-        let cache = NSCache<NSURL, NSImage>()
+    private let artworkCache: NSCache<NSURL, PlatformIllustrationImage> = {
+        let cache = NSCache<NSURL, PlatformIllustrationImage>()
         cache.countLimit = 24
         cache.totalCostLimit = 48 * 1024 * 1024
         return cache
     }()
 
     /// Frame transparent artwork for display; the original remains untouched for sharing.
-    func loadArtwork(_ url: URL) async -> NSImage? {
+    func loadArtwork(_ url: URL) async -> PlatformIllustrationImage? {
         if let cached = artworkCache.object(forKey: url as NSURL) { return cached }
         guard let original = await load(url) else { return nil }
         let framed = await Task.detached(priority: .userInitiated) {
-            guard let image = original.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            #if os(iOS)
+            let bitmap = original.cgImage
+            #else
+            let bitmap = original.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            #endif
+            guard let image = bitmap,
                   image.alphaInfo != .none, image.alphaInfo != .noneSkipFirst,
                   image.alphaInfo != .noneSkipLast else { return original }
             let width = image.width, height = image.height
@@ -90,12 +100,15 @@ final class LifeIllustrationImageCache: @unchecked Sendable {
                     .intersection(CGRect(x: 0, y: 0, width: width, height: height)).integral
             }
             guard let bounds, let cropped = image.cropping(to: bounds) else { return original }
+            #if os(iOS)
+            return UIImage(cgImage: cropped, scale: original.scale, orientation: original.imageOrientation)
+            #else
             return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+            #endif
         }.value
         artworkCache.setObject(framed, forKey: url as NSURL, cost: Int(framed.size.width * framed.size.height * 4))
         return framed
     }
-    #endif
 }
 
 extension LifeIllustration {

@@ -14,10 +14,8 @@ struct LifeIllustrationJourneyMapView: View {
     @State private var resolvedPlaces: [String: String] = [:]
     @State private var mapCommand: JourneyMapCommand?
     @State private var failure: String?
-    #if os(macOS)
     @State private var selectedRecordID: String?
     @Environment(\.locale) private var locale
-    #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -43,7 +41,7 @@ struct LifeIllustrationJourneyMapView: View {
             }
             #if os(iOS)
             .fullScreenCover(item: $detail) { item in
-                LifeIllustrationViewer(store: store, initialID: item.id) { source in
+                LifeIllustrationViewer(store: store, initialID: item.id, referenceDay: referenceDay) { source in
                     detail = nil
                     closeMap()
                     showSource(source)
@@ -71,16 +69,19 @@ struct LifeIllustrationJourneyMapView: View {
 
     @ViewBuilder
     private var page: some View {
-        #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button("返回", systemImage: "chevron.left", action: closeMap)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .keyboardShortcut(.cancelAction)
-                    .help("返回")
-                    .accessibilityIdentifier("lifeIllustration.map.close")
-                Text(desktopDayTitle)
+                Button(action: closeMap) {
+                    Image(systemName: "chevron.left")
+                        .frame(minWidth: controlSize, minHeight: controlSize)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("返回")
+                .buttonStyle(.borderless)
+                .keyboardShortcut(.cancelAction)
+                .help("返回")
+                .accessibilityIdentifier("lifeIllustration.map.close")
+                Text(dayTitle)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer(minLength: 8)
@@ -99,34 +100,6 @@ struct LifeIllustrationJourneyMapView: View {
         }
         .background(MoMoPalette.pane)
         .accessibilityElement(children: .contain)
-        #else
-        NavigationStack {
-            GeometryReader { geometry in
-                mapContent(size: geometry.size)
-            }
-            .background(JourneyPalette.canvas(for: colorScheme))
-            .navigationTitle(referenceDay ?? items.first?.primaryDay ?? "")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭", systemImage: "xmark", action: closeMap).labelStyle(.iconOnly)
-                        .accessibilityIdentifier("lifeIllustration.map.close")
-                }
-                ToolbarItem(placement: .principal) {
-                    VStack(spacing: 1) {
-                        Text(referenceDay ?? items.first?.primaryDay ?? "")
-                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(MoMoPalette.ink)
-                        if let span = dayTimeSpan {
-                            Text(span)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                    }
-                }
-            }
-        }
-        #endif
     }
 
     private func closeMap() {
@@ -166,21 +139,6 @@ struct LifeIllustrationJourneyMapView: View {
         mapCommand = JourneyMapCommand(id: (mapCommand?.id ?? 0) + 1, action: action)
     }
 
-    private func visibleStops(in size: CGSize, callouts: JourneyCalloutProjection) -> [IllustrationJourneyStop] {
-        let pins = callouts.pins
-        let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -24, dy: -24)
-        let candidates: [IllustrationJourneyStop]
-        if callouts.cameraCustomized, !pins.isEmpty {
-            candidates = stops.filter { stop in
-                guard let pin = pins[stop.id] else { return false }
-                return viewport.contains(pin)
-            }
-        } else {
-            candidates = stops
-        }
-        return JourneyCallout.selectFittingStops(from: candidates, focusedID: initialID, size: size)
-    }
-
     @ViewBuilder
     private func mapContent(size: CGSize) -> some View {
         let geographic = stops.contains { $0.coordinate != nil }
@@ -218,62 +176,44 @@ struct LifeIllustrationJourneyMapView: View {
             }
             .background(JourneyPalette.canvas(for: colorScheme))
         } else {
-            #if os(macOS)
             VStack(spacing: 0) {
-                mapScene(cards: [])
+                mapScene
                 Divider()
-                desktopRecord(width: size.width)
+                recordReader(width: size.width)
             }
-            #else
-            let visible = visibleStops(in: size, callouts: projection.callouts)
-            let cards = JourneyCallout.layout(stops: visible, allStops: stops, pins: projection.callouts.pins, size: size)
-            mapScene(cards: cards)
-            #endif
         }
     }
 
-    private func mapScene(cards: [JourneyCallout]) -> some View {
+    private var mapScene: some View {
         let legs = IllustrationJourneyLeg.make(stops: stops, allItems: items)
         let placeTitles = Dictionary(uniqueKeysWithValues: stops.compactMap { stop -> (String, String)? in
             guard let place = displayPlace(for: stop), !place.isEmpty else { return nil }
             return (stop.id, place)
         })
-        return ZStack {
-            LifeIllustrationMapSurface(
-                stops: stops,
-                legs: legs,
-                cards: cards,
-                placeTitles: placeTitles,
-                isDark: colorScheme == .dark,
-                command: mapCommand,
-                featuredItem: featuredItem,
-                featuredArtwork: featuredItem.flatMap { store.imageURL(for: $0) },
-                onSelectStop: { stop in
-                    #if os(macOS)
-                    if let featuredItem, stop.contains(id: featuredItem.id) {
-                        detail = featuredItem
-                    } else {
-                        selectedRecordID = stop.primary.id
-                    }
-                    #else
-                    detail = stop.illustrations.first { $0.id == initialID } ?? stop.primary
-                    #endif
-                }
-            ) { value in
-                if projection != value {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { projection = value }
+        return LifeIllustrationMapSurface(
+            stops: stops,
+            legs: legs,
+            placeTitles: placeTitles,
+            isDark: colorScheme == .dark,
+            command: mapCommand,
+            featuredItem: featuredItem,
+            featuredArtwork: featuredItem.flatMap { store.imageURL(for: $0) },
+            onSelectStop: { stop in
+                if let featuredItem, stop.contains(id: featuredItem.id) {
+                    detail = featuredItem
+                } else {
+                    selectedRecordID = stop.primary.id
                 }
             }
-            .accessibilityIdentifier("lifeIllustration.map.surface")
-            .brightness(colorScheme == .dark ? 0.03 : 0)
-            ForEach(cards) { card in
-                storyCard(card)
-                    .frame(width: card.frame.width, height: card.frame.height)
-                    .position(x: card.frame.midX, y: card.frame.midY)
+        ) { value in
+            if projection != value {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { projection = value }
             }
         }
+        .accessibilityIdentifier("lifeIllustration.map.surface")
+        .brightness(colorScheme == .dark ? 0.03 : 0)
         .clipped()
         .overlay(alignment: .topTrailing) {
             if !projection.mapLoaded && !projection.mapFailed {
@@ -289,8 +229,7 @@ struct LifeIllustrationJourneyMapView: View {
         }
     }
 
-    #if os(macOS)
-    private var desktopDayTitle: String {
+    private var dayTitle: String {
         let day = referenceDay ?? items.first?.primaryDay ?? ""
         guard let date = try? Date(day, strategy: .iso8601.year().month().day()) else { return day }
         var calendar = Calendar(identifier: .gregorian)
@@ -304,7 +243,7 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     @ViewBuilder
-    private func desktopRecord(width: CGFloat) -> some View {
+    private func recordReader(width: CGFloat) -> some View {
         let records = items
         if let item = featuredItem, let index = records.firstIndex(where: { $0.id == item.id }),
            let stop = stops.first(where: { $0.contains(id: item.id) }) {
@@ -358,7 +297,11 @@ struct LifeIllustrationJourneyMapView: View {
             }
             .padding(.horizontal, narrow ? 16 : 22)
             .padding(.vertical, 8)
+            #if os(iOS)
+            .frame(minHeight: narrow ? 154 : 140, alignment: .top)
+            #else
             .frame(height: narrow ? 118 : 108, alignment: .top)
+            #endif
         }
     }
 
@@ -366,7 +309,7 @@ struct LifeIllustrationJourneyMapView: View {
         Button(action: action) {
             Image(systemName: previous ? "chevron.left" : "chevron.right")
                 .font(.caption.weight(.medium))
-                .frame(width: 24, height: 24).contentShape(Rectangle())
+                .frame(width: controlSize, height: controlSize).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .keyboardShortcut(previous ? .leftArrow : .rightArrow, modifiers: [])
@@ -381,21 +324,16 @@ struct LifeIllustrationJourneyMapView: View {
             sendMapCommand(.revealStop(stop.id))
         }
     }
-    #endif
 
     private var featuredItem: LifeIllustration? {
-        #if os(macOS)
         items.first { $0.id == (selectedRecordID ?? initialID) } ?? items.first
-        #else
-        nil
-        #endif
     }
 
-    private var showsFitControl: Bool {
-        #if os(macOS)
-        true
+    private var controlSize: CGFloat {
+        #if os(iOS)
+        44
         #else
-        projection.cameraCustomized
+        24
         #endif
     }
 
@@ -407,7 +345,7 @@ struct LifeIllustrationJourneyMapView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(JourneyPalette.cardInk(for: colorScheme))
-                    .frame(width: 34, height: 34)
+                    .frame(width: max(34, controlSize), height: max(34, controlSize))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -424,32 +362,30 @@ struct LifeIllustrationJourneyMapView: View {
                 Image(systemName: "minus")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(JourneyPalette.cardInk(for: colorScheme))
-                    .frame(width: 34, height: 34)
+                    .frame(width: max(34, controlSize), height: max(34, controlSize))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("缩小地图")
             .accessibilityIdentifier("lifeIllustration.map.zoomOut")
 
-            if showsFitControl {
-                Rectangle()
-                    .fill(JourneyPalette.cardBorder(for: colorScheme, selected: false))
-                    .frame(width: 22, height: 0.7)
+            Rectangle()
+                .fill(JourneyPalette.cardBorder(for: colorScheme, selected: false))
+                .frame(width: 22, height: 0.7)
 
-                Button {
-                    sendMapCommand(.fitAll)
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(JourneyPalette.cardInk(for: colorScheme))
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!projection.cameraCustomized)
-                .accessibilityLabel("适应全天行程")
-                .accessibilityIdentifier("lifeIllustration.map.fitAll")
+            Button {
+                sendMapCommand(.fitAll)
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(JourneyPalette.cardInk(for: colorScheme))
+                    .frame(width: max(34, controlSize), height: max(34, controlSize))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(!projection.cameraCustomized)
+            .accessibilityLabel("适应全天行程")
+            .accessibilityIdentifier("lifeIllustration.map.fitAll")
         }
         .background(JourneyPalette.cardFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
@@ -457,177 +393,6 @@ struct LifeIllustrationJourneyMapView: View {
                 .strokeBorder(JourneyPalette.cardBorder(for: colorScheme, selected: false), lineWidth: 0.8)
         }
         .shadow(color: JourneyPalette.cardShadow(for: colorScheme), radius: 8, y: 2)
-    }
-
-    @ViewBuilder
-    private func storyCard(_ card: JourneyCallout) -> some View {
-        let stop = card.stop
-        let focused = stop.illustrations.first { $0.id == initialID } ?? stop.primary
-        let isFocusedStop = stop.contains(id: initialID)
-        let placeTitle = displayPlace(for: stop)
-
-        if card.compact {
-            compactStoryCard(card: card, stop: stop, focused: focused, isFocusedStop: isFocusedStop, placeTitle: placeTitle)
-        } else if stop.illustrations.count == 1 {
-            Button { detail = focused } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    cardHeader(place: placeTitle, stay: stop.stayCaption, count: 1)
-                    HStack(spacing: 8) {
-                        Text(focused.summary ?? focused.caption)
-                            .font(.system(size: 11))
-                            .foregroundStyle(JourneyPalette.cardBody(for: colorScheme))
-                            .lineSpacing(1.8)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let url = store.imageURL(for: focused) {
-                            LifeIllustrationImageView(url: url)
-                                .frame(width: 50, height: 50)
-                                .rotationEffect(.degrees(focused.stickerAngle))
-                        }
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .modifier(JourneyCardSurface(selected: isFocusedStop))
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("lifeIllustration.map.card.\(card.id)")
-            .contextMenu {
-                Button("查看转录", systemImage: "text.alignleft") { closeMap(); showSource(focused) }
-                Button("删除", systemImage: "trash", role: .destructive) { delete(focused) }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 5) {
-                Button { detail = focused } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        cardHeader(place: placeTitle, stay: stop.stayCaption, count: stop.illustrations.count)
-                        Text(focused.summary ?? focused.caption)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(JourneyPalette.cardBody(for: colorScheme))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                multiStickerRow(stop: stop, iconSize: 42)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .modifier(JourneyCardSurface(selected: isFocusedStop))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("lifeIllustration.map.card.\(card.id)")
-        }
-    }
-
-    @ViewBuilder
-    private func compactStoryCard(
-        card: JourneyCallout,
-        stop: IllustrationJourneyStop,
-        focused: LifeIllustration,
-        isFocusedStop: Bool,
-        placeTitle: String?
-    ) -> some View {
-        if stop.illustrations.count == 1 {
-            Button { detail = focused } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text((placeTitle?.isEmpty == false ? placeTitle! : focused.stampExcerpt))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(JourneyPalette.cardInk(for: colorScheme))
-                            .lineLimit(1)
-                        Text(stop.stayCaption)
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundStyle(JourneyPalette.cardMuted(for: colorScheme))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if let url = store.imageURL(for: focused) {
-                        LifeIllustrationImageView(url: url)
-                            .frame(width: 38, height: 38)
-                            .rotationEffect(.degrees(focused.stickerAngle))
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                .modifier(JourneyCardSurface(selected: isFocusedStop))
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("lifeIllustration.map.card.\(card.id)")
-            .contextMenu {
-                Button("查看转录", systemImage: "text.alignleft") { closeMap(); showSource(focused) }
-                Button("删除", systemImage: "trash", role: .destructive) { delete(focused) }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 4) {
-                Button { detail = focused } label: {
-                    cardHeader(place: placeTitle ?? focused.stampExcerpt, stay: stop.stayCaption, count: stop.illustrations.count)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                multiStickerRow(stop: stop, iconSize: 30)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .modifier(JourneyCardSurface(selected: isFocusedStop))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("lifeIllustration.map.card.\(card.id)")
-        }
-    }
-
-    @ViewBuilder
-    private func multiStickerRow(stop: IllustrationJourneyStop, iconSize: CGFloat) -> some View {
-        let content = HStack(spacing: 6) {
-            ForEach(stop.illustrations) { item in
-                Button { detail = item } label: {
-                    if let url = store.imageURL(for: item) {
-                        LifeIllustrationImageView(url: url)
-                            .frame(width: iconSize, height: iconSize)
-                            .rotationEffect(.degrees(item.stickerAngle))
-                            .padding(3)
-                            .background(
-                                JourneyPalette.thumbnailChip(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(JourneyPalette.cardBorder(for: colorScheme, selected: item.id == initialID), lineWidth: 0.7)
-                            }
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.stampExcerpt)
-                .accessibilityIdentifier("lifeIllustration.map.sticker.\(item.id)")
-                .contextMenu {
-                    Button("查看转录", systemImage: "text.alignleft") { closeMap(); showSource(item) }
-                    Button("删除", systemImage: "trash", role: .destructive) { delete(item) }
-                }
-            }
-        }
-        if stop.illustrations.count > 3 {
-            ScrollView(.horizontal, showsIndicators: false) { content }
-        } else {
-            content
-        }
-    }
-
-    private func cardHeader(place: String?, stay: String, count: Int) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if let place, !place.isEmpty {
-                Text(place)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(JourneyPalette.cardInk(for: colorScheme))
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Text(count > 1 ? "\(stay) · \(count)" : stay)
-                .font(.system(size: 10, weight: .regular, design: .monospaced))
-                .foregroundStyle(JourneyPalette.cardMuted(for: colorScheme))
-                .fixedSize()
-        }
     }
 
     private func delete(_ item: LifeIllustration) {
@@ -670,15 +435,14 @@ enum JourneyPlaceFormatter {
     }
 }
 
-#if os(macOS)
 private struct JourneyRecordArtwork: View {
     let url: URL
-    @State private var artwork: NSImage?
+    @State private var artwork: PlatformIllustrationImage?
 
     var body: some View {
         Color.clear.overlay {
             if let artwork {
-                Image(nsImage: artwork).resizable().scaledToFit()
+                Image(illustration: artwork).resizable().scaledToFit()
             }
         }
         .task(id: url) {
@@ -687,7 +451,6 @@ private struct JourneyRecordArtwork: View {
         }
     }
 }
-#endif
 
 private struct JourneyCardSurface: ViewModifier {
     let selected: Bool
@@ -716,12 +479,6 @@ private enum JourneyPalette {
         scheme == .dark
             ? Color(red: 0.148, green: 0.143, blue: 0.136).opacity(0.95)
             : Color(red: 0.992, green: 0.988, blue: 0.976).opacity(0.96)
-    }
-
-    static func thumbnailChip(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.195, green: 0.188, blue: 0.178)
-            : Color(red: 0.968, green: 0.960, blue: 0.942)
     }
 
     static func cardBorder(for scheme: ColorScheme, selected: Bool) -> Color {
@@ -755,39 +512,4 @@ private enum JourneyPalette {
             : Color(red: 0.12, green: 0.10, blue: 0.08).opacity(0.09)
     }
 
-    static func routeCasing(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.095, green: 0.090, blue: 0.084).opacity(0.92)
-            : Color(red: 0.992, green: 0.988, blue: 0.976).opacity(0.94)
-    }
-
-    static func routeRibbon(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.925, green: 0.902, blue: 0.855)
-            : Color(red: 0.175, green: 0.162, blue: 0.146)
-    }
-
-    static func connectorStem(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.88, green: 0.85, blue: 0.80).opacity(0.62)
-            : Color(red: 0.22, green: 0.20, blue: 0.18).opacity(0.60)
-    }
-
-    static func pinFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.935, green: 0.914, blue: 0.872)
-            : Color(red: 0.145, green: 0.136, blue: 0.125)
-    }
-
-    static func pinRim(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.13, green: 0.12, blue: 0.11)
-            : Color(red: 0.992, green: 0.988, blue: 0.976)
-    }
-
-    static func pinText(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.12, green: 0.11, blue: 0.10)
-            : Color(red: 0.985, green: 0.978, blue: 0.960)
-    }
 }
