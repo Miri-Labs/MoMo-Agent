@@ -192,6 +192,27 @@ class RuntimeTests(unittest.TestCase):
             install.assert_called_once_with(self.data)
         self.assertEqual(runtime.fingerprint(), json.loads(marker.read_text()))
 
+    def test_existing_source_environment_upgrades_claude_and_retries_after_failure(self):
+        executable, marker, record = self.prepared_fixture()
+        record["extras"] = ["mcp", "messaging"]
+        marker.write_text(json.dumps(record))
+        with (
+            patch.object(runtime, "child_environment", return_value={}),
+            patch.object(runtime.subprocess, "run", side_effect=OSError("offline")),
+            self.assertRaises(OSError),
+        ):
+            runtime._prepare_base_python(self.data)
+        self.assertEqual(record, json.loads(marker.read_text()))
+        with (
+            patch.object(runtime, "child_environment", return_value={}),
+            patch.object(runtime.subprocess, "run") as sync,
+            patch.object(runtime, "prepare_access"),
+        ):
+            runtime._prepare_base_python(self.data)
+        self.assertIn("anthropic", sync.call_args.args[0])
+        self.assertIn("--inexact", sync.call_args.args[0])
+        self.assertEqual(runtime.prepared_python(self.data), executable)
+
     def test_missing_python_is_not_accepted_after_a_source_move(self):
         executable, marker, record = self.prepared_fixture()
         executable.unlink()

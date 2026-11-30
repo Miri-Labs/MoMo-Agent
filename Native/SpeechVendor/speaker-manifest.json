@@ -7,7 +7,7 @@
   },
   "sources": {
     "eres2netv2.onnx": {
-      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
+      "url": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
       "upstream": "https://modelscope.cn/models/iic/speech_eres2netv2_sv_zh-cn_16k-common",
       "sha256": "bf1a75b9930474cf3389ef415e6e5d38ca96fea4a3a00f7e301d080a58ee2239",
       "license": "Apache-2.0"
