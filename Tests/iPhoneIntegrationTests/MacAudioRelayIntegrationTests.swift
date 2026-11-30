@@ -114,7 +114,7 @@ final class MacAudioRelayIntegrationTests: XCTestCase {
         XCTAssertEqual(snapshot.document.spans[1].speaker, "Alex")
         XCTAssertEqual(snapshot.document.spans[1].chunkID, pending[1].chunkID)
 
-        // Verify Timeline & RecordingSummary reflect complete state (not stuck on "等待 Mac 转录")
+        // Verify Timeline & RecordingSummary reflect complete state (not stuck on "等待转录")
         let summary = try await archive.recordingSummary(sessionID: sessionID)
         XCTAssertEqual(summary.transcriptionState, .transcribed)
         let timelineWin = try await archive.timelineWindow(containing: snapshot.document.source(for: snapshot.document.spans[0]))

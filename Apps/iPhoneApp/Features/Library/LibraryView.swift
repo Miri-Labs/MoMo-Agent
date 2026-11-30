@@ -271,7 +271,7 @@ struct LibraryView: View {
                             .accessibilityHidden(true)
                     }
                     if !isToday, let processed = progress.processed, remaining >= 0.01 {
-                        Text(active ? "Mac 正在转录" : "转录进度")
+                        Text(active ? String(localized: "正在转录") : String(localized: "转录进度"))
                         Text("\(Int(min(1, processed / progress.received) * 100))%")
                             .foregroundStyle(MoMoPalette.muted)
                     } else {
@@ -304,12 +304,12 @@ struct LibraryView: View {
             return Text("\(TimelineDate.duration(progress.awaitingSync))原音待同步")
         }
         if uploader?.isUploading == true {
-            return Text("正在上传到 Mac · \(TimelineDate.liveDuration(remaining))待转录")
+            return Text("正在上传 · \(TimelineDate.liveDuration(remaining))待转录")
         }
         if (uploader?.macStatus?.queue.processing ?? 0) > 0 {
-            return Text("Mac 正在转录 · \(TimelineDate.liveDuration(remaining))待完成")
+            return Text("正在转录 · \(TimelineDate.liveDuration(remaining))待完成")
         }
-        return Text("\(TimelineDate.duration(remaining))等待 Mac 转录")
+        return Text("\(TimelineDate.duration(remaining))等待转录")
     }
 
     private var selectedDayFileIssues: [RecordingFileIssue] {

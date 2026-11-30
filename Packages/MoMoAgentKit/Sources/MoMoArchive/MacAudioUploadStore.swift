@@ -278,7 +278,7 @@ extension ArchiveStore {
     }
 
     /// Updates local `transcription_jobs` from Mac's chunk transcription status (`done` / `silent` / `failed`)
-    /// so Timeline & RecordingSummary leave "等待 Mac 转录" cleanly without requiring local iPhone ASR.
+    /// so Timeline & RecordingSummary leave "等待转录" cleanly without requiring local iPhone ASR.
     public func markMacAudioChunksStatus(_ statuses: [UUID: String]) throws -> Int {
         guard !statuses.isEmpty else { return 0 }
         var changed = 0

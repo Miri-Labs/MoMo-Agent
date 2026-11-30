@@ -425,7 +425,7 @@ struct RecordingDetailView: View {
 
     private var completionBadge: String? {
         if isProcessing {
-            return String(localized: "Mac 端正在转录")
+            return String(localized: "正在转录")
         }
         guard recording?.transcriptionState == .transcribed,
               coverage?.epochs.contains(where: { !$0.pending.isEmpty || !$0.failed.isEmpty }) != true else { return nil }
@@ -433,7 +433,7 @@ struct RecordingDetailView: View {
     }
 
     private var trailingProgressPrompt: String {
-        String(localized: "Mac 转录完成后，后续文字会自动同步到这里。")
+        String(localized: "转录完成后，文字会显示在这里。")
     }
 
     private var processingStatus: String? {
@@ -441,7 +441,7 @@ struct RecordingDetailView: View {
             return String(localized: "部分内容未能完成转录，已收到的音频会保留。")
         }
         if isProcessing {
-            return String(localized: "Mac 端正在转录，已有内容可以先阅读。")
+            return String(localized: "正在转录，已有内容可以先阅读。")
         }
         if coverage?.epochs.contains(where: { !$0.notReceived.isEmpty }) == true { return String(localized: "还有录音未传到手机，已收到的内容可以先阅读。") }
         if let status = transcriptionPresentation?.status { return status }
@@ -466,8 +466,8 @@ struct RecordingDetailView: View {
             ContentUnavailableView("转写尚未完成", systemImage: "exclamationmark.circle",
                                    description: Text("已收到的录音会保留。重新打开 App 后会再检查待处理内容。"))
         } else if failure == nil {
-            ContentUnavailableView("等待转写", systemImage: "waveform",
-                                   description: Text("转写完成后，文字会显示在这里。"))
+            ContentUnavailableView("等待转录", systemImage: "waveform",
+                                   description: Text("转录完成后，文字会显示在这里。"))
         }
     }
 

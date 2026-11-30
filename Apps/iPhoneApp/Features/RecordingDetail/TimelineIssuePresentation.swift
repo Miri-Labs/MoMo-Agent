@@ -31,7 +31,7 @@ struct TimelineIssuePresentation: Identifiable {
         if failure != nil { return String(localized: "这一段未能整理") }
         switch issue.kind {
         case .waitingForSync: return String(localized: "等待同步")
-        case .waitingForAnalysis: return String(localized: "等待 Mac 转录")
+        case .waitingForAnalysis: return String(localized: "等待转录")
         case .waitingForTranscription: return String(localized: "正在整理文字")
         case .transcriptionFailed: return String(localized: "这一段未能整理")
         case .audioUnavailable: return String(localized: "原音不可用")
@@ -48,9 +48,9 @@ struct TimelineIssuePresentation: Identifiable {
             }
         }
         switch issue.kind {
-        case .waitingForSync: return String(localized: "原音正在从设备同步，到达后会自动上传至 Mac 转录。")
-        case .waitingForAnalysis: return String(localized: "原音已保存，Mac 转录完成后文字会自动显示。")
-        case .waitingForTranscription: return String(localized: "Mac 正在转录这段语音，完成后会自动同步。")
+        case .waitingForSync: return String(localized: "原音同步后会自动转录。")
+        case .waitingForAnalysis: return String(localized: "转录完成后，文字会显示在这里。")
+        case .waitingForTranscription: return String(localized: "转录完成后，文字会显示在这里。")
         case .transcriptionFailed: return String(localized: "这部分处理未完成；已有文字和原音保留。")
         case .audioUnavailable: return String(localized: "这部分原音文件目前不可用；已有文字仍可阅读。")
         case .transcriptUnavailable: return String(localized: "这段录音的本地导出文件与记录不一致，恢复或确认文件版本后即可继续显示文字。")

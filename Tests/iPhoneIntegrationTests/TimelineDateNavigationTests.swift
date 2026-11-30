@@ -513,7 +513,7 @@ final class TimelineDateNavigationTests: XCTestCase {
 
         let pager = try await waitForSingleAlignedPane(stage: "initial-26-day-entry")
         XCTAssertEqual(model.timeline.selectedDay, today)
-        try await assertProgressText(in: window, contains: "1分钟等待Mac转录", excludes: ["%"], name: "pager-initial-today")
+        try await assertProgressText(in: window, contains: "1分钟等待转录", excludes: ["%"], name: "pager-initial-today")
 
         // Simulate a swipe interrupted mid-page (45% yesterday / 55% today, matching the 181pt split).
         let todayAlignedX = pager.contentOffset.x
@@ -580,12 +580,12 @@ final class TimelineDateNavigationTests: XCTestCase {
         window.overrideUserInterfaceStyle = .light
         window.makeKeyAndVisible()
         if dayOffset == 0 {
-            try await assertProgressText(in: window, contains: "1分钟等待Mac转录", excludes: ["%"],
+            try await assertProgressText(in: window, contains: "1分钟等待转录", excludes: ["%"],
                 name: "today-processing-remaining")
             try await receive(archive, root: root, at: at.addingTimeInterval(240), offset: offset, frames: 960_000)
             await model.refresh()
             await model.timeline.load(day)
-            try await assertProgressText(in: window, contains: "2分钟等待Mac转录", excludes: ["%"],
+            try await assertProgressText(in: window, contains: "2分钟等待转录", excludes: ["%"],
                 name: "today-processing-new-arrival")
             while let job = try await archive.claimAnalysisJob(configurationHash: fingerprint) {
                 _ = try await archive.commitTranscript(ticket: job, spans: [TranscriptSpan(chunkID: job.chunkID,
@@ -594,10 +594,10 @@ final class TimelineDateNavigationTests: XCTestCase {
             await model.refresh()
             await model.timeline.load(day)
             XCTAssertEqual(model.timeline.processingProgress[day]?.remaining, 0)
-            try await assertProgressText(in: window, contains: "今天", excludes: ["等待Mac转录", "%", "后台整理"],
+            try await assertProgressText(in: window, contains: "今天", excludes: ["等待转录", "%", "后台整理"],
                 name: "today-processing-complete")
         } else {
-            try await assertProgressText(in: window, contains: "50%", excludes: ["1分钟等待Mac转录", "2分钟等待Mac转录"],
+            try await assertProgressText(in: window, contains: "50%", excludes: ["1分钟等待转录", "2分钟等待转录"],
                 name: "yesterday-processing-progress")
         }
     }
@@ -617,7 +617,7 @@ final class TimelineDateNavigationTests: XCTestCase {
                 .replacingOccurrences(of: " ", with: "")
             visible = text.contains(expected) && !excludes.contains(where: { text.contains($0) })
             if visible {
-                if expected.hasSuffix("等待Mac转录") {
+                if expected.hasSuffix("等待转录") {
                     let line = try XCTUnwrap(request.results?.first {
                         $0.topCandidates(1).first?.string.replacingOccurrences(of: " ", with: "").contains(expected) == true
                     })

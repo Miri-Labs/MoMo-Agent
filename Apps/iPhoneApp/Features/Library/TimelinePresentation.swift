@@ -159,7 +159,7 @@ enum TimelinePresentation {
         if !text.isEmpty { return String(text.prefix(256)).replacingOccurrences(of: "\n", with: " ") }
         switch window.state {
         case .waitingForTranscription: return ""
-        case .waitingForSync: return String(localized: "等待原音传到手机后自动上传至 Mac 转录。")
+        case .waitingForSync: return String(localized: "原音同步后会自动转录。")
         case .failed: return String(localized: "暂未生成文字，原音仍保留。")
         case .complete:
             return window.speechDuration > 0 ? String(localized: "这段有语音，可回听原音。") : String(localized: "未识别到语音")
@@ -173,7 +173,7 @@ enum TimelinePresentation {
             case .partialFailure: String(localized: "部分未完成")
             case .failed: String(localized: "未能整理")
             case .waitingForSync: String(localized: "等待同步")
-            case .pending: String(localized: "等待 Mac 转录")
+            case .pending: String(localized: "等待转录")
             }
         }
     }

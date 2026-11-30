@@ -638,8 +638,8 @@ struct RecordingTranscriptionPresentation {
 
     var status: String? {
         switch activity {
-        case .processing: String(localized: "Mac 端正在转录，完成后自动同步")
-        case .queued: String(localized: "等待同步到 Mac 转录")
+        case .processing: String(localized: "正在转录")
+        case .queued: String(localized: "等待转录")
         case .failed: String(localized: "转录暂未完成，原音已保留")
         case .finished: nil
         }
@@ -649,7 +649,7 @@ struct RecordingTranscriptionPresentation {
 extension RecordingTranscriptionState {
     var title: String {
         switch self {
-        case .pending: String(localized: "等待转写")
+        case .pending: String(localized: "等待转录")
         case .processing: String(localized: "正在处理")
         case .noSpeech: String(localized: "未检测到语音")
         case .completedWithoutText: String(localized: "已处理，无正文")
