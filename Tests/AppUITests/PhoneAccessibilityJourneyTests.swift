@@ -38,6 +38,30 @@ final class PhoneAccessibilityJourneyTests: XCTestCase {
         attach(app, name: "acceptance-relaunch-restores-local-draft-and-session")
     }
 
+    func testUnpairedMacTranscriptionSettingsExplainHowToConnect() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = UUID().uuidString
+        app.launchArguments = ["-iphone.firstUse.completed", "YES", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        defer { app.terminate() }
+        let start = app.buttons["welcome.start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 40))
+        start.tap()
+        let later = app.buttons["稍后配对"]
+        XCTAssertTrue(later.waitForExistence(timeout: 5))
+        later.tap()
+        let more = app.buttons["library.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+        app.buttons["设置"].tap()
+        let speech = app.buttons["settings.speech.mac"]
+        XCTAssertTrue(speech.waitForExistence(timeout: 5))
+        speech.tap()
+        XCTAssertTrue(app.staticTexts["请先连接 Mac"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.activityIndicators.firstMatch.exists)
+    }
+
     func testHomeDrawerAndSettingsKeepNamedReachableControls() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
