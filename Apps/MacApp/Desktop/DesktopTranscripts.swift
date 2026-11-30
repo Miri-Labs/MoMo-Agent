@@ -1422,8 +1422,8 @@ struct DesktopSourceReader: View {
         guard let window else { return (nil, nil) }
         let spanStarts = spans.compactMap(\.recordedAt)
         let spanEnds = spans.compactMap { $0.endAt ?? $0.recordedAt }
-        let wStart = [window.recordedAt, spanStarts.min()].compactMap { $0 }.min()
-        let wEnd = [window.endAt ?? window.recordedAt, spanEnds.max()].compactMap { $0 }.max()
+        let wStart = window.recordedAt ?? spanStarts.min()
+        let wEnd = window.endAt ?? spanEnds.max()
         return (wStart, wEnd)
     }
     private var speakerSignature: Int {
@@ -1512,7 +1512,7 @@ struct DesktopSourceReader: View {
                     .allowsHitTesting(false)
             }
 
-            let showUnavailableAudioHint = audioChunksLoaded && !audioPlayer.hasAudio && !loading && !spans.isEmpty
+            let showUnavailableAudioHint = audioChunksLoaded && !audioPlayer.hasAudio && !loading && (!text.isEmpty || !spans.isEmpty)
             if audioPlayer.hasAudio || showUnavailableAudioHint || speakerBanner != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     if audioPlayer.hasAudio {
@@ -1675,6 +1675,7 @@ struct DesktopSourceReader: View {
         }
         .task(id: "\(documentID)|\(source.revision)") {
             audioChunksLoaded = false
+            audioPlayer.load(sourceID: source.id, chunks: [])
             await more(replacing: true)
             guard !Task.isCancelled else { return }
             let bounds = effectiveAudioWindowBounds
@@ -1683,13 +1684,13 @@ struct DesktopSourceReader: View {
                 guard !Task.isCancelled else { return }
                 audioPlayer.load(
                     sourceID: source.id,
-                    chunks: chunks,
+                    chunks: window == nil || (bounds.start != nil && bounds.end != nil) ? chunks : [],
                     windowStart: bounds.start,
                     windowEnd: bounds.end,
                     spans: intervals
                 )
+                audioChunksLoaded = true
             }
-            audioChunksLoaded = true
         }
         .onChange(of: spans) { _, _ in
             audioPlayer.updateSpanIntervals(spanAudioIntervals)

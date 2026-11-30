@@ -74,15 +74,15 @@ enum DesktopAudioTimelineChecks {
         precondition(full.segments.map(\.chunk.chunkId) == ["c0", "c1", "c2"])
         precondition(abs(full.totalDurationSec - 180.0) < 0.001)
 
-        // Single-chunk sentence [1012.0, 1018.5] -> [12.0, 18.65]
+        // Single-chunk sentence [1012.0, 1018.5] -> [12.0, 18.5]
         let r1 = full.spanOffsetRange(startWallClock: 1_012.0, endWallClock: 1_018.5)!
         precondition(abs(r1.startOffset - 12.0) < 0.001)
-        precondition(abs((r1.endOffset ?? 0) - 18.65) < 0.001)
+        precondition(abs((r1.endOffset ?? 0) - 18.5) < 0.001)
 
-        // Cross-chunk sentence [1058.0, 1064.0] across c0 -> c1 -> [58.0, 64.15]
+        // Cross-chunk sentence [1058.0, 1064.0] across c0 -> c1 -> [58.0, 64.0]
         let rCross = full.spanOffsetRange(startWallClock: 1_058.0, endWallClock: 1_064.0)!
         precondition(abs(rCross.startOffset - 58.0) < 0.001)
-        precondition(abs((rCross.endOffset ?? 0) - 64.15) < 0.001)
+        precondition(abs((rCross.endOffset ?? 0) - 64.0) < 0.001)
 
         // Sentence ending right before a pause gap [1116.0, 1120.0] clamps at 120.0 (never jumps to 2000s!)
         let rBeforeGap = full.spanOffsetRange(startWallClock: 1_116.0, endWallClock: 1_120.0)!
@@ -99,6 +99,12 @@ enum DesktopAudioTimelineChecks {
         // 2. Window scoping excludes distant chunks and never falls back to wrong-hour audio
         let winScoped = DesktopAudioTimeline(chunks: [c0, c1, cGap], windowStart: 2_005, windowEnd: 2_045)
         precondition(winScoped.segments.map(\.chunk.chunkId) == ["c2"])
+        precondition(winScoped.totalDurationSec == 40)
+        precondition(winScoped.chunkPosition(forOffset: 0).withinChunk == 5)
+        precondition(winScoped.wallClock(forOffset: 40) == 2_045)
+        precondition(!winScoped.canPlay(startWallClock: 2_046, endWallClock: 2_050))
+        let shortSpan = winScoped.spanOffsetRange(startWallClock: 2_010, endWallClock: 2_010.05)!
+        precondition(abs((shortSpan.endOffset ?? 0) - 5.05) < 0.001)
         let emptyWin = DesktopAudioTimeline(chunks: [c0, c1], windowStart: 5_000, windowEnd: 5_060)
         precondition(emptyWin.isEmpty)
 
@@ -139,6 +145,17 @@ enum DesktopAudioTimelineChecks {
             // Clicking a second span switches immediately to spB
             player.toggleSpan(id: "spB", startWallClock: 10_001.1, endWallClock: 10_001.8)
             precondition(player.isPlaying && player.activeSpanID == "spB")
+        }
+        if player.isPlaying {
+            try await Task.sleep(for: .milliseconds(850))
+            precondition(!player.isPlaying)
+            precondition(abs(player.currentTimeSec - 1.8) < 0.001)
+
+            player.load(sourceID: "trimmed", chunks: [liveChunk], windowStart: 10_000.5, windowEnd: 10_000.8)
+            player.togglePlayPause()
+            try await Task.sleep(for: .milliseconds(450))
+            precondition(!player.isPlaying)
+            precondition(abs(player.currentTimeSec - 0.3) < 0.001)
         }
         player.stop()
         precondition(!player.isPlaying && player.activeSpanID == nil)
