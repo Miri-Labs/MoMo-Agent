@@ -54,9 +54,6 @@ struct LibraryView: View {
             if !searching, !selectedDayFileIssues.isEmpty {
                 fileIssueBanner(selectedDayFileIssues).padding(.horizontal, 24)
             }
-            if !searching, let uploader, shouldShowMacRelayBanner(uploader) {
-                macRelayBanner(uploader).padding(.horizontal, 24)
-            }
             if !searching, let progress = timeline.processingProgress[timeline.selectedDay], progress.received > 0,
                (progress.remaining ?? 0) >= 0.01 || progress.awaitingSync > 0 {
                 processingProgress(progress).padding(.horizontal, 24)
@@ -83,7 +80,8 @@ struct LibraryView: View {
                     else if let first = sources.first { discuss(first) }
                 }, initialMarkID: destination.markID, initialSpanID: destination.spanID, onSpeakersChanged: onSpeakersChanged,
                 resolveFiles: resolveFiles, openRecording: { openRecording($0) },
-                requestWatchStatus: requestWatchStatus)
+                requestWatchStatus: requestWatchStatus,
+                onAppearSync: uploader.map { u in { await u.syncRemoteTranscriptsFromMac() } })
         }
         .navigationDestination(item: $recordingID) { id in
             RecordingDetailView(sessionID: id, library: model, playback: playback,
@@ -237,51 +235,6 @@ struct LibraryView: View {
                 .accessibilityIdentifier("timeline.search.toggle")
         }
         .foregroundStyle(MoMoPalette.ink).padding(.horizontal, 16)
-    }
-
-    private func shouldShowMacRelayBanner(_ uploader: AudioUploadCoordinator) -> Bool {
-        let macQueue = (uploader.macStatus?.queue.pending ?? 0) + (uploader.macStatus?.queue.processing ?? 0)
-        return uploader.pendingCount > 0 || uploader.failedCount > 0 || uploader.isUploading || macQueue > 0
-    }
-
-    private func macRelayBanner(_ uploader: AudioUploadCoordinator) -> some View {
-        let macQueue = (uploader.macStatus?.queue.pending ?? 0) + (uploader.macStatus?.queue.processing ?? 0)
-        let pendingTotal = uploader.pendingCount + uploader.failedCount
-        let activelySyncing = uploader.isUploading
-        return HStack(spacing: 10) {
-            if activelySyncing || macQueue > 0 {
-                ProgressView().controlSize(.mini).accessibilityHidden(true)
-            } else {
-                Image(systemName: "arrow.triangle.2.circlepath.circle")
-                    .foregroundStyle(MoMoPalette.muted)
-                    .accessibilityHidden(true)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                if activelySyncing {
-                    Text("正在自动同步到 Mac（待传 \(pendingTotal) 段）…")
-                        .phoneText(.metadata).monospacedDigit()
-                } else if macQueue > 0 {
-                    Text("Mac 正在转录（队列 \(macQueue) 段）…")
-                        .phoneText(.metadata).monospacedDigit()
-                } else if pendingTotal > 0 {
-                    Text("等待自动同步到 Mac（\(pendingTotal) 段）")
-                        .phoneText(.metadata).monospacedDigit()
-                }
-                if let err = uploader.lastError {
-                    Text(err).phoneText(.caption).foregroundStyle(MoMoPalette.muted).lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-            if !uploader.isUploading && pendingTotal > 0 {
-                Button(uploader.lastError != nil ? "重试" : "同步") {
-                    uploader.retryNow()
-                }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
-                .tint(MoMoPalette.ink)
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(MoMoPalette.surface, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func processingProgress(_ progress: TimelineDayProgress) -> some View {

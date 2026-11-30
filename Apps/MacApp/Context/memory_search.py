@@ -19,6 +19,7 @@ from transcript_speakers import classify_transcript_span
 KINDS = ("note", "recording", "chat", "connector")
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 160
+_SCHEMA_READY_KEYS: set[tuple[str, int]] = set()
 QUERY_HELP = (
     "Search shared Markdown memory, original recording spans, chat, and synced external connector items (Feishu messages/docs & Email) by relevance. "
     "For vague wording, supply up to 3 focused alternative_queries (synonyms, names, technical terms, "
@@ -94,22 +95,26 @@ class MemorySearch:
             self.path.chmod(0o600)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA secure_delete=ON")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, signature TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS documents(
-                    id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
-                    kind TEXT NOT NULL, content TEXT NOT NULL, metadata TEXT NOT NULL,
-                    title TEXT NOT NULL, revision TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS passages(
-                    id INTEGER PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                    start INTEGER NOT NULL, end INTEGER NOT NULL);
-                CREATE INDEX IF NOT EXISTS passages_document ON passages(document_id);
-                CREATE VIRTUAL TABLE IF NOT EXISTS recall USING fts5(title, body, tokenize='porter unicode61');
-                CREATE TRIGGER IF NOT EXISTS delete_passage AFTER DELETE ON passages BEGIN
-                    DELETE FROM recall WHERE rowid=old.id;
-                END;
-            """)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            schema_key = (str(self.path.resolve()), self.path.stat().st_ino)
+            if schema_key not in _SCHEMA_READY_KEYS:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, signature TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS documents(
+                        id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+                        kind TEXT NOT NULL, content TEXT NOT NULL, metadata TEXT NOT NULL,
+                        title TEXT NOT NULL, revision TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS passages(
+                        id INTEGER PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                        start INTEGER NOT NULL, end INTEGER NOT NULL);
+                    CREATE INDEX IF NOT EXISTS passages_document ON passages(document_id);
+                    CREATE VIRTUAL TABLE IF NOT EXISTS recall USING fts5(title, body, tokenize='porter unicode61');
+                    CREATE TRIGGER IF NOT EXISTS delete_passage AFTER DELETE ON passages BEGIN
+                        DELETE FROM recall WHERE rowid=old.id;
+                    END;
+                """)
+                _SCHEMA_READY_KEYS.add(schema_key)
             with db:
                 self._refresh(db)
             yield db
@@ -123,9 +128,34 @@ class MemorySearch:
             if known.get(group) == signature:
                 return
             documents = load()
-            db.execute("DELETE FROM groups WHERE id=?", (group,))
-            db.execute("INSERT INTO groups VALUES(?,?)", (group, signature))
+            if group in known:
+                existing = {
+                    row["id"]: (row["kind"], row["content"], row["title"], row["revision"])
+                    for row in db.execute(
+                        "SELECT id, kind, content, title, revision FROM documents WHERE group_id=?",
+                        (group,),
+                    )
+                }
+                db.execute("UPDATE groups SET signature=? WHERE id=?", (signature, group))
+            else:
+                existing = {}
+                db.execute("INSERT INTO groups VALUES(?,?)", (group, signature))
+            seen_ids = set()
             for identity, kind, text, metadata, title, revision in documents:
+                seen_ids.add(identity)
+                prev = existing.get(identity)
+                if prev is not None:
+                    prev_kind, prev_text, prev_title, prev_rev = prev
+                    if prev_kind == kind and prev_text == text and prev_title == title:
+                        if prev_rev != revision:
+                            # Metadata-only change (e.g. active recording's source_revision bumped):
+                            # update metadata/revision in place without churning FTS5 passages.
+                            db.execute(
+                                "UPDATE documents SET metadata=?, revision=? WHERE id=?",
+                                (metadata, revision, identity),
+                            )
+                        continue
+                    db.execute("DELETE FROM documents WHERE id=?", (identity,))
                 db.execute("INSERT INTO documents VALUES(?,?,?,?,?,?,?)",
                            (identity, group, kind, text, metadata, title, revision))
                 title_terms = " ".join(terms(title, indexing=True))
@@ -136,6 +166,9 @@ class MemorySearch:
                                (cursor.lastrowid, title_terms, " ".join(terms(text[start:end], indexing=True))))
                     if end == len(text):
                         break
+            stale_ids = existing.keys() - seen_ids
+            if stale_ids:
+                db.executemany("DELETE FROM documents WHERE id=?", ((doc_id,) for doc_id in stale_ids))
 
         memory = MoMoMemory(self.data)
         root = memory.memories_dir.resolve()
@@ -247,7 +280,7 @@ class MemorySearch:
 
         db.executemany("DELETE FROM groups WHERE id=?", ((key,) for key in known.keys() - live))
 
-    def search(self, query, alternative_queries=None, kind="all", limit=10):
+    def _validate_search(self, query, alternative_queries, kind, limit):
         if not isinstance(query, str) or not query.strip() or len(query) > 300:
             raise ValueError("query must contain 1...300 characters")
         alternatives = [] if alternative_queries is None else alternative_queries
@@ -257,48 +290,65 @@ class MemorySearch:
             raise ValueError("alternative_queries must contain at most 3 queries of 1...300 characters")
         if kind not in ("all", *KINDS) or type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("Invalid kind or limit (1...50)")
-        queries = list(dict.fromkeys(q.strip() for q in [query, *alternatives]))
+        return list(dict.fromkeys(q.strip() for q in [query, *alternatives]))
+
+    def _query_db(self, db, queries, kind, limit):
         hits, scores, per_query = {}, defaultdict(float), []
         candidate_overflow = False
-        with self._index() as db:
-            for q in queries:
-                words = list(dict.fromkeys(terms(q)))
-                expression = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
-                if not expression:
-                    per_query.append([])
-                    continue
-                rows = db.execute("""WITH ranked AS MATERIALIZED (
-                        SELECT p.document_id, p.start, p.end, bm25(recall, 2.0, 1.0) AS rank
-                        FROM recall JOIN passages p ON p.id=recall.rowid JOIN documents d ON d.id=p.document_id
-                        WHERE recall MATCH ? AND (?='all' OR d.kind=?)
-                    ), best AS (
-                        SELECT *, row_number() OVER (PARTITION BY document_id ORDER BY rank,start) AS position FROM ranked
-                    )
-                    SELECT d.id,d.kind,d.metadata,d.revision,b.start,b.end,b.rank,
-                           substr(d.content,b.start+1,b.end-b.start) AS snippet, length(d.content) AS total
-                    FROM best b JOIN documents d ON d.id=b.document_id
-                    WHERE b.position=1 ORDER BY b.rank,d.id LIMIT 51""",
-                                  (expression, kind, kind)).fetchall()
-                candidate_overflow |= len(rows) > 50
-                unique = {row["id"]: row for row in rows[:50]}
-                ranked = list(unique)
-                per_query.append(ranked)
-                for rank, identity in enumerate(ranked, 1):
-                    scores[identity] += 1 / (40 + rank)
-                    if identity not in hits or unique[identity]["rank"] < hits[identity]["rank"]:
-                        hits[identity] = unique[identity]
-            # Reserve each query's best hit before filling by fused rank so a
-            # single popular topic cannot crowd out a different question facet.
-            order = list(dict.fromkeys([r[0] for r in per_query if r] + sorted(scores, key=lambda k: (-scores[k], k))))
-            matches = []
-            for identity in order[:limit]:
-                row = hits[identity]
-                match = self._result(row, row["snippet"], row["start"], row["total"])
-                match["score"] = round(scores[identity], 6)
-                match["matched_queries"] = [q for q, ids in zip(queries, per_query) if identity in ids]
-                matches.append(match)
+        for q in queries:
+            words = list(dict.fromkeys(terms(q)))
+            expression = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
+            if not expression:
+                per_query.append([])
+                continue
+            rows = db.execute("""WITH ranked AS MATERIALIZED (
+                    SELECT p.document_id, p.start, p.end, bm25(recall, 2.0, 1.0) AS rank
+                    FROM recall JOIN passages p ON p.id=recall.rowid JOIN documents d ON d.id=p.document_id
+                    WHERE recall MATCH ? AND (?='all' OR d.kind=?)
+                ), best AS (
+                    SELECT *, row_number() OVER (PARTITION BY document_id ORDER BY rank,start) AS position FROM ranked
+                )
+                SELECT d.id,d.kind,d.metadata,d.revision,b.start,b.end,b.rank,
+                       substr(d.content,b.start+1,b.end-b.start) AS snippet, length(d.content) AS total
+                FROM best b JOIN documents d ON d.id=b.document_id
+                WHERE b.position=1 ORDER BY b.rank,d.id LIMIT 51""",
+                              (expression, kind, kind)).fetchall()
+            candidate_overflow |= len(rows) > 50
+            unique = {row["id"]: row for row in rows[:50]}
+            ranked = list(unique)
+            per_query.append(ranked)
+            for rank, identity in enumerate(ranked, 1):
+                scores[identity] += 1 / (40 + rank)
+                if identity not in hits or unique[identity]["rank"] < hits[identity]["rank"]:
+                    hits[identity] = unique[identity]
+        # Reserve each query's best hit before filling by fused rank so a
+        # single popular topic cannot crowd out a different question facet.
+        order = list(dict.fromkeys([r[0] for r in per_query if r] + sorted(scores, key=lambda k: (-scores[k], k))))
+        matches = []
+        for identity in order[:limit]:
+            row = hits[identity]
+            match = self._result(row, row["snippet"], row["start"], row["total"])
+            match["score"] = round(scores[identity], 6)
+            match["matched_queries"] = [q for q, ids in zip(queries, per_query) if identity in ids]
+            matches.append(match)
         return {"method": "bm25_multi_query_rrf", "queries": queries, "matches": matches,
                 "has_more": candidate_overflow or len(order) > limit}
+
+    def search(self, query, alternative_queries=None, kind="all", limit=10):
+        queries = self._validate_search(query, alternative_queries, kind, limit)
+        with self._index() as db:
+            return self._query_db(db, queries, kind, limit)
+
+    def search_batch(self, specs):
+        """Run multiple search specs inside one lock & incremental index refresh."""
+        validated = [
+            (self._validate_search(s["query"], s.get("alternative_queries"), s.get("kind", "all"), s.get("limit", 10)),
+             s.get("kind", "all"),
+             s.get("limit", 10))
+            for s in specs
+        ]
+        with self._index() as db:
+            return [self._query_db(db, queries, kind, limit) for queries, kind, limit in validated]
 
     @staticmethod
     def _result(row, text, offset, total):

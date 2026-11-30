@@ -354,6 +354,24 @@ extension ArchiveStore {
         return ids
     }
 
+    /// Returns `(generation, transcriptVersion)` for all non-deleted local sessions so incremental
+    /// Mac transcript sync can skip historical pre-migration sessions already up-to-date locally.
+    public func localSessionVersions() throws -> [UUID: (generation: Int64, transcriptVersion: Int64)] {
+        let rows = try database.rows(
+            "SELECT id, generation, transcript_version FROM sessions WHERE deleted = 0"
+        )
+        var result: [UUID: (generation: Int64, transcriptVersion: Int64)] = [:]
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            if let id = try? row.requireUUID(0),
+               let gen = try? row.requireInt(1),
+               let ver = try? row.requireInt(2) {
+                result[id] = (generation: gen, transcriptVersion: ver)
+            }
+        }
+        return result
+    }
+
     /// Caches a Mac-authoritative transcript into the local iPhone SQLite archive via `storeDocument`
     /// so Timeline, RecordingDetail, search, and "Discuss with MoMo" citations work seamlessly online & offline.
     public func cacheMacRemoteTranscript(

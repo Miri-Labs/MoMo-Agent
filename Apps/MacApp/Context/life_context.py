@@ -137,20 +137,22 @@ def contextual_memory_recall(
         from memory_search import MemorySearch
 
         searcher = MemorySearch(base)
-        # Blend general cross-source recall with note-focused recall so distilled vault knowledge
-        # and raw historical evidence both surface naturally regardless of directory structure.
-        all_res = searcher.search(
-            queries[0],
-            alternative_queries=queries[1:4],
-            kind="all",
-            limit=min(24, max(12, limit * 3)),
-        )
-        note_res = searcher.search(
-            queries[0],
-            alternative_queries=queries[1:4],
-            kind="note",
-            limit=min(10, max(4, limit)),
-        )
+        # Blend general cross-source recall with note-focused recall in a single lock/refresh pass
+        # so distilled vault knowledge and raw historical evidence both surface without double-indexing.
+        all_res, note_res = searcher.search_batch([
+            {
+                "query": queries[0],
+                "alternative_queries": queries[1:4],
+                "kind": "all",
+                "limit": min(24, max(12, limit * 3)),
+            },
+            {
+                "query": queries[0],
+                "alternative_queries": queries[1:4],
+                "kind": "note",
+                "limit": min(10, max(4, limit)),
+            },
+        ])
     except Exception:
         return []
 

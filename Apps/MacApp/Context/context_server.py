@@ -487,7 +487,18 @@ class ContextService:
                         result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/sources":
                         summarize = query.get("summarize", ["0"])[0] == "1"
-                        result = store.list_sources(after, min(limit, 200), summarize=summarize, include_organization=False)
+                        metadata_only = query.get("metadata_only", ["0"])[0] == "1"
+                        order = query.get("order", ["id"])[0]
+                        if order not in ("id", "updated_desc"):
+                            raise ValueError("Invalid sources order")
+                        result = store.list_sources(
+                            after,
+                            min(limit, 200),
+                            summarize=summarize,
+                            include_organization=False,
+                            metadata_only=metadata_only,
+                            order=order,
+                        )
                         for item in result["items"]:
                             item["summary"] = item.pop("recorded_summary", None); item["organization"] = None
                     elif url.path == "/v1/source":

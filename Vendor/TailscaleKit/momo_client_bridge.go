@@ -63,7 +63,7 @@ func newMoMoLaneTransport(dial momoDialFunc) *momoLaneTransport {
 			},
 			ReadIdleTimeout:            15 * time.Second,
 			PingTimeout:                10 * time.Second,
-			WriteByteTimeout:           30 * time.Second,
+			MaxReadFrameSize:           256 << 10,
 			DisableCompression:         true,
 			StrictMaxConcurrentStreams: false,
 		},

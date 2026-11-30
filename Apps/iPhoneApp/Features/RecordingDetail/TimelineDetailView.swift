@@ -14,6 +14,7 @@ struct TimelineDetailView: View {
     var resolveFiles: ((RecordingFileIssue, RecordingFileRecoveryAction) async throws -> Void)? = nil
     var openRecording: ((UUID) -> Void)? = nil
     var requestWatchStatus: (() -> Void)? = nil
+    var onAppearSync: (() async -> Void)? = nil
     #if DEBUG
     var readingPositionObserver: (@MainActor (TimelineReadingDiagnostic) -> Void)? = nil
     #endif
@@ -76,21 +77,33 @@ struct TimelineDetailView: View {
                     }
                 }.padding(.top, 20)
                 if let window {
+                    let onlyPendingIssues = readableSpans.isEmpty && !entries.isEmpty && entries.allSatisfy { entry in
+                        if case .issue(let issue) = entry { return issue.isPendingWaiting }
+                        return false
+                    }
+                    let hasPendingIssueRow = entries.contains { entry in
+                        if case .issue(let issue) = entry { return issue.isPendingWaiting }
+                        return false
+                    }
                     Section {
-                        ForEach(entries) { entry in
-                            VStack(alignment: .leading, spacing: 0) {
-                                switch entry {
-                                case .paragraph(let paragraph): readingParagraph(paragraph)
-                                case .issue(let issue): issueView(issue, in: window)
+                        if onlyPendingIssues, entries.count == 1, case .issue(let singlePending) = entries[0] {
+                            pendingWindowPlaceholder(singlePending)
+                        } else {
+                            ForEach(entries) { entry in
+                                VStack(alignment: .leading, spacing: 0) {
+                                    switch entry {
+                                    case .paragraph(let paragraph): readingParagraph(paragraph)
+                                    case .issue(let issue): issueView(issue, in: window)
+                                    }
                                 }
                             }
+                            if readableSpans.isEmpty {
+                                Text(window.state == .complete ? (window.speechDuration > 0 ? String(localized: "暂无可读文字，原音仍可回听。") : String(localized: "未识别到语音")) : String(localized: "文字整理好后会显示在这里。"))
+                                    .phoneText(.body).foregroundStyle(MoMoPalette.muted)
+                                    .accessibilityIdentifier("timeline.detail.empty")
+                            }
                         }
-                        if readableSpans.isEmpty {
-                            Text(window.state == .complete ? (window.speechDuration > 0 ? String(localized: "暂无可读文字，原音仍可回听。") : String(localized: "未识别到语音")) : String(localized: "文字整理好后会显示在这里。"))
-                                .phoneText(.body).foregroundStyle(MoMoPalette.muted)
-                                .accessibilityIdentifier("timeline.detail.empty")
-                        }
-                        if let explanation = TimelinePresentation.explanation(window) {
+                        if !hasPendingIssueRow, let explanation = TimelinePresentation.explanation(window) {
                             Text(explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                         }
                         if window.unavailableAudio {
@@ -186,6 +199,11 @@ struct TimelineDetailView: View {
             }
         }
         .task(id: loadIdentity) { await load() }
+        .task(id: id) {
+            if window?.state != .complete {
+                await onAppearSync?()
+            }
+        }
     }
 
     @ViewBuilder
@@ -213,11 +231,36 @@ struct TimelineDetailView: View {
             #endif
     }
 
+    private func pendingWindowPlaceholder(_ issue: TimelineIssuePresentation) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: issue.issue.kind == .waitingForSync ? "arrow.triangle.2.circlepath" : "waveform")
+                    .font(.subheadline)
+                    .foregroundStyle(MoMoPalette.muted)
+                    .accessibilityHidden(true)
+                Text(issue.title)
+                    .phoneText(.metadata)
+                    .foregroundStyle(MoMoPalette.ink)
+            }
+            Text(issue.explanation)
+                .phoneText(.metadata)
+                .foregroundStyle(MoMoPalette.muted)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MoMoPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("timeline.issue.\(issue.id)")
+    }
+
     private func issueView(_ issue: TimelineIssuePresentation, in window: TimelineWindow) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(TimelineDate.time(issue.start, offset: window.id.timezoneOffset, seconds: true))–\(TimelineDate.time(issue.end, offset: window.id.timezoneOffset, seconds: true)) · \(issue.title)")
+        VStack(alignment: .leading, spacing: 6) {
+            Text("\(TimelineDate.time(issue.start, offset: window.id.timezoneOffset, seconds: false))–\(TimelineDate.time(issue.end, offset: window.id.timezoneOffset, seconds: false)) · \(issue.title)")
                 .phoneText(.metadata).monospacedDigit()
-            Text(issue.explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                .foregroundStyle(issue.isPendingWaiting ? MoMoPalette.muted : MoMoPalette.ink)
+            if !issue.isPendingWaiting || issue.issue.kind == .transcriptUnavailable {
+                Text(issue.explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+            }
             if issue.issue.kind == .transcriptUnavailable {
                 let sessionID = issue.issue.source.sessionID
                 HStack(spacing: 16) {

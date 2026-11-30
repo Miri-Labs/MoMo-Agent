@@ -47,6 +47,7 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var signedOut = false
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String?
+    @ObservationIgnored private var lastPrimaryInterface: String?
     @ObservationIgnored var startupTimeout: Duration = .seconds(15)
     @ObservationIgnored var peerMapTimeout: Duration = .seconds(12)
     @ObservationIgnored var peerWarmupTimeout: Duration = .seconds(4)
@@ -432,7 +433,15 @@ final class EmbeddedTailnet {
             Task { @MainActor [weak self] in
                 guard let self, self.generation == attempt else { return }
                 let previous = self.lastPathSignature
+                let previousPrimary = self.lastPrimaryInterface
                 self.lastPathSignature = signature
+                let primaryInterface: String
+                if path.status != .satisfied { primaryInterface = "none" }
+                else if path.usesInterfaceType(.wiredEthernet) { primaryInterface = "wired" }
+                else if path.usesInterfaceType(.wifi) { primaryInterface = "wifi" }
+                else if path.usesInterfaceType(.cellular) { primaryInterface = "cellular" }
+                else { primaryInterface = "other" }
+                self.lastPrimaryInterface = primaryInterface
                 let types = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet, .loopback, .other]
                     .filter { path.usesInterfaceType($0) }.map { String(describing: $0) }
                 var details = [
@@ -446,16 +455,22 @@ final class EmbeddedTailnet {
                     self.invalidateCachedSessions(finishTasks: false)
                 }
                 if self.node != nil {
-                    self.needsProxyCheck = true
-                    self.needsWake = true
-                    self.wakeBreakDERP = true
-                    self.needsPeerWarmup = true
-                    self.lastPeerWarmupAt = nil
-                    if path.status == .satisfied {
-                        // Keep healthy 127.0.0.1 loopback URLSessions alive so WireGuard magicsock roams
-                        // seamlessly across Wi-Fi/Cellular/VPN changes without dropping active SSE streams;
-                        // rebind/restun/break-derp-conns and verify the local bridge in the background.
-                        await self.checkProxyIfNeeded()
+                    // Only break DERP sockets when the primary interface actually switched or recovered
+                    // from .unsatisfied; iOS frequently toggles secondary cellular alongside active Wi-Fi
+                    // (Wi-Fi Assist / multipath), and tearing down a healthy DERP TCP stream causes 15-30s stalls.
+                    let primaryChanged = previousPrimary != nil && previousPrimary != primaryInterface
+                    if primaryChanged || path.status == .unsatisfied {
+                        self.needsProxyCheck = true
+                        self.needsWake = true
+                        self.wakeBreakDERP = true
+                        self.needsPeerWarmup = true
+                        self.lastPeerWarmupAt = nil
+                        if path.status == .satisfied {
+                            // Keep healthy 127.0.0.1 loopback URLSessions alive so WireGuard magicsock roams
+                            // seamlessly across Wi-Fi/Cellular/VPN changes without dropping active SSE streams;
+                            // rebind/restun/break-derp-conns and verify the local bridge in the background.
+                            await self.checkProxyIfNeeded()
+                        }
                     }
                 }
             }
@@ -688,6 +703,7 @@ final class EmbeddedTailnet {
         }
         guard shouldInvalidate else { return }
         let wasInteractive = failedSession === interactiveSession
+        let wasBulk = failedSession === session
         if wasInteractive, isTimeout {
             interactiveConsecutiveTimeouts += 1
             if interactiveConsecutiveTimeouts < 2 {
@@ -698,11 +714,17 @@ final class EmbeddedTailnet {
             interactiveConsecutiveTimeouts = 0
             diagnostics.recordLink("interactivePool", "rotated-after-repeated-timeouts", error: error)
         }
-        if failedSession === session { session = nil }
+        if wasBulk { session = nil }
         if wasInteractive { interactiveSession = nil; interactiveConsecutiveTimeouts = 0 }
         if failedSession === desktopControlSession { desktopControlSession = nil }
         if failedSession === desktopMediaSession { desktopMediaSession = nil }
         failedSession.finishTasksAndInvalidate()
+        // Isolate bulk upload timeouts / stream resets from the live interactive lane:
+        // rotating the bulk pool must NOT rebind magicsock / break DERP while interactive traffic is healthy.
+        if wasBulk, interactiveSession != nil, isTimeout || urlCode == .networkConnectionLost {
+            diagnostics.recordLink("bulkPool", "rotated-isolated", error: error)
+            return
+        }
         needsProxyCheck = true
         if !isTimeout || wasInteractive {
             needsPeerWarmup = true
@@ -872,7 +894,7 @@ final class EmbeddedTailnet {
         if let closing { await closing.value; return }
         diagnostics.recordLink("node", "closing")
         generation = UUID(); watch?.cancel(); watch = nil; up?.cancel(); up = nil
-        pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil
+        pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil; lastPrimaryInterface = nil
         needsRestart = false; localProxyDead = false; needsProxyCheck = false
         needsWake = false; wakeBreakDERP = false; clientProxy = nil; interactiveConsecutiveTimeouts = 0
         peerWarmup?.cancel(); peerWarmup = nil; needsPeerWarmup = true; lastPeerWarmupAt = nil

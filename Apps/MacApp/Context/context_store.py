@@ -540,9 +540,56 @@ class ContextStore:
                     done_by_window.setdefault(lib, []).append((w_start, res))
         return done_by_fp, done_by_window, active_fps
 
-    def list_sources(self, after="", limit=50, summarize=False, include_organization=True):
+    def list_sources(self, after="", limit=50, summarize=False, include_organization=True, metadata_only=False, order="id"):
         if not 1 <= limit <= 200:
             raise ValueError("limit must be 1...200")
+        if metadata_only:
+            if order == "updated_desc":
+                if after and "|" in after:
+                    raw_updated, after_id = after.split("|", 1)
+                    try:
+                        after_updated = float(raw_updated)
+                    except ValueError:
+                        raise ValueError("Invalid sources cursor")
+                    header_rows = self.db.execute(
+                        """SELECT id, revision, hash, updated FROM sources
+                           WHERE deleted=0 AND (updated < ? OR (updated = ? AND id > ?))
+                           ORDER BY updated DESC, id ASC LIMIT ?""",
+                        (after_updated, after_updated, after_id, limit + 1),
+                    ).fetchall()
+                else:
+                    header_rows = self.db.execute(
+                        "SELECT id, revision, hash, updated FROM sources WHERE deleted=0 ORDER BY updated DESC, id ASC LIMIT ?",
+                        (limit + 1,),
+                    ).fetchall()
+            else:
+                header_rows = self.db.execute(
+                    "SELECT id, revision, hash, updated FROM sources WHERE deleted=0 AND id>? ORDER BY id LIMIT ?",
+                    (after, limit + 1),
+                ).fetchall()
+            page_rows = header_rows[:limit]
+            items = [
+                {
+                    "id": hrow["id"],
+                    "revision": hrow["revision"],
+                    "hash": hrow["hash"],
+                    "total_characters": 0,
+                    "preview": None,
+                    "recorded_at": hrow["updated"],
+                    "windows": None,
+                    "recorded_summary": None,
+                    "summary": None,
+                    "suggested_actions": [],
+                    "organization": None,
+                }
+                for hrow in page_rows
+            ]
+            next_cursor = None
+            if len(header_rows) > limit and page_rows:
+                last = page_rows[-1]
+                next_cursor = f"{last['updated']!r}|{last['id']}" if order == "updated_desc" else last["id"]
+            return {"revision": self.revision, "items": items, "next_cursor": next_cursor}
+
         header_rows = self.db.execute(
             "SELECT id, revision, hash, updated FROM sources WHERE deleted=0 AND id>? ORDER BY id LIMIT ?",
             (after, limit + 1),

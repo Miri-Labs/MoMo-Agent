@@ -50,6 +50,7 @@ final class PhoneContextSync {
     @ObservationIgnored private var memoryRetry: (until: Date, error: Error)?
     @ObservationIgnored private var sourceRetry: (until: Date, error: Error)?
     @ObservationIgnored private var reviewRetry: (until: Date, error: Error)?
+    @ObservationIgnored private var consecutiveTransientMemoryFailures = 0
     @ObservationIgnored private var stateNeedsPersistence = false
     @ObservationIgnored private var polling: Task<Void, Never>?
 
@@ -193,6 +194,7 @@ final class PhoneContextSync {
             try await downloadMemories(owner: owner)
             try Task.checkCancellation()
             guard memoryGeneration == owner else { throw CancellationError() }
+            consecutiveTransientMemoryFailures = 0
             failure = nil; memoryRetry = nil
         }
         memoryTask = task
@@ -204,9 +206,16 @@ final class PhoneContextSync {
             recordAuthenticationFailure(error)
             if case AgentClientError.http(409, "revision_conflict", _, _) = error {
                 failure = String(localized: "记忆正在后台更新，稍后自动刷新。")
+            } else if AgentTransportFailure.isTransient(error) {
+                consecutiveTransientMemoryFailures += 1
+                // Keep cached memories quiet during a single transient network blip; the 10s
+                // foreground poller recovers automatically without flashing a disconnect banner.
+                if memories.isEmpty || consecutiveTransientMemoryFailures >= 2 {
+                    failure = String(localized: "笔记暂未刷新，稍后自动重试。")
+                }
             } else {
-                failure = AgentTransportFailure.isTransient(error)
-                    ? String(localized: "笔记暂未刷新，请稍后重试。") : error.localizedDescription
+                consecutiveTransientMemoryFailures = 0
+                failure = error.localizedDescription
             }
             throw error
         }

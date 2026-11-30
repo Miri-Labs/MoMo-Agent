@@ -311,4 +311,34 @@ class ContextTests(unittest.TestCase):
                 span['timezone_offset'] = 0
                 self.assertEqual((dt.timezone.utc, 'recorded_offset'), source_clock(span))
 
+    def test_list_sources_metadata_only_updated_desc_ordering_and_pagination(self):
+        # Create 3 sources whose UUIDs are in reverse order of update timestamp.
+        lib_id = str(uuid.uuid4())
+        sessions = [
+            ('ffffffff-0000-4000-8000-000000000001', 'oldest updated'),
+            ('55555555-0000-4000-8000-000000000002', 'middle updated'),
+            ('00000001-0000-4000-8000-000000000003', 'newest updated'),
+        ]
+        created_ids = []
+        for idx, (sess_id, txt) in enumerate(sessions):
+            p = copy.deepcopy(self.payload)
+            p['library_id'] = lib_id
+            p['session_id'] = sess_id
+            p['spans'] = [dict(id=str(uuid.uuid4()), recorded_at=1796000000 + idx * 60, text=txt, timezone_offset=28800)]
+            p['text_sha256'] = digest(txt)
+            r = self.store.sync_source(p)
+            created_ids.append(r['source_id'])
+            self.store.db.execute('UPDATE sources SET updated=? WHERE id=?', (2_000_000_000.0 + idx * 10.0, r['source_id']))
+        self.store.db.commit()
+
+        page1 = self.store.list_sources(limit=2, metadata_only=True, order='updated_desc')
+        self.assertEqual([created_ids[2], created_ids[1]], [i['id'] for i in page1['items']])
+        self.assertIsNone(page1['items'][0]['windows'])
+        self.assertIsNone(page1['items'][0]['preview'])
+        self.assertIsNotNone(page1['next_cursor'])
+        self.assertIn('|', page1['next_cursor'])
+
+        page2 = self.store.list_sources(after=page1['next_cursor'], limit=2, metadata_only=True, order='updated_desc')
+        self.assertEqual([created_ids[0]], [i['id'] for i in page2['items'][:1]])
+
 if __name__=='__main__': unittest.main()

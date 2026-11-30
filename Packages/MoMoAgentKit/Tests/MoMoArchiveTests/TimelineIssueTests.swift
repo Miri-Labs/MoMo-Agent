@@ -144,6 +144,39 @@ struct TimelineIssueTests {
         }
     }
 
+    @Test func macBackendModeCoalescesContiguousPendingChunksIntoSingleIssue() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let envelopes = try (0..<5).map { idx in
+            try fixture.envelope(
+                chunkID: UUID(),
+                startFrame: Int64(idx) * 1_600,
+                frameCount: 1_600,
+                sequence: Int64(idx)
+            )
+        }
+        for envelope in envelopes {
+            _ = try await store.commitReceivedChunk(fixture.deliver(envelope, to: store))
+        }
+        // Mac-as-Backend mode (configurationFingerprint == nil): 5 consecutive untranscribed chunks
+        // MUST coalesce into ONE single .waitingForAnalysis issue rather than 5 repeated blocks.
+        let window = try #require(await store.timelineDay(day, configurationFingerprint: nil).first)
+        #expect(window.issues.count == 1)
+        #expect(window.issues[0].kind == .waitingForAnalysis)
+        #expect(window.issues[0].source.frames == (try FrameRange(start: 0, count: 8_000)))
+
+        // Settling chunks 0..2 leaves only chunks 3..4 as ONE coalesced issue.
+        _ = try await store.markMacAudioChunksStatus([
+            envelopes[0].manifest.chunkID: "done",
+            envelopes[1].manifest.chunkID: "done",
+            envelopes[2].manifest.chunkID: "silent",
+        ])
+        let updated = try #require(await store.timelineDay(day, configurationFingerprint: nil).first)
+        #expect(updated.issues.count == 1)
+        #expect(updated.issues[0].kind == .waitingForAnalysis)
+        #expect(updated.issues[0].source.frames == (try FrameRange(start: 4_800, count: 3_200)))
+    }
+
     private func failureEpoch(_ fixture: Fixture, id: UUID, at date: Date) throws -> ManifestEnvelope {
         try ManifestEnvelope(manifest: ChunkManifest(sessionID: fixture.sessionID, epochID: id,
             sourceDeviceID: fixture.deviceID, sourceBuild: "timeline-issues", sequence: 0,
