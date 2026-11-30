@@ -147,10 +147,13 @@ func newMoMoServedProxy(localPort int) *momoServedProxy {
 	// WireGuard-encrypted tailnet so mobile clients can multiplex chat, SSE, and sync
 	// streams over a single warm TCP connection without per-request DERP handshakes.
 	h2s := &http2.Server{
-		MaxConcurrentStreams: 256,
-		IdleTimeout:          120 * time.Second,
-		ReadIdleTimeout:      45 * time.Second,
-		PingTimeout:          15 * time.Second,
+		MaxConcurrentStreams:         256,
+		MaxUploadBufferPerConnection: 4 << 20,  // 4 MiB connection upload window for high-RTT DERP BDP
+		MaxUploadBufferPerStream:     1 << 20,  // 1 MiB per-stream upload window (16x Go's 64 KiB default)
+		MaxReadFrameSize:             256 << 10, // 256 KiB frames reduce frame/header overhead over DERP
+		IdleTimeout:                  120 * time.Second,
+		ReadIdleTimeout:              45 * time.Second,
+		PingTimeout:                  15 * time.Second,
 	}
 	srv := &http.Server{
 		Handler:           h2c.NewHandler(proxy, h2s),

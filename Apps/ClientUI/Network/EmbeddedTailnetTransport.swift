@@ -40,6 +40,29 @@ struct EmbeddedTailnetTransport: AgentTransport {
         return error
     }
 
+    static func usesBulkLane(url: URL, method: String, bodySize: Int) -> Bool {
+        let path = url.path
+        if path == "/context/v1/audio/chunks"
+            || path == "/context/v1/audio/chunks/batch"
+            || path == "/context/v1/audio/stream" {
+            return true
+        }
+        if path.hasPrefix("/context/v1/life-illustrations/assets/")
+            || path == "/context/v1/speech/dictate" {
+            return true
+        }
+        if path.hasPrefix("/context/v1/voiceprints/profiles/") && path.contains("/samples") {
+            return true
+        }
+        if path == "/desktop/v1/frame" || path == "/desktop/v1/frames" {
+            return true
+        }
+        if !path.hasPrefix("/momo/v1/conversation"), bodySize > 64 * 1024 {
+            return true
+        }
+        return false
+    }
+
     private func openOnce(_ request: URLRequest, url: URL, desktop: Bool, media: Bool) async throws -> AgentByteStream {
         var tagged = request
         let diagnostics = network.diagnostics
@@ -48,9 +71,17 @@ struct EmbeddedTailnetTransport: AgentTransport {
             diagnostics.recordAttempt(tagged, event: "start")
         }
         let request = tagged
+        let isInteractive = !desktop && (
+            request.networkServiceType == .responsiveData
+            || !Self.usesBulkLane(
+                url: url,
+                method: request.httpMethod ?? "GET",
+                bodySize: request.httpBody?.count ?? 0
+            )
+        )
         let session: URLSession
         do {
-            session = try await network.connectedSession(peer: endpoint.host, interactive: request.networkServiceType == .responsiveData,
+            session = try await network.connectedSession(peer: endpoint.host, interactive: isInteractive,
                                                          desktopControl: desktop && !media, media: media)
         } catch {
             diagnostics.recordFailure(error, request: request, stage: "session-setup")

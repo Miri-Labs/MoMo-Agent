@@ -144,7 +144,15 @@ class AccessService:
                     resp_headers[fwd] = response.headers[fwd]
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type,
                 zlib_executor_size=64 * 1024, headers=resp_headers)
-            if path in {'/momo/v1/conversation/snapshot', '/momo/v1/conversation/works'} and response.status == 200:
+            if path in {
+                '/momo/v1/conversation/snapshot',
+                '/momo/v1/conversation/works',
+                '/momo/v1/conversation/messages',
+                '/context/v1/sources',
+                '/context/v1/source',
+                '/context/v1/memories',
+                '/context/v1/summaries',
+            } and response.status == 200:
                 outgoing.headers['Vary'] = 'Accept-Encoding'
                 outgoing.enable_compression()
             return outgoing
@@ -293,6 +301,7 @@ def public_application(service):
               '/momo/v1/conversation/snapshot', '/momo/v1/conversation/subscribe',
               '/momo/v1/conversation/messages', '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
               '/momo/v1/conversation/works',
+              '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream',
               '/context/v1/transcription/status'}
@@ -331,7 +340,7 @@ async def serve(data):
     import fcntl
     lock = open(service.data / 'access/service.lock', 'w')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    async with ClientSession(timeout=ClientTimeout(total=60, sock_connect=10), trust_env=False) as session:
+    async with ClientSession(timeout=ClientTimeout(total=120, sock_connect=10), trust_env=False) as session:
         service.session = session
         public = public_application(service)
         local = control_application(service)

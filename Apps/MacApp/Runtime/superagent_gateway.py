@@ -4634,7 +4634,8 @@ class SuperAgentGateway:
                 sid, message_id=message_id, cursor=cursor, limit=limit
             )
             recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
-            life_ctx = build_life_context_pack(
+            life_ctx = await asyncio.to_thread(
+                build_life_context_pack,
                 self.data,
                 texts=[m["text"] for m in messages[-6:] if m.get("text")],
                 exclude_source_ids={sid},
@@ -4673,7 +4674,8 @@ class SuperAgentGateway:
                 for row in reversed(sig_rows)
             ]
             recent_tickets = self._recent_proactive_ticket_summaries(max_items=8)
-            life_ctx = build_life_context_pack(
+            life_ctx = await asyncio.to_thread(
+                build_life_context_pack,
                 self.data,
                 texts=[m["text"] for m in sig_messages[-2:] if m.get("text")],
                 include_core_memory=False,
@@ -4705,7 +4707,8 @@ class SuperAgentGateway:
             for row in reversed(rows)
         ]
         owner_texts = [m["text"] for m in messages if m.get("from") == "owner" and m.get("text")][-4:]
-        life_ctx = build_life_context_pack(
+        life_ctx = await asyncio.to_thread(
+            build_life_context_pack,
             self.data,
             texts=owner_texts,
             include_core_memory=False,

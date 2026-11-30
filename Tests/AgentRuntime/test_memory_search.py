@@ -321,6 +321,51 @@ class MemorySearchTests(unittest.TestCase):
         self.note('projects/release.md', '# 发布\n扩容已回滚。')
         self.assertIn('error', json.loads(tool('read_memory_evidence', {'id': hit['id'], 'revision': hit['revision']})))
 
+    def test_active_recording_growth_preserves_existing_fts_passages_and_supports_search_batch(self):
+        source_id, span1_id, source = self.recording('[我] 第一分钟讨论网关限流。')
+        span2_id = str(uuid.uuid4())
+        spans_v2 = [
+            source['spans'][0],
+            dict(id=span2_id, text='[小林] 第二分钟确认数据库扩容。', recorded_at=160),
+        ]
+        source_v2 = {
+            **source,
+            'version': 2,
+            'spans': spans_v2,
+            'text_sha256': digest('\n'.join(s['text'] for s in spans_v2)),
+        }
+        self.context.sync_source(source_v2)
+        self.assertEqual(1, len(self.search.search('网关限流')['matches']))
+        with sqlite3.connect(self.search.path) as db:
+            before_passages = dict(db.execute('SELECT document_id, id FROM passages').fetchall())
+            self.assertEqual('wal', db.execute('PRAGMA journal_mode').fetchone()[0].lower())
+        span3_id = str(uuid.uuid4())
+        spans_v3 = [
+            *spans_v2,
+            dict(id=span3_id, text='[我] 第三分钟验证传输吞吐。', recorded_at=220),
+        ]
+        source_v3 = {
+            **source_v2,
+            'version': 3,
+            'spans': spans_v3,
+            'text_sha256': digest('\n'.join(s['text'] for s in spans_v3)),
+        }
+        receipt = self.context.sync_source(source_v3)
+        self.note('projects/net.md', '# 网络\n传输吞吐优化完成。')
+        all_res, note_res = self.search.search_batch([
+            {'query': '传输吞吐', 'kind': 'all', 'limit': 10},
+            {'query': '传输吞吐', 'kind': 'note', 'limit': 5},
+        ])
+        self.assertEqual(2, len(all_res['matches']))
+        self.assertEqual(['note:projects/net.md'], [m['id'] for m in note_res['matches']])
+        # Existing unchanged spans keep their exact passages.rowid (zero FTS5 churn) while updating source_revision.
+        with sqlite3.connect(self.search.path) as db:
+            after_passages = dict(db.execute('SELECT document_id, id FROM passages').fetchall())
+        for doc_id, rowid in before_passages.items():
+            self.assertEqual(rowid, after_passages[doc_id])
+        hit1 = self.search.search('网关限流', kind='recording')['matches'][0]
+        self.assertEqual(receipt['source_revision'], hit1['source_revision'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -242,11 +242,19 @@ public struct SourceTextPage: Decodable, Sendable {
     public let spans: [SourceTextSpan]?
 }
 extension AgentClient {
-    public func sources(after: String? = nil, summarize: Bool = false, limit: Int? = nil) async throws -> SourcePage {
+    public func sources(
+        after: String? = nil,
+        summarize: Bool = false,
+        limit: Int? = nil,
+        metadataOnly: Bool = false,
+        order: String? = nil
+    ) async throws -> SourcePage {
         var query: [URLQueryItem] = []
         if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
         if let after { query.append(URLQueryItem(name: "after", value: after)) }
         if summarize { query.append(URLQueryItem(name: "summarize", value: "1")) }
+        if metadataOnly { query.append(URLQueryItem(name: "metadata_only", value: "1")) }
+        if let order, !order.isEmpty { query.append(URLQueryItem(name: "order", value: order)) }
         return try decodeContext(await request(path: ["v1", "sources"], query: query))
     }
     public func sourceText(_ source: ContextSource, offset: Int = 0, limit: Int? = nil) async throws -> SourceTextPage {

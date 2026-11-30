@@ -42,7 +42,9 @@ final class AudioUploadCoordinator {
     private nonisolated static let relaySafeMaxBytes = 460 * 1024
     private nonisolated static let relayHardCapBytes = 512 * 1024
     private nonisolated static let maxFetchBatchLimit = 24
-    private nonisolated static let initialBatchChunks = 4
+    // Start with 1 chunk (~200 KB) so high-RTT DERP links never stall on a cold 4-chunk batch;
+    // AIMD ramps to 4 -> 12x2 immediately when direct/LAN throughput exceeds mediumThroughputBytesPerSec.
+    private nonisolated static let initialBatchChunks = 1
     private nonisolated static let initialBatchBytes = 500_000
     private nonisolated static let mediumBatchChunks = 4
     private nonisolated static let mediumBatchBytes = 900_000
@@ -203,13 +205,13 @@ final class AudioUploadCoordinator {
                    !due.isEmpty {
                     self.requestUpload()
                 }
-                // Never block upload retry polling on remote transcript sync (which can take 15-30s on slow DERP).
-                // While uploads are active or queued, throttle transcript sync to avoid competing for DERP sockets.
+                // Transcript sync now runs on the isolated interactive lane with lightweight gzipped
+                // metadata_only + updated_desc queries (~2.5 KB), so it stays responsive even while uploading.
                 let busyUploading = self.isUploading || self.pendingCount > 0 || self.failedCount > 0
                 let shouldSyncTranscripts: Bool
                 if busyUploading {
                     let last = self.lastSyncedTranscriptsAt ?? .distantPast
-                    shouldSyncTranscripts = Date().timeIntervalSince(last) >= 25
+                    shouldSyncTranscripts = Date().timeIntervalSince(last) >= 8
                 } else {
                     shouldSyncTranscripts = true
                 }
@@ -1420,15 +1422,33 @@ final class AudioUploadCoordinator {
             }
             hydratedSourceRevisions = true
         }
-        var changed = false
+        var pendingUIRefresh = false
         do {
-            // Probe reachability BEFORE clearing persisted revisions on `force: true` so offline refreshes
-            // do not wipe local revision state.
-            let status = try await client.transcriptionStatus()
-            macStatus = status
-            if force {
-                knownSourceRevisions.removeAll()
-                try? await archive.clearMacSyncedSourceRevisions()
+            // Probe reachability best-effort: do not let a transient status timeout block
+            // chunk-status settlement or transcript pull, but still confirm reachability before
+            // clearing persisted revisions on `force: true`.
+            do {
+                let status = try await client.transcriptionStatus()
+                macStatus = status
+                if force {
+                    knownSourceRevisions.removeAll()
+                    try? await archive.clearMacSyncedSourceRevisions()
+                }
+                // Mac is confirmed reachable right now: silently release transient upload backoff
+                // so failed chunks resume automatically without any manual sync button.
+                if !isUploading && failedCount > 0 {
+                    try? await archive.resetTransientMacAudioUploadBackoff()
+                    await refreshCounts()
+                    requestUpload()
+                }
+            } catch {
+                if case AgentClientError.http(401, _, _, _) = error {
+                    throw error
+                }
+                if force {
+                    throw error
+                }
+                logger.debug("Transcription status probe skipped: \(error.localizedDescription, privacy: .public)")
             }
 
             // 1. Paginate ALL unsettled uploaded chunks (`done` / `silent` / `failed`, plus re-queue if Mac reports `uploaded: false`).
@@ -1454,14 +1474,14 @@ final class AudioUploadCoordinator {
                 if !statusUpdates.isEmpty {
                     let count = (try? await archive.markMacAudioChunksStatus(statusUpdates)) ?? 0
                     settledThisPage += count
-                    if count > 0 { changed = true }
+                    if count > 0 { pendingUIRefresh = true }
                 }
                 if !missingOnMac.isEmpty {
                     let count = (try? await archive.requeueMissingRemoteMacAudioChunks(missingOnMac)) ?? 0
                     settledThisPage += count
                     if count > 0 {
                         requeuedAny = true
-                        changed = true
+                        pendingUIRefresh = true
                     }
                 }
                 if unsettled.count < 64 { break }
@@ -1473,17 +1493,46 @@ final class AudioUploadCoordinator {
                 requestUpload()
             }
 
-            // 2. Paginate ALL Mac sources for this library, isolating per-source errors (e.g. HTTP 409 mid-update).
+            // 2. Fetch lightweight metadata ordered newest-updated-first so active live recordings sync
+            // immediately (~2.5 KB gzipped) without downloading megabytes of unchanged October history.
+            let localVersions = (try? await archive.localSessionVersions()) ?? [:]
+            let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
             let libPrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
             var cursor: String? = nil
             var seenCursors = Set<String>()
             repeat {
-                let page = try await client.sources(after: cursor, summarize: false, limit: 60)
+                let page = try await client.sources(
+                    after: cursor,
+                    summarize: false,
+                    limit: 100,
+                    metadataOnly: true,
+                    order: "updated_desc"
+                )
+                var sawNewOrChangedInPage = false
                 for src in page.items where src.id.hasPrefix(libPrefix) {
                     if !force && knownSourceRevisions[src.id] == src.revision { continue }
                     let sessionStr = String(src.id.dropFirst(libPrefix.count))
                     guard let sessionUUID = UUID(uuidString: sessionStr) else { continue }
+                    guard let local = localVersions[sessionUUID] else {
+                        // Session does not exist on this iPhone; cacheMacRemoteTranscript would no-op.
+                        knownSourceRevisions[src.id] = src.revision
+                        continue
+                    }
 
+                    let (macGen, macVer) = Self.parseRevision(src.revision)
+                    if !force,
+                       !macOwnedSessions.contains(sessionUUID),
+                       local.transcriptVersion > 0,
+                       let mg = macGen, let mv = macVer,
+                       (local.generation > mg || (local.generation == mg && local.transcriptVersion >= mv)) {
+                        // Pre-migration historical recording is already up-to-date locally; record revision
+                        // without transferring megabytes of old transcripts over mobile/DERP links.
+                        knownSourceRevisions[src.id] = src.revision
+                        try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
+                        continue
+                    }
+
+                    sawNewOrChangedInPage = true
                     do {
                         var allRawSpans: [SourceTextSpan] = []
                         var seenSpanIDs = Set<String>()
@@ -1515,7 +1564,6 @@ final class AudioUploadCoordinator {
                             continue
                         }
 
-                        let (macGen, macVer) = Self.parseRevision(src.revision)
                         let inputs: [MacRemoteTranscriptSpanInput] = allRawSpans.compactMap { sp in
                             guard let uid = UUID(uuidString: sp.id),
                                   let rawTxt = sp.text, !rawTxt.isEmpty,
@@ -1540,7 +1588,9 @@ final class AudioUploadCoordinator {
                             )
                             knownSourceRevisions[src.id] = src.revision
                             try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
-                            changed = true
+                            // Publish immediately after each updated session so active transcripts appear right away.
+                            pendingUIRefresh = false
+                            await onTranscriptsUpdated()
                         }
                     } catch {
                         if case AgentClientError.http(401, _, _, _) = error {
@@ -1552,7 +1602,13 @@ final class AudioUploadCoordinator {
                     }
                 }
                 if let next = page.nextCursor, seenCursors.insert(next).inserted {
-                    cursor = next
+                    if !force, !sawNewOrChangedInPage, next.contains("|") {
+                        // Server confirmed `updated_desc` ordering and this entire page was already
+                        // up-to-date locally; older pages do not need to be fetched.
+                        cursor = nil
+                    } else {
+                        cursor = next
+                    }
                 } else {
                     cursor = nil
                 }
@@ -1566,7 +1622,7 @@ final class AudioUploadCoordinator {
             logger.debug("Remote transcript sync skipped: \(error.localizedDescription, privacy: .public)")
         }
 
-        if changed {
+        if pendingUIRefresh {
             await onTranscriptsUpdated()
         }
     }

@@ -534,7 +534,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         for try await chunk in getStream.chunks { body.append(chunk) }
         precondition(getStream.status == 200 && TransientPeerProtocol.attempts == 2,
                      "GET must transparently recover from one pre-header failure")
-        precondition(TransientPeerProtocol.lastLane == "bulk", "Non-interactive GET must route over bulk h2c lane")
+        precondition(TransientPeerProtocol.lastLane == "interactive", "Lightweight UI/conversation GET must route over interactive h2c lane")
         zombieNet.diagnostics.recordChat("fixture", state: .retrying, error: URLError(.badURL), retryAt: nil)
         let incidentLog = try Data(contentsOf: recoveryDir.appendingPathComponent("network-timing.json"))
         let end = try JSONSerialization.jsonObject(with: incidentLog) as! [String: Any]
@@ -571,6 +571,21 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         for try await _ in audioRecovered.chunks {}
         precondition(audioRecovered.status == 200 && TransientPeerProtocol.attempts == 2,
                      "Large idempotent audio upload must still recover from fast pre-header cutoff")
+        precondition(TransientPeerProtocol.lastLane == "bulk", "Audio chunk batch upload must route over bulk h2c lane")
+
+        // Verify bulk pool failure isolates from live interactive lane: rotating bulk must NOT wake/rebind magicsock!
+        let liveInteractiveBeforeBulkReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let bulkBeforeReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: false)
+        Probe.resetWakes()
+        zombieNet.failedRequest(URLError(.networkConnectionLost), session: bulkBeforeReset)
+        let liveInteractiveAfterBulkReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let bulkAfterReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: false)
+        precondition(liveInteractiveAfterBulkReset === liveInteractiveBeforeBulkReset,
+                     "Bulk upload reset must never invalidate the healthy interactive pool")
+        precondition(bulkAfterReset !== bulkBeforeReset,
+                     "Bulk upload reset must rotate the bulk pool")
+        precondition(Probe.wakes.isEmpty,
+                     "Bulk upload reset while interactive lane is live must NOT trigger magicsock wake/rebind")
 
         TransientPeerProtocol.reset(failures: 3, code: .timedOut)
         do {
@@ -584,7 +599,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         // proxyConfigurations == [] (completely immune to system VPN/PAC proxies and ATS -1022),
         // and any synthetic -1022 still renews the pool cleanly and remaps to transient TailnetError.unavailable.
         let nodesBeforeATS = Probe.counts.0
-        let poisonedCandidate = try await zombieNet.connectedSession(peer: "100.118.16.18")
+        let poisonedCandidate = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
         precondition(poisonedCandidate.configuration.connectionProxyDictionary?.isEmpty == true,
                      "Direct 127.0.0.1 client bridge session must set connectionProxyDictionary = [:] to bypass system VPN/PAC proxies")
         precondition(poisonedCandidate.configuration.proxyConfigurations.isEmpty,
@@ -595,9 +610,11 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let memStream = try await transport.open(memReq)!
         var memBody = Data()
         for try await chunk in memStream.chunks { memBody.append(chunk) }
-        let renewedAfterATS = try await zombieNet.connectedSession(peer: "100.118.16.18")
+        let renewedAfterATS = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
         precondition(memStream.status == 200 && TransientPeerProtocol.attempts == 2,
                      "Memories GET must transparently recover from a single -1022 failure")
+        precondition(TransientPeerProtocol.lastLane == "interactive",
+                     "Memories GET must route on the interactive lane, isolated from bulk audio uploads")
         precondition(renewedAfterATS !== poisonedCandidate && Probe.counts.0 == nodesBeforeATS,
                      "-1022 must renew the URLSession pool without rebuilding the TailscaleNode")
 

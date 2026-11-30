@@ -317,10 +317,36 @@ extension ArchiveStore {
                     }
                 }
             } else {
+                var pendingRanges: [FrameRange] = []
+                var failedByReason: [TimelineIssue.FailureReason: [FrameRange]] = [:]
                 for index in chunks.indices where audioAvailable[index] && chunkRows[index].string(5) != "complete" {
-                    let failed = chunkRows[index].string(5) == "failed"
-                    try addIssues(failed ? .transcriptionFailed : .waitingForAnalysis, ranges: [chunks[index].frames],
-                        reason: failed ? TimelineIssue.FailureReason(code: chunkRows[index].string(6)) : nil)
+                    if chunkRows[index].string(5) == "failed" {
+                        let reason = TimelineIssue.FailureReason(code: chunkRows[index].string(6))
+                        failedByReason[reason, default: []].append(chunks[index].frames)
+                    } else {
+                        pendingRanges.append(chunks[index].frames)
+                    }
+                }
+                func coalesceAdjacent(_ raw: [FrameRange]) throws -> [FrameRange] {
+                    let unified = try CoverageRanges.union(raw)
+                    guard !unified.isEmpty else { return [] }
+                    let maxGap = Int64((rate * 2).rounded(.up))
+                    var merged: [FrameRange] = []
+                    merged.reserveCapacity(unified.count)
+                    for range in unified {
+                        if let last = merged.last, range.start - last.end <= maxGap {
+                            merged[merged.count - 1] = try FrameRange(start: last.start, count: range.end - last.start)
+                        } else {
+                            merged.append(range)
+                        }
+                    }
+                    return merged
+                }
+                if !pendingRanges.isEmpty {
+                    try addIssues(.waitingForAnalysis, ranges: coalesceAdjacent(pendingRanges))
+                }
+                for (reason, ranges) in failedByReason.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+                    try addIssues(.transcriptionFailed, ranges: coalesceAdjacent(ranges), reason: reason)
                 }
             }
             var isMissingUnexpected = [Bool](repeating: false, count: chunks.count)

@@ -241,5 +241,10 @@ struct MacAudioUploadStoreTests {
         let localPart = try #require(timeline.parts.first { $0.manifest.chunkID == recentUploadedSettled })
         #expect(localPart.audioAvailable == true)
         #expect(localPart.remoteMacAvailable == false)
+
+        let versions = try await store.localSessionVersions()
+        let v = try #require(versions[fixture.sessionID])
+        #expect(v.generation == 0)
+        #expect(v.transcriptVersion == 0)
     }
 }
