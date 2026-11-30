@@ -15,12 +15,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -128,17 +130,18 @@ func (t *momoLaneTransport) CloseIdleConnections() {
 // When iOS suspends the process and reclaims the loopback listening socket, ensureListener
 // rebinds 127.0.0.1:0 in <1ms without tearing down or cold-restarting the tsnet.Server.
 type momoClientBridge struct {
-	mu           sync.Mutex
-	token        string
-	validatePeer func(string) (string, error)
-	interactive  *momoLaneTransport
-	bulk         *momoLaneTransport
-	baseCtx      context.Context
-	cancel       context.CancelFunc
-	ln           net.Listener
-	srv          *http.Server
-	addr         string
-	closed       bool
+	mu                sync.Mutex
+	token             string
+	validatePeer      func(string) (string, error)
+	interactive       *momoLaneTransport
+	bulk              *momoLaneTransport
+	activeInteractive atomic.Int32
+	baseCtx           context.Context
+	cancel            context.CancelFunc
+	ln                net.Listener
+	srv               *http.Server
+	addr              string
+	closed            bool
 }
 
 func defaultValidateTailnetPeer(raw string) (string, error) {
@@ -197,6 +200,46 @@ func (b *momoClientBridge) newReverseProxy(lane *momoLaneTransport) *httputil.Re
 	return rp
 }
 
+func isLongLivedInteractiveStream(r *http.Request) bool {
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
+		return true
+	}
+	p := r.URL.Path
+	return strings.HasSuffix(p, "/subscribe") || strings.HasSuffix(p, "/events") || p == "/desktop/v1/frames"
+}
+
+// pacedBulkReader yields bulk upload bandwidth while bounded interactive RPCs
+// (capabilities, transcript sync, chat fetches, memories) are active so a 200 KB
+// audio upload never creates 10-15s of WireGuard/DERP bufferbloat ahead of user UI.
+type pacedBulkReader struct {
+	ctx               context.Context
+	rc                io.ReadCloser
+	activeInteractive *atomic.Int32
+}
+
+func (p *pacedBulkReader) Read(buf []byte) (int, error) {
+	if p.activeInteractive.Load() > 0 {
+		deadline := time.Now().Add(4 * time.Second)
+		for p.activeInteractive.Load() > 0 && time.Now().Before(deadline) {
+			timer := time.NewTimer(25 * time.Millisecond)
+			select {
+			case <-p.ctx.Done():
+				timer.Stop()
+				return 0, p.ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if p.activeInteractive.Load() > 0 && len(buf) > 8*1024 {
+			buf = buf[:8*1024]
+		}
+	}
+	return p.rc.Read(buf)
+}
+
+func (p *pacedBulkReader) Close() error {
+	return p.rc.Close()
+}
+
 func (b *momoClientBridge) handler() http.Handler {
 	interactiveProxy := b.newReverseProxy(b.interactive)
 	bulkProxy := b.newReverseProxy(b.bulk)
@@ -213,8 +256,19 @@ func (b *momoClientBridge) handler() http.Handler {
 		}
 		r.Header.Set(momoTailnetPeerHeader, peer)
 		if strings.EqualFold(r.Header.Get(momoLaneHeader), "interactive") {
+			if !isLongLivedInteractiveStream(r) {
+				b.activeInteractive.Add(1)
+				defer b.activeInteractive.Add(-1)
+			}
 			interactiveProxy.ServeHTTP(w, r)
 		} else {
+			if r.Body != nil && r.Body != http.NoBody && (r.ContentLength > 8*1024 || r.ContentLength < 0) {
+				r.Body = &pacedBulkReader{
+					ctx:               r.Context(),
+					rc:                r.Body,
+					activeInteractive: &b.activeInteractive,
+				}
+			}
 			bulkProxy.ServeHTTP(w, r)
 		}
 	})

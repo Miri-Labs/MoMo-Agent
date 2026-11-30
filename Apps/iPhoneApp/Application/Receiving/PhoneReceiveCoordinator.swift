@@ -632,7 +632,7 @@ final class PhoneReceiveCoordinator {
     }
 
     private func reportTransportFailure(_ failure: TransportFailure, context: String) {
-        if isTransientTransportFailure(failure) {
+        if failure.domain == "Swift.CancellationError" || isTransientTransportFailure(failure) {
             logger.notice("Watch connectivity transient failure; sync retained for retry: \(failure.domain, privacy: .public) / \(failure.code)")
             return
         }
@@ -652,8 +652,10 @@ final class PhoneReceiveCoordinator {
                 let admission = try await submitResponse(response, submit: submit)
                 if admission == .submitted || admission == .alreadySubmitted { requested = true }
             }
-        } catch { reportTransportFailure(TransportFailure(error), context: String(localized: "设备对账尚未完成")) }
+        } catch is CancellationError { return }
+        catch { reportTransportFailure(TransportFailure(error), context: String(localized: "设备对账尚未完成")) }
         do { try await submitReceiptPage(submit: submit, replay: replay, retrying: retrying) }
+        catch is CancellationError { return }
         catch { reportTransportFailure(TransportFailure(error), context: String(localized: "录音接收回执尚未发送")) }
     }
 

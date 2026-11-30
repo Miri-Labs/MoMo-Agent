@@ -296,3 +296,38 @@ func TestMoMoProxySupportsH2CMultiplexing(t *testing.T) {
 		t.Fatalf("expected error after served.Close() tore down hijacked h2c conn, got HTTP %d", afterClose.StatusCode)
 	}
 }
+
+func TestPacedBulkReaderYieldsWhileInteractiveRPCActive(t *testing.T) {
+	var active atomic.Int32
+	active.Store(1)
+	payload := strings.Repeat("a", 32*1024)
+	reader := &pacedBulkReader{
+		ctx:               context.Background(),
+		rc:                io.NopCloser(strings.NewReader(payload)),
+		activeInteractive: &active,
+	}
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		active.Store(0)
+	}()
+	start := time.Now()
+	buf := make([]byte, 32*1024)
+	n, err := reader.Read(buf)
+	elapsed := time.Since(start)
+	if err != nil || n != len(payload) {
+		t.Fatalf("expected full read after interactive finished, got n=%d err=%v", n, err)
+	}
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("expected bulk reader to yield while interactive active, elapsed=%v", elapsed)
+	}
+	// Long-lived SSE streams must not block bulk uploads.
+	sseReq, _ := http.NewRequest("GET", "http://100.64.0.2:8767/momo/v1/conversation/subscribe", nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	if !isLongLivedInteractiveStream(sseReq) {
+		t.Fatalf("expected SSE subscribe request to be classified as long-lived stream")
+	}
+	rpcReq, _ := http.NewRequest("GET", "http://100.64.0.2:8767/context/v1/source", nil)
+	if isLongLivedInteractiveStream(rpcReq) {
+		t.Fatalf("expected bounded source RPC to count as active interactive RPC")
+	}
+}

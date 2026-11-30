@@ -190,23 +190,18 @@ final class AudioUploadCoordinator {
             guard let self else { return }
             try? await self.archive.resetTransientMacAudioUploadBackoff()
             await self.refreshCounts()
-            self.requestUpload()
+            // Sync latest Mac transcripts FIRST before launching bulk 200 KB audio uploads so
+            // slow DERP links are never bloated during foreground startup.
+            await self.syncRemoteTranscriptsFromMac(maxWait: .seconds(10))
+            if !Task.isCancelled {
+                self.requestUpload()
+            }
         }
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshCounts()
-                // Only wake upload loop when a client is contactable and at least one due chunk exists
-                // (avoids background-task / spinner churn when chunks are backed off or auth failed).
-                if !self.isUploading,
-                   self.dataClientProvider() != nil,
-                   let due = try? await self.archive.pendingMacAudioUploads(limit: 1),
-                   !due.isEmpty {
-                    self.requestUpload()
-                }
-                // Transcript sync now runs on the isolated interactive lane with lightweight gzipped
-                // metadata_only + updated_desc queries (~2.5 KB), so it stays responsive even while uploading.
                 let busyUploading = self.isUploading || self.pendingCount > 0 || self.failedCount > 0
                 let shouldSyncTranscripts: Bool
                 if busyUploading {
@@ -219,6 +214,15 @@ final class AudioUploadCoordinator {
                     Task { [weak self] in
                         await self?.syncRemoteTranscriptsFromMac()
                     }
+                }
+                // Only wake upload loop when a client is contactable, transcript sync is not actively
+                // occupying the link, and at least one due chunk exists.
+                if !self.isUploading,
+                   self.syncTask == nil,
+                   self.dataClientProvider() != nil,
+                   let due = try? await self.archive.pendingMacAudioUploads(limit: 1),
+                   !due.isEmpty {
+                    self.requestUpload()
                 }
                 let sleepSeconds: Double = (!self.isUploading && (self.pendingCount > 0 || self.failedCount > 0)) ? 3 : 8
                 try? await Task.sleep(for: .seconds(sleepSeconds))
@@ -319,6 +323,7 @@ final class AudioUploadCoordinator {
         }
         let token = UUID()
         uploadTaskToken = token
+        let uploadCutoff = passStartedAt.advanced(by: .seconds(13))
         let task = Task<Error?, Never> { [weak self] in
             guard let self else { return CancellationError() }
             defer {
@@ -329,11 +334,16 @@ final class AudioUploadCoordinator {
             var lastFailure: Error?
             repeat {
                 self.retryScheduled = false
-                if let err = await self.runSerializedUploadLoop(ownsBackgroundGrant: false, requestTimeout: 20, syncAfterUpload: false) {
+                if let err = await self.runSerializedUploadLoop(
+                    ownsBackgroundGrant: false,
+                    requestTimeout: 20,
+                    syncAfterUpload: false,
+                    backgroundUploadCutoff: uploadCutoff
+                ) {
                     lastFailure = err
                     break
                 }
-            } while self.retryScheduled && !Task.isCancelled
+            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < uploadCutoff
             return lastFailure
         }
         uploadTask = task
@@ -375,7 +385,8 @@ final class AudioUploadCoordinator {
     private func runSerializedUploadLoop(
         ownsBackgroundGrant: Bool,
         requestTimeout: TimeInterval,
-        syncAfterUpload: Bool
+        syncAfterUpload: Bool,
+        backgroundUploadCutoff: ContinuousClock.Instant? = nil
     ) async -> Error? {
         await refreshCounts()
         guard let client = dataClientProvider() else {
@@ -449,6 +460,17 @@ final class AudioUploadCoordinator {
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
         while !Task.isCancelled {
+            if let cutoff = backgroundUploadCutoff, uploadedAny, ContinuousClock.now >= cutoff {
+                // Leave the remaining seconds of the 25s OS background grant for transcript pull
+                // instead of starting another 200 KB upload that will be cancelled mid-flight.
+                break
+            }
+            if ownsBackgroundGrant, let activeSync = syncTask {
+                // Yield foreground bulk uploads while an active transcript sync is pulling pages
+                // so interactive traffic gets uncontested DERP bandwidth.
+                await Self.awaitTaskWithBudget(activeSync, maxWait: .seconds(10), cancelOnTimeout: false)
+                if Task.isCancelled { break }
+            }
             let fetchLimit: Int
             if adaptiveMaxChunksPerBatch <= 1 {
                 fetchLimit = 1
@@ -1583,12 +1605,12 @@ final class AudioUploadCoordinator {
                         while pageGuard < 512 {
                             if Task.isCancelled { break }
                             pageGuard += 1
-                            // Compact 12,000-char pages stay ~25-35 KB gzipped (~2 x 16 KiB HTTP/2 frames),
-                            // cutting DERP RTTs 3x while staying well clear of slow-link readLoop stalls.
+                            // Compact 16,000-char pages stay ~35-42 KB gzipped (~3 x 16 KiB HTTP/2 frames),
+                            // pulling a 2+ hour recording in just 2 DERP round-trips without slow-link stalls.
                             let textPage = try await client.sourceText(
                                 src,
                                 offset: textOffset,
-                                limit: 12_000,
+                                limit: 16_000,
                                 compact: true,
                                 timeout: sourceTextTimeout
                             )
