@@ -12,9 +12,9 @@ import stat
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-PINNED_MODELS = ROOT / "Native/SpeechVendor/manifest.json"
 VERSION_CONFIG = ROOT / "Config/App.xcconfig"
-MODEL_KEYS = {"model.int8.onnx": "asrSHA256", "tokens.txt": "tokensSHA256", "silero_vad.onnx": "vadSHA256"}
+MAC_SPEECH_WEIGHTS = {"model.int8.onnx", "silero_vad.onnx", "eres2netv2.onnx",
+                      "diarizen-wavlm-base-s80-md.onnx", "segmentation-community-1.onnx"}
 MARKERS = (
     "momo-simulator-pairing.json", "connectRemoteFixture", "MOMO_REMOTE_RECORDING_OK",
     "MOMO_UI_TEST_AVATAR_UNAVAILABLE", "MOMO_UI_TEST_RUN_ID", "MOMO_UI_TEST_IMPORT_FIXTURE", "MOMO_UI_TEST_DOCUMENT_CHANGE",
@@ -46,7 +46,7 @@ MACHO_MAGICS = {bytes.fromhex(value) for value in
 CHECKS = (
     "release_app_exists", "bundle_has_only_regular_files", "phone_bundle_identity", "watch_app_embedded",
     "watch_bundle_identity", "phone_executable_checked", "watch_executable_checked", "binary_architectures_read",
-    "test_fixtures_absent", "debug_entry_strings_absent", "all_model_resources_match",
+    "test_fixtures_absent", "debug_entry_strings_absent", "mac_speech_models_absent",
     "gmail_user_oauth_mode", "gmail_shared_client_absent",
     "background_processing_declared", "background_identifiers_declared", "phone_disk_display_reason",
     "watch_disk_write_reason", "watch_elapsed_time_reason", "watch_audio_background_declared",
@@ -84,11 +84,6 @@ def configured_version(path):
 def gmail_oauth_checks(info):
     return {"gmail_user_oauth_mode": info.get("MoMoGmailAuthentication") == "userProvided",
             "gmail_shared_client_absent": "MoMoGoogleClientID" not in info}
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def inventory(app):
@@ -146,13 +141,12 @@ def reasons(manifest, category):
             if item["NSPrivacyAccessedAPIType"] == category for reason in item["NSPrivacyAccessedAPITypeReasons"]}
 
 
-def audit(app, pinned_models=PINNED_MODELS, version_config=VERSION_CONFIG, variant="release",
-          pinned_speakers=ROOT / "Native/SpeechVendor/speaker-manifest.json"):
+def audit(app, version_config=VERSION_CONFIG, variant="release"):
     require(variant in {"release", "beta", "local-upgrade"}, "unknown_app_variant")
     phone_id = "com.watchmylife.ios" if variant == "local-upgrade" else "com.momoagent.ios" + (".beta" if variant == "beta" else "")
-    result = dict(schemaVersion=1, scope="release_bundle_static_checks", app_path=str(app),
+    result = dict(schemaVersion=2, scope="release_bundle_static_checks", app_path=str(app),
                   checkedAt=datetime.now(timezone.utc).isoformat(), checks=dict.fromkeys(CHECKS),
-                  errors=[], binaries={}, bundles={}, model_resources={},
+                  errors=[], binaries={}, bundles={},
                   not_checked=["install_and_launch", "runtime_behavior", "code_signature_and_entitlements",
                                "physical_devices", "18_hour_capture", "App_Store_archive_or_submission",
                                "unknown_secret_detection"])
@@ -214,13 +208,11 @@ def audit(app, pinned_models=PINNED_MODELS, version_config=VERSION_CONFIG, varia
                         and sorted(modes) == ["audio", "fetch", "processing", "remote-notification"])
                     identifiers = info.get("BGTaskSchedulerPermittedIdentifiers")
                     checks["background_identifiers_declared"] = (
-                        isinstance(identifiers, list) and len(identifiers) == 4
+                        isinstance(identifiers, list) and len(identifiers) == 2
                         and all(isinstance(value, str) for value in identifiers)
                         and set(identifiers) == {
-                            phone_id + ".transcription.processing",
                             phone_id + ".context.delivery",
-                            phone_id + ".chat.refresh",
-                            phone_id + ".transcription.continued.*"})
+                            phone_id + ".chat.refresh"})
                 elif role == "watch":
                     checks["watch_audio_background_declared"] = info.get("UIBackgroundModes") == ["audio"]
                     description = info.get("NSMicrophoneUsageDescription")
@@ -260,45 +252,10 @@ def audit(app, pinned_models=PINNED_MODELS, version_config=VERSION_CONFIG, varia
             checks["binary_architectures_read"] = all(binary["architectures"] for binary in result["binaries"].values())
             checks["debug_entry_strings_absent"] = all(all(binary["debug_marker_absent"].values()) for binary in result["binaries"].values())
 
-        def model_pins():
-            require(pinned_models.is_file() and not pinned_models.is_symlink(), "model_pin_missing")
-            value = json.loads(pinned_models.read_text())
-            require(isinstance(value, dict) and value.get("schemaVersion") == 1, "model_pin_invalid")
-            hashes = {name: value[key] for name, key in MODEL_KEYS.items()}
-            require(all(isinstance(sha, str) and len(sha) == 64 and set(sha) <= set("0123456789abcdef")
-                        for sha in hashes.values()), "model_pin_invalid")
-            hashes["manifest.json"] = digest(pinned_models)
-            speakers = json.loads(pinned_speakers.read_text())
-            require(speakers.get("schemaVersion") == 1 and set(speakers["files"]) == {
-                "eres2netv2.onnx", "diarizen-wavlm-base-s80-md.onnx",
-                "segmentation-community-1.onnx"}, "speaker_pin_invalid")
-            require(all(isinstance(sha, str) and len(sha) == 64 and set(sha) <= set("0123456789abcdef")
-                        for sha in speakers["files"].values()), "speaker_pin_invalid")
-            hashes.update({"Speakers/" + name: sha for name, sha in speakers["files"].items()})
-            keyed = json.loads((ROOT / 'Packages/MoMoAgentKit/Sources/MoMoSpeech/Resources/coreml-cache-models.json').read_text())
-            return {name: keyed.get(sha, sha) for name, sha in hashes.items()}
-        pins = attempt("model_pins", model_pins)
-        if pins is not None:
-            def model_inventory():
-                root = app / "Speech"
-                expected_directories = {str(parent) for name in pins for parent in Path(name).parents
-                                        if parent != Path(".")}
-                names = [str(path.relative_to(root)) for path in files if path.is_relative_to(root)]
-                names += [str(path.relative_to(root)) for path in root.rglob("*")
-                          if path.is_dir() and str(path.relative_to(root)) not in expected_directories]
-                return sorted(names)
-            names = attempt("model_resource_inventory", model_inventory)
-            result["model_resource_names"] = names
-            for name, expected in pins.items():
-                path = app / "Speech" / name
-                def model_hash():
-                    require(path in files, "model_resource_missing_or_not_regular")
-                    return digest(path)
-                actual = attempt("model:" + name, model_hash)
-                result["model_resources"][name] = dict(expected_sha256=expected, actual_sha256=actual,
-                                                       matches=actual == expected if actual is not None else None)
-            checks["all_model_resources_match"] = names == sorted(pins) and all(
-                item["matches"] is True for item in result["model_resources"].values())
+        # The paired Mac performs transcription and speaker recognition.
+        weights = sorted(str(path.relative_to(app)) for path in files if path.name in MAC_SPEECH_WEIGHTS)
+        result["mac_speech_weights"] = weights
+        checks["mac_speech_models_absent"] = not os.path.lexists(app / "Speech") and not weights
     result["failed_assertions"] = [key for key, value in checks.items() if value is False]
     result["unchecked_assertions"] = [key for key, value in checks.items() if value is None]
     result["status"] = "passed" if all(value is True for value in checks.values()) and not result["errors"] else "failed"

@@ -16,15 +16,14 @@ uv run Tests/Support/verify-release-bundle.py \
 
 Gmail 使用用户自备客户端：实际包必须声明 `MoMoGmailAuthentication = userProvided`，且不包含 `MoMoGoogleClientID`。静态检查不要求使用者已配置邮箱；动态回调和实际账号授权分别验证。
 
-23 个自检用例包含 Gmail 配置模式校验，并使用临时合成 App 目录、合成模型字节与独立 pin 文件。主可执行和嵌入库使用本机 `/usr/bin/true` 的真实 Mach-O 字节，让正常路径实际经过 `xcrun lipo -archs`；不构建、安装或启动 App，不启动模拟器，不调用模型 API。测试完成后删除合成目录。
+自检用例使用临时合成 App 目录，覆盖 Gmail 配置模式及 Mac 承担转写后的手机打包约束。主可执行和嵌入库使用本机 `/usr/bin/true` 的真实 Mach-O 字节，让正常路径实际经过 `xcrun lipo -archs`；不构建、安装或启动 App，不启动模拟器，不调用模型 API。测试完成后删除合成目录。
 
 - 合格合成基线必须完成所有已登记的检查，手机和嵌入 Watch 可执行均进入结果。
 - 缺失的 Watch、错误 bundle ID、缺失/非 Mach-O/路径越界的可执行文件必须失败。
 - 手机、Watch、嵌入 dylib/framework 中的 Debug 标识必须失败；逐一验证全部已登记标识跨扫描块边界仍可发现。
 - 两端的 fixture、凭据文件名、测试 bundle、debug dylib 和模拟器测试目录必须失败。
 - 文件/目录符号链接与不可读目录必须拒绝，不能跳过后报告清单完整。
-- 逐个模型与模型清单的缺失、改动、非法 pin 必须失败。
-- `Speech/` 必须恰好包含 Core ML 生产清单中的 12 个文件（含嵌套目录）；旧 ONNX 识别权重和词表也须拒绝。额外普通文件、隐藏文件或目录即使不在 fixture 黑名单中也必须失败。许可和出处单独保留于 `SpeechLicenses/`。
+- 手机包必须排除旧的 `Speech/` 资源目录，以及打包在其他路径的 Mac 转写和说话人识别权重。
 - 后台模式、后台任务 ID、Watch companion 配置、麦克风用途与三个隐私理由分别检查；非法 plist 或字段类型不能使检查器意外退出或误报通过。
 - 架构工具失败、超时、缺失及非法输出必须使检查失败。
 - CLI 成功/失败退出码与 JSON 一致；不覆盖旧报告，不在 App 内写入报告。
