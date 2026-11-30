@@ -23,6 +23,8 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
     var placeTitles: [String: String] = [:]
     var isDark: Bool = false
     var command: JourneyMapCommand? = nil
+    var featuredItem: LifeIllustration? = nil
+    var featuredArtwork: URL? = nil
     var onSelectStop: (IllustrationJourneyStop) -> Void = { _ in }
     let project: (JourneyProjection) -> Void
 
@@ -30,8 +32,13 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
 
     private func makeMap(coordinator: Coordinator) -> JourneyMapView {
         let map = JourneyMapView()
+        #if os(macOS)
+        let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+        configuration.pointOfInterestFilter = .excludingAll
+        #else
         let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
         configuration.pointOfInterestFilter = .includingAll
+        #endif
         configuration.showsTraffic = false
         map.preferredConfiguration = configuration
         map.showsBuildings = true
@@ -193,8 +200,10 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 self.signature = signature
                 fitted = [:]
                 routesResolved = parent.legs.isEmpty
+                #if os(iOS)
                 cameraCustomized = false
                 cameraMoving = false
+                #endif
                 calloutProjection = JourneyCalloutProjection()
                 lastPublishedProjection = nil
                 size = .zero
@@ -302,11 +311,23 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         }
 
         private func syncAnnotations(on map: MKMapView) {
+            #if os(macOS)
+            let recordNumbers = Dictionary(uniqueKeysWithValues: parent.stops.flatMap(\.illustrations).enumerated().map {
+                ($0.element.id, $0.offset + 1)
+            })
+            #endif
             let locatedStops = parent.stops.enumerated().compactMap { idx, stop -> (Int, IllustrationJourneyStop, CLLocationCoordinate2D)? in
                 guard let coord = stop.coordinate else { return nil }
+                #if os(macOS)
+                let recordID = parent.featuredItem.flatMap { stop.contains(id: $0.id) ? $0.id : nil } ?? stop.primary.id
+                return (recordNumbers[recordID] ?? idx + 1, stop, coord)
+                #else
                 return (idx + 1, stop, coord)
+                #endif
             }
-            let sig = locatedStops.map { number, stop, coord in
+            let featuredStop = parent.featuredItem.flatMap { item in parent.stops.first { $0.contains(id: item.id) } }
+            let featureKey = [featuredStop?.id, parent.featuredArtwork?.absoluteString].compactMap { $0 }.joined(separator: ":")
+            let sig = featureKey + "|" + locatedStops.map { number, stop, coord in
                 let label = parent.placeTitles[stop.id] ?? stop.place ?? stop.stayCaption
                 return "\(stop.id):\(number):\(coord.latitude),\(coord.longitude):\(label):\(parent.isDark)"
             }.joined(separator: "|")
@@ -322,11 +343,16 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             var toAdd: [JourneyStopAnnotation] = []
             for (number, stop, coord) in locatedStops {
                 let label = parent.placeTitles[stop.id] ?? stop.place ?? stop.stayCaption
+                let featured = stop.id == featuredStop?.id
+                let artwork = featured ? parent.featuredArtwork : nil
                 if let existing = stopAnnotations[stop.id] {
                     if existing.coordinate.latitude != coord.latitude || existing.coordinate.longitude != coord.longitude {
                         existing.coordinate = coord
                     }
                     let appearanceChanged = existing.number != number || existing.isDark != parent.isDark || existing.labelText != label
+                        || existing.featured != featured || existing.artwork != artwork
+                    existing.featured = featured
+                    existing.artwork = artwork
                     existing.number = number
                     existing.isDark = parent.isDark
                     existing.labelText = label
@@ -335,6 +361,8 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                     }
                 } else {
                     let annotation = JourneyStopAnnotation(stopID: stop.id, coordinate: coord, number: number, labelText: label, isDark: parent.isDark)
+                    annotation.featured = featured
+                    annotation.artwork = artwork
                     stopAnnotations[stop.id] = annotation
                     toAdd.append(annotation)
                 }
@@ -365,6 +393,14 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 )
                 map.setRegion(MKCoordinateRegion(center: map.region.center, span: span), animated: true)
                 project(map, forcePublish: true)
+            #if os(macOS)
+            case .revealStop(let id):
+                guard let coordinate = stopAnnotations[id]?.coordinate else { return }
+                let point = map.convert(coordinate, toPointTo: map)
+                guard !map.bounds.insetBy(dx: 72, dy: 110).contains(point) else { return }
+                cameraCustomized = true
+                map.setCenter(coordinate, animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            #endif
             case .fitAll:
                 fitAll(map, animated: true)
             }
@@ -379,12 +415,16 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 rect = rect.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
             }
             guard !rect.isNull else { return }
+            #if os(macOS)
+            let minimum = 650 * MKMapPointsPerMeterAtLatitude(MKMapPoint(x: rect.midX, y: rect.midY).coordinate.latitude)
+            #else
             let minimum: Double = 1800
+            #endif
             rect = rect.insetBy(dx: -max(0, (minimum - rect.width) / 2), dy: -max(0, (minimum - rect.height) / 2))
             #if os(iOS)
             let padding = UIEdgeInsets(top: 56, left: map.bounds.width * 0.22, bottom: 96, right: map.bounds.width * 0.22)
             #else
-            let padding = NSEnginePadding(top: 56, left: map.bounds.width * 0.22, bottom: 96, right: map.bounds.width * 0.22)
+            let padding = NSEdgeInsets(top: min(92, map.bounds.height * 0.3), left: 62, bottom: 36, right: 64)
             #endif
             cameraCustomized = false
             map.setVisibleMapRect(rect, edgePadding: padding, animated: animated)
@@ -408,12 +448,6 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 project(map, forcePublish: false)
             }
         }
-
-        #if !os(iOS)
-        private func NSEnginePadding(top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) -> NSEdgeInsets {
-            NSEdgeInsets(top: top, left: left, bottom: bottom, right: right)
-        }
-        #endif
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: any MKOverlay) -> MKOverlayRenderer {
             if let routeOverlay = overlay as? JourneyRouteOverlay {
@@ -515,7 +549,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
 
         func syncDecorations(on map: MKMapView) {
             guard let journeyMap = map as? JourneyMapView, map.bounds.width > 0, map.bounds.height > 0 else { return }
-            let pins = currentPins(on: map)
+            let pins = parent.cards.isEmpty ? [:] : currentPins(on: map)
             let legBadges: [JourneyScreenDecorationView.LegBadgeSamples] = renderedLegs.compactMap { leg in
                 guard let caption = leg.timeCaption, !leg.badgeSamples.isEmpty else { return nil }
                 let samples = leg.badgeSamples.map { sample in
@@ -533,11 +567,13 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         }
 
         private func project(_ map: MKMapView, forcePublish: Bool) {
+            var projection = JourneyProjection()
+            #if os(iOS)
             let pins = currentPins(on: map)
             calloutProjection.update(pins: pins, cameraCustomized: cameraCustomized, cameraMoving: cameraMoving)
-            var projection = JourneyProjection()
             projection.pins = calloutProjection.pins.isEmpty ? pins : (cameraMoving ? calloutProjection.pins : pins)
             projection.callouts = calloutProjection
+            #endif
             projection.mapLoaded = tilesLoaded && routesResolved
             projection.mapFailed = mapFailed
             projection.cameraCustomized = cameraCustomized
@@ -648,6 +684,8 @@ private final class JourneyStopAnnotation: NSObject, MKAnnotation {
     dynamic var coordinate: CLLocationCoordinate2D
     var number: Int
     var labelText: String
+    var featured = false
+    var artwork: URL?
     var isDark: Bool
 
     init(stopID: String, coordinate: CLLocationCoordinate2D, number: Int, labelText: String, isDark: Bool) {
@@ -664,6 +702,16 @@ private final class JourneyPebbleAnnotationView: MKAnnotationView {
     static let reuseID = "JourneyPebbleAnnotationView"
     private var onTap: (() -> Void)?
     private var renderedKey: String?
+    #if os(macOS)
+    private var artworkTask: Task<Void, Never>?
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        artworkTask?.cancel()
+        renderedKey = nil
+        centerOffset = .zero
+    }
+    #endif
 
     override init(annotation: (any MKAnnotation)?, reuseIdentifier: String?) {
         super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
@@ -676,8 +724,6 @@ private final class JourneyPebbleAnnotationView: MKAnnotationView {
         #if os(iOS)
         isUserInteractionEnabled = true
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap)))
-        #else
-        addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleTap)))
         #endif
     }
 
@@ -701,10 +747,26 @@ private final class JourneyPebbleAnnotationView: MKAnnotationView {
         let scale = window?.backingScaleFactor ?? 2.0
         #endif
         let effectiveScale = max(2.0, scale)
-        let key = "\(stop.number):\(stop.isDark):\(effectiveScale)"
+        let key = "\(stop.number):\(stop.isDark):\(effectiveScale):\(stop.featured):\(stop.artwork?.absoluteString ?? "")"
         guard renderedKey != key else { return }
         renderedKey = key
         image = Self.renderPebbleImage(number: stop.number, isDark: stop.isDark, scale: effectiveScale)
+        #if os(macOS)
+        artworkTask?.cancel()
+        centerOffset = .zero
+        zPriority = stop.featured ? .max : .defaultUnselected
+        guard stop.featured, let url = stop.artwork else { return }
+        artworkTask = Task { @MainActor [weak self] in
+            guard let artwork = await LifeIllustrationImageCache.shared.loadArtwork(url),
+                  !Task.isCancelled, let self, self.renderedKey == key else { return }
+            let marker = JourneyArtworkMarker(artwork: artwork, isDark: stop.isDark)
+            let renderer = ImageRenderer(content: marker)
+            renderer.scale = effectiveScale
+            guard let markerImage = renderer.nsImage else { return }
+            self.image = markerImage
+            self.centerOffset = CGPoint(x: 0, y: -(markerImage.size.height / 2 - JourneyArtworkMarker.dotDiameter / 2))
+        }
+        #endif
     }
 
     #if os(iOS)
@@ -762,6 +824,29 @@ private final class JourneyPebbleAnnotationView: MKAnnotationView {
         context.restoreGState()
     }
 }
+
+#if os(macOS)
+private struct JourneyArtworkMarker: View {
+    static let dotDiameter: CGFloat = 9
+    let artwork: NSImage
+    let isDark: Bool
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Image(nsImage: artwork)
+                .resizable().scaledToFit()
+                .frame(width: 86, height: 67, alignment: .bottom)
+                .shadow(color: .black.opacity(0.14), radius: 1.5, y: 1)
+            Circle()
+                .fill(isDark ? Color.white : Color.black)
+                .overlay { Circle().strokeBorder(isDark ? Color.black : Color.white, lineWidth: 1.5) }
+                .frame(width: Self.dotDiameter, height: Self.dotDiameter)
+        }
+        .padding(.horizontal, 3)
+        .padding(.top, 2)
+    }
+}
+#endif
 
 // MARK: - Synchronous Screen-Space Card Connectors & Transit Badges
 

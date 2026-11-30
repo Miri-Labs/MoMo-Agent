@@ -142,6 +142,9 @@ struct JourneyMapCommand: Equatable {
     enum Action: Equatable {
         case zoomIn
         case zoomOut
+        #if os(macOS)
+        case revealStop(String)
+        #endif
         case fitAll
     }
     let id: Int
