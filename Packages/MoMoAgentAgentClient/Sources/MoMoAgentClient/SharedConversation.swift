@@ -302,7 +302,18 @@ extension AgentClient {
     }
     public func submitMessage(input: String, operationID: UUID, targetRunID: String? = nil, generation: Int? = nil, workID: String? = nil, attachments: [AgentAttachment]? = nil) async throws -> AgentRun {
         let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments)
-        return try JSONDecoder().decode(AgentRun.self, from: await request(path: ["momo", "v1", "conversation", "messages"], method: "POST", body: body))
+        // Always include Idempotency-Key so EmbeddedTailnetTransport can absorb transient pre-header
+        // link errors without duplicating runs; scale timeout for larger attachments over high-RTT DERP.
+        let timeout: TimeInterval = body.count > 32 * 1024
+            ? min(90, max(45, 30 + TimeInterval(body.count) / 4096.0))
+            : 30
+        return try JSONDecoder().decode(AgentRun.self, from: await request(
+            path: ["momo", "v1", "conversation", "messages"],
+            method: "POST",
+            body: body,
+            operationID: operationID,
+            timeout: timeout
+        ))
     }
     func messageBody(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil) throws -> Data {
         var value: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "content": input, "intent": targetRunID == nil ? "new" : "steer"]

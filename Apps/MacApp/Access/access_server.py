@@ -188,7 +188,9 @@ class AccessService:
                 while self.tunnel.enabled and self.store.authorized(self.token(request)):
                     if pending_chunk is None:
                         pending_chunk = asyncio.create_task(iterator.__anext__())
-                    done, _ = await asyncio.wait({pending_chunk}, timeout=15.0)
+                    done, _ = await asyncio.wait({pending_chunk}, timeout=10.0)
+                    if not (self.tunnel.enabled and self.store.authorized(self.token(request))):
+                        break
                     if done:
                         try:
                             chunk = pending_chunk.result()
@@ -199,8 +201,8 @@ class AccessService:
                         if chunk:
                             await response.write(chunk)
                     else:
-                        # Emit SSE comment heartbeats every 15s during silent upstream turns so neither
-                        # Tailscale's 90s reverse-proxy IdleTimeout nor mobile NAT ever drops the stream.
+                        # Emit SSE comment heartbeats every 10s during silent upstream turns so neither
+                        # Tailscale's reverse-proxy IdleTimeout nor mobile NAT ever drops the stream.
                         await response.write(b': keepalive\n\n')
             except (OSError, ClientError, asyncio.TimeoutError): pass
             finally:

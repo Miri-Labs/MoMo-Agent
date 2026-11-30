@@ -1071,9 +1071,14 @@ public final class RemoteTaskStore {
         } catch {
             // The persistent stream may confirm admission before the POST response is lost.
             if Self.isTransientConnectionFailure(error), tasks.first(where: { $0.id == id })?.run != nil { return }
+            // Do not immediately fire a duplicate parallel upload when a large attachment POST timed out
+            // (its bytes may still be landing over slow DERP and SSE will confirm admission); let the
+            // durable outbox reconcile cleanly instead of saturating DERP with concurrent copies.
+            let timedOutLargeAttachment = (error as? URLError)?.code == .timedOut
+                && original.attachments?.contains(where: { $0.data != nil || ($0.text?.utf8.count ?? 0) > 32 * 1024 }) == true
             // Repair a stale transport without waiting for the periodic outbox sweep.
             // Only the durable owner replays this identical operation, at most once.
-            if repairConnection, Self.isRepairableSocketFailure(error),
+            if repairConnection, !timedOutLargeAttachment, Self.isRepairableSocketFailure(error),
                tasks.first(where: { $0.id == id })?.firstAttemptAt != nil {
                 nextConnectionAttempt = nil
                 await submit(id, repairConnection: false)
@@ -1561,7 +1566,13 @@ public final class RemoteTaskStore {
             return value
         } catch {
             guard generation == lifetime else { throw CancellationError() }
-            if !AgentTransportFailure.isSocketOrLinkFailure(error) || confirmation == connectionConfirmation {
+            // When the live SSE stream is actively connected in this foreground session,
+            // a single slow RPC timeout (e.g. large attachment POST or read receipt) must
+            // retry per-operation without flipping global chat connectionState to "disconnected".
+            let liveStreamHealthy = subscription?.isConnected == true && confirmedInCurrentForeground
+            let isSingleRequestTimeout = (error as? URLError)?.code == .timedOut
+            if !(liveStreamHealthy && isSingleRequestTimeout),
+               (!AgentTransportFailure.isSocketOrLinkFailure(error) || confirmation == connectionConfirmation) {
                 recordConnectionFailure(error, operation: source)
             }
             throw error

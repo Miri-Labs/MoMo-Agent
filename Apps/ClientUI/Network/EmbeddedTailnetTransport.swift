@@ -58,7 +58,8 @@ struct EmbeddedTailnetTransport: AgentTransport {
         }
         do {
             if url.path == "/desktop/v1/frames" {
-                return try await AgentHTTPStream.open(request, configuration: session.configuration) { metrics in
+                let bridged = try await network.bridgeRequest(for: request, using: session)
+                return try await AgentHTTPStream.open(bridged, configuration: session.configuration) { metrics in
                     diagnostics.record(metrics, request: request)
                 }
             }
@@ -91,9 +92,9 @@ struct EmbeddedTailnetTransport: AgentTransport {
         guard idempotent else { return false }
         if nsError.domain == NSURLErrorDomain {
             let code = URLError.Code(rawValue: nsError.code)
-            if code == .timedOut, (request.httpBody?.count ?? 0) > 64 * 1024 {
-                // Do not blindly repeat a timed-out large upload (e.g. multi-chunk audio batch) inside
-                // the transport layer; surface it immediately so the uploader can downshift batch size
+            if code == .timedOut, (request.httpBody?.count ?? 0) > 32 * 1024 {
+                // Do not blindly repeat a timed-out large upload (e.g. photo attachment or audio batch)
+                // inside the transport layer; surface it immediately so callers reconcile or downshift
                 // instead of saturating slow DERP links for 3x timeout.
                 return false
             }
@@ -107,7 +108,9 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
     private static let maximumBufferedBytes = 16 * 1024 * 1024
 
     private let lock = NSLock()
+    private let originalRequest: URLRequest
     private let diagnostics: TailnetDiagnostics
+    private let onResponseHeaders: @Sendable () -> Void
     private let onTransportFailure: @Sendable (Error) -> Void
     private var head: CheckedContinuation<AgentByteStream, Error>?
     private var task: URLSessionDataTask?
@@ -118,8 +121,15 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
     private var completion: Result<Void, Error>?
     private var cancelled = false
 
-    private init(diagnostics: TailnetDiagnostics, onTransportFailure: @escaping @Sendable (Error) -> Void) {
+    private init(
+        originalRequest: URLRequest,
+        diagnostics: TailnetDiagnostics,
+        onResponseHeaders: @escaping @Sendable () -> Void,
+        onTransportFailure: @escaping @Sendable (Error) -> Void
+    ) {
+        self.originalRequest = originalRequest
         self.diagnostics = diagnostics
+        self.onResponseHeaders = onResponseHeaders
         self.onTransportFailure = onTransportFailure
     }
 
@@ -137,10 +147,17 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
     }
 
     @MainActor static func open(_ request: URLRequest, session: URLSession, network: EmbeddedTailnet) async throws -> AgentByteStream {
-        let owner = TailnetChunkStream(diagnostics: network.diagnostics) { error in
-            guard !AgentTransportFailure.isCancelled(error), !(error is AgentClientError) else { return }
-            Task { @MainActor in network.failedRequest(error, session: session) }
-        }
+        let owner = TailnetChunkStream(
+            originalRequest: request,
+            diagnostics: network.diagnostics,
+            onResponseHeaders: {
+                Task { @MainActor in network.recordSessionSuccess(session) }
+            },
+            onTransportFailure: { error in
+                guard !AgentTransportFailure.isCancelled(error), !(error is AgentClientError) else { return }
+                Task { @MainActor in network.failedRequest(error, session: session) }
+            }
+        )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 owner.lock.withLock {
@@ -252,9 +269,8 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
             return
         }
         let lifetime = TailnetStreamLifetime { self.cancelConsumer() }
-        if let request = dataTask.originalRequest {
-            diagnostics.recordAttempt(request, event: "response-headers", http: response.statusCode)
-        }
+        onResponseHeaders()
+        diagnostics.recordAttempt(originalRequest, event: "response-headers", http: response.statusCode)
         let chunks = AsyncThrowingStream<Data, Error>(unfolding: {
             _ = lifetime
             return try await self.nextChunk()
@@ -315,7 +331,7 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
             }
         }
         if let error = reportTransportError {
-            diagnostics.recordFailure(error, request: task.originalRequest)
+            diagnostics.recordFailure(error, request: originalRequest)
             onTransportFailure(error)
         }
         if let headWaiter {
@@ -331,7 +347,7 @@ final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sen
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        diagnostics.record(metrics, request: task.originalRequest)
+        diagnostics.record(metrics, request: originalRequest)
     }
 
     func urlSession(

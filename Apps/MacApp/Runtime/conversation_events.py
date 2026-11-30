@@ -54,7 +54,7 @@ class ConversationEvents:
             result.append(value)
         return result
 
-    async def subscribe(self, request, authorized, heartbeat=15):
+    async def subscribe(self, request, authorized, heartbeat=10):
         if set(request.query) != {'after'} or len(request.query.getall('after')) != 1:
             raise web.HTTPBadRequest(reason='Invalid event cursor')
         try: cursor = int(request.query['after'])

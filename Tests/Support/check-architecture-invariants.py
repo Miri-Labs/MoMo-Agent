@@ -72,10 +72,45 @@ def main() -> int:
     check(bool(m_status and int(m_status.group(1)) <= 20),
           "SpeechBackendClient.swift: transcriptionStatus() must specify an explicit timeout <= 20s")
 
-    # 5. EmbeddedTailnetTransport must not retry .timedOut on large bodies (> 64 KB)
+    # 5. EmbeddedTailnetTransport must not retry .timedOut on large bodies (> 32 KB)
     transport = read("Apps/ClientUI/Network/EmbeddedTailnetTransport.swift")
-    check("code == .timedOut" in transport and "64 * 1024" in transport,
-          "EmbeddedTailnetTransport.swift: must fail fast on .timedOut for bodies > 64 KB")
+    check("code == .timedOut" in transport and "32 * 1024" in transport,
+          "EmbeddedTailnetTransport.swift: must fail fast on .timedOut for bodies > 32 KB")
+
+    # 5b. Rebindable dual-lane h2c client bridge, h2c Mac proxy, in-memory wake/ping/login,
+    #     submitMessage Idempotency-Key + scaled timeout, live-SSE isolation, and 10s/45s SSE headroom
+    momo_proxy = read("Vendor/TailscaleKit/momo_proxy.go")
+    check("h2c.NewHandler(" in momo_proxy
+          and "ResponseHeaderTimeout: 95 * time.Second" in momo_proxy
+          and "momoTrackingListener" in momo_proxy
+          and "CloseAll()" in momo_proxy,
+          "momo_proxy.go: must serve h2c via h2c.NewHandler with ResponseHeaderTimeout >= 95s and track hijacked conns for CloseAll()")
+    momo_bridge = read("Vendor/TailscaleKit/momo_client_bridge.go")
+    for sym in ("func TsnetMoMoEnsureClientProxy(", "func TsnetMoMoWake(", "func TsnetMoMoPing(", "func TsnetMoMoLoginInteractive("):
+        check(sym in momo_bridge, f"momo_client_bridge.go: missing {sym}")
+    embedded_tailnet = read("Apps/ClientUI/Network/EmbeddedTailnet.swift")
+    check("node.ensureClientProxy(" in embedded_tailnet
+          and "configuration.connectionProxyDictionary = [:]" in embedded_tailnet
+          and "configuration.proxyConfigurations = []" in embedded_tailnet
+          and "X-MoMo-Lane" in embedded_tailnet
+          and "interactiveConsecutiveTimeouts" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must use direct 127.0.0.1 dual-lane h2c bridge and preserve interactiveSession on single timeout")
+    shared_conv = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SharedConversation.swift")
+    m_submit = re.search(r"public func submitMessage\([\s\S]{0,1400}", shared_conv)
+    check(bool(m_submit and "operationID: operationID" in m_submit.group(0) and "32 * 1024" in m_submit.group(0)),
+          "SharedConversation.swift: submitMessage must pass operationID (Idempotency-Key) and scale timeout for >32 KB bodies")
+    remote_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift")
+    check("subscription?.isConnected == true" in remote_store and "confirmedInCurrentForeground" in remote_store,
+          "RemoteTaskStore.swift: must keep global connection ready on single RPC timeout while live SSE is healthy")
+    agent_client = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentClient.swift")
+    check("idleTimeout: TimeInterval = 45" in agent_client,
+          "AgentClient.swift: conversationEvents default idleTimeout must be 45s")
+    conv_events = read("Apps/MacApp/Runtime/conversation_events.py")
+    check("heartbeat=10" in conv_events,
+          "conversation_events.py: subscribe default heartbeat must be 10s")
+    access_py = read("Apps/MacApp/Access/access_server.py")
+    check("timeout=10.0" in access_py,
+          "access_server.py: SSE keepalive interval must be 10.0s")
 
     # 6. MacAudioUploadStore must skip legacy complete chunks when upload_state IS NULL
     store = read("Packages/MoMoAgentKit/Sources/MoMoArchive/MacAudioUploadStore.swift")

@@ -224,3 +224,7 @@ extern int TsnetMoMoSetProxy(const char *mode, const char *address);
 extern int TsnetMoMoMediaOpen(int sd, char **out);
 extern int TsnetMoMoMediaConfigure(int sd, int id, const char *source, const char *remote);
 extern int TsnetMoMoMediaClose(int sd, int id);
+extern int TsnetMoMoEnsureClientProxy(int sd, int forceRebind, char *addr_out, size_t addrlen, char *token_out);
+extern int TsnetMoMoWake(int sd, int breakDERP);
+extern int TsnetMoMoPing(int sd, const char *peerIP, const char *kind, int timeoutMs, char **json_out);
+extern int TsnetMoMoLoginInteractive(int sd);

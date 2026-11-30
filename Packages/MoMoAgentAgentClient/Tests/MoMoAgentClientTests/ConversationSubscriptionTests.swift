@@ -548,6 +548,74 @@ import XCTest
         let recoveredSubs = await wire.subscriptions.count
         XCTAssertGreaterThanOrEqual(recoveredSubs, 2)
     }
+
+    func testSubmitMessageSetsIdempotencyKeyAndScalesTimeoutForAttachments() async throws {
+        let (wire, store, _, _) = try fixture()
+        store.foreground(); defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        store.setDraft("hello plain text")
+        _ = try store.enqueue()
+        await store.refresh(userInitiated: true)
+        try await eventually {
+            await wire.requests.contains { $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "POST" }
+        }
+        let plainReq = await wire.requests.last { $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "POST" }
+        let plainPost = try XCTUnwrap(plainReq)
+        let plainTaskID = try XCTUnwrap(store.tasks.last?.id)
+        XCTAssertEqual(plainPost.value(forHTTPHeaderField: "Idempotency-Key"), plainTaskID.uuidString.lowercased())
+        XCTAssertEqual(plainPost.timeoutInterval, 30)
+
+        let attachment = AgentAttachment(
+            name: "photo.jpg",
+            kind: .image,
+            mediaType: "image/jpeg",
+            byteCount: 120 * 1024,
+            data: Data(repeating: 0xAB, count: 120 * 1024)
+        )
+        try store.addAttachments([attachment])
+        store.setDraft("see attached")
+        _ = try store.enqueue()
+        await store.refresh(userInitiated: true)
+        try await eventually {
+            await wire.requests.filter { $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "POST" }.count == 2
+        }
+        let photoReq = await wire.requests.last { $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "POST" }
+        let photoPost = try XCTUnwrap(photoReq)
+        let photoTaskID = try XCTUnwrap(store.tasks.last?.id)
+        XCTAssertEqual(photoPost.value(forHTTPHeaderField: "Idempotency-Key"), photoTaskID.uuidString.lowercased())
+        XCTAssertGreaterThanOrEqual(photoPost.timeoutInterval, 60)
+        XCTAssertLessThanOrEqual(photoPost.timeoutInterval, 90)
+    }
+
+    func testSinglePostTimeoutDuringHealthyLiveStreamDoesNotFlipConnectionToRetryingAndAvoidsLargeDoublePost() async throws {
+        let (wire, store, _, _) = try fixture()
+        store.foreground(); defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        // Fail the large attachment POST with .timedOut while SSE stream stays live.
+        await wire.failPostOnce(.timedOut)
+        let attachment = AgentAttachment(
+            name: "photo.jpg",
+            kind: .image,
+            mediaType: "image/jpeg",
+            byteCount: 120 * 1024,
+            data: Data(repeating: 0xCD, count: 120 * 1024)
+        )
+        try store.addAttachments([attachment])
+        store.setDraft("large photo")
+        _ = try store.enqueue()
+        await store.refresh(userInitiated: true)
+
+        try await eventually {
+            store.tasks.last?.retryableDeliveryError == true
+        }
+        // Global connection state must stay .ready because the live SSE stream is healthy.
+        XCTAssertEqual(store.connectionState, .ready)
+        // Must NOT immediately fire a second parallel 120 KB upload on .timedOut.
+        let postCount = await wire.requests.filter { $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "POST" }.count
+        XCTAssertEqual(postCount, 1)
+    }
 }
 
 private actor LiveWire: AgentTransport {

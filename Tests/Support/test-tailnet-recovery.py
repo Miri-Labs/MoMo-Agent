@@ -22,7 +22,11 @@ public enum Probe {
     nonisolated(unsafe) private static var live = 0
     nonisolated(unsafe) private static var maximum = 0
     nonisolated(unsafe) private static var closing = false
-    nonisolated(unsafe) private static var healthyProxy = false
+    nonisolated(unsafe) private static var healthyProxy = true
+    nonisolated(unsafe) private static var failEnsureProxy = false
+    nonisolated(unsafe) private static var bridgeVersion = 1
+    nonisolated(unsafe) private static var bridgeOverride: String?
+    nonisolated(unsafe) private static var wakeHistory: [Bool] = []
     nonisolated(unsafe) private static var loginState = "Running"
     nonisolated(unsafe) private static var loginDelay: Duration?
     nonisolated(unsafe) private static var loginStarted: ContinuousClock.Instant?
@@ -30,20 +34,18 @@ public enum Probe {
     nonisolated(unsafe) private static var upCalls = 0
     nonisolated(unsafe) private static var resumeRunningOnUp = false
     nonisolated(unsafe) private static var mappedPeers: [String] = []
-    nonisolated(unsafe) private static var protocolOverride: AnyClass?
-    nonisolated(unsafe) private static var socksEndpoint: NWEndpoint?
-    public static func setProtocolOverride(_ cls: AnyClass?) {
-        lock.withLock { protocolOverride = cls }
+    public static func setBridgeOverride(_ address: String?) {
+        lock.withLock { bridgeOverride = address }
     }
-    public static var currentProtocolOverride: AnyClass? {
-        lock.withLock { protocolOverride }
+    public static func rebindBridgeNext() {
+        lock.withLock { bridgeVersion += 1 }
     }
-    public static func setSOCKSEndpoint(_ endpoint: NWEndpoint?) {
-        lock.withLock { socksEndpoint = endpoint }
+    public static func setFailEnsureProxy(_ value: Bool) {
+        lock.withLock { failEnsureProxy = value }
     }
-    public static var currentSOCKSEndpoint: NWEndpoint? {
-        lock.withLock { socksEndpoint }
-    }
+    public static var wakes: [Bool] { lock.withLock { wakeHistory } }
+    public static func resetWakes() { lock.withLock { wakeHistory.removeAll() } }
+    static func recordWake(_ breakDERP: Bool) { lock.withLock { wakeHistory.append(breakDERP) } }
     public static func configureLogin(state: String = "NeedsLogin", delay: Duration? = nil) {
         lock.withLock { loginState = state; loginDelay = delay; loginStarted = nil; loginRequests = 0 }
     }
@@ -75,16 +77,28 @@ public enum Probe {
             return try! JSONSerialization.data(withJSONObject: object)
         }
     }
-    public static func useHealthyProxy(_ value: Bool) { lock.withLock { healthyProxy = value } }
+    public static func useHealthyProxy(_ value: Bool) { lock.withLock { healthyProxy = value; failEnsureProxy = !value } }
     public static var proxyAddress: String {
-        lock.withLock { healthyProxy ? ProcessInfo.processInfo.environment["MOMO_TEST_PROXY"]! : "127.0.0.1:9" }
+        lock.withLock {
+            if let override = bridgeOverride { return override }
+            return healthyProxy ? "127.0.0.1:\(41000 + bridgeVersion)" : "127.0.0.1:9"
+        }
     }
+    public static var shouldFailEnsureProxy: Bool { lock.withLock { failEnsureProxy } }
     public static var counts: (Int, Int, Int, Bool) { lock.withLock { (created, live, maximum, closing) } }
     static func opened() { lock.withLock { created += 1; live += 1; maximum = max(maximum, live) } }
     static func beginClose() { lock.withLock { closing = true } }
     static func closed() { lock.withLock { live -= 1; closing = false } }
 }
 public actor TailscaleNode {
+    public struct ClientProxyConfig: Sendable, Equatable {
+        public let address: String
+        public let token: String
+        public init(address: String, token: String) {
+            self.address = address
+            self.token = token
+        }
+    }
     public nonisolated static func configureProxy(mode: String, address: String = "") throws {}
     private var closed = false
     public init(config: Configuration, logger: String?) throws { Probe.opened() }
@@ -95,32 +109,33 @@ public actor TailscaleNode {
     }
     public func logout() async throws {}
     public func statusJSON() throws -> Data { Probe.status }
+    public func ensureClientProxy(forceRebind: Bool = false) async throws -> ClientProxyConfig {
+        try await Task.sleep(for: .milliseconds(10))
+        if closed || Probe.shouldFailEnsureProxy {
+            throw URLError(.cannotConnectToHost)
+        }
+        if forceRebind { Probe.rebindBridgeNext() }
+        return ClientProxyConfig(address: Probe.proxyAddress, token: "0123456789abcdef0123456789abcdef")
+    }
+    public func wake(breakDERP: Bool = false) async {
+        Probe.recordWake(breakDERP)
+    }
+    public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
+        let proxyAddr = ProcessInfo.processInfo.environment["MOMO_TEST_PROXY"]!
+        let encodedPeer = peer.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? peer
+        var request = URLRequest(url: URL(string: "http://\(proxyAddr)/localapi/v0/ping?ip=\(encodedPeer)&type=\(kind)")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = max(0.2, Double(timeoutMs) / 1000.0)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return data
+    }
+    public func startLoginInteractiveInMemory() async throws {
+        Probe.requestLogin()
+    }
 }
 public struct LocalAPIClient {
     public init(localNode: TailscaleNode, logger: String?) {}
     public func startLoginInteractive() async throws { Probe.requestLogin() }
-}
-public struct Loopback: Sendable {
-    public var address: String { Probe.proxyAddress }
-    public let localAPIKey = "fixture"
-}
-public extension URLSessionConfiguration {
-    @discardableResult
-    func proxyVia(_ node: TailscaleNode) async throws -> Loopback {
-        try await Task.sleep(for: .milliseconds(20))
-        if let socks = Probe.currentSOCKSEndpoint {
-            self.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: socks)]
-        }
-        if let cls = Probe.currentProtocolOverride {
-            self.protocolClasses = [cls]
-        }
-        return Loopback()
-    }
-    static func tailscaleSession(_ node: TailscaleNode) async throws -> (URLSessionConfiguration, Loopback) {
-        let config = URLSessionConfiguration.default
-        let loopback = try await config.proxyVia(node)
-        return (config, loopback)
-    }
 }
 '''
 HARNESS = r'''
@@ -274,10 +289,30 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let preservedControl = try await network.connectedSession(desktopControl: true)
         precondition(newMedia !== media && preservedControl === control)
         current = repairedPool
-        Probe.useHealthyProxy(false)
+        // Foreground listener rebind: iOS reclaims 127.0.0.1 listener while suspended.
+        // Go client bridge rebinds to a new 127.0.0.1 port in <1ms; EmbeddedTailnet must rotate
+        // cached URLSessions and wake magicsock WITHOUT restarting TailscaleNode!
+        let nodesBeforeRebind = Probe.counts.0
+        Probe.resetWakes()
+        Probe.rebindBridgeNext()
         network.prepareForForeground()
         let resumed = try await network.connectedSession()
-        precondition(resumed !== current, "Foreground replaces the potentially reclaimed SOCKS listener")
+        precondition(resumed !== current, "Foreground listener rebind must replace cached URLSessions pointing at the old port")
+        precondition(Probe.counts.0 == nodesBeforeRebind, "Loopback listener rebind must NOT cold-restart TailscaleNode")
+        precondition(!Probe.wakes.isEmpty, "Foreground resume must trigger node.wake()")
+        // Interactive single-timeout resilience: one .timedOut on interactiveSession preserves the live pool;
+        // recordSessionSuccess resets the streak; 2 consecutive .timedOut rotate interactiveSession.
+        let liveChat = try await network.connectedSession(interactive: true)
+        network.failedRequest(URLError(.timedOut), session: liveChat)
+        let afterSingleTimeout = try await network.connectedSession(interactive: true)
+        precondition(afterSingleTimeout === liveChat, "Single interactive timeout must NOT nuke active SSE/chat session pool")
+        network.recordSessionSuccess(liveChat)
+        network.failedRequest(URLError(.timedOut), session: liveChat)
+        let afterResetTimeout = try await network.connectedSession(interactive: true)
+        precondition(afterResetTimeout === liveChat, "Response headers must reset consecutive interactive timeout counter")
+        network.failedRequest(URLError(.timedOut), session: liveChat)
+        let afterSecondTimeout = try await network.connectedSession(interactive: true)
+        precondition(afterSecondTimeout !== liveChat, "Two consecutive interactive timeouts must rotate interactiveSession")
         let closing = Task { await network.close() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !Probe.counts.3 {
@@ -377,10 +412,10 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(afterRestart === afterRejectedRestart && Probe.counts.0 == nodeCount,
                      "Repeated repair requests must share a node rebuild budget")
         bounded.suspendSessions()
-        Probe.setProtocolOverride(PolicyFailureProtocol.self)
+        bounded.sessionProtocolClasses = [PolicyFailureProtocol.self]
         _ = try await bounded.connectedSession()
         precondition(Probe.counts.0 == nodeCount, "ATS rejection must not mark the node for reconstruction")
-        Probe.setProtocolOverride(nil)
+        bounded.sessionProtocolClasses = nil
         await bounded.close()
         print("PASS: rebuild rate limit and policy failures preserve the node")
 
@@ -458,12 +493,13 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let proxyAddr = ProcessInfo.processInfo.environment["MOMO_TEST_PROXY"]!
         zombieNet.suspendSessions()
         _ = try await URLSession.shared.data(from: URL(string: "http://\(proxyAddr)/reset-pings?fail_first_tsmp=1")!)
-        Probe.setProtocolOverride(TransientPeerProtocol.self)
+        zombieNet.sessionProtocolClasses = [TransientPeerProtocol.self]
         TransientPeerProtocol.reset(failures: 0)
         let endpoint = URL(string: "http://100.118.16.18:8767")!
         let session = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
         let reply = try await TailnetChunkStream.read(URLRequest(url: endpoint), session: session, network: zombieNet, limit: 1024)
         precondition(reply.status == 200)
+        precondition(TransientPeerProtocol.lastLane == "interactive", "Interactive pool must route over interactive h2c lane")
         func pings() async throws -> [String: Int] {
             let (data, _) = try await URLSession.shared.data(from: URL(string: "http://\(proxyAddr)/pings")!)
             return try JSONDecoder().decode([String: Int].self, from: data)
@@ -487,7 +523,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition((cachedPingPayload["tsmp"] as? Int) == 2, "Steady-state session reuse must not re-ping")
 
         // Regression 6: EmbeddedTailnetTransport transparently retries safe pre-header socket failures (-1000 badURL) once.
-        defer { Probe.setProtocolOverride(nil) }
+        defer { zombieNet.sessionProtocolClasses = nil }
         zombieNet.suspendSessions()
         let transport = EmbeddedTailnetTransport(network: zombieNet, endpoint: endpoint)
         TransientPeerProtocol.reset(failures: 1)
@@ -497,7 +533,8 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         var body = Data()
         for try await chunk in getStream.chunks { body.append(chunk) }
         precondition(getStream.status == 200 && TransientPeerProtocol.attempts == 2,
-                     "GET must transparently recover from one SOCKS5 -1000 cutoff")
+                     "GET must transparently recover from one pre-header failure")
+        precondition(TransientPeerProtocol.lastLane == "bulk", "Non-interactive GET must route over bulk h2c lane")
         zombieNet.diagnostics.recordChat("fixture", state: .retrying, error: URLError(.badURL), retryAt: nil)
         let incidentLog = try Data(contentsOf: recoveryDir.appendingPathComponent("network-timing.json"))
         let end = try JSONSerialization.jsonObject(with: incidentLog) as! [String: Any]
@@ -523,7 +560,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         } catch let error as URLError where error.code == .badURL {}
         precondition(TransientPeerProtocol.attempts == 1, "Non-idempotent POST attempted only once")
 
-        // Large idempotent audio upload: MUST still transparently retry fast SOCKS5 -1000 dial failure,
+        // Large idempotent audio upload: MUST still transparently retry fast pre-header dial failure,
         // but MUST NOT blindly repeat a slow .timedOut 3x inside transport (let caller downshift batch size).
         TransientPeerProtocol.reset(failures: 1, code: .badURL)
         var largeAudioPost = URLRequest(url: endpoint.appendingPathComponent("context/v1/audio/chunks/batch"))
@@ -533,7 +570,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let audioRecovered = try await transport.open(largeAudioPost)!
         for try await _ in audioRecovered.chunks {}
         precondition(audioRecovered.status == 200 && TransientPeerProtocol.attempts == 2,
-                     "Large idempotent audio upload must still recover from fast SOCKS5 -1000 cutoff")
+                     "Large idempotent audio upload must still recover from fast pre-header cutoff")
 
         TransientPeerProtocol.reset(failures: 3, code: .timedOut)
         do {
@@ -541,17 +578,17 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             preconditionFailure("Large timed-out audio upload must fail fast to caller without transport retry")
         } catch let error as URLError where error.code == .timedOut {}
         precondition(TransientPeerProtocol.attempts == 1,
-                     "Large timed-out upload (>64 KB) must not be repeated 3x inside EmbeddedTailnetTransport")
+                     "Large timed-out upload (>32 KB) must not be repeated 3x inside EmbeddedTailnetTransport")
 
-        // Regression 7: System VPN/PAC proxy-bypass (-1022 ATS) on a Tailnet session must invalidate
-        // the poisoned URLSession pool (preserving the TailscaleNode), transparently retry /context/v1/memories,
-        // keep connectionProxyDictionary == nil (never [:], which bypasses ProxyConfiguration in CFNetwork!),
-        // route real CFNetwork HTTP 100.64.0.0/10 traffic through the SOCKS5 ProxyConfiguration,
-        // and remap persistent -1022 to transient TailnetError.unavailable.
+        // Regression 7: Direct 127.0.0.1 client bridge uses connectionProxyDictionary == [:] and
+        // proxyConfigurations == [] (completely immune to system VPN/PAC proxies and ATS -1022),
+        // and any synthetic -1022 still renews the pool cleanly and remaps to transient TailnetError.unavailable.
         let nodesBeforeATS = Probe.counts.0
         let poisonedCandidate = try await zombieNet.connectedSession(peer: "100.118.16.18")
-        precondition(poisonedCandidate.configuration.connectionProxyDictionary == nil,
-                     "Tailnet URLSession must leave connectionProxyDictionary nil so CFNetwork honors proxyConfigurations")
+        precondition(poisonedCandidate.configuration.connectionProxyDictionary?.isEmpty == true,
+                     "Direct 127.0.0.1 client bridge session must set connectionProxyDictionary = [:] to bypass system VPN/PAC proxies")
+        precondition(poisonedCandidate.configuration.proxyConfigurations.isEmpty,
+                     "Direct 127.0.0.1 client bridge session must not use CFNetwork SOCKS5 proxyConfigurations")
         TransientPeerProtocol.reset(failures: 1, code: .appTransportSecurityRequiresSecureConnection)
         var memReq = URLRequest(url: endpoint.appendingPathComponent("context/v1/memories"))
         memReq.httpMethod = "GET"
@@ -560,21 +597,27 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         for try await chunk in memStream.chunks { memBody.append(chunk) }
         let renewedAfterATS = try await zombieNet.connectedSession(peer: "100.118.16.18")
         precondition(memStream.status == 200 && TransientPeerProtocol.attempts == 2,
-                     "Memories GET must transparently recover from a single -1022 proxy bypass")
+                     "Memories GET must transparently recover from a single -1022 failure")
         precondition(renewedAfterATS !== poisonedCandidate && Probe.counts.0 == nodesBeforeATS,
-                     "-1022 must renew the poisoned URLSession pool without rebuilding the TailscaleNode")
+                     "-1022 must renew the URLSession pool without rebuilding the TailscaleNode")
 
-        // Verify live CFNetwork routing: connectedSession with ProxyConfiguration(socksv5Proxy:) must actually
-        // dial the loopback SOCKS5 listener (never bypass to DIRECT with ATS -1022!).
-        let socksListener = try NWListener(using: .tcp, on: .any)
-        final class SOCKSCounter: @unchecked Sendable {
+        // Verify live CFNetwork direct loopback routing: connectedSession connects directly to
+        // 127.0.0.1:<bridgePort> with X-MoMo-Local-Proxy-Auth, X-MoMo-Tailnet-Peer, and X-MoMo-Lane!
+        let bridgeListener = try NWListener(using: .tcp, on: .any)
+        final class BridgeCapture: @unchecked Sendable {
             let lock = NSLock()
-            var accepted = 0
+            var received = ""
         }
-        let socksCounter = SOCKSCounter()
-        socksListener.newConnectionHandler = { conn in
-            socksCounter.lock.withLock { socksCounter.accepted += 1 }
-            conn.cancel()
+        let bridgeCapture = BridgeCapture()
+        bridgeListener.newConnectionHandler = { conn in
+            conn.start(queue: DispatchQueue(label: "test.bridge.conn"))
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
+                if let data, let text = String(data: data, encoding: .utf8) {
+                    bridgeCapture.lock.withLock { bridgeCapture.received += text }
+                }
+                let reply = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".utf8)
+                conn.send(content: reply, completion: .contentProcessed { _ in conn.cancel() })
+            }
         }
         await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
             final class ReadyGate: @unchecked Sendable {
@@ -582,7 +625,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                 var resumed = false
             }
             let gate = ReadyGate()
-            socksListener.stateUpdateHandler = { st in
+            bridgeListener.stateUpdateHandler = { st in
                 if case .ready = st {
                     let shouldResume = gate.lock.withLock {
                         defer { gate.resumed = true }
@@ -591,30 +634,28 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                     if shouldResume { ready.resume() }
                 }
             }
-            socksListener.start(queue: DispatchQueue(label: "test.socks"))
+            bridgeListener.start(queue: DispatchQueue(label: "test.bridge"))
         }
-        let socksPort = socksListener.port!
-        Probe.setProtocolOverride(nil)
-        Probe.setSOCKSEndpoint(.hostPort(host: "127.0.0.1", port: socksPort))
+        let bridgePort = bridgeListener.port!
+        zombieNet.sessionProtocolClasses = nil
+        Probe.setBridgeOverride("127.0.0.1:\(bridgePort)")
         zombieNet.failedRequest(URLError(.networkConnectionLost), session: renewedAfterATS)
-        let realSOCKSSession = try await zombieNet.connectedSession(peer: "100.118.16.18")
-        precondition(realSOCKSSession.configuration.connectionProxyDictionary == nil)
-        precondition(realSOCKSSession.configuration.proxyConfigurations.first?.allowFailover == false)
+        let realBridgeSession = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        precondition(realBridgeSession.configuration.connectionProxyDictionary?.isEmpty == true)
+        precondition(realBridgeSession.configuration.proxyConfigurations.isEmpty)
         var liveProbeReq = URLRequest(url: endpoint.appendingPathComponent("healthz"))
-        liveProbeReq.timeoutInterval = 1.5
-        do {
-            _ = try await realSOCKSSession.data(for: liveProbeReq)
-        } catch {
-            let nsErr = error as NSError
-            precondition(nsErr.code != URLError.appTransportSecurityRequiresSecureConnection.rawValue,
-                         "Real CFNetwork Tailnet session must never fail with ATS -1022 when ProxyConfiguration is set")
-        }
-        socksListener.cancel()
-        precondition(socksCounter.lock.withLock { socksCounter.accepted } > 0,
-                     "Real CFNetwork Tailnet session must route 100.64.0.0/10 HTTP through loopback SOCKS5 ProxyConfiguration")
-        Probe.setSOCKSEndpoint(nil)
-        Probe.setProtocolOverride(TransientPeerProtocol.self)
-        zombieNet.failedRequest(URLError(.networkConnectionLost), session: realSOCKSSession)
+        liveProbeReq.timeoutInterval = 2.0
+        let liveReply = try await TailnetChunkStream.read(liveProbeReq, session: realBridgeSession, network: zombieNet, limit: 1024)
+        precondition(liveReply.status == 200, "Real CFNetwork direct loopback bridge request must return 200 OK")
+        bridgeListener.cancel()
+        let rawHTTP = bridgeCapture.lock.withLock { bridgeCapture.received }
+        precondition(rawHTTP.contains("GET /healthz HTTP/1.1"), "Bridge request must preserve path")
+        precondition(rawHTTP.contains("X-MoMo-Local-Proxy-Auth: 0123456789abcdef0123456789abcdef"), "Bridge must include auth token")
+        precondition(rawHTTP.contains("X-MoMo-Tailnet-Peer: 100.118.16.18:8767"), "Bridge must include validated peer header")
+        precondition(rawHTTP.contains("X-MoMo-Lane: interactive"), "Interactive session must send interactive lane header")
+        Probe.setBridgeOverride(nil)
+        zombieNet.sessionProtocolClasses = [TransientPeerProtocol.self]
+        zombieNet.failedRequest(URLError(.networkConnectionLost), session: realBridgeSession)
 
         TransientPeerProtocol.reset(failures: 5, code: .appTransportSecurityRequiresSecureConnection)
         do {
@@ -648,22 +689,21 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(zombieNet.state == "Running", "Node recovering within 60s cooldown must not stay bricked by needsRestart")
         _ = recoveredWithinCooldown
 
-        // Regression 9: If iOS kernel reclaims the loopback SOCKS5 listener during lock/suspension
-        // (ECONNREFUSED on 127.0.0.1 while C-FFI statusJSON() STILL reports "Running") INSIDE the
-        // 60-second recoveryRestartInterval window, ensureForegroundReady / connectedSession MUST
-        // immediately rebuild the dead node instead of wiping needsRestart or waiting 60s!
-        let nodesBeforeDeadLoopback = Probe.counts.0
+        // Regression 9: If the underlying TailscaleNode bridge becomes completely unrecoverable
+        // (ensureClientProxy throws) INSIDE the 60s recoveryRestartInterval window, ensureForegroundReady
+        // MUST immediately rebuild the dead node instead of waiting 60s!
+        let nodesBeforeDeadBridge = Probe.counts.0
         let oldNodeObj = zombieNet.node
         zombieNet.localProxyRebuildInterval = .milliseconds(50)
-        Probe.setProtocolOverride(nil)
-        Probe.useHealthyProxy(false) // 127.0.0.1:9 -> ECONNREFUSED even though statusJSON() == "Running"
+        zombieNet.sessionProtocolClasses = nil
+        Probe.setFailEnsureProxy(true)
         await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
-        precondition(Probe.counts.0 == nodesBeforeDeadLoopback + 1 && zombieNet.node !== oldNodeObj,
-                     "Dead loopback listener must rebuild node immediately even inside 60s recoveryRestartInterval cooldown")
-        Probe.useHealthyProxy(true)
+        precondition(Probe.counts.0 == nodesBeforeDeadBridge + 1 && zombieNet.node !== oldNodeObj,
+                     "Unrecoverable dead node bridge must rebuild immediately even inside 60s cooldown")
+        Probe.setFailEnsureProxy(false)
 
         await zombieNet.close()
-        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup and pre-header retry")
+        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, h2c bridge headers and pre-header retry")
     }
 }
 
@@ -672,17 +712,22 @@ final class TransientPeerProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var remainingFailures = 0
     nonisolated(unsafe) private static var seenAttempts = 0
     nonisolated(unsafe) private static var failureCode: URLError.Code = .badURL
+    nonisolated(unsafe) private static var observedLane: String?
     static func reset(failures: Int, code: URLError.Code = .badURL) {
-        lock.withLock { remainingFailures = failures; seenAttempts = 0; failureCode = code }
+        lock.withLock { remainingFailures = failures; seenAttempts = 0; failureCode = code; observedLane = nil }
     }
     static var attempts: Int { lock.withLock { seenAttempts } }
+    static var lastLane: String? { lock.withLock { observedLane } }
     override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "100.118.16.18"
+        request.url?.host == "127.0.0.1" && request.value(forHTTPHeaderField: "X-MoMo-Tailnet-Peer") == "100.118.16.18:8767"
     }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        precondition(request.value(forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth") == "0123456789abcdef0123456789abcdef")
+        let lane = request.value(forHTTPHeaderField: "X-MoMo-Lane")
         let failureToEmit = Self.lock.withLock { () -> URLError.Code? in
             Self.seenAttempts += 1
+            Self.observedLane = lane
             if Self.remainingFailures > 0 {
                 Self.remainingFailures -= 1
                 return Self.failureCode

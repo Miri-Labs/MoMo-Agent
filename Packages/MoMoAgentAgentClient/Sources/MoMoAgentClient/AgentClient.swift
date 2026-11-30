@@ -109,9 +109,11 @@ public struct AgentClient: Sendable {
     }
 
     func request(
-        path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil, query: [URLQueryItem] = []
+        path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
+        query: [URLQueryItem] = [], timeout: TimeInterval? = nil
     ) async throws -> Data {
-        let request = try makeRequest(path: path, method: method, body: body, operationID: operationID, query: query)
+        var request = try makeRequest(path: path, method: method, body: body, operationID: operationID, query: query)
+        if let timeout { request.timeoutInterval = timeout }
         let data: Data
         let status: Int
         let retryAfter: String?
@@ -225,7 +227,7 @@ public struct AgentClient: Sendable {
         }
     }
 
-    func conversationEvents(after cursor: Int, idleTimeout: TimeInterval = 30) throws -> AsyncThrowingStream<ConversationEvent, Error> {
+    func conversationEvents(after cursor: Int, idleTimeout: TimeInterval = 45) throws -> AsyncThrowingStream<ConversationEvent, Error> {
         var request = try makeRequest(path: ["momo", "v1", "conversation", "subscribe"], query: [.init(name: "after", value: String(cursor))])
         request.networkServiceType = .responsiveData
         request.timeoutInterval = idleTimeout
