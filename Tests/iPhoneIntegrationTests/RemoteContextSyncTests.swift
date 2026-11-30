@@ -66,6 +66,9 @@ final class RemoteContextSyncTests: XCTestCase {
         sync.background()
         MemoryResponse.state.rejectStatus = true
         await sync.refreshMemories()
+        XCTAssertNil(sync.failure, "One transient failure keeps the cached notebook available without a banner")
+        XCTAssertEqual(sync.lastSynced, last)
+        await sync.refreshMemories()
         XCTAssertEqual(sync.lastSynced, last)
         XCTAssertNotNil(sync.failure)
     }
@@ -401,6 +404,9 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertGreaterThan(sync.pendingSources, 0)
 
         MemoryResponse.state.rejectMemories = true
+        await sync.refresh()
+        XCTAssertNil(sync.failure, "The first temporary error keeps the cached notebook quiet")
+        XCTAssertNotNil(sync.sourceDeliveryFailure)
         await sync.refresh()
         XCTAssertNotNil(sync.failure)
         XCTAssertNotNil(sync.sourceDeliveryFailure)
