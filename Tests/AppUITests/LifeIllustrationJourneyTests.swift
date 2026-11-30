@@ -11,23 +11,53 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         assertMap(app)
         let surface = app.descendants(matching: .any)["lifeIllustration.map.surface"].firstMatch
         XCTAssertTrue(surface.exists)
+        let first = app.buttons["lifeIllustration.map.card.sample-morning"]
+        let initialFrame = first.frame
+        let reset = app.buttons["lifeIllustration.map.fitAll"]
         for _ in 0..<3 {
             app.buttons["lifeIllustration.map.zoomIn"].tap()
             app.buttons["lifeIllustration.map.zoomOut"].tap()
             surface.pinch(withScale: 1.3, velocity: 1)
             surface.pinch(withScale: 0.8, velocity: -1)
-            let fitAll = app.buttons["lifeIllustration.map.fitAll"]
-            XCTAssertTrue(fitAll.waitForExistence(timeout: 5))
-            fitAll.tap()
-            let reset = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: fitAll)
-            XCTAssertEqual(XCTWaiter.wait(for: [reset], timeout: 5), .completed)
-            assertMap(app)
+            surface.swipeLeft()
+            XCTAssertTrue(reset.isEnabled)
+            XCTAssertEqual(first.frame, initialFrame)
+            reset.tap()
+            let resetDone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: reset)
+            XCTAssertEqual(XCTWaiter.wait(for: [resetDone], timeout: 5), .completed)
+            XCTAssertEqual(first.frame, initialFrame)
         }
-        surface.swipeLeft()
-        XCTAssertTrue(app.buttons["lifeIllustration.map.fitAll"].waitForExistence(timeout: 5))
-        app.buttons["lifeIllustration.map.fitAll"].tap()
-        assertMap(app)
+        app.buttons["lifeIllustration.map.next"].tap()
+        let second = app.buttons["lifeIllustration.map.card.sample-code"]
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        surface.swipeRight()
+        XCTAssertTrue(second.isHittable)
+        second.tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "02 / 04")
+        app.buttons["lifeIllustration.viewer.close"].tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        app.buttons["lifeIllustration.map.previous"].tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
         attach(app, name: "map_repeated_zoom_pinch_reset")
+    }
+
+    func testDarkMapOpensAtExactRecordAndSelectsAnotherStop() {
+        continueAfterFailure = false
+        let app = launch(appearance: .dark)
+        defer { app.terminate() }
+        app.buttons["lifeIllustration.stamp.sample-code"].tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-code"].waitForExistence(timeout: 5))
+        let pin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-night"].firstMatch
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        pin.tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-night"].waitForExistence(timeout: 5))
+        pin.tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "04 / 04")
+        app.buttons["lifeIllustration.viewer.close"].tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-night"].waitForExistence(timeout: 5))
+        attach(app, name: "dark_map_selected_record")
     }
 
     func testRealGeneratedImagesInTimelineViewerAndSettings() throws {
@@ -42,7 +72,7 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         assertMap(app)
         attach(app, name: "02_iphone_journey_map")
         assertMapZoomAndReset(app)
-        app.buttons["lifeIllustration.map.card.sample-night"].tap()
+        openNightRecord(app)
         let caption = app.staticTexts["lifeIllustration.viewer.caption"]
         XCTAssertTrue(caption.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["lifeIllustration.viewer.share"].exists)
@@ -117,14 +147,15 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         XCTAssertTrue(picture.isHittable)
         picture.tap()
         // Verify tapping an individual sticker inside the multi-image stop opens that exact moment
-        app.buttons["lifeIllustration.map.sticker.sample-code"].tap()
+        app.buttons["lifeIllustration.map.next"].tap()
+        app.buttons["lifeIllustration.map.card.sample-code"].tap()
         XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "02 / 04")
         app.buttons["lifeIllustration.viewer.close"].tap()
         app.buttons["lifeIllustration.map.close"].tap()
         XCTAssertTrue(picture.isHittable)
         picture.tap()
-        app.buttons["lifeIllustration.map.card.sample-night"].tap()
+        openNightRecord(app)
         app.buttons["lifeIllustration.viewer.source"].tap()
         XCTAssertTrue(app.navigationBars["转录详情"].waitForExistence(timeout: 5))
         app.navigationBars["转录详情"].buttons.element(boundBy: 0).tap()
@@ -147,7 +178,7 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         firstStamp.tap()
         assertMap(app)
         attach(app, name: "02b_iphone_journey_map_dark")
-        app.buttons["lifeIllustration.map.card.sample-night"].tap()
+        openNightRecord(app)
         XCTAssertTrue(app.staticTexts["lifeIllustration.viewer.caption"].waitForExistence(timeout: 5))
         try assertDarkCanvas(app)
         attach(app, name: "02b_iphone_fullscreen_viewer_dark")
@@ -164,29 +195,24 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["地图暂不可用 · 已保留定位连线"].exists)
         XCTAssertFalse(app.staticTexts["低功耗定位 · 道路连线为估算"].exists)
         XCTAssertFalse(app.staticTexts["今日行程手帐"].exists)
-        // Single-page map: never paginate into multiple pages
-        XCTAssertFalse(app.buttons["上一页"].exists)
-        XCTAssertFalse(app.buttons["下一页"].exists)
         XCTAssertTrue(app.buttons["lifeIllustration.map.zoomIn"].isHittable)
         XCTAssertTrue(app.buttons["lifeIllustration.map.zoomOut"].isHittable)
-        let firstStop = app.descendants(matching: .any)["lifeIllustration.map.card.sample-morning"].firstMatch
-        let secondStop = app.buttons["lifeIllustration.map.card.sample-outdoor"]
-        let thirdStop = app.buttons["lifeIllustration.map.card.sample-night"]
-        let cards = [firstStop, secondStop, thirdStop]
-        for card in cards {
-            XCTAssertTrue(card.exists)
-            XCTAssertTrue(app.frame.contains(card.frame))
+        let first = app.buttons["lifeIllustration.map.card.sample-morning"]
+        XCTAssertTrue(first.isHittable)
+        XCTAssertTrue(app.frame.contains(first.frame))
+        XCTAssertFalse(app.buttons["lifeIllustration.map.previous"].isEnabled)
+        XCTAssertTrue(app.buttons["lifeIllustration.map.next"].isEnabled)
+        XCTAssertFalse(app.buttons["lifeIllustration.map.card.sample-night"].exists)
+    }
+
+    private func openNightRecord(_ app: XCUIApplication) {
+        let next = app.buttons["lifeIllustration.map.next"]
+        for id in ["sample-code", "sample-outdoor", "sample-night"] {
+            next.tap()
+            XCTAssertTrue(app.buttons["lifeIllustration.map.card." + id].waitForExistence(timeout: 5))
         }
-        // Multi-image stop at 望京工作室 exposes both sticker buttons
-        XCTAssertTrue(app.buttons["lifeIllustration.map.sticker.sample-morning"].isHittable)
-        XCTAssertTrue(app.buttons["lifeIllustration.map.sticker.sample-code"].isHittable)
-        XCTAssertFalse(cards[0].frame.intersects(cards[1].frame))
-        XCTAssertFalse(cards[1].frame.intersects(cards[2].frame))
-        XCTAssertFalse(cards[0].frame.intersects(cards[2].frame))
-        XCTAssertGreaterThan(cards[0].frame.minX, cards[1].frame.minX)
-        XCTAssertGreaterThan(cards[2].frame.minX, cards[1].frame.minX)
-        XCTAssertTrue(secondStop.label.contains("亮马河畔步道"))
-        XCTAssertTrue(thirdStop.label.contains("东四胡同书房"))
+        XCTAssertFalse(next.isEnabled)
+        app.buttons["lifeIllustration.map.card.sample-night"].tap()
     }
 
     private func assertMapZoomAndReset(_ app: XCUIApplication) {
@@ -196,9 +222,9 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         let fitAll = app.buttons["lifeIllustration.map.fitAll"]
         XCTAssertTrue(fitAll.waitForExistence(timeout: 5))
         fitAll.tap()
-        let resetDone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: fitAll)
+        let resetDone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: fitAll)
         XCTAssertEqual(XCTWaiter.wait(for: [resetDone], timeout: 5), .completed)
-        XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-night"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-morning"].waitForExistence(timeout: 5))
     }
 
     private func launch(appearance: XCUIDevice.Appearance) -> XCUIApplication {
