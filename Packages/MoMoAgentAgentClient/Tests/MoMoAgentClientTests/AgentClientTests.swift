@@ -12,6 +12,24 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
                                configuration: configuration, transport: transport)
     }
 
+    func testTranscriptionStatusTimesOutDuringTransportSetup() async throws {
+        struct SlowSetup: AgentTransport {
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                try await Task.sleep(for: .seconds(10))
+                XCTFail("The status deadline should cancel transport setup")
+                return nil
+            }
+        }
+
+        let client = try client(transport: SlowSetup())
+        do {
+            _ = try await client.transcriptionStatus(timeout: 0.1)
+            XCTFail("Expected the status deadline to expire")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+    }
+
     func testNotebookChangesApplyOnlyToThePairedWorkspace() async throws {
         let workspace = UUID()
         let cache = ["a", "b", "c"].map {

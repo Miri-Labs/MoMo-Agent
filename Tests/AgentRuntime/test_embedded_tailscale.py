@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'Apps/MacApp/Access'))
 from tunnel import TunnelLifecycle, EmbeddedTailscale
 from access_server import AccessService, errors, public_application
@@ -32,6 +32,42 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([line.split(' ', 1)[1] for line in lines],
                              [f'{trace} received /v1/capabilities', f'{trace} response 401',
                               f'{trace} received /momo/v1/conversation/works', f'{trace} response 401'])
+
+    async def test_audio_failure_log_identifies_the_stage_without_request_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'access').mkdir()
+            service = object.__new__(AccessService)
+            service.data = root
+            service.tunnel = Mock(enabled=True)
+            service.store = Mock()
+            service.store.authorized.return_value = True
+            service.store.device_id.return_value = 'fixture-device'
+            service.upstream = AsyncMock(side_effect=asyncio.TimeoutError('private detail'))
+            trace = '72273700-f778-4ab7-b309-05b42fe1417e'
+            headers = {'X-MoMo-Connection-Attempt': trace, 'Authorization': 'Bearer private-token'}
+            path = '/context/v1/audio/chunks/batch'
+            async with TestClient(TestServer(public_application(service))) as client:
+                with patch.object(web.Request, 'read', side_effect=ConnectionResetError('private detail')):
+                    response = await client.post(path, data=b'private audio', headers=headers)
+                    self.assertEqual(503, response.status)
+                response = await client.post(path, data=b'private audio', headers=headers)
+                self.assertEqual(503, response.status)
+                upstream = MagicMock()
+                upstream.__aenter__.return_value = upstream
+                upstream.status, upstream.headers, upstream.content_type = 503, {}, 'application/json'
+                upstream.read = AsyncMock(side_effect=[ConnectionResetError('private detail'), b'{}'])
+                service.upstream = AsyncMock(return_value=upstream)
+                for _ in range(2):
+                    response = await client.post(path, data=b'private audio', headers=headers)
+                    self.assertEqual(503, response.status)
+            lines = (root / 'access/phone-link.log').read_text().splitlines()
+            self.assertEqual([line.split(' ', 2)[2] for line in lines], [
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 503',
+                'received ' + path, 'upload-failure await-mac-headers TimeoutError', 'response 503',
+                'received ' + path, 'upload-failure read-mac-response ConnectionResetError', 'response 503',
+                'received ' + path, 'upload-failure mac-response HTTP503', 'response 503',
+            ])
 
     async def test_private_invitation_approval_and_receipt_keep_network_and_identity(self):
         await self.approval('tailscale')
