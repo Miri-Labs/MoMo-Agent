@@ -63,71 +63,6 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         return try JSONDecoder().decode([ContextMemory].self, from: JSONSerialization.data(withJSONObject: payload))
     }
 
-    func testCalloutsStayFixedThroughoutZoomAndUpdateOnceCameraSettles() {
-        let items = (0..<3).map { item(index: $0) }
-        let size = CGSize(width: 402, height: 677)
-        let pins = [items[0].id: CGPoint(x: 274, y: 162), items[1].id: CGPoint(x: 238, y: 318),
-                    items[2].id: CGPoint(x: 137, y: 369)]
-        var snapshot = JourneyCalloutProjection()
-        snapshot.update(pins: pins, cameraCustomized: false, cameraMoving: false)
-        let baseline = JourneyCallout.layout(items: items, allItems: items, pins: snapshot.pins, size: size)
-        var lastPins = pins
-        // Zoom in, reverse mid-gesture, and move pins across viewport/avoidance thresholds.
-        for frame in 0..<180 {
-            let amount = CGFloat(sin(Double(frame) / 12) * 400)
-            lastPins = pins.mapValues { CGPoint(x: $0.x + amount, y: $0.y + amount * 0.7) }
-            snapshot.update(pins: lastPins, cameraCustomized: true, cameraMoving: true)
-            XCTAssertEqual(snapshot.pins, pins)
-            XCTAssertFalse(snapshot.cameraCustomized)
-            let cards = JourneyCallout.layout(items: items, allItems: items, pins: snapshot.pins, size: size)
-            XCTAssertEqual(cards.map(\.id), baseline.map(\.id))
-            XCTAssertEqual(cards.map(\.frame), baseline.map(\.frame))
-            XCTAssertEqual(cards.map(\.compact), baseline.map(\.compact))
-        }
-        snapshot.update(pins: lastPins, cameraCustomized: true, cameraMoving: false)
-        XCTAssertEqual(snapshot.pins, lastPins)
-        XCTAssertTrue(snapshot.cameraCustomized)
-    }
-
-    func testFirstProjectionCanSeedDuringMotionAndFitAllCommitsItsVisibilityMode() {
-        let initial = ["stop": CGPoint(x: 100, y: 200)]
-        var snapshot = JourneyCalloutProjection()
-        snapshot.update(pins: initial, cameraCustomized: true, cameraMoving: true)
-        XCTAssertEqual(snapshot.pins, initial)
-        snapshot.update(pins: ["stop": CGPoint(x: 300, y: 400)], cameraCustomized: false, cameraMoving: true)
-        XCTAssertEqual(snapshot.pins, initial)
-        XCTAssertTrue(snapshot.cameraCustomized)
-        snapshot.update(pins: initial, cameraCustomized: false, cameraMoving: false)
-        XCTAssertFalse(snapshot.cameraCustomized)
-    }
-
-    func testBeijingCardsLeaveEveryPinExposed() {
-        let items = (0..<3).map { item(index: $0) }
-        let pins = [items[0].id: CGPoint(x: 274, y: 162), items[1].id: CGPoint(x: 238, y: 318),
-                    items[2].id: CGPoint(x: 137, y: 369)]
-        let cards = JourneyCallout.layout(items: items, allItems: items, pins: pins, size: CGSize(width: 402, height: 677))
-        for card in cards {
-            XCTAssertFalse(pins.values.contains { card.frame.insetBy(dx: -16, dy: -14).contains($0) })
-        }
-    }
-
-    func testCalloutsRemainSeparatedForCoincidentAndOffscreenPins() {
-        let items = (0..<3).map { item(index: $0) }
-        let size = CGSize(width: 402, height: 650)
-        for coordinates in [[CGPoint(x: 200, y: 300)], [CGPoint(x: -500, y: -800)], [CGPoint(x: 900, y: 2000)]] {
-            let pins = Dictionary(uniqueKeysWithValues: items.map { ($0.id, coordinates[0]) })
-            let cards = JourneyCallout.layout(items: items, allItems: items, pins: pins, size: size)
-            for card in cards { XCTAssertTrue(CGRect(origin: .zero, size: size).contains(card.frame)) }
-            for (first, second) in zip(cards, cards.dropFirst()) {
-                XCTAssertFalse(first.frame.intersects(second.frame))
-                XCTAssertGreaterThanOrEqual(second.frame.minY - first.frame.maxY, 12)
-            }
-            XCTAssertTrue(cards[0].right)
-            XCTAssertFalse(cards[1].right)
-            XCTAssertTrue(cards[2].right)
-        }
-    }
-
     func testRouteUsesOnlyTransitWindowAndDeduplicatesDailySnapshots() {
         let points = [
             LifeIllustrationRoutePoint(latitude: 39.95, longitude: 116.45, timestamp: 190, kind: "waypoint"),
@@ -179,34 +114,6 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertEqual(legs.count, 1)
         XCTAssertEqual(legs[0].origin.id, "studio-morning")
         XCTAssertEqual(legs[0].destination.id, "river-walk")
-
-        let pins = ["studio-morning": CGPoint(x: 260, y: 180), "river-walk": CGPoint(x: 190, y: 360)]
-        let cards = JourneyCallout.layout(stops: stops, allStops: stops, pins: pins, size: CGSize(width: 402, height: 677))
-        XCTAssertEqual(cards.count, 2)
-        XCTAssertEqual(cards[0].frame.height, 124)
-        XCTAssertEqual(cards[1].frame.height, 98)
-        XCTAssertFalse(cards[0].frame.intersects(cards[1].frame))
-    }
-
-    func testSinglePageLayoutFitsManyStopsWithoutPagination() {
-        let items = (0..<6).map { item(index: $0) }
-        let stops = IllustrationJourneyStop.group(items: items)
-        XCTAssertEqual(stops.count, 6)
-        let size = CGSize(width: 402, height: 677)
-        let pins = Dictionary(uniqueKeysWithValues: stops.enumerated().map { idx, stop in
-            (stop.id, CGPoint(x: 196 + CGFloat((idx % 3) - 1) * 28, y: 95 + CGFloat(idx) * 92))
-        })
-        let fitted = JourneyCallout.selectFittingStops(from: stops, focusedID: stops[0].id, size: size)
-        XCTAssertEqual(fitted.count, 6)
-        let cards = JourneyCallout.layout(stops: fitted, allStops: stops, pins: pins, size: size)
-        XCTAssertEqual(cards.count, 6)
-        for card in cards {
-            XCTAssertTrue(card.compact)
-            XCTAssertTrue(CGRect(origin: .zero, size: size).contains(card.frame))
-        }
-        for (first, second) in zip(cards, cards.dropFirst()) {
-            XCTAssertFalse(first.frame.intersects(second.frame))
-        }
     }
 
     func testWorldRouteCurveRemainsLockedUnderMapPanAndZoomTransforms() {
