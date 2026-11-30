@@ -88,41 +88,53 @@ Optional Gmail and Outlook sync uses your own Composio project. Composio holds t
 
 For step-by-step signing, on-device speech model setup, and troubleshooting, see [**`install.md`**](./install.md).
 
+**Already running MoMo on your Mac?** The project publishes the Mac app on GitHub Releases. This repository lists no public TestFlight invite. To install the iPhone and Watch apps, follow steps 1 and 3 below.
+
 #### Prerequisites
 1. **Devices**: A Mac (`macOS 15.0+`, Apple Silicon recommended), an iPhone (`iOS 18.0+`), and an Apple Watch (`watchOS 10.0+`, or compatible Bluetooth earphones).
-2. **Build Tools**: Xcode 16+ and `xcodegen` (`brew install xcodegen`).
+2. **Build Tools**: Xcode (the project uses Xcode 27), `uv`, and Go (see `Vendor/TailscaleKit/go.mod` for the toolchain version).
 3. **AI Subscription (Choose Any)**: **OpenAI Codex** (ChatGPT Plus / Pro), **Claude** (Claude Pro / Max), or a custom OpenAI-compatible API.
 4. **Tailscale** *(Optional, for access outside home Wi-Fi)*: A free [Tailscale](https://tailscale.com) account.
 
-#### 1. Clone & Configure Signing
+#### 1. Prepare the project for your devices
 
 ```bash
 git clone https://github.com/Miri-Labs/MoMo-Agent.git
 cd MoMo-Agent
-cp Config/Local.xcconfig.example Config/Local.xcconfig
 ```
 
-Fill in your Apple Developer Team ID and bundle ID prefix in `Config/Local.xcconfig`:
+Create `Config/Local.xcconfig` with your Apple development team ID, a unique iPhone bundle ID, and an App Group registered to your team for the watch and widget. Xcode derives both watch bundle IDs from the iPhone bundle ID. Replace the example values below.
 
 ```xcconfig
-MOMO_DEVELOPMENT_TEAM = YOUR_TEAM_ID
-MOMO_BUNDLE_ID_PREFIX = com.yourname.momoagent
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+MOMO_PHONE_BUNDLE_ID = com.example.yourname.momo
+MOMO_WATCH_APP_GROUP = group.com.example.yourname.momo.watch
 ```
 
-#### 2. Launch the Mac Hub (`MoMoAgentMac`)
-
-> Or download the prebuilt **`MoMo-Agent-Mac-Apple-Silicon-*.zip`** directly from [**Releases**](https://github.com/Miri-Labs/MoMo-Agent/releases).
+Prepare the speech frameworks, speech models, and network framework before opening the Xcode project:
 
 ```bash
-xcodegen generate
+uv run Native/SpeechVendor/prepare-runtime.py --scratch-directory tmp_agent_output/runtime-download
+uv run Native/SpeechVendor/prepare-models.py Models/Speech --scratch-directory tmp_agent_output/model-download
+bash Scripts/build-tailscale-kit.sh
+```
+
+#### 2. Start MoMo on your Mac
+
+If you already have MoMo Agent running, open its pairing QR code. For a new installation on Apple Silicon, download the Mac app from [Releases](https://github.com/Miri-Labs/MoMo-Agent/releases).
+
+To build the Mac app from source after step 1, run:
+
+```bash
 xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Release build
 ```
 
-Open **MoMo Agent** on your Mac, sign in with **Codex**, **Claude**, or **Custom API**, and display your **Pairing QR Code**.
+#### 3. Install the iPhone and Watch apps
 
-#### 3. Install on iPhone & Apple Watch (`MoMoAgent`)
-
-Open `MoMoAgent.xcodeproj` in Xcode, select the **`MoMoAgent`** scheme targeting your iPhone (which automatically installs the companion app on your paired Apple Watch), and press **Run (`⌘R`)**. Scan the Mac QR code on your iPhone, enroll your voiceprint once, and start capturing.
+1. Sign in to your Apple developer account in Xcode. Enable Developer Mode on the iPhone and paired Apple Watch.
+2. Open `MoMoAgent.xcodeproj`. Select the `MoMoAgent` scheme and your iPhone as the run destination. Press **⌘R**.
+3. If the companion app does not install automatically, open the Watch app on your iPhone. Find MoMo Agent under **Available Apps** and tap **Install**.
+4. Open MoMo Agent on the iPhone and scan the pairing QR code on your Mac.
 
 ---
 
