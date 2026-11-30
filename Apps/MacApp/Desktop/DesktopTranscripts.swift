@@ -185,6 +185,8 @@ struct DesktopSources: View {
     @State private var day = Calendar.current.startOfDay(for: Date())
     @State private var selectedID: String?
     @State private var query = ""
+    @State private var searchMatches: [RecordingSearchMatch]?
+    @Environment(\.openURL) private var openURL
     @State private var searching = false
     @State private var choosingDate = false
     @State private var selectedIllustrationID: String?
@@ -462,7 +464,7 @@ struct DesktopSources: View {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(MoMoPalette.muted)
-                            TextField("搜索全部摘要与片段…", text: $query)
+                            TextField("搜索转录原文…", text: $query)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5))
                                 .frame(width: 190)
@@ -531,7 +533,25 @@ struct DesktopSources: View {
                 .padding(.top, 8)
             }
 
-            if entries.isEmpty || (entries.count == 1 && !hasDaytime && !expanded && query.isEmpty) {
+            if !query.isEmpty, let searchMatches {
+                if searchMatches.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                } else {
+                    List(searchMatches) { hit in
+                        Button {
+                            if let url = hit.citationURL { openURL(url) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    if let time = hit.recordedAt { Text(Date(timeIntervalSince1970: time), format: .dateTime.month().day().hour().minute()) }
+                                    if let name = hit.speaker { Text(name) }
+                                }.font(.caption).foregroundStyle(.secondary)
+                                Text(hit.text).lineLimit(3)
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            } else if entries.isEmpty || (entries.count == 1 && !hasDaytime && !expanded && query.isEmpty) {
                 VStack(spacing: 14) {
                     if let first = entries.first, case let .earlyHeader(count, rangeText, isExp) = first {
                         Button {
@@ -611,6 +631,17 @@ struct DesktopSources: View {
                 .momoScrollEdgeFade(top: 10, surface: MoMoPalette.pane)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .task(id: query) {
+            searchMatches = nil
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                let hits = try await model.searchRecordings(term)
+                try Task.checkCancellation()
+                searchMatches = hits
+            } catch { /* Local summary search remains available on older or disconnected hosts. */ }
         }
         .onChange(of: currentVisible.isEmpty, initial: true) { _, empty in
             if !empty, expandedDays[selectedDayKey] == nil { expandedDays[selectedDayKey] = expanded }
@@ -1619,14 +1650,17 @@ struct DesktopSourceReader: View {
             HStack {
                 Spacer(minLength: 0)
                 SandTranscriptAskPillButton(
-                    enabled: model.taskStore != nil && (!text.isEmpty || summary != nil)
+                    enabled: model.taskStore != nil && !loading && error == nil && !hasMore && !spans.isEmpty
                 ) {
                     guard let store = model.taskStore else { return }
-                    let at = recordedAt.map { Date(timeIntervalSince1970: $0).formatted(.dateTime.locale(AppLanguage.current.locale).year().month().day().hour().minute().second()) }
-                    let reference = String(localized: "围绕") + (at.map { $0 + String(localized: "的") } ?? "") + String(localized: "这段录音，我想问：\n")
-                    store.setDraft(store.draft.isEmpty ? reference : store.draft + "\n\n" + reference)
-                    model.selection = "chat"
-                    onDiscuss?()
+                    do {
+                        let attachment = try source.recordingAttachment(spans: spans, title: String(localized: "录音引用"))
+                        try store.setRecordingAttachment(attachment)
+                        model.selection = "chat"
+                        onDiscuss?()
+                    } catch {
+                        self.error = String(localized: "无法附上这段录音，请刷新转录或选择更短的片段。")
+                    }
                 }
                 Spacer(minLength: 0)
             }

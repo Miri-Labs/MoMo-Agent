@@ -28,6 +28,16 @@ struct MoMoAgentMacApp: App {
         .defaultSize(width: 980, height: 740)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(replacing: .appTermination) {
+                if model.status?.agentOnline == true && !model.isLivePreviewClient {
+                    Button("关闭桌面界面，保持 Mac 在线") { NSApp.hide(nil) }
+                        .keyboardShortcut("q", modifiers: .command)
+                    Button("停止 Mac 服务并退出") { NSApp.terminate(nil) }
+                } else {
+                    Button("退出 MoMo Agent") { NSApp.terminate(nil) }
+                        .keyboardShortcut("q", modifiers: .command)
+                }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") { openWindow(id: Self.settingsID) }
                     .keyboardShortcut(",", modifiers: .command)

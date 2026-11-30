@@ -83,3 +83,23 @@ extension AgentClient {
         } while true
     }
 }
+
+extension ContextSource {
+    public func recordingAttachment(spans: [SourceTextSpan], title: String) throws -> AgentAttachment {
+        let ids = id.split(separator: "/")
+        let components = revision.split(separator: ":")
+        guard ids.count == 2, let library = UUID(uuidString: String(ids[0])),
+              let session = UUID(uuidString: String(ids[1])), components.count == 4, components[3] == "0",
+              let generation = Int64(components[0]), let version = Int64(components[1]) else {
+            throw RecordingCitationError.changed
+        }
+        let spanIDs = try spans.map { span in
+            guard let id = UUID(uuidString: span.id) else { throw RecordingCitationError.invalidPage }
+            return id
+        }
+        let selection = AgentAttachment.RecordingReference.Session(
+            sessionID: session, version: version, generation: generation, spanIDs: spanIDs)
+        return AgentAttachment(name: title, kind: .document, mediaType: "application/vnd.momo.recording-reference",
+                               byteCount: 0, recording: .init(libraryID: library, sessions: [selection]))
+    }
+}

@@ -185,14 +185,15 @@ private struct SourceExcerptView: View {
                 rangeStart = try await archive.transcriptLocations(document: document)[source.spanID]?.recordedAt
                 // Preflight this exact span rather than disabling every span in a partially expired recording.
                 do {
-                    let parts = try await archive.acquireAudioTimeline(source: source)
-                    let end = parts.last.map { part in
-                        part.lease.manifest.wallClockAnchor.addingTimeInterval(Double(part.frames.end) / part.lease.manifest.timebaseHz)
-                    }
-                    for part in parts { await archive.releaseAudioLease(id: part.lease.id) }
+                    let timeline = try await archive.playbackTimeline(
+                        sessionID: source.sessionID, expectedGeneration: source.generation, source: source)
                     try Task.checkCancellation()
-                    rangeEnd = end
-                    playbackUnavailable = parts.isEmpty ? String(localized: "这段原音尚未收到，转录文字仍可阅读。") : nil
+                    if let last = timeline.parts.last {
+                        rangeEnd = last.manifest.wallClockAnchor.addingTimeInterval(
+                            Double(last.frames.end) / last.manifest.timebaseHz)
+                    }
+                    playbackUnavailable = timeline.parts.contains(where: \.audioAvailable) ? nil
+                        : String(localized: "这段原音尚未收到，转录文字仍可阅读。")
                 } catch is CancellationError { return }
                 catch { playbackUnavailable = await AudioPlaybackFailure.message(for: error, source: source, archive: archive) }
                 checkingAudio = false

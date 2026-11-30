@@ -755,6 +755,36 @@
         }
       }
     },
+    "%@等待转录": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for transcription · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こし待ち · %@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 대기 중 · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@等待转录"
+          }
+        }
+      }
+    },
     "%@，%@至%@": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -7332,6 +7362,36 @@
         }
       }
     },
+    "停止 Mac 服务并退出": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Mac Service and Quit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Macのサービスを停止して終了"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 서비스 중지 및 종료"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止 Mac 服务并退出"
+          }
+        }
+      }
+    },
     "停止任务：%@": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -7404,6 +7464,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止回复"
+          }
+        }
+      }
+    },
+    "停止服务并退出": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Service and Quit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サービスを停止して終了"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서비스 중지 및 종료"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止服务并退出"
           }
         }
       }
@@ -8237,6 +8327,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "关闭搜索"
+          }
+        }
+      }
+    },
+    "关闭桌面界面，保持 Mac 在线": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Desktop and Keep Mac Online"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Macをオンラインにしたまま画面を隠す"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac을 온라인으로 유지하고 화면 가리기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭桌面界面，保持 Mac 在线"
           }
         }
       }
@@ -9346,6 +9466,36 @@
         }
       }
     },
+    "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes this person’s note and the voiceprints linked to it on your Mac. Your own voiceprint and unlinked voiceprints are kept."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この人物のノートと、Mac 上でノートに関連付けられた声紋を削除します。自分の声紋と未関連の声紋は保持されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 인물의 노트와 Mac에서 이 노트에 연결된 성문을 삭제합니다. 내 성문과 연결되지 않은 성문은 유지됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
+          }
+        }
+      }
+    },
     "删除备忘录": {
       "comment": "Chat renderer UI",
       "localizations": {
@@ -10339,6 +10489,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "原音保存在本机"
+          }
+        }
+      }
+    },
+    "原音同步后会自动转录。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcription starts automatically after the audio syncs."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声の同期が完了すると、自動で文字起こしが始まります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 동기화가 끝나면 텍스트 변환이 자동으로 시작됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原音同步后会自动转录。"
           }
         }
       }
@@ -21847,6 +22027,36 @@
         }
       }
     },
+    "录音引用": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording reference"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音の参照"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음 참조"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录音引用"
+          }
+        }
+      }
+    },
     "录音总结尚未完成，连接 Mac 后会继续。": {
       "localizations": {
         "en": {
@@ -24901,6 +25111,36 @@
         }
       }
     },
+    "打开完整笔记本": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Notebook"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ノートブックを開く"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "노트북 열기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开完整笔记本"
+          }
+        }
+      }
+    },
     "打开录音": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -26839,6 +27079,36 @@
         }
       }
     },
+    "搜索转录原文…": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search transcripts…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしを検索…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 내용 검색…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索转录原文…"
+          }
+        }
+      }
+    },
     "撤销本段标记": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -27385,6 +27655,36 @@
         }
       }
     },
+    "收起任务栏": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを閉じる"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 목록 닫기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起任务栏"
+          }
+        }
+      }
+    },
     "收起侧栏": {
       "localizations": {
         "en": {
@@ -27397,6 +27697,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "收起侧栏"
+          }
+        }
+      }
+    },
+    "收起笔记": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close note"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ノートを閉じる"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "노트 닫기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起笔记"
           }
         }
       }
@@ -29379,6 +29709,36 @@
         }
       }
     },
+    "无法附上这段录音，请刷新转录或选择更短的片段。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t attach this recording. Refresh the transcript or select a shorter excerpt."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音を添付できませんでした。文字起こしを更新するか、短い区間を選んでください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음을 첨부할 수 없습니다. 텍스트 변환 내용을 새로 고치거나 더 짧은 구간을 선택하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法附上这段录音，请刷新转录或选择更短的片段。"
+          }
+        }
+      }
+    },
     "日历": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -31102,6 +31462,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂时无法核对这条建议，请稍后再试。"
+          }
+        }
+      }
+    },
+    "暂时无法核对这段原文，请重新搜索。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify this excerpt. Search again to refresh it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この箇所の原文を確認できませんでした。もう一度検索してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원문을 확인할 수 없습니다. 다시 검색하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法核对这段原文，请重新搜索。"
           }
         }
       }
@@ -36718,6 +37108,36 @@
         }
       }
     },
+    "正在上传 · %@待转录": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uploading · %@ awaiting transcription"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップロード中 · 文字起こし待ち%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업로드 중 · 텍스트 변환 대기 %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在上传 · %@待转录"
+          }
+        }
+      }
+    },
     "正在下载…": {
       "localizations": {
         "en": {
@@ -39019,6 +39439,96 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在读取附件…"
+          }
+        }
+      }
+    },
+    "正在转录": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcribing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こし中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在转录"
+          }
+        }
+      }
+    },
+    "正在转录 · %@待完成": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcribing · %@ remaining"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こし中 · 残り%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 중 · %@ 남음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在转录 · %@待完成"
+          }
+        }
+      }
+    },
+    "正在转录，已有内容可以先阅读。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcribing. You can read the text available so far."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こし中です。完了した部分から読めます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 중입니다. 완료된 부분부터 읽을 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在转录，已有内容可以先阅读。"
           }
         }
       }
@@ -41556,6 +42066,36 @@
         }
       }
     },
+    "电脑权限": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac Permissions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Macのアクセス権"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 권한"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑权限"
+          }
+        }
+      }
+    },
     "电脑桌面": {
       "localizations": {
         "en": {
@@ -43556,6 +44096,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待转写"
+          }
+        }
+      }
+    },
+    "等待转录": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for transcription"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしを待っています"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 대기 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待转录"
           }
         }
       }
@@ -49768,6 +50338,36 @@
         }
       }
     },
+    "转录完成后，文字会显示在这里。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transcript will appear here when it’s ready."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしが完了すると、ここに表示されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환이 끝나면 여기에 표시됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转录完成后，文字会显示在这里。"
+          }
+        }
+      }
+    },
     "转录文件与资料库存在差异，请在转录中检查。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -49990,6 +50590,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "转录资料未通过格式检查。"
+          }
+        }
+      }
+    },
+    "转录进度": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcription progress"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしの進捗"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 변환 진행 상황"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转录进度"
           }
         }
       }
@@ -53135,6 +53765,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "连接后，手机录音稿会同步到这台 Mac，用于任务和记忆整理。原始音频留在手机。粘贴连接信息与配对密钥；密钥存入本机钥匙串。"
+          }
+        }
+      }
+    },
+    "连接器": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connectors"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コネクタ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "커넥터"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接器"
           }
         }
       }

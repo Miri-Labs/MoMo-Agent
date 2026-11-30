@@ -54,8 +54,28 @@ class PairingStore(context: Context) {
         }
     }
 
+    private fun outboxPrefix(connection: AgentConnection) =
+        "outbox.${connection.workspaceID}.${connection.assistantID}.${connection.instanceID}."
+
+    fun pendingSends(connection: AgentConnection): List<String> =
+        prefs.all.filterKeys { it.startsWith(outboxPrefix(connection)) }.values.filterIsInstance<String>()
+
+    @Synchronized
+    fun checkpointSend(connection: AgentConnection, id: String, payload: String?) {
+        val key = outboxPrefix(connection) + id
+        val editor = prefs.edit()
+        if (payload == null) editor.remove(key)
+        else {
+            check(load()?.connection == connection) { "配对已更改，请重新打开聊天。" }
+            editor.putString(key, payload)
+        }
+        check(editor.commit()) { "无法保存待发消息，请重试。" }
+    }
+
+    @Synchronized
     fun clear() {
         prefs.edit {
+            prefs.all.keys.filter { it.startsWith("outbox.") }.forEach { remove(it) }
             remove(KEY_CONNECTION)
             remove(KEY_CREDENTIAL)
             remove(KEY_PENDING)

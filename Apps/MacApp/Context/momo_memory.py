@@ -837,7 +837,7 @@ class MoMoMemory:
             hasher.update(f"{'/'.join(rel_parts)}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}\n".encode("utf-8"))
         return hasher.hexdigest()[:24]
 
-    def list(self, after: str = "", limit: int = 100, expected_revision: int | None = None):
+    def list(self, after: str = "", limit: int = 100, expected_revision: int | None = None, since_revision: int | None = None):
         if not 1 <= limit <= 200:
             raise ValueError("limit must be 1...200")
         watermark = self.stat_watermark()
@@ -857,15 +857,28 @@ class MoMoMemory:
                 _MEMORY_LIST_CACHE[cache_key] = (items, revision)
         if expected_revision is not None and revision != expected_revision:
             raise Conflict("Memory changed; refresh the current entries")
+        if since_revision == revision:
+            return {"revision": revision, "base_revision": revision, "removed_ids": [], "items": [], "next_cursor": None}
+        changes = {}
+        if since_revision is not None:
+            with _MEMORY_CACHE_LOCK:
+                previous = next((rows for (root, _), (rows, rev) in _MEMORY_LIST_CACHE.items()
+                                 if root == cache_key[0] and rev == since_revision), None)
+            if previous is not None:
+                old = {item["id"]: item["revision"] for item in previous}
+                live_ids = {item["id"] for item in items}
+                changes = {"base_revision": since_revision, "removed_ids": sorted(old.keys() - live_ids) if not after else []}
+                items = [item for item in items if old.get(item["id"]) != item["revision"]]
         page = [item for item in items if item["id"] > after]
         return {
+            **changes,
             "revision": revision,
             "items": [dict(item) for item in page[:limit]],
             "next_cursor": page[limit - 1]["id"] if len(page) > limit else None,
         }
 
     @_notebook_mutation
-    def forget(self, identity: str, base_revision: int | None = None):
+    def forget(self, identity: str, base_revision: int | None = None, *, forget_person=None):
         # Content-only notebook IDs from old listings cannot identify a path,
         # even when only one of two identical files still exists.
         if not isinstance(identity, str) or not re.fullmatch(
@@ -874,6 +887,7 @@ class MoMoMemory:
             raise Conflict("This is an old memory view; refresh memory before editing")
         if base_revision is not None and type(base_revision) is not int:
             raise ValueError("Invalid memory revision")
+        deleted_profiles = []
         norm_id = "momo-" + identity.split("-", 1)[1]
         with self.store() as store:
             item = next((item for item in self.items(store, self.home) if item["id"] == norm_id), None)
@@ -886,10 +900,12 @@ class MoMoMemory:
                         raise Conflict(result.get("error", "Memory changed; refresh and retry"))
                 else:
                     path = self.memories_dir / item["path"]
+                    if item["kind"] == "person" and forget_person is not None:
+                        deleted_profiles = forget_person(item["path"])
                     self._mark_deleted_notebook(item["kind"], item["path"])
                     path.unlink(missing_ok=True)
                     self._prune_empty_parents(path)
-        return {"id": identity, "status": "forgotten"}
+        return {"id": identity, "status": "forgotten", "deleted_voice_profile_ids": deleted_profiles}
 
     @staticmethod
     def _normalize_notebook_category(category: str) -> str:

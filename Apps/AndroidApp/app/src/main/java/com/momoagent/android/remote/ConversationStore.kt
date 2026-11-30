@@ -26,12 +26,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 enum class ConnectionState { Connecting, Ready, Retrying, AuthenticationRequired, Unavailable }
 
+@kotlinx.serialization.Serializable
 data class OutgoingMessage(
     val operationID: String,
     val content: String,
@@ -40,6 +43,7 @@ data class OutgoingMessage(
     val runID: String? = null,
     val failed: Boolean = false,
     val failure: String? = null,
+    val retryOnReconnect: Boolean = false,
 )
 
 data class ConversationState(
@@ -75,6 +79,8 @@ class ConversationStore(
     private val credential: String,
     private val loadReadingPosition: () -> String?,
     private val saveReadingPosition: (String?) -> Unit,
+    private val pendingSends: () -> List<String> = { emptyList() },
+    private val checkpointSend: (String, String?) -> Unit = { _, _ -> },
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -86,10 +92,23 @@ class ConversationStore(
 
     private var job: Job? = null
     private var subscriptionStarted = false
+    private var restoredOutbox = false
+    private var savingDraft = false
+    private val dispatching = mutableSetOf<String>()
 
     fun start() {
         if (job?.isActive == true) return
         job = scope.launch {
+            if (!restoredOutbox) {
+                try {
+                    val saved = withContext(Dispatchers.IO) { pendingSends().map { json.decodeFromString<OutgoingMessage>(it) } }
+                    _state.update { state ->
+                        state.copy(outgoing = (state.outgoing + saved).distinctBy { it.operationID }.sortedBy { it.createdAt })
+                    }
+                    restoredOutbox = true
+                } catch (error: CancellationException) { throw error }
+                catch (error: Exception) { _state.update { it.copy(failure = error.message) }; return@launch }
+            }
             loadSnapshot()
             subscribeLoop()
         }
@@ -162,16 +181,25 @@ class ConversationStore(
         if (content.isEmpty() && current.attachments.isEmpty()) return
         val operationID = UUID.randomUUID().toString().lowercase()
         val outgoing = OutgoingMessage(operationID, content, current.attachments)
-        _state.update {
-            it.copy(
-                outgoing = it.outgoing + outgoing,
-                draft = "",
-                attachments = emptyList(),
-                failure = null,
-                recordingReferenceFailure = false,
-            )
+        if (savingDraft) return
+        savingDraft = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { checkpointSend(operationID, json.encodeToString(outgoing)) }
+                _state.update { state ->
+                    state.copy(
+                        outgoing = (state.outgoing + outgoing).distinctBy { it.operationID },
+                        draft = if (state.draft == current.draft) "" else state.draft,
+                        attachments = state.attachments.filterNot { it in current.attachments },
+                        failure = null,
+                        recordingReferenceFailure = false,
+                    )
+                }
+                dispatch(outgoing)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { _state.update { it.copy(failure = error.message) } }
+            finally { savingDraft = false }
         }
-        dispatch(outgoing)
     }
 
     fun retry(operationID: String) {
@@ -189,11 +217,14 @@ class ConversationStore(
     }
 
     private fun dispatch(outgoing: OutgoingMessage) {
+        if (!dispatching.add(outgoing.operationID)) return
         scope.launch {
             try {
                 val run = withContext(Dispatchers.IO) {
                     api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, outgoing.attachments)
                 }
+                // The Mac durably accepted this operation. A lost response replays the same ID.
+                withContext(Dispatchers.IO) { checkpointSend(outgoing.operationID, null) }
                 _state.update { current ->
                     current.copy(
                         outgoing = current.outgoing.map {
@@ -207,18 +238,32 @@ class ConversationStore(
             } catch (error: Exception) {
                 val message = error.message ?: "send failed"
                 val referenceChanged = message.contains("recording_reference_changed")
+                val retryOnReconnect = error !is AgentHttpException || error.status in setOf(408, 429) || error.status >= 500
+                var checkpointFailure: String? = null
+                if (!retryOnReconnect) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val failed = outgoing.copy(failed = true, failure = message, retryOnReconnect = false)
+                            checkpointSend(outgoing.operationID, json.encodeToString(failed))
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        checkpointFailure = error.message ?: message
+                    }
+                }
                 _state.update { current ->
                     current.copy(
                         outgoing = current.outgoing.map {
                             if (it.operationID == outgoing.operationID) {
-                                it.copy(failed = true, failure = message)
+                                it.copy(failed = true, failure = message, retryOnReconnect = retryOnReconnect)
                             } else it
                         },
-                        failure = if (referenceChanged) current.failure else message,
+                        failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
                         recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
                     )
                 }
-            }
+            } finally { dispatching.remove(outgoing.operationID) }
         }
     }
 
@@ -227,6 +272,8 @@ class ConversationStore(
         try {
             val snapshot = withContext(Dispatchers.IO) { api.conversationSnapshot(connection, credential) }
             val echoed = snapshot.messages.data.mapNotNull { it.operationID }.toSet()
+            val acknowledged = _state.value.outgoing.filter { it.operationID in echoed }
+            withContext(Dispatchers.IO) { acknowledged.forEach { checkpointSend(it.operationID, null) } }
             _state.update { current ->
                 current.copy(
                     conversationID = snapshot.conversationID,
@@ -242,6 +289,7 @@ class ConversationStore(
                     failure = null,
                 )
             }
+            _state.value.outgoing.filter { it.runID == null && (!it.failed || it.retryOnReconnect) }.forEach(::dispatch)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -262,6 +310,9 @@ class ConversationStore(
             if (subscriptionStarted.not()) subscriptionStarted = true
             try {
                 api.subscribe(connection, credential, _state.value.cursor).collect { event ->
+                    if (event.kind == "ready" && _state.value.connection in setOf(ConnectionState.Retrying, ConnectionState.Unavailable)) {
+                        loadSnapshot()
+                    }
                     apply(event)
                 }
                 delay(250)
@@ -286,7 +337,13 @@ class ConversationStore(
         }
     }
 
-    private fun apply(event: ConversationEvent) {
+    private suspend fun apply(event: ConversationEvent) {
+        if (event.kind == "message.created") {
+            val echoed = event.message?.operationID
+            if (echoed != null && _state.value.outgoing.any { it.operationID == echoed }) {
+                withContext(Dispatchers.IO) { checkpointSend(echoed, null) }
+            }
+        }
         if (event.kind == "ready" || event.kind == "heartbeat") {
             _state.update { it.copy(connection = ConnectionState.Ready) }
             return

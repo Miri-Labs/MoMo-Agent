@@ -243,6 +243,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             scope = viewModelScope,
             connection = saved.connection,
             credential = saved.credential,
+            pendingSends = { store.pendingSends(saved.connection) },
+            checkpointSend = { id, payload -> store.checkpointSend(saved.connection, id, payload) },
             loadReadingPosition = { store.loadReadingPosition(saved.connection.assistantID) },
             saveReadingPosition = { value -> store.saveReadingPosition(saved.connection.assistantID, value) },
         )

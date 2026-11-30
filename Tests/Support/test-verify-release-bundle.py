@@ -55,8 +55,7 @@ class ReleaseVerifierTests(unittest.TestCase):
             MoMoGmailAuthentication="userProvided",
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             UIBackgroundModes=["audio", "processing", "fetch", "remote-notification"], BGTaskSchedulerPermittedIdentifiers=[
-                "com.momoagent.ios.context.delivery", "com.momoagent.ios.chat.refresh",
-                "com.momoagent.ios.transcription.processing", "com.momoagent.ios.transcription.continued.*"]))
+                "com.momoagent.ios.context.delivery", "com.momoagent.ios.chat.refresh"]))
         self.write_plist(self.watch / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios.watchkitapp", CFBundleExecutable="MoMoAgentWatch",
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
@@ -69,24 +68,6 @@ class ReleaseVerifierTests(unittest.TestCase):
             NSExtension=dict(NSExtensionPointIdentifier="com.apple.widgetkit-extension")))
         self.write_plist(self.app / "PrivacyInfo.xcprivacy", self.privacy(DiskSpace="85F4.1"))
         self.write_plist(self.watch / "PrivacyInfo.xcprivacy", self.privacy(DiskSpace="E174.1", SystemBootTime="35F9.1"))
-        speech = self.app / "Speech"
-        speech.mkdir()
-        pins = dict(schemaVersion=1)
-        for name, key in verifier.MODEL_KEYS.items():
-            data = ("synthetic model fixture " + name).encode()
-            (speech / name).write_bytes(data)
-            pins[key] = hashlib.sha256(data).hexdigest()
-        self.pins = self.root / "pinned-models.json"
-        self.pins.write_text(json.dumps(pins))
-        shutil.copyfile(self.pins, speech / "manifest.json")
-        (speech / "Speakers").mkdir()
-        speaker_pins = {"schemaVersion": 1, "files": {}}
-        for name in ["eres2netv2.onnx", "diarizen-wavlm-base-s80-md.onnx", "segmentation-community-1.onnx"]:
-            data = ("synthetic " + name).encode()
-            (speech / "Speakers" / name).write_bytes(data)
-            speaker_pins["files"][name] = hashlib.sha256(data).hexdigest()
-        self.speaker_pins = self.root / "speaker-pins.json"
-        self.speaker_pins.write_text(json.dumps(speaker_pins))
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -108,7 +89,7 @@ class ReleaseVerifierTests(unittest.TestCase):
         self.write_plist(path, value)
 
     def audit(self):
-        return verifier.audit(self.app, self.pins, self.version_config, pinned_speakers=self.speaker_pins)
+        return verifier.audit(self.app, self.version_config)
 
     def assert_rejected(self, check=None, error=None):
         result = self.audit()
@@ -141,29 +122,27 @@ class ReleaseVerifierTests(unittest.TestCase):
     def test_beta_requires_its_own_identity_background_tasks_and_companion(self):
         beta_id = "com.momoagent.ios.beta"
         self.change_info(self.app, CFBundleIdentifier=beta_id, BGTaskSchedulerPermittedIdentifiers=[
-            beta_id + ".context.delivery", beta_id + ".chat.refresh",
-            beta_id + ".transcription.processing", beta_id + ".transcription.continued.*"])
+            beta_id + ".context.delivery", beta_id + ".chat.refresh"])
         self.change_info(self.watch, CFBundleIdentifier=beta_id + ".watchkitapp",
                          WKCompanionAppBundleIdentifier=beta_id)
         self.change_info(self.widget, CFBundleIdentifier=beta_id + ".watchkitapp.widget")
-        self.assertEqual(verifier.audit(self.app, self.pins, self.version_config, variant="beta", pinned_speakers=self.speaker_pins)["status"], "passed")
+        self.assertEqual(verifier.audit(self.app, self.version_config, variant="beta")["status"], "passed")
         self.assert_rejected("phone_bundle_identity")
         self.change_info(self.watch, WKCompanionAppBundleIdentifier="com.momoagent.ios")
-        result = verifier.audit(self.app, self.pins, self.version_config, variant="beta", pinned_speakers=self.speaker_pins)
+        result = verifier.audit(self.app, self.version_config, variant="beta")
         self.assertFalse(result["checks"]["watch_companion_declared"])
 
     def test_local_upgrade_preserves_legacy_identity_without_weakening_release_checks(self):
         legacy = "com.watchmylife.ios"
         self.change_info(self.app, CFBundleIdentifier=legacy, BGTaskSchedulerPermittedIdentifiers=[
-            legacy + ".context.delivery", legacy + ".chat.refresh",
-            legacy + ".transcription.processing", legacy + ".transcription.continued.*"])
+            legacy + ".context.delivery", legacy + ".chat.refresh"])
         self.change_info(self.watch, CFBundleIdentifier=legacy + ".watchkitapp", WKCompanionAppBundleIdentifier=legacy)
         self.change_info(self.widget, CFBundleIdentifier=legacy + ".watchkitapp.widget")
-        result = verifier.audit(self.app, self.pins, self.version_config, variant="local-upgrade", pinned_speakers=self.speaker_pins)
+        result = verifier.audit(self.app, self.version_config, variant="local-upgrade")
         self.assertEqual(result["status"], "passed")
         self.assert_rejected("phone_bundle_identity")
         self.change_info(self.watch, WKCompanionAppBundleIdentifier="com.momoagent.ios")
-        result = verifier.audit(self.app, self.pins, self.version_config, variant="local-upgrade", pinned_speakers=self.speaker_pins)
+        result = verifier.audit(self.app, self.version_config, variant="local-upgrade")
         self.assertFalse(result["checks"]["watch_companion_declared"])
 
     def test_missing_widget_or_wrong_extension_point_cannot_pass(self):
@@ -304,43 +283,18 @@ class ReleaseVerifierTests(unittest.TestCase):
         with patch.object(verifier.os, "walk", side_effect=denied_walk):
             self.assert_rejected("bundle_has_only_regular_files", "input_or_tool_unavailable")
 
-    def test_missing_corrupt_or_changed_model_and_manifest_are_rejected(self):
-        for name in (*verifier.MODEL_KEYS, "manifest.json"):
-            path = self.app / "Speech" / name
-            original = path.read_bytes()
-            with self.subTest(name=name, fault="changed"):
-                path.write_bytes(original + b"changed")
-                self.assert_rejected("all_model_resources_match")
-            with self.subTest(name=name, fault="missing"):
-                path.unlink()
-                self.assert_rejected("all_model_resources_match", "model_resource_missing_or_not_regular")
-            path.write_bytes(original)
-
-    def test_model_directory_accepts_only_the_pinned_production_files(self):
-        for name in ("extra.bin", ".download-metadata.json", "coreml-manifest.json", "vocab.json", "unlisted-directory"):
+    def test_iphone_excludes_the_old_model_directory_and_relocated_mac_weights(self):
+        speech = self.app / "Speech"
+        speech.mkdir()
+        self.assert_rejected("mac_speech_models_absent")
+        speech.rmdir()
+        for name in verifier.MAC_SPEECH_WEIGHTS:
             with self.subTest(name=name):
-                path = self.app / "Speech" / name
-                if name.endswith("directory"):
-                    path.mkdir()
-                else:
-                    path.write_bytes(b"unlisted resource")
-                result = self.assert_rejected("all_model_resources_match")
-                self.assertIn(name, result["model_resource_names"])
-                if path.is_dir():
-                    path.rmdir()
-                else:
-                    path.unlink()
-        self.assertEqual(self.audit()["status"], "passed")
-
-    def test_invalid_pin_cannot_validate_matching_arbitrary_models(self):
-        original = self.pins.read_bytes()
-        for bad in (b"not json", b"[]", b'{"schemaVersion": 2}', b'{"schemaVersion": 1}'):
-            with self.subTest(pin=bad):
-                self.pins.write_bytes(bad)
-                self.assert_rejected("all_model_resources_match")
-        self.pins.write_bytes(original)
-        self.pins.unlink()
-        self.assert_rejected("all_model_resources_match", "model_pin_missing")
+                weight = self.app / name
+                weight.write_bytes(b"synthetic")
+                result = self.assert_rejected("mac_speech_models_absent")
+                self.assertIn(name, result["mac_speech_weights"])
+                weight.unlink()
 
     def test_background_and_companion_contracts_are_required(self):
         cases = [(self.app, "background_processing_declared", dict(UIBackgroundModes=["audio"])),
@@ -398,7 +352,7 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     def test_cli_exit_and_json_match_real_decision_and_do_not_overwrite_evidence(self):
         original_audit = verifier.audit
-        with patch.object(verifier, "audit", side_effect=lambda app, variant: original_audit(app, self.pins, self.version_config, variant, pinned_speakers=self.speaker_pins)):
+        with patch.object(verifier, "audit", side_effect=lambda app, variant: original_audit(app, self.version_config, variant)):
             for expected in ("passed", "failed"):
                 if expected == "failed":
                     self.watch_binary.write_bytes(self.binary + b"\x00MOMO_WATCH_TEST_RUN_ID\x00")

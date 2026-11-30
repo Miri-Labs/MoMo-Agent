@@ -36,6 +36,7 @@ final class LibraryPaginationIntegrationTests: XCTestCase {
 
     func testMacBackendTranscriptionStatusPresentation() {
         XCTAssertEqual(RecordingTranscriptionPresentation(state: .pending).activity, .queued)
+        XCTAssertEqual(RecordingTranscriptionPresentation(state: .pending).status, String(localized: "等待转录"))
         XCTAssertEqual(RecordingTranscriptionPresentation(state: .processing).activity, .processing)
         XCTAssertTrue(RecordingTranscriptionPresentation(state: .processing).isActive)
         XCTAssertEqual(RecordingTranscriptionPresentation(state: .failed).activity, .failed)
@@ -62,7 +63,7 @@ final class LibraryPaginationIntegrationTests: XCTestCase {
         let pendingValue = try await archive.timelineWindow(completed.id)
         let pending = try XCTUnwrap(pendingValue)
         XCTAssertEqual(pending.state, .waitingForTranscription)
-        XCTAssertEqual(TimelinePresentation.status(pending), "等待 Mac 转录")
+        XCTAssertEqual(TimelinePresentation.status(pending), String(localized: "等待转录"))
         let claimed = try await archive.claimAnalysisJob(configurationHash: "reading-position")
         let ticket = try XCTUnwrap(claimed)
         try await archive.failAnalysis(ticket: ticket, errorCode: "fixture-native-failure", retryable: false)

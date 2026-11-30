@@ -12,6 +12,26 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
                                configuration: configuration, transport: transport)
     }
 
+    func testNotebookChangesApplyOnlyToThePairedWorkspace() async throws {
+        let workspace = UUID()
+        let cache = ["a", "b", "c"].map {
+            ContextMemory(id: $0, text: "old", kind: "note", basis: "note", status: "active", revision: 1, evidence: [])
+        }
+        APIStub.state.reset(status: 200, body: """
+            {"workspace_id":"\(workspace)","base_revision":1,"revision":2,"removed_ids":["a"],"items":[
+              {"id":"b","text":"new","kind":"note","basis":"note","status":"active","revision":2,"evidence":[]}]}
+            """)
+        let client = try client()
+        let changes = try await client.notebookChanges(workspace: workspace, cached: cache, since: 1, pageSize: 25)
+        XCTAssertEqual(changes.items?.map(\.text), ["new", "old"])
+        XCTAssertEqual(changes.items?.map(\.id), ["b", "c"])
+        XCTAssertEqual(changes.revision, 2)
+        do {
+            _ = try await client.notebookChanges(workspace: UUID(), cached: cache, since: 1, pageSize: 25)
+            XCTFail("A delta from a different workspace must not update the notebook")
+        } catch AgentClientError.invalidResponse {}
+    }
+
     func testExplicitRetryKeepsOperationAndAssistantIdentity() async throws {
         APIStub.state.reset(status: 202, body: #"{"run_id":"r1","session_id":"s1","status":"queued"}"#)
         let client = try client()

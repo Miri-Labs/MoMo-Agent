@@ -4,6 +4,7 @@ import MoMoAgentClient
 
 struct DesktopMemory: View {
     @Bindable var model: DesktopModel
+    @Binding var notebookTarget: String?
     var isActive: Bool = true
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
@@ -114,10 +115,6 @@ struct DesktopMemory: View {
         try store.enqueueIndependentMessage(fullPrompt)
         Task {
             await store.refresh(userInitiated: true)
-            for delay in [6, 9, 12, 15, 20] {
-                try? await Task.sleep(for: .seconds(delay))
-                await model.loadContext(silent: true)
-            }
         }
     }
 
@@ -221,6 +218,12 @@ struct DesktopMemory: View {
             .frame(width: 620, height: 520)
             .background(MoMoPalette.canvas)
         }
+        .task(id: notebookTarget) {
+            if let id = notebookTarget {
+                navigateToNote(id, currentID: selectedMemoryID)
+                notebookTarget = nil
+            }
+        }
         .confirmationDialog(
             deletingMemory?.kind == "person" ? "删除该人物档案？" : "忘记这条记忆？",
             isPresented: Binding(get: { deletingMemory != nil }, set: { if !$0 { deletingMemory = nil } }),
@@ -235,12 +238,15 @@ struct DesktopMemory: View {
                     }
                     readerBackStack.removeAll(where: { $0 == deletedID })
                     readerForwardStack.removeAll(where: { $0 == deletedID })
-                    Task { try? await model.forgetMemory(target) }
+                    Task {
+                        do { try await model.forgetMemory(target) }
+                        catch { model.failure = error.localizedDescription }
+                    }
                 }
             }
         } message: {
             Text(deletingMemory?.kind == "person"
-                 ? "删除后 Dream 不会再次自动生成该说话人档案。"
+                 ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
                  : "原始录音和聊天记录仍保留。")
         }
     }
@@ -2004,7 +2010,7 @@ private struct DesktopMemoryDetail: View {
                 }
             }
         } message: {
-            Text(memory.kind == "person" ? "删除后 Dream 不会再次自动生成该说话人档案。" : "原始录音和聊天记录仍保留。")
+            Text(memory.kind == "person" ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。" : "原始录音和聊天记录仍保留。")
         }
         .sheet(item: $source) { source in
             DesktopSourceReader(model: model, source: source, close: { self.source = nil }, onDiscuss: { self.source = nil; dismiss() })

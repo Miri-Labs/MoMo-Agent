@@ -119,6 +119,7 @@ class AgentApi {
             ),
         )
         val request = authenticated(connection, credential, join(connection.baseURL, "momo/v1/conversation/messages"))
+            .header("Idempotency-Key", operationID)
             .header("Accept", "application/json")
             .post(body.toRequestBody(mediaType))
             .build()
@@ -173,6 +174,13 @@ class AgentApi {
             .get()
             .build()
         return execute(request, clientFor(connection.tlsSHA256))
+    }
+
+    fun searchRecordings(connection: AgentConnection, credential: String, term: String): List<RecordingMatch> {
+        val url = join(connection.dataURL, "v1/recordings/search")
+        val request = authenticated(connection, credential, url)
+            .post(json.encodeToString(mapOf("query" to term)).toRequestBody(mediaType)).build()
+        return execute<RecordingSearchResponse>(request, clientFor(connection.tlsSHA256)).matches
     }
 
     fun contextSources(

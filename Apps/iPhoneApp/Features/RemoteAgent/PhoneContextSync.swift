@@ -10,6 +10,7 @@ final class PhoneContextSync {
     let recordingSummaries: PhoneRecordingSummaries?
     private(set) var summaryStorageFailure: String?
     private(set) var memories: [ContextMemory] = []
+    @ObservationIgnored private var notebookRevision: Int64?
     private(set) var lastSynced: Date?
     private(set) var failure: String?
     private(set) var sourceDeliveryFailure: String?
@@ -107,7 +108,7 @@ final class PhoneContextSync {
                 guard cached.libraryID == state.libraryID, cached.instanceID == connection.instanceID else { throw SyncError.identity }
                 if let workspace = cached.workspaceID {
                     guard workspace == connection.workspaceID else { throw SyncError.identity }
-                    memories = cached.memories; lastSynced = cached.lastSynced
+                    memories = cached.memories; lastSynced = cached.lastSynced; notebookRevision = cached.revision
                 } else {
                     // Unverified caches from the split-cache build must be refreshed before display.
                     failure = String(localized: "笔记需要重新同步。")
@@ -320,9 +321,6 @@ final class PhoneContextSync {
             try await client.forget(ForgetMemory(memory: memory))
             try Task.checkCancellation()
             cancelMemoryRefresh()
-            if memory.kind == "person" {
-                await forgetMatchingVoiceprintIfNeeded(for: memory)
-            }
             try await synchronizeMemories()
             failure = nil
         } catch {
@@ -341,45 +339,6 @@ final class PhoneContextSync {
         }
     }
 
-    private func forgetMatchingVoiceprintIfNeeded(for memory: ContextMemory) async {
-        var candidateNames: Set<String> = []
-        if let relPath = memory.path {
-            let filename = (relPath as NSString).lastPathComponent
-            let stem = (filename as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stem.isEmpty { candidateNames.insert(stem) }
-        }
-        let firstLine = memory.text
-            .components(separatedBy: .newlines)
-            .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?
-            .replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !firstLine.isEmpty {
-            candidateNames.insert(firstLine)
-            for sep in [" — ", " - ", " · ", "（", "("] {
-                if let prefix = firstLine.components(separatedBy: sep).first?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !prefix.isEmpty {
-                    candidateNames.insert(prefix)
-                }
-            }
-        }
-        guard !candidateNames.isEmpty else { return }
-        if let macProfiles = try? await client.voiceprintProfiles() {
-            for profile in macProfiles where !profile.isOwner {
-                let trimmed = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if candidateNames.contains(trimmed) {
-                    try? await client.deleteVoiceprintProfile(id: profile.id)
-                }
-            }
-        }
-        if let profiles = try? await archive.speakerProfiles() {
-            for profile in profiles where !profile.isUser {
-                let trimmed = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if candidateNames.contains(trimmed) {
-                    try? await archive.forgetVoiceprint(personID: profile.id)
-                }
-            }
-        }
-    }
     func triggerDream() async {
         guard !isDreamRequesting else { return }
         isDreamRequesting = true
@@ -725,45 +684,17 @@ final class PhoneContextSync {
     }
 
     private func downloadMemories(owner: UUID) async throws {
-        // Publish only a complete, consistent snapshot. If Mac updates memories mid-pagination, restart from page 1.
-        var items: [ContextMemory] = [], revision: Int64?, after: String?
-        var seen = Set<String>()
-        var verifiedLegacyIdentity = false
-        for attempt in 0..<4 {
-            items = []; revision = nil; after = nil; seen = []
-            do {
-                repeat {
-                    try Task.checkCancellation()
-                    let page = try await client.memories(after: after, revision: revision, limit: 25)
-                    try Task.checkCancellation()
-                    guard memoryGeneration == owner else { throw CancellationError() }
-                    if let workspace = page.workspaceId {
-                        guard workspace == state.connection.workspaceID else { throw SyncError.identity }
-                    } else if !verifiedLegacyIdentity {
-                        // Older Macs identify their notebook through status; never stamp unverified content with our identity.
-                        let status = try await client.contextStatus()
-                        try Task.checkCancellation()
-                        guard memoryGeneration == owner else { throw CancellationError() }
-                        try validate(status)
-                        verifiedLegacyIdentity = true
-                    }
-                    if let revision, revision != page.revision { throw SyncError.invalidPagination }
-                    revision = page.revision; items += page.items; after = page.nextCursor
-                    if let after, !seen.insert(after).inserted { throw SyncError.invalidPagination }
-                } while after != nil
-                break
-            } catch AgentClientError.http(409, "revision_conflict", _, _) where attempt < 3 {
-                try await Task.sleep(for: .milliseconds(150))
-                continue
-            }
-        }
+        let (snapshot, revision) = try await client.notebookChanges(
+            workspace: state.connection.workspaceID, cached: memories, since: notebookRevision, pageSize: 25)
         try Task.checkCancellation()
         guard memoryGeneration == owner else { throw CancellationError() }
+        guard let items = snapshot else { lastSynced = Date(); return }
         let cached = MemoryCache(libraryID: state.libraryID, instanceID: state.connection.instanceID,
                                  workspaceID: state.connection.workspaceID,
                                  memories: items, revision: revision, lastSynced: Date())
         try JSONEncoder().encode(cached).write(to: memoryFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         if memories != items { memories = items }
+        notebookRevision = revision
         lastSynced = cached.lastSynced
     }
     private func commit(_ updated: State, persist: Bool = true) throws {
