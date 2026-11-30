@@ -229,3 +229,7 @@ extern int TsnetMoMoServe(int sd, int localPort);
 extern int TsnetMoMoStopServe(int sd);
 extern int TsnetMoMoLogout(int sd);
 extern int TsnetMoMoSetProxy(const char *mode, const char *address);
+extern int TsnetMoMoEnsureClientProxy(int sd, int forceRebind, char *addr_out, size_t addrlen, char *token_out);
+extern int TsnetMoMoWake(int sd, int breakDERP);
+extern int TsnetMoMoPing(int sd, const char *peerIP, const char *kind, int timeoutMs, char **json_out);
+extern int TsnetMoMoLoginInteractive(int sd);

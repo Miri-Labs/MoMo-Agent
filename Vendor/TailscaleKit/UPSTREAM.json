@@ -3,7 +3,8 @@
   "commit": "d1dc45d039edb7759ecbee6ba2aea0c4bca884b8",
   "license": "BSD-3-Clause",
   "local_changes": [
-    "Managed tailnet-only HTTP forwarder on port 8767 to the MoMo loopback access service; no TLS certificate or DNS setup",
+    "Managed tailnet-only HTTP/1.1 + h2c (HTTP/2) forwarder on port 8767 to the MoMo loopback access service; no TLS certificate or DNS setup",
+    "Rebindable local client HTTP-to-h2c dual-lane bridge (interactive/bulk) with HTTP/1.1 fallback, plus in-memory LocalClient wake (rebind/restun/break-derp), ping, and login-interactive so iOS background suspension never forces a cold tsnet.Server restart",
     "Public logout and safe node close",
     "Runnable local control/DERP fixture for native integration testing",
     "Apple control/DERP requests follow live CFNetwork system settings or explicit app proxy settings; ignore inherited shell routes and prevent nested ALL_PROXY SOCKS wrapping; preserve loopback bypass",

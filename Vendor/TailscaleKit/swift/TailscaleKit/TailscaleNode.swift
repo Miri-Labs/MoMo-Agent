@@ -167,6 +167,65 @@ public actor TailscaleNode {
         guard result == 0 else { throw TailscaleError.fromPosixErrCode(result, tailscale.getErrorMessage()) }
     }
 
+    public struct ClientProxyConfig: Sendable, Equatable {
+        public let address: String
+        public let token: String
+        public init(address: String, token: String) {
+            self.address = address
+            self.token = token
+        }
+    }
+
+    /// Ensures a rebindable 127.0.0.1 HTTP-to-h2c multiplexing bridge for this node.
+    /// Rebinds only the loopback listener in <1ms if iOS reclaimed it in background,
+    /// without restarting the underlying tsnet.Server.
+    public func ensureClientProxy(forceRebind: Bool = false) async throws -> ClientProxyConfig {
+        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
+        return try await Task.detached {
+            let addrBuf = UnsafeMutablePointer<Int8>.allocate(capacity: 64)
+            let tokBuf = UnsafeMutablePointer<Int8>.allocate(capacity: 33)
+            defer {
+                addrBuf.deallocate()
+                tokBuf.deallocate()
+            }
+            let res = TsnetMoMoEnsureClientProxy(handle, forceRebind ? 1 : 0, addrBuf, 64, tokBuf)
+            guard res == 0 else {
+                throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
+            }
+            return ClientProxyConfig(address: String(cString: addrBuf), token: String(cString: tokBuf))
+        }.value
+    }
+
+    /// Triggers Tailscale's in-memory foreground wake sequence (rebind + restun + optional DERP break)
+    /// and flushes idle upstream connections without tearing down the node.
+    public func wake(breakDERP: Bool = false) async {
+        guard let handle = tailscale else { return }
+        _ = await Task.detached { TsnetMoMoWake(handle, breakDERP ? 1 : 0) }.value
+    }
+
+    /// Runs a LocalAPI ping (`disco` or `TSMP`) through tsnet's in-memory LocalClient.
+    public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
+        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
+        return try await Task.detached {
+            var out: UnsafeMutablePointer<CChar>?
+            let res = TsnetMoMoPing(handle, peer, kind, timeoutMs, &out)
+            guard res == 0, let out else {
+                throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
+            }
+            defer { free(out) }
+            return Data(bytes: out, count: strlen(out))
+        }.value
+    }
+
+    /// Starts interactive login through tsnet's in-memory LocalClient (no loopback TCP socket).
+    public func startLoginInteractiveInMemory() async throws {
+        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
+        let res = await Task.detached { TsnetMoMoLoginInteractive(handle) }.value
+        guard res == 0 else {
+            throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
+        }
+    }
+
     /// Brings up the Tailscale server
     ///
     /// @See tailscale_up in Tailscale.h
