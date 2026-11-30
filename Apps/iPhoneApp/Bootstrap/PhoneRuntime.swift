@@ -374,7 +374,7 @@ final class PhoneRuntime {
     func refreshLibraryOnAppear() async {
         lifeIllustrations.requestRefresh(minimumInterval: 5)
         uploader.requestUpload()
-        await uploader.syncRemoteTranscriptsFromMac()
+        await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(6))
         await library.timeline.refresh()
         if !library.hasLoadedOnce {
             await library.refresh(inspectFiles: false)
@@ -390,7 +390,7 @@ final class PhoneRuntime {
             remoteAgent.sourcesChanged()
             lifeIllustrations.requestRefresh()
             uploader.requestUpload()
-            await uploader.syncRemoteTranscriptsFromMac()
+            await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
         }
         let nowUptime = Double(DispatchTime.now().uptimeNanoseconds) * 1e-9
         if deferBurstProjection, !reconcileFiles, nowUptime - lastDocumentProjectionUptime < 10.0 {

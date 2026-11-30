@@ -19,6 +19,16 @@ public struct PendingMacAudioChunk: Sendable, Identifiable, Equatable {
     public var id: UUID { chunkID }
 }
 
+public struct UnsettledMacAudioChunk: Sendable, Equatable {
+    public let chunkID: UUID
+    public let sessionID: UUID
+
+    public init(chunkID: UUID, sessionID: UUID) {
+        self.chunkID = chunkID
+        self.sessionID = sessionID
+    }
+}
+
 public struct MacAudioUploadCounts: Sendable, Equatable {
     public let pending: Int
     public let uploaded: Int
@@ -221,10 +231,10 @@ extension ArchiveStore {
 
     /// Returns uploaded chunk IDs whose local `transcription_jobs` row is still pending so iPhone
     /// can poll Mac's `/v1/audio/chunks/batch-status` and mark silent/done/failed chunks cleanly.
-    public func uploadedUnsettledMacAudioChunkIDs(limit: Int = 64, offset: Int = 0) throws -> [UUID] {
+    public func uploadedUnsettledMacAudioChunks(limit: Int = 64, offset: Int = 0) throws -> [UnsettledMacAudioChunk] {
         guard (1...256).contains(limit), offset >= 0 else { throw ArchiveError.invalidQuery }
         let rows = try database.rows("""
-            SELECT u.chunk_id
+            SELECT u.chunk_id, c.session_id
             FROM mac_audio_uploads u
             JOIN transcription_jobs j ON j.chunk_id = u.chunk_id
             JOIN chunks c ON c.id = u.chunk_id
@@ -233,7 +243,15 @@ extension ArchiveStore {
             ORDER BY u.uploaded_at DESC, u.chunk_id ASC
             LIMIT ? OFFSET ?
             """, [.integer(Int64(limit)), .integer(Int64(offset))])
-        return rows.compactMap { try? $0.requireUUID(0) }
+        return rows.compactMap { row in
+            guard let chunkID = try? row.requireUUID(0),
+                  let sessionID = try? row.requireUUID(1) else { return nil }
+            return UnsettledMacAudioChunk(chunkID: chunkID, sessionID: sessionID)
+        }
+    }
+
+    public func uploadedUnsettledMacAudioChunkIDs(limit: Int = 64, offset: Int = 0) throws -> [UUID] {
+        try uploadedUnsettledMacAudioChunks(limit: limit, offset: offset).map(\.chunkID)
     }
 
     /// Re-queues locally present chunks that Mac reports as `uploaded: false` (e.g. after Mac DB reset/restore).

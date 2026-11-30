@@ -734,7 +734,7 @@ final class PhoneContextSync {
             do {
                 repeat {
                     try Task.checkCancellation()
-                    let page = try await client.memories(after: after, revision: revision)
+                    let page = try await client.memories(after: after, revision: revision, limit: 25)
                     try Task.checkCancellation()
                     guard memoryGeneration == owner else { throw CancellationError() }
                     if let workspace = page.workspaceId {

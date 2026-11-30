@@ -247,7 +247,8 @@ extension AgentClient {
         summarize: Bool = false,
         limit: Int? = nil,
         metadataOnly: Bool = false,
-        order: String? = nil
+        order: String? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> SourcePage {
         var query: [URLQueryItem] = []
         if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
@@ -255,15 +256,22 @@ extension AgentClient {
         if summarize { query.append(URLQueryItem(name: "summarize", value: "1")) }
         if metadataOnly { query.append(URLQueryItem(name: "metadata_only", value: "1")) }
         if let order, !order.isEmpty { query.append(URLQueryItem(name: "order", value: order)) }
-        return try decodeContext(await request(path: ["v1", "sources"], query: query))
+        return try decodeContext(await request(path: ["v1", "sources"], query: query, timeout: timeout))
     }
-    public func sourceText(_ source: ContextSource, offset: Int = 0, limit: Int? = nil) async throws -> SourceTextPage {
+    public func sourceText(
+        _ source: ContextSource,
+        offset: Int = 0,
+        limit: Int? = nil,
+        compact: Bool = false,
+        timeout: TimeInterval? = nil
+    ) async throws -> SourceTextPage {
         var query = [
             URLQueryItem(name: "source_id", value: source.id),
             URLQueryItem(name: "revision", value: source.revision),
             URLQueryItem(name: "offset", value: String(offset))
         ]
         if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
-        return try decodeContext(await request(path: ["v1", "source"], query: query))
+        if compact { query.append(URLQueryItem(name: "compact", value: "1")) }
+        return try decodeContext(await request(path: ["v1", "source"], query: query, timeout: timeout))
     }
 }
