@@ -32,7 +32,7 @@ App 的 `Speech/` 包含 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`、
 
 ## sherpa 接口补丁
 
-首次打开 Xcode 或运行依赖 MoMoAgentKit 的 SwiftPM 命令前，先准备固定运行库。仓库为私有仓库，脚本通过 `gh` 的登录身份下载发行附件；CI 使用仓库只读 token。脚本校验 ZIP 和解压后的逐文件清单，已有正确文件会复用。
+首次打开 Xcode 或运行依赖 MoMoAgentKit 的 SwiftPM 命令前，先准备固定运行库。脚本从 sherpa-onnx 的公开仓库取固定提交，校验上游归档的 SHA256，并用 Xcode 构建 iOS 和 macOS 框架。再次运行会逐文件校验并复用现有框架。
 
 ```sh
 uv run Native/SpeechVendor/prepare-runtime.py --scratch-directory tmp_agent_output/speech-runtime

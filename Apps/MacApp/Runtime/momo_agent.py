@@ -24,7 +24,7 @@ SOURCE = REPOSITORY / "Vendor" / "HermesAgent"
 UPSTREAM = REPOSITORY / "Vendor" / "HermesAgent.UPSTREAM.json"
 DEFAULT_DATA = Path.home() / "Library/Application Support/MoMoAgent/Agent"
 # The pinned upstream groups the aiohttp API adapter under messaging.
-REQUIRED_EXTRAS = ["mcp", "messaging"]
+REQUIRED_EXTRAS = ["mcp", "messaging", "anthropic"]
 ACCESS_LOCK = REPOSITORY / "Apps/MacApp/Access/requirements.lock"
 
 
@@ -206,11 +206,24 @@ def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda ph
             progress("ready")
             print("Runtime dependencies already prepared for this source")
             return
-        # Upgrade the network adapter without rebuilding or changing the Agent's pinned environment.
+        # Support the previous source extras and access-adapter upgrades in place.
         previous = {k: v for k, v in dependency_identity(record).items() if k != "access_lock_sha256"}
         current = {k: v for k, v in dependency_identity(expected).items() if k != "access_lock_sha256"}
-        if previous != current or not (data / "runtime/venv/bin/python").is_file():
+        add_claude = previous.get("extras") == ["mcp", "messaging"]
+        if add_claude:
+            previous["extras"] = REQUIRED_EXTRAS
+        executable = data / "runtime/venv/bin/python"
+        if previous != current or not executable.is_file():
             raise ValueError("Agent dependencies changed; prepare a new runtime directory")
+        if add_claude:
+            progress("agent")
+            env = child_environment(data)
+            env["UV_PROJECT_ENVIRONMENT"] = str(executable.parents[1].resolve())
+            # Keep access-adapter packages while adding the locked Claude dependencies.
+            subprocess.run(["uv", "sync", "--frozen", "--inexact", "--no-install-project",
+                            "--project", str(SOURCE), "--python", str(executable),
+                            *[arg for extra in REQUIRED_EXTRAS for arg in ("--extra", extra)]],
+                           env=env, check=True)
         progress("connection")
         prepare_access(data)
         atomic_private(marker, json.dumps(expected, indent=2) + "\n")
