@@ -47,7 +47,8 @@ struct EmbeddedTailnetTransport: AgentTransport {
             || path == "/context/v1/audio/stream" {
             return true
         }
-        if path.hasPrefix("/context/v1/life-illustrations/assets/")
+        if path == "/context/v1/life-illustrations/manifest"
+            || path.hasPrefix("/context/v1/life-illustrations/assets/")
             || path == "/context/v1/speech/dictate" {
             return true
         }

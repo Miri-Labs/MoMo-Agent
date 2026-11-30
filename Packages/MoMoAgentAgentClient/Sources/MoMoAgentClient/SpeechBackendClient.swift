@@ -429,6 +429,14 @@ extension AgentClient {
         )
     }
 
+    public func fetchAudioClip(chunkID: UUID, startMicroseconds: Int64, endMicroseconds: Int64) async throws -> Data {
+        try await rawRequest(path: ["v1", "audio", "clip"], query: [
+            URLQueryItem(name: "chunk_id", value: chunkID.uuidString.lowercased()),
+            URLQueryItem(name: "start_us", value: String(startMicroseconds)),
+            URLQueryItem(name: "end_us", value: String(endMicroseconds))
+        ], timeout: 30, bypassDataChannel: true)
+    }
+
     public func transcriptionStatus() async throws -> MacTranscriptionStatus {
         try await transcriptionStatus(timeout: 15)
     }

@@ -336,28 +336,15 @@ struct TimelineDetailView: View {
                     await load()
                 }
                 Spacer(minLength: 0)
-                if paragraph.audioAvailable {
-                    Button {
-                        Task {
-                            do {
-                                try await playback.toggle(.readingTurn(paragraph))
-                            } catch is CancellationError { }
-                            catch { failure = String(localized: "这段原音暂时无法回听，请检查是否已同步或已清理。") }
-                        }
-                    } label: {
-                        Image(systemName: playback.playingSpanID == paragraph.id ? "pause" : "play")
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel(playback.playingSpanID == paragraph.id ? String(localized: "暂停回听这段文字")
-                        : playback.activeTarget == .readingTurn(paragraph) && playback.playbackState == .paused
-                            ? String(localized: "继续回听这段文字") : String(localized: "回听这段文字"))
-                    .accessibilityIdentifier("transcript.play.\(paragraph.id)")
-                }
             }
             if let window, let mark = selectedMark, paragraph.sources.contains(where: { $0.spanID == mark.nearbyParagraphID }) {
                 markPlayback(mark, in: window)
             }
-            TranscriptParagraphText(text: paragraph.text, accessibilityID: "transcript.text.\(paragraph.id)")
+            ForEach(paragraph.paragraphs) { sentence in
+                TranscriptClipRow(paragraph: sentence, playback: playback) { error in
+                    failure = await AudioPlaybackFailure.message(for: error, source: sentence.source, archive: library.archive)
+                }
+            }
         }.frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 if paragraph.sources.contains(where: { $0.spanID == selectedMark?.nearbyParagraphID }) {

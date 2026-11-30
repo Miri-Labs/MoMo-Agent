@@ -47,6 +47,37 @@ class FakeSpeechBridge:
 
 
 class MacAudioTransferRobustnessTests(unittest.TestCase):
+    def test_playback_clip_keeps_the_selected_sound_and_length(self):
+        import array
+        import io
+        import math
+        import wave
+        import av
+        from audio_playback_clip import playback_clip
+
+        rate = 16000
+        with tempfile.TemporaryDirectory() as folder:
+            audio = Path(folder) / "two-tones.wav"
+            with wave.open(str(audio), "wb") as writer:
+                writer.setparams((1, 2, rate, 0, "NONE", ""))
+                samples = array.array("h", (round(8000 * math.sin(2 * math.pi * i *
+                    (220 if i < rate else 880) / rate)) for i in range(2 * rate)))
+                writer.writeframes(samples.tobytes())
+            for offset, frequency in [(0, 220), (1_000_000, 880)]:
+                payload = playback_clip(audio, offset, offset + 750_000)
+                with av.open(io.BytesIO(payload)) as decoded:
+                    self.assertEqual(decoded.duration, 750_000)
+                    converter = av.AudioResampler(format="s16", layout="mono", rate=rate)
+                    samples = array.array("h")
+                    for frame in decoded.decode(audio=0):
+                        for mono in converter.resample(frame):
+                            samples.frombytes(bytes(mono.planes[0])[:mono.samples * 2])
+                    middle = samples[rate // 8:rate * 5 // 8]
+                    crossings = sum(a < 0 <= b for a, b in zip(middle, middle[1:]))
+                    self.assertAlmostEqual(crossings * 2, frequency, delta=4)
+            with self.assertRaises(ValueError):
+                playback_clip(audio, 0, 9_000_000)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="momo-transfer-tdd-")
         self.data_dir = Path(self.tmp.name) / "agent-data"

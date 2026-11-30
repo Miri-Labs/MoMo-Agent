@@ -254,6 +254,19 @@ class ContextService:
                             self.respond(200, pipeline.batch_chunk_status(
                                 body.get("chunk_ids") or [], verify_files=body.get("verify_files") is True
                             )); return
+                        if url.path == "/v1/audio/clip" and self.command == "GET":
+                            from audio_playback_clip import playback_clip
+                            if set(query) != {"chunk_id", "start_us", "end_us"} or any(len(v) != 1 for v in query.values()):
+                                raise ValueError("Invalid audio clip selection")
+                            path, _, _ = pipeline.resolve_audio_file(chunk_id=query["chunk_id"][0])
+                            data = playback_clip(path, int(query["start_us"][0]), int(query["end_us"][0]))
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/mp4")
+                            self.send_header("Content-Length", str(len(data)))
+                            self.send_header("Cache-Control", "private, no-store")
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
                         if url.path == "/v1/audio/stream" and self.command == "GET":
                             chunk_id = query.get("chunk_id", [None])[0]
                             source_id = query.get("source_id", [None])[0]

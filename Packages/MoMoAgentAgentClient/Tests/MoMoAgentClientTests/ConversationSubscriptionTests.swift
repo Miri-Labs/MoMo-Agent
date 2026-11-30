@@ -48,7 +48,7 @@ import XCTest
         for text in ["one", "two"] {
             store.setDraft(text); _ = try store.enqueue(); await store.refresh(userInitiated: true)
         }
-        try await eventually { store.messages.count == 4 }
+        try await eventually { store.messages.count == 4 && store.tasks.allSatisfy { $0.run?.isTerminal == true } }
         XCTAssertEqual(store.tasks.map { $0.run?.status }, ["completed", "completed"])
         XCTAssertTrue(store.tasks.allSatisfy { $0.firstTextReceivedAt != nil })
         XCTAssertFalse(store.waitingForReply)
@@ -61,6 +61,27 @@ import XCTest
         XCTAssertFalse(requests.contains { $0.url?.path == "/momo/v1/conversation/runs" })
         XCTAssertTrue(requests.filter { $0.httpMethod == "POST" }.allSatisfy { $0.value(forHTTPHeaderField: "Accept") != "text/event-stream" })
     }
+    func testPushedAdmissionReleasesOutboxWhilePostResponseIsHeld() async throws {
+        let (wire, store, _, _) = try fixture()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions.count == 1 }
+        await wire.delayPostResponses()
+        var activity: [Bool] = []
+        store.onMessageDeliveryActivity = { activity.append($0) }
+        for text in ["first", "second"] {
+            store.setDraft(text)
+            _ = try store.enqueue()
+        }
+        let delivery = Task { await store.refresh(userInitiated: true) }
+        defer { delivery.cancel() }
+        try await eventually { store.tasks.count == 2 && store.tasks.allSatisfy { $0.admittedAt != nil } }
+        await delivery.value
+        XCTAssertEqual(activity, [true, false, true, false])
+        let posts = await wire.requests.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/messages") == true }
+        XCTAssertEqual(posts.count, 2)
+    }
+
     func testBackgroundResumeUsesPersistedCursorAndDedupesReplayedMessage() async throws {
         let (wire, store, file, client) = try fixture()
         store.foreground(); try await eventually { await wire.subscriptions.count == 1 }
@@ -86,6 +107,7 @@ import XCTest
         store.setDraft("accepted over live stream"); _ = try store.enqueue()
         await store.refresh(userInitiated: true)
         XCTAssertEqual(store.connectionState, .ready)
+        try await eventually { store.tasks.last?.run?.isTerminal == true }
         XCTAssertEqual(store.tasks.last?.run?.status, "completed")
         XCTAssertNil(store.tasks.last?.lastError)
         XCTAssertFalse(store.tasks.last!.deliveryFailed)
@@ -209,6 +231,7 @@ import XCTest
         await store.refresh(userInitiated: true)
         XCTAssertEqual(store.connectionState, .ready)
         XCTAssertEqual(store.tasks.last?.id, id)
+        try await eventually { store.tasks.last?.run?.isTerminal == true }
         XCTAssertEqual(store.tasks.last?.run?.status, "completed")
         XCTAssertFalse(store.tasks.last!.deliveryFailed)
         let posts = await wire.requests.filter { $0.httpMethod == "POST" }
@@ -637,6 +660,8 @@ private actor LiveWire: AgentTransport {
     var socketSubscribeFailure: URLError.Code?
     var linkDown = false
     var badSubscriptionContentType = false
+    private var delayResponses = false
+    func delayPostResponses() { delayResponses = true }
     var holdCompletion = false
     enum InterruptedTransport: Error { case closed }
     func failSubscriptionOnce() { failedSubscription = true }
@@ -748,6 +773,7 @@ private actor LiveWire: AgentTransport {
             }
             try await Task.sleep(for:.milliseconds(30))
             if lostReceipt { throw URLError(.networkConnectionLost) }
+            if delayResponses { try await Task.sleep(for: .seconds(30)) }
             return try json(receipt)
         }
         if path == "/momo/v1/conversation/messages", request.httpMethod == "GET" {

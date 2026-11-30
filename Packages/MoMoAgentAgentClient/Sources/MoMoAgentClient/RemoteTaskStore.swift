@@ -243,6 +243,8 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var journalDirty = false
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private let journalWriter: JournalWriter
+    @ObservationIgnored private var pendingMessagePost: (operation: UUID, task: Task<AgentRun, Error>)?
+    @ObservationIgnored public var onMessageDeliveryActivity: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     @ObservationIgnored private let now: () -> Date
 
@@ -1003,6 +1005,8 @@ public final class RemoteTaskStore {
         // New messages require the server-owned identity. A failed discovery must
         // never silently bypass its durable inbox through the legacy /v1/runs door.
         guard original.sessionID != sharedSessionID || conversation != nil else { return }
+        if repairConnection { onMessageDeliveryActivity?(true) }
+        defer { if repairConnection { onMessageDeliveryActivity?(false) } }
         do {
             if original.firstAttemptAt == nil {
                 if original.attachments?.contains(where: { $0.recording != nil }) == true {
@@ -1050,7 +1054,15 @@ public final class RemoteTaskStore {
                 let feed = try await request { try await client.submitMessageFeed(input: original.input, operationID: id, targetRunID: original.targetRunID, generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments) }
                 receipt = feed.receipt; events = feed.events
             } else if conversation != nil && original.sessionID == sharedSessionID {
-                receipt = try await request { try await client.submitMessage(input: original.input, operationID: id, targetRunID: original.targetRunID, generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments) }
+                let post = Task { [client] in
+                    try await client.submitMessage(input: original.input, operationID: id, targetRunID: original.targetRunID,
+                        generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments)
+                }
+                pendingMessagePost = (id, post)
+                defer { pendingMessagePost = nil }
+                receipt = try await request {
+                    try await withTaskCancellationHandler { try await post.value } onCancel: { post.cancel() }
+                }
             } else {
                 receipt = try await request { try await client.submit(input: original.input, sessionID: original.sessionID, operationID: id) }
             }
@@ -1071,7 +1083,8 @@ public final class RemoteTaskStore {
             if original.sessionID == sessionID { await adoptLegacyConversationIfNeeded() }
         } catch {
             // The persistent stream may confirm admission before the POST response is lost.
-            if Self.isTransientConnectionFailure(error), tasks.first(where: { $0.id == id })?.run != nil { return }
+            if (Self.isTransientConnectionFailure(error) || AgentTransportFailure.isCancelled(error)),
+               tasks.first(where: { $0.id == id })?.run != nil { return }
             // Do not immediately fire a duplicate parallel upload when a large attachment POST timed out
             // (its bytes may still be landing over slow DERP and SSE will confirm admission); let the
             // durable outbox reconcile cleanly instead of saturating DERP with concurrent copies.
@@ -1324,6 +1337,14 @@ public final class RemoteTaskStore {
         }
     }
 
+    private func finishConfirmedPost() {
+        guard let post = pendingMessagePost,
+              tasks.contains(where: { $0.id == post.operation && $0.run != nil && $0.lastConfirmedAt != nil }) else { return }
+        // The durable event/snapshot is also an acknowledgement. Release the serial
+        // outbox immediately if the same operation's HTTP response is stuck in transit.
+        post.task.cancel()
+    }
+
     private func applyLiveWork(_ work: [ConversationWork], states: [String: String], notice: ProviderServiceNotice? = nil) {
         if backgroundWork != work { backgroundWork = work }
         if providerNotice != notice { providerNotice = notice }
@@ -1375,6 +1396,7 @@ public final class RemoteTaskStore {
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
             throw error
         }
+        finishConfirmedPost()
         initialMessagesSynced = true
         liveConnectionConfirmed(); loadOlderMessages()
     }
@@ -1437,6 +1459,7 @@ public final class RemoteTaskStore {
             } else {
                 scheduleCheckpointSave()
             }
+            if value.kind == "run.updated" { finishConfirmedPost() }
             if value.kind == "run.updated", let run = value.run, run.isTerminal,
                oldRuns.first(where: { $0.runID == run.runID })?.isTerminal != true {
                 onRunSettled?()

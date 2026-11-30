@@ -17,9 +17,9 @@ extension AgentClient {
             path: ["v1", "life-illustrations", "retry"], method: "POST", body: Data("{}".utf8)))
     }
 
-    public func lifeIllustrationManifest(cursor: String = "0") async throws -> LifeIllustrationManifest {
+    public func lifeIllustrationManifest(cursor: String = "0", limit: Int = 100) async throws -> LifeIllustrationManifest {
         try decodeLifeIllustrations(await request(path: ["v1", "life-illustrations", "manifest"],
-            query: [.init(name: "cursor", value: cursor), .init(name: "limit", value: "100")]))
+            query: [.init(name: "cursor", value: cursor), .init(name: "limit", value: String(limit))]))
     }
 
     public func lifeIllustrationAsset(sha256: String) async throws -> Data {

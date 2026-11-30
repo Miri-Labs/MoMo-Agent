@@ -40,15 +40,20 @@ async def run(args):
         payload_requests = 0
         uploads = []
         checks = []
+        clips = []
         key = secrets.token_urlsafe(48)
 
         @web.middleware
         async def lose_first_reply(request, handler):
             nonlocal payload_requests
             is_upload = request.method == "POST" and request.path == "/context/v1/audio/chunks"
+            if args.case == "intact" and request.path.endswith("/audio/stream"):
+                raise web.HTTPServiceUnavailable(reason="Full original is deliberately unavailable")
             if is_upload:
                 payload_requests += 1
             response = await handler(request)
+            if request.path.endswith("/audio/clip") and response.status == 200:
+                clips.append((int(request.query["start_us"]), len(response.body)))
             if request.path.endswith("/batch-status") and response.status == 200:
                 if (await request.json()).get("verify_files"):
                     checks.append(json.loads(response.body))
@@ -83,7 +88,8 @@ async def run(args):
                 access.store.decide(device["id"], True)
                 config = plistlib.loads(args.xctestrun.read_bytes())
                 config["MoMoAgentIntegrationTests"].setdefault("EnvironmentVariables", {}).update(
-                    MOMO_RECEIPT_E2E_URL=url + "/context", MOMO_RECEIPT_E2E_KEY=key)
+                    MOMO_RECEIPT_E2E_URL=url + "/context", MOMO_RECEIPT_E2E_KEY=key,
+                    MOMO_PLAYBACK_E2E="1" if args.case == "intact" else "0")
                 # Xcode resolves __TESTROOT__ relative to the run file.
                 with tempfile.NamedTemporaryFile(dir=args.xctestrun.parent, suffix=".xctestrun") as runfile:
                     plistlib.dump(config, runfile)
@@ -101,6 +107,9 @@ async def run(args):
                 assert verified == (uploads[0]["source_id"] if args.case == "intact" else None)
                 path, sha = stored_chunk()
                 assert hashlib.sha256(path.read_bytes()).hexdigest() == sha == uploads[0]["sha256"]
+                if args.case == "intact":
+                    assert {0, 3_000_000, 13_000_000} <= {start for start, _ in clips}, clips
+                    assert all(size < path.stat().st_size for _, size in clips), clips
                 print(f"PASS {args.case}: {expected} payload(s), one verification, one intact stored chunk")
         finally:
             await runner.cleanup()
