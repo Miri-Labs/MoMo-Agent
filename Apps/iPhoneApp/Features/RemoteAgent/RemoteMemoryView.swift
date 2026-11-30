@@ -44,6 +44,7 @@ final class RemoteMemoryProjection {
 struct RemoteMemoryView: View {
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
+    @Binding var notebookTarget: String?
     var onSelectBriefingCard: ((DreamBriefingCard) -> Void)? = nil
     @State private var forgetting: ContextMemory?
     @State private var searchQuery = ""
@@ -252,6 +253,9 @@ struct RemoteMemoryView: View {
                 }
             }
         }
+        .navigationDestination(item: $notebookTarget) { id in
+            RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: id)
+        }
         .alert(forgetting?.kind == "person" ? "删除该人物档案？" : "忘记这条记忆？", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
             if let memory = forgetting {
                 Button(memory.kind == "person" ? "删除" : "忘记", role: .destructive) { Task { await sync.forget(memory) }; forgetting = nil }
@@ -259,7 +263,7 @@ struct RemoteMemoryView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text(forgetting?.kind == "person"
-                 ? "连接 Mac 后删除该人物档案与本地声纹，且 Dream 不会再次自动生成该说话人。"
+                 ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
                  : "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。")
         }
         .task { await sync.refreshMemories() }
@@ -519,10 +523,6 @@ private struct RemoteMemoryDetail: View {
             submittingInstruction = false
             Task {
                 await store.refresh(userInitiated: true)
-                for delay in [6, 10, 15, 22] {
-                    try? await Task.sleep(for: .seconds(delay))
-                    await sync.refreshMemories()
-                }
             }
         } catch {
             submittingInstruction = false
@@ -645,7 +645,7 @@ private struct RemoteMemoryDetail: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text(memory?.kind == "person"
-                 ? "连接 Mac 后删除该人物档案与本地声纹，且 Dream 不会再次自动生成该说话人。"
+                 ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
                  : "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。")
         }
         .onChange(of: memory == nil) { _, missing in if missing { dismiss() } }

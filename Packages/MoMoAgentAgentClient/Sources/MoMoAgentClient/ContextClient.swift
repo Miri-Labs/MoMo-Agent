@@ -116,6 +116,8 @@ public struct ContextMemory: Codable, Sendable, Identifiable, Equatable {
     public var path: String? = nil
 }
 public struct MemoryPage: Codable, Sendable {
+    public let baseRevision: Int64?
+    public let removedIds: [String]?
     public let workspaceId: UUID?
     public let revision: Int64
     public let items: [ContextMemory]
@@ -135,12 +137,67 @@ extension AgentClient {
     public func syncSource(_ source: SourceEnvelope) async throws -> SourceReceipt {
         try decodeContext(await request(path: ["v1", "sources"], method: "POST", body: encodeContext(source)))
     }
-    public func memories(after: String? = nil, revision: Int64? = nil, limit: Int = 100) async throws -> MemoryPage {
+    public func memories(after: String? = nil, revision: Int64? = nil, sinceRevision: Int64? = nil, limit: Int = 100) async throws -> MemoryPage {
         var query = [URLQueryItem(name: "limit", value: String(limit))]
         if let after { query.append(URLQueryItem(name: "after", value: after)) }
         if let revision { query.append(URLQueryItem(name: "revision", value: String(revision))) }
+        if let sinceRevision { query.append(URLQueryItem(name: "since_revision", value: String(sinceRevision))) }
         return try decodeContext(await request(path: ["v1", "memories"], query: query))
     }
+    /// A nil item list means the cached revision is still current. Older Macs return a full page.
+    public func notebookChanges(workspace: UUID, cached: [ContextMemory], since revision: Int64?, pageSize: Int)
+        async throws -> (items: [ContextMemory]?, revision: Int64) {
+        var base = revision
+        var verifiedLegacyIdentity = false
+        for attempt in 0..<4 {
+            var items: [ContextMemory] = []
+            var removed = Set<String>()
+            var cursor: String?
+            var seen = Set<String>()
+            var readingRevision: Int64?
+            var isDelta = false
+            do {
+                repeat {
+                    try Task.checkCancellation()
+                    let page = try await memories(after: cursor, revision: readingRevision, sinceRevision: base, limit: pageSize)
+                    if let id = page.workspaceId {
+                        guard id == workspace else { throw AgentClientError.invalidResponse }
+                    } else if !verifiedLegacyIdentity {
+                        let status = try await contextStatus()
+                        guard status.workspaceId == workspace, status.sourceSync, status.memoryWriter == "SuperAgent" else {
+                            throw AgentClientError.invalidResponse
+                        }
+                        verifiedLegacyIdentity = true
+                    }
+                    if let readingRevision, readingRevision != page.revision { throw AgentClientError.invalidResponse }
+                    if cursor != nil && isDelta != (page.baseRevision != nil) {
+                        // The host evicted the base between pages. Restart with a full snapshot.
+                        base = nil
+                        throw AgentClientError.http(status: 409, code: "revision_conflict", message: nil)
+                    }
+                    guard page.baseRevision == nil || page.baseRevision == base else { throw AgentClientError.invalidResponse }
+                    isDelta = page.baseRevision != nil
+                    readingRevision = page.revision
+                    items += page.items
+                    removed.formUnion(page.removedIds ?? [])
+                    cursor = page.nextCursor
+                    if let cursor, !seen.insert(cursor).inserted { throw AgentClientError.invalidResponse }
+                } while cursor != nil
+                guard let current = readingRevision else { throw AgentClientError.invalidResponse }
+                if isDelta {
+                    if current == base && items.isEmpty && removed.isEmpty { return (nil, current) }
+                    removed.formUnion(items.map(\.id))
+                    items += cached.filter { !removed.contains($0.id) }
+                    items.sort { $0.id < $1.id }
+                }
+                return (items, current)
+            } catch AgentClientError.http(409, "revision_conflict", _, _) where attempt < 3 {
+                try await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        throw AgentClientError.invalidResponse
+    }
+
     public func forget(_ mutation: ForgetMemory) async throws {
         _ = try await request(path: ["v1", "memories", "forget"], method: "POST", body: encodeContext(mutation))
     }
@@ -220,6 +277,27 @@ public struct SourcePage: Decodable, Sendable {
     public let items: [ContextSource]
     public let nextCursor: String?
 }
+public struct RecordingSearchMatch: Decodable, Identifiable, Sendable {
+    public let sourceId: String
+    public let sourceRevision: String
+    public let spanId: String
+    public let sourceOffset: Int
+    public let sourceEnd: Int
+    public let text: String
+    public let recordedAt: Double?
+    public let speaker: String?
+    public var id: String { sourceId + "/" + spanId }
+
+    public var citationURL: URL? {
+        let ids = sourceId.split(separator: "/")
+        let revision = sourceRevision.split(separator: ":")
+        guard ids.count == 2, revision.count == 4, revision[3] == "0",
+              let session = UUID(uuidString: String(ids[1])), let span = UUID(uuidString: spanId),
+              let version = Int64(revision[1]), let generation = Int64(revision[0]) else { return nil }
+        return URL(string: "momoagent://source/\(session)/\(span)?version=\(version)&generation=\(generation)")
+    }
+}
+
 public struct SourceTextSpan: Decodable, Sendable, Identifiable, Equatable {
     public let timezoneOffset: Int?
     public let endAt: Double?
@@ -242,6 +320,24 @@ public struct SourceTextPage: Decodable, Sendable {
     public let spans: [SourceTextSpan]?
 }
 extension AgentClient {
+    public func readSearchMatch(_ hit: RecordingSearchMatch) async throws -> String {
+        let query = [URLQueryItem(name: "source_id", value: hit.sourceId),
+                     URLQueryItem(name: "revision", value: hit.sourceRevision),
+                     URLQueryItem(name: "offset", value: String(hit.sourceOffset)),
+                     URLQueryItem(name: "limit", value: "1")]
+        let page: SourceTextPage = try decodeContext(await request(path: ["v1", "source"], query: query))
+        guard page.sourceRevision == hit.sourceRevision,
+              let text = page.spans?.first(where: { $0.id == hit.spanId })?.text else { throw RecordingCitationError.changed }
+        return text
+    }
+
+    public func searchRecordings(_ query: String) async throws -> [RecordingSearchMatch] {
+        struct Results: Decodable { let matches: [RecordingSearchMatch] }
+        let body = try JSONEncoder().encode(["query": query])
+        let response: Results = try decodeContext(await request(path: ["v1", "recordings", "search"], method: "POST", body: body))
+        return response.matches
+    }
+
     public func sources(
         after: String? = nil,
         summarize: Bool = false,

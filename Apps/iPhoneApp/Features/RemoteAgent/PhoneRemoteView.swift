@@ -8,7 +8,7 @@ struct PhoneRemoteView: View {
     var watchStatus: WatchStatusObservation?
     var requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
-    var openMemory: () -> Void = {}
+    var openMemory: (String?) -> Void = { _ in }
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var chatIsVisible = true
@@ -150,7 +150,7 @@ private struct RemoteConversationView: View {
     let openLibrary: () -> Void
     let reconnect: () -> Void
     let openDesktop: () -> Void
-    let openNotebook: () -> Void
+    let openNotebook: (String?) -> Void
     let dictate: (@Sendable ([Float]) async throws -> String)?
     let stopPlayback: () async -> Void
     let chatIsVisible: Bool
@@ -201,7 +201,7 @@ private struct RemoteConversationView: View {
                         }
                     },
                     onOpenBriefing: { showingBriefingDetail = true },
-                    onOpenNotebook: openNotebook
+                    onOpenNotebook: { openNotebook(nil) }
                 )
                 .padding(.top, isEmpty ? 0 : 8)
                 .padding(.bottom, 8)
@@ -225,7 +225,7 @@ private struct RemoteConversationView: View {
             MemoryNotePreviewSheet(
                 memory: note,
                 allMemories: agent.context?.memories ?? [],
-                onOpenFullNotebook: openNotebook
+                onOpenFullNotebook: { openNotebook($0) }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -265,7 +265,7 @@ private struct RemoteConversationView: View {
                     if let matched = DreamMemoryLinkResolver.resolve(url: url, in: agent.context?.memories ?? []) {
                         previewingMemoryNote = matched
                     } else {
-                        openNotebook()
+                        openNotebook(nil)
                     }
                 }
             }

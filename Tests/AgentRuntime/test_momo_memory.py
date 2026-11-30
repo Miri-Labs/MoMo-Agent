@@ -45,7 +45,7 @@ class MoMoMemoryTests(unittest.TestCase):
     def test_bounded_native_store_keeps_limits_and_changed_page_is_rejected(self):
         with self.memory.store() as store:
             store.add('memory','第一条。')
-            self.assertFalse(store.add('memory','内容'*2000)['success'])
+            self.assertFalse(store.add('memory', '内' * (store.memory_char_limit + 1))['success'])
         page = self.memory.list()
         with self.memory.store() as store: store.add('memory','第二条。')
         with self.assertRaises(Conflict): self.memory.list(expected_revision=page['revision'])
@@ -114,6 +114,42 @@ class MoMoMemoryTests(unittest.TestCase):
         self.memory.forget(b["id"], current_b["revision"])
         self.assertEqual([paths[0]], [note["path"] for note in self.memory.list_notebook()])
         self.assertFalse(self.memory.write_notebook(path=paths[1], content="# Recreated")["success"])
+
+    def test_person_forget_only_removes_explicit_non_owner_voiceprint_links(self):
+        from voiceprint_store import VoiceprintStore
+        store = ContextStore(self.home / "context")
+        self.addCleanup(store.close)
+        profiles = VoiceprintStore(store)
+        path = "people/alex.md"
+        self.memory.write_notebook(path=path, content="# Alex")
+        item = next(item for item in self.memory.list()["items"] if item["path"] == path)
+        linked = profiles.create_or_update_profile(name="Renamed", memory_file=path)
+        unrelated = profiles.create_or_update_profile(name="Alex", memory_file="people/other.md")
+        owner = profiles.create_or_update_profile(name="Owner", is_owner=True, memory_file=path)
+        with self.assertRaises(Conflict):
+            self.memory.forget(item["id"], item["revision"] + 1, forget_person=profiles.forget_linked_profiles)
+        self.assertIsNotNone(profiles.get_profile(linked["id"]))
+        receipt = self.memory.forget(item["id"], item["revision"], forget_person=profiles.forget_linked_profiles)
+        self.assertEqual([linked["id"]], receipt["deleted_voice_profile_ids"])
+        self.assertIsNone(profiles.get_profile(linked["id"]))
+        self.assertIsNotNone(profiles.get_profile(unrelated["id"]))
+        self.assertIsNotNone(profiles.get_profile(owner["id"]))
+
+    def test_memory_delta_includes_removals_and_falls_back_for_unknown_revision(self):
+        for name in ("a", "b", "c"):
+            self.memory.write_notebook(path=f"topics/{name}.md", content=f"# {name}")
+        baseline = self.memory.list()
+        revision = baseline["revision"]
+        self.assertEqual([], self.memory.list(since_revision=revision)["items"])
+        by_path = {item["path"]: item for item in baseline["items"]}
+        self.memory.forget(by_path["topics/c.md"]["id"])
+        self.memory.write_notebook(path="topics/a.md", content="# updated")
+        self.memory.write_notebook(path="topics/d.md", content="# new")
+        first = self.memory.list(since_revision=revision, limit=1)
+        self.assertEqual([by_path["topics/c.md"]["id"]], first["removed_ids"])
+        second = self.memory.list(first["next_cursor"], 1, first["revision"], revision)
+        self.assertEqual({"topics/a.md", "topics/d.md"}, {page["items"][0]["path"] for page in (first, second)})
+        self.assertNotIn("base_revision", self.memory.list(since_revision=-1))
 
     def test_forget_http_compares_revision_and_preserves_legacy_sibling(self):
         from context_server import ContextService

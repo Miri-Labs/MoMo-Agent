@@ -53,6 +53,17 @@ final class RecordingCitationTests: XCTestCase, @unchecked Sendable {
         let result = try await client.recordingCitation(RecordingCitation(url: url)!)
         XCTAssertFalse(result.showsUpdatedTranscript)
     }
+    func testDesktopSelectionCarriesExactRecordingAndSpan() async throws {
+        let (client, _) = try client([["items": [source()]], textPage([target])])
+        let result = try await client.recordingCitation(RecordingCitation(url: url)!)
+        let attachment = try result.source.recordingAttachment(spans: [result.span], title: "引用")
+        let reference = try XCTUnwrap(attachment.recording)
+        XCTAssertEqual(reference.libraryID.uuidString.lowercased(), String(sourceID.split(separator: "/")[0]))
+        XCTAssertEqual(reference.sessions.first?.spanIDs, [UUID(uuidString: span)!])
+        XCTAssertEqual(reference.sessions.first?.version, 86)
+        XCTAssertEqual(reference.sessions.first?.generation, 0)
+    }
+
     func testMissingDeletedOrAmbiguousSourcesNeverSelectAnotherRecording() async throws {
         for sources in [[], [source(), source(id: "00000000-0000-0000-0000-000000000013/" + session)]] {
             let (client, _) = try client([["items": sources]])

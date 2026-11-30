@@ -144,6 +144,23 @@ class MemorySearchTests(unittest.TestCase):
                     self.search.read(old['id'], old['revision'])
                 old = hit
 
+    def test_frontend_search_returns_offsets_resolvable_in_current_source(self):
+        from context_server import ContextService
+        import urllib.request
+        source_id, span_id, _ = self.recording("给客户的独家报价 12345")
+        (self.data / "api-key").write_text("fixture-only")
+        service = ContextService(self.data, {"data_url": "http://127.0.0.1:0", "workspace_id": str(uuid.uuid4())})
+        service.threads[0].start()
+        self.addCleanup(service.close)
+        req = urllib.request.Request(f"http://127.0.0.1:{service.server.server_port}/v1/recordings/search",
+                                     data=json.dumps({"query": "独家报价"}).encode(),
+                                     headers={"Authorization": "Bearer fixture-only"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
+            hit, = json.load(response)["matches"]
+        self.assertEqual((source_id, span_id), (hit["source_id"], hit["span_id"]))
+        read = self.context.read_source(source_id, hit["source_revision"], hit["source_offset"], 1)
+        self.assertEqual(span_id, read["spans"][0]["id"])
+
     def test_late_recording_passage_retains_full_span_speaker_attribution(self):
         from superagent_gateway import search_recording_evidence
         self.recording('[我] ' + '背景材料。' * 600 + '最终确认的暗号 cobalt42。')

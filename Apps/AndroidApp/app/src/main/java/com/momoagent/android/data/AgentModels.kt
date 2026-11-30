@@ -254,6 +254,21 @@ data class ContextSource(
 )
 
 @Serializable
+data class RecordingSearchResponse(val matches: List<RecordingMatch>)
+
+@Serializable
+data class RecordingMatch(
+    @SerialName("source_id") val sourceID: String,
+    @SerialName("source_revision") val sourceRevision: String,
+    @SerialName("span_id") val spanID: String,
+    @SerialName("source_offset") val offset: Int,
+    @SerialName("source_end") val end: Int,
+    @SerialName("recorded_at") val recordedAt: Double? = null,
+    val speaker: String? = null,
+    val text: String,
+)
+
+@Serializable
 data class ContextSpan(
     val id: String,
     @SerialName("recorded_at") val recordedAt: Double? = null,

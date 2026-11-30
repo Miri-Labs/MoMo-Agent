@@ -467,11 +467,11 @@ struct DesktopOnboarding: View {
     }
     private var stepLabel: String {
         switch model.setupStep {
-        case .prepare: "1 / 5"
-        case .model: "2 / 5"
-        case .permissions: "3 / 5"
-        case .connectors: "4 / 5"
-        case .pair: "5 / 5"
+        case .prepare: "1 / 2"
+        case .model: "2 / 2"
+        case .permissions: String(localized: "电脑权限")
+        case .connectors: String(localized: "连接器")
+        case .pair: String(localized: "配对手机")
         default: String(localized: "准备完成")
         }
     }
@@ -508,7 +508,7 @@ struct DesktopOnboarding: View {
                 PersonalAgentSlot(size: 64, active: false, expression: .present)
                 Text("连接你的模型").font(.title.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Label("MoMo 已在运行", systemImage: "checkmark.circle")
-                Button("继续") { model.advanceSetup(.permissions) }.buttonStyle(DesktopSetupButton())
+                Button("继续") { model.advanceSetup(.ready) }.buttonStyle(DesktopSetupButton())
                 Button("返回") { model.advanceSetup(.prepare) }.buttonStyle(.plain).foregroundStyle(.secondary)
             } else {
                 ModelConnectionFields(model: model, continueSetup: true)
@@ -525,6 +525,9 @@ struct DesktopOnboarding: View {
                 .foregroundStyle(MoMoPalette.muted)
             if model.status?.agentOnline != true {
                 Button("检查模型连接") { model.advanceSetup(.model) }
+            }
+            if model.status?.agentOnline == true, !model.hasPairedPhone {
+                Button("配对手机") { model.advanceSetup(.pair) }.buttonStyle(DesktopSetupButton())
             }
             Button("开始聊天") { model.advanceSetup(.completed) }.buttonStyle(DesktopSetupButton()).disabled(model.status?.agentOnline != true).accessibilityIdentifier("onboarding.finish")
         default: EmptyView()

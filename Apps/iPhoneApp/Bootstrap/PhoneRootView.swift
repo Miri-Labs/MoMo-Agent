@@ -8,6 +8,7 @@ struct PhoneRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: PhoneTab = .chat
     @State private var showingSettings = false
+    @State private var notebookTarget: String?
     @State private var discussionRequest: UUID?
 
     var body: some View {
@@ -63,7 +64,7 @@ struct PhoneRootView: View {
                     PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
                         watchStatus: runtime.library.watchStatus, requestWatchStatus: runtime.requestWatchStatus,
                         openLibrary: { selectedTab = .transcripts },
-                        openMemory: { selectedTab = .memory },
+                        openMemory: { id in notebookTarget = id; selectedTab = .memory },
                         dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
                             guard let agent else { throw ChatVoiceFailure.unavailable }
                             return try await agent.dictateAudio(samples: samples)
@@ -75,7 +76,7 @@ struct PhoneRootView: View {
             }
             Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
                 NavigationStack {
-                    LibraryView(model: runtime.library, playback: runtime.playback,
+                    LibraryView(model: runtime.library, playback: runtime.playback, searchClient: runtime.remoteAgent.speechDataClient,
                         uploader: runtime.uploader,
                         delete: { try await runtime.delete(sessionID: $0) },
                         refresh: { await runtime.refresh() },
@@ -91,7 +92,7 @@ struct PhoneRootView: View {
             Tab(String(localized: "记忆"), systemImage: "brain", value: .memory) {
                 NavigationStack {
                     if let sync = runtime.remoteAgent.context {
-                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store) { card in
+                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, notebookTarget: $notebookTarget) { card in
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)

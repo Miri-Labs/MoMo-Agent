@@ -429,10 +429,25 @@ class VoiceprintStore:
             self.store.refresh_mac_source_speakers(touched_sources)
         return self.get_profile(pid)
 
-    def delete_profile(self, profile_id: str) -> dict[str, Any]:
+    def forget_linked_profiles(self, memory_file: str) -> list[str]:
+        rows = self.db.execute(
+            "SELECT id FROM voice_profiles WHERE memory_file=? AND is_owner=0", (memory_file,)
+        ).fetchall()
+        deleted = []
+        for row in rows:
+            result = self.delete_profile(row["id"], linked_file=memory_file)
+            if result["deleted"]:
+                deleted.append(row["id"])
+        return deleted
+
+    def delete_profile(self, profile_id: str, *, linked_file: str | None = None) -> dict[str, Any]:
         touched_sources: set[str] = set()
         with self.store.write():
-            row = self.db.execute("SELECT id, name FROM voice_profiles WHERE id=?", (profile_id,)).fetchone()
+            row = self.db.execute(
+                "SELECT id, name, memory_file, is_owner FROM voice_profiles WHERE id=?", (profile_id,)
+            ).fetchone()
+            if linked_file is not None and (not row or row["is_owner"] or row["memory_file"] != linked_file):
+                return {"deleted": False, "profile_id": profile_id}
             if not row:
                 raise ValueError(f"Voice profile not found: {profile_id}")
             clips = [

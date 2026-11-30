@@ -1,6 +1,6 @@
 # MoMo Agent for Android
 
-Version 0.6.0. This is the iPhone app's Android port, not a second design:
+Version 0.6.1. This is the iPhone app's Android port, not a second design:
 the welcome/connection/chat structure, chat renderer, avatar, wordmark, receipts,
 composer and settings follow the iPhone client. It talks to the Mac hub over the
 existing access contract; the Mac keeps running the Agent and the memory vault.

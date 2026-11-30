@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
 from mac_audio_pipeline import MacAudioPipeline, MacSpeechBridgeClient
+from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
 import daily_review
@@ -425,11 +426,16 @@ class ContextService:
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/summaries":
                             result = recording_summary.enqueue(store, body)
+                        elif url.path == "/v1/recordings/search":
+                            result = MemorySearch(service.data).search(body.get("query"), kind="recording", limit=50)
+                            result = {"matches": [{key: hit[key] for key in (
+                                "source_id", "source_revision", "span_id", "source_offset", "source_end",
+                                "text", "recorded_at", "speaker")} for hit in result["matches"]]}
                         elif url.path == "/v1/memories/forget":
                             identity, revision = body["id"], body.get("base_revision")
                             if isinstance(identity, str) and identity.startswith("momo-page-") and revision is None:
                                 raise Conflict("Refresh memory before forgetting a notebook")
-                            result = service.memory.forget(identity, revision)
+                            result = service.memory.forget(identity, revision, forget_person=lambda path: VoiceprintStore(store).forget_linked_profiles(path))
                         elif url.path == "/v1/memories/dream":
                             job, enqueued = memory_review.enqueue_manual_dream(store, service.data)
                             service.next_dispatch = 0
@@ -483,7 +489,9 @@ class ContextService:
                         result = read_phone_sources(store, query.get("kind", [""])[0], after, limit=min(limit, 100))
                     elif url.path == "/v1/memories":
                         revision = query.get("revision", [None])[0]
-                        result = service.memory.list(after, limit, int(revision) if revision is not None else None)
+                        since = query.get("since_revision", [None])[0]
+                        result = service.memory.list(after, limit, int(revision) if revision is not None else None,
+                                                     int(since) if since is not None else None)
                         result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/sources":
                         summarize = query.get("summarize", ["0"])[0] == "1"

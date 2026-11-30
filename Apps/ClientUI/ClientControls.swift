@@ -3518,7 +3518,7 @@ struct MemoryPageStepper: View {
 struct MemoryNotePreviewSheet: View {
     @State var memory: ContextMemory
     let allMemories: [ContextMemory]
-    var onOpenFullNotebook: (() -> Void)? = nil
+    var onOpenFullNotebook: ((String) -> Void)? = nil
     @State private var navigationStack: [ContextMemory] = []
     @State private var forwardStack: [ContextMemory] = []
     @Environment(\.dismiss) private var dismiss
@@ -3565,8 +3565,9 @@ struct MemoryNotePreviewSheet: View {
         } : nil
         let openAllAction: (() -> Void)? = onOpenFullNotebook.map { action in
             {
+                let id = memory.id
                 dismiss()
-                action()
+                action(id)
             }
         }
 

@@ -75,11 +75,26 @@ class ContextStoreTest {
     }
 
     @Test
-    fun searchReturnsTheMatchingWindow() = runBlocking {
+    fun searchesTheHostIndexWithoutDownloadingSources() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"matches":[{"source_id":"lib/s1","source_revision":"r1","span_id":"p2","source_offset":6,"source_end":10,"speaker":"Alex","text":"beta"}]}"""))
+        val store = ContextStore(api, this, connection(), "token")
+        store.search("Alex")
+        val hit = withTimeout(5_000) { store.state.first { !it.searchLoading }.searchHits.single() }
+        assertEquals("r1", hit.source.revision)
+        assertEquals("p2", hit.window.id)
+        assertEquals(6, hit.window.offset)
+        assertTrue(hit.snippet.contains("beta"))
+        assertEquals("/v1/recordings/search", server.takeRequest().path)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun olderHostsSearchEveryWindow() = runBlocking {
         val multiWindow = """{"id":"s1","revision":"r-s1","recorded_at":1794540000.0,"total_characters":10,"windows":[
             {"id":"w1","source_id":"s1","source_revision":"r-s1","recorded_at":1794540000.0,"end_at":1794540030.0,"offset":0,"end":5,"total_characters":5},
             {"id":"w2","source_id":"s1","source_revision":"r-s1","recorded_at":1794543600.0,"end_at":1794543630.0,"offset":6,"end":10,"total_characters":4}]}"""
         server.enqueue(MockResponse().setBody("""{"revision":1,"items":[$multiWindow],"next_cursor":null}"""))
+        server.enqueue(MockResponse().setResponseCode(404))
         server.enqueue(
             MockResponse().setBody(
                 """{"source_id":"s1","source_revision":"r-s1","text":"alpha\nbeta","offset":0,"end":10,"total_characters":10,"next_offset":null,"spans":[

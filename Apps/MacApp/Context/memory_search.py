@@ -212,21 +212,24 @@ class MemorySearch:
                 rows = store.db.execute("SELECT id,revision,updated FROM sources WHERE deleted=0").fetchall()
                 for row in rows:
                     source_id = row["id"]
-                    signature = digest(canonical([row["revision"], row["updated"], overrides[source_id], exclusions[source_id], exclusions[None]]))
+                    signature = digest(canonical(["source-offset-v1", row["revision"], row["updated"], overrides[source_id], exclusions[source_id], exclusions[None]]))
                     group = "recording:" + source_id
                     live.add(group)
                     if known.get(group) != signature:
                         payload = json.loads(store.db.execute("SELECT payload FROM sources WHERE id=?", (row["id"],)).fetchone()[0])
                         spans = store._apply_speaker_overrides(row["id"], payload["spans"])
                         documents = []
+                        source_offset = 0
                         for seq, span in enumerate(spans):
                             speaker, owner, _ = classify_transcript_span(span)
                             documents.append(_document(f"recording:{row['id']}:{span['id']}", "recording", span["text"],
                                 {"source_id": row["id"], "source_revision": row["revision"],
                                  "span_id": span["id"], "recorded_at": span["recorded_at"],
+                                 "source_offset": source_offset, "source_end": source_offset + len(span["text"]),
                                  "speaker": speaker, "is_owner": owner, "seq": seq,
                                  "speaker_attribution_excluded": span.get("speaker_attribution_excluded") is True,
                                  "title": payload.get("title") or row["id"], "basis": "transcript"}, speaker or ""))
+                            source_offset += len(span["text"]) + 1
                         updates.append((group, signature, documents))
                 has_connector_tbl = store.db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='connector_items'"

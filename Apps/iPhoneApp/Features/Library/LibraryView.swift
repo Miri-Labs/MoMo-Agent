@@ -14,6 +14,7 @@ private struct TimelineDestination: Hashable {
 struct LibraryView: View {
     @Bindable var model: LibraryModel
     let playback: AudioPlaybackController
+    var searchClient: AgentClient? = nil
     var uploader: AudioUploadCoordinator? = nil
     let delete: (UUID) async throws -> Void
     let refresh: () async -> Void
@@ -29,6 +30,8 @@ struct LibraryView: View {
     @State private var resolvingDayFiles = false
     @State private var fileResolutionFailure: String?
     @State private var query = ""
+    @State private var remoteHits: [RecordingSearchMatch] = []
+    @State private var remoteSelection: RecordingSearchMatch?
     @State private var searching = false
     @State private var choosingDate = false
     @State private var sharingDay: TimelineDay?
@@ -104,6 +107,9 @@ struct LibraryView: View {
                 }
             }
         }
+        .sheet(item: $remoteSelection) { hit in
+            if let searchClient { RemoteRecordingExcerpt(hit: hit, client: searchClient) }
+        }
         .sheet(isPresented: $choosingDate) { datePicker }
         .sheet(item: $sharingDay) { day in
             TimelineShareView(day: day, archive: model.archive, configurationFingerprint: timeline.configurationFingerprint)
@@ -133,6 +139,17 @@ struct LibraryView: View {
         }
         .onChange(of: dateRange) {
             if let pendingDay, !dateRange.isUnknown { select(pendingDay) }
+        }
+        .task(id: query) {
+            remoteHits = []
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, let searchClient else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                let hits = try await searchClient.searchRecordings(term)
+                try Task.checkCancellation()
+                remoteHits = hits
+            } catch { /* Offline and legacy Macs use the on-device results. */ }
         }
         .task(id: LibraryTimelineSearch(query: query, revision: model.searchRevision)) {
             do { if !query.isEmpty { try await Task.sleep(for: .milliseconds(250)) } }
@@ -487,7 +504,29 @@ struct LibraryView: View {
     private var searchResults: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                ForEach(model.searchResults) { result in
+                ForEach(remoteHits) { hit in
+                    Button {
+                        Task {
+                            if let url = hit.citationURL, let source = RecordingSourceURL.source(for: url),
+                               let window = try? await model.archive.timelineWindow(containing: source, configurationFingerprint: model.configurationFingerprint) {
+                                await timeline.load(window.id.day)
+                                select(window.id.day)
+                                selectedWindow = TimelineDestination(windowID: window.id, spanID: source.spanID, revealInTimeline: true)
+                            } else { remoteSelection = hit }
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                if let time = hit.recordedAt { Text(Date(timeIntervalSince1970: time), format: .dateTime.month().day().hour().minute()) }
+                                if let speaker = hit.speaker { Text(speaker) }
+                            }.phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                            Text(hit.text).phoneText(.body).lineLimit(3)
+                        }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                }
+                ForEach(model.searchResults.filter { result in
+                    !remoteHits.contains { $0.citationURL.flatMap(RecordingSourceURL.source(for:)) == result.hit.source }
+                }) { result in
                     Button {
                         Task {
                             do {
@@ -509,7 +548,7 @@ struct LibraryView: View {
                 else if model.isSearching, !model.searchResults.isEmpty {
                     ProgressView("正在搜索…").frame(maxWidth: .infinity).padding(.vertical, 12)
                 }
-                else if !model.isSearching, model.searchResults.isEmpty { Text("没有找到相关转录，试试其他关键词。").phoneText(.metadata) }
+                else if !model.isSearching, model.searchResults.isEmpty, remoteHits.isEmpty { Text("没有找到相关转录，试试其他关键词。").phoneText(.metadata) }
                 if model.hasMoreSearchResults {
                     Button("查看更多搜索结果") { Task { await model.search(query, loadMore: true) } }.frame(minHeight: 44)
                 }
@@ -517,7 +556,7 @@ struct LibraryView: View {
         }
         .modifier(TimelineReadingEdge())
         .overlay {
-            if model.isSearching, model.searchResults.isEmpty, model.searchFailure == nil {
+            if model.isSearching, model.searchResults.isEmpty, remoteHits.isEmpty, model.searchFailure == nil {
                 ProgressView("正在搜索…")
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("library.search.loading")
@@ -875,5 +914,28 @@ private struct TimelineReadingEdge: ViewModifier {
                         .accessibilityHidden(true)
                 }
             }
+    }
+}
+
+private struct RemoteRecordingExcerpt: View {
+    let hit: RecordingSearchMatch
+    let client: AgentClient
+    @State private var text: String?
+    @State private var failure: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let text { Text(text).textSelection(.enabled) }
+                else if let failure { Text(failure) }
+                else { ProgressView("读取原文") }
+            }.padding().navigationTitle("原文")
+            .toolbar { Button("完成") { dismiss() } }
+            .task {
+                do { text = try await client.readSearchMatch(hit) }
+                catch { if !Task.isCancelled { failure = String(localized: "暂时无法核对这段原文，请重新搜索。") } }
+            }
+        }
     }
 }

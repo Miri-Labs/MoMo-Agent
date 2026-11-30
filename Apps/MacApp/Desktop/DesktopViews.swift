@@ -15,8 +15,17 @@ struct DesktopRoot: View {
     @State private var sourcesResetToken: UInt64 = 0
     @State private var composerFocusToken: UInt64 = 0
     @State private var recordingCitation: RecordingCitation?
+    @State private var chatNoteID: String?
+    @State private var notebookTarget: String?
     @State private var previewingMemoryNote: ContextMemory?
     @Environment(\.openWindow) private var openWindow
+
+    private func openNote(_ note: ContextMemory) {
+        if model.selection == "chat" {
+            chatNoteID = note.id
+            chatDetailOpen = true
+        } else { previewingMemoryNote = note }
+    }
 
     private var activeDetailOpen: Bool {
         switch model.selection {
@@ -99,6 +108,7 @@ struct DesktopRoot: View {
                         case "memory":
                             DesktopMemory(
                                 model: model,
+                                notebookTarget: $notebookTarget,
                                 isActive: true,
                                 detailOpen: $memoryDetailOpen,
                                 inspectorWidth: $inspectorWidth
@@ -116,6 +126,8 @@ struct DesktopRoot: View {
                                 model: model,
                                 isActive: true,
                                 composerFocusToken: composerFocusToken,
+                                noteID: $chatNoteID,
+                                openNotebook: { id in notebookTarget = id; model.selection = "memory" },
                                 detailOpen: $chatDetailOpen,
                                 inspectorWidth: $inspectorWidth
                             )
@@ -136,12 +148,12 @@ struct DesktopRoot: View {
             guard url.scheme?.lowercased() == "momoagent" else { return .systemAction }
             if DreamMemoryLinkResolver.isMemoryURL(url) {
                 if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
-                    previewingMemoryNote = matched
+                    openNote(matched)
                 } else {
                     Task {
                         await model.loadContext()
                         if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
-                            previewingMemoryNote = matched
+                            openNote(matched)
                         } else {
                             model.selection = "memory"
                         }
@@ -160,7 +172,7 @@ struct DesktopRoot: View {
             MemoryNotePreviewSheet(
                 memory: note,
                 allMemories: model.vaultSnapshot.activeMemories,
-                onOpenFullNotebook: { model.selection = "memory" }
+                onOpenFullNotebook: { id in notebookTarget = id; model.selection = "memory" }
             )
         }
         .alert(
@@ -1015,6 +1027,8 @@ struct DesktopChat: View {
     @Bindable var model: DesktopModel
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
+    @Binding var noteID: String?
+    let openNotebook: (String) -> Void
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
     @State private var composeRevision = 0
@@ -1158,42 +1172,59 @@ struct DesktopChat: View {
             .background(MoMoPalette.pane)
 
             DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
-                VStack(spacing: 0) {
-                    let tasksSnap = AgentActiveTasksSnapshot(store: model.taskStore)
-                    HStack(spacing: 8) {
-                        Text("任务")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(MoMoPalette.ink)
-                        Spacer(minLength: 8)
-                        if tasksSnap.count > 0 {
-                            Text("\(tasksSnap.count) 项进行中")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MoMoPalette.muted)
+                if let noteID, let note = model.vaultSnapshot.byID[noteID] {
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Button("任务") { self.noteID = nil }
+                            Spacer()
+                            Button("打开完整笔记本") { openNotebook(note.id) }
+                            Button { detailOpen = false; self.noteID = nil } label: { Image(systemName: "xmark") }
+                                .accessibilityLabel("收起笔记")
+                        }.buttonStyle(.borderless).padding()
+                        ScrollView {
+                            ClientMemoryContent(memory: note, allMemories: model.vaultSnapshot.activeMemories,
+                                                onSelectLinkedMemory: { self.noteID = $0.id }, borderless: true)
+                                .padding(.horizontal)
                         }
-                        Button {
-                            withAnimation(reduced ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                                detailOpen = false
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        let tasksSnap = AgentActiveTasksSnapshot(store: model.taskStore)
+                        HStack(spacing: 8) {
+                            Text("任务")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.ink)
+                            Spacer(minLength: 8)
+                            if tasksSnap.count > 0 {
+                                Text("\(tasksSnap.count) 项进行中")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MoMoPalette.muted)
                             }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
+                            Button {
+                                withAnimation(reduced ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                                    detailOpen = false
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(MoMoPalette.muted)
+                                    .frame(width: 26, height: 26)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("收起任务栏")
+                            .accessibilityLabel("收起任务栏")
                         }
-                        .buttonStyle(.plain)
-                        .help("收起任务栏")
-                        .accessibilityLabel("收起任务栏")
-                    }
-                    .padding(.leading, 16)
-                    .padding(.trailing, 10)
-                    .frame(height: 44)
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                    }
+                        .padding(.leading, 16)
+                        .padding(.trailing, 10)
+                        .frame(height: 44)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
+                        }
 
-                    AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
         }

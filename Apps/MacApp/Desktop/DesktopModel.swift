@@ -125,7 +125,11 @@ final class DesktopModel {
     var dayStartHour = TranscriptReadingBoundary.defaultHour
     var lifePulseConfig = DesktopLifePulseConfig.default
     var proactiveSnapshot: DesktopProactiveSnapshot?
-    var taskStore: RemoteTaskStore?
+    var taskStore: RemoteTaskStore? {
+        didSet {
+            taskStore?.onRunSettled = { [weak self] in Task { await self?.loadContext(silent: true) } }
+        }
+    }
     var memories: [ContextMemory] = []
     var sources: [ContextSource] = []
     var vaultSnapshot: MemoryVaultSnapshot = .empty
@@ -140,6 +144,7 @@ final class DesktopModel {
     @ObservationIgnored private var contextRefreshRequested = false
     @ObservationIgnored private var contextRefreshNonSilent = false
     @ObservationIgnored private var lastContextRefreshAt = Date.distantPast
+    @ObservationIgnored private var notebookRevision: Int64?
     @ObservationIgnored private var lastMemoriesWatermark: String?
     @ObservationIgnored private var lastSourcesWatermark: String?
     @ObservationIgnored private var lastSourcesDayStartHour: Int?
@@ -1098,27 +1103,6 @@ final class DesktopModel {
         } catch { failure = error.localizedDescription }
     }
 
-    nonisolated private static func fetchAllMemories(client: AgentClient) async throws -> [ContextMemory] {
-        for attempt in 0..<4 {
-            var collected: [ContextMemory] = []
-            var cursor: String?
-            var revision: Int64?
-            do {
-                repeat {
-                    let page = try await client.memories(after: cursor, revision: revision, limit: 200)
-                    collected += page.items
-                    cursor = page.nextCursor
-                    revision = page.revision
-                } while cursor != nil
-                return collected
-            } catch AgentClientError.http(409, "revision_conflict", _, _) where attempt < 3 {
-                try await Task.sleep(for: .milliseconds(150))
-                continue
-            }
-        }
-        return []
-    }
-
     nonisolated private static func fetchAllSources(client: AgentClient) async throws -> [ContextSource] {
         var recordings: [ContextSource] = []
         var cursor: String?
@@ -1180,16 +1164,19 @@ final class DesktopModel {
                 let needMemories = !runSilent || memories.isEmpty || memWatermark == nil || memWatermark != lastMemoriesWatermark
                 let needSources = !runSilent || sources.isEmpty || srcWatermark == nil || srcWatermark != lastSourcesWatermark || lastSourcesDayStartHour != currentStartHour
 
-                let fetchedMemories: [ContextMemory]?
+                let cachedNotes = memories
+                let cachedRevision = notebookRevision
+                let workspace = connection.workspaceID
+                let fetchedMemories: (items: [ContextMemory]?, revision: Int64)?
                 let fetchedSources: [ContextSource]?
                 if needMemories && needSources {
-                    async let memoriesTask = Self.fetchAllMemories(client: client)
+                    async let memoriesTask = client.notebookChanges(workspace: workspace, cached: cachedNotes, since: cachedRevision, pageSize: 200)
                     async let sourcesTask = Self.fetchAllSources(client: client)
                     let (m, s) = try await (memoriesTask, sourcesTask)
                     fetchedMemories = m
                     fetchedSources = s
                 } else if needMemories {
-                    fetchedMemories = try await Self.fetchAllMemories(client: client)
+                    fetchedMemories = try await client.notebookChanges(workspace: workspace, cached: cachedNotes, since: cachedRevision, pageSize: 200)
                     fetchedSources = nil
                 } else if needSources {
                     fetchedMemories = nil
@@ -1199,8 +1186,11 @@ final class DesktopModel {
                     fetchedSources = nil
                 }
 
-                if let collected = fetchedMemories {
+                if let fetchedMemories {
+                    notebookRevision = fetchedMemories.revision
                     lastMemoriesWatermark = memWatermark
+                }
+                if let collected = fetchedMemories?.items {
                     let prevMemories = memories
                     let builtVault: MemoryVaultSnapshot? = await Task.detached(priority: .userInitiated) {
                         guard prevMemories != collected else { return nil }
@@ -1284,6 +1274,10 @@ final class DesktopModel {
             throw DesktopError.message(String(localized: "Mac 尚未连接。"))
         }
         return try dataClient(for: connection, url: url)
+    }
+
+    func searchRecordings(_ query: String) async throws -> [RecordingSearchMatch] {
+        try await requireDataClient().searchRecordings(query)
     }
 
     func sourceAudioChunks(sourceID: String) async throws -> [SourceAudioChunkItem] {
@@ -1389,7 +1383,7 @@ final class DesktopModel {
         } else if status?.agentOnline != true {
             advanceSetup(.model)
         } else {
-            advanceSetup(hasDesktopPermissions ? .connectors : .permissions)
+            advanceSetup(.ready)
         }
     }
     func prepareAndContinue() async { await prepare(); if isPrepared && failure == nil { advanceSetup(.model) } }
@@ -1399,7 +1393,7 @@ final class DesktopModel {
         busy = String(localized: "正在等待 MoMo 就绪…"); defer { busy = nil }
         for _ in 0..<60 {
             await refresh()
-            if status?.agentOnline == true { advanceSetup(hasDesktopPermissions ? .connectors : .permissions); return }
+            if status?.agentOnline == true { advanceSetup(.ready); return }
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
         failure = String(localized: "MoMo 尚未就绪，请检查模型配置后重试。")

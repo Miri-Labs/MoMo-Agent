@@ -99,7 +99,7 @@ struct DesktopCompanionCard: View {
                     CompanionFooterButton(title: "设置…", icon: "gearshape", action: openSettings)
                         .accessibilityIdentifier("companion.settings")
                     Spacer()
-                    CompanionFooterButton(title: "退出", icon: "power", action: quit)
+                    CompanionFooterButton(title: "停止服务并退出", icon: "power", action: quit)
                         .accessibilityIdentifier("companion.quit")
                 }
             }

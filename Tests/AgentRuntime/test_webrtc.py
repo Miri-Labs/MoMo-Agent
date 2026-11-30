@@ -24,6 +24,12 @@ from rtc_transport import Peer, permitted_route, validate_ice
 
 
 class RouteTests(unittest.TestCase):
+    def test_recording_search_uses_the_authenticated_context_route(self):
+        self.assertEqual(("/v1/recordings/search", True, False),
+                         permitted_route("POST", "/context/v1/recordings/search"))
+        self.assertIsNone(permitted_route("GET", "/context/v1/recordings/search"))
+        self.assertIsNone(permitted_route("POST", "/v1/recordings/search"))
+
     def test_recording_summary_uses_authenticated_context_transport_only(self):
         self.assertEqual(('/v1/summaries', True, False), permitted_route('POST', '/context/v1/summaries'))
         self.assertEqual(('/v1/summaries?id=example', True, False), permitted_route('GET', '/context/v1/summaries?id=example'))

@@ -5,6 +5,17 @@ import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentConnection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.asCoroutineDispatcher
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -67,6 +78,44 @@ class ConversationStoreAttachmentTest {
         (1..4).forEach { store.addAttachment(document("d$it")) }
         assertFalse(store.setRecordingAttachment(recording("blocked")))
         assertTrue(store.state.value.attachments.none { it.recording != null })
+    }
+
+    @Test
+    fun restoresTheOriginalOperationAndAttachmentAfterRestart() = runBlocking {
+        val original = OutgoingMessage("op-restart", "follow up", listOf(recording("reference")))
+        val pending = ConcurrentHashMap(mapOf(original.operationID to Json.encodeToString(original)))
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                "/momo/v1/conversation/messages" -> MockResponse().setBody("""{"run_id":"accepted","status":"queued"}""")
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+                pendingSends = { pending.values.toList() },
+                checkpointSend = { id, value -> if (value == null) pending.remove(id) else pending[id] = value },
+            )
+            store.start()
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.runID == "accepted" } }
+            assertTrue(pending.isEmpty())
+            var request = server.takeRequest()
+            while (request.path != "/momo/v1/conversation/messages") request = server.takeRequest()
+            assertEquals(original.operationID, request.getHeader("Idempotency-Key"))
+            val body = request.body.readUtf8()
+            assertTrue(body.contains("follow up"))
+            assertTrue(body.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
     }
 
     @Test

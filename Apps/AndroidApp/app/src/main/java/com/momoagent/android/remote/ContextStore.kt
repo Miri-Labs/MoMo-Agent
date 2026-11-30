@@ -340,15 +340,19 @@ class ContextStore(
         val sources = _state.value.sources
         searchJob = scope.launch {
             try {
-                val semaphore = Semaphore(4)
-                val hits = coroutineScope {
-                    sources.map { source ->
-                        async(Dispatchers.IO) {
-                            semaphore.withPermit {
-                                findHits(source, normalized, generation)
-                            }
-                        }
-                    }.awaitAll().flatten()
+                val hits = try {
+                    val matches = withContext(Dispatchers.IO) { api.searchRecordings(connection, credential, normalized) }
+                    val byID = sources.associateBy { it.id }
+                    matches.map { match ->
+                        val source = byID[match.sourceID]?.takeIf { it.revision == match.sourceRevision }
+                            ?: ContextSource(id = match.sourceID, revision = match.sourceRevision, recordedAt = match.recordedAt)
+                        val window = ContextWindow(id = match.spanID, sourceID = source.id, sourceRevision = source.revision,
+                            recordedAt = match.recordedAt, offset = match.offset, end = match.end)
+                        TranscriptSearchHit(source, window, listOfNotNull(match.speaker, match.text).joinToString(" · "))
+                    }
+                } catch (error: com.momoagent.android.data.AgentHttpException) {
+                    if (error.status != 404) throw error
+                    legacySearch(sources, normalized, generation)
                 }
                 if (generation != searchGeneration) return@launch
                 _state.update { it.copy(searchHits = hits, searchLoading = false, searchFailure = null) }
@@ -359,6 +363,15 @@ class ContextStore(
                     _state.update { it.copy(searchLoading = false, searchFailure = error.message) }
                 }
             }
+        }
+    }
+
+    private suspend fun legacySearch(sources: List<ContextSource>, normalized: String, generation: Int): List<TranscriptSearchHit> {
+        val semaphore = Semaphore(4)
+        return coroutineScope {
+            sources.map { source ->
+                async(Dispatchers.IO) { semaphore.withPermit { findHits(source, normalized, generation) } }
+            }.awaitAll().flatten()
         }
     }
 
