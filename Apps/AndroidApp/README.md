@@ -98,9 +98,11 @@ gradle :app:testDebugUnitTest
 gradle :app:lintDebug
 ```
 
-Current results: `assembleDebug` produces `app-debug.apk` (`com.momoagent.android`,
-version 0.6.0, versionCode 8, minSdk 26, targetSdk 35); 57/57 JVM tests pass;
-lint reports 0 errors and 30 warnings. A Xiaomi 25098PN5AC (Android 17) run
+Version 0.6.1 (versionCode 9) builds with SDK 35 and passes all 59 JVM tests.
+
+In the previous 0.6.0 verification, `assembleDebug` produced `app-debug.apk` (`com.momoagent.android`,
+version 0.6.0, versionCode 8, minSdk 26, targetSdk 35); 57/57 JVM tests passed;
+lint reported 0 errors and 30 warnings. A Xiaomi 25098PN5AC (Android 17) run
 against a paired Mac verified the header size, capture badge/dialog, bottom
 navigation, light/dark appearance and avatar greeting. Welcome playback, chat
 link dialogs and task details still need targeted checks.
