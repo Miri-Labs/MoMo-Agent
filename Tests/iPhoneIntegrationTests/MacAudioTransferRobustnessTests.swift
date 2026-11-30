@@ -195,6 +195,36 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         }
     }
 
+    // Run with Tests/Support/run-audio-receipt-e2e.py against the Mac access and context services.
+    func testLostReceiptOverRealMacConnection() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let endpoint = env["MOMO_RECEIPT_E2E_URL"], let key = env["MOMO_RECEIPT_E2E_KEY"] else {
+            throw XCTSkip("Requires the Mac receipt fault fixture")
+        }
+        let client = try AgentClient(baseURL: try XCTUnwrap(URL(string: endpoint)),
+                                     credential: key, assistantID: UUID())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        do {
+            let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+            _ = try await stagePCMChunk(in: archive, root: root, sessionID: UUID(), seconds: 2, wallClock: Date())
+            let probe = MacSpeechStatusProbe(client: client)
+            let uploader = AudioUploadCoordinator(archive: archive, deviceID: device, speechStatusProvider: { probe })
+            await uploader.drainUploadQueue()
+            XCTAssertEqual(uploader.failedCount, 1, "The first reply was lost after the Mac committed the file")
+            XCTAssertEqual(uploader.uploadedCount, 0)
+        }
+        let reopened = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        try await reopened.resetTransientMacAudioUploadBackoff()
+        let probe = MacSpeechStatusProbe(client: client)
+        let uploader = AudioUploadCoordinator(archive: reopened, deviceID: device, speechStatusProvider: { probe })
+        await uploader.drainUploadQueue()
+        let counts = try await reopened.macAudioUploadCounts()
+        XCTAssertEqual(counts.uploaded, 1)
+        XCTAssertEqual(counts.failed, 0)
+    }
+
     func testStatusResponsePreservesScheduledUploadRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }

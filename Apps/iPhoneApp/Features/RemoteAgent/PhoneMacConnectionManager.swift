@@ -33,6 +33,8 @@ final class PhoneMacConnectionManager {
     @ObservationIgnored private var confirmations: UInt64 = 0
     @ObservationIgnored private var attempt: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var serverRetryAt: ContinuousClock.Instant?
+    @ObservationIgnored private var pathRevision: UInt64 = 0
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var needsRestoreNotification = true
     @ObservationIgnored private var pathSignature: String?
@@ -78,11 +80,12 @@ final class PhoneMacConnectionManager {
         monitor = nil
         pathSignature = nil
         pathSatisfied = nil
-        reset(authenticationRequired: state == .authenticationRequired)
+        reset(authenticationRequired: state == .authenticationRequired, preserveServerRetry: true)
     }
 
-    func reset(authenticationRequired: Bool = false, clearHistory: Bool = false) {
+    func reset(authenticationRequired: Bool = false, clearHistory: Bool = false, preserveServerRetry: Bool = false) {
         generation = UUID()
+        if !preserveServerRetry { serverRetryAt = nil }
         attempt?.cancel()
         attempt = nil
         cancelTimer()
@@ -98,6 +101,10 @@ final class PhoneMacConnectionManager {
         pathSignature = signature
         pathSatisfied = satisfied
         guard previous != signature else { return }
+        if previous != nil || !satisfied {
+            pathRevision &+= 1
+            lastProof = nil
+        }
         if !satisfied {
             cancelTimer()
             if canProbe(false), state != .authenticationRequired {
@@ -127,11 +134,16 @@ final class PhoneMacConnectionManager {
         guard state != .authenticationRequired || trigger == .manual else { return nil }
         if trigger == .requestFailure, state == .retrying { return nil }
         guard pathSatisfied != false || trigger == .manual else { return nil }
+        if let serverRetryAt, serverRetryAt > .now {
+            state = pathSatisfied == false ? .waitingForNetwork : .retrying
+            if pathSatisfied != false { schedule(at: serverRetryAt, generation: generation) }
+            return nil
+        }
         cancelTimer()
         if trigger == .manual { failures = 0 }
         let generation = self.generation
         let seen = confirmations
-        let path = pathSignature
+        let revision = pathRevision
         attemptID = UUID()
         state = .checking
         let task = Task { [weak self] in
@@ -140,10 +152,12 @@ final class PhoneMacConnectionManager {
                 try await self.probe(trigger)
                 try Task.checkCancellation()
                 guard self.generation == generation else { return }
+                guard self.acceptsReply(from: revision) else { return }
                 self.confirmed()
                 self.attempt = nil
             } catch {
                 guard self.generation == generation, !Task.isCancelled else { return }
+                guard self.acceptsReply(from: revision) else { return }
                 self.attempt = nil
                 if AgentTransportFailure.isTransient(error), self.confirmations != seen { return }
                 if AgentTransportFailure.isCancelled(error) {
@@ -157,22 +171,33 @@ final class PhoneMacConnectionManager {
                 }
                 let transient = AgentTransportFailure.isTransient(error)
                 self.needsRestoreNotification = true
-                self.state = transient ? (self.pathSatisfied == false ? .waitingForNetwork : .retrying) : .unavailable
+                self.state = transient ? .retrying : .unavailable
                 self.onFailure(error)
                 guard self.generation == generation, transient, self.active, self.canProbe(false) else { return }
-                if self.pathSatisfied == true, self.pathSignature != path {
-                    self.request(.networkPath)
-                } else {
-                    self.scheduleRetry(error, generation: generation)
-                }
+                self.scheduleRetry(error, generation: generation)
             }
         }
         attempt = task
         return task
     }
 
+    private func acceptsReply(from revision: UInt64) -> Bool {
+        guard pathSatisfied != false else {
+            attempt = nil
+            if state != .authenticationRequired { state = .waitingForNetwork }
+            return false
+        }
+        guard revision == pathRevision else {
+            attempt = nil
+            if lastProof == nil { request(.networkPath) }
+            return false
+        }
+        return true
+    }
+
     func confirmed() {
-        guard active || attempt != nil, canProbe(false), state != .authenticationRequired else { return }
+        guard active || attempt != nil, pathSatisfied != false, canProbe(false), state != .authenticationRequired else { return }
+        serverRetryAt = nil
         confirmations &+= 1
         cancelTimer()
         failures = 0
@@ -192,10 +217,16 @@ final class PhoneMacConnectionManager {
         failures += 1
         var delay = Double.random(in: ceiling * 0.8...ceiling)
         if case AgentClientError.http(_, _, _, let retryAfter) = error, let retryAfter {
+            serverRetryAt = .now.advanced(by: .seconds(retryAfter))
             delay = max(delay, retryAfter)
         }
+        schedule(at: .now.advanced(by: .seconds(delay)), generation: generation)
+    }
+
+    private func schedule(at deadline: ContinuousClock.Instant, generation: UUID) {
+        guard timer == nil else { return }
         timer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard let self, self.generation == generation else { return }
             self.timer = nil
             self.request(.retry)

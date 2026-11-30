@@ -180,8 +180,7 @@ def run_e2e() -> None:
         # Start native Swift CoreML speech server
         speech_proc = subprocess.Popen(
             [str(cli_bin), "serve", "--port", str(speech_port), "--token", api_key],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
         )
         ctx_service = ContextService(data_dir, connection)
         ctx_service.start()
@@ -342,9 +341,10 @@ def run_e2e() -> None:
             print("[PASS] Audio chunk binary upload + SHA-256 idempotent deduplication")
 
             # 5. Wait for Mac single-pass background transcription worker (Silero -> MOSS -> ReDimNet2+)
-            deadline = time.time() + 60.0
+            # The speech bridge allows 300 seconds for cold model inference.
+            deadline = time.monotonic() + 330.0
             chunk_state = None
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 code, _, raw = http_req(
                     f"{data_url}/v1/audio/chunks/batch-status",
                     api_key,

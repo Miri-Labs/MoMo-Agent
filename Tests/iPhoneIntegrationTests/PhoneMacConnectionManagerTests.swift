@@ -86,6 +86,81 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         manager.background()
     }
 
+    func testReplyFromDisconnectedPathCannotReleaseUploads() async throws {
+        var reply: CheckedContinuation<Void, Never>?
+        let started = expectation(description: "Wi-Fi request in flight")
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        var restorations = 0
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { trigger in
+            starts.append(trigger)
+            if trigger == .foreground {
+                await withCheckedContinuation { reply = $0; started.fulfill() }
+            }
+        }, onFailure: { _ in XCTFail("Unexpected failure") }, onRestored: { restorations += 1 })
+        defer { manager.background() }
+        manager.pathChanged(signature: "wifi", satisfied: true)
+        manager.foreground(monitor: nil)
+        let old = try XCTUnwrap(manager.request(.manual))
+        await fulfillment(of: [started], timeout: 2)
+        manager.pathChanged(signature: "offline", satisfied: false)
+        reply?.resume()
+        await old.value
+        XCTAssertEqual(manager.state, .waitingForNetwork)
+        XCTAssertFalse(manager.permitsTransfers)
+        XCTAssertEqual(restorations, 0)
+        manager.pathChanged(signature: "cellular", satisfied: true)
+        let fresh = try XCTUnwrap(manager.request(.networkPath))
+        await fresh.value
+        XCTAssertEqual(starts, [.foreground, .networkPath])
+        XCTAssertEqual(restorations, 1)
+        XCTAssertEqual(manager.state, .ready)
+    }
+
+    func testStaleUnauthorizedResponseRechecksCurrentPathWithoutExpiringPairing() async throws {
+        let started = expectation(description: "first path probe")
+        let restored = expectation(description: "second path authenticated")
+        var reply: CheckedContinuation<Void, Error>?
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { trigger in
+            starts.append(trigger)
+            if trigger == .foreground {
+                try await withCheckedThrowingContinuation { reply = $0; started.fulfill() }
+            }
+        }, onFailure: { _ in XCTFail("An obsolete response must not invalidate this pairing") },
+           onRestored: { restored.fulfill() })
+        defer { manager.background() }
+        manager.foreground(monitor: nil)
+        await fulfillment(of: [started], timeout: 2)
+        manager.pathChanged(signature: "wifi", satisfied: true)
+        manager.pathChanged(signature: "cellular", satisfied: true)
+        reply?.resume(throwing: AgentClientError.http(status: 401, code: nil, message: nil))
+        await fulfillment(of: [restored], timeout: 2)
+        XCTAssertEqual(starts, [.foreground, .networkPath])
+        XCTAssertEqual(manager.state, .ready)
+    }
+
+    func testServerRetryAfterSurvivesNetworkAndForegroundChanges() async throws {
+        let restored = expectation(description: "retry after server deadline")
+        var starts: [ContinuousClock.Instant] = []
+        let manager = PhoneMacConnectionManager(canProbe: { _ in true }, probe: { _ in
+            starts.append(.now)
+            if starts.count == 1 {
+                throw AgentClientError.http(status: 503, code: nil, message: nil, retryAfter: 2)
+            }
+        }, onFailure: { _ in }, onRestored: { restored.fulfill() })
+        defer { manager.background() }
+        manager.foreground(monitor: nil)
+        let first = try XCTUnwrap(manager.request(.requestFailure))
+        await first.value
+        manager.pathChanged(signature: "offline", satisfied: false)
+        manager.pathChanged(signature: "cellular", satisfied: true)
+        manager.background()
+        manager.foreground(monitor: nil)
+        await fulfillment(of: [restored], timeout: 5)
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertGreaterThanOrEqual(starts[0].duration(to: try XCTUnwrap(starts.last)), .seconds(2))
+    }
+
     func testBackgroundDiscardsReplyFromPreviousGeneration() async throws {
         var reply: CheckedContinuation<Void, Never>?
         let started = expectation(description: "old connection started")
