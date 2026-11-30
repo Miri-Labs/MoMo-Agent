@@ -242,4 +242,88 @@ struct MacAudioUploadStoreTests {
         #expect(localPart.audioAvailable == true)
         #expect(localPart.remoteMacAvailable == false)
     }
+
+    @Test func syncedSameDisplayNameDistinguishesOwnerFromNamesake() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let baseAnchor = Date(timeIntervalSince1970: 1_796_000_000)
+
+        let chunkID = UUID()
+        let env = try fixture.envelope(
+            chunkID: chunkID,
+            startFrame: 0,
+            frameCount: 16_000 * 10,
+            sequence: 0,
+            sealedAt: baseAnchor.addingTimeInterval(10)
+        )
+        _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        try await store.markMacAudioChunkUploaded(
+            chunkID: chunkID,
+            remoteSHA256: env.manifest.audioSHA256,
+            remoteSourceID: "lib/sess"
+        )
+
+        let ownerSpanID = UUID()
+        let namesakeSpanID = UUID()
+        let anonSpanID = UUID()
+        try await store.cacheMacRemoteTranscript(
+            sessionID: fixture.sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(
+                    id: ownerSpanID,
+                    text: "这份排期我今天下午来改",
+                    recordedAt: baseAnchor.addingTimeInterval(0.2),
+                    endAt: baseAnchor.addingTimeInterval(1.2),
+                    speaker: "陈明",
+                    isOwner: true,
+                    timezoneOffset: 28_800
+                ),
+                MacRemoteTranscriptSpanInput(
+                    id: namesakeSpanID,
+                    text: "那测试环境我这边同步跟进",
+                    recordedAt: baseAnchor.addingTimeInterval(1.4),
+                    endAt: baseAnchor.addingTimeInterval(2.6),
+                    speaker: "陈明",
+                    isOwner: false,
+                    timezoneOffset: 28_800
+                ),
+                MacRemoteTranscriptSpanInput(
+                    id: anonSpanID,
+                    text: "收到，明早对一下结果。",
+                    recordedAt: baseAnchor.addingTimeInterval(3.0),
+                    endAt: baseAnchor.addingTimeInterval(4.2),
+                    speaker: "说话人 1",
+                    isOwner: false,
+                    timezoneOffset: 28_800,
+                    clusterKey: "w0:SPEAKER_02"
+                )
+            ],
+            macGeneration: 1,
+            macVersion: 3
+        )
+
+        let snapshot = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        let spans = snapshot.document.spans
+        #expect(spans.count == 3)
+
+        #expect(spans[0].speaker == "陈明")
+        #expect(spans[0].attribution?.isUser == true)
+        #expect(spans[0].attribution?.personID != nil)
+
+        #expect(spans[1].speaker == "陈明")
+        #expect(spans[1].attribution?.isUser == false)
+        #expect(spans[1].attribution?.personID != nil)
+        #expect(spans[1].attribution?.personID != spans[0].attribution?.personID)
+        #expect(spans[1].startsNewSpeakerTurn == true)
+
+        #expect(spans[2].speaker == "说话人 1")
+        #expect(spans[2].attribution?.isUser == false)
+        #expect(spans[2].attribution?.personID == nil)
+
+        let turns = snapshot.document.readingTurns(locations: snapshot.locations)
+        #expect(turns.count == 3, "Owner and non-owner sharing the same display name must not merge into one turn")
+        #expect(turns[0].attribution?.isUser == true)
+        #expect(turns[1].attribution?.isUser == false)
+    }
 }

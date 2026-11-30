@@ -349,4 +349,51 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(fallback['changed'])
         self.assertEqual('我', self.store.read_source(source_id)['spans'][0]['speaker'])
 
+    def test_owner_speaker_proposal_approval_preserves_custom_owner_name_for_phone_sync(self):
+        import speaker_proposals
+        from voiceprint_store import VoiceprintStore
+
+        span_id = str(uuid.uuid4())
+        payload = dict(
+            self.payload,
+            version=2,
+            spans=[dict(id=span_id, speaker='说话人 1', text='[说话人 1] 下周三我去客户现场演示。', recorded_at=1010)],
+        )
+        payload['text_sha256'] = digest(payload['spans'][0]['text'])
+        receipt = self.store.sync_source(payload)
+        source_id = receipt['source_id']
+
+        vp = VoiceprintStore(self.store)
+        vp.create_or_update_profile(name='陈明', is_owner=True)
+
+        proposed = self.store.relabel_speakers(
+            source_id,
+            '我',
+            is_owner=True,
+            span_ids=[span_id],
+            scope='selection',
+            reason='用户明确说明下周三由自己去现场演示',
+            importance='task',
+            benefit='确认演示负责人归属',
+        )
+        self.assertEqual('pending', proposed['state'])
+        question = speaker_proposals.next_question(self.store, now=2000)
+        self.assertIsNotNone(question)
+        self.assertIn('「陈明」', question['message'])
+
+        self.store.db.execute('UPDATE speaker_proposals SET delivered=2000 WHERE id=?', (proposed['proposal_id'],))
+        decided = speaker_proposals.decide(self.store, proposed['proposal_id'], True, 'op-approve-owner')
+        self.assertEqual('applied', decided['state'])
+        self.assertEqual('陈明', decided['new_speaker'])
+        self.assertTrue(decided['is_owner'])
+
+        read_back = self.store.read_source(source_id)
+        self.assertEqual('陈明', read_back['spans'][0]['speaker'])
+        self.assertTrue(read_back['spans'][0]['is_owner'])
+
+        queued = self.store.pending_speaker_relabels()
+        self.assertEqual(1, len(queued))
+        self.assertEqual('陈明', queued[0]['new_speaker'])
+        self.assertTrue(queued[0]['is_owner'])
+
 if __name__=='__main__': unittest.main()

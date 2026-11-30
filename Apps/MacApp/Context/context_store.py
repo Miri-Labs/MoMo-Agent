@@ -906,6 +906,14 @@ class ContextStore:
                      span_ids=json.loads(r["span_ids"]), recorded_from=r["recorded_from"])
                 for r in self.db.execute("SELECT * FROM speaker_exclusions WHERE applied_on_phone=0 ORDER BY rowid LIMIT 32")]
 
+    def configured_owner_name(self) -> str | None:
+        try:
+            row = self.db.execute("SELECT name FROM voice_profiles WHERE is_owner=1 LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        name = str(row["name"] or "").strip() if row else ""
+        return name or None
+
     def relabel_speakers(self, source_id, target_speaker, **kwargs):
         """Agent requests always propose; only a direct chat decision can apply them."""
         from speaker_proposals import propose
@@ -985,7 +993,10 @@ class ContextStore:
                 ).rowcount
             if updated:
                 # Mac-authoritative transcripts do not need a phone-side mutation round-trip.
-                if enqueue_phone_sync and not payload.get("transcribed_on_mac"):
+                if payload.get("transcribed_on_mac"):
+                    if enqueue_phone_sync:
+                        self.refresh_mac_source_speakers([source_id])
+                elif enqueue_phone_sync:
                     relabel_id = str(uuid.uuid4())
                     self.db.execute(
                         """INSERT INTO speaker_relabel_queue(

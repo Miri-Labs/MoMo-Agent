@@ -2,6 +2,47 @@ import AVFoundation
 import SwiftUI
 import MoMoAgentClient
 
+struct OwnerVoiceprintNameDraft: Equatable, Sendable {
+    private(set) var text: String = ""
+    private(set) var editedByUser = false
+
+    var trimmed: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    init(initialOwnerName: String? = nil) {
+        if let initialOwnerName {
+            applyPrefill(initialOwnerName)
+        }
+    }
+
+    mutating func updateByUser(_ newValue: String) {
+        guard text != newValue else { return }
+        text = newValue
+        editedByUser = true
+    }
+
+    mutating func applyPrefill(_ existingName: String) {
+        guard !editedByUser else { return }
+        let clean = existingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != "我" else { return }
+        text = clean
+    }
+
+    func resolvedProfileName(existingName: String?) -> String {
+        if !trimmed.isEmpty {
+            return String(trimmed.prefix(80))
+        }
+        if editedByUser {
+            return "我"
+        }
+        if let existing = existingName?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            return existing
+        }
+        return "我"
+    }
+}
+
 /// Minimal AI-native voice onboarding: one sentence, one pulsing mic orb, zero clutter.
 struct VoiceprintOnboardingView: View {
     let remoteAgent: PhoneRemoteAgent
@@ -14,12 +55,28 @@ struct VoiceprintOnboardingView: View {
     @State private var level: Float = 0
     @State private var uploading = false
     @State private var completedSamples = 0
-    @State private var ownerName = ""
+    @State private var nameDraft: OwnerVoiceprintNameDraft
+    @State private var updatedOwnerProfile: VoiceprintProfile?
     @State private var error: String?
     @State private var recorder: AVAudioRecorder?
     @State private var recordingURL: URL?
     @State private var meterTask: Task<Void, Never>?
     @FocusState private var nameFocused: Bool
+
+    init(
+        remoteAgent: PhoneRemoteAgent,
+        targetProfile: VoiceprintProfile? = nil,
+        onFinish: @escaping () -> Void,
+        onSkip: (() -> Void)? = nil
+    ) {
+        self.remoteAgent = remoteAgent
+        self.targetProfile = targetProfile
+        self.onFinish = onFinish
+        self.onSkip = onSkip
+        // One-time seed when opened for an explicit owner profile.
+        let seedName = (targetProfile?.isOwner == true) ? targetProfile?.name : nil
+        _nameDraft = State(initialValue: OwnerVoiceprintNameDraft(initialOwnerName: seedName))
+    }
 
     private var isForOtherPerson: Bool {
         if let targetProfile, !targetProfile.isOwner { return true }
@@ -27,7 +84,14 @@ struct VoiceprintOnboardingView: View {
     }
 
     private var trimmedOwnerName: String {
-        ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        nameDraft.trimmed
+    }
+
+    private var ownerNameBinding: Binding<String> {
+        Binding(
+            get: { nameDraft.text },
+            set: { nameDraft.updateByUser($0) }
+        )
     }
 
     private var headingText: String {
@@ -71,7 +135,7 @@ struct VoiceprintOnboardingView: View {
                         Image(systemName: "person.crop.circle")
                             .foregroundStyle(MoMoPalette.muted)
                             .accessibilityHidden(true)
-                        TextField("你的名字（可选，留空显示「我」）", text: $ownerName)
+                        TextField("你的名字（可选，留空显示「我」）", text: ownerNameBinding)
                             .textContentType(.name)
                             .focused($nameFocused)
                             .submitLabel(.done)
@@ -180,15 +244,10 @@ struct VoiceprintOnboardingView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .phonePageSurface()
         .task {
-            guard !isForOtherPerson else { return }
-            if let explicit = targetProfile, explicit.isOwner, explicit.name != "我" {
-                ownerName = explicit.name
-                return
-            }
+            guard !isForOtherPerson, targetProfile == nil else { return }
             if let client = remoteAgent.speechDataClient,
-               let existingOwner = (try? await client.voiceprintProfiles())?.first(where: \.isOwner),
-               existingOwner.name != "我" {
-                ownerName = existingOwner.name
+               let existingOwner = (try? await client.voiceprintProfiles())?.first(where: \.isOwner) {
+                nameDraft.applyPrefill(existingOwner.name)
             }
         }
         .onDisappear { stopRecorderCleanup() }
@@ -268,41 +327,54 @@ struct VoiceprintOnboardingView: View {
         uploading = true; error = nil
         defer { uploading = false }
         do {
-            let desiredOwnerName = trimmedOwnerName.isEmpty ? nil : String(trimmedOwnerName.prefix(80))
+            let currentExplicit = updatedOwnerProfile ?? targetProfile
             let target: VoiceprintProfile
-            if let explicit = targetProfile {
-                if explicit.isOwner, let desiredOwnerName, desiredOwnerName != explicit.name {
-                    target = try await client.updateVoiceprintProfile(
-                        id: explicit.id,
-                        name: desiredOwnerName,
-                        isOwner: true,
-                        aliases: explicit.aliases,
-                        memoryFile: explicit.memoryFile,
-                        notes: explicit.notes
-                    )
+            if let explicit = currentExplicit {
+                if explicit.isOwner {
+                    let desiredName = nameDraft.resolvedProfileName(existingName: explicit.name)
+                    if desiredName != explicit.name {
+                        let updated = try await client.updateVoiceprintProfile(
+                            id: explicit.id,
+                            name: desiredName,
+                            isOwner: true,
+                            aliases: explicit.aliases,
+                            memoryFile: explicit.memoryFile,
+                            notes: explicit.notes
+                        )
+                        updatedOwnerProfile = updated
+                        target = updated
+                    } else {
+                        target = explicit
+                    }
                 } else {
                     target = explicit
                 }
             } else {
                 let existing = try await client.voiceprintProfiles()
                 if let found = existing.first(where: \.isOwner) {
-                    if let desiredOwnerName, desiredOwnerName != found.name {
-                        target = try await client.updateVoiceprintProfile(
+                    let desiredName = nameDraft.resolvedProfileName(existingName: found.name)
+                    if desiredName != found.name {
+                        let updated = try await client.updateVoiceprintProfile(
                             id: found.id,
-                            name: desiredOwnerName,
+                            name: desiredName,
                             isOwner: true,
                             aliases: found.aliases,
                             memoryFile: found.memoryFile,
                             notes: found.notes
                         )
+                        updatedOwnerProfile = updated
+                        target = updated
                     } else {
+                        updatedOwnerProfile = found
                         target = found
                     }
                 } else {
-                    target = try await client.createVoiceprintProfile(
-                        name: desiredOwnerName ?? "我",
+                    let created = try await client.createVoiceprintProfile(
+                        name: nameDraft.resolvedProfileName(existingName: nil),
                         isOwner: true
                     )
+                    updatedOwnerProfile = created
+                    target = created
                 }
             }
             let res = try await client.enrollVoiceprintSample(

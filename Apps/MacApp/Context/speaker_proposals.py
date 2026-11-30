@@ -47,8 +47,15 @@ def _snapshot(store, source_id):
 def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=None,
             span_ids=None, scope="selection", reason="", importance="incidental", benefit="",
             supporting_source_ids=None):
-    target = "我" if is_owner else str(target_speaker or "").strip()
-    if (type(is_owner) is not bool or not target or len(target) > 80 or target == "身份待确认"
+    if type(is_owner) is not bool:
+        raise ValueError("A specific speaker name and boolean is_owner are required")
+    raw_target = str(target_speaker or "").strip()
+    if is_owner:
+        configured_owner = store.configured_owner_name()
+        target = raw_target if (raw_target and raw_target != "我") else (configured_owner or "我")
+    else:
+        target = raw_target
+    if (not target or len(target) > 80 or target == "身份待确认"
             or any(c in target for c in "\r\n[]") or target == "我" and not is_owner):
         raise ValueError("A specific speaker name and boolean is_owner are required")
     if scope not in ("selection", "cluster") or not isinstance(reason, str) or not reason.strip() or len(reason) > 400:
@@ -174,7 +181,12 @@ def decide(store, proposal_id, approve, operation_id):
         elif not approve:
             result = {"success": True, "changed": False, "state": "rejected", "message": "已保留原标注，不会重复询问这条建议。"}
         else:
-            result = store._relabel_speakers(**json.loads(row["payload"])["args"])
+            call_args = dict(json.loads(row["payload"])["args"])
+            if call_args.get("is_owner"):
+                configured_owner = store.configured_owner_name()
+                if configured_owner and (not call_args.get("target_speaker") or call_args.get("target_speaker") == "我"):
+                    call_args["target_speaker"] = configured_owner
+            result = store._relabel_speakers(**call_args)
             result["state"] = "applied" if result.get("success") else "obsolete"
             result["message"] = (f"已标注 {result.get('updated_span_count', 0)} 段发言；手机同步待确认。" if result.get("success") else "未能应用标注，请重新核对录音。")
         store.db.execute("UPDATE speaker_proposals SET state=?,result=?,decision_operation=? WHERE id=?",

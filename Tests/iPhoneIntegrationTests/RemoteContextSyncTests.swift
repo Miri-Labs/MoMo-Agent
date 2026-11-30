@@ -457,6 +457,47 @@ final class RemoteContextSyncTests: XCTestCase {
         let sourcePrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
         XCTAssertEqual(MemoryResponse.state.syncedSourceIDs, [sourcePrefix + transcribedSession.uuidString.lowercased()])
     }
+
+    func testQueuedOwnerSpeakerCorrectionPreservesCustomOwnerNameOnPhoneApply() async throws {
+        let (sync, root, archive, _) = try fixture()
+        let window = try await summaryWindow(archive: archive, root: root)
+        let ref = window.paragraphs[0].source
+
+        // Seed default "我" owner profile first to verify queued custom owner name upgrades it cleanly too.
+        try await archive.correctSpeakers([ref], feedback: .owner, scope: .selection, deferGlobalRematch: true)
+        try await archive.projectPendingDocuments(includeUnchanged: false)
+        let initialProfiles = try await archive.speakerProfiles()
+        XCTAssertEqual(initialProfiles.first(where: \.isUser)?.name, String(localized: "我"))
+
+        // Clear back to unattributed, then apply queued approved proposal from Mac carrying custom owner name "陈明".
+        let latestDoc = try await archive.readTranscript(sessionID: ref.sessionID)
+        let latestRef = latestDoc.source(for: latestDoc.spans[0])
+        try await archive.correctSpeakers([latestRef], feedback: .clear, scope: .selection, deferGlobalRematch: true)
+        try await archive.projectPendingDocuments(includeUnchanged: false)
+
+        let sourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(ref.sessionID.uuidString.lowercased())"
+        MemoryResponse.state.speakerRelabels = [
+            [
+                "id": "relabel-owner-chen",
+                "source_id": sourceID,
+                "session_id": ref.sessionID.uuidString.lowercased(),
+                "span_ids": [ref.spanID.uuidString.lowercased()],
+                "new_speaker": "陈明",
+                "is_owner": true,
+                "scope": "selection",
+                "reason": "Confirmed owner proposal"
+            ]
+        ]
+
+        try await sync.synchronize(includeMemories: false)
+        XCTAssertEqual(MemoryResponse.state.ackedSpeakerRelabelIDs, ["relabel-owner-chen"])
+
+        let appliedDoc = try await archive.readTranscript(sessionID: ref.sessionID)
+        let updatedProfiles = try await archive.speakerProfiles()
+        XCTAssertEqual(appliedDoc.spans[0].speaker, "陈明")
+        XCTAssertEqual(appliedDoc.spans[0].attribution?.isUser, true)
+        XCTAssertEqual(updatedProfiles.first(where: \.isUser)?.name, "陈明")
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }
@@ -512,6 +553,8 @@ private final class MemoryResponses: @unchecked Sendable {
     private var sourceCount = 0
     private var sourceStatus: Int?
     private var legacyNotebook = false
+    private var relabelItems: [[String: Any]] = []
+    private var ackedRelabels: [String] = []
     private var waitingForStatus: XCTestExpectation?
     private var heldStatus: (@Sendable () -> Void)?
     private var waitingForSource: XCTestExpectation?
@@ -582,12 +625,17 @@ private final class MemoryResponses: @unchecked Sendable {
     var requests: Int { lock.withLock { count } }
     var syncedSourceIDs: [String] { lock.withLock { synced } }
     var sourcePayloads: [SourceEnvelope] { lock.withLock { payloads } }
+    var speakerRelabels: [[String: Any]] {
+        get { lock.withLock { relabelItems } }
+        set { lock.withLock { relabelItems = newValue } }
+    }
+    var ackedSpeakerRelabelIDs: [String] { lock.withLock { ackedRelabels } }
     func reset(_ workspace: UUID) { lock.withLock {
         self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil
         rejected = false; memoriesRejected = false; statusRejected = false; forgetAllowed = false; forgotten = false; sourceCount = 0
         waitingForSource = nil; heldResponse = nil; waitingForMemory = nil; heldMemory = nil
         waitingForStatus = nil; heldStatus = nil; sourceStatus = nil
-        legacyNotebook = false
+        legacyNotebook = false; relabelItems = []; ackedRelabels = []
     } }
     func receive(_ request: URLRequest) -> (Int, String) {
         lock.withLock {
@@ -608,7 +656,24 @@ private final class MemoryResponses: @unchecked Sendable {
             }
             if request.url?.path == "/v1/status" {
                 if statusRejected { return (503, "{}") }
-                return (200, "{\"workspace_id\":\"\(workspace)\",\"source_sync\":true,\"memory_writer\":\"SuperAgent\"}")
+                var obj: [String: Any] = [
+                    "workspace_id": workspace.uuidString,
+                    "source_sync": true,
+                    "memory_writer": "SuperAgent"
+                ]
+                if !relabelItems.isEmpty {
+                    obj["speaker_relabels"] = relabelItems
+                }
+                return (200, String(decoding: try! JSONSerialization.data(withJSONObject: obj), as: UTF8.self))
+            }
+            if request.url?.path == "/v1/speakers/ack", request.httpMethod == "POST",
+               let body = request.BodyData,
+               let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let ids = json["ids"] as? [String] {
+                ackedRelabels.append(contentsOf: ids)
+                let acked = Set(ids)
+                relabelItems.removeAll { ($0["id"] as? String).map(acked.contains) == true }
+                return (200, "{\"acknowledged\":\(ids.count)}")
             }
             if request.url?.path == "/v1/sources", rejected { return (503, "{}") }
             if request.url?.path == "/v1/sources", request.httpMethod == "POST",

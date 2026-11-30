@@ -1182,13 +1182,20 @@ extension ArchiveStore {
         feedback: SpeakerFeedback,
         scope: SpeakerFeedbackScope = .selection,
         deferGlobalRematch: Bool = false,
-        deliveryID: String? = nil
+        deliveryID: String? = nil,
+        ownerName: String? = nil
     ) throws {
-        try applySpeakerFeedback(sources, scope: scope, deferGlobalRematch: deferGlobalRematch, deliveryID: deliveryID) { feedback }
+        try applySpeakerFeedback(
+            sources,
+            scope: scope,
+            deferGlobalRematch: deferGlobalRematch,
+            deliveryID: deliveryID,
+            ownerName: ownerName
+        ) { feedback }
     }
 
     private func applySpeakerFeedback(_ sources: [SourceReference], scope: SpeakerFeedbackScope, deferGlobalRematch: Bool,
-                                      deliveryID: String?, resolveFeedback: () throws -> SpeakerFeedback) throws {
+                                      deliveryID: String?, ownerName: String? = nil, resolveFeedback: () throws -> SpeakerFeedback) throws {
         try speakerTransaction {
             if let deliveryID {
                 let receipt = [SQLValue.text(deliveryID)]
@@ -1204,10 +1211,24 @@ extension ArchiveStore {
             }
             var manualClusters: [UUID: UUID] = [:]
             var people = try voicePeople()
+            var customOwnerName: String?
+            if let raw = ownerName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               raw != "我",
+               raw != String(localized: "我") {
+                customOwnerName = try voiceName(raw)
+            }
             func owner() throws -> UUID {
-                if let known = people.first(where: \.owner) { return known.id }
+                if let known = people.first(where: \.owner) {
+                    if let customOwnerName, known.name != customOwnerName {
+                        try database.execute("UPDATE voice_profiles SET name=? WHERE id=?", [.text(customOwnerName), .text(known.id.uuidString)])
+                        people = try voicePeople()
+                    }
+                    return known.id
+                }
                 let id = UUID()
-                try database.execute("INSERT INTO voice_profiles(id,name,is_owner) VALUES(?,?,1)", [.text(id.uuidString), .text(String(localized: "我"))])
+                let initialName = customOwnerName ?? String(localized: "我")
+                try database.execute("INSERT INTO voice_profiles(id,name,is_owner) VALUES(?,?,1)", [.text(id.uuidString), .text(initialName)])
                 people = try voicePeople()
                 return id
             }

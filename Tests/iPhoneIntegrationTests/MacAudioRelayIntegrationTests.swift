@@ -125,6 +125,224 @@ final class MacAudioRelayIntegrationTests: XCTestCase {
         XCTAssertEqual(Set(removedAfterUpload), Set(pending.map(\.chunkID)))
     }
 
+    func testSyncedNamesakeSpeakerSelectionAndAliasAndOnboardingDraftRules() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoNamesakeSync-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: UUID())
+
+        let sessionID = UUID()
+        let epochID = UUID()
+        let now = Date(timeIntervalSince1970: 1_796_500_000)
+        var writer = try PCM16SegmentWriter(
+            directory: root.appendingPathComponent("watch-outbox"),
+            sessionID: sessionID,
+            epochID: epochID,
+            sourceDeviceID: UUID(),
+            sourceBuild: "watch-test",
+            sourceKind: .watch,
+            targetFrames: 16_000 * 6,
+            wallClockAnchor: now,
+            timezoneOffset: 28_800
+        )
+        let produced = try writer.append(Array(repeating: Int16(180), count: 16_000 * 6))
+        for item in produced {
+            let res = try await archive.commitReceivedChunk(archive.inbox.preserve(fileURL: item.audioURL, envelope: item.envelope))
+            if case .accepted(let r) = res {
+                try await archive.applyReceipt(ReceiptApplied(receipt: r))
+            }
+            try await archive.markMacAudioChunkUploaded(
+                chunkID: item.envelope.manifest.chunkID,
+                remoteSHA256: item.envelope.manifest.audioSHA256,
+                remoteSourceID: "lib/s"
+            )
+        }
+
+        let ownerUUID = UUID()
+        let namesakeUUID = UUID()
+        let ownerProfile = try Self.makeVoiceprintProfile(
+            id: ownerUUID.uuidString.lowercased(),
+            name: "陈明",
+            isOwner: true,
+            aliases: ["明哥"]
+        )
+        let namesakeProfile = try Self.makeVoiceprintProfile(
+            id: namesakeUUID.uuidString.lowercased(),
+            name: "陈明",
+            isOwner: false,
+            aliases: []
+        )
+        let otherProfile = try Self.makeVoiceprintProfile(
+            id: UUID().uuidString.lowercased(),
+            name: "明哥仔",
+            isOwner: false,
+            aliases: []
+        )
+        let macProfiles = [ownerProfile, namesakeProfile, otherProfile]
+
+        // 1. P1: Sync two people with the same display name "陈明" and different owner flags.
+        let ownerSpanID = UUID()
+        let namesakeSpanID = UUID()
+        try await archive.cacheMacRemoteTranscript(
+            sessionID: sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(
+                    id: ownerSpanID,
+                    text: "我先把接口契约发出来。",
+                    recordedAt: now.addingTimeInterval(0.2),
+                    endAt: now.addingTimeInterval(1.5),
+                    speaker: "陈明",
+                    isOwner: true,
+                    timezoneOffset: 28_800,
+                    voiceProfileID: ownerUUID
+                ),
+                MacRemoteTranscriptSpanInput(
+                    id: namesakeSpanID,
+                    text: "好，客户端联调我来接。",
+                    recordedAt: now.addingTimeInterval(2.0),
+                    endAt: now.addingTimeInterval(3.4),
+                    speaker: "陈明",
+                    isOwner: false,
+                    timezoneOffset: 28_800,
+                    voiceProfileID: namesakeUUID
+                ),
+            ],
+            macGeneration: 1,
+            macVersion: 2
+        )
+        let synced = try await archive.readTranscript(sessionID: sessionID).spans
+        XCTAssertEqual(synced.count, 2)
+
+        // Closed badge & picker selection for the owner span ("陈明", isUser == true)
+        XCTAssertTrue(SpeakerFeedbackMenu.isOwnerBadge(speaker: synced[0].speaker, attribution: synced[0].attribution))
+        XCTAssertTrue(SpeakerFeedbackMenu.isOwnerRowSelected(
+            speaker: "陈明",
+            attribution: synced[0].attribution,
+            ownerDisplayName: "陈明"
+        ))
+        XCTAssertFalse(SpeakerFeedbackMenu.isMacOtherRowSelected(
+            person: namesakeProfile,
+            speaker: "陈明",
+            attribution: synced[0].attribution,
+            macProfiles: macProfiles
+        ))
+        XCTAssertEqual(
+            SpeakerFeedbackMenu.resolveRejectedMacProfileID(
+                speaker: "陈明",
+                attribution: synced[0].attribution,
+                macProfiles: macProfiles
+            ),
+            ownerProfile.id
+        )
+
+        // Closed badge & picker selection for the namesake non-owner span ("陈明", isUser == false)
+        XCTAssertFalse(SpeakerFeedbackMenu.isOwnerBadge(speaker: synced[1].speaker, attribution: synced[1].attribution))
+        XCTAssertFalse(SpeakerFeedbackMenu.isOwnerRowSelected(
+            speaker: "陈明",
+            attribution: synced[1].attribution,
+            ownerDisplayName: "陈明"
+        ), "Namesake with explicit isUser == false must not select the owner row")
+        XCTAssertTrue(SpeakerFeedbackMenu.isMacOtherRowSelected(
+            person: namesakeProfile,
+            speaker: "陈明",
+            attribution: synced[1].attribution,
+            macProfiles: macProfiles
+        ))
+        XCTAssertEqual(
+            SpeakerFeedbackMenu.resolveRejectedMacProfileID(
+                speaker: "陈明",
+                attribution: synced[1].attribution,
+                macProfiles: macProfiles
+            ),
+            namesakeProfile.id
+        )
+
+        // 2. P2: Exact owner alias ("明哥") resolves to the owner profile on both keyboard Return and row tap.
+        XCTAssertFalse(SpeakerFeedbackMenu.canCreateNewName(
+            query: "明哥",
+            ownerDisplayName: "陈明",
+            hasMacClient: true,
+            macProfiles: macProfiles,
+            localPeople: []
+        ))
+        let expectedOwnerBind = SpeakerPickerAction.macBind(
+            profileID: ownerProfile.id,
+            targetName: "陈明",
+            isOwner: true
+        )
+        XCTAssertEqual(
+            SpeakerFeedbackMenu.resolveOwnerAction(hasMacClient: true, macProfiles: macProfiles),
+            expectedOwnerBind
+        )
+        XCTAssertEqual(
+            SpeakerFeedbackMenu.resolveSubmitAction(
+                query: "明哥",
+                ownerDisplayName: "陈明",
+                hasMacClient: true,
+                macProfiles: macProfiles,
+                localPeople: []
+            ),
+            expectedOwnerBind
+        )
+        XCTAssertEqual(
+            SpeakerFeedbackMenu.resolveNewPersonAction(
+                query: "明哥",
+                ownerDisplayName: "陈明",
+                hasMacClient: true,
+                macProfiles: macProfiles
+            ),
+            expectedOwnerBind
+        )
+
+        // 3. P2 x2: Onboarding draft preserves typing/clearing during delayed prefill and honors intentional clear -> "我".
+        var typingBeforePrefill = OwnerVoiceprintNameDraft()
+        typingBeforePrefill.updateByUser("王盛")
+        typingBeforePrefill.applyPrefill("陈明")
+        XCTAssertEqual(typingBeforePrefill.text, "王盛")
+        XCTAssertEqual(typingBeforePrefill.resolvedProfileName(existingName: "陈明"), "王盛")
+
+        var clearedBeforePrefill = OwnerVoiceprintNameDraft()
+        clearedBeforePrefill.updateByUser("王")
+        clearedBeforePrefill.updateByUser("")
+        clearedBeforePrefill.applyPrefill("陈明")
+        XCTAssertEqual(clearedBeforePrefill.text, "")
+        XCTAssertEqual(clearedBeforePrefill.resolvedProfileName(existingName: "陈明"), "我")
+
+        var seededAndCleared = OwnerVoiceprintNameDraft(initialOwnerName: "陈明")
+        XCTAssertEqual(seededAndCleared.text, "陈明")
+        XCTAssertEqual(seededAndCleared.resolvedProfileName(existingName: "陈明"), "陈明")
+        seededAndCleared.updateByUser("")
+        XCTAssertEqual(seededAndCleared.resolvedProfileName(existingName: "陈明"), "我")
+
+        let untouchedSlowLoad = OwnerVoiceprintNameDraft()
+        XCTAssertEqual(untouchedSlowLoad.resolvedProfileName(existingName: "陈明"), "陈明")
+        XCTAssertEqual(untouchedSlowLoad.resolvedProfileName(existingName: nil), "我")
+    }
+
+    private static func makeVoiceprintProfile(
+        id: String,
+        name: String,
+        isOwner: Bool,
+        aliases: [String]
+    ) throws -> VoiceprintProfile {
+        let obj: [String: Any] = [
+            "id": id,
+            "name": name,
+            "is_owner": isOwner,
+            "aliases": aliases,
+            "notes": "",
+            "sample_count": 1,
+            "total_clean_seconds": 3.0,
+            "rejection_count": 0,
+            "created_at": 1_790_000_000.0,
+            "updated_at": 1_790_000_000.0,
+            "samples": []
+        ]
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(VoiceprintProfile.self, from: data)
+    }
+
     /// Full dual-side live acceptance test exercising REAL iPhone App (`ArchiveStore` + `AudioUploadCoordinator`
     /// + `AgentClient`) <-> REAL Mac `AccessService` <-> REAL `ContextService` (`MacAudioPipeline` +
     /// `VoiceprintStore`) <-> REAL Apple Silicon Native Core ML (`SileroVAD` + `MOSS 0.9B` + `ReDimNet2+`)

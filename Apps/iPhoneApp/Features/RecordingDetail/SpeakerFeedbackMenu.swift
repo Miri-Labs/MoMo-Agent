@@ -2,6 +2,13 @@ import SwiftUI
 import MoMoAgentClient
 import MoMoArchive
 
+enum SpeakerPickerAction: Equatable, Sendable {
+    case macBind(profileID: String?, targetName: String, isOwner: Bool)
+    case localOwner
+    case localKnownPerson(UUID)
+    case localNewPerson(String)
+}
+
 struct SpeakerFeedbackMenu: View {
     let speaker: String?
     let attribution: SpeakerAttribution?
@@ -21,7 +28,194 @@ struct SpeakerFeedbackMenu: View {
     }
 
     private var isOwnerDisplay: Bool {
-        attribution?.isUser == true || speaker == "我" || speaker == String(localized: "我")
+        Self.isOwnerBadge(speaker: speaker, attribution: attribution)
+    }
+
+    static func isOwnerBadge(speaker: String?, attribution: SpeakerAttribution?) -> Bool {
+        if let attribution { return attribution.isUser }
+        return speaker == "我" || speaker == String(localized: "我")
+    }
+
+    static func isOwnerRowSelected(
+        speaker: String,
+        attribution: SpeakerAttribution?,
+        ownerDisplayName: String
+    ) -> Bool {
+        if let attribution { return attribution.isUser }
+        return speaker == ownerDisplayName || speaker == "我" || speaker == String(localized: "我")
+    }
+
+    static func isMacOtherRowSelected(
+        person: VoiceprintProfile,
+        speaker: String,
+        attribution: SpeakerAttribution?,
+        macProfiles: [VoiceprintProfile]
+    ) -> Bool {
+        guard !person.isOwner else { return false }
+        if let attribution {
+            guard !attribution.isUser else { return false }
+            if let pid = attribution.personID,
+               macProfiles.contains(where: { UUID(uuidString: $0.id) == pid }) {
+                return UUID(uuidString: person.id) == pid
+            }
+        }
+        return speaker == person.name
+    }
+
+    static func isLocalOtherRowSelected(
+        person: SpeakerProfile,
+        speaker: String,
+        attribution: SpeakerAttribution?
+    ) -> Bool {
+        guard !person.isUser else { return false }
+        if let attribution {
+            guard !attribution.isUser else { return false }
+            if let pid = attribution.personID {
+                return pid == person.id
+            }
+        }
+        return speaker == person.name
+    }
+
+    static func resolveRejectedMacProfileID(
+        speaker: String,
+        attribution: SpeakerAttribution?,
+        macProfiles: [VoiceprintProfile]
+    ) -> String? {
+        if let pid = attribution?.personID,
+           let matched = macProfiles.first(where: { UUID(uuidString: $0.id) == pid }) {
+            return matched.id
+        }
+        if let attribution {
+            return macProfiles.first(where: {
+                $0.isOwner == attribution.isUser && ($0.name == speaker || ($0.isOwner && speaker == "我"))
+            })?.id
+        }
+        return macProfiles.first(where: { $0.name == speaker || ($0.isOwner && speaker == "我") })?.id
+    }
+
+    static func matchesExactOwner(
+        query: String,
+        ownerDisplayName: String,
+        macProfiles: [VoiceprintProfile]
+    ) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed == "我"
+            || trimmed.caseInsensitiveCompare(String(localized: "我")) == .orderedSame
+            || trimmed.caseInsensitiveCompare(ownerDisplayName) == .orderedSame {
+            return true
+        }
+        if let macOwner = macProfiles.first(where: \.isOwner),
+           macOwner.aliases.contains(where: {
+               $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+           }) {
+            return true
+        }
+        return false
+    }
+
+    static func canCreateNewName(
+        query: String,
+        ownerDisplayName: String,
+        hasMacClient: Bool,
+        macProfiles: [VoiceprintProfile],
+        localPeople: [SpeakerProfile]
+    ) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !matchesExactOwner(query: trimmed, ownerDisplayName: ownerDisplayName, macProfiles: macProfiles) else {
+            return false
+        }
+        if hasMacClient {
+            return !macProfiles.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })
+        }
+        return !localPeople.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })
+    }
+
+    static func resolveOwnerAction(
+        hasMacClient: Bool,
+        macProfiles: [VoiceprintProfile]
+    ) -> SpeakerPickerAction {
+        if hasMacClient {
+            let ownerProfile = macProfiles.first(where: \.isOwner)
+            return .macBind(
+                profileID: ownerProfile?.id,
+                targetName: ownerProfile?.name ?? "我",
+                isOwner: true
+            )
+        }
+        return .localOwner
+    }
+
+    static func resolveNewPersonAction(
+        query: String,
+        ownerDisplayName: String,
+        hasMacClient: Bool,
+        macProfiles: [VoiceprintProfile]
+    ) -> SpeakerPickerAction? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if matchesExactOwner(query: trimmed, ownerDisplayName: ownerDisplayName, macProfiles: macProfiles) {
+            return resolveOwnerAction(hasMacClient: hasMacClient, macProfiles: macProfiles)
+        }
+        if hasMacClient {
+            let existing = macProfiles.first(where: {
+                !$0.isOwner && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+            })
+            return .macBind(
+                profileID: existing?.id,
+                targetName: existing?.name ?? trimmed,
+                isOwner: false
+            )
+        }
+        return .localNewPerson(trimmed)
+    }
+
+    static func resolveSubmitAction(
+        query: String,
+        ownerDisplayName: String,
+        hasMacClient: Bool,
+        macProfiles: [VoiceprintProfile],
+        localPeople: [SpeakerProfile]
+    ) -> SpeakerPickerAction? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if matchesExactOwner(query: trimmed, ownerDisplayName: ownerDisplayName, macProfiles: macProfiles) {
+            return resolveOwnerAction(hasMacClient: hasMacClient, macProfiles: macProfiles)
+        }
+        if canCreateNewName(
+            query: trimmed,
+            ownerDisplayName: ownerDisplayName,
+            hasMacClient: hasMacClient,
+            macProfiles: macProfiles,
+            localPeople: localPeople
+        ) {
+            return resolveNewPersonAction(
+                query: trimmed,
+                ownerDisplayName: ownerDisplayName,
+                hasMacClient: hasMacClient,
+                macProfiles: macProfiles
+            )
+        }
+        if hasMacClient {
+            let others = macProfiles.filter {
+                !$0.isOwner && ($0.name.localizedStandardContains(trimmed)
+                    || $0.aliases.contains(where: { $0.localizedStandardContains(trimmed) }))
+            }
+            if let exact = others.first(where: {
+                $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+                    || $0.aliases.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame })
+            }) ?? others.first {
+                return .macBind(profileID: exact.id, targetName: exact.name, isOwner: exact.isOwner)
+            }
+            return nil
+        }
+        let localOthers = localPeople.filter { !$0.isUser && $0.name.localizedStandardContains(trimmed) }
+        if let exact = localOthers.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) ?? localOthers.first {
+            return .localKnownPerson(exact.id)
+        }
+        return nil
     }
 
     var body: some View {
@@ -118,13 +312,13 @@ private struct SpeakerPicker: View {
     }
 
     private var canCreateNewName: Bool {
-        guard !trimmedQuery.isEmpty,
-              trimmedQuery != "我",
-              trimmedQuery.caseInsensitiveCompare(ownerDisplayName) != .orderedSame else { return false }
-        if macClient != nil {
-            return !macProfiles.contains(where: { $0.name.caseInsensitiveCompare(trimmedQuery) == .orderedSame })
-        }
-        return !people.contains(where: { $0.name.caseInsensitiveCompare(trimmedQuery) == .orderedSame })
+        SpeakerFeedbackMenu.canCreateNewName(
+            query: trimmedQuery,
+            ownerDisplayName: ownerDisplayName,
+            hasMacClient: macClient != nil,
+            macProfiles: macProfiles,
+            localPeople: people
+        )
     }
 
     init(
@@ -164,10 +358,14 @@ private struct SpeakerPicker: View {
                             .textContentType(.name)
                             .submitLabel(.done)
                             .onSubmit {
-                                if canCreateNewName {
-                                    chooseNewPerson(trimmedQuery)
-                                } else if let match = filteredMacOthers.first {
-                                    chooseMacPerson(match)
+                                if let action = SpeakerFeedbackMenu.resolveSubmitAction(
+                                    query: trimmedQuery,
+                                    ownerDisplayName: ownerDisplayName,
+                                    hasMacClient: macClient != nil,
+                                    macProfiles: macProfiles,
+                                    localPeople: people
+                                ) {
+                                    perform(action)
                                 }
                             }
                             .accessibilityIdentifier("speaker.new.name")
@@ -178,7 +376,11 @@ private struct SpeakerPicker: View {
                             profileRow(
                                 name: ownerDisplayName,
                                 isOwner: true,
-                                selected: attribution?.isUser == true || speaker == ownerDisplayName || speaker == "我"
+                                selected: SpeakerFeedbackMenu.isOwnerRowSelected(
+                                    speaker: speaker,
+                                    attribution: attribution,
+                                    ownerDisplayName: ownerDisplayName
+                                )
                             )
                         }
                         .accessibilityIdentifier("speaker.choose.owner")
@@ -187,14 +389,31 @@ private struct SpeakerPicker: View {
                     if macClient != nil {
                         ForEach(filteredMacOthers) { person in
                             Button { chooseMacPerson(person) } label: {
-                                profileRow(name: person.name, isOwner: false, selected: speaker == person.name)
+                                profileRow(
+                                    name: person.name,
+                                    isOwner: false,
+                                    selected: SpeakerFeedbackMenu.isMacOtherRowSelected(
+                                        person: person,
+                                        speaker: speaker,
+                                        attribution: attribution,
+                                        macProfiles: macProfiles
+                                    )
+                                )
                             }
                             .accessibilityIdentifier("speaker.choose.mac.\(person.id)")
                         }
                     } else {
                         ForEach(filteredLocalOthers) { person in
                             Button { correctLocal(.knownPerson(person.id)) } label: {
-                                profileRow(name: person.name, isOwner: false, selected: attribution?.personID == person.id)
+                                profileRow(
+                                    name: person.name,
+                                    isOwner: false,
+                                    selected: SpeakerFeedbackMenu.isLocalOtherRowSelected(
+                                        person: person,
+                                        speaker: speaker,
+                                        attribution: attribution
+                                    )
+                                )
                             }
                             .accessibilityIdentifier("speaker.choose.\(person.id)")
                         }
@@ -314,45 +533,42 @@ private struct SpeakerPicker: View {
         return "\(archive.libraryInstanceID.uuidString.lowercased())/\(first.sessionID.uuidString.lowercased())"
     }
 
-    private func chooseOwner() {
-        if let client = macClient, let sourceID = macSourceID() {
-            let ownerProfile = macProfiles.first(where: \.isOwner)
+    private func perform(_ action: SpeakerPickerAction) {
+        switch action {
+        case .macBind(let profileID, let targetName, let isOwner):
+            guard let client = macClient, let sourceID = macSourceID() else { return }
             bindOnMac(
                 client: client,
                 sourceID: sourceID,
-                profileID: ownerProfile?.id,
-                targetName: ownerProfile?.name ?? "我",
-                isOwner: true
+                profileID: profileID,
+                targetName: targetName,
+                isOwner: isOwner
             )
-        } else {
+        case .localOwner:
             correctLocal(.owner)
+        case .localKnownPerson(let id):
+            correctLocal(.knownPerson(id))
+        case .localNewPerson(let trimmed):
+            correctLocal(.person(trimmed))
         }
     }
 
+    private func chooseOwner() {
+        perform(SpeakerFeedbackMenu.resolveOwnerAction(hasMacClient: macClient != nil, macProfiles: macProfiles))
+    }
+
     private func chooseMacPerson(_ person: VoiceprintProfile) {
-        guard let client = macClient, let sourceID = macSourceID() else { return }
-        bindOnMac(
-            client: client,
-            sourceID: sourceID,
-            profileID: person.id,
-            targetName: person.name,
-            isOwner: person.isOwner
-        )
+        perform(.macBind(profileID: person.id, targetName: person.name, isOwner: person.isOwner))
     }
 
     private func chooseNewPerson(_ trimmed: String) {
-        guard !trimmed.isEmpty else { return }
-        if let client = macClient, let sourceID = macSourceID() {
-            let existing = macProfiles.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })
-            bindOnMac(
-                client: client,
-                sourceID: sourceID,
-                profileID: existing?.id,
-                targetName: trimmed,
-                isOwner: existing?.isOwner ?? false
-            )
-        } else {
-            correctLocal(.person(trimmed))
+        if let action = SpeakerFeedbackMenu.resolveNewPersonAction(
+            query: trimmed,
+            ownerDisplayName: ownerDisplayName,
+            hasMacClient: macClient != nil,
+            macProfiles: macProfiles
+        ) {
+            perform(action)
         }
     }
 
@@ -397,7 +613,11 @@ private struct SpeakerPicker: View {
         guard !saving, let client = macClient, let sourceID = macSourceID() else { return }
         saving = true
         let spanIDs = sources.map { $0.spanID.uuidString.lowercased() }
-        let profileID = macProfiles.first(where: { $0.name == speaker || ($0.isOwner && speaker == "我") })?.id
+        let profileID = SpeakerFeedbackMenu.resolveRejectedMacProfileID(
+            speaker: speaker,
+            attribution: attribution,
+            macProfiles: macProfiles
+        )
         let notifyChanged = changed
         Task {
             do {

@@ -416,7 +416,7 @@ final class LibraryModel {
                     let profiles = (try? await archive.speakerProfiles()) ?? self.speakerProfiles
                     if !profiles.contains(where: { $0.id == candidateID }) {
                         if let owner = profiles.first(where: \.isUser),
-                           (knownTarget?.isUser == true || speakerNameHint == String(localized: "我") || speakerNameHint == owner.name) {
+                           (knownTarget?.isUser == true || (knownTarget == nil && (speakerNameHint == String(localized: "我") || speakerNameHint == owner.name))) {
                             effectiveFeedback = .notPerson(owner.id)
                         } else if let hint = knownTarget?.name ?? speakerNameHint,
                                   let matched = profiles.first(where: {
