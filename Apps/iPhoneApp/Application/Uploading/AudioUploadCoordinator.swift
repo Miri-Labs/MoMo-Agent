@@ -1754,15 +1754,7 @@ final class AudioUploadCoordinator {
             // 3. Best-effort foreground Mac queue status probe (non-blocking for transcripts).
             if !quickBackground && !Task.isCancelled {
                 do {
-                    let status = try await client.transcriptionStatus()
-                    macStatus = status
-                    // Mac is confirmed reachable right now: silently release transient upload backoff
-                    // so failed chunks resume automatically without any manual sync button.
-                    if !isUploading && failedCount > 0 {
-                        try? await archive.resetTransientMacAudioUploadBackoff()
-                        await refreshCounts()
-                        requestUpload()
-                    }
+                    macStatus = try await client.transcriptionStatus()
                 } catch {
                     if case AgentClientError.http(401, _, _, _) = error {
                         throw error

@@ -123,10 +123,8 @@ struct EmbeddedTailnetTransport: AgentTransport {
         guard idempotent else { return false }
         if nsError.domain == NSURLErrorDomain {
             let code = URLError.Code(rawValue: nsError.code)
-            if code == .timedOut, (request.httpBody?.count ?? 0) > 32 * 1024 {
-                // Do not blindly repeat a timed-out large upload (e.g. photo attachment or audio batch)
-                // inside the transport layer; surface it immediately so callers reconcile or downshift
-                // instead of saturating slow DERP links for 3x timeout.
+            if (code == .timedOut || code == .networkConnectionLost), (request.httpBody?.count ?? 0) > 32 * 1024 {
+                // The peer may already have received the body. Let the upload queue own the next attempt.
                 return false
             }
             return [.badURL, .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(code)

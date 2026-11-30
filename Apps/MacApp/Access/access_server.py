@@ -22,6 +22,11 @@ from rtc_transport import RTCTransport, permitted_route
 from desktop_control import DesktopBridge, DesktopFrameFeed
 
 
+AUDIO_UPLOAD_PATHS = {'/context/v1/audio/chunks', '/context/v1/audio/chunks/batch'}
+UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
+UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
+
+
 class AccessService:
     def __init__(self, data):
         self.data = Path(data)
@@ -135,9 +140,18 @@ class AccessService:
         for passthrough in ('Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta', 'X-MoMo-Filename', 'X-MoMo-Device-Kind'):
             if passthrough in request.headers:
                 headers[passthrough] = request.headers[passthrough]
+        upload = request.method == 'POST' and path in AUDIO_UPLOAD_PATHS
+        if upload:
+            request[UPLOAD_STAGE] = 'receive-body'
         body = await request.read() if request.method in ('POST', 'PATCH', 'PUT', 'DELETE') else None
+        if upload:
+            request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, target, body, context, headers) as response:
+            if upload:
+                request[UPLOAD_STAGE] = 'read-mac-response'
             data = await response.read()
+            if upload:
+                request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
             for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At'):
                 if fwd in response.headers:
@@ -285,7 +299,9 @@ async def errors(request, handler):
         response = web.json_response({'error': {'code': 'invalid_request', 'message': '请求无效或配对已过期，请刷新后重试。'}}, status=400)
     except PermissionError:
         response = web.json_response({'error': {'code': 'unauthorized', 'message': '配对凭据不匹配'}}, status=401)
-    except (OSError, ClientError, asyncio.TimeoutError):
+    except (OSError, ClientError, asyncio.TimeoutError) as exc:
+        if UPLOAD_STAGE in request:
+            request[UPLOAD_ERROR] = type(exc).__name__
         response = web.json_response({'error': {'code': 'unavailable', 'message': 'Mac Agent 暂时不可用，请检查运行状态。'}}, status=503)
     response.headers.setdefault('Cache-Control', 'no-store')
     return response
@@ -323,7 +339,11 @@ def public_application(service):
         if request.path in routes and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt
             log.info('%.3f %s received %s', time.time(), attempt, request.path)
-        return await handler(request)
+        response = await handler(request)
+        if request.get(attempt_key) and response.status >= 500 and (stage := request.get(UPLOAD_STAGE)):
+            log.info('%.3f %s upload-failure %s %s', time.time(), attempt, stage,
+                     request.get(UPLOAD_ERROR, 'HTTP' + str(response.status)))
+        return response
 
     async def record_headers(request, response):
         if attempt := request.get(attempt_key):

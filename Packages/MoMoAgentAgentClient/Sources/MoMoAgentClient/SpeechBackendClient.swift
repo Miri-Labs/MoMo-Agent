@@ -425,7 +425,23 @@ extension AgentClient {
     }
 
     public func transcriptionStatus() async throws -> MacTranscriptionStatus {
-        let data = try await rawRequest(path: ["v1", "transcription", "status"], method: "GET", timeout: 15)
+        try await transcriptionStatus(timeout: 15)
+    }
+
+    func transcriptionStatus(timeout: TimeInterval) async throws -> MacTranscriptionStatus {
+        // Include transport setup and retries in the same budget as the status read.
+        let data = try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                try await rawRequest(path: ["v1", "transcription", "status"], method: "GET", timeout: timeout)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeout))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let response = try await group.next() else { throw CancellationError() }
+            return response
+        }
         return try Self.speechDecoder().decode(MacTranscriptionStatus.self, from: data)
     }
 

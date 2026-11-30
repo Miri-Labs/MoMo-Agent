@@ -70,7 +70,9 @@ struct SettingsView: View {
                     }
                 }
                 settingsLink("Mac 转录设置", symbol: "waveform", value: macSpeechRowValue, id: "settings.speech.mac") {
-                    MacSpeechSettingsView(remoteAgent: remoteAgent, uploader: uploader)
+                    MacSpeechSettingsView(client: remoteAgent.speechDataClient, paired: remoteAgent.connection != nil,
+                                          connectionState: remoteAgent.store?.connectionState, uploader: uploader)
+                        .id(remoteAgent.desktopClientID)
                 }
                 settingsLink("人物与声纹", symbol: "person.wave.2", id: "settings.speakers") {
                     SpeakerProfilesView(

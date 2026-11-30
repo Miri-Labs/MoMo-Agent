@@ -59,6 +59,76 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         )
     }
 
+    func testSpeechSettingsProbeDistinguishesFailedRequestsFromEngineHealthAndRecovers() async throws {
+        let probe = MacSpeechStatusProbe()
+        XCTAssertEqual(probe.state, .checking)
+        XCTAssertNil(probe.lastResponseAt)
+        let failing = try makeStubClient { _, _ in (503, [:], Data()) }
+        _ = await probe.refresh(using: failing)
+        guard case .failed = probe.state else { return XCTFail("A finished failure must leave the checking state") }
+
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let settings = try JSONSerialization.jsonObject(with: encoder.encode(MacSpeechSettings()))
+        for reachable in [false, nil, true] as [Bool?] {
+            var response: [String: Any] = [
+                "settings": settings,
+                "queue": ["pending": 0, "processing": 0, "done": 1, "silent": 0, "failed": 0],
+                "storage": ["chunk_count": 1, "total_bytes": 100, "total_mb": 0.01],
+                "voiceprint_count": 0,
+            ]
+            if let reachable { response["engine"] = ["reachable": reachable] }
+            let body = try JSONSerialization.data(withJSONObject: response)
+            let client = try makeStubClient { request, _ in
+                XCTAssertEqual(request.url?.path, "/context/v1/transcription/status")
+                return (200, ["Content-Type": "application/json"], body)
+            }
+            _ = await probe.refresh(using: client)
+            guard case .connected(let status) = probe.state else { return XCTFail("Mac replied to the authenticated request") }
+            XCTAssertEqual(status.engine?.reachable, reachable)
+        }
+        let lastResponse = try XCTUnwrap(probe.lastResponseAt)
+        let offline = try makeStubClient { _, _ in (503, [:], Data()) }
+        _ = await probe.refresh(using: offline)
+        guard case .failed = probe.state else { return XCTFail("Report the latest failure") }
+        XCTAssertEqual(probe.lastResponseAt, lastResponse)
+    }
+
+    func testStatusResponsePreservesScheduledUploadRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let deviceID = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: deviceID)
+        let now = Date()
+        let chunk = try await stagePCMChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now)
+        try await archive.markMacAudioChunkFailed(chunkID: chunk.chunkID, error: "timeout", now: now, retryDelay: 3600)
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let settings = try JSONSerialization.jsonObject(with: encoder.encode(MacSpeechSettings()))
+        let status = try JSONSerialization.data(withJSONObject: [
+            "settings": settings,
+            "queue": ["pending": 0, "processing": 0, "done": 1, "silent": 0, "failed": 0],
+            "storage": ["chunk_count": 1, "total_bytes": 100, "total_mb": 0.01],
+            "voiceprint_count": 0,
+        ])
+        let client = try makeStubClient { request, _ in
+            switch request.url?.lastPathComponent {
+            case "sources": return (200, [:], Data(#"{"revision":1,"items":[]}"#.utf8))
+            case "status": return (200, [:], status)
+            default: return (503, [:], Data())
+            }
+        }
+        let uploader = AudioUploadCoordinator(archive: archive, deviceID: deviceID, dataClientProvider: { client })
+        await uploader.refreshCounts()
+        XCTAssertEqual(uploader.failedCount, 1)
+        await uploader.syncRemoteTranscriptsFromMac()
+        XCTAssertNotNil(uploader.macStatus)
+        let dueNow = try await archive.pendingMacAudioUploads(limit: 1)
+        let dueLater = try await archive.pendingMacAudioUploads(limit: 1, now: now.addingTimeInterval(3601))
+        XCTAssertTrue(dueNow.isEmpty)
+        XCTAssertEqual(dueLater.first?.chunkID, chunk.chunkID)
+    }
+
     private func stagePCMChunk(
         in archive: ArchiveStore,
         root: URL,
@@ -640,7 +710,7 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
             if path.hasSuffix("/v1/audio/chunks/batch") {
                 cap.recordBatch(key: req.value(forHTTPHeaderField: "Idempotency-Key"))
                 guard body.count >= 4 else { return (400, [:], Data()) }
-                let headerLen = Int(body.prefix(4).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+                let headerLen = Int(body.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
                 let manifestData = body.subdata(in: 4..<(4 + headerLen))
                 let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any]
                 let entries = manifest?["chunks"] as? [[String: Any]] ?? []
@@ -663,6 +733,13 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
             }
             if path.hasSuffix("/v1/audio/chunks") {
                 cap.recordSingle()
+                guard let meta = Self.decodeMeta(from: req) else { return (400, [:], Data()) }
+                let receipt: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": meta["chunk_id"] ?? "",
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: receipt))
             }
             return (200, ["Content-Type": "application/json"], Data("{\"settings\":{\"enabled\":true,\"paused\":false,\"vad_threshold\":0.45,\"speaker_lock_threshold\":0.56,\"speaker_lock_margin\":0.08,\"window_max_seconds\":180,\"window_flush_silence_seconds\":12,\"language_hint\":\"auto\",\"custom_hotwords\":[],\"audio_retention_days\":30,\"audio_max_gb\":10.0,\"auto_enroll_from_confirm\":true},\"queue\":{\"pending\":0,\"processing\":0,\"done\":0,\"silent\":0,\"failed\":0},\"storage\":{\"chunk_count\":0,\"total_bytes\":0,\"total_mb\":0},\"voiceprint_count\":0}".utf8))
         }
@@ -673,8 +750,8 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         let counts = try await archive.macAudioUploadCounts()
         XCTAssertEqual(counts.uploaded, 4)
         XCTAssertEqual(counts.pending, 0)
-        XCTAssertEqual(cap.batchRequests, 1, "All 4 small chunks must pack into a single batch HTTP POST!")
-        XCTAssertEqual(cap.singleRequests, 0)
+        XCTAssertEqual(cap.batchRequests, 1, "The remaining three chunks should fit in one batch after the first receipt")
+        XCTAssertEqual(cap.singleRequests, 1, "A cold link starts with one single chunk")
         XCTAssertFalse(cap.idempotencyKeys.isEmpty, "Batch upload must set Idempotency-Key for safe SOCKS5 retry")
     }
 

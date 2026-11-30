@@ -587,13 +587,14 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(Probe.wakes.isEmpty,
                      "Bulk upload reset while interactive lane is live must NOT trigger magicsock wake/rebind")
 
-        TransientPeerProtocol.reset(failures: 3, code: .timedOut)
-        do {
-            _ = try await transport.open(largeAudioPost)
-            preconditionFailure("Large timed-out audio upload must fail fast to caller without transport retry")
-        } catch let error as URLError where error.code == .timedOut {}
-        precondition(TransientPeerProtocol.attempts == 1,
-                     "Large timed-out upload (>32 KB) must not be repeated 3x inside EmbeddedTailnetTransport")
+        for code in [URLError.Code.timedOut, .networkConnectionLost] {
+            TransientPeerProtocol.reset(failures: 3, code: code)
+            do {
+                _ = try await transport.open(largeAudioPost)
+                preconditionFailure("An interrupted large upload must return control to the queue")
+            } catch let error as URLError where error.code == code {}
+            precondition(TransientPeerProtocol.attempts == 1)
+        }
 
         // Regression 7: Direct 127.0.0.1 client bridge uses connectionProxyDictionary == [:] and
         // proxyConfigurations == [] (completely immune to system VPN/PAC proxies and ATS -1022),

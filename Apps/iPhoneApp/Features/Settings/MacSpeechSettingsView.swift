@@ -1,12 +1,51 @@
 import SwiftUI
 import MoMoAgentClient
 
-/// Minimal auto-saving iPhone remote settings for Mac transcription.
+@Observable @MainActor
+final class MacSpeechStatusProbe {
+    enum State: Equatable {
+        case checking
+        case connected(MacTranscriptionStatus)
+        case failed(String)
+    }
+
+    private(set) var state = State.checking
+    private(set) var lastResponseAt: Date?
+    @ObservationIgnored private var requestID = UUID()
+
+    func refresh(using client: AgentClient) async -> MacTranscriptionStatus? {
+        let id = UUID()
+        requestID = id
+        if case .failed = state { state = .checking }
+        do {
+            let response = try await client.transcriptionStatus()
+            guard !Task.isCancelled, requestID == id else { return nil }
+            lastResponseAt = Date()
+            state = .connected(response)
+            return response
+        } catch {
+            guard !Task.isCancelled, requestID == id else { return nil }
+            if (error as? URLError)?.code == .timedOut {
+                state = .failed(String(localized: "连接超时，请重试。"))
+            } else if AgentTransportFailure.isSocketOrLinkFailure(error) {
+                state = .failed(String(localized: "无法连接服务。请检查网络或代理后重试。"))
+            } else {
+                state = .failed(error.localizedDescription)
+            }
+            return nil
+        }
+    }
+}
+
 struct MacSpeechSettingsView: View {
-    let remoteAgent: PhoneRemoteAgent
+    let client: AgentClient?
+    let paired: Bool
+    let connectionState: RemoteTaskStore.ConnectionState?
     var uploader: AudioUploadCoordinator?
 
-    @State private var status: MacTranscriptionStatus?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var probe = MacSpeechStatusProbe()
+    @State private var retryGeneration = 0
     @State private var settings = MacSpeechSettings()
     @State private var hotwordsText = ""
     @State private var showAdvanced = false
@@ -16,17 +55,23 @@ struct MacSpeechSettingsView: View {
     var body: some View {
         Form {
             statusSection
-            if remoteAgent.speechDataClient != nil {
+            if loaded {
                 preferencesSection
                 advancedSection
             }
         }
         .navigationTitle("Mac 转录设置")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await reload() }
+        .onChange(of: connectionState) { _, next in
+            if next == .ready, case .failed = probe.state { retryGeneration += 1 }
+        }
+        .task(id: scenePhase == .active ? retryGeneration : nil) {
+            guard scenePhase == .active else { return }
+            await reload()
+        }
         .refreshable { await reload() }
         .onDisappear {
-            if loaded && remoteAgent.speechDataClient != nil {
+            if loaded {
                 Task { await saveIfHotwordsChanged() }
             }
         }
@@ -34,20 +79,29 @@ struct MacSpeechSettingsView: View {
 
     private var statusSection: some View {
         Section {
-            if remoteAgent.speechDataClient == nil {
-                Label("请先连接 Mac", systemImage: "desktopcomputer")
+            if client == nil {
+                Label(paired ? String(localized: "转录服务未配置") : String(localized: "请先连接 Mac"), systemImage: "desktopcomputer")
                     .foregroundStyle(.secondary)
             } else {
-                HStack {
-                    Text("Mac")
-                    Spacer()
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(status?.engine?.reachable == true ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(status?.engine?.reachable == true ? "在线" : "连接中")
-                            .foregroundStyle(.secondary)
+                switch probe.state {
+                case .checking:
+                    LabeledContent("Mac") { ProgressView().accessibilityLabel("正在检查连接") }
+                case .connected(let status):
+                    LabeledContent("Mac", value: String(localized: "已连接"))
+                    if status.engine?.reachable != true {
+                        LabeledContent("转录引擎", value: status.engine?.reachable == false
+                            ? String(localized: "暂不可用") : String(localized: "状态未知"))
+                        retryButton
                     }
+                case .failed(let message):
+                    LabeledContent("Mac", value: String(localized: "未能读取状态"))
+                    Text(message).font(.footnote).foregroundStyle(MoMoPalette.failure)
+                    if let date = probe.lastResponseAt {
+                        LabeledContent("上次收到响应") {
+                            Text(date.formatted(date: .abbreviated, time: .shortened))
+                        }
+                    }
+                    retryButton
                 }
                 if let uploader, uploader.pendingCount > 0 {
                     LabeledContent("同步中") {
@@ -61,6 +115,10 @@ struct MacSpeechSettingsView: View {
                 Text(error).font(.footnote).foregroundStyle(MoMoPalette.failure)
             }
         }
+    }
+
+    private var retryButton: some View {
+        Button("重试") { Task { await reload() } }
     }
 
     private var preferencesSection: some View {
@@ -131,9 +189,9 @@ struct MacSpeechSettingsView: View {
                     }
                 }
 
-                if let st = status?.storage {
+                if case .connected(let status) = probe.state {
                     LabeledContent("原音缓存") {
-                        Text(String(format: "%.1f MB", st.totalMb))
+                        Text(String(format: "%.1f MB", status.storage.totalMb))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -143,17 +201,13 @@ struct MacSpeechSettingsView: View {
     }
 
     private func reload() async {
-        guard let client = remoteAgent.speechDataClient else { return }
-        error = nil
-        do {
-            let st = try await client.transcriptionStatus()
-            status = st
-            settings = st.settings
-            hotwordsText = st.settings.customHotwords.joined(separator: ", ")
-            loaded = true
-        } catch {
-            self.error = error.localizedDescription
-        }
+        guard let client else { return }
+        let previousSettings = settings
+        guard let response = await probe.refresh(using: client), settings == previousSettings else { return }
+        let hasHotwordDraft = loaded && parsedHotwords() != settings.customHotwords
+        settings = response.settings
+        if !hasHotwordDraft { hotwordsText = settings.customHotwords.joined(separator: ", ") }
+        loaded = true
     }
 
     private func parsedHotwords() -> [String] {
@@ -170,7 +224,7 @@ struct MacSpeechSettingsView: View {
     }
 
     private func save() async {
-        guard let client = remoteAgent.speechDataClient else { return }
+        guard let client, loaded else { return }
         error = nil
         settings.customHotwords = parsedHotwords()
         do {
