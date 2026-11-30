@@ -4,104 +4,271 @@ import Observation
 import SwiftUI
 import MoMoAgentClient
 
-/// Native macOS audio player for Mac-stored original recording chunks (`context/audio/`).
-/// Supports continuous multi-chunk timeline playback, seeking to any transcript span wall-clock
-/// timestamp, and direct playback from `momoagent://source/...` citations.
-@MainActor @Observable
-final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
-    private(set) var sourceID: String?
-    private(set) var chunks: [SourceAudioChunkItem] = []
-    private(set) var isPlaying = false
-    private(set) var currentTimeSec: Double = 0
-    private(set) var totalDurationSec: Double = 0
-    private(set) var activeChunkIndex: Int = 0
-    private(set) var error: String?
+/// Span timestamp interval used for per-sentence playback and live highlight tracking.
+struct DesktopAudioSpanInterval: Equatable, Sendable {
+    let id: String
+    let startWallClock: Double
+    let endWallClock: Double?
+}
 
-    @ObservationIgnored private var player: AVAudioPlayer?
-    @ObservationIgnored private var tickTimer: Task<Void, Never>?
-
-    var hasAudio: Bool { chunks.contains(where: \.exists) }
-
-    var timelineStartWallClock: Double? { chunks.first?.recordedAt }
-
-    var currentWallClock: Double? {
-        guard let start = timelineStartWallClock else { return nil }
-        return start + currentTimeSec
+/// Pure wall-clock <-> concatenated player offset mapper across Mac-stored recording chunks.
+struct DesktopAudioTimeline: Equatable, Sendable {
+    struct Segment: Equatable, Sendable {
+        let chunk: SourceAudioChunkItem
+        let wallStart: Double
+        let wallEnd: Double
+        var fileStart: Double { wallStart - chunk.recordedAt }
+        let playerStartOffset: Double
+        let playerEndOffset: Double
     }
 
-    func load(sourceID: String, chunks: [SourceAudioChunkItem]) {
-        if self.sourceID == sourceID && self.chunks == chunks { return }
-        stop()
-        self.sourceID = sourceID
-        self.chunks = chunks.filter(\.exists).sorted {
+    let segments: [Segment]
+    let totalDurationSec: Double
+
+    init(chunks: [SourceAudioChunkItem], windowStart: Double? = nil, windowEnd: Double? = nil) {
+        let valid = chunks.filter { $0.exists && $0.durationSec > 0 }.sorted {
             if $0.recordedAt != $1.recordedAt { return $0.recordedAt < $1.recordedAt }
             if $0.chunkSeq != $1.chunkSeq { return $0.chunkSeq < $1.chunkSeq }
             return $0.chunkId < $1.chunkId
         }
-        self.totalDurationSec = self.chunks.reduce(0.0) { $0 + $1.durationSec }
+        var built: [Segment] = []
+        var acc = 0.0
+        for chunk in valid where chunk.path != nil {
+            let start = max(chunk.recordedAt, windowStart ?? chunk.recordedAt)
+            let end = min(chunk.endAt, chunk.recordedAt + chunk.durationSec, windowEnd ?? chunk.endAt)
+            guard end > start else { continue }
+            let next = acc + (end - start)
+            built.append(Segment(chunk: chunk, wallStart: start, wallEnd: end, playerStartOffset: acc, playerEndOffset: next))
+            acc = next
+        }
+        self.segments = built
+        self.totalDurationSec = acc
+    }
+
+    static func windowBounds(
+        _ window: ContextSourceWindow, spans: [DesktopAudioSpanInterval],
+        chunks: [SourceAudioChunkItem], nextWindowStart: Double?
+    ) -> (start: Double?, end: Double?) {
+        let start = window.recordedAt ?? spans.map(\.startWallClock).min()
+        let reportedEnd = window.endAt ?? spans.map { $0.endWallClock ?? $0.startWallClock }.max()
+        // Older windows report the last sentence's start as the window end when it has no end timestamp.
+        guard let last = spans.max(by: { $0.startWallClock < $1.startWallClock }),
+              (last.endWallClock ?? last.startWallClock) <= last.startWallClock,
+              reportedEnd == last.startWallClock else { return (start, reportedEnd) }
+        let chunkEnd = chunks.lazy.filter {
+            $0.exists && $0.path != nil && $0.recordedAt <= last.startWallClock
+        }.map { min($0.endAt, $0.recordedAt + $0.durationSec) }.filter { $0 > last.startWallClock }.min()
+        guard let chunkEnd else { return (start, reportedEnd) }
+        return (start, min(chunkEnd, nextWindowStart ?? chunkEnd))
+    }
+
+    var isEmpty: Bool { segments.isEmpty }
+
+    func canPlay(startWallClock: Double, endWallClock: Double? = nil) -> Bool {
+        spanOffsetRange(startWallClock: startWallClock, endWallClock: endWallClock) != nil
+    }
+
+    func spanOffsetRange(startWallClock: Double, endWallClock: Double? = nil) -> (startOffset: Double, endOffset: Double?)? {
+        guard startWallClock.isFinite else { return nil }
+        if let endWallClock, !endWallClock.isFinite || endWallClock <= startWallClock { return nil }
+        guard let startIndex = segments.firstIndex(where: {
+            $0.wallEnd > startWallClock && ($0.wallStart <= startWallClock || $0.wallStart < (endWallClock ?? startWallClock))
+        }) else { return nil }
+        let first = segments[startIndex]
+        let startOffset = first.playerStartOffset + max(0, startWallClock - first.wallStart)
+        guard let endWallClock else { return (startOffset, nil) }
+        var last = first
+        for segment in segments.dropFirst(startIndex + 1) {
+            guard last.wallEnd < endWallClock, segment.wallStart < endWallClock,
+                  segment.wallStart - last.wallEnd <= 1.5 else { break }
+            last = segment
+        }
+        return (startOffset, last.playerStartOffset + (min(endWallClock, last.wallEnd) - last.wallStart))
+    }
+
+    func chunkPosition(forOffset offsetSec: Double) -> (index: Int, withinChunk: Double) {
+        guard !segments.isEmpty else { return (0, 0) }
+        let clamped = max(0.0, min(totalDurationSec, offsetSec))
+        for (idx, seg) in segments.enumerated() {
+            if clamped < seg.playerEndOffset || idx == segments.count - 1 {
+                let within = max(0.0, min(seg.wallEnd - seg.wallStart, clamped - seg.playerStartOffset))
+                return (idx, seg.fileStart + within)
+            }
+        }
+        return (0, 0)
+    }
+
+    func wallClock(forOffset offsetSec: Double) -> Double? {
+        guard !segments.isEmpty else { return nil }
+        let (idx, within) = chunkPosition(forOffset: offsetSec)
+        return segments[idx].chunk.recordedAt + within
+    }
+
+    func activeSpanID(atWallClock wall: Double, spans: [DesktopAudioSpanInterval]) -> String? {
+        guard !spans.isEmpty else { return nil }
+        // Find the last sentence that has started.
+        var lo = 0
+        var hi = spans.count - 1
+        var candidate: Int?
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if spans[mid].startWallClock <= wall {
+                candidate = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard let idx = candidate else { return nil }
+        let sp = spans[idx]
+        let upperBound: Double
+        if let end = sp.endWallClock, end > sp.startWallClock {
+            upperBound = end
+        } else if idx + 1 < spans.count {
+            upperBound = min(sp.startWallClock + 15.0, spans[idx + 1].startWallClock)
+        } else {
+            upperBound = sp.startWallClock + 15.0
+        }
+        return wall < upperBound ? sp.id : nil
+    }
+}
+
+/// Native macOS audio player for Mac-stored original recording chunks (`context/audio/`).
+/// Supports continuous multi-chunk timeline playback, per-sentence clip playback (`toggleSpan`),
+/// seeking to any transcript span wall-clock timestamp, and direct playback from `momoagent://source/...` citations.
+@MainActor @Observable
+final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
+    private(set) var sourceID: String?
+    private(set) var timeline = DesktopAudioTimeline(chunks: [])
+    private(set) var chunksRevision: UInt64 = 0
+    private(set) var isPlaying = false
+    private(set) var currentTimeSec: Double = 0
+    private(set) var activeChunkIndex: Int = 0
+    private(set) var activeSpanID: String?
+    private(set) var error: String?
+
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var tickTimer: Task<Void, Never>?
+    @ObservationIgnored private var spanIntervals: [DesktopAudioSpanInterval] = []
+    @ObservationIgnored private var isSentencePlayback = false
+    @ObservationIgnored private var stopAtOffsetSec: Double?
+
+    var chunks: [SourceAudioChunkItem] { timeline.segments.map(\.chunk) }
+
+    var totalDurationSec: Double { timeline.totalDurationSec }
+
+    var hasAudio: Bool { !timeline.isEmpty }
+
+    var timelineStartWallClock: Double? { timeline.segments.first?.wallStart }
+
+    var currentWallClock: Double? {
+        timeline.wallClock(forOffset: currentTimeSec)
+    }
+
+    func load(
+        sourceID: String,
+        chunks: [SourceAudioChunkItem],
+        windowStart: Double? = nil,
+        windowEnd: Double? = nil,
+        spans: [DesktopAudioSpanInterval] = []
+    ) {
+        let nextTimeline = DesktopAudioTimeline(chunks: chunks, windowStart: windowStart, windowEnd: windowEnd)
+        self.spanIntervals = spans.sorted { $0.startWallClock < $1.startWallClock }
+        if self.sourceID == sourceID && self.timeline == nextTimeline { return }
+        stop()
+        self.sourceID = sourceID
+        self.timeline = nextTimeline
         self.currentTimeSec = 0
         self.activeChunkIndex = 0
+        self.activeSpanID = nil
+        self.isSentencePlayback = false
+        self.stopAtOffsetSec = nil
         self.error = nil
+        self.chunksRevision &+= 1
+    }
+
+    func updateSpanIntervals(_ spans: [DesktopAudioSpanInterval]) {
+        self.spanIntervals = spans.sorted { $0.startWallClock < $1.startWallClock }
+    }
+
+    func canPlaySpan(startWallClock: Double?, endWallClock: Double? = nil) -> Bool {
+        guard let startWallClock else { return false }
+        return timeline.canPlay(startWallClock: startWallClock, endWallClock: endWallClock)
     }
 
     func togglePlayPause() {
         if isPlaying {
             pause()
         } else {
-            play(fromOffset: currentTimeSec)
+            let resumeOffset = currentTimeSec >= max(0.0, totalDurationSec - 0.1) ? 0.0 : currentTimeSec
+            play(fromOffset: resumeOffset, clearSpanScope: true)
         }
     }
 
-    func play(atWallClock timestamp: Double) {
-        guard !chunks.isEmpty else { return }
-        var acc = 0.0
-        for (idx, chunk) in chunks.enumerated() {
-            if timestamp <= chunk.endAt || idx == chunks.count - 1 {
-                let within = max(0.0, min(chunk.durationSec, timestamp - chunk.recordedAt))
-                play(fromOffset: acc + within)
-                return
-            }
-            acc += chunk.durationSec
+    func toggleSpan(id: String, startWallClock: Double, endWallClock: Double? = nil) {
+        let isCurrentSentence = activeSpanID == id
+        if isCurrentSentence && isPlaying {
+            updateCurrentTime()
+            pause()
+            return
         }
-        play(fromOffset: 0)
+        let nextStart = endWallClock == nil ? spanIntervals.first { $0.startWallClock > startWallClock }?.startWallClock : nil
+        guard let range = timeline.spanOffsetRange(startWallClock: startWallClock, endWallClock: endWallClock ?? nextStart) else {
+            error = String(localized: "这段原音未同步或已清理")
+            return
+        }
+        let segmentIndex = timeline.chunkPosition(forOffset: range.startOffset).index
+        let endOffset = range.endOffset ?? timeline.segments[segmentIndex].playerEndOffset
+        activeSpanID = id
+        isSentencePlayback = true
+        stopAtOffsetSec = endOffset
+        let resume = isCurrentSentence && (range.startOffset..<endOffset).contains(currentTimeSec)
+        play(fromOffset: resume ? currentTimeSec : range.startOffset, clearSpanScope: false)
+    }
+
+    func play(atWallClock timestamp: Double, endWallClock: Double? = nil) {
+        guard let range = timeline.spanOffsetRange(startWallClock: timestamp, endWallClock: endWallClock) else {
+            error = String(localized: "这段原音未同步或已清理")
+            return
+        }
+        isSentencePlayback = false
+        stopAtOffsetSec = range.endOffset
+        play(fromOffset: range.startOffset, clearSpanScope: false)
     }
 
     func seek(toOffset offsetSec: Double) {
         let clamped = max(0.0, min(totalDurationSec, offsetSec))
+        stopAtOffsetSec = nil
+        isSentencePlayback = false
         currentTimeSec = clamped
+        syncActiveSpanForContinuousPlayback()
         guard isPlaying else { return }
-        let (chosenIdx, withinChunk) = chunkPosition(forOffset: clamped)
+        let (chosenIdx, withinChunk) = timeline.chunkPosition(forOffset: clamped)
         if chosenIdx == activeChunkIndex, let p = player {
-            p.currentTime = min(max(0, withinChunk), max(0, p.duration - 0.05))
+            p.currentTime = min(max(0, withinChunk), p.duration)
         } else {
             startChunk(index: chosenIdx, offsetInChunk: withinChunk)
         }
     }
 
-    func play(fromOffset offsetSec: Double) {
-        guard !chunks.isEmpty else { return }
-        let clamped = max(0.0, min(max(0.0, totalDurationSec - 0.05), offsetSec))
-        let (chosenIdx, withinChunk) = chunkPosition(forOffset: clamped)
+    func play(fromOffset offsetSec: Double, clearSpanScope: Bool = true) {
+        guard !timeline.isEmpty else { return }
+        if clearSpanScope {
+            stopAtOffsetSec = nil
+            isSentencePlayback = false
+        }
+        let clamped = max(0.0, min(totalDurationSec, offsetSec))
+        let (chosenIdx, withinChunk) = timeline.chunkPosition(forOffset: clamped)
         if chosenIdx == activeChunkIndex, let p = player {
-            p.currentTime = min(max(0, withinChunk), max(0, p.duration - 0.05))
-            p.play()
-            isPlaying = true
+            p.currentTime = min(max(0, withinChunk), p.duration)
+            isPlaying = p.play()
+            guard isPlaying else { return }
+            error = nil
             updateCurrentTime()
             startTimer()
             return
         }
         startChunk(index: chosenIdx, offsetInChunk: withinChunk)
-    }
-
-    private func chunkPosition(forOffset offsetSec: Double) -> (index: Int, withinChunk: Double) {
-        var acc = 0.0
-        for (idx, chunk) in chunks.enumerated() {
-            if offsetSec < acc + chunk.durationSec || idx == chunks.count - 1 {
-                return (idx, max(0.0, offsetSec - acc))
-            }
-            acc += chunk.durationSec
-        }
-        return (0, 0)
     }
 
     func pause() {
@@ -118,10 +285,14 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         player?.stop()
         player = nil
         isPlaying = false
+        activeSpanID = nil
+        isSentencePlayback = false
+        stopAtOffsetSec = nil
     }
 
     private func startChunk(index: Int, offsetInChunk: Double) {
-        guard chunks.indices.contains(index), let path = chunks[index].path else {
+        guard timeline.segments.indices.contains(index),
+              let path = timeline.segments[index].chunk.path else {
             stop()
             return
         }
@@ -132,11 +303,11 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = self
             p.prepareToPlay()
-            p.currentTime = min(max(0, offsetInChunk), max(0, p.duration - 0.05))
-            p.play()
+            p.currentTime = min(max(0, offsetInChunk), p.duration)
+            self.isPlaying = p.play()
             self.player = p
             self.activeChunkIndex = index
-            self.isPlaying = true
+            guard self.isPlaying else { return }
             self.error = nil
             updateCurrentTime()
             startTimer()
@@ -150,17 +321,50 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         tickTimer?.cancel()
         tickTimer = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(120))
                 guard let self, self.isPlaying else { return }
+                let limit = self.stopAtOffsetSec ?? self.totalDurationSec
+                let delay = min(0.06, max(0.001, limit - self.currentTimeSec))
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 self.updateCurrentTime()
             }
         }
     }
 
+    private func syncActiveSpanForContinuousPlayback() {
+        guard !isSentencePlayback else { return }
+        let nextSpan = currentWallClock.flatMap { timeline.activeSpanID(atWallClock: $0, spans: spanIntervals) }
+        if activeSpanID != nextSpan {
+            activeSpanID = nextSpan
+        }
+    }
+
+    private func finishScopedSpanPlayback(at offsetSec: Double) {
+        pause()
+        currentTimeSec = min(totalDurationSec, offsetSec)
+        stopAtOffsetSec = nil
+        isSentencePlayback = false
+        if activeSpanID != nil {
+            activeSpanID = nil
+        }
+    }
+
     private func updateCurrentTime() {
-        let prefix = chunks.prefix(activeChunkIndex).reduce(0.0) { $0 + $1.durationSec }
+        guard timeline.segments.indices.contains(activeChunkIndex) else { return }
+        let prefix = timeline.segments[activeChunkIndex].playerStartOffset
         let local = player?.currentTime ?? 0
-        currentTimeSec = min(totalDurationSec, prefix + local)
+        let segment = timeline.segments[activeChunkIndex]
+        let nextTime = max(prefix, prefix + local - segment.fileStart)
+        if let stopAt = stopAtOffsetSec, nextTime >= stopAt {
+            finishScopedSpanPlayback(at: stopAt)
+            return
+        }
+        if nextTime >= totalDurationSec {
+            stop()
+            currentTimeSec = totalDurationSec
+            return
+        }
+        currentTimeSec = min(nextTime, segment.playerEndOffset)
+        syncActiveSpanForContinuousPlayback()
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ finishedPlayer: AVAudioPlayer, successfully flag: Bool) {
@@ -168,8 +372,13 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, let current = self.player, ObjectIdentifier(current) == finishedID else { return }
             let nextIdx = self.activeChunkIndex + 1
-            if flag && self.chunks.indices.contains(nextIdx) {
-                self.startChunk(index: nextIdx, offsetInChunk: 0)
+            if let stopAt = self.stopAtOffsetSec,
+               !self.timeline.segments.indices.contains(nextIdx) || self.timeline.segments[nextIdx].playerStartOffset >= stopAt {
+                self.finishScopedSpanPlayback(at: stopAt)
+                return
+            }
+            if flag && self.timeline.segments.indices.contains(nextIdx) {
+                self.startChunk(index: nextIdx, offsetInChunk: self.timeline.segments[nextIdx].fileStart)
             } else {
                 self.stop()
                 self.currentTimeSec = 0
@@ -178,6 +387,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 }
 
+#if !MOMO_STANDALONE_AUDIO_TESTS
 /// Compact native macOS audio playback bar pinned inside `DesktopTranscripts` and citation previews.
 struct DesktopAudioPlaybackBar: View {
     @Bindable var player: DesktopRecordingAudioPlayer
@@ -501,3 +711,4 @@ struct DesktopSpeakerLockSheet: View {
         }
     }
 }
+#endif
