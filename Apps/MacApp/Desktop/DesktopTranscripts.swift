@@ -1390,7 +1390,10 @@ struct DesktopSourceReader: View {
     @State private var loading = false
     @State private var error: String?
     @State private var audioPlayer = DesktopRecordingAudioPlayer()
-    @State private var audioChunksLoaded = false
+    private enum AudioLookup { case loading, available, failed }
+    @State private var audioLookup = AudioLookup.loading
+    @State private var audioRetry = 0
+    @State private var loadedDocument: String?
     @State private var speakerBanner: String?
     @State private var speakerBannerTask: Task<Void, Never>?
 
@@ -1417,14 +1420,6 @@ struct DesktopSourceReader: View {
         spans.compactMap { sp in
             sp.recordedAt.map { DesktopAudioSpanInterval(id: sp.id, startWallClock: $0, endWallClock: sp.endAt) }
         }
-    }
-    private var effectiveAudioWindowBounds: (start: Double?, end: Double?) {
-        guard let window else { return (nil, nil) }
-        let spanStarts = spans.compactMap(\.recordedAt)
-        let spanEnds = spans.compactMap { $0.endAt ?? $0.recordedAt }
-        let wStart = window.recordedAt ?? spanStarts.min()
-        let wEnd = window.endAt ?? spanEnds.max()
-        return (wStart, wEnd)
     }
     private var speakerSignature: Int {
         var h = Hasher()
@@ -1512,11 +1507,18 @@ struct DesktopSourceReader: View {
                     .allowsHitTesting(false)
             }
 
-            let showUnavailableAudioHint = audioChunksLoaded && !audioPlayer.hasAudio && !loading && (!text.isEmpty || !spans.isEmpty)
-            if audioPlayer.hasAudio || showUnavailableAudioHint || speakerBanner != nil {
+            let showUnavailableAudioHint = audioLookup == .available && !audioPlayer.hasAudio && !loading && (!text.isEmpty || !spans.isEmpty)
+            if audioPlayer.hasAudio || showUnavailableAudioHint || audioLookup == .failed || speakerBanner != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     if audioPlayer.hasAudio {
                         DesktopAudioPlaybackBar(player: audioPlayer)
+                    } else if audioLookup == .failed {
+                        HStack {
+                            Text("无法加载这段录音的原音。")
+                            Button("重试") { audioRetry += 1 }
+                                .accessibilityIdentifier("desktop.source.audio.retry")
+                        }
+                        .font(.caption)
                     } else if showUnavailableAudioHint {
                         HStack(spacing: 6) {
                             Image(systemName: "waveform.slash")
@@ -1673,23 +1675,35 @@ struct DesktopSourceReader: View {
             guard !Task.isCancelled else { return }
             composedDocument = built
         }
-        .task(id: "\(documentID)|\(source.revision)") {
-            audioChunksLoaded = false
-            audioPlayer.load(sourceID: source.id, chunks: [])
-            await more(replacing: true)
-            guard !Task.isCancelled else { return }
-            let bounds = effectiveAudioWindowBounds
-            let intervals = spanAudioIntervals
-            if let chunks = try? await model.sourceAudioChunks(sourceID: source.id) {
+        .task(id: "\(documentID)|\(source.revision)|\(audioRetry)") {
+            let document = "\(documentID)|\(source.revision)"
+            audioLookup = .loading
+            if loadedDocument != document {
+                audioPlayer.load(sourceID: source.id, chunks: [])
+                await more(replacing: true)
                 guard !Task.isCancelled else { return }
+                loadedDocument = document
+            }
+            do {
+                let chunks = try await model.sourceAudioChunks(sourceID: source.id)
+                try Task.checkCancellation()
+                let intervals = spanAudioIntervals
+                let bounds = window.map { current in
+                    let nextStart = source.windows?.filter { $0.offset >= current.end && $0.id != current.id }
+                        .compactMap(\.recordedAt).min()
+                    return DesktopAudioTimeline.windowBounds(current, spans: intervals, chunks: chunks, nextWindowStart: nextStart)
+                }
                 audioPlayer.load(
                     sourceID: source.id,
-                    chunks: window == nil || (bounds.start != nil && bounds.end != nil) ? chunks : [],
-                    windowStart: bounds.start,
-                    windowEnd: bounds.end,
+                    chunks: window == nil || (bounds?.start != nil && bounds?.end != nil) ? chunks : [],
+                    windowStart: bounds?.start,
+                    windowEnd: bounds?.end,
                     spans: intervals
                 )
-                audioChunksLoaded = true
+                audioLookup = .available
+            } catch {
+                guard !Task.isCancelled else { return }
+                audioLookup = .failed
             }
         }
         .onChange(of: spans) { _, _ in

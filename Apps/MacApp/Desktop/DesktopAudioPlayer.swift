@@ -45,6 +45,23 @@ struct DesktopAudioTimeline: Equatable, Sendable {
         self.totalDurationSec = acc
     }
 
+    static func windowBounds(
+        _ window: ContextSourceWindow, spans: [DesktopAudioSpanInterval],
+        chunks: [SourceAudioChunkItem], nextWindowStart: Double?
+    ) -> (start: Double?, end: Double?) {
+        let start = window.recordedAt ?? spans.map(\.startWallClock).min()
+        let reportedEnd = window.endAt ?? spans.map { $0.endWallClock ?? $0.startWallClock }.max()
+        // Older windows report the last sentence's start as the window end when it has no end timestamp.
+        guard let last = spans.max(by: { $0.startWallClock < $1.startWallClock }),
+              (last.endWallClock ?? last.startWallClock) <= last.startWallClock,
+              reportedEnd == last.startWallClock else { return (start, reportedEnd) }
+        let chunkEnd = chunks.lazy.filter {
+            $0.exists && $0.path != nil && $0.recordedAt <= last.startWallClock
+        }.map { min($0.endAt, $0.recordedAt + $0.durationSec) }.filter { $0 > last.startWallClock }.min()
+        guard let chunkEnd else { return (start, reportedEnd) }
+        return (start, min(chunkEnd, nextWindowStart ?? chunkEnd))
+    }
+
     var isEmpty: Bool { segments.isEmpty }
 
     func canPlay(startWallClock: Double, endWallClock: Double? = nil) -> Bool {
@@ -133,7 +150,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var tickTimer: Task<Void, Never>?
     @ObservationIgnored private var spanIntervals: [DesktopAudioSpanInterval] = []
-    @ObservationIgnored private var activeSpanRange: (id: String, startOffset: Double, endOffset: Double?)?
+    @ObservationIgnored private var isSentencePlayback = false
     @ObservationIgnored private var stopAtOffsetSec: Double?
 
     var chunks: [SourceAudioChunkItem] { timeline.segments.map(\.chunk) }
@@ -164,7 +181,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         self.currentTimeSec = 0
         self.activeChunkIndex = 0
         self.activeSpanID = nil
-        self.activeSpanRange = nil
+        self.isSentencePlayback = false
         self.stopAtOffsetSec = nil
         self.error = nil
         self.chunksRevision &+= 1
@@ -189,18 +206,10 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func toggleSpan(id: String, startWallClock: Double, endWallClock: Double? = nil) {
-        if let active = activeSpanRange, active.id == id {
-            if isPlaying {
-                pause()
-            } else {
-                stopAtOffsetSec = active.endOffset
-                let canResumeMidSpan: Bool = if let endOff = active.endOffset {
-                    currentTimeSec >= active.startOffset && currentTimeSec < endOff
-                } else {
-                    currentTimeSec >= active.startOffset && currentTimeSec < totalDurationSec
-                }
-                play(fromOffset: canResumeMidSpan ? currentTimeSec : active.startOffset, clearSpanScope: false)
-            }
+        let isCurrentSentence = activeSpanID == id
+        if isCurrentSentence && isPlaying {
+            updateCurrentTime()
+            pause()
             return
         }
         let nextStart = endWallClock == nil ? spanIntervals.first { $0.startWallClock > startWallClock }?.startWallClock : nil
@@ -211,9 +220,10 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         let segmentIndex = timeline.chunkPosition(forOffset: range.startOffset).index
         let endOffset = range.endOffset ?? timeline.segments[segmentIndex].playerEndOffset
         activeSpanID = id
-        activeSpanRange = (id: id, startOffset: range.startOffset, endOffset: endOffset)
+        isSentencePlayback = true
         stopAtOffsetSec = endOffset
-        play(fromOffset: range.startOffset, clearSpanScope: false)
+        let resume = isCurrentSentence && (range.startOffset..<endOffset).contains(currentTimeSec)
+        play(fromOffset: resume ? currentTimeSec : range.startOffset, clearSpanScope: false)
     }
 
     func play(atWallClock timestamp: Double, endWallClock: Double? = nil) {
@@ -221,7 +231,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
             error = String(localized: "这段原音未同步或已清理")
             return
         }
-        activeSpanRange = nil
+        isSentencePlayback = false
         stopAtOffsetSec = range.endOffset
         play(fromOffset: range.startOffset, clearSpanScope: false)
     }
@@ -229,7 +239,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     func seek(toOffset offsetSec: Double) {
         let clamped = max(0.0, min(totalDurationSec, offsetSec))
         stopAtOffsetSec = nil
-        activeSpanRange = nil
+        isSentencePlayback = false
         currentTimeSec = clamped
         syncActiveSpanForContinuousPlayback()
         guard isPlaying else { return }
@@ -245,7 +255,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         guard !timeline.isEmpty else { return }
         if clearSpanScope {
             stopAtOffsetSec = nil
-            activeSpanRange = nil
+            isSentencePlayback = false
         }
         let clamped = max(0.0, min(totalDurationSec, offsetSec))
         let (chosenIdx, withinChunk) = timeline.chunkPosition(forOffset: clamped)
@@ -276,7 +286,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         player = nil
         isPlaying = false
         activeSpanID = nil
-        activeSpanRange = nil
+        isSentencePlayback = false
         stopAtOffsetSec = nil
     }
 
@@ -321,7 +331,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     private func syncActiveSpanForContinuousPlayback() {
-        guard activeSpanRange == nil else { return }
+        guard !isSentencePlayback else { return }
         let nextSpan = currentWallClock.flatMap { timeline.activeSpanID(atWallClock: $0, spans: spanIntervals) }
         if activeSpanID != nextSpan {
             activeSpanID = nextSpan
@@ -332,7 +342,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         pause()
         currentTimeSec = min(totalDurationSec, offsetSec)
         stopAtOffsetSec = nil
-        activeSpanRange = nil
+        isSentencePlayback = false
         if activeSpanID != nil {
             activeSpanID = nil
         }

@@ -108,6 +108,21 @@ enum DesktopAudioTimelineChecks {
         let emptyWin = DesktopAudioTimeline(chunks: [c0, c1], windowStart: 5_000, windowEnd: 5_060)
         precondition(emptyWin.isEmpty)
 
+        // natural_groups reports the last known start as endAt for legacy spans.
+        for starts in [[1_030.0], [1_010.0, 1_030.0]] {
+            let legacy = starts.map { DesktopAudioSpanInterval(id: String($0), startWallClock: $0, endWallClock: nil) }
+            let window = ContextSourceWindow(id: "legacy", sourceId: "session", sourceRevision: "1",
+                recordedAt: starts.first, endAt: starts.last, offset: 0, end: 10, totalCharacters: 10, summary: nil, preview: nil)
+            let bounds = DesktopAudioTimeline.windowBounds(window, spans: legacy, chunks: [c0, c1], nextWindowStart: nil)
+            precondition(bounds.start == starts.first && bounds.end == 1_060)
+            let timeline = DesktopAudioTimeline(chunks: [c0, c1], windowStart: bounds.start, windowEnd: bounds.end)
+            precondition(timeline.canPlay(startWallClock: 1_030))
+            let capped = DesktopAudioTimeline.windowBounds(window, spans: legacy, chunks: [c0], nextWindowStart: 1_040)
+            precondition(capped.end == 1_040)
+            let absent = DesktopAudioTimeline.windowBounds(window, spans: legacy, chunks: [c1], nextWindowStart: nil)
+            precondition(absent.end == 1_030)
+        }
+
         // 3. Binary search activeSpanID tracking
         let spans = [
             DesktopAudioSpanInterval(id: "s1", startWallClock: 1_005, endWallClock: 1_010),
@@ -134,6 +149,16 @@ enum DesktopAudioTimelineChecks {
         precondition(player.hasAudio && player.chunksRevision == 1)
         precondition(player.canPlaySpan(startWallClock: 10_000.2, endWallClock: 10_000.9))
         precondition(!player.canPlaySpan(startWallClock: 20_000.0, endWallClock: 20_001.0))
+
+        player.seek(toOffset: 0.4)
+        player.togglePlayPause()
+        precondition(player.isPlaying && player.activeSpanID == "spA")
+        player.toggleSpan(id: "spA", startWallClock: 10_000.2, endWallClock: 10_000.9)
+        let pausedAt = player.currentTimeSec
+        precondition(!player.isPlaying && player.activeSpanID == "spA" && pausedAt >= 0.39)
+        player.toggleSpan(id: "spA", startWallClock: 10_000.2, endWallClock: 10_000.9)
+        precondition(player.isPlaying && abs(player.currentTimeSec - pausedAt) < 0.05)
+        player.stop()
 
         player.toggleSpan(id: "spA", startWallClock: 10_000.2, endWallClock: 10_000.9)
         precondition(player.activeSpanID == "spA")

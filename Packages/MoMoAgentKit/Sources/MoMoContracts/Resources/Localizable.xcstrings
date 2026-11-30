@@ -58149,6 +58149,34 @@
         }
       }
     },
+    "无法加载这段录音的原音。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the original audio for this recording."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この録音の元の音声を読み込めませんでした。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 녹음의 원본 오디오를 불러올 수 없습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载这段录音的原音。"
+          }
+        }
+      }
+    },
     "这段原音未同步或已清理": {
       "localizations": {
         "en": {
