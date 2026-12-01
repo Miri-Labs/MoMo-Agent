@@ -122,6 +122,11 @@ struct LibraryView: View {
         } message: { Text(navigationFailure ?? "") }
         .task { page.scrollTo(id: timeline.selectedDay, anchor: .leading); await (onAppearRefresh ?? refresh)() }
         .task(id: timeline.selectedDay) { await timeline.load(timeline.selectedDay) }
+        .task(id: "\(dayKey(timeline.selectedDay))|\(illustrations(for: timeline.selectedDay).map(\.id).joined(separator: ","))") {
+            let dayItems = illustrations(for: timeline.selectedDay)
+            guard dayItems.contains(where: { $0.coordinate != nil }) else { return }
+            await JourneyRoadRouteCache.shared.prewarm(items: dayItems)
+        }
         .onChange(of: selectedWindow) { _, destination in
             guard let destination, destination.revealInTimeline else { return }
             let state = readingStates.state(for: destination.windowID.day)

@@ -149,7 +149,8 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
 
     @MainActor final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: LifeIllustrationMapSurface
-        private var signature = ""
+        private var stopGeometrySignature = ""
+        private var routeSignature = ""
         private var lastOverlaySignature = ""
         private var lastCommandID: Int?
         private var size = CGSize.zero
@@ -161,15 +162,17 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         private var renderedLegs: [RenderedRouteLeg] = []
         private var routeOverlay: JourneyRouteOverlay?
         private weak var routeRenderer: JourneyRouteRenderer?
+        private weak var currentMap: MKMapView?
         private var stopAnnotations: [String: JourneyStopAnnotation] = [:]
         private var lastRenderedLatitudeDelta: Double = 0
         private var recentDirectTap: (stopID: String, time: TimeInterval)?
         private var task: Task<Void, Never>?
+        private var fallbackRevealTask: Task<Void, Never>?
         private var graceTask: Task<Void, Never>?
-        private var directions: MKDirections?
         private var projectionTask: Task<Void, Never>?
         private var tilesLoaded = false
         private var routesResolved = false
+        private var showFallbackForUnresolved = true
         private var mapFailed = false
 
         init(parent: LifeIllustrationMapSurface) { self.parent = parent }
@@ -178,75 +181,127 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
 
         func cancel() {
             task?.cancel()
+            fallbackRevealTask?.cancel()
             graceTask?.cancel()
             projectionTask?.cancel()
-            directions?.cancel()
         }
 
         func update(_ parent: LifeIllustrationMapSurface, map: MKMapView) {
             isUpdating = true
             defer { isUpdating = false }
             self.parent = parent
-            let signature = parent.stops.flatMap(\.illustrations).map { "\($0.id):\($0.updatedAt)" }.joined(separator: ",")
-            if self.signature != signature {
-                cancel()
-                self.signature = signature
-                fitted = [:]
-                routesResolved = parent.legs.isEmpty
+            self.currentMap = map
+
+            let nextStopGeometry = parent.stops.compactMap { stop -> String? in
+                guard let c = stop.coordinate else { return nil }
+                return "\(stop.id):\(Int((c.latitude * 10_000).rounded())),\(Int((c.longitude * 10_000).rounded()))"
+            }.joined(separator: "|")
+            let nextRouteSignature = parent.legs.map { leg in
+                "\(leg.id):\(JourneyRoadRoutePlanner.cacheKey(for: leg.coordinates))"
+            }.joined(separator: "|")
+
+            let stopGeometryChanged = self.stopGeometrySignature != nextStopGeometry
+            let routeChanged = self.routeSignature != nextRouteSignature
+
+            if stopGeometryChanged {
+                self.stopGeometrySignature = nextStopGeometry
                 lastPublishedProjection = nil
                 size = .zero
-                rebuildRouteOverlay(on: map, force: true)
-                syncAnnotations(on: map)
-                layout(map)
-                if !parent.legs.isEmpty {
+            }
+
+            if routeChanged {
+                task?.cancel()
+                fallbackRevealTask?.cancel()
+                graceTask?.cancel()
+                self.routeSignature = nextRouteSignature
+
+                // Synchronously hydrate already-snapped legs from memory/disk cache so frame 0 renders on roads.
+                var nextFitted: [String: [CLLocationCoordinate2D]] = [:]
+                var unresolvedLegs: [IllustrationJourneyLeg] = []
+                for leg in parent.legs {
+                    if let cached = JourneyRoadRouteCache.shared.cached(for: leg) {
+                        nextFitted[leg.id] = cached
+                    } else if let existing = fitted[leg.id] {
+                        nextFitted[leg.id] = existing
+                    } else {
+                        unresolvedLegs.append(leg)
+                    }
+                }
+                fitted = nextFitted
+
+                if unresolvedLegs.isEmpty {
+                    routesResolved = true
+                    showFallbackForUnresolved = true
+                    rebuildRouteOverlay(on: map, force: true)
+                    syncAnnotations(on: map)
+                    layout(map)
+                    publishMapState()
+                } else {
+                    // Hold synthetic fallback curves briefly (~0.9s) while parallel MKDirections finishes,
+                    // preventing the jarring "fake wavy curve -> delayed snap to road" flash on first visit.
+                    routesResolved = false
+                    showFallbackForUnresolved = false
+                    rebuildRouteOverlay(on: map, force: true)
+                    syncAnnotations(on: map)
+                    layout(map)
+                    publishMapState()
+
+                    fallbackRevealTask = Task { [weak self, weak map] in
+                        try? await Task.sleep(for: .milliseconds(900))
+                        guard let self, !Task.isCancelled, !self.showFallbackForUnresolved else { return }
+                        self.showFallbackForUnresolved = true
+                        if let map {
+                            self.rebuildRouteOverlay(on: map, force: true)
+                            self.syncDecorations(on: map)
+                        }
+                    }
+
                     graceTask = Task { [weak self] in
                         try? await Task.sleep(for: .seconds(2.2))
                         guard let self, !Task.isCancelled, !self.routesResolved else { return }
                         self.routesResolved = true
                         self.publishMapState()
                     }
-                }
-                task = Task { [weak self, weak map] in
-                    guard let self else { return }
-                    for leg in parent.legs {
-                        if Task.isCancelled { return }
-                        let points = leg.coordinates
-                        let selected = points.count <= 5 ? points : (0..<5).map { points[$0 * (points.count - 1) / 4] }
-                        var coordinates: [CLLocationCoordinate2D] = []
-                        for (start, end) in zip(selected, selected.dropFirst()) {
-                            let request = MKDirections.Request()
-                            request.source = MKMapItem(placemark: MKPlacemark(coordinate: start))
-                            request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end))
-                            request.transportType = MKMapPoint(start).distance(to: MKMapPoint(end)) < 15_000 ? .walking : .automobile
-                            let directions = MKDirections(request: request)
-                            self.directions = directions
-                            do {
-                                let response = try await directions.calculate()
-                                guard !Task.isCancelled, let route = response.routes.first else { return }
-                                coordinates += (0..<route.polyline.pointCount).map { route.polyline.points()[$0].coordinate }
-                            } catch {
-                                coordinates = []
-                                break
+
+                    let expectedSignature = nextRouteSignature
+                    task = Task { [weak self] in
+                        guard let self else { return }
+                        let resolved = await JourneyRoadRouteCache.shared.resolveMissing(
+                            legs: unresolvedLegs,
+                            maxConcurrency: 4
+                        ) { legID, coords in
+                            await MainActor.run { [weak self] in
+                                guard let self, !Task.isCancelled, self.routeSignature == expectedSignature else { return }
+                                if let coords {
+                                    self.fitted[legID] = coords
+                                }
+                                if self.showFallbackForUnresolved, let activeMap = self.currentMap {
+                                    self.rebuildRouteOverlay(on: activeMap, force: true)
+                                    self.syncDecorations(on: activeMap)
+                                }
                             }
                         }
-                        if !coordinates.isEmpty { fitted[leg.id] = coordinates }
-                        if let map {
-                            rebuildRouteOverlay(on: map, force: true)
-                            syncDecorations(on: map)
+                        guard !Task.isCancelled, self.routeSignature == expectedSignature else { return }
+                        for (legID, coords) in resolved {
+                            self.fitted[legID] = coords
                         }
-                    }
-                    self.directions = nil
-                    self.routesResolved = true
-                    self.graceTask?.cancel()
-                    if let map {
-                        rebuildRouteOverlay(on: map, force: true)
-                        publishMapState()
+                        self.fallbackRevealTask?.cancel()
+                        self.graceTask?.cancel()
+                        self.showFallbackForUnresolved = true
+                        self.routesResolved = true
+                        if let activeMap = self.currentMap {
+                            self.rebuildRouteOverlay(on: activeMap, force: true)
+                            self.syncDecorations(on: activeMap)
+                            self.publishMapState()
+                        }
                     }
                 }
             } else {
                 rebuildRouteOverlay(on: map, force: false)
                 let annotationsChanged = syncAnnotations(on: map)
-                if annotationsChanged || !renderedLegs.isEmpty {
+                if stopGeometryChanged {
+                    layout(map)
+                } else if annotationsChanged || !renderedLegs.isEmpty {
                     syncDecorations(on: map)
                 }
             }
@@ -258,7 +313,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
 
         private func rebuildRouteOverlay(on map: MKMapView, force: Bool) {
             let legSig = parent.legs.map { "\($0.id):\(fitted[$0.id]?.count ?? -1):\($0.timeCaption ?? "")" }.joined(separator: "|")
-                + "|dark:\(parent.isDark)"
+                + "|fb:\(showFallbackForUnresolved ? 1 : 0)|dark:\(parent.isDark)"
             guard force || legSig != lastOverlaySignature else { return }
             lastOverlaySignature = legSig
 
@@ -266,6 +321,9 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             nextLegs.reserveCapacity(parent.legs.count)
             for (index, leg) in parent.legs.enumerated() {
                 let roadCoords = fitted[leg.id]
+                if roadCoords == nil && !showFallbackForUnresolved {
+                    continue
+                }
                 let worldPoints = journeyWorldCurvePoints(
                     roadCoords ?? leg.coordinates,
                     isRoadFitted: roadCoords != nil,

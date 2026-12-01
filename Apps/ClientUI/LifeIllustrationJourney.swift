@@ -348,3 +348,395 @@ func journeyWorldRouteSample(_ points: [MKMapPoint], fraction: Double) -> (point
     let a = points[points.count - 2], b = points[points.count - 1]
     return (b, atan2(b.y - a.y, b.x - a.x))
 }
+
+// MARK: - Road-Snapping Anchor Planner & Persistent Route Cache
+
+/// Selects minimal road-snapping anchors and realistic transport modes so each journey leg
+/// resolves in 1–2 Apple Maps requests instead of 4 sequential `.walking` requests.
+enum JourneyRoadRoutePlanner {
+    /// Minimum perpendicular deviation from the straight chord before keeping an intermediate waypoint.
+    static let bendDeviationMeters: CLLocationDistance = 220
+    /// Minimum total chord distance before splitting a leg at an intermediate waypoint.
+    static let minimumSplitChordMeters: CLLocationDistance = 600
+    /// Maximum number of intermediate waypoints retained per leg (at most 3 MKDirections segments).
+    static let maxIntermediateAnchors = 2
+    /// Trips shorter than 2 km default to walking; longer trips default to road/automobile routing.
+    static let walkingThresholdMeters: CLLocationDistance = 2_000
+
+    static func selectAnchors(_ coordinates: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
+        let valid = coordinates.filter(CLLocationCoordinate2DIsValid)
+        guard valid.count > 2, let first = valid.first, let last = valid.last else { return valid }
+
+        let startPt = MKMapPoint(first)
+        let endPt = MKMapPoint(last)
+        let chordMeters = startPt.distance(to: endPt)
+        guard chordMeters >= minimumSplitChordMeters else { return [first, last] }
+
+        var chosenIndices: [Int] = [0, valid.count - 1]
+        for _ in 0..<maxIntermediateAnchors {
+            var bestIdx: Int?
+            var bestMeters: CLLocationDistance = bendDeviationMeters
+            for pairIdx in 0..<(chosenIndices.count - 1) {
+                let leftIdx = chosenIndices[pairIdx]
+                let rightIdx = chosenIndices[pairIdx + 1]
+                guard rightIdx - leftIdx > 1 else { continue }
+                let a = MKMapPoint(valid[leftIdx])
+                let b = MKMapPoint(valid[rightIdx])
+                for candidateIdx in (leftIdx + 1)..<rightIdx {
+                    let p = MKMapPoint(valid[candidateIdx])
+                    let dev = perpendicularDistanceMeters(point: p, segmentStart: a, segmentEnd: b)
+                    if dev > bestMeters,
+                       p.distance(to: a) >= 300,
+                       p.distance(to: b) >= 300 {
+                        bestMeters = dev
+                        bestIdx = candidateIdx
+                    }
+                }
+            }
+            guard let insertIdx = bestIdx else { break }
+            chosenIndices.append(insertIdx)
+            chosenIndices.sort()
+        }
+        return chosenIndices.map { valid[$0] }
+    }
+
+    static func preferredTransports(distanceMeters: CLLocationDistance) -> [MKDirectionsTransportType] {
+        distanceMeters < walkingThresholdMeters ? [.walking, .automobile] : [.automobile, .walking]
+    }
+
+    /// Coordinate-quantized (~11 m) cache key so repeated visits, caption updates, and recurring daily commutes hit cache.
+    static func cacheKey(for coordinates: [CLLocationCoordinate2D]) -> String {
+        let anchors = selectAnchors(coordinates)
+        let encoded = anchors.map { coord -> String in
+            let lat = Int((coord.latitude * 10_000).rounded())
+            let lon = Int((coord.longitude * 10_000).rounded())
+            return "\(lat),\(lon)"
+        }.joined(separator: ";")
+        return "v2:\(encoded)"
+    }
+
+    private static func perpendicularDistanceMeters(
+        point p: MKMapPoint,
+        segmentStart a: MKMapPoint,
+        segmentEnd b: MKMapPoint
+    ) -> CLLocationDistance {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 1 else { return p.distance(to: a) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        let proj = MKMapPoint(x: a.x + t * dx, y: a.y + t * dy)
+        return p.distance(to: proj)
+    }
+}
+
+/// Thread-safe memory + disk cache and bounded-concurrency road-snapping engine shared across
+/// timeline pre-warming and `LifeIllustrationMapSurface`.
+///
+/// Supports synchronous frame-0 lookups (`cached(for:)`) so opening or revisiting the Journey Map
+/// paints road-snapped polylines on the very first frame without flashing synthetic fallback curves.
+final class JourneyRoadRouteCache: @unchecked Sendable {
+    typealias SegmentResolver = @Sendable (
+        CLLocationCoordinate2D,
+        CLLocationCoordinate2D,
+        MKDirectionsTransportType
+    ) async -> [CLLocationCoordinate2D]?
+
+    static let shared = JourneyRoadRouteCache()
+    private static let maxEntries = 300
+
+    private struct StoredEntry: Codable {
+        /// Interleaved [lat0, lon0, lat1, lon1, ...] rounded to 5 decimals (~1.1 m) for compact disk storage.
+        let coords: [Double]
+        var lastUsed: TimeInterval
+
+        init(coordinates: [CLLocationCoordinate2D], lastUsed: TimeInterval) {
+            var flat: [Double] = []
+            flat.reserveCapacity(coordinates.count * 2)
+            for c in coordinates {
+                flat.append((c.latitude * 100_000).rounded() / 100_000)
+                flat.append((c.longitude * 100_000).rounded() / 100_000)
+            }
+            self.coords = flat
+            self.lastUsed = lastUsed
+        }
+
+        func decodedCoordinates() -> [CLLocationCoordinate2D] {
+            guard coords.count >= 4, coords.count.isMultiple(of: 2) else { return [] }
+            var out: [CLLocationCoordinate2D] = []
+            out.reserveCapacity(coords.count / 2)
+            var idx = 0
+            while idx + 1 < coords.count {
+                let c = CLLocationCoordinate2D(latitude: coords[idx], longitude: coords[idx + 1])
+                if CLLocationCoordinate2DIsValid(c) { out.append(c) }
+                idx += 2
+            }
+            return out
+        }
+    }
+
+    private let lock = NSLock()
+    private let storageURL: URL?
+    private let segmentResolver: SegmentResolver
+    private var entries: [String: StoredEntry] = [:]
+    private var decodedCache: [String: [CLLocationCoordinate2D]] = [:]
+    private var inFlight: [String: Task<[CLLocationCoordinate2D]?, Never>] = [:]
+    private var persistTask: Task<Void, Never>?
+
+    init(
+        storageURL: URL? = JourneyRoadRouteCache.defaultStorageURL(),
+        segmentResolver: SegmentResolver? = nil
+    ) {
+        self.storageURL = storageURL
+        self.segmentResolver = segmentResolver ?? Self.defaultSegmentResolver
+        if let storageURL,
+           let raw = try? Data(contentsOf: storageURL),
+           let loaded = try? JSONDecoder().decode([String: StoredEntry].self, from: raw) {
+            self.entries = loaded
+        }
+    }
+
+    private static func defaultStorageURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("journey-road-routes-v1.json")
+    }
+
+    private final class SendableDirections: @unchecked Sendable {
+        let value: MKDirections
+        init(_ value: MKDirections) { self.value = value }
+    }
+
+    private static let defaultSegmentResolver: SegmentResolver = { start, end, transport in
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: start))
+        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end))
+        request.transportType = transport
+        let box = SendableDirections(MKDirections(request: request))
+        return await withTaskCancellationHandler {
+            do {
+                let response = try await box.value.calculate()
+                guard let route = response.routes.first, route.polyline.pointCount >= 2 else { return nil }
+                let pts = route.polyline.points()
+                let count = route.polyline.pointCount
+                var coords: [CLLocationCoordinate2D] = []
+                coords.reserveCapacity(count)
+                for i in 0..<count {
+                    coords.append(pts[i].coordinate)
+                }
+                return coords
+            } catch {
+                return nil
+            }
+        } onCancel: {
+            box.value.cancel()
+        }
+    }
+
+    /// Synchronous frame-0 lookup for a journey leg (O(1) memory/disk hit).
+    func cached(for leg: IllustrationJourneyLeg) -> [CLLocationCoordinate2D]? {
+        cached(coordinates: leg.coordinates)
+    }
+
+    func cached(coordinates: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D]? {
+        let key = JourneyRoadRoutePlanner.cacheKey(for: coordinates)
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = decodedCache[key] {
+            entries[key]?.lastUsed = Date().timeIntervalSince1970
+            return hit
+        }
+        guard var stored = entries[key] else { return nil }
+        let coords = stored.decodedCoordinates()
+        guard coords.count >= 2 else {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        stored.lastUsed = Date().timeIntervalSince1970
+        entries[key] = stored
+        decodedCache[key] = coords
+        return coords
+    }
+
+    /// Resolves a single leg with in-flight deduplication and automatic transport fallback.
+    func resolve(leg: IllustrationJourneyLeg) async -> [CLLocationCoordinate2D]? {
+        await resolve(coordinates: leg.coordinates)
+    }
+
+    func resolve(coordinates: [CLLocationCoordinate2D]) async -> [CLLocationCoordinate2D]? {
+        let anchors = JourneyRoadRoutePlanner.selectAnchors(coordinates)
+        guard anchors.count >= 2 else { return nil }
+        let key = JourneyRoadRoutePlanner.cacheKey(for: anchors)
+        if let hit = cached(coordinates: anchors) {
+            return hit
+        }
+
+        let sharedTask: Task<[CLLocationCoordinate2D]?, Never> = {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = inFlight[key] {
+                return existing
+            }
+            let resolver = self.segmentResolver
+            let task = Task<[CLLocationCoordinate2D]?, Never>(priority: .userInitiated) { [weak self] in
+                let result = await Self.computeSnappedLeg(anchors: anchors, resolver: resolver)
+                guard let self else { return result }
+                self.finishInFlight(key: key, coordinates: result)
+                return result
+            }
+            inFlight[key] = task
+            return task
+        }()
+
+        return await sharedTask.value
+    }
+
+    /// Resolves all uncached legs in parallel with bounded concurrency (`maxConcurrency`, default 4).
+    /// Calls `onResolved` on each completed leg so callers can update incrementally when needed.
+    func resolveMissing(
+        legs: [IllustrationJourneyLeg],
+        maxConcurrency: Int = 4,
+        onResolved: (@Sendable (String, [CLLocationCoordinate2D]?) async -> Void)? = nil
+    ) async -> [String: [CLLocationCoordinate2D]] {
+        guard !legs.isEmpty else { return [:] }
+        var resolved: [String: [CLLocationCoordinate2D]] = [:]
+        var missing: [(id: String, coordinates: [CLLocationCoordinate2D])] = []
+        for leg in legs {
+            if let hit = cached(for: leg) {
+                resolved[leg.id] = hit
+            } else {
+                missing.append((leg.id, leg.coordinates))
+            }
+        }
+        guard !missing.isEmpty else { return resolved }
+
+        let limit = max(1, min(maxConcurrency, missing.count))
+        await withTaskGroup(of: (String, [CLLocationCoordinate2D]?).self) { group in
+            var nextIndex = 0
+            for _ in 0..<limit {
+                let item = missing[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let coords = await self.resolve(coordinates: item.coordinates)
+                    return (item.id, coords)
+                }
+            }
+            while let (legID, coords) = await group.next() {
+                if let coords {
+                    resolved[legID] = coords
+                }
+                if let onResolved {
+                    await onResolved(legID, coords)
+                }
+                if !Task.isCancelled, nextIndex < missing.count {
+                    let item = missing[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let nextCoords = await self.resolve(coordinates: item.coordinates)
+                        return (item.id, nextCoords)
+                    }
+                }
+            }
+        }
+        return resolved
+    }
+
+    /// Silently pre-warms road-snapped routes for a day's illustrations before the user opens the map.
+    func prewarm(
+        items: [LifeIllustration],
+        debounce: Duration = .milliseconds(350),
+        maxConcurrency: Int = 3,
+        maxLegs: Int = 12
+    ) async {
+        let legs = IllustrationJourneyLeg.make(items: items)
+        guard !legs.isEmpty else { return }
+        let uncached = legs.prefix(maxLegs).filter { cached(for: $0) == nil }
+        guard !uncached.isEmpty else { return }
+        if debounce > .zero {
+            do { try await Task.sleep(for: debounce) } catch { return }
+        }
+        guard !Task.isCancelled else { return }
+        _ = await resolveMissing(legs: Array(uncached), maxConcurrency: maxConcurrency)
+    }
+
+    private static func computeSnappedLeg(
+        anchors: [CLLocationCoordinate2D],
+        resolver: @escaping SegmentResolver
+    ) async -> [CLLocationCoordinate2D]? {
+        let pairs = Array(zip(anchors, anchors.dropFirst()))
+        guard !pairs.isEmpty else { return nil }
+
+        // Resolve sub-segments in parallel when a bent leg has 2–3 segments, preserving exact order.
+        var segments = [[CLLocationCoordinate2D]?](repeating: nil, count: pairs.count)
+        await withTaskGroup(of: (Int, [CLLocationCoordinate2D]?).self) { group in
+            for (idx, pair) in pairs.enumerated() {
+                group.addTask {
+                    let dist = MKMapPoint(pair.0).distance(to: MKMapPoint(pair.1))
+                    for transport in JourneyRoadRoutePlanner.preferredTransports(distanceMeters: dist) {
+                        if let snapped = await resolver(pair.0, pair.1, transport), snapped.count >= 2 {
+                            return (idx, snapped)
+                        }
+                    }
+                    return (idx, nil)
+                }
+            }
+            for await (idx, snapped) in group {
+                segments[idx] = snapped
+            }
+        }
+
+        // Keep partial road geometry when at least one sub-segment snapped rather than discarding the entire leg.
+        guard segments.contains(where: { $0 != nil }) else { return nil }
+        var stitched: [CLLocationCoordinate2D] = []
+        for (idx, seg) in segments.enumerated() {
+            let chunk = seg ?? [pairs[idx].0, pairs[idx].1]
+            if stitched.isEmpty {
+                stitched.append(contentsOf: chunk)
+            } else {
+                stitched.append(contentsOf: chunk.dropFirst())
+            }
+        }
+        return stitched.count >= 2 ? stitched : nil
+    }
+
+    private func finishInFlight(key: String, coordinates: [CLLocationCoordinate2D]?) {
+        lock.lock()
+        inFlight.removeValue(forKey: key)
+        if let coordinates, coordinates.count >= 2 {
+            let now = Date().timeIntervalSince1970
+            entries[key] = StoredEntry(coordinates: coordinates, lastUsed: now)
+            decodedCache[key] = coordinates
+            if entries.count > Self.maxEntries {
+                let victims = entries.sorted { $0.value.lastUsed < $1.value.lastUsed }
+                    .prefix(entries.count - Self.maxEntries)
+                for (victimKey, _) in victims {
+                    entries.removeValue(forKey: victimKey)
+                    decodedCache.removeValue(forKey: victimKey)
+                }
+            }
+            schedulePersistLocked()
+        }
+        lock.unlock()
+    }
+
+    private func schedulePersistLocked() {
+        guard storageURL != nil else { return }
+        persistTask?.cancel()
+        persistTask = Task.detached(priority: .utility) { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            self?.flushToDisk()
+        }
+    }
+
+    func flushToDisk() {
+        guard let storageURL else { return }
+        lock.lock()
+        let snapshot = entries
+        lock.unlock()
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? FileManager.default.createDirectory(
+            at: storageURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: storageURL, options: .atomic)
+    }
+}

@@ -354,6 +354,11 @@ struct DesktopSources: View {
             }
         }
         .background(MoMoPalette.pane)
+        .task(id: "\(selectedDayKey)|\(dayIllustrations.map(\.id).joined(separator: ","))") {
+            guard selectedIllustrationID == nil,
+                  dayIllustrations.contains(where: { $0.coordinate != nil }) else { return }
+            await JourneyRoadRouteCache.shared.prewarm(items: dayIllustrations)
+        }
         .onChange(of: resetToken) {
             if selectedIllustrationID != nil {
                 selectedIllustrationID = nil

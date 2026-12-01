@@ -369,4 +369,127 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         let elapsed = start.duration(to: clock.now)
         XCTAssertLessThan(elapsed, .milliseconds(50), "200 cached marker toggles took \(elapsed)")
     }
+
+    func testRoadRoutePlannerReducesStraightLegsAndSelectsRealisticTransport() {
+        // 5 nearly collinear points over ~4 km should collapse to 2 anchors (1 MKDirections call, not 4!).
+        let straight: [CLLocationCoordinate2D] = [
+            .init(latitude: 31.2300, longitude: 121.4700),
+            .init(latitude: 31.2390, longitude: 121.4702),
+            .init(latitude: 31.2480, longitude: 121.4701),
+            .init(latitude: 31.2570, longitude: 121.4703),
+            .init(latitude: 31.2660, longitude: 121.4700),
+        ]
+        let straightAnchors = JourneyRoadRoutePlanner.selectAnchors(straight)
+        XCTAssertEqual(straightAnchors.count, 2)
+        XCTAssertEqual(straightAnchors.first?.latitude, straight.first?.latitude)
+        XCTAssertEqual(straightAnchors.last?.latitude, straight.last?.latitude)
+
+        // A genuinely bent L-shaped detour (~1.5 km perpendicular offset) must preserve the bend waypoint.
+        let bent: [CLLocationCoordinate2D] = [
+            .init(latitude: 31.2300, longitude: 121.4700),
+            .init(latitude: 31.2480, longitude: 121.4860),
+            .init(latitude: 31.2660, longitude: 121.4700),
+        ]
+        let bentAnchors = JourneyRoadRoutePlanner.selectAnchors(bent)
+        XCTAssertEqual(bentAnchors.count, 3)
+
+        // Transport mode: < 2 km prefers walking (fallback automobile), >= 2 km prefers automobile (fallback walking).
+        XCTAssertEqual(JourneyRoadRoutePlanner.preferredTransports(distanceMeters: 900), [.walking, .automobile])
+        XCTAssertEqual(JourneyRoadRoutePlanner.preferredTransports(distanceMeters: 4_500), [.automobile, .walking])
+
+        // Quantized cache key absorbs tiny ~2m GPS jitter so recurring trips hit cache immediately.
+        let jittered: [CLLocationCoordinate2D] = [
+            .init(latitude: 31.23001, longitude: 121.47001),
+            .init(latitude: 31.26602, longitude: 121.46999),
+        ]
+        XCTAssertEqual(
+            JourneyRoadRoutePlanner.cacheKey(for: straight),
+            JourneyRoadRoutePlanner.cacheKey(for: jittered)
+        )
+    }
+
+    func testRoadRouteCachePersistsToDiskDeduplicatesInFlightAndSnapsInParallel() async throws {
+        let cacheFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("journey-road-cache-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cacheFile) }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls = 0
+            func inc() { lock.lock(); calls += 1; lock.unlock() }
+            var value: Int { lock.lock(); defer { lock.unlock() }; return calls }
+        }
+        let counter = Counter()
+
+        let cache = JourneyRoadRouteCache(storageURL: cacheFile) { start, end, transport in
+            counter.inc()
+            // Simulate realistic MKDirections latency and transport fallback (fail automobile once on first leg? no, test fallback cleanly)
+            try? await Task.sleep(for: .milliseconds(70))
+            if transport == .automobile, abs(start.latitude - 31.20) < 0.001 {
+                return nil // Force fallback to .walking
+            }
+            let mid = CLLocationCoordinate2D(
+                latitude: (start.latitude + end.latitude) / 2 + 0.001,
+                longitude: (start.longitude + end.longitude) / 2
+            )
+            return [start, mid, end]
+        }
+
+        // 1) In-flight deduplication: two concurrent callers for the exact same leg invoke resolver only once (plus 1 fallback).
+        let leg0Coords: [CLLocationCoordinate2D] = [
+            .init(latitude: 31.2000, longitude: 121.4500),
+            .init(latitude: 31.2300, longitude: 121.4500),
+        ]
+        async let r1 = cache.resolve(coordinates: leg0Coords)
+        async let r2 = cache.resolve(coordinates: leg0Coords)
+        let (res1, res2) = await (r1, r2)
+        XCTAssertEqual(res1?.count, 3)
+        XCTAssertEqual(res2?.count, 3)
+        // Primary .automobile returned nil -> fallback .walking succeeded (2 calls total, NOT 4!).
+        XCTAssertEqual(counter.value, 2)
+
+        // 2) Synchronous frame-0 disk persistence: a brand-new cache instance reads the persisted road route with 0 network calls.
+        cache.flushToDisk()
+        let reloaded = JourneyRoadRouteCache(storageURL: cacheFile) { _, _, _ in
+            XCTFail("Reloaded disk cache must satisfy frame-0 lookup without calling MKDirections")
+            return nil
+        }
+        let frameZeroHit = reloaded.cached(coordinates: leg0Coords)
+        XCTAssertEqual(frameZeroHit?.count, 3)
+
+        // 3) Parallel resolution across 4 distinct uncached legs runs concurrently (~70ms vs ~280ms serial).
+        let baseTime: Double = 1_700_000_000
+        let stops: [IllustrationJourneyStop] = (0..<5).map { idx in
+            let item = LifeIllustration(
+                id: "stop-\(idx)",
+                windowStart: baseTime + Double(idx * 3600),
+                windowEnd: baseTime + Double(idx * 3600 + 1800),
+                logicalDay: "2026-12-01",
+                timezone: "Asia/Shanghai",
+                place: "Place \(idx)",
+                assetSha256: String(repeating: "a", count: 64),
+                thumbnailSha256: String(repeating: "b", count: 64),
+                width: 1024,
+                height: 1024,
+                sourceIds: ["s-\(idx)"],
+                createdAt: baseTime + Double(idx * 3600),
+                updatedAt: baseTime + Double(idx * 3600),
+                summary: "Stop \(idx)",
+                latitude: 31.24 + Double(idx) * 0.03,
+                longitude: 121.47,
+                placeStart: baseTime + Double(idx * 3600),
+                placeEnd: baseTime + Double(idx * 3600 + 1800)
+            )
+            return IllustrationJourneyStop(id: item.id, illustrations: [item])
+        }
+        let legs = IllustrationJourneyLeg.make(stops: stops, allItems: stops.flatMap(\.illustrations))
+        XCTAssertEqual(legs.count, 4)
+
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let batch = await cache.resolveMissing(legs: legs, maxConcurrency: 4)
+        let parallelElapsed = t0.duration(to: clock.now)
+        XCTAssertEqual(batch.count, 4)
+        XCTAssertLessThan(parallelElapsed, .milliseconds(220), "4 legs must resolve in parallel, took \(parallelElapsed)")
+    }
 }
