@@ -6,9 +6,9 @@
 
 **Make Life Your Context — An Open-Source, Self-Hosted 24/7 Personal Agent for Apple Watch, iPhone & Mac**
 
-*Free Local CoreML Speech & Acoustic Context · Powered by Your Codex or Claude Subscription · Self-Organizing Living Memory*
+*Local-First · Mac-as-Backend Architecture · Free Local CoreML Speech & Acoustic Context · Self-Organizing Living Memory*
 
-[![Version](https://img.shields.io/badge/version-v0.8.30-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.31-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20Models-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
@@ -21,9 +21,9 @@ MoMo Agent is fully open source, and we thank the people behind every project we
 
 ---
 
-**MoMo Agent** is an open-source, fully self-hosted **all-day personal agent** built natively for **Apple Watch, iPhone, and Mac**.
+**MoMo Agent** is an open-source, **local-first, Mac-as-backend** all-day personal agent built natively for **Apple Watch, iPhone, and Mac**.
 
-Capture your day effortlessly from your **Apple Watch** or **Bluetooth earphones**, transcribe speech, recognize speakers, and sense ambient life scenes **100% locally on your own Apple Silicon Mac & iPhone at $0 cost**, and let **Momo** turn fleeting conversations into **self-organizing long-term memory**, **timely reminders & morning briefings**, and **illustrated daily life journals**—using the **Codex** or **Claude** subscription you already have, without ever sending your life data to a third-party cloud.
+Your **Mac serves as your private personal backend**—running Apple Silicon CoreML speech transcription, speaker diarization, ambient acoustic sensing, memory organization, and agent workflows locally at **$0 inference cost**—while your **Apple Watch** and **iPhone** stay light, capture effortlessly even offline, and sync directly to your Mac over an encrypted private link. **Momo** reuses the **Codex** or **Claude** subscription you already have to turn fleeting conversations into **self-organizing long-term memory**, **timely reminders & morning briefings**, and **illustrated daily life journals**, without ever sending your life data to a third-party cloud.
 
 <p align="center">
   <img src="docs/assets/devices-3d-en.png" width="100%" alt="Apple Watch, iPhone, and Mac mini working together as your self-hosted personal agent." />
@@ -66,7 +66,9 @@ Capture your day effortlessly from your **Apple Watch** or **Bluetooth earphones
 
 ---
 
-### How Your Devices Work Together
+### How Your Devices Work Together (Local-First · Mac-as-Backend)
+
+MoMo follows a **local-first, Mac-as-backend** architecture: every audio clip, transcript, voiceprint, SQLite index, and plain-Markdown note lives on your own devices with zero third-party cloud server. Heavy CoreML speech/acoustic inference and long-running agent tasks execute on your Mac backend, while Apple Watch and iPhone stay fast, battery-friendly, and fully capable of offline capture and local caching whenever away from your Mac.
 
 ```mermaid
 flowchart LR
