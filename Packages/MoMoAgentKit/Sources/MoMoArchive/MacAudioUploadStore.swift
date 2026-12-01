@@ -276,7 +276,7 @@ extension ArchiveStore {
             JOIN chunks c ON c.id = u.chunk_id
             JOIN sessions s ON s.id = c.session_id
             WHERE u.upload_state = 'uploaded' AND s.deleted = 0 AND j.state != 'complete'
-              AND (j.state != 'failed' OR (j.error_code = 'mac_transcription_failed' AND COALESCE(u.failed_status_recheck_at, 0) <= ?))
+              AND (j.state != 'failed' OR COALESCE(u.failed_status_recheck_at, 0) <= ?)
             ORDER BY (j.state = 'failed'), u.uploaded_at DESC, u.chunk_id ASC
             LIMIT ? OFFSET ?
             """, [.double(now.timeIntervalSince1970), .integer(Int64(limit)), .integer(Int64(offset))])
@@ -329,7 +329,7 @@ extension ArchiveStore {
                 case "pending", "processing":
                     let resumed = try database.rows("""
                         UPDATE transcription_jobs SET state='pending', error_code=NULL
-                        WHERE chunk_id=? AND state='failed' AND error_code='mac_transcription_failed' RETURNING chunk_id
+                        WHERE chunk_id=? AND state='failed' RETURNING chunk_id
                         """, [.text(chunkID.uuidString)])
                     changed += resumed.count
                     continue
@@ -363,6 +363,29 @@ extension ArchiveStore {
             }
         }
         return changed
+    }
+
+    /// Clears local failure backoff and transitions failed chunks in `sessionID` back to `pending`
+    /// after the user manually requests re-transcription from the Timeline detail view.
+    public func resetFailedMacAudioChunksForRetry(sessionID: UUID) throws -> Int {
+        var updated = 0
+        try database.transaction {
+            try database.execute("""
+                UPDATE mac_audio_uploads
+                SET failed_status_recheck_at = NULL,
+                    next_retry_at = CASE WHEN upload_state = 'failed' THEN NULL ELSE next_retry_at END
+                WHERE chunk_id IN (SELECT id FROM chunks WHERE session_id = ?)
+                """, [.text(sessionID.uuidString)])
+            let rows = try database.rows("""
+                UPDATE transcription_jobs
+                SET state = 'pending', error_code = NULL
+                WHERE chunk_id IN (SELECT id FROM chunks WHERE session_id = ?)
+                  AND state = 'failed'
+                RETURNING chunk_id
+                """, [.text(sessionID.uuidString)])
+            updated = rows.count
+        }
+        return updated
     }
 
     public func macAudioUploadCounts() throws -> MacAudioUploadCounts {

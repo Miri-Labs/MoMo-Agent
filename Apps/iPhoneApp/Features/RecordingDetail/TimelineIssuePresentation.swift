@@ -67,9 +67,10 @@ struct TimelineIssuePresentation: Identifiable {
         for issue in sorted {
             let candidate = Self(issue: issue, frames: issue.source.frames, failure: nil)
             if let last = coalesced.last,
-               last.isPendingWaiting,
-               candidate.isPendingWaiting,
                last.issue.kind == candidate.issue.kind,
+               (last.isPendingWaiting && candidate.isPendingWaiting
+                || (last.issue.kind == .transcriptionFailed
+                    && last.issue.source.sessionID == candidate.issue.source.sessionID)),
                candidate.start.timeIntervalSince(last.end) <= 5.0 {
                 let extendedEnd = max(last.end, candidate.end)
                 coalesced[coalesced.count - 1] = Self(

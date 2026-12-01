@@ -18,6 +18,7 @@ struct TimelineDetailView: View {
     #if DEBUG
     var readingPositionObserver: (@MainActor (TimelineReadingDiagnostic) -> Void)? = nil
     #endif
+    @Environment(AudioUploadCoordinator.self) private var uploader: AudioUploadCoordinator?
     @State private var window: TimelineWindow?
     @State private var entries: [TimelineDetailEntry] = []
     @State private var readableSpans: Set<UUID> = []
@@ -25,6 +26,7 @@ struct TimelineDetailView: View {
     @State private var references: [SourceReference] = []
     @State private var failure: String?
     @State private var resolvingIssueSessionID: UUID?
+    @State private var retryingIssueSessionID: UUID?
     @State private var selectedMarkID: UUID?
     @State private var initialMarkConsumed = false
     @State private var readingPosition = ScrollPosition(idType: TimelineDetailEntry.ID.self)
@@ -261,6 +263,25 @@ struct TimelineDetailView: View {
             if !issue.isPendingWaiting || issue.issue.kind == .transcriptUnavailable {
                 Text(issue.explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
             }
+            if issue.issue.kind == .transcriptionFailed, let uploader {
+                let sessionID = issue.issue.source.sessionID
+                Button(retryingIssueSessionID == sessionID ? String(localized: "正在重试…") : issue.retryTitle) {
+                    retryingIssueSessionID = sessionID
+                    failure = nil
+                    Task {
+                        defer { retryingIssueSessionID = nil }
+                        do {
+                            try await uploader.retryFailedTranscription(sessionID: sessionID)
+                            await load()
+                        } catch {
+                            failure = String(localized: "暂时无法通知 Mac 重试，请检查 Mac 连接后再试。")
+                        }
+                    }
+                }
+                .phoneText(.menu).frame(minHeight: 44)
+                .disabled(retryingIssueSessionID != nil)
+                .accessibilityIdentifier("timeline.issue.retry.\(issue.id)")
+            }
             if issue.issue.kind == .transcriptUnavailable {
                 let sessionID = issue.issue.source.sessionID
                 HStack(spacing: 16) {
@@ -327,6 +348,20 @@ struct TimelineDetailView: View {
                             clusterID: effective.attribution?.clusterID
                         ) {
                             if let onSpeakersChanged { await onSpeakersChanged() }
+                            await load()
+                        }
+                    },
+                    enqueueMacMutation: { sources, previousSpeaker, optimisticSpeaker, optimisticAttribution, scope, operation in
+                        library.enqueueMacSpeakerMutation(
+                            sources: sources,
+                            previousSpeaker: previousSpeaker,
+                            optimisticSpeaker: optimisticSpeaker,
+                            optimisticAttribution: optimisticAttribution,
+                            scope: scope,
+                            clusterID: effective.attribution?.clusterID,
+                            operation: operation
+                        ) {
+                            await library.refresh(inspectFiles: false)
                             await load()
                         }
                     }

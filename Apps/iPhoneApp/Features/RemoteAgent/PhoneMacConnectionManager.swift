@@ -63,15 +63,36 @@ final class PhoneMacConnectionManager {
         guard let monitor else { return }
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
-            let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
-                .map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
             let satisfied = path.status == .satisfied
+            let signature = Self.primaryPathSignature(for: path)
             Task { @MainActor in
                 guard let self, let monitor, self.monitor === monitor else { return }
-                self.pathChanged(signature: "\(satisfied):\(interfaces)", satisfied: satisfied)
+                self.pathChanged(signature: signature, satisfied: satisfied)
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.momoagent.remote.path"))
+    }
+
+    /// Computes a path signature anchored to the primary active interface (wired > wifi > cellular > other)
+    /// so iOS Wi-Fi Assist / multipath secondary cellular toggles do not cause spurious `.checking` pauses
+    /// or forced tailnet wakes while real interface switches still re-probe immediately.
+    private nonisolated static func primaryPathSignature(for path: NWPath) -> String {
+        guard path.status == .satisfied else { return "false:none" }
+        let orderedTypes: [(NWInterface.InterfaceType, String)] = [
+            (.wiredEthernet, "wired"),
+            (.wifi, "wifi"),
+            (.cellular, "cellular"),
+            (.other, "other"),
+        ]
+        for (type, label) in orderedTypes where path.usesInterfaceType(type) {
+            let names = path.availableInterfaces
+                .filter { $0.type == type }
+                .map(\.name)
+                .sorted()
+                .joined(separator: ",")
+            return "true:\(label):\(names)"
+        }
+        return "true:other"
     }
 
     func background() {
@@ -145,6 +166,9 @@ final class PhoneMacConnectionManager {
         let seen = confirmations
         let revision = pathRevision
         attemptID = UUID()
+        // Entering `.checking` sets `permitsTransfers = false`; ensure `confirmed()` notifies listeners
+        // (e.g. `AudioUploadCoordinator`) once the probe succeeds so paused transfers always resume.
+        needsRestoreNotification = true
         state = .checking
         let task = Task { [weak self] in
             guard let self else { return }

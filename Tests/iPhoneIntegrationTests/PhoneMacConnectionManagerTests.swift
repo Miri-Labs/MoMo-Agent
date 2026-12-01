@@ -176,4 +176,28 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(manager.state, .idle)
         XCTAssertNil(manager.lastConfirmedAt)
     }
+
+    func testRequestFailureProbeReturningToReadyNotifiesRestoredSoTransfersResume() async throws {
+        var restorations = 0
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in },
+            onFailure: { _ in XCTFail("Probe succeeded") },
+            onRestored: { restorations += 1 }
+        )
+        defer { manager.background() }
+        manager.foreground(monitor: nil)
+        let initial = try XCTUnwrap(manager.request(.manual))
+        await initial.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(restorations, 1)
+
+        // Transitioning .ready -> .checking cuts permitsTransfers=false; confirming back to .ready must notify onRestored.
+        let recheck = try XCTUnwrap(manager.request(.requestFailure))
+        XCTAssertFalse(manager.permitsTransfers)
+        await recheck.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertTrue(manager.permitsTransfers)
+        XCTAssertEqual(restorations, 2)
+    }
 }
