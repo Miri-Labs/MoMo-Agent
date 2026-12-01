@@ -1680,7 +1680,7 @@ public final class RemoteTaskStore {
             case .invalidSubmission: "请输入不超过 16 KB 的文字。"
             case .unsupportedServer: "Mac 尚不支持持久任务投递，请检查运行版本。"
             case .unsupportedRecordingReferences: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
-            case .recordingReferenceChanged: "引用的录音已变化或被删除，请重新选择录音。"
+            case .recordingReferenceChanged: "引用的录音已变化或被删除"
             case .draftOccupied: "请先处理当前聊天草稿，再重新选择录音。"
             case .invalidResponse: "Mac 返回的任务身份不一致，需要核对原任务。"
             case .expiredReceipt: "接收回执已超过安全重试时间，请在 Mac 核对原任务；不会自动重新执行。"
