@@ -91,6 +91,17 @@ private struct RemoteDesktopSessionView: View {
                 .frame(width: 1, height: 1).opacity(0.01)
         }
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                if let badge = session.telemetry?.compactBadge {
+                    Text(badge)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.quaternary, in: Capsule())
+                        .accessibilityIdentifier("desktop.telemetryBadge")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 if session.canControl {
                     Button(keyboard ? "收起键盘" : "键盘", systemImage: keyboard ? "keyboard.chevron.compact.down" : "keyboard") { keyboard.toggle() }

@@ -156,6 +156,32 @@ def main() -> int:
           and "j.state = 'complete'" in retention,
           "Retention.swift: pruneUploadedMacAudio must require verified upload_state, remote_sha256, and settled transcription")
 
+    # 10. Connection Manager T3/Orca invariants & persistent multiplexed Relay
+    conn_mgr = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneMacConnectionManager.swift")
+    check("case longForeground" in conn_mgr
+          and "func reportUnansweredRequest(" in conn_mgr
+          and "backoffResetAfter" in conn_mgr
+          and "isProbingLiveSession" in conn_mgr,
+          "PhoneMacConnectionManager.swift: must implement long-resume fast probe, silent-socket check, stability window, and non-disruptive live probe")
+    relay_transport = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayTransport.swift")
+    check("private actor RelaySessionPool" in relay_transport
+          and "t: \"hcancel\"" in relay_transport,
+          "RelayTransport.swift: must multiplex concurrent streams over a persistent E2E WebSocket session with hcancel")
+
+    # 11. Remote Desktop UU-style low-latency invariants (zero-alloc multi-source UDP bridge, NV12 zero-copy, async capture, fast in-process input)
+    momo_media = read("Vendor/TailscaleKit/momo_media.go")
+    check("ReadFromUDPAddrPort" in momo_media and "allowedSources" in momo_media,
+          "momo_media.go: must use zero-alloc ReadFromUDPAddrPort and multi-source local candidate pinning")
+    vid_capture = read("Apps/MacApp/Desktop/DesktopVideoCapture.swift")
+    check("kCVPixelFormatType_420YpCbCr8BiPlanarFullRange" in vid_capture,
+          "DesktopVideoCapture.swift: must capture native hardware zero-copy NV12 (420f) directly for VideoToolbox")
+    vid_host = read("Apps/MacApp/Desktop/DesktopVideoHost.swift")
+    check("captureStartTask = Task" in vid_host and "performFastInput(" in vid_host,
+          "DesktopVideoHost.swift: must start SCStream asynchronously after offer answer and use in-process fast input")
+    desktop_rtc = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentRTC/DesktopRTC.swift")
+    check("momo-desktop-fast-v1" in desktop_rtc and "iceCheckMinInterval" in desktop_rtc,
+          "DesktopRTC.swift: must configure 20ms ICE pacing and fast unordered pointer DataChannel")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
