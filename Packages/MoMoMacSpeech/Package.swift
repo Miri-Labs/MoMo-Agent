@@ -35,6 +35,7 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("SoundAnalysis"),
                 .linkedFramework("Network"),
             ]
         ),
