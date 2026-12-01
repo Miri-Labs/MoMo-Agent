@@ -7,7 +7,7 @@
   "method": "Complete tracked source snapshot from upstream HEAD plus compiled ESM/CJS bundle in lib/ so MoMo Agent runs dsh-superagent without shipping TypeScript build tools",
   "host_harness": {
     "package": "@deepseek-ai/dsh",
-    "version": "0.2.1-rc.5",
+    "version": "0.2.2-rc.5",
     "repository": "https://github.com/deepseek-ai/deepseek-harness"
   },
   "license": "MIT",
@@ -62,6 +62,11 @@
       "file": "src/app/sessions.ts, src/app/tools/momo-pim.ts",
       "reason": "Default speaker candidates to quiet accumulation; require a concrete benefit and current-task or cross-day recurring-person context before the shared once-per-day question selector considers them. Prevent per-person roll calls and duplicate asks outside the selector.",
       "validation": "tests/momo-pim.spec.ts, typecheck/build, Tests/AgentRuntime/test_personal_context.py and personal_context_live.py."
+    },
+    {
+      "file": "package.json, pnpm-lock.yaml, src/app/http.ts, src/app/resources.ts, src/client/deployment.tsx, lib/",
+      "reason": "Upgrade host DeepSeek Harness runtime from @deepseek-ai/dsh 0.2.1-rc.5 to 0.2.2-rc.5 (with @deepseek-ai/cordis 4.1.0 and @deepseek-ai/schemastery 3.19.0), adapt to webServer.port optional typing, SessionController.events() pagination, ConfigFormSnapshot writable semantics, and rebuild compiled lib/ bundle.",
+      "validation": "Vendor/SuperAgent LC_ALL=C pnpm check (tsc + vitest + tsdown) and Tests/AgentRuntime/test_superagent_runtime.py."
     }
   ]
 }

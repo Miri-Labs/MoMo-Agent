@@ -22,7 +22,7 @@ from transcript_speakers import classify_transcript_span
 
 SUPERAGENT_SOURCE = REPOSITORY / "Vendor/SuperAgent"
 SUPERAGENT_UPSTREAM = REPOSITORY / "Vendor/SuperAgent.UPSTREAM.json"
-DSH_VERSION = "0.2.1-rc.5"
+DSH_VERSION = "0.2.2-rc.5"
 
 def format_transcript_span_line(dt_str: str, span: dict) -> str:
     """Format a transcript span with explicit owner, known-other, or unverified speaker tags."""

@@ -4389,8 +4389,31 @@ const triggerLine = (trigger) => ({
 	chars: trigger.text.length,
 	read: `trigger/${trigger.id}`
 });
-async function transcript(host, ticketId) {
-	return (await host.context.sessionController.inspect(workerSessionId(ticketId))).events;
+async function transcript(host, ticketId, signal) {
+	const sessionId = workerSessionId(ticketId);
+	const events = [];
+	const abortSignal = signal ?? new AbortController().signal;
+	let throughSeq;
+	let beforeSeq;
+	for (;;) {
+		const page = await host.context.sessionController.events({
+			address: {
+				kind: "session",
+				sessionId
+			},
+			...throughSeq !== void 0 ? { throughSeq } : {},
+			...beforeSeq !== void 0 ? { beforeSeq } : {},
+			maxMessages: 200
+		}, abortSignal);
+		const batch = page.records.map((record) => record.event);
+		events.unshift(...batch);
+		if (!page.hasMore || batch.length === 0) break;
+		if (throughSeq === void 0) throughSeq = page.cursor;
+		const firstSeq = page.records[0]?.event.seq;
+		if (firstSeq === void 0 || firstSeq <= 0 || firstSeq === beforeSeq) break;
+		beforeSeq = firstSeq;
+	}
+	return events;
 }
 const ROUTES = [
 	["tickets", (read) => {
@@ -4597,7 +4620,7 @@ const ROUTES = [
 			if (message === void 0) throw new Error("Unknown ticket input");
 			body = message;
 		} else if (section === "message" && part && /^\d+$/.test(part)) {
-			const event = (await transcript(host, id))[Number(part)];
+			const event = (await transcript(host, id, signal))[Number(part)];
 			const entry = event && transcriptEntry(event);
 			if (!entry) throw new Error("Unknown transcript entry");
 			body = JSON.stringify(entry);
@@ -4608,7 +4631,7 @@ const ROUTES = [
 		} else if (part !== void 0) throw new Error("Unknown context resource");
 		else if (section === "assignment") body = ticket.execution?.assignment ?? "";
 		else if (section === "result") body = latestReport(ticket)?.summary ?? "";
-		else if (section === "transcript") body = (await transcript(host, id)).flatMap((event, index) => {
+		else if (section === "transcript") body = (await transcript(host, id, signal)).flatMap((event, index) => {
 			const entry = transcriptEntry(event);
 			const said = entry?.message.content.map((block) => block.type === "text" ? block.text : `[${block.type}]`).join(" ") ?? "";
 			return entry ? [{
@@ -8865,7 +8888,8 @@ function registerHttp(ctx, runtime) {
 				res.end();
 				return;
 			}
-			if (!sameOrigin(req, ctx.webServer.port)) {
+			const port = ctx.webServer.port;
+			if (port === void 0 || !sameOrigin(req, port)) {
 				json(res, 403, { error: "Same-origin management request required" });
 				return;
 			}
