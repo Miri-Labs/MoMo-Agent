@@ -55,7 +55,9 @@ struct IllustrationJourneyStop: Identifiable, Equatable {
 
     static func group(items: [LifeIllustration]) -> [Self] {
         let sorted = items.sorted { $0.windowStart < $1.windowStart }
-        let allWaypoints = sorted.flatMap(\.routePoints).filter { $0.kind == "waypoint" }.sorted { $0.timestamp < $1.timestamp }
+        let allWaypoints = sorted.flatMap(\.routePoints)
+            .filter { $0.kind == "waypoint" || $0.kind == "visit" }
+            .sorted { $0.timestamp < $1.timestamp }
         var groups: [[LifeIllustration]] = []
 
         for item in sorted {
@@ -101,11 +103,28 @@ struct IllustrationJourneyStop: Identifiable, Equatable {
 }
 
 struct IllustrationJourneyLeg: Identifiable {
+    let id: String
     let origin: IllustrationJourneyStop
     let destination: IllustrationJourneyStop
     let coordinates: [CLLocationCoordinate2D]
-    var id: String { origin.id + "/" + destination.id }
+    private let customTimeCaption: String?
+
+    init(
+        id: String? = nil,
+        origin: IllustrationJourneyStop,
+        destination: IllustrationJourneyStop,
+        coordinates: [CLLocationCoordinate2D],
+        customTimeCaption: String? = nil
+    ) {
+        self.id = id ?? (origin.id + "/" + destination.id)
+        self.origin = origin
+        self.destination = destination
+        self.coordinates = coordinates
+        self.customTimeCaption = customTimeCaption
+    }
+
     var timeCaption: String? {
+        if let customTimeCaption { return customTimeCaption }
         guard let departure = origin.illustrations.last?.placeEnd,
               let arrival = destination.illustrations.first?.placeStart,
               arrival >= departure else { return nil }
@@ -118,23 +137,119 @@ struct IllustrationJourneyLeg: Identifiable {
 
     static func make(stops: [IllustrationJourneyStop], allItems: [LifeIllustration]) -> [Self] {
         let located = stops.filter { $0.coordinate != nil }
-        let points = allItems.flatMap(\.routePoints).sorted { $0.timestamp < $1.timestamp }
-        return zip(located, located.dropFirst()).compactMap { origin, destination in
-            guard let from = origin.coordinate, let to = destination.coordinate,
-                  MKMapPoint(from).distance(to: MKMapPoint(to)) > 30 else { return nil }
+        guard !located.isEmpty else { return [] }
+
+        // Deduplicate route points replicated across every illustration snapshot of the day.
+        var seenPointKeys = Set<String>()
+        let points: [LifeIllustrationRoutePoint] = allItems
+            .flatMap(\.routePoints)
+            .filter { $0.kind == "waypoint" || $0.kind == "visit" }
+            .sorted { $0.timestamp < $1.timestamp }
+            .filter { pt in
+                let coord = CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
+                guard CLLocationCoordinate2DIsValid(coord) else { return false }
+                let key = "\(Int(pt.timestamp.rounded())):\(Int((pt.latitude * 10_000).rounded())),\(Int((pt.longitude * 10_000).rounded()))"
+                return seenPointKeys.insert(key).inserted
+            }
+
+        var legs: [Self] = []
+
+        // 1) Leading commute leg: e.g. departed from Home before the first recorded illustration at Office.
+        if let first = located.first, let firstCoord = first.coordinate {
+            let firstStart = first.illustrations.first?.placeStart ?? first.startTime
+            let firstPt = MKMapPoint(firstCoord)
+            let leading = points.filter { $0.timestamp < firstStart }
+            if let earliestFarIdx = leading.firstIndex(where: {
+                firstPt.distance(to: MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude))) > 400
+            }) {
+                let slice = leading[earliestFarIdx...]
+                var coords: [CLLocationCoordinate2D] = []
+                for pt in slice {
+                    let c = CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
+                    if let last = coords.last {
+                        if MKMapPoint(last).distance(to: MKMapPoint(c)) > 30 { coords.append(c) }
+                    } else {
+                        coords.append(c)
+                    }
+                }
+                if let last = coords.last, MKMapPoint(last).distance(to: firstPt) > 30 {
+                    coords.append(firstCoord)
+                }
+                if coords.count >= 2 {
+                    let caption: String? = {
+                        guard let dep = slice.first?.timestamp, firstStart >= dep, firstStart - dep <= 3 * 3600 else { return nil }
+                        return first.primary.clock(dep) + " → " + first.primary.clock(firstStart)
+                    }()
+                    legs.append(Self(
+                        id: "lead/\(first.id)",
+                        origin: first,
+                        destination: first,
+                        coordinates: coords,
+                        customTimeCaption: caption
+                    ))
+                }
+            }
+        }
+
+        // 2) Stop-to-stop legs (including round-trip loops whose endpoints are at the same place
+        //    when intermediate waypoints/visits wandered > 200 m away, e.g. Office -> Home -> Office).
+        for (origin, destination) in zip(located, located.dropFirst()) {
+            guard let from = origin.coordinate, let to = destination.coordinate else { continue }
             let start = origin.illustrations.last?.placeEnd ?? origin.endTime
             let end = destination.illustrations.first?.placeStart ?? destination.startTime
-            let waypoints = points.filter { $0.kind == "waypoint" && $0.timestamp >= start && $0.timestamp <= end }
+            let transitPoints = points.filter { $0.timestamp >= start && $0.timestamp <= end }
+            let fromPt = MKMapPoint(from)
+            let directDist = fromPt.distance(to: MKMapPoint(to))
+            let wanderedLoop = transitPoints.contains { pt in
+                fromPt.distance(to: MKMapPoint(CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude))) > 200
+            }
+            guard directDist > 30 || wanderedLoop else { continue }
             var coordinates = [from]
-            for point in waypoints {
+            for point in transitPoints {
                 let coordinate = CLLocationCoordinate2D(latitude: point.latitude, longitude: point.longitude)
                 if let last = coordinates.last, MKMapPoint(last).distance(to: MKMapPoint(coordinate)) > 30 {
                     coordinates.append(coordinate)
                 }
             }
-            coordinates.append(to)
-            return Self(origin: origin, destination: destination, coordinates: coordinates)
+            if let last = coordinates.last, MKMapPoint(last).distance(to: MKMapPoint(to)) > 30 || coordinates.count == 1 {
+                coordinates.append(to)
+            }
+            legs.append(Self(origin: origin, destination: destination, coordinates: coordinates))
         }
+
+        // 3) Trailing commute leg: departed after the last located illustration.
+        if let last = located.last, let lastCoord = last.coordinate {
+            let lastEnd = last.illustrations.last?.placeEnd ?? last.endTime
+            let lastPt = MKMapPoint(lastCoord)
+            let trailing = points.filter { $0.timestamp > lastEnd }
+            if let latestFarIdx = trailing.lastIndex(where: {
+                lastPt.distance(to: MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude))) > 400
+            }) {
+                let slice = trailing[...latestFarIdx]
+                var coords: [CLLocationCoordinate2D] = [lastCoord]
+                for pt in slice {
+                    let c = CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
+                    if let prev = coords.last, MKMapPoint(prev).distance(to: MKMapPoint(c)) > 30 {
+                        coords.append(c)
+                    }
+                }
+                if coords.count >= 2 {
+                    let caption: String? = {
+                        guard let arr = slice.last?.timestamp, arr >= lastEnd, arr - lastEnd <= 3 * 3600 else { return nil }
+                        return last.primary.clock(lastEnd) + " → " + last.primary.clock(arr)
+                    }()
+                    legs.append(Self(
+                        id: "\(last.id)/trail",
+                        origin: last,
+                        destination: last,
+                        coordinates: coords,
+                        customTimeCaption: caption
+                    ))
+                }
+            }
+        }
+
+        return legs
     }
 }
 
@@ -356,22 +471,18 @@ func journeyWorldRouteSample(_ points: [MKMapPoint], fraction: Double) -> (point
 enum JourneyRoadRoutePlanner {
     /// Minimum perpendicular deviation from the straight chord before keeping an intermediate waypoint.
     static let bendDeviationMeters: CLLocationDistance = 220
-    /// Minimum total chord distance before splitting a leg at an intermediate waypoint.
-    static let minimumSplitChordMeters: CLLocationDistance = 600
-    /// Maximum number of intermediate waypoints retained per leg (at most 3 MKDirections segments).
-    static let maxIntermediateAnchors = 2
+    /// Maximum number of intermediate waypoints retained per leg (at most 4 parallel MKDirections segments,
+    /// preserving round-trip apexes like Office -> Home -> Office as well as outbound/inbound bends).
+    static let maxIntermediateAnchors = 3
     /// Trips shorter than 2 km default to walking; longer trips default to road/automobile routing.
     static let walkingThresholdMeters: CLLocationDistance = 2_000
 
     static func selectAnchors(_ coordinates: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
         let valid = coordinates.filter(CLLocationCoordinate2DIsValid)
-        guard valid.count > 2, let first = valid.first, let last = valid.last else { return valid }
+        guard valid.count > 2 else { return valid }
 
-        let startPt = MKMapPoint(first)
-        let endPt = MKMapPoint(last)
-        let chordMeters = startPt.distance(to: endPt)
-        guard chordMeters >= minimumSplitChordMeters else { return [first, last] }
-
+        // Never drop intermediate waypoints just because start & end are close: round-trip legs
+        // (e.g. Office -> Home 8.5km away -> Office) have tiny chord length yet huge true deviation!
         var chosenIndices: [Int] = [0, valid.count - 1]
         for _ in 0..<maxIntermediateAnchors {
             var bestIdx: Int?
@@ -386,8 +497,8 @@ enum JourneyRoadRoutePlanner {
                     let p = MKMapPoint(valid[candidateIdx])
                     let dev = perpendicularDistanceMeters(point: p, segmentStart: a, segmentEnd: b)
                     if dev > bestMeters,
-                       p.distance(to: a) >= 300,
-                       p.distance(to: b) >= 300 {
+                       p.distance(to: a) >= 220,
+                       p.distance(to: b) >= 220 {
                         bestMeters = dev
                         bestIdx = candidateIdx
                     }
@@ -412,7 +523,7 @@ enum JourneyRoadRoutePlanner {
             let lon = Int((coord.longitude * 10_000).rounded())
             return "\(lat),\(lon)"
         }.joined(separator: ";")
-        return "v2:\(encoded)"
+        return "v3:\(encoded)"
     }
 
     private static func perpendicularDistanceMeters(
