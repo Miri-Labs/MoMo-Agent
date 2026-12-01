@@ -6,9 +6,9 @@
 
 **让生活成为你的上下文 —— 全天候无感记录 · 完全自托管（Self-Hosted）的开源个人智能体**
 
-*本地 CoreML 语音转录与环境感知永久免费 · 直接复用 Codex / Claude 订阅 · 会自己生长与整理的长期记忆*
+*Local-First · Mac-as-Backend 架构 · 本地 CoreML 语音与环境感知永久免费 · 会自己生长与整理的长期记忆*
 
-[![Version](https://img.shields.io/badge/version-v0.8.30-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.31-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20模型包-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
@@ -21,9 +21,9 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 
 ---
 
-**MoMo Agent** 是专为 **Apple Watch、iPhone 与 Mac** 原生打造的开源、完全自托管（Self-Hosted）**全天候个人智能体**。
+**MoMo Agent** 是专为 **Apple Watch、iPhone 与 Mac** 原生打造的开源、**Local-First（本地优先）+ Mac-as-Backend（Mac 即个人后端）** 全天候个人智能体。
 
-戴上手表或蓝牙耳机自然度过每一天：录音通过内置加密私网无缝同步到你自己的 **Apple Silicon Mac**，在本地**永久免费**完成高精度 CoreML 语音转写、说话人声纹识别与双引擎环境声学感知。贴心管家 **Momo** 直接复用你已有的 **Codex** 或 **Claude** 订阅，把散落的对话与生活氛围沉淀为**会自己整理的长期记忆库**、生成**晨间简报与每日手账插画**，并替你打理提醒事项、日历与备忘录——**不经过任何第三方云端，也没有额外 API Token 账单。**
+你的 **Apple Silicon Mac 就是你的私密个人后端**：高精度 CoreML 语音转写、说话人声纹识别、双引擎环境声学感知、长期记忆整理与智能体任务全部在 Mac 本地以**零推理费用**运行；**Apple Watch** 与 **iPhone** 保持轻量省电、支持完全离线采集与本地缓存，并在联网时通过内置加密私网直连同步到你的 Mac。贴心管家 **Momo** 直接复用你已有的 **Codex** 或 **Claude** 订阅，把散落的对话与生活氛围沉淀为**会自己整理的长期记忆库**、生成**晨间简报与每日手账插画**，并替你打理提醒事项、日历与备忘录——**不依赖任何第三方云端服务器，也没有额外 API Token 账单。**
 
 <p align="center">
   <img src="docs/assets/devices-3d-zh.png" width="100%" alt="Apple Watch、iPhone 与 Mac mini 协同工作的自托管个人智能体。" />
@@ -66,7 +66,9 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 
 ---
 
-### 三端如何协同工作
+### 三端如何协同工作（Local-First · Mac-as-Backend）
+
+MoMo 采用 **Local-First（本地优先）+ Mac-as-Backend（Mac 作为个人后端）** 架构：所有原始录音、转写文本、声纹特征、SQLite 索引与纯文本 Markdown 记忆全部沉淀在你的自有设备本地，不经过任何第三方云端后端。重度 CoreML 语音/环境音推理与常驻智能体编排集中在 Mac 后端运行，Apple Watch 和 iPhone 保持轻量低功耗，断网时照常离线录音与本地回看，恢复连接后自动增量同步。
 
 ```mermaid
 flowchart LR
