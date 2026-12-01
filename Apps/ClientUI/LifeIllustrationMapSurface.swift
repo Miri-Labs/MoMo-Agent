@@ -163,6 +163,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         private weak var routeRenderer: JourneyRouteRenderer?
         private var stopAnnotations: [String: JourneyStopAnnotation] = [:]
         private var lastRenderedLatitudeDelta: Double = 0
+        private var recentDirectTap: (stopID: String, time: TimeInterval)?
         private var task: Task<Void, Never>?
         private var graceTask: Task<Void, Never>?
         private var directions: MKDirections?
@@ -244,8 +245,10 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 }
             } else {
                 rebuildRouteOverlay(on: map, force: false)
-                syncAnnotations(on: map)
-                syncDecorations(on: map)
+                let annotationsChanged = syncAnnotations(on: map)
+                if annotationsChanged || !renderedLegs.isEmpty {
+                    syncDecorations(on: map)
+                }
             }
             if let command = parent.command, command.id != lastCommandID {
                 lastCommandID = command.id
@@ -297,15 +300,18 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             map.addOverlay(overlay, level: .aboveLabels)
         }
 
-        private func syncAnnotations(on map: MKMapView) {
+        @discardableResult
+        private func syncAnnotations(on map: MKMapView) -> Bool {
             let locatedStops = parent.stops.compactMap { stop in
                 stop.coordinate.map { (stop, $0) }
             }
             let validIDs = Set(locatedStops.map { $0.0.id })
             let removed = stopAnnotations.filter { !validIDs.contains($0.key) }
+            var changed = false
             if !removed.isEmpty {
                 map.removeAnnotations(Array(removed.values))
                 for key in removed.keys { stopAnnotations.removeValue(forKey: key) }
+                changed = true
             }
             var toAdd: [JourneyStopAnnotation] = []
             for (stop, coord) in locatedStops {
@@ -316,15 +322,20 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 if let existing = stopAnnotations[stop.id] {
                     if existing.coordinate.latitude != coord.latitude || existing.coordinate.longitude != coord.longitude {
                         existing.coordinate = coord
+                        changed = true
                     }
                     let appearanceChanged = existing.isDark != parent.isDark || existing.labelText != label
                         || existing.featured != featured || existing.artwork != artwork
-                    existing.featured = featured
-                    existing.artwork = artwork
-                    existing.isDark = parent.isDark
-                    existing.labelText = label
-                    if appearanceChanged, let view = map.view(for: existing) as? JourneyStickerAnnotationView {
-                        view.configure(with: existing)
+                    if appearanceChanged {
+                        existing.featured = featured
+                        existing.artwork = artwork
+                        existing.isDark = parent.isDark
+                        existing.labelText = label
+                        changed = true
+                        if let view = map.view(for: existing) as? JourneyStickerAnnotationView {
+                            view.onDirectTap = { [weak self] id in self?.handleDirectTap(stopID: id) }
+                            view.configure(with: existing)
+                        }
                     }
                 } else {
                     let annotation = JourneyStopAnnotation(stopID: stop.id, coordinate: coord, labelText: label, isDark: parent.isDark)
@@ -332,9 +343,16 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                     annotation.artwork = artwork
                     stopAnnotations[stop.id] = annotation
                     toAdd.append(annotation)
+                    changed = true
                 }
             }
             if !toAdd.isEmpty { map.addAnnotations(toAdd) }
+            return changed
+        }
+
+        private func handleDirectTap(stopID: String) {
+            recentDirectTap = (stopID, ProcessInfo.processInfo.systemUptime)
+            selectStop(id: stopID)
         }
 
         private func selectStop(id: String) {
@@ -433,6 +451,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 annotation: stopAnnotation,
                 reuseIdentifier: JourneyStickerAnnotationView.reuseID
             )
+            view.onDirectTap = { [weak self] id in self?.handleDirectTap(stopID: id) }
             view.configure(with: stopAnnotation)
             return view
         }
@@ -441,9 +460,14 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             if let annotation = view.annotation {
                 mapView.deselectAnnotation(annotation, animated: false)
             }
-            if let stopAnnotation = view.annotation as? JourneyStopAnnotation {
-                selectStop(id: stopAnnotation.stopID)
+            guard let stopAnnotation = view.annotation as? JourneyStopAnnotation else { return }
+            if let recent = recentDirectTap,
+               recent.stopID == stopAnnotation.stopID,
+               ProcessInfo.processInfo.systemUptime - recent.time < 0.45 {
+                recentDirectTap = nil
+                return
             }
+            selectStop(id: stopAnnotation.stopID)
         }
 
         func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
@@ -643,11 +667,209 @@ private final class JourneyStopAnnotation: NSObject, MKAnnotation {
     }
 }
 
+/// Thread-safe pure CoreGraphics marker rasterizer + cache for map sticker pins.
+/// Replaces per-tap SwiftUI `ImageRenderer` instantiation so selecting a sticker is an O(1) cache hit.
+final class JourneyMarkerImageCache: @unchecked Sendable {
+    static let shared = JourneyMarkerImageCache()
+    static let anchorSize: CGFloat = 12
+
+    private let cache: NSCache<NSString, PlatformIllustrationImage> = {
+        let store = NSCache<NSString, PlatformIllustrationImage>()
+        store.countLimit = 256
+        store.totalCostLimit = 32 * 1024 * 1024
+        return store
+    }()
+
+    static func cacheKey(artworkURL: URL?, featured: Bool, isDark: Bool, scale: CGFloat) -> NSString {
+        let bucketScale = max(2, Int(scale.rounded()))
+        let urlPart = artworkURL?.absoluteString ?? "placeholder"
+        return "\(urlPart)|\(featured ? 1 : 0)|\(isDark ? 1 : 0)|\(bucketScale)" as NSString
+    }
+
+    func cached(artworkURL: URL?, featured: Bool, isDark: Bool, scale: CGFloat) -> PlatformIllustrationImage? {
+        cache.object(forKey: Self.cacheKey(artworkURL: artworkURL, featured: featured, isDark: isDark, scale: scale))
+    }
+
+    /// Pre-renders both unselected and featured marker variants off the main thread.
+    func prewarm(url: URL, isDark: Bool, scale: CGFloat) async {
+        let s = max(2, scale.rounded())
+        let hasNormal = cached(artworkURL: url, featured: false, isDark: isDark, scale: s) != nil
+        let hasFeatured = cached(artworkURL: url, featured: true, isDark: isDark, scale: s) != nil
+        if hasNormal && hasFeatured { return }
+        guard let artwork = await LifeIllustrationImageCache.shared.loadArtwork(url) else { return }
+        if Task.isCancelled { return }
+        await Task.detached(priority: .userInitiated) { [self] in
+            if !hasNormal {
+                _ = self.image(artwork: artwork, artworkURL: url, featured: false, isDark: isDark, scale: s)
+            }
+            if !hasFeatured {
+                _ = self.image(artwork: artwork, artworkURL: url, featured: true, isDark: isDark, scale: s)
+            }
+        }.value
+    }
+
+    func image(
+        artwork: PlatformIllustrationImage?,
+        artworkURL: URL?,
+        featured: Bool,
+        isDark: Bool,
+        scale: CGFloat
+    ) -> PlatformIllustrationImage {
+        let effectiveURL = artwork == nil ? nil : artworkURL
+        let s = max(2, scale.rounded())
+        let key = Self.cacheKey(artworkURL: effectiveURL, featured: featured, isDark: isDark, scale: s)
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        let rendered = Self.renderMarker(artwork: artwork, featured: featured, isDark: isDark, scale: s)
+        let cost = Int(rendered.size.width * rendered.size.height * s * s * 4)
+        cache.setObject(rendered, forKey: key, cost: max(1, cost))
+        return rendered
+    }
+
+    private static func renderMarker(
+        artwork: PlatformIllustrationImage?,
+        featured: Bool,
+        isDark: Bool,
+        scale: CGFloat
+    ) -> PlatformIllustrationImage {
+        let gap: CGFloat = 2
+        let padX: CGFloat = 3
+        let padTop: CGFloat = 2
+        let boxSize: CGSize = artwork != nil
+            ? (featured ? CGSize(width: 80, height: 60) : CGSize(width: 62, height: 46))
+            : CGSize(width: 44, height: 30)
+        let canvasSize = CGSize(
+            width: boxSize.width + padX * 2,
+            height: padTop + boxSize.height + gap + anchorSize
+        )
+        let pixelW = max(1, Int((canvasSize.width * scale).rounded()))
+        let pixelH = max(1, Int((canvasSize.height * scale).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return artwork ?? PlatformIllustrationImage()
+        }
+
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.interpolationQuality = .high
+
+        let ink = isDark ? CGColor(gray: 1, alpha: 1) : CGColor(gray: 0, alpha: 1)
+        let rim = isDark ? CGColor(gray: 0, alpha: 1) : CGColor(gray: 1, alpha: 1)
+
+        // Bottom-up CGContext: anchor dot sits at y = [0, anchorSize], artwork sits at y >= anchorSize + gap.
+        let artBottomY = anchorSize + gap
+        if let artwork, let cgImage = cgImage(from: artwork), cgImage.width > 0, cgImage.height > 0 {
+            let aspect = CGFloat(cgImage.width) / CGFloat(cgImage.height)
+            let fitW: CGFloat
+            let fitH: CGFloat
+            if boxSize.width / boxSize.height > aspect {
+                fitH = boxSize.height
+                fitW = fitH * aspect
+            } else {
+                fitW = boxSize.width
+                fitH = fitW / aspect
+            }
+            let drawRect = CGRect(
+                x: (canvasSize.width - fitW) * 0.5,
+                y: artBottomY,
+                width: fitW,
+                height: fitH
+            )
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -1 * scale),
+                blur: 1.5 * scale,
+                color: CGColor(gray: 0, alpha: 0.14)
+            )
+            ctx.draw(cgImage, in: drawRect)
+            ctx.restoreGState()
+        } else {
+            let cardW: CGFloat = 32
+            let cardH: CGFloat = 26
+            let cardRect = CGRect(
+                x: (canvasSize.width - cardW) * 0.5,
+                y: artBottomY,
+                width: cardW,
+                height: cardH
+            )
+            let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(cardPath)
+            ctx.setFillColor(rim)
+            ctx.fillPath()
+
+            // Minimal crisp photo glyph inside placeholder badge
+            let frameRect = cardRect.insetBy(dx: 8, dy: 7)
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(1.3)
+            ctx.stroke(frameRect)
+            ctx.setFillColor(ink)
+            ctx.fillEllipse(in: CGRect(x: frameRect.minX + 3, y: frameRect.maxY - 5, width: 2.5, height: 2.5))
+            ctx.move(to: CGPoint(x: frameRect.minX + 2, y: frameRect.minY + 1.5))
+            ctx.addLine(to: CGPoint(x: frameRect.midX - 1, y: frameRect.midY + 1))
+            ctx.addLine(to: CGPoint(x: frameRect.maxX - 2, y: frameRect.minY + 1.5))
+            ctx.closePath()
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // Anchor dot centered at (canvasSize.width / 2, anchorSize / 2)
+        let cx = canvasSize.width * 0.5
+        let cy = anchorSize * 0.5
+        ctx.saveGState()
+        if featured {
+            let outer = CGRect(x: cx - anchorSize * 0.5, y: cy - anchorSize * 0.5, width: anchorSize, height: anchorSize)
+            ctx.setFillColor(rim)
+            ctx.fillEllipse(in: outer)
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: outer.insetBy(dx: 0.75, dy: 0.75))
+        }
+        let dotDiameter: CGFloat = 7
+        let dotRect = CGRect(x: cx - dotDiameter * 0.5, y: cy - dotDiameter * 0.5, width: dotDiameter, height: dotDiameter)
+        ctx.setFillColor(ink)
+        ctx.fillEllipse(in: dotRect)
+        ctx.setStrokeColor(rim)
+        ctx.setLineWidth(1)
+        ctx.strokeEllipse(in: dotRect.insetBy(dx: 0.5, dy: 0.5))
+        ctx.restoreGState()
+
+        guard let outCG = ctx.makeImage() else {
+            return artwork ?? PlatformIllustrationImage()
+        }
+        #if os(iOS)
+        return UIImage(cgImage: outCG, scale: scale, orientation: .up)
+        #else
+        return NSImage(cgImage: outCG, size: canvasSize)
+        #endif
+    }
+
+    private static func cgImage(from image: PlatformIllustrationImage) -> CGImage? {
+        #if os(iOS)
+        return image.cgImage
+        #else
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #endif
+    }
+}
+
 private final class JourneyStickerAnnotationView: MKAnnotationView {
     static let reuseID = "JourneyStickerAnnotationView"
+    var onDirectTap: ((String) -> Void)?
     private var artworkURL: URL?
     private var artwork: PlatformIllustrationImage?
     private var artworkTask: Task<Void, Never>?
+    private var lastRenderKey: NSString?
 
     override func prepareForReuse() {
         super.prepareForReuse()
@@ -655,6 +877,8 @@ private final class JourneyStickerAnnotationView: MKAnnotationView {
         artworkTask = nil
         artworkURL = nil
         artwork = nil
+        lastRenderKey = nil
+        onDirectTap = nil
         image = nil
         centerOffset = .zero
     }
@@ -666,10 +890,34 @@ private final class JourneyStickerAnnotationView: MKAnnotationView {
         zPriority = .max
         collisionMode = .none
         centerOffset = .zero
+        #if os(iOS)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleDirectTap))
+        tap.numberOfTapsRequired = 1
+        tap.cancelsTouchesInView = true
+        tap.delaysTouchesBegan = false
+        addGestureRecognizer(tap)
+        #else
+        let click = NSClickGestureRecognizer(target: self, action: #selector(handleDirectTap))
+        click.numberOfClicksRequired = 1
+        addGestureRecognizer(click)
+        #endif
     }
 
     @available(*, unavailable)
     required init?(coder aDecoder: NSCoder) { fatalError("unavailable") }
+
+    @objc private func handleDirectTap() {
+        guard let stop = annotation as? JourneyStopAnnotation else { return }
+        onDirectTap?(stop.stopID)
+    }
+
+    private var renderScale: CGFloat {
+        #if os(iOS)
+        return max(2, traitCollection.displayScale)
+        #else
+        return max(2, window?.backingScaleFactor ?? 2)
+        #endif
+    }
 
     func configure(with stop: JourneyStopAnnotation) {
         self.annotation = stop
@@ -683,17 +931,41 @@ private final class JourneyStickerAnnotationView: MKAnnotationView {
         self.setAccessibilitySelected(stop.featured)
         #endif
         zPriority = stop.featured ? .max : .defaultUnselected
+
+        let scale = renderScale
+        if let url = stop.artwork,
+           let cachedMarker = JourneyMarkerImageCache.shared.cached(
+               artworkURL: url,
+               featured: stop.featured,
+               isDark: stop.isDark,
+               scale: scale
+           ) {
+            artworkTask?.cancel()
+            artworkTask = nil
+            artworkURL = url
+            artwork = LifeIllustrationImageCache.shared.cachedArtwork(url) ?? artwork
+            let key = JourneyMarkerImageCache.cacheKey(artworkURL: url, featured: stop.featured, isDark: stop.isDark, scale: scale)
+            applyMarkerImage(cachedMarker, key: key)
+            return
+        }
+
         if artworkURL != stop.artwork {
             artworkTask?.cancel()
+            artworkTask = nil
             artworkURL = stop.artwork
-            artwork = nil
-            if let url = stop.artwork {
-                artworkTask = Task { [weak self] in
-                    let loaded = await LifeIllustrationImageCache.shared.loadArtwork(url)
-                    guard !Task.isCancelled, let self, self.artworkURL == url,
-                          let current = self.annotation as? JourneyStopAnnotation else { return }
-                    self.artwork = loaded
-                    self.drawMarker(for: current)
+            if let url = stop.artwork, let cachedArt = LifeIllustrationImageCache.shared.cachedArtwork(url) {
+                artwork = cachedArt
+            } else {
+                artwork = nil
+                if let url = stop.artwork {
+                    let isDark = stop.isDark
+                    artworkTask = Task { [weak self] in
+                        await JourneyMarkerImageCache.shared.prewarm(url: url, isDark: isDark, scale: scale)
+                        guard !Task.isCancelled, let self, self.artworkURL == url,
+                              let current = self.annotation as? JourneyStopAnnotation else { return }
+                        self.artwork = LifeIllustrationImageCache.shared.cachedArtwork(url)
+                        self.drawMarker(for: current)
+                    }
                 }
             }
         }
@@ -701,54 +973,25 @@ private final class JourneyStickerAnnotationView: MKAnnotationView {
     }
 
     private func drawMarker(for stop: JourneyStopAnnotation) {
-        let marker = JourneyArtworkMarker(artwork: artwork, featured: stop.featured, isDark: stop.isDark)
-        let renderer = ImageRenderer(content: marker)
-        #if os(iOS)
-        renderer.scale = max(2, traitCollection.displayScale)
-        image = renderer.uiImage
-        #else
-        renderer.scale = window?.backingScaleFactor ?? 2
-        image = renderer.nsImage
-        #endif
-        if let image {
-            centerOffset = CGPoint(x: 0, y: -(image.size.height - JourneyArtworkMarker.anchorSize) / 2)
-        }
+        let scale = renderScale
+        let effectiveURL = artwork == nil ? nil : artworkURL
+        let key = JourneyMarkerImageCache.cacheKey(artworkURL: effectiveURL, featured: stop.featured, isDark: stop.isDark, scale: scale)
+        if lastRenderKey == key, image != nil { return }
+        let rendered = JourneyMarkerImageCache.shared.image(
+            artwork: artwork,
+            artworkURL: effectiveURL,
+            featured: stop.featured,
+            isDark: stop.isDark,
+            scale: scale
+        )
+        applyMarkerImage(rendered, key: key)
     }
-}
 
-private struct JourneyArtworkMarker: View {
-    static let anchorSize: CGFloat = 12
-    let artwork: PlatformIllustrationImage?
-    let featured: Bool
-    let isDark: Bool
-
-    var body: some View {
-        let ink: Color = isDark ? .white : .black
-        let rim: Color = isDark ? .black : .white
-        VStack(spacing: 2) {
-            if let artwork {
-                Image(illustration: artwork)
-                    .resizable().scaledToFit()
-                    .frame(width: featured ? 80 : 62, height: featured ? 60 : 46, alignment: .bottom)
-                    .shadow(color: .black.opacity(0.14), radius: 1.5, y: 1)
-            } else {
-                Image(systemName: "photo")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(ink)
-                    .frame(width: 32, height: 26)
-                    .background(rim, in: RoundedRectangle(cornerRadius: 6))
-                    .padding(.horizontal, 6).padding(.top, 4)
-            }
-            ZStack {
-                if featured {
-                    Circle().fill(rim)
-                    Circle().strokeBorder(ink, lineWidth: 1.5)
-                }
-                Circle().fill(ink).frame(width: 7, height: 7)
-                    .overlay { Circle().strokeBorder(rim, lineWidth: 1) }
-            }
-            .frame(width: Self.anchorSize, height: Self.anchorSize)
-        }
+    private func applyMarkerImage(_ markerImage: PlatformIllustrationImage, key: NSString) {
+        guard lastRenderKey != key || image == nil else { return }
+        lastRenderKey = key
+        image = markerImage
+        centerOffset = CGPoint(x: 0, y: -(markerImage.size.height - JourneyMarkerImageCache.anchorSize) / 2)
     }
 }
 
@@ -763,6 +1006,7 @@ fileprivate final class JourneyScreenDecorationView: JourneyNativeView {
     private var pinFrames: [CGRect] = []
     private var legBadges: [LegBadgeSamples] = []
     private var isDark = false
+    private var lastRenderDigest: Int?
 
     #if os(iOS)
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
@@ -776,9 +1020,44 @@ fileprivate final class JourneyScreenDecorationView: JourneyNativeView {
         legBadges: [LegBadgeSamples],
         isDark: Bool
     ) {
+        if legBadges.isEmpty {
+            if !isHidden {
+                self.pinFrames = []
+                self.legBadges = []
+                self.lastRenderDigest = nil
+                isHidden = true
+            }
+            return
+        }
+        var hasher = Hasher()
+        hasher.combine(isDark)
+        hasher.combine(Int((bounds.width * 2).rounded()))
+        hasher.combine(Int((bounds.height * 2).rounded()))
+        hasher.combine(pinFrames.count)
+        for rect in pinFrames {
+            hasher.combine(Int((rect.minX * 2).rounded()))
+            hasher.combine(Int((rect.minY * 2).rounded()))
+            hasher.combine(Int((rect.width * 2).rounded()))
+            hasher.combine(Int((rect.height * 2).rounded()))
+        }
+        hasher.combine(legBadges.count)
+        for badge in legBadges {
+            hasher.combine(badge.caption)
+            hasher.combine(badge.samples.count)
+            for sample in badge.samples {
+                hasher.combine(Int((sample.point.x * 2).rounded()))
+                hasher.combine(Int((sample.point.y * 2).rounded()))
+            }
+        }
+        let digest = hasher.finalize()
+        if !isHidden && digest == lastRenderDigest {
+            return
+        }
         self.pinFrames = pinFrames
         self.legBadges = legBadges
         self.isDark = isDark
+        self.lastRenderDigest = digest
+        isHidden = false
         #if os(iOS)
         setNeedsDisplay()
         #else

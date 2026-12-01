@@ -15,18 +15,28 @@ struct LifeIllustrationJourneyMapView: View {
     @State private var mapCommand: JourneyMapCommand?
     @State private var failure: String?
     @State private var selectedRecordID: String?
+    @State private var layoutCache = JourneyDayLayoutCache()
     @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
 
-    private var items: [LifeIllustration] {
-        let day = referenceDay ?? store.items.first { $0.id == initialID }?.primaryDay
-        return store.items.filter { $0.belongs(to: day ?? "") }.sorted { $0.windowStart < $1.windowStart }
+    private var resolvedDay: JourneyDaySnapshot {
+        let day = referenceDay ?? store.items.first { $0.id == initialID }?.primaryDay ?? ""
+        let rawItems: [LifeIllustration]
+        if let referenceDay, !referenceDay.isEmpty {
+            let ready = store.readyItems(forDay: referenceDay)
+            rawItems = ready.isEmpty
+                ? store.items.filter { $0.belongs(to: referenceDay) }.sorted { $0.windowStart < $1.windowStart }
+                : ready
+        } else {
+            rawItems = store.items.filter { $0.belongs(to: day) }.sorted { $0.windowStart < $1.windowStart }
+        }
+        return layoutCache.snapshot(for: day, items: rawItems, store: store)
     }
 
-    private var stops: [IllustrationJourneyStop] {
-        IllustrationJourneyStop.group(items: items)
-    }
+    private var items: [LifeIllustration] { resolvedDay.items }
+    private var stops: [IllustrationJourneyStop] { resolvedDay.stops }
 
     private var dayTimeSpan: String? {
         guard let first = stops.first, let last = stops.last else { return nil }
@@ -34,10 +44,29 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     var body: some View {
-        page
+        let snapshot = resolvedDay
+        let featured = featuredItem(in: snapshot.items)
+        page(snapshot: snapshot, featured: featured)
             .accessibilityIdentifier("lifeIllustration.map")
-            .task(id: stops.map { "\($0.id):\($0.place ?? "")" }.joined(separator: "|")) {
-                await resolveMissingPlaceNames()
+            .task(id: snapshot.stops.map { "\($0.id):\($0.place ?? "")" }.joined(separator: "|")) {
+                await resolveMissingPlaceNames(stops: snapshot.stops)
+            }
+            .task(id: "\(snapshot.signature)|\(colorScheme == .dark ? 1 : 0)") {
+                let isDark = colorScheme == .dark
+                let scale = max(2, displayScale)
+                for stop in snapshot.stops where stop.coordinate != nil {
+                    if Task.isCancelled { return }
+                    for item in stop.illustrations {
+                        if Task.isCancelled { return }
+                        if let url = snapshot.artworkURLs[item.id] {
+                            await JourneyMarkerImageCache.shared.prewarm(url: url, isDark: isDark, scale: scale)
+                        }
+                    }
+                }
+            }
+            .task(id: featured?.id) {
+                guard let featured, let fullURL = store.imageURL(for: featured, thumbnail: false) else { return }
+                _ = await LifeIllustrationImageCache.shared.load(fullURL)
             }
             #if os(iOS)
             .fullScreenCover(item: $detail) { item in
@@ -68,7 +97,11 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     @ViewBuilder
-    private var page: some View {
+    private func page(snapshot: JourneyDaySnapshot, featured: LifeIllustration?) -> some View {
+        let span: String? = {
+            guard let first = snapshot.stops.first, let last = snapshot.stops.last else { return nil }
+            return "\(first.primary.clock(first.startTime))–\(last.primary.clock(last.endTime))"
+        }()
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button(action: closeMap) {
@@ -81,12 +114,12 @@ struct LifeIllustrationJourneyMapView: View {
                 .keyboardShortcut(.cancelAction)
                 .help("返回")
                 .accessibilityIdentifier("lifeIllustration.map.close")
-                Text(dayTitle)
+                Text(dayTitle(day: snapshot.day))
                     .font(.headline)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if let dayTimeSpan {
-                    Text(dayTimeSpan)
+                if let span {
+                    Text(span)
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -95,7 +128,7 @@ struct LifeIllustrationJourneyMapView: View {
             .frame(height: 44)
             Divider()
             GeometryReader { geometry in
-                mapContent(size: geometry.size)
+                mapContent(snapshot: snapshot, featured: featured, size: geometry.size)
             }
         }
         .background(MoMoPalette.pane)
@@ -110,7 +143,7 @@ struct LifeIllustrationJourneyMapView: View {
         stop.place ?? resolvedPlaces[stop.id]
     }
 
-    private func resolveMissingPlaceNames() async {
+    private func resolveMissingPlaceNames(stops: [IllustrationJourneyStop]) async {
         let geocoder = CLGeocoder()
         for stop in stops {
             if Task.isCancelled { return }
@@ -133,13 +166,13 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     @ViewBuilder
-    private func mapContent(size: CGSize) -> some View {
-        let geographic = stops.contains { $0.coordinate != nil }
+    private func mapContent(snapshot: JourneyDaySnapshot, featured: LifeIllustration?, size: CGSize) -> some View {
+        let geographic = snapshot.stops.contains { $0.coordinate != nil }
         if !geographic {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("未记录位置").font(.subheadline).foregroundStyle(.secondary)
-                    ForEach(items) { item in
+                    ForEach(snapshot.items) { item in
                         Button { detail = item } label: {
                             HStack(spacing: 14) {
                                 VStack(alignment: .leading, spacing: 5) {
@@ -153,7 +186,7 @@ struct LifeIllustrationJourneyMapView: View {
                                         .multilineTextAlignment(.leading)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                if let url = store.imageURL(for: item) {
+                                if let url = snapshot.artworkURLs[item.id] {
                                     LifeIllustrationImageView(url: url)
                                         .frame(width: 68, height: 68)
                                         .rotationEffect(.degrees(item.stickerAngle))
@@ -171,34 +204,29 @@ struct LifeIllustrationJourneyMapView: View {
             .background(JourneyPalette.canvas(for: colorScheme))
         } else {
             VStack(spacing: 0) {
-                mapScene
+                mapScene(snapshot: snapshot, featured: featured)
                 Divider()
-                recordReader(width: size.width)
+                recordReader(snapshot: snapshot, featured: featured, width: size.width)
             }
         }
     }
 
-    private var mapScene: some View {
-        let items = self.items
-        let stops = IllustrationJourneyStop.group(items: items)
-        let legs = IllustrationJourneyLeg.make(stops: stops, allItems: items)
-        let placeTitles = Dictionary(uniqueKeysWithValues: stops.compactMap { stop -> (String, String)? in
+    private func mapScene(snapshot: JourneyDaySnapshot, featured: LifeIllustration?) -> some View {
+        let placeTitles = Dictionary(uniqueKeysWithValues: snapshot.stops.compactMap { stop -> (String, String)? in
             guard let place = displayPlace(for: stop), !place.isEmpty else { return nil }
             return (stop.id, place)
         })
         return LifeIllustrationMapSurface(
-            stops: stops,
-            legs: legs,
+            stops: snapshot.stops,
+            legs: snapshot.legs,
             placeTitles: placeTitles,
             isDark: colorScheme == .dark,
             command: mapCommand,
-            featuredItem: featuredItem,
-            artworkURLs: Dictionary(uniqueKeysWithValues: items.compactMap { item in
-                store.imageURL(for: item).map { (item.id, $0) }
-            }),
+            featuredItem: featured,
+            artworkURLs: snapshot.artworkURLs,
             onSelectStop: { stop in
-                if let featuredItem, stop.contains(id: featuredItem.id) {
-                    detail = featuredItem
+                if let featured, stop.contains(id: featured.id) {
+                    detail = featured
                 } else {
                     selectedRecordID = stop.primary.id
                 }
@@ -227,8 +255,7 @@ struct LifeIllustrationJourneyMapView: View {
         }
     }
 
-    private var dayTitle: String {
-        let day = referenceDay ?? items.first?.primaryDay ?? ""
+    private func dayTitle(day: String) -> String {
         guard let date = try? Date(day, strategy: .iso8601.year().month().day()) else { return day }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
@@ -241,10 +268,10 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     @ViewBuilder
-    private func recordReader(width: CGFloat) -> some View {
-        let records = items
-        if let item = featuredItem, let index = records.firstIndex(where: { $0.id == item.id }),
-           let stop = stops.first(where: { $0.contains(id: item.id) }) {
+    private func recordReader(snapshot: JourneyDaySnapshot, featured: LifeIllustration?, width: CGFloat) -> some View {
+        let records = snapshot.items
+        if let item = featured, let index = records.firstIndex(where: { $0.id == item.id }),
+           let stop = snapshot.stops.first(where: { $0.contains(id: item.id) }) {
             let place = displayPlace(for: stop)
             let time = item.clock(item.windowStart) + "–" + item.clock(item.windowEnd)
             let narrow = width < 480
@@ -256,15 +283,15 @@ struct LifeIllustrationJourneyMapView: View {
                     }
                     Spacer()
                     if records.count > 1 {
-                        recordArrow(previous: true, disabled: index == 0) { selectRecord(records[index - 1]) }
+                        recordArrow(previous: true, disabled: index == 0) { selectRecord(records[index - 1], stops: snapshot.stops) }
                         Text("\(index + 1) / \(records.count)")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        recordArrow(previous: false, disabled: index == records.count - 1) { selectRecord(records[index + 1]) }
+                        recordArrow(previous: false, disabled: index == records.count - 1) { selectRecord(records[index + 1], stops: snapshot.stops) }
                     }
                 }
                 Button { detail = item } label: {
                     HStack(spacing: 12) {
-                        if stop.coordinate == nil, let url = store.imageURL(for: item) {
+                        if stop.coordinate == nil, let url = snapshot.artworkURLs[item.id] {
                             JourneyRecordArtwork(url: url)
                                 .id(url).frame(width: 52, height: 52)
                                 .accessibilityHidden(true)
@@ -319,14 +346,14 @@ struct LifeIllustrationJourneyMapView: View {
         .accessibilityIdentifier(previous ? "lifeIllustration.map.previous" : "lifeIllustration.map.next")
     }
 
-    private func selectRecord(_ item: LifeIllustration) {
+    private func selectRecord(_ item: LifeIllustration, stops: [IllustrationJourneyStop]) {
         selectedRecordID = item.id
         if let stop = stops.first(where: { $0.contains(id: item.id) }), stop.coordinate != nil {
             sendMapCommand(.revealStop(stop.id))
         }
     }
 
-    private var featuredItem: LifeIllustration? {
+    private func featuredItem(in items: [LifeIllustration]) -> LifeIllustration? {
         items.first { $0.id == (selectedRecordID ?? initialID) } ?? items.first
     }
 
@@ -436,17 +463,68 @@ enum JourneyPlaceFormatter {
     }
 }
 
+private struct JourneyDaySnapshot {
+    let day: String
+    let signature: String
+    let items: [LifeIllustration]
+    let stops: [IllustrationJourneyStop]
+    let legs: [IllustrationJourneyLeg]
+    let artworkURLs: [String: URL]
+}
+
+@MainActor
+private final class JourneyDayLayoutCache {
+    private var cached: JourneyDaySnapshot?
+
+    func snapshot(for day: String, items: [LifeIllustration], store: LifeIllustrationStore) -> JourneyDaySnapshot {
+        var urls: [String: URL] = [:]
+        urls.reserveCapacity(items.count)
+        var sigParts: [String] = []
+        sigParts.reserveCapacity(items.count + 1)
+        sigParts.append(day)
+        for item in items {
+            let url = store.imageURL(for: item)
+            if let url { urls[item.id] = url }
+            sigParts.append("\(item.id):\(item.updatedAt):\(url?.lastPathComponent ?? "")")
+        }
+        let sig = sigParts.joined(separator: "|")
+        if let cached, cached.signature == sig {
+            return cached
+        }
+        let stops = IllustrationJourneyStop.group(items: items)
+        let legs = IllustrationJourneyLeg.make(stops: stops, allItems: items)
+        let built = JourneyDaySnapshot(
+            day: day,
+            signature: sig,
+            items: items,
+            stops: stops,
+            legs: legs,
+            artworkURLs: urls
+        )
+        cached = built
+        return built
+    }
+}
+
 private struct JourneyRecordArtwork: View {
     let url: URL
     @State private var artwork: PlatformIllustrationImage?
 
+    private var resolvedArtwork: PlatformIllustrationImage? {
+        artwork ?? LifeIllustrationImageCache.shared.cachedArtwork(url)
+    }
+
     var body: some View {
         Color.clear.overlay {
-            if let artwork {
-                Image(illustration: artwork).resizable().scaledToFit()
+            if let resolvedArtwork {
+                Image(illustration: resolvedArtwork).resizable().scaledToFit()
             }
         }
         .task(id: url) {
+            if let hit = LifeIllustrationImageCache.shared.cachedArtwork(url) {
+                artwork = hit
+                return
+            }
             let image = await LifeIllustrationImageCache.shared.loadArtwork(url)
             if !Task.isCancelled { artwork = image }
         }

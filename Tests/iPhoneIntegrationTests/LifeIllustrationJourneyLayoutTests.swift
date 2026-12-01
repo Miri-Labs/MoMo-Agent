@@ -1,5 +1,6 @@
 import MapKit
 import MoMoAgentClient
+import UIKit
 import XCTest
 @testable import MoMoAgent
 
@@ -322,5 +323,50 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         )
         XCTAssertTrue(regeneratedSameDaySlot0.isDismissed(in: dismissed, headline: "晨间简报 · 2026-11-10"))
         XCTAssertFalse(regeneratedSameDaySlot0.isDismissed(in: dismissed, headline: "晨间简报 · 2026-11-11"))
+    }
+
+    func testJourneyMarkerCacheRendersTallStickersAndHitsCacheOnToggle() throws {
+        let size = CGSize(width: 256, height: 256)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let raw = renderer.image { ctx in
+            UIColor.clear.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 64, y: 48, width: 128, height: 140))
+        }
+
+        let cropped = LifeIllustrationImageCache.cropTransparentBounds(of: raw)
+        XCTAssertLessThan(cropped.size.width, raw.size.width)
+        XCTAssertLessThan(cropped.size.height, raw.size.height)
+
+        let fakeURL = URL(fileURLWithPath: "/tmp/test-marker-\(UUID().uuidString).png")
+        let normal = JourneyMarkerImageCache.shared.image(
+            artwork: cropped, artworkURL: fakeURL, featured: false, isDark: false, scale: 3
+        )
+        let featured = JourneyMarkerImageCache.shared.image(
+            artwork: cropped, artworkURL: fakeURL, featured: true, isDark: false, scale: 3
+        )
+        let placeholder = JourneyMarkerImageCache.shared.image(
+            artwork: nil, artworkURL: nil, featured: false, isDark: false, scale: 3
+        )
+
+        XCTAssertGreaterThan(normal.size.height, 50, "Unselected artwork marker must exceed 50pt height")
+        XCTAssertGreaterThan(featured.size.height, normal.size.height, "Featured artwork marker must be taller than unselected")
+        XCTAssertLessThan(placeholder.size.height, 50, "Placeholder badge must stay compact until artwork loads")
+
+        let cachedFeatured = JourneyMarkerImageCache.shared.cached(
+            artworkURL: fakeURL, featured: true, isDark: false, scale: 3
+        )
+        XCTAssertTrue(cachedFeatured === featured)
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        for i in 0..<200 {
+            _ = JourneyMarkerImageCache.shared.image(
+                artwork: cropped, artworkURL: fakeURL, featured: i.isMultiple(of: 2), isDark: false, scale: 3
+            )
+        }
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertLessThan(elapsed, .milliseconds(50), "200 cached marker toggles took \(elapsed)")
     }
 }
