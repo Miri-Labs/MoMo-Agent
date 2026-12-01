@@ -183,10 +183,13 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
 
     func testRequestFailureProbeReturningToReadyNotifiesRestoredSoTransfersResume() async throws {
         var restorations = 0
+        var shouldFail = false
         let manager = PhoneMacConnectionManager(
             canProbe: { _ in true },
-            probe: { _ in },
-            onFailure: { _ in XCTFail("Probe succeeded") },
+            probe: { _ in
+                if shouldFail { throw URLError(.networkConnectionLost) }
+            },
+            onFailure: { _ in },
             onRestored: { restorations += 1 }
         )
         defer { manager.background() }
@@ -196,13 +199,102 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(manager.state, .ready)
         XCTAssertEqual(restorations, 1)
 
-        // Transitioning .ready -> .checking cuts permitsTransfers=false; confirming back to .ready must notify onRestored.
-        let recheck = try XCTUnwrap(manager.request(.requestFailure))
+        // T3 non-disruptive live probe: a transient `.requestFailure` while `.ready` probes in place
+        // without abruptly shutting off foreground transfers if the session is still alive.
+        let liveCheck = try XCTUnwrap(manager.request(.requestFailure))
+        XCTAssertTrue(manager.permitsTransfers)
+        XCTAssertTrue(manager.isProbingLiveSession)
+        await liveCheck.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertFalse(manager.isProbingLiveSession)
+        XCTAssertTrue(manager.permitsTransfers)
+
+        // If a probe actually fails into `.retrying`, recovering back to `.ready` must notify `onRestored`.
+        shouldFail = true
+        let failed = try XCTUnwrap(manager.request(.requestFailure))
+        await failed.value
+        XCTAssertEqual(manager.state, .retrying)
         XCTAssertFalse(manager.permitsTransfers)
-        await recheck.value
+        XCTAssertNotNil(manager.diagnosis)
+
+        shouldFail = false
+        let recovered = try XCTUnwrap(manager.request(.manual))
+        await recovered.value
         XCTAssertEqual(manager.state, .ready)
         XCTAssertTrue(manager.permitsTransfers)
+        XCTAssertNil(manager.diagnosis)
         XCTAssertEqual(restorations, 2)
+    }
+
+    func testLongBackgroundSuspensionUsesLongForegroundFastProbeAndSilentSocketRotatesPool() async throws {
+        var triggers: [PhoneMacConnectionManager.Trigger] = []
+        var silentSocketRotations = 0
+        let rotated = expectation(description: "silent socket rotated and re-probed")
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { trigger in
+                triggers.append(trigger)
+                if trigger == .silentSocket { rotated.fulfill() }
+            },
+            onFailure: { _ in XCTFail("Unexpected probe failure") },
+            onRestored: {},
+            checkHostFresh: { true },
+            onSilentSocketDetected: { silentSocketRotations += 1 }
+        )
+        manager.longSuspensionThreshold = .milliseconds(30)
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.manual))).value
+        XCTAssertEqual(triggers, [.foreground])
+
+        // Simulate a long suspension (> threshold) so foreground uses the 1.5s `.longForeground` probe budget.
+        manager.background()
+        try await Task.sleep(for: .milliseconds(60))
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.manual))).value
+        XCTAssertEqual(triggers, [.foreground, .longForeground])
+        XCTAssertEqual(manager.probeTimeout(for: .longForeground), .milliseconds(1_500))
+
+        // Reporting an unanswered request triggers the dual-path checkHostFresh -> rotates zombie pool.
+        manager.reportUnansweredRequest()
+        await fulfillment(of: [rotated], timeout: 3)
+        XCTAssertEqual(silentSocketRotations, 1)
+        XCTAssertEqual(triggers.last, .silentSocket)
+    }
+
+    func testBackoffResetsOnlyAfterMinimumStabilityWindowAndHostStallIsRecorded() async throws {
+        var probeCount = 0
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in
+                probeCount += 1
+                if probeCount == 1 { throw URLError(.timedOut) }
+            },
+            onFailure: { _ in },
+            onRestored: {}
+        )
+        manager.backoffResetAfter = .milliseconds(150)
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        let first = try XCTUnwrap(manager.request(.requestFailure))
+        await first.value
+        XCTAssertEqual(manager.state, .retrying)
+        XCTAssertEqual(manager.retryAttempts, 1)
+
+        // Confirming immediately does NOT zero out retryAttempts until stability window elapses.
+        manager.confirmed()
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(manager.retryAttempts, 1)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(manager.retryAttempts, 0)
+
+        let stall = HostEventLoopStall(durationMs: 3500, loadAverage: 9.0, cpuCount: 8, recordedAt: 100)
+        manager.recordHostStall(stall)
+        XCTAssertEqual(manager.lastHostStall, stall)
+        manager.dismissHostStall()
+        XCTAssertNil(manager.lastHostStall)
     }
 
     func testBackgroundDisablesForegroundTransfersAndSeparatesBackgroundDelivery() async throws {

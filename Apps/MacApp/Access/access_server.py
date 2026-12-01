@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import re
 import sys
@@ -42,6 +43,45 @@ class AccessService:
         self.session = None
         self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
+        self.last_stall = None
+
+    async def monitor_event_loop_stall(self):
+        """Record severe Mac event-loop/CPU stalls so mobile clients distinguish host freeze from network drops."""
+        interval = 1.0
+        while True:
+            t0 = time.monotonic()
+            await asyncio.sleep(interval)
+            drift = time.monotonic() - t0 - interval
+            if drift >= 2.0:
+                try:
+                    load_avg = round(os.getloadavg()[0], 2)
+                except OSError:
+                    load_avg = None
+                self.last_stall = {
+                    'duration_ms': int(round(drift * 1000)),
+                    'load_average': load_avg,
+                    'cpu_count': os.cpu_count() or 1,
+                    'recorded_at': time.time(),
+                }
+
+    def connection_metadata(self):
+        endpoints = []
+        ep = self.provider.state.get('endpoint')
+        if self.provider.state.get('state') == 'connected' and ep:
+            if isinstance(self.provider, EmbeddedTailscale) and is_tailnet_endpoint(ep):
+                endpoints.append({'base_url': ep, 'data_url': ep + '/context', 'network': 'tailscale'})
+            elif ep.startswith('https://') and not isinstance(self.provider, RelayTunnel):
+                endpoints.append({'base_url': ep, 'data_url': ep + '/context'})
+        stall = self.last_stall
+        if stall and time.time() - stall.get('recorded_at', 0) > 300:
+            stall = None
+            self.last_stall = None
+        meta = {}
+        if endpoints:
+            meta['direct_endpoints'] = endpoints
+        if stall:
+            meta['last_stall'] = stall
+        return meta or None
 
     @property
     def provider(self): return self.tunnel.provider
@@ -150,6 +190,16 @@ class AccessService:
             if upload:
                 request[UPLOAD_STAGE] = 'read-mac-response'
             data = await response.read()
+            if path == '/v1/capabilities' and response.status == 200:
+                meta = self.connection_metadata()
+                if meta:
+                    try:
+                        parsed = json.loads(data)
+                        if isinstance(parsed, dict):
+                            parsed['momo_connection'] = meta
+                            data = json.dumps(parsed, separators=(',', ':')).encode('utf-8')
+                    except (ValueError, TypeError):
+                        pass
             if upload:
                 request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
@@ -371,20 +421,22 @@ async def serve(data):
         service.session = session
         public = public_application(service)
         local = control_application(service)
-        runners = []; maintenance = None
+        runners = []; maintenance = None; stall_monitor = None
         try:
             for app, port in [(public, service.port), (local, service.port + 1)]:
                 runner = web.AppRunner(app, access_log=None); await runner.setup(); runners.append(runner)
                 await web.TCPSite(runner, '127.0.0.1', port).start()
             maintenance = asyncio.create_task(service.maintain_tunnel())
+            stall_monitor = asyncio.create_task(service.monitor_event_loop_stall())
             stop = asyncio.Event()
             import signal
             for sig in (signal.SIGTERM, signal.SIGINT): asyncio.get_running_loop().add_signal_handler(sig, stop.set)
             await stop.wait()
         finally:
-            if maintenance:
-                maintenance.cancel()
-                await asyncio.gather(maintenance, return_exceptions=True)
+            for bg in (maintenance, stall_monitor):
+                if bg:
+                    bg.cancel()
+                    await asyncio.gather(bg, return_exceptions=True)
             await service.provider.stop()
             await service.rtc.close()
             for runner in runners: await runner.cleanup()

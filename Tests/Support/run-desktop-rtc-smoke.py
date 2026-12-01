@@ -12,7 +12,9 @@ args.add_argument('--webrtc', type=Path, required=True)
 args.add_argument('--capture', action='store_true', help='Only with an existing Screen Recording grant; never requests one')
 options = args.parse_args()
 webrtc = options.webrtc.resolve()
-sdk = root / 'Vendor/TailscaleKit/Build/macos/Build/Products/Release'
+sdk = root / 'Vendor/TailscaleKit/Build/TailscaleKit.xcframework/macos-arm64_x86_64'
+if not (sdk / 'TailscaleKit.framework').exists():
+    sdk = root / 'Vendor/TailscaleKit/Build/macos/Build/Products/Release'
 out = root / 'tmp_agent_output/rtc'
 out.mkdir(parents=True, exist_ok=True)
 source = root / 'Packages/MoMoAgentAgentClient/Sources/MoMoAgentRTC'

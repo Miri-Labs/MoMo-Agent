@@ -1,7 +1,28 @@
 import Foundation
 
 public struct AgentCapabilities: Codable, Sendable {
+    public struct ConnectionMetadata: Codable, Sendable, Equatable {
+        public let directEndpoints: [ReportedDirectEndpoint]?
+        public let lastStall: HostEventLoopStall?
+
+        enum CodingKeys: String, CodingKey {
+            case directEndpoints = "direct_endpoints"
+            case lastStall = "last_stall"
+        }
+
+        public init(directEndpoints: [ReportedDirectEndpoint]? = nil, lastStall: HostEventLoopStall? = nil) {
+            self.directEndpoints = directEndpoints
+            self.lastStall = lastStall
+        }
+    }
+
     public let features: Features
+    public let momoConnection: ConnectionMetadata?
+
+    enum CodingKeys: String, CodingKey {
+        case features
+        case momoConnection = "momo_connection"
+    }
 
     // The upstream features object also contains strings and nested contracts.
     // Decode only the switches this client consumes; never coerce metadata to Bool.

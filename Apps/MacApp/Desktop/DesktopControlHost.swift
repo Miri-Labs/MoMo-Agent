@@ -8,15 +8,25 @@ import ScreenCaptureKit
 /// The app owns capture/input permissions. Only the private runtime IPC can reach this host.
 @MainActor @Observable
 final class DesktopControlHost {
+    private struct FastHumanLease {
+        let viewer: String
+        let session: String
+        let epoch: Int
+        let expiresUnix: Double
+        let verifiedAt: ContinuousClock.Instant
+    }
+
     private let directory: URL
     private let key: String
     private let inputDriver = DesktopInputDriver()
     private let accessibilityDriver = AgentDesktopDriver()
     private let pimDriver = DesktopPIMDriver()
     private let screenStream = DesktopScreenStream()
-    private let videoHost: DesktopVideoHost
+    private var videoHost: DesktopVideoHost!
+    private var fastLease: FastHumanLease?
     private var inputOwner: String?
     private var inputOrder = DesktopInputOrder()
+    private var fastInputOrder = DesktopInputOrder()
     private var lastInput = Date.distantPast
     @ObservationIgnored private var inputWatchdog: Task<Void, Never>?
     private var inputReceipts: [String: Data] = [:]
@@ -25,9 +35,10 @@ final class DesktopControlHost {
     var humanHasControl = false
 
     init(data: URL, key: String, tailnet: EmbeddedTailnet, controlPort: Int) throws {
-        videoHost = DesktopVideoHost(tailnet: tailnet, key: key, port: controlPort)
         directory = data.appendingPathComponent("desktop")
         self.key = key
+        videoHost = DesktopVideoHost(tailnet: tailnet, key: key, port: controlPort)
+        videoHost.controlHost = self
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let resolved = realpath(data.path, nil) else { throw DesktopError.message("桌面数据目录不可用。") }
         let canonical = String(cString: resolved); free(resolved)
@@ -51,6 +62,7 @@ final class DesktopControlHost {
     }
 
     func stop() {
+        fastLease = nil
         videoHost.stop()
         Task { await screenStream.stop() }
         inputWatchdog?.cancel(); inputWatchdog = nil
@@ -58,7 +70,108 @@ final class DesktopControlHost {
         server?.stop(); server = nil
     }
 
+    /// Updates the in-process fast-input lease cache after an authoritative `/desktop/rtc`
+    /// status/claim/heartbeat/release response from `access_server.py`.
+    func syncVerifiedLease(viewer: String, statusCode: Int, statusPayload: Data) {
+        guard statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: statusPayload) as? [String: Any],
+              obj["approved"] as? Bool == true,
+              obj["owner"] as? String == "you",
+              obj["active"] as? Bool == true,
+              obj["input"] as? Bool == true,
+              let session = obj["session"] as? String, UUID(uuidString: session) != nil,
+              let epoch = obj["epoch"] as? Int else {
+            if fastLease?.viewer == viewer || statusCode == 403 || statusCode == 409 {
+                fastLease = nil
+            }
+            return
+        }
+        // Authoritative lease in Python grants 20s TTL; cache locally for at most 8s
+        // (matching the 5s heartbeat cadence) so device revocations take effect promptly.
+        fastLease = FastHumanLease(
+            viewer: viewer,
+            session: session,
+            epoch: epoch,
+            expiresUnix: Date.now.timeIntervalSince1970 + 18,
+            verifiedAt: .now
+        )
+    }
+
+    func invalidateVerifiedLease(viewer: String? = nil) {
+        if let viewer, fastLease?.viewer != viewer { return }
+        fastLease = nil
+    }
+
+    /// Sub-millisecond in-process input fast path bypassing HTTP -> Python -> SQLite -> UnixSocket -> flock.
+    /// Returns `(status, body)` if served directly from the verified lease cache, or `nil` to fall back
+    /// to the full authoritative `access_server.py` verification path.
+    ///
+    /// When `unordered == true` (from `momo-desktop-fast-v1`), only continuous motion events
+    /// (`mouse_move`, `scroll`) are accepted and validated against the isolated `fastInputOrder`
+    /// so an overtaking motion packet can never drop a reliable click/key on `inputOrder`.
+    func performFastInput(viewer: String, body: Data, unordered: Bool = false) -> (Int, Data)? {
+        guard let cached = fastLease,
+              cached.viewer == viewer,
+              cached.expiresUnix > Date.now.timeIntervalSince1970,
+              cached.verifiedAt.duration(to: .now) < .seconds(8),
+              AXIsProcessTrusted() else {
+            return nil
+        }
+        guard let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let session = payload["session"] as? String, session == cached.session,
+              let event = payload["event"] as? [String: Any] else {
+            return nil
+        }
+        if unordered {
+            guard let kind = event["kind"] as? String, kind == "mouse_move" || kind == "scroll" else {
+                return nil
+            }
+        }
+        let owner = "\(cached.epoch):\(session)"
+        if !unordered, let eventID = payload["event_id"] as? String, UUID(uuidString: eventID) != nil {
+            let receipt = "\(cached.epoch):\(eventID)"
+            if inputReceipts[receipt] != nil {
+                return (200, Data("{\"ok\":true}".utf8))
+            }
+            if let signature = try? JSONSerialization.data(withJSONObject: event, options: .sortedKeys) {
+                inputReceipts[receipt] = signature
+                receiptOrder.append(receipt)
+                if receiptOrder.count > 256 {
+                    inputReceipts.removeValue(forKey: receiptOrder.removeFirst())
+                }
+            }
+        }
+        if inputOwner != owner { inputDriver.reset(); inputOwner = owner }
+        do {
+            let accepted = unordered
+                ? try fastInputOrder.accept(owner: owner, sequence: event["sequence"])
+                : try inputOrder.accept(owner: owner, sequence: event["sequence"])
+            guard accepted else {
+                return (200, Data("{\"ok\":true,\"discarded\":true}".utf8))
+            }
+            try inputDriver.perform(event)
+            lastInput = .now
+            ensureInputWatchdog()
+            return (200, Data("{\"ok\":true}".utf8))
+        } catch {
+            let msg = (try? JSONSerialization.data(withJSONObject: ["error": ["message": error.localizedDescription]])) ?? Data("{\"error\":{\"message\":\"操作失败\"}}".utf8)
+            return (403, msg)
+        }
+    }
+
+    private func ensureInputWatchdog() {
+        guard inputWatchdog == nil else { return }
+        inputWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { break }
+                guard let self else { break }
+                self.reconcileInput()
+            }
+        }
+    }
+
     func returnControl() throws {
+        fastLease = nil
         let lock = open(directory.appendingPathComponent("lease.lock").path, O_CREAT | O_RDWR, 0o600)
         guard lock >= 0 else { throw DesktopError.message("无法交还控制权。") }
         flock(lock, LOCK_EX); defer { flock(lock, LOCK_UN); close(lock) }
