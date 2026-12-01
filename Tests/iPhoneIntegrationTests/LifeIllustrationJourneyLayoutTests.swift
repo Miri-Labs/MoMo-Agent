@@ -492,4 +492,117 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertEqual(batch.count, 4)
         XCTAssertLessThan(parallelElapsed, .milliseconds(220), "4 legs must resolve in parallel, took \(parallelElapsed)")
     }
+
+    func testRoundTripSamePlaceLegPreservesVisitTurnaroundAndSelectAnchorsKeepsApex() {
+        // Reproduces 2026-12-01: late-night Office -> Home (8.5 km north, kind="visit") -> westbound morning commute -> Office (124 m away).
+        let t0: Double = 1_796_058_000 // ~01:00 CST
+        let routePoints: [LifeIllustrationRoutePoint] = [
+            .init(latitude: 31.16502, longitude: 121.39971, timestamp: t0 + 600, kind: "waypoint"),
+            .init(latitude: 31.17693, longitude: 121.39173, timestamp: t0 + 4_620, kind: "waypoint"),
+            .init(latitude: 31.20438, longitude: 121.39493, timestamp: t0 + 4_920, kind: "waypoint"),
+            .init(latitude: 31.22460, longitude: 121.39155, timestamp: t0 + 5_220, kind: "waypoint"),
+            .init(latitude: 31.23399, longitude: 121.39713, timestamp: t0 + 5_520, kind: "waypoint"),
+            .init(latitude: 31.24194, longitude: 121.40096, timestamp: t0 + 5_690, kind: "visit"),
+            .init(latitude: 31.23765, longitude: 121.39898, timestamp: t0 + 33_930, kind: "waypoint"),
+            .init(latitude: 31.23373, longitude: 121.38068, timestamp: t0 + 34_240, kind: "waypoint"),
+        ]
+        let lateNightOffice = LifeIllustration(
+            id: "office-night", windowStart: t0 + 180, windowEnd: t0 + 2_520, logicalDay: "2026-12-01",
+            timezone: "Asia/Shanghai", place: "徐汇区 · 虹梅路",
+            assetSha256: String(repeating: "a", count: 64), thumbnailSha256: String(repeating: "b", count: 64),
+            width: 1024, height: 1024, sourceIds: ["s1"], createdAt: t0, updatedAt: t0,
+            summary: "深夜收尾", latitude: 31.16502, longitude: 121.39971, routePoints: [routePoints[0]]
+        )
+        let daytimeOffice = LifeIllustration(
+            id: "office-day", windowStart: t0 + 35_640, windowEnd: t0 + 36_540, logicalDay: "2026-12-01",
+            timezone: "Asia/Shanghai", place: "徐汇区 · 漕河泾",
+            assetSha256: String(repeating: "c", count: 64), thumbnailSha256: String(repeating: "d", count: 64),
+            width: 1024, height: 1024, sourceIds: ["s2"], createdAt: t0 + 36_000, updatedAt: t0 + 36_000,
+            summary: "上午到公司", latitude: 31.16586, longitude: 121.39885, routePoints: routePoints
+        )
+
+        let stops = IllustrationJourneyStop.group(items: [lateNightOffice, daytimeOffice])
+        XCTAssertEqual(stops.count, 2, "Office visits separated by an 8.5 km trip home must remain distinct stops")
+
+        let legs = IllustrationJourneyLeg.make(stops: stops, allItems: [lateNightOffice, daytimeOffice])
+        XCTAssertEqual(legs.count, 1)
+        XCTAssertTrue(
+            legs[0].coordinates.contains(where: { abs($0.latitude - 31.24194) < 0.0005 }),
+            "Round-trip leg must include the Home visit coordinate"
+        )
+
+        // Critical regression check: chord is only 124 m, yet selectAnchors must preserve the 8.5 km Home apex & bends!
+        let anchors = JourneyRoadRoutePlanner.selectAnchors(legs[0].coordinates)
+        XCTAssertGreaterThanOrEqual(anchors.count, 3)
+        XCTAssertTrue(
+            anchors.contains(where: { abs($0.latitude - 31.24194) < 0.0005 }),
+            "selectAnchors must keep the 8.5 km Home turnaround apex instead of collapsing a short-chord loop"
+        )
+        XCTAssertTrue(
+            anchors.contains(where: { abs($0.longitude - 121.38068) < 0.001 }),
+            "selectAnchors must preserve the westbound morning commute bend"
+        )
+        XCTAssertTrue(JourneyRoadRoutePlanner.cacheKey(for: legs[0].coordinates).hasPrefix("v3:"))
+
+        // Even an exact 0 m same-coordinate loop with ONLY a `kind="visit"` turnaround must produce a leg & keep the apex.
+        let visitOnlyPoint = LifeIllustrationRoutePoint(
+            latitude: 31.24194, longitude: 121.40096, timestamp: t0 + 5_690, kind: "visit"
+        )
+        let exactSameEnd = LifeIllustration(
+            id: "office-same", windowStart: t0 + 35_640, windowEnd: t0 + 36_540, logicalDay: "2026-12-01",
+            timezone: "Asia/Shanghai", place: "徐汇区 · 虹梅路",
+            assetSha256: String(repeating: "e", count: 64), thumbnailSha256: String(repeating: "f", count: 64),
+            width: 1024, height: 1024, sourceIds: ["s3"], createdAt: t0 + 36_000, updatedAt: t0 + 36_000,
+            summary: "回到原位", latitude: 31.16502, longitude: 121.39971, routePoints: [visitOnlyPoint]
+        )
+        let exactStops = IllustrationJourneyStop.group(items: [lateNightOffice, exactSameEnd])
+        XCTAssertEqual(exactStops.count, 2, "Visit-only excursion must still prevent merging identical-coordinate stops")
+        let exactLegs = IllustrationJourneyLeg.make(stops: exactStops, allItems: [lateNightOffice, exactSameEnd])
+        XCTAssertEqual(exactLegs.count, 1)
+        XCTAssertEqual(JourneyRoadRoutePlanner.selectAnchors(exactLegs[0].coordinates).count, 3)
+    }
+
+    func testSingleStopLeadingMorningAndTrailingEveningCommuteLegs() {
+        // User has illustrations only at Office during the day, but commuted from Home in the morning
+        // and departed toward Home in the evening.
+        let t0: Double = 1_796_090_400 // ~10:00 CST
+        let routePoints: [LifeIllustrationRoutePoint] = [
+            .init(latitude: 31.24194, longitude: 121.40096, timestamp: t0 + 1_200, kind: "visit"),    // 10:20 Home
+            .init(latitude: 31.23373, longitude: 121.38068, timestamp: t0 + 1_800, kind: "waypoint"), // 10:30 Commute
+            .init(latitude: 31.16586, longitude: 121.39885, timestamp: t0 + 4_000, kind: "waypoint"), // Inside Office stay
+            .init(latitude: 31.20438, longitude: 121.39493, timestamp: t0 + 37_200, kind: "waypoint"), // 20:20 Heading home
+            .init(latitude: 31.24194, longitude: 121.40096, timestamp: t0 + 38_400, kind: "visit"),    // 20:40 Home
+        ]
+        let officeMorning = LifeIllustration(
+            id: "office-am", windowStart: t0 + 3_240, windowEnd: t0 + 7_200, logicalDay: "2026-12-01",
+            timezone: "Asia/Shanghai", place: "漕河泾",
+            assetSha256: String(repeating: "a", count: 64), thumbnailSha256: String(repeating: "b", count: 64),
+            width: 1024, height: 1024, sourceIds: ["s1"], createdAt: t0 + 4_000, updatedAt: t0 + 4_000,
+            summary: "上午工作", latitude: 31.16586, longitude: 121.39885,
+            placeStart: t0 + 3_240, placeEnd: t0 + 7_200, routePoints: routePoints
+        )
+        let officeAfternoon = LifeIllustration(
+            id: "office-pm", windowStart: t0 + 7_200, windowEnd: t0 + 36_000, logicalDay: "2026-12-01",
+            timezone: "Asia/Shanghai", place: "漕河泾",
+            assetSha256: String(repeating: "c", count: 64), thumbnailSha256: String(repeating: "d", count: 64),
+            width: 1024, height: 1024, sourceIds: ["s2"], createdAt: t0 + 36_000, updatedAt: t0 + 36_000,
+            summary: "下午工作", latitude: 31.16586, longitude: 121.39885,
+            placeStart: t0 + 7_200, placeEnd: t0 + 36_000, routePoints: routePoints
+        )
+
+        let stops = IllustrationJourneyStop.group(items: [officeMorning, officeAfternoon])
+        XCTAssertEqual(stops.count, 1)
+
+        let legs = IllustrationJourneyLeg.make(stops: stops, allItems: [officeMorning, officeAfternoon])
+        XCTAssertEqual(legs.count, 2)
+        XCTAssertEqual(legs[0].id, "lead/office-am")
+        XCTAssertEqual(legs[0].coordinates.first?.latitude ?? 0, 31.24194, accuracy: 0.0001)
+        XCTAssertEqual(legs[0].coordinates.last?.latitude ?? 0, 31.16586, accuracy: 0.0001)
+        XCTAssertNotNil(legs[0].timeCaption)
+
+        XCTAssertEqual(legs[1].id, "office-am/trail")
+        XCTAssertEqual(legs[1].coordinates.first?.latitude ?? 0, 31.16586, accuracy: 0.0001)
+        XCTAssertEqual(legs[1].coordinates.last?.latitude ?? 0, 31.24194, accuracy: 0.0001)
+        XCTAssertNotNil(legs[1].timeCaption)
+    }
 }

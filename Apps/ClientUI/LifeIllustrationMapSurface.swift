@@ -214,6 +214,9 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 fallbackRevealTask?.cancel()
                 graceTask?.cancel()
                 self.routeSignature = nextRouteSignature
+                if !cameraCustomized {
+                    size = .zero
+                }
 
                 // Synchronously hydrate already-snapped legs from memory/disk cache so frame 0 renders on roads.
                 var nextFitted: [String: [CLLocationCoordinate2D]] = [:]
