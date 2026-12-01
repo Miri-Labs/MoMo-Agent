@@ -52,6 +52,12 @@ struct MacSpeechSettingsView: View {
                         LabeledContent("转录引擎", value: status.engine?.reachable == false
                             ? String(localized: "暂不可用") : String(localized: "状态未知"))
                         retryButton
+                    } else if status.engine?.mossAvailable == false || status.engine?.redimnetAvailable == false {
+                        LabeledContent("语音模型", value: String(localized: "未就绪"))
+                        Text("Mac 正在下载或尚未安装 CoreML 语音模型，请在 Mac「设置 → 声纹与转录」查看下载进度。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        retryButton
                     }
                 case .failed(let message):
                     LabeledContent("转录引擎", value: String(localized: "未能读取状态"))

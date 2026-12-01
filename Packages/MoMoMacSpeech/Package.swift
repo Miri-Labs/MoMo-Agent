@@ -27,6 +27,9 @@ let package = Package(
             name: "MoMoMacSpeech",
             dependencies: ["CMoMoMacSpeechCoreML"],
             path: "Sources/MoMoMacSpeech",
+            resources: [
+                .process("Resources"),
+            ],
             linkerSettings: [
                 .linkedFramework("CoreML"),
                 .linkedFramework("Accelerate"),

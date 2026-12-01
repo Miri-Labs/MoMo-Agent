@@ -1,0 +1,186 @@
+{
+  "identifier": "momo-mac-speech-coreml-v1",
+  "baseURL": "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/a9ff86187e79a5ce943c2a3975516b61356e71f7/",
+  "files": [
+    {
+      "path": "SileroVAD/silero_vad_config.json",
+      "asset": "SileroVAD/silero_vad_config.json",
+      "byteCount": 234,
+      "sha256": "a97a0df5a5175662ce0752bc61907c6798df7cc78f49862dabb2fff61e9bec31"
+    },
+    {
+      "path": "SileroVAD/SileroVAD.mlmodelc/analytics/coremldata.bin",
+      "asset": "SileroVAD/SileroVAD.mlmodelc/analytics/coremldata.bin",
+      "byteCount": 243,
+      "sha256": "e24fd23797dd6bc08c81296ea1d0ea353809521ce9008bfa85f48a24a4355052"
+    },
+    {
+      "path": "SileroVAD/SileroVAD.mlmodelc/coremldata.bin",
+      "asset": "SileroVAD/SileroVAD.mlmodelc/coremldata.bin",
+      "byteCount": 426,
+      "sha256": "cce89c47e58463fe157e1bc1e0079db8c2c65dd832c02ba32c8f6f447c241f47"
+    },
+    {
+      "path": "SileroVAD/SileroVAD.mlmodelc/metadata.json",
+      "asset": "SileroVAD/SileroVAD.mlmodelc/metadata.json",
+      "byteCount": 2474,
+      "sha256": "f501b532f726c5af9bd95ee0abda75f1928a3c61591b97678cccd0684817b736"
+    },
+    {
+      "path": "SileroVAD/SileroVAD.mlmodelc/model.mil",
+      "asset": "SileroVAD/SileroVAD.mlmodelc/model.mil",
+      "byteCount": 17342,
+      "sha256": "2df371c7e5f71966446e4ae2ad7e038b5af7e93fc140f0542cf7fd17d544177a"
+    },
+    {
+      "path": "SileroVAD/SileroVAD.mlmodelc/weights/weight.bin",
+      "asset": "SileroVAD/SileroVAD.mlmodelc/weights/weight.bin",
+      "byteCount": 1239488,
+      "sha256": "959f10cc85fcec2bb38d3c94b453f08535a5a1d930db023581c2172dca8b8b5d"
+    },
+    {
+      "path": "ReDimNet2Plus/redimnet2_config.json",
+      "asset": "ReDimNet2Plus/redimnet2_config.json",
+      "byteCount": 624,
+      "sha256": "8368c2fa33ac5c3fdeb30c738d2f8a86446ffbd06eec268a95dc279d2975a990"
+    },
+    {
+      "path": "ReDimNet2Plus/hamming_window_400.bin",
+      "asset": "ReDimNet2Plus/hamming_window_400.bin",
+      "byteCount": 1600,
+      "sha256": "db369b94120eab4b704043bd8cfff8b42bb1bcccdc17b87d80162363033ed2af"
+    },
+    {
+      "path": "ReDimNet2Plus/mel_filterbank_72x256.bin",
+      "asset": "ReDimNet2Plus/mel_filterbank_72x256.bin",
+      "byteCount": 73728,
+      "sha256": "1c3e6a9c464c7d88fbfe08d818f509b7e7e833ac1b940dfe3eefc202c83938bf"
+    },
+    {
+      "path": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/analytics/coremldata.bin",
+      "asset": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/analytics/coremldata.bin",
+      "byteCount": 243,
+      "sha256": "a62a1fef1a45b706fcb3a725ade7c30a1d32ad37fba9c0d3259925d7a02377bb"
+    },
+    {
+      "path": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/coremldata.bin",
+      "asset": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/coremldata.bin",
+      "byteCount": 332,
+      "sha256": "5e8a1990506ca5861565be52348d12347dc6f964d355e2517f5ae470cd26cf15"
+    },
+    {
+      "path": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/metadata.json",
+      "asset": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/metadata.json",
+      "byteCount": 8089,
+      "sha256": "f7ecc37420793c4fe1ffae6b0406ede36e1f211f16997782887137d3f390ec66"
+    },
+    {
+      "path": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/model.mil",
+      "asset": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/model.mil",
+      "byteCount": 1736299,
+      "sha256": "4d63fcc9d16b3dcc1adb25ec5b800bfdb9d4a547d8d2e8aa027d75e4c766d494"
+    },
+    {
+      "path": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/weights/weight.bin",
+      "asset": "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/weights/weight.bin",
+      "byteCount": 24849920,
+      "sha256": "432385c2b68f3bfb81df49fd876a6d6448feb7520618bd02c71b4e576e106468"
+    },
+    {
+      "path": "MOSSCoreML/moss_coreml_config.json",
+      "asset": "MOSSCoreML/moss_coreml_config.json",
+      "byteCount": 1590,
+      "sha256": "4de200d753d0ac8b19826a5b535e69f1464931728800ed7faaa796ce6055b443"
+    },
+    {
+      "path": "MOSSCoreML/whisper_mel_filters_80x201.bin",
+      "asset": "MOSSCoreML/whisper_mel_filters_80x201.bin",
+      "byteCount": 64320,
+      "sha256": "88df35e6c6d720d89b2d59b410cf386081a6ad04ccc6daaa732ca9b481575137"
+    },
+    {
+      "path": "MOSSCoreML/vocab.json",
+      "asset": "MOSSCoreML/vocab.json",
+      "byteCount": 2776833,
+      "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    },
+    {
+      "path": "MOSSCoreML/merges.txt",
+      "asset": "MOSSCoreML/merges.txt",
+      "byteCount": 1671853,
+      "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+    },
+    {
+      "path": "MOSSCoreML/tokenizer.json",
+      "asset": "MOSSCoreML/tokenizer.json",
+      "byteCount": 11423222,
+      "sha256": "bcf03774334462d6e34b5005cb11120a62275f146ee2953e68731ecdbce84fbb"
+    },
+    {
+      "path": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/analytics/coremldata.bin",
+      "asset": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/analytics/coremldata.bin",
+      "byteCount": 243,
+      "sha256": "b2936db0d32b750021cc5b6e050e308e323cf2a88c0320615371318bf204ab16"
+    },
+    {
+      "path": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/coremldata.bin",
+      "asset": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/coremldata.bin",
+      "byteCount": 388,
+      "sha256": "93807c5b4d0a3a9cff65d0137b1a678bf6421858ea6182d29d6eb9cc1f010df0"
+    },
+    {
+      "path": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/metadata.json",
+      "asset": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/metadata.json",
+      "byteCount": 1943,
+      "sha256": "023b4a26b0cca956ba65c25912193a0e8f7db381cf702212aa91a982fb219680"
+    },
+    {
+      "path": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/model.mil",
+      "asset": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/model.mil",
+      "byteCount": 373392,
+      "sha256": "cf91670e1c9bb5c63a38c9ca52b3cbc0f6fdee18bab2324d8da0d1cfc6c9bb16"
+    },
+    {
+      "path": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/weights/weight.bin",
+      "asset": "MOSSCoreML/MOSSAudioEncoder.mlmodelc/weights/weight.bin",
+      "byteCount": 624950656,
+      "sha256": "b72da7be3c34c17a143e4132abd1073af25c0c21b5aeb8f85f676e48bccb9fb7"
+    },
+    {
+      "path": "MOSSCoreML/MOSSDecoder.mlmodelc/analytics/coremldata.bin",
+      "asset": "MOSSCoreML/MOSSDecoder.mlmodelc/analytics/coremldata.bin",
+      "byteCount": 243,
+      "sha256": "9e5b335a9162358676f5c549708ed3f28f8b285023aa3c36ff1f253bf064a402"
+    },
+    {
+      "path": "MOSSCoreML/MOSSDecoder.mlmodelc/coremldata.bin",
+      "asset": "MOSSCoreML/MOSSDecoder.mlmodelc/coremldata.bin",
+      "byteCount": 1077,
+      "sha256": "fbaed8fa6210436d01b79cf534c4adcf88044090bdb1b082f74eefedadf20694"
+    },
+    {
+      "path": "MOSSCoreML/MOSSDecoder.mlmodelc/metadata.json",
+      "asset": "MOSSCoreML/MOSSDecoder.mlmodelc/metadata.json",
+      "byteCount": 17784,
+      "sha256": "5d43f22b10fdc77263e87f5854b2abb44c38fba99f23943e636d27dbfe4baa40"
+    },
+    {
+      "path": "MOSSCoreML/MOSSDecoder.mlmodelc/model.mil",
+      "asset": "MOSSCoreML/MOSSDecoder.mlmodelc/model.mil",
+      "byteCount": 3927455,
+      "sha256": "c8ad7045fc8cc791339a82c1e1492228e262b20f29f5b840fb795f2d36ddff32"
+    },
+    {
+      "path": "MOSSCoreML/MOSSDecoder.mlmodelc/weights/weight.bin",
+      "asset": "MOSSCoreML/MOSSDecoder.mlmodelc/weights/weight.bin",
+      "byteCount": 597142128,
+      "sha256": "e4d247522724299baacb66b0c62fba9714b1c43119c6916621e3cdb07f2763d9"
+    },
+    {
+      "path": "MOSSCoreML/embedding.int8.bin",
+      "asset": "MOSSCoreML/embedding.int8.bin",
+      "byteCount": 155886400,
+      "sha256": "72f5e4a441f126c562341ff80c6440fce9c058efd51dc6ae01d0d89ad3a7fa46"
+    }
+  ]
+}
