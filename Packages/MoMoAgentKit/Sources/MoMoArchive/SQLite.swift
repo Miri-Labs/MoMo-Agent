@@ -179,6 +179,9 @@ final class ArchiveDatabase: @unchecked Sendable {
                 try execute("ALTER TABLE mac_audio_uploads ADD COLUMN next_retry_at REAL")
                 migratedUploadIndex = true
             }
+            if !uploadColumns.contains("failed_status_recheck_at") {
+                try execute("ALTER TABLE mac_audio_uploads ADD COLUMN failed_status_recheck_at REAL")
+            }
             if migratedUploadIndex {
                 try execute("DROP INDEX IF EXISTS mac_audio_uploads_state")
             }

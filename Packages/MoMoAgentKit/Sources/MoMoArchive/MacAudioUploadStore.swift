@@ -21,10 +21,12 @@ public struct PendingMacAudioChunk: Sendable, Identifiable, Equatable {
 }
 
 public struct UnsettledMacAudioChunk: Sendable, Equatable {
+    public let wasFailed: Bool
     public let chunkID: UUID
     public let sessionID: UUID
 
-    public init(chunkID: UUID, sessionID: UUID) {
+    public init(chunkID: UUID, sessionID: UUID, wasFailed: Bool = false) {
+        self.wasFailed = wasFailed
         self.chunkID = chunkID
         self.sessionID = sessionID
     }
@@ -233,22 +235,23 @@ extension ArchiveStore {
 
     /// Returns uploaded chunk IDs whose local `transcription_jobs` row is still pending so iPhone
     /// can poll Mac's `/v1/audio/chunks/batch-status` and mark silent/done/failed chunks cleanly.
-    public func uploadedUnsettledMacAudioChunks(limit: Int = 64, offset: Int = 0) throws -> [UnsettledMacAudioChunk] {
+    public func uploadedUnsettledMacAudioChunks(limit: Int = 64, offset: Int = 0, now: Date = Date()) throws -> [UnsettledMacAudioChunk] {
         guard (1...256).contains(limit), offset >= 0 else { throw ArchiveError.invalidQuery }
         let rows = try database.rows("""
-            SELECT u.chunk_id, c.session_id
+            SELECT u.chunk_id, c.session_id, j.state
             FROM mac_audio_uploads u
             JOIN transcription_jobs j ON j.chunk_id = u.chunk_id
             JOIN chunks c ON c.id = u.chunk_id
             JOIN sessions s ON s.id = c.session_id
-            WHERE u.upload_state = 'uploaded' AND s.deleted = 0 AND j.state != 'complete' AND j.state != 'failed'
-            ORDER BY u.uploaded_at DESC, u.chunk_id ASC
+            WHERE u.upload_state = 'uploaded' AND s.deleted = 0 AND j.state != 'complete'
+              AND (j.state != 'failed' OR (j.error_code = 'mac_transcription_failed' AND COALESCE(u.failed_status_recheck_at, 0) <= ?))
+            ORDER BY (j.state = 'failed'), u.uploaded_at DESC, u.chunk_id ASC
             LIMIT ? OFFSET ?
-            """, [.integer(Int64(limit)), .integer(Int64(offset))])
+            """, [.double(now.timeIntervalSince1970), .integer(Int64(limit)), .integer(Int64(offset))])
         return rows.compactMap { row in
             guard let chunkID = try? row.requireUUID(0),
                   let sessionID = try? row.requireUUID(1) else { return nil }
-            return UnsettledMacAudioChunk(chunkID: chunkID, sessionID: sessionID)
+            return UnsettledMacAudioChunk(chunkID: chunkID, sessionID: sessionID, wasFailed: row.string(2) == "failed")
         }
     }
 
@@ -291,6 +294,13 @@ extension ArchiveStore {
                 let errorCode: SQLValue
                 let expectedErrorString: String
                 switch lower {
+                case "pending", "processing":
+                    let resumed = try database.rows("""
+                        UPDATE transcription_jobs SET state='pending', error_code=NULL
+                        WHERE chunk_id=? AND state='failed' AND error_code='mac_transcription_failed' RETURNING chunk_id
+                        """, [.text(chunkID.uuidString)])
+                    changed += resumed.count
+                    continue
                 case "done":
                     jobState = "complete"
                     errorCode = .null
@@ -300,6 +310,8 @@ extension ArchiveStore {
                     errorCode = .text("no_speech")
                     expectedErrorString = "no_speech"
                 case "failed":
+                    try database.execute("UPDATE mac_audio_uploads SET failed_status_recheck_at = ? WHERE chunk_id = ?",
+                                         [.double(Date().addingTimeInterval(300).timeIntervalSince1970), .text(chunkID.uuidString)])
                     jobState = "failed"
                     errorCode = .text("mac_transcription_failed")
                     expectedErrorString = "mac_transcription_failed"

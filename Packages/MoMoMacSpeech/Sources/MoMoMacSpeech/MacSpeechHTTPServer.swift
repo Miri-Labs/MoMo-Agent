@@ -295,7 +295,14 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     self.sendResponse(conn: conn, status: 404, json: ["error": "Not found: \(method) \(path)"])
                 }
             } catch {
-                self.sendResponse(conn: conn, status: 422, json: ["error": error.localizedDescription])
+                let status: Int
+                switch error {
+                case SpeechEngineError.invalidBundle: status = 503
+                case SpeechEngineError.inferenceFailed: status = 500
+                case is DecodingError, SpeechEngineError.invalidRequest, SpeechEngineError.audioDecodeFailed, SpeechEngineError.audioTooShort: status = 422
+                default: status = 500
+                }
+                self.sendResponse(conn: conn, status: status, json: ["error": error.localizedDescription])
             }
         }
     }

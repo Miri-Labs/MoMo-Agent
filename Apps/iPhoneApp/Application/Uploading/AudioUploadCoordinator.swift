@@ -1762,7 +1762,7 @@ final class AudioUploadCoordinator {
                         if !entry.uploaded {
                             missingOnMac.append(item.chunkID)
                         } else if let txState = entry.transcriptionStatus {
-                            if txState == "silent" || txState == "failed" {
+                            if txState == "silent" || txState == "failed" || (item.wasFailed && ["pending", "processing"].contains(txState)) {
                                 statusUpdates[item.chunkID] = txState
                             } else if txState == "done" {
                                 let transcriptReady = !failedTranscriptSessions.contains(item.sessionID)
@@ -1774,9 +1774,9 @@ final class AudioUploadCoordinator {
                         }
                     }
                     var settledThisPage = 0
-                    if !statusUpdates.isEmpty {
-                        let count = (try? await archive.markMacAudioChunksStatus(statusUpdates)) ?? 0
-                        settledThisPage += count
+                    if !statusUpdates.isEmpty, let count = try? await archive.markMacAudioChunksStatus(statusUpdates) {
+                        // Confirmed failures also leave this page until their next status poll.
+                        settledThisPage += statusUpdates.values.filter { ["done", "silent", "failed"].contains($0) }.count
                         if count > 0 { pendingUIRefresh = true }
                     }
                     if !missingOnMac.isEmpty {
