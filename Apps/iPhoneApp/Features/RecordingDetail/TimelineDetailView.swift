@@ -371,15 +371,15 @@ struct TimelineDetailView: View {
                     await load()
                 }
                 Spacer(minLength: 0)
+                TranscriptTurnPlayButton(turn: paragraph, playback: playback, onStart: { failure = nil }) { error in
+                    failure = await AudioPlaybackFailure.message(for: error, source: paragraph.source, archive: library.archive)
+                }
             }
             if let window, let mark = selectedMark, paragraph.sources.contains(where: { $0.spanID == mark.nearbyParagraphID }) {
                 markPlayback(mark, in: window)
             }
-            ForEach(paragraph.paragraphs) { sentence in
-                TranscriptClipRow(paragraph: sentence, playback: playback) { error in
-                    failure = await AudioPlaybackFailure.message(for: error, source: sentence.source, archive: library.archive)
-                }
-            }
+            TranscriptParagraphText(text: paragraph.text, accessibilityID: "transcript.text.\(paragraph.id)")
+                .frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 if paragraph.sources.contains(where: { $0.spanID == selectedMark?.nearbyParagraphID }) {
