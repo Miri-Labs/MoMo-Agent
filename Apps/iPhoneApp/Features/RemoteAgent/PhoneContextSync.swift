@@ -529,7 +529,14 @@ final class PhoneContextSync {
                 let refs = try await speakerSources(session: item.sessionId, spans: item.spanIds)
                 let feedback: SpeakerFeedback = item.isOwner ? .owner : .person(item.newSpeaker)
                 let scope: SpeakerFeedbackScope = item.scope == "cluster" ? .cluster : .selection
-                try await archive.correctSpeakers(refs, feedback: feedback, scope: scope, deferGlobalRematch: true, deliveryID: item.id)
+                try await archive.correctSpeakers(
+                    refs,
+                    feedback: feedback,
+                    scope: scope,
+                    deferGlobalRematch: true,
+                    deliveryID: item.id,
+                    ownerName: item.isOwner ? item.newSpeaker : nil
+                )
                 ackIDs.append(item.id)
             } catch { firstError = firstError ?? error }
         }
