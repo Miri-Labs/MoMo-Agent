@@ -110,13 +110,16 @@ final class MacSpeechModelInstallerTests: XCTestCase {
             catalog.baseURL.absoluteString.hasPrefix("https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/"),
             "Unexpected baseURL: \(catalog.baseURL)"
         )
-        XCTAssertEqual(catalog.files.count, 30)
+        XCTAssertEqual(catalog.files.count, 39)
         XCTAssertTrue(catalog.files.first?.path.hasPrefix("SileroVAD/") == true)
         XCTAssertTrue(catalog.files.contains { $0.path == "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/weights/weight.bin" })
         XCTAssertTrue(catalog.files.contains { $0.path == "MOSSCoreML/MOSSAudioEncoder.mlmodelc/weights/weight.bin" })
         XCTAssertTrue(catalog.files.contains { $0.path == "MOSSCoreML/MOSSDecoder.mlmodelc/weights/weight.bin" })
-        XCTAssertEqual(catalog.files.last?.path, "MOSSCoreML/embedding.int8.bin")
-        XCTAssertGreaterThan(catalog.totalBytes, 1_400_000_000)
+        XCTAssertTrue(catalog.files.contains { $0.path == "MOSSCoreML/embedding.int8.bin" })
+        XCTAssertTrue(catalog.files.contains { $0.path == "AudioSetAST/ast_config.json" })
+        XCTAssertTrue(catalog.files.contains { $0.path == "AudioSetAST/audioset_labels.json" })
+        XCTAssertEqual(catalog.files.last?.path, "AudioSetAST/AudioSetAST.mlmodelc/weights/weight.bin")
+        XCTAssertGreaterThan(catalog.totalBytes, 1_500_000_000)
     }
 
     func testCatalogValidationRejectsUnsafeURLsAndPaths() {
@@ -270,8 +273,11 @@ final class MacSpeechModelInstallerTests: XCTestCase {
         XCTAssertFalse(mgr.sileroAvailable)
         XCTAssertFalse(mgr.redimnetAvailable)
         XCTAssertFalse(mgr.mossAvailable)
+        XCTAssertFalse(mgr.audioSetAvailable)
         XCTAssertFalse(mgr.allAvailable)
+        XCTAssertFalse(mgr.allCatalogModelsAvailable)
         XCTAssertFalse(mgr.status().allAvailable)
+        XCTAssertFalse(mgr.status().allCatalogModelsAvailable)
 
         XCTAssertThrowsError(try mgr.getMOSS()) { error in
             XCTAssertTrue(error.localizedDescription.contains("prepare-mac-speech-models.py"))

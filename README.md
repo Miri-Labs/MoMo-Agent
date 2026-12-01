@@ -129,7 +129,7 @@ To build the Mac app from source after step 1, run:
 xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Release build
 ```
 
-**Mac CoreML Speech Models (`speech-coreml-v1`, ~1.33 GB)**: On Apple Silicon Macs, MoMo Agent runs native CoreML transcription, speaker diarization, and voiceprint matching (`MOSS-Transcribe-Diarize 0.9B`, `ReDimNet2+`, and `Silero VAD v6`). Official pre-compiled weights are hosted on Hugging Face at [`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML). The Mac app automatically downloads and SHA-256 verifies them into `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/` (progress and retry are shown in **Settings → Voiceprints & Transcription**). You can also install via CLI (supports `HF_ENDPOINT` mirrors) or export locally from upstream checkpoints (see [`install.md`](./install.md#mac-speech-coreml-models)):
+**Mac CoreML Speech & Acoustic Models (`speech-coreml-v1`, ~1.41 GB)**: On Apple Silicon Macs, MoMo Agent runs native CoreML transcription, speaker diarization, voiceprint matching, and ambient acoustic scene tagging (`MOSS-Transcribe-Diarize 0.9B`, `ReDimNet2+`, `Silero VAD v6`, and `MIT/ast-finetuned-audioset`). Official pre-compiled weights are hosted on Hugging Face at [`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML). The Mac app automatically downloads and SHA-256 verifies them into `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/` (progress and retry are shown in **Settings → Voiceprints & Transcription**). You can also install via CLI (supports `HF_ENDPOINT` mirrors) or export locally from upstream checkpoints (see [`install.md`](./install.md#mac-speech-coreml-models)):
 
 ```bash
 # Option A: Download and SHA-256 verify via MoMo's CLI (supports HF_ENDPOINT=https://hf-mirror.com)
@@ -143,6 +143,7 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 # Tools/SileroVADCoreML/export_silero_vad_coreml.py
 # Tools/ReDimNetCoreML/export_redimnet2_coreml.py
 # Tools/MOSSCoreML/export_moss_coreml.py
+# Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py
 ```
 
 #### 3. Install the iPhone and Watch apps

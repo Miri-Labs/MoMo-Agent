@@ -32,9 +32,9 @@ App 的 `Speech/` 包含 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`、
 
 ## Mac 原生 Core ML 语音与声纹模型（`speech-coreml-v1`）
 
-Apple Silicon Mac 端通过 `Packages/MoMoMacSpeech` 运行原生 Core ML 语音引擎（`SileroVAD`、`ReDimNet2Plus`、`MOSSCoreML`），不依赖 `sherpa-onnx`。
+Apple Silicon Mac 端通过 `Packages/MoMoMacSpeech` 运行原生 Core ML 语音与声学环境引擎（`SileroVAD`、`ReDimNet2Plus`、`MOSSCoreML`、`AudioSetAST`），不依赖 `sherpa-onnx`。
 
-- **官方权重发布**：Hugging Face [`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)（总计 30 个运行文件，约 1.33 GB，固定提交与 SHA-256 清单见 [`mac-speech-coreml-v1.json`](../../Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json)）。
+- **官方权重发布**：Hugging Face [`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)（总计 39 个运行文件，约 1.41 GB，固定提交与 SHA-256 清单见 [`mac-speech-coreml-v1.json`](../../Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json)）。
 - **自动下载**：`MoMoAgentMac` 启动检测到 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/` 缺件时自动断点续传下载并逐文件校验 SHA-256；也可在 Mac「设置 → 声纹与转录」查看进度或重试。
 - **命令行准备**：
 
@@ -46,7 +46,7 @@ HF_ENDPOINT=https://hf-mirror.com uv run Native/SpeechVendor/prepare-mac-speech-
 uv run Native/SpeechVendor/prepare-mac-speech-models.py --verify-only
 ```
 
-- **从上游源码本地导出**：`Tools/SileroVADCoreML/export_silero_vad_coreml.py`、`Tools/ReDimNetCoreML/export_redimnet2_coreml.py`、`Tools/MOSSCoreML/export_moss_coreml.py`。
+- **从上游源码本地导出**：`Tools/SileroVADCoreML/export_silero_vad_coreml.py`、`Tools/ReDimNetCoreML/export_redimnet2_coreml.py`、`Tools/MOSSCoreML/export_moss_coreml.py`、`Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py`。
 
 ## sherpa 接口补丁
 

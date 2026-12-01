@@ -20,6 +20,11 @@ public struct SpeechBundleStatus: Codable, Sendable {
     public var allAvailable: Bool {
         sileroAvailable && mossAvailable && redimnetAvailable
     }
+
+    /// True when both the core transcription models and optional ambient AudioSet AST bundle are installed.
+    public var allCatalogModelsAvailable: Bool {
+        allAvailable && audioSetAvailable
+    }
 }
 
 /// Manages lazy loading, serial CoreML execution, and automatic idle eviction of
@@ -98,6 +103,11 @@ public final class CoreMLBundleManager: @unchecked Sendable {
 
     public var allAvailable: Bool {
         sileroAvailable && mossAvailable && redimnetAvailable
+    }
+
+    /// True when both the core transcription models and optional ambient AudioSet AST bundle are installed.
+    public var allCatalogModelsAvailable: Bool {
+        allAvailable && audioSetAvailable
     }
 
     public func status() -> SpeechBundleStatus {

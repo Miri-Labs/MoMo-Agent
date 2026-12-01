@@ -40,13 +40,15 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
             catalog["baseURL"].startswith("https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/"),
             catalog["baseURL"],
         )
-        self.assertEqual(len(catalog["files"]), 30)
+        self.assertEqual(len(catalog["files"]), 39)
         paths = [f["path"] for f in catalog["files"]]
         self.assertIn("SileroVAD/SileroVAD.mlmodelc/weights/weight.bin", paths)
         self.assertIn("ReDimNet2Plus/ReDimNet2Plus.mlmodelc/weights/weight.bin", paths)
         self.assertIn("MOSSCoreML/MOSSAudioEncoder.mlmodelc/weights/weight.bin", paths)
         self.assertIn("MOSSCoreML/MOSSDecoder.mlmodelc/weights/weight.bin", paths)
         self.assertIn("MOSSCoreML/embedding.int8.bin", paths)
+        self.assertIn("AudioSetAST/ast_config.json", paths)
+        self.assertIn("AudioSetAST/AudioSetAST.mlmodelc/weights/weight.bin", paths)
 
     def test_hf_endpoint_mirror_override(self):
         import os

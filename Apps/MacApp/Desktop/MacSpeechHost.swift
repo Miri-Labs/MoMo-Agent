@@ -3,8 +3,8 @@ import Observation
 import MoMoMacSpeech
 
 /// Hosts the native Apple Silicon CoreML speech engine (`SileroVAD`, `MOSS-Transcribe-Diarize 0.9B`,
-/// `ReDimNet2+ LMFT B6`) in-process inside `MoMoAgentMac` on `127.0.0.1:<port + 4>`, and automatically
-/// downloads and SHA-256 verifies missing models from the app-pinned catalog.
+/// `ReDimNet2+ LMFT B6`, `AudioSetAST`) in-process inside `MoMoAgentMac` on `127.0.0.1:<port + 4>`,
+/// and automatically downloads and SHA-256 verifies missing models from the app-pinned catalog.
 @MainActor @Observable
 final class MacSpeechHost {
     enum ModelDownloadState: Equatable {
@@ -29,7 +29,7 @@ final class MacSpeechHost {
 
     var hasMissingModels: Bool {
         guard let status else { return false }
-        return !status.allAvailable
+        return !status.allCatalogModelsAvailable
     }
 
     var missingModelNames: [String] {
@@ -38,6 +38,7 @@ final class MacSpeechHost {
         if !status.sileroAvailable { names.append("SileroVAD") }
         if !status.redimnetAvailable { names.append("ReDimNet2Plus") }
         if !status.mossAvailable { names.append("MOSSCoreML") }
+        if !status.audioSetAvailable { names.append("AudioSetAST") }
         return names
     }
 
@@ -68,7 +69,8 @@ final class MacSpeechHost {
             self.status = currentStatus
             if currentStatus.allAvailable {
                 manager.warmUpInBackground()
-            } else {
+            }
+            if !currentStatus.allCatalogModelsAvailable {
                 ensureModelsDownloaded()
             }
         } catch {
@@ -99,7 +101,7 @@ final class MacSpeechHost {
     func ensureModelsDownloaded() {
         guard let manager = bundleManager else { return }
         refreshStatus()
-        if manager.allAvailable {
+        if manager.allCatalogModelsAvailable {
             downloadState = .idle
             return
         }
