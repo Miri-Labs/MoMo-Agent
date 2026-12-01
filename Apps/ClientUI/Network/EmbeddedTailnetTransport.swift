@@ -46,7 +46,10 @@ struct EmbeddedTailnetTransport: AgentTransport {
         guard TailnetEndpoint.isOrigin(endpoint), let url = request.url, TailnetEndpoint.accepts(url),
               url.host == endpoint.host, url.port == endpoint.port else { throw TailnetError.invalidEndpoint }
         let lane = TailnetLane(request: request, url: url)
-        let retryBackoffs: [Duration] = [.milliseconds(250), .milliseconds(750)]
+        // Single-retry-owner principle (T3 Code): retry at most once locally ONLY for instant
+        // 0-byte pre-connect loopback/ATS/cold-proxy faults; sustained recovery belongs to
+        // PhoneMacConnectionManager so retries never multiply across layers.
+        let retryBackoffs: [Duration] = [.milliseconds(200)]
         var attempt = 0
         while true {
             do {

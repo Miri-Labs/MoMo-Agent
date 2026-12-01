@@ -27,16 +27,134 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var clientProxy: TailscaleNode.ClientProxyConfig?
     @ObservationIgnored private var interactiveConsecutiveTimeouts = 0
     @ObservationIgnored private var closing: Task<Void, Never>?
-    @ObservationIgnored private var needsRestart = false
-    @ObservationIgnored private var localProxyDead = false
-    @ObservationIgnored private var needsProxyCheck = false
-    @ObservationIgnored private var needsWake = false
-    @ObservationIgnored private var wakeBreakDERP = false
+    /// Explicit finite recovery intent replacing 7 scattered boolean flags.
+    private struct RecoveryState {
+        enum WakeLevel: Int, Comparable {
+            case none = 0
+            case rebindAndRestun = 1
+            case breakDERP = 2
+            static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+        }
+        enum RestartReason {
+            case none
+            case recovery
+            case localProxyDead
+        }
+        var proxyCheckNeeded = false
+        var wakeLevel: WakeLevel = .none
+        var peerWarmupNeeded = true
+        var restartReason: RestartReason = .none
+
+        mutating func requestWake(_ level: WakeLevel) {
+            if level > wakeLevel { wakeLevel = level }
+            proxyCheckNeeded = true
+        }
+        mutating func requestRestart(_ reason: RestartReason) {
+            // `localProxyDead` always takes precedence over cooldown-gated `recovery`.
+            if reason == .localProxyDead || restartReason == .none {
+                restartReason = reason
+            }
+        }
+        mutating func reset() {
+            proxyCheckNeeded = false
+            wakeLevel = .none
+            peerWarmupNeeded = true
+            restartReason = .none
+        }
+    }
+    @ObservationIgnored private var recovery = RecoveryState()
+    private var needsRestart: Bool {
+        get { recovery.restartReason != .none }
+        set {
+            if newValue { recovery.requestRestart(.recovery) }
+            else { recovery.restartReason = .none }
+        }
+    }
+    private var localProxyDead: Bool {
+        get { recovery.restartReason == .localProxyDead }
+        set {
+            if newValue { recovery.requestRestart(.localProxyDead) }
+            else if recovery.restartReason == .localProxyDead { recovery.restartReason = .none }
+        }
+    }
+    private var needsProxyCheck: Bool {
+        get { recovery.proxyCheckNeeded }
+        set { recovery.proxyCheckNeeded = newValue }
+    }
+    private var needsWake: Bool {
+        get { recovery.wakeLevel != .none }
+        set {
+            if newValue { recovery.requestWake(.rebindAndRestun) }
+            else { recovery.wakeLevel = .none }
+        }
+    }
+    private var wakeBreakDERP: Bool {
+        get { recovery.wakeLevel == .breakDERP }
+        set {
+            if newValue { recovery.requestWake(.breakDERP) }
+            else if recovery.wakeLevel == .breakDERP { recovery.wakeLevel = .rebindAndRestun }
+        }
+    }
+    private var needsPeerWarmup: Bool {
+        get { recovery.peerWarmupNeeded }
+        set { recovery.peerWarmupNeeded = newValue }
+    }
     @ObservationIgnored private var proxyCheck: Task<Void, Never>?
     @ObservationIgnored private var sessionGeneration = UUID()
     @ObservationIgnored private var lastRecoveryRestart: ContinuousClock.Instant?
     @ObservationIgnored private var lastLocalProxyRebuild: ContinuousClock.Instant?
-    @ObservationIgnored private var needsPeerWarmup = true
+    var hasPacHealthError: Bool { lastHealthPacError }
+
+    /// Immediately rotates stale pooled sessions and wakes magicsock when the supervisor proves
+    /// a pooled connection is silently half-open (iOS suspended socket kill) while Mac answers fresh probes.
+    func rotatePoolsForSilentSocket(peer: String?) {
+        diagnostics.recordLink("silentSocket", "rotating-pools")
+        invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
+        if node != nil {
+            recovery.requestWake(.rebindAndRestun)
+            recovery.peerWarmupNeeded = true
+            lastPeerWarmupAt = nil
+            let attempt = generation
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == attempt else { return }
+                await self.checkProxyIfNeeded()
+                if let peer, TailnetEndpoint.isAddress(peer), self.state == "Running",
+                   let currentNode = self.node, self.mappedAddresses.contains(peer) {
+                    self.startPeerWarmupIfNeeded(peer, node: currentNode)
+                }
+            }
+        }
+    }
+
+    /// Creates a brand-new ephemeral URLSession + bridged request bypassing cached lane pools so
+    /// `PhoneMacConnectionManager`'s silent-socket detector can test whether Mac answers fresh connections.
+    func makeFreshProbeRequest(_ request: URLRequest) async throws -> (URLSession, URLRequest) {
+        guard let node, state == "Running" else { throw TailnetError.unavailable }
+        let (configuration, bridge) = try await Self.makeTailnetSessionConfiguration(node, protocolClasses: sessionProtocolClasses)
+        configuration.timeoutIntervalForRequest = 3
+        configuration.httpMaximumConnectionsPerHost = 2
+        guard let originalURL = request.url, TailnetEndpoint.accepts(originalURL),
+              let peerHost = originalURL.host, let peerPort = originalURL.port else {
+            throw TailnetError.invalidEndpoint
+        }
+        let parts = bridge.address.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2, let bridgePort = Int(parts[1]),
+              var components = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) else {
+            throw URLError(.cannotConnectToHost)
+        }
+        components.scheme = "http"
+        components.host = String(parts[0])
+        components.port = bridgePort
+        guard let bridgedURL = components.url else { throw TailnetError.invalidEndpoint }
+        var bridged = request
+        bridged.url = bridgedURL
+        bridged.timeoutInterval = 3
+        bridged.setValue(bridge.token, forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth")
+        bridged.setValue("\(peerHost):\(peerPort)", forHTTPHeaderField: "X-MoMo-Tailnet-Peer")
+        bridged.setValue(TailnetLane.interactive.rawValue, forHTTPHeaderField: "X-MoMo-Lane")
+        let session = URLSession(configuration: configuration, delegate: TailnetNoRedirects(diagnostics: diagnostics), delegateQueue: nil)
+        return (session, bridged)
+    }
     @ObservationIgnored private var lastPeerWarmupAt: ContinuousClock.Instant?
     @ObservationIgnored private var peerWarmup: Task<Void, Never>?
     @ObservationIgnored private var peerWarmupWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]

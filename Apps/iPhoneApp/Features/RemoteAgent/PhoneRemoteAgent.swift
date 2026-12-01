@@ -30,6 +30,8 @@ final class PhoneRemoteAgent {
     private(set) var sources: PhoneSourcesSync?
     private(set) var sourcesFailure: String?
     private(set) var network: AgentRTCTransport?
+    @ObservationIgnored private var relayTransport: RelayTransport?
+    @ObservationIgnored private var routeCatalog: ConnectionRouteCatalog?
     @ObservationIgnored private var latestWatchStatus: WatchStatusObservation?
 
     func updateWatchStatus(_ observation: WatchStatusObservation?) {
@@ -77,7 +79,26 @@ final class PhoneRemoteAgent {
         },
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
         onRestored: { [weak self] in self?.startConnectedServices() },
-        onPathUpdate: { [weak self] path in self?.tailnet.handleNetworkPathUpdate(path) }
+        onPathUpdate: { [weak self] path in
+            guard let self else { return }
+            self.routeCatalog?.resetSilentBackoff()
+            self.tailnet.handleNetworkPathUpdate(path)
+        },
+        checkHostFresh: { [weak self] in
+            guard let self else { return false }
+            return await self.probeHostOnFreshConnection()
+        },
+        onSilentSocketDetected: { [weak self] in
+            self?.handleSilentSocketDetected()
+        },
+        checkBetterRoute: { [weak self] in
+            guard let self else { return false }
+            return await self.preflightBetterRoute()
+        },
+        diagnosticContext: { [weak self] in
+            guard let self else { return (nil, false) }
+            return (self.tailnet.state, self.tailnet.hasPacHealthError)
+        }
     )
     @ObservationIgnored lazy var contextDelivery = PhoneContextDelivery(
         needsDelivery: { [weak self] in
@@ -171,7 +192,9 @@ final class PhoneRemoteAgent {
                 if let connection {
                     let key = try Self.readKey(connection.instanceID)
                     let restored = try makeStore(connection, key: key)
-                    store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; desktopClient = restored.desktop; speechStatus = restored.speechStatus
+                    store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; relayTransport = restored.relay; desktopClient = restored.desktop; speechStatus = restored.speechStatus
+                    routeCatalog = ConnectionRouteCatalog(primary: connection.primaryRoute, alternates: connection.alternateRoutes ?? [])
+                    connectionManager.activeRouteKind = connection.primaryRoute.kind
                     if !restored.tasks.canContactServer { connectionManager.reset(authenticationRequired: true) }
                     if let pending = pairing.pending, pending.invitation.canReuseCredential(from: connection), pending.credential == key {
                         try? pairing.clear()
@@ -223,7 +246,11 @@ final class PhoneRemoteAgent {
             ancillaryStarted = false
             contextDelivery.expire()
             store?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
-            connection = proposed; store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; desktopClient = restored.desktop; speechStatus = restored.speechStatus; failure = nil
+            let previousRelay = relayTransport
+            Task { await previousRelay?.suspend() }
+            connection = proposed; store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; relayTransport = restored.relay; desktopClient = restored.desktop; speechStatus = restored.speechStatus; failure = nil
+            routeCatalog = ConnectionRouteCatalog(primary: proposed.primaryRoute, alternates: proposed.alternateRoutes ?? [])
+            connectionManager.activeRouteKind = proposed.primaryRoute.kind
             desktopClientID = UUID()
             notifications.start()
             pairingInProgress = false
@@ -288,15 +315,93 @@ final class PhoneRemoteAgent {
         }
         guard self.store === store else { throw CancellationError() }
         if active, store.canContactServer { store.foreground(); sync?.foreground() }
-        let timeout: Duration = connection.network == "tailscale" && tailnet.state != "Running" ? .seconds(25) : .seconds(12)
-        try await Self.probeCapabilities(client, timeout: timeout)
+        let tailnetCold = connection.network == "tailscale" && tailnet.state != "Running"
+        let timeout = connectionManager.probeTimeout(for: trigger, tailnetCold: tailnetCold)
+        let capabilities = try await Self.probeCapabilities(client, timeout: timeout)
         try Task.checkCancellation()
         guard self.store === store else { throw CancellationError() }
+        if let meta = capabilities.momoConnection {
+            connectionManager.recordHostStall(meta.lastStall)
+            if let reported = meta.directEndpoints, !reported.isEmpty {
+                routeCatalog?.learn(reported)
+            }
+        }
         if !store.canContactServer {
             store.resumeAfterCredentialVerification()
             sync?.resumeAfterCredentialVerification()
             if active { store.foreground(); sync?.foreground() }
         }
+    }
+
+    private func probeHostOnFreshConnection() async -> Bool {
+        guard let connection, let client = desktopClient else { return false }
+        do {
+            let req = try client.authorizedURLRequest(path: ["v1", "capabilities"])
+            if connection.network == "tailscale" {
+                let (session, bridged) = try await tailnet.makeFreshProbeRequest(req)
+                defer { session.invalidateAndCancel() }
+                let (_, response) = try await session.data(for: bridged)
+                return (response as? HTTPURLResponse)?.statusCode == 200
+            } else if connection.network == nil {
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 3
+                let session = URLSession(configuration: cfg)
+                defer { session.invalidateAndCancel() }
+                let (_, response) = try await session.data(for: req)
+                return (response as? HTTPURLResponse)?.statusCode == 200
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    private func handleSilentSocketDetected() {
+        tailnet.diagnostics.recordLink("recovery", "silent-socket-detected", details: connectionManager.traceIDs)
+        if connection?.network == "tailscale" {
+            tailnet.rotatePoolsForSilentSocket(peer: connection?.baseURL.host)
+        } else if let relayTransport {
+            Task { await relayTransport.resetConnection() }
+        } else {
+            network?.suspend()
+            network?.resume()
+        }
+    }
+
+    private func preflightBetterRoute() async -> Bool {
+        guard let connection, var catalog = routeCatalog else { return false }
+        let candidates = catalog.eligibleBetterRoutes(than: connection.primaryRoute.id)
+        guard !candidates.isEmpty else { return false }
+        for candidate in candidates {
+            guard candidate.keepsItsHost else { continue }
+            var req = URLRequest(url: candidate.baseURL.appendingPathComponent("pair/identity"))
+            req.timeoutInterval = 2.5
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let answered: Bool
+            if candidate.network == "tailscale" {
+                if let (session, bridged) = try? await tailnet.makeFreshProbeRequest(req) {
+                    defer { session.invalidateAndCancel() }
+                    answered = ((try? await session.data(for: bridged).1) as? HTTPURLResponse)?.statusCode == 200
+                } else {
+                    answered = false
+                }
+            } else {
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 2.5
+                let session = URLSession(configuration: cfg)
+                defer { session.invalidateAndCancel() }
+                answered = ((try? await session.data(for: req).1) as? HTTPURLResponse)?.statusCode == 200
+            }
+            if answered {
+                catalog.markRouteResponsive(candidate.id)
+                routeCatalog = catalog
+                return true
+            } else {
+                catalog.markRouteSilent(candidate.id)
+                routeCatalog = catalog
+            }
+        }
+        return false
     }
 
     private func connectionConfirmed(_ confirmedStore: RemoteTaskStore) {
@@ -414,15 +519,17 @@ final class PhoneRemoteAgent {
         }
     }
 
-    private nonisolated static func probeCapabilities(_ client: AgentClient, timeout: Duration) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { _ = try await client.capabilities() }
+    private nonisolated static func probeCapabilities(_ client: AgentClient, timeout: Duration) async throws -> AgentCapabilities {
+        try await withThrowingTaskGroup(of: AgentCapabilities.self) { group in
+            group.addTask { try await client.capabilities() }
             group.addTask {
                 try await Task.sleep(for: timeout)
                 throw URLError(.timedOut)
             }
-            try await group.next()
+            let result = try await group.next()
             group.cancelAll()
+            guard let result else { throw URLError(.timedOut) }
+            return result
         }
     }
 
@@ -487,6 +594,7 @@ final class PhoneRemoteAgent {
     private func suspendTransportIfIdle() {
         guard !active, backgroundInboxReads == 0, !replyContinuation.isActive, !contextDelivery.isActive else { return }
         context?.background(); store?.background(); network?.suspend()
+        if let relay = relayTransport { Task { await relay.suspend() } }
         lifeIllustrations.cancelSynchronization()
         tailnet.suspendSessions()
     }
@@ -638,9 +746,11 @@ final class PhoneRemoteAgent {
         return data
     }
 
-    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
+    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
         let network = connection.network == nil ? try AgentRTCTransport(connection: connection, credential: key) : nil
-        let route = try transport(for: connection) ?? network
+        let explicitTransport = try transport(for: connection)
+        let relay = explicitTransport as? RelayTransport
+        let route = explicitTransport ?? network
         let client = try AgentClient(baseURL: connection.baseURL, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
         let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, transport: route)
         sync.configurationFingerprint = transcriptionFingerprint
@@ -739,7 +849,7 @@ final class PhoneRemoteAgent {
         } else {
             speechStatus = nil
         }
-        return (tasks, sync, telemetry, health, sources, network, client, speechStatus)
+        return (tasks, sync, telemetry, health, sources, network, relay, client, speechStatus)
     }
 
     private static func openTaskStore(file: URL, connection: AgentConnection, client: AgentClient) throws -> RemoteTaskStore {

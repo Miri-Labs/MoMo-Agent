@@ -1,5 +1,10 @@
 import SwiftUI
 import MoMoAgentClient
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 struct RemoteTaskRecoveryView: View {
     struct ConnectionStatus {
@@ -7,6 +12,9 @@ struct RemoteTaskRecoveryView: View {
         let isRetrying: Bool
         let isUnavailable: Bool
         let isAuthenticationRequired: Bool
+        var diagnosis: ConnectionDiagnosis? = nil
+        var hostStall: HostEventLoopStall? = nil
+        var onDismissHostStall: (() -> Void)? = nil
 
         var needsBanner: Bool {
             isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
@@ -18,6 +26,7 @@ struct RemoteTaskRecoveryView: View {
     var reconnect: (() -> Void)? = nil
     var retry: (() async -> Void)? = nil
     @State private var retrying = false
+    @State private var showingDiagnosis = false
 
     private var isAuthRequired: Bool {
         store.connectionState == .authenticationRequired || connectionStatus?.isAuthenticationRequired == true
@@ -36,43 +45,165 @@ struct RemoteTaskRecoveryView: View {
     }
 
     var body: some View {
-        if shouldShow {
-            HStack(spacing: 10) {
-                Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
-                if isAuthRequired {
-                    Text("配对已失效")
-                } else if store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested }) {
-                    Text("消息已保存，等待送达确认")
-                } else if isWaitingForNetwork {
-                    Text("等待网络")
-                } else if isRetryingState {
-                    Text("正在恢复同步")
-                } else {
-                    Text("暂时无法同步")
+        VStack(spacing: 4) {
+            if let stall = connectionStatus?.hostStall, !shouldShow {
+                HStack(spacing: 8) {
+                    Image(systemName: "cpu")
+                    Text(stall.noticeTitle).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let dismiss = connectionStatus?.onDismissHostStall {
+                        Button("知道了", action: dismiss).buttonStyle(.plain)
+                    }
                 }
-                Spacer(minLength: 8)
-                if !isAuthRequired {
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .accessibilityIdentifier("remote.hostFreezeNotice")
+            }
+            if shouldShow {
+                HStack(spacing: 10) {
+                    Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
+                    if isAuthRequired {
+                        Text("配对已失效")
+                    } else if store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested }) {
+                        Text("消息已保存，等待送达确认")
+                    } else if let headline = connectionStatus?.diagnosis?.headline {
+                        Text(headline).lineLimit(2)
+                    } else if isWaitingForNetwork {
+                        Text("等待网络")
+                    } else if isRetryingState {
+                        Text("正在恢复同步")
+                    } else {
+                        Text("暂时无法同步")
+                    }
+                    Spacer(minLength: 8)
+                    if connectionStatus?.diagnosis != nil {
+                        Button("诊断") { showingDiagnosis = true }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("remote.connectionDiagnosis")
+                    }
+                    if !isAuthRequired {
+                        Button {
+                            retrying = true
+                            Task {
+                                defer { retrying = false }
+                                if let retry { await retry() }
+                                else { await store.retryConnection() }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if retrying { ProgressView().controlSize(.small) }
+                                Text(retrying ? "重连中" : "重连")
+                            }
+                        }.disabled(retrying).accessibilityIdentifier("remote.retryConnection")
+                    } else if let reconnect { Button("重新配对", action: reconnect) }
+                    else {
+                        #if os(macOS)
+                        SettingsLink { Text("检查连接") }
+                        #endif
+                    }
+                }.font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 10)
+                    .accessibilityIdentifier("remote.connectionRecovery")
+            }
+        }
+        .sheet(isPresented: $showingDiagnosis) {
+            if let diagnosis = connectionStatus?.diagnosis {
+                ConnectionDiagnosisSheet(diagnosis: diagnosis)
+            }
+        }
+    }
+}
+
+private struct ConnectionDiagnosisSheet: View {
+    let diagnosis: ConnectionDiagnosis
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("问题定位") {
+                    Text(diagnosis.headline).font(.headline)
+                }
+                Section("链路逐跳状态") {
+                    ForEach(diagnosis.hops) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: iconName(for: item.result))
+                                .foregroundStyle(iconColor(for: item.result))
+                            Text(item.label)
+                            Spacer()
+                            Text(statusText(for: item.result))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !diagnosis.steps.isEmpty {
+                    Section("建议排查") {
+                        ForEach(Array(diagnosis.steps.enumerated()), id: \.offset) { idx, step in
+                            Text("\(idx + 1). \(step)").font(.subheadline)
+                        }
+                    }
+                }
+                if !diagnosis.facts.isEmpty {
+                    Section("连接详情") {
+                        ForEach(Array(diagnosis.facts.enumerated()), id: \.offset) { _, pair in
+                            HStack {
+                                Text(pair.0).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(pair.1).font(.caption.monospaced())
+                            }
+                        }
+                    }
+                }
+                Section {
                     Button {
-                        retrying = true
-                        Task {
-                            defer { retrying = false }
-                            if let retry { await retry() }
-                            else { await store.retryConnection() }
-                        }
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = diagnosis.plainTextReport
+                        #elseif canImport(AppKit)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(diagnosis.plainTextReport, forType: .string)
+                        #endif
+                        copied = true
                     } label: {
-                        HStack(spacing: 6) {
-                            if retrying { ProgressView().controlSize(.small) }
-                            Text(retrying ? "重连中" : "重连")
-                        }
-                    }.disabled(retrying).accessibilityIdentifier("remote.retryConnection")
-                } else if let reconnect { Button("重新配对", action: reconnect) }
-                else {
-                    #if os(macOS)
-                    SettingsLink { Text("检查连接") }
-                    #endif
+                        Label(copied ? "已复制诊断报告" : "复制诊断报告", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
                 }
-            }.font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 10)
-                .accessibilityIdentifier("remote.connectionRecovery")
+            }
+            .navigationTitle("连接诊断")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func iconName(for result: ConnectionHopResult) -> String {
+        switch result {
+        case .ok: "checkmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .unchecked: "circle.dashed"
+        }
+    }
+
+    private func iconColor(for result: ConnectionHopResult) -> Color {
+        switch result {
+        case .ok: .green
+        case .failed: .red
+        case .unchecked: .secondary
+        }
+    }
+
+    private func statusText(for result: ConnectionHopResult) -> String {
+        switch result {
+        case .ok: "正常"
+        case .failed: "异常"
+        case .unchecked: "未到达"
         }
     }
 }
