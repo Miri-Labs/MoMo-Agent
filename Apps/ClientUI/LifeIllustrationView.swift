@@ -26,9 +26,16 @@ final class LifeIllustrationImageCache: @unchecked Sendable {
         store.totalCostLimit = 96 * 1024 * 1024
         return store
     }()
+    private let inFlightLock = NSLock()
+    private var inFlightLoads: [URL: Task<PlatformIllustrationImage?, Never>] = [:]
+    private var inFlightArtworks: [URL: Task<PlatformIllustrationImage?, Never>] = [:]
 
     func cached(_ url: URL) -> PlatformIllustrationImage? {
         cache.object(forKey: url as NSURL)
+    }
+
+    func cachedArtwork(_ url: URL) -> PlatformIllustrationImage? {
+        artworkCache.object(forKey: url as NSURL)
     }
 
     func swiftUIImage(_ url: URL) -> Image? {
@@ -36,78 +43,164 @@ final class LifeIllustrationImageCache: @unchecked Sendable {
         return Image(illustration: img)
     }
 
+    private func getOrCreateLoadTask(for url: URL) -> Task<PlatformIllustrationImage?, Never> {
+        inFlightLock.withLock {
+            if let existing = inFlightLoads[url] { return existing }
+            let created = Task.detached(priority: .userInitiated) { [self] () -> PlatformIllustrationImage? in
+                defer { self.clearLoadTask(for: url) }
+                let decoded: PlatformIllustrationImage?
+                #if os(iOS)
+                if let raw = UIImage(contentsOfFile: url.path) {
+                    decoded = await raw.byPreparingForDisplay() ?? raw
+                } else {
+                    decoded = nil
+                }
+                #else
+                if let data = try? Data(contentsOf: url), let raw = NSImage(data: data) {
+                    decoded = raw
+                } else {
+                    decoded = nil
+                }
+                #endif
+                if let decoded {
+                    #if os(iOS)
+                    let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+                    #else
+                    let cost = Int(decoded.size.width * decoded.size.height * 4)
+                    #endif
+                    self.cache.setObject(decoded, forKey: url as NSURL, cost: max(1, cost))
+                }
+                return decoded
+            }
+            inFlightLoads[url] = created
+            return created
+        }
+    }
+
+    private func clearLoadTask(for url: URL) {
+        inFlightLock.withLock { _ = inFlightLoads.removeValue(forKey: url) }
+    }
+
     func load(_ url: URL) async -> PlatformIllustrationImage? {
         if let hit = cached(url) { return hit }
-        let decoded: PlatformIllustrationImage? = await Task.detached(priority: .userInitiated) {
-            #if os(iOS)
-            guard let raw = UIImage(contentsOfFile: url.path) else { return nil }
-            return await raw.byPreparingForDisplay() ?? raw
-            #else
-            guard let data = try? Data(contentsOf: url), let raw = NSImage(data: data) else { return nil }
-            return raw
-            #endif
-        }.value
-        if let decoded {
-            #if os(iOS)
-            let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
-            #else
-            let cost = Int(decoded.size.width * decoded.size.height * 4)
-            #endif
-            cache.setObject(decoded, forKey: url as NSURL, cost: max(1, cost))
-        }
-        return decoded
+        return await getOrCreateLoadTask(for: url).value
     }
 
     private let artworkCache: NSCache<NSURL, PlatformIllustrationImage> = {
         let cache = NSCache<NSURL, PlatformIllustrationImage>()
-        cache.countLimit = 24
-        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 96
+        cache.totalCostLimit = 96 * 1024 * 1024
         return cache
     }()
+
+    private func getOrCreateArtworkTask(for url: URL) -> Task<PlatformIllustrationImage?, Never> {
+        inFlightLock.withLock {
+            if let existing = inFlightArtworks[url] { return existing }
+            let created = Task.detached(priority: .userInitiated) { [self] () -> PlatformIllustrationImage? in
+                defer { self.clearArtworkTask(for: url) }
+                guard let original = await self.load(url) else { return nil }
+                let framed = Self.cropTransparentBounds(of: original)
+                #if os(iOS)
+                let cost = Int(framed.size.width * framed.size.height * framed.scale * framed.scale * 4)
+                #else
+                let cost = Int(framed.size.width * framed.size.height * 4)
+                #endif
+                self.artworkCache.setObject(framed, forKey: url as NSURL, cost: max(1, cost))
+                return framed
+            }
+            inFlightArtworks[url] = created
+            return created
+        }
+    }
+
+    private func clearArtworkTask(for url: URL) {
+        inFlightLock.withLock { _ = inFlightArtworks.removeValue(forKey: url) }
+    }
 
     /// Frame transparent artwork for display; the original remains untouched for sharing.
     func loadArtwork(_ url: URL) async -> PlatformIllustrationImage? {
         if let cached = artworkCache.object(forKey: url as NSURL) { return cached }
-        guard let original = await load(url) else { return nil }
-        let framed = await Task.detached(priority: .userInitiated) {
-            #if os(iOS)
-            let bitmap = original.cgImage
-            #else
-            let bitmap = original.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            #endif
-            guard let image = bitmap,
-                  image.alphaInfo != .none, image.alphaInfo != .noneSkipFirst,
-                  image.alphaInfo != .noneSkipLast else { return original }
-            let width = image.width, height = image.height
-            var rgba = [UInt8](repeating: 0, count: width * height * 4)
-            let bounds: CGRect? = rgba.withUnsafeMutableBytes { bytes in
-                guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
-                    bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
-                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-                let pixels = bytes.bindMemory(to: UInt8.self)
-                var left = width, top = height, right = -1, bottom = -1
-                for y in 0..<height {
-                    for x in 0..<width where pixels[(y * width + x) * 4 + 3] > 0 {
-                        left = min(left, x); right = max(right, x)
-                        top = min(top, y); bottom = max(bottom, y)
-                    }
+        return await getOrCreateArtworkTask(for: url).value
+    }
+
+    /// Scans inward from all four edges to locate the opaque bounding box without iterating interior pixels.
+    static func cropTransparentBounds(of original: PlatformIllustrationImage) -> PlatformIllustrationImage {
+        #if os(iOS)
+        let bitmap = original.cgImage
+        #else
+        let bitmap = original.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #endif
+        guard let image = bitmap,
+              image.alphaInfo != .none, image.alphaInfo != .noneSkipFirst,
+              image.alphaInfo != .noneSkipLast else { return original }
+        let width = image.width, height = image.height
+        guard width > 0, height > 0 else { return original }
+
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let bounds: CGRect? = rgba.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress,
+                  let context = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  ) else { return nil }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let pixels = bytes.bindMemory(to: UInt8.self)
+            let rowStride = width * 4
+
+            var top = -1
+            topScan: for y in 0..<height {
+                let rowStart = y * rowStride
+                var x = 0
+                while x < width {
+                    if pixels[rowStart + x * 4 + 3] > 0 { top = y; break topScan }
+                    x += 1
                 }
-                guard right >= left, bottom >= top else { return nil }
-                let padding = CGFloat(max(right - left + 1, bottom - top + 1)) * 0.04
-                return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
-                    .insetBy(dx: -padding, dy: -padding)
-                    .intersection(CGRect(x: 0, y: 0, width: width, height: height)).integral
             }
-            guard let bounds, let cropped = image.cropping(to: bounds) else { return original }
-            #if os(iOS)
-            return UIImage(cgImage: cropped, scale: original.scale, orientation: original.imageOrientation)
-            #else
-            return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
-            #endif
-        }.value
-        artworkCache.setObject(framed, forKey: url as NSURL, cost: Int(framed.size.width * framed.size.height * 4))
-        return framed
+            guard top >= 0 else { return nil }
+
+            var bottom = top
+            bottomScan: for y in stride(from: height - 1, through: top, by: -1) {
+                let rowStart = y * rowStride
+                var x = 0
+                while x < width {
+                    if pixels[rowStart + x * 4 + 3] > 0 { bottom = y; break bottomScan }
+                    x += 1
+                }
+            }
+
+            var left = width - 1
+            leftScan: for x in 0..<width {
+                let colOffset = x * 4 + 3
+                for y in top...bottom {
+                    if pixels[y * rowStride + colOffset] > 0 { left = x; break leftScan }
+                }
+            }
+
+            var right = left
+            rightScan: for x in stride(from: width - 1, through: left, by: -1) {
+                let colOffset = x * 4 + 3
+                for y in top...bottom {
+                    if pixels[y * rowStride + colOffset] > 0 { right = x; break rightScan }
+                }
+            }
+
+            guard right >= left, bottom >= top else { return nil }
+            let padding = CGFloat(max(right - left + 1, bottom - top + 1)) * 0.04
+            return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+                .insetBy(dx: -padding, dy: -padding)
+                .intersection(CGRect(x: 0, y: 0, width: width, height: height)).integral
+        }
+        guard let bounds, let cropped = image.cropping(to: bounds) else { return original }
+        #if os(iOS)
+        return UIImage(cgImage: cropped, scale: original.scale, orientation: original.imageOrientation)
+        #else
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+        #endif
     }
 }
 
@@ -344,6 +437,7 @@ struct LifeIllustrationViewer: View {
                                     if let url = store.imageURL(for: item, thumbnail: false) {
                                         LifeIllustrationZoomView(
                                             url: url,
+                                            placeholderURL: store.imageURL(for: item),
                                             isSelected: selection == item.id,
                                             zoomed: Binding(
                                                 get: { selection == item.id && zoomed },
@@ -541,6 +635,7 @@ private struct VerticalPullDismissInstaller: UIViewRepresentable {
 // UIScrollView keeps pinch zoom and image panning native, without tearing down pages during horizontal swipes.
 struct LifeIllustrationZoomView: UIViewRepresentable {
     let url: URL
+    var placeholderURL: URL? = nil
     var isSelected: Bool = true
     @Binding var zoomed: Bool
 
@@ -559,7 +654,7 @@ struct LifeIllustrationZoomView: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
-        context.coordinator.loadImage(into: scroll, url: url)
+        context.coordinator.loadImage(into: scroll, url: url, placeholderURL: placeholderURL)
         return scroll
     }
 
@@ -569,7 +664,7 @@ struct LifeIllustrationZoomView: UIViewRepresentable {
             context.coordinator.url = url
             scroll.setZoomScale(1, animated: false)
             scroll.panGestureRecognizer.isEnabled = false
-            context.coordinator.loadImage(into: scroll, url: url)
+            context.coordinator.loadImage(into: scroll, url: url, placeholderURL: placeholderURL)
         } else if !isSelected, scroll.zoomScale > 1.001 {
             scroll.setZoomScale(1, animated: false)
             scroll.panGestureRecognizer.isEnabled = false
@@ -591,11 +686,14 @@ struct LifeIllustrationZoomView: UIViewRepresentable {
 
         init(parent: LifeIllustrationZoomView) { self.parent = parent; url = parent.url }
 
-        func loadImage(into scroll: ImageScrollView, url: URL) {
+        func loadImage(into scroll: ImageScrollView, url: URL, placeholderURL: URL?) {
             loadTask?.cancel()
             if let hit = LifeIllustrationImageCache.shared.cached(url) {
                 scroll.imageView.image = hit
                 return
+            }
+            if let placeholderURL, let thumb = LifeIllustrationImageCache.shared.cached(placeholderURL) {
+                scroll.imageView.image = thumb
             }
             loadTask = Task { [weak scroll] in
                 guard let decoded = await LifeIllustrationImageCache.shared.load(url),
@@ -829,9 +927,14 @@ struct LifeIllustrationZoomView: View {
     @State private var loadedURL: URL?
     @State private var failed = false
 
+    private var resolvedImage: NSImage? {
+        if loadedURL == url, let image { return image }
+        return LifeIllustrationImageCache.shared.cachedArtwork(url)
+    }
+
     var body: some View {
         Group {
-            if loadedURL == url, let image {
+            if let image = resolvedImage {
                 let scale = min(available.width / max(1, image.size.width), available.height / max(1, image.size.height))
                 MacLifeIllustrationZoomSurface(image: image, url: url)
                     .frame(width: image.size.width * scale, height: image.size.height * scale)
@@ -841,6 +944,11 @@ struct LifeIllustrationZoomView: View {
         }
         .task(id: url) {
             failed = false
+            if let hit = LifeIllustrationImageCache.shared.cachedArtwork(url) {
+                image = hit
+                loadedURL = url
+                return
+            }
             let decoded = await LifeIllustrationImageCache.shared.loadArtwork(url)
             guard !Task.isCancelled else { return }
             image = decoded
