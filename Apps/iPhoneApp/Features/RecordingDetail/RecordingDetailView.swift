@@ -377,17 +377,25 @@ struct RecordingDetailView: View {
                     else { await library.refresh() }
                 }
                 Spacer(minLength: 0)
+                TranscriptTurnPlayButton(
+                    turn: span,
+                    playback: playback,
+                    disabled: deleting,
+                    showUnavailableIndicator: locations[span.id] != nil,
+                    onStart: {
+                        playbackSpanID = span.id
+                        playbackRequestFailure = nil
+                    }
+                ) { error in
+                    playbackSpanID = span.id
+                    playbackRequestFailure = await AudioPlaybackFailure.message(for: error, source: span.source, archive: library.archive)
+                }
             }
-            ForEach(span.paragraphs) { sentence in
-                TranscriptClipRow(paragraph: sentence, playback: playback) { error in
-                    playbackSpanID = sentence.id
-                    playbackRequestFailure = await AudioPlaybackFailure.message(for: error, source: sentence.source, archive: library.archive)
-                }
-                .disabled(deleting)
-                if playbackSpanID == sentence.id, let error = playbackRequestFailure, playback.playbackState == .failed {
-                    Text(error).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                        .accessibilityIdentifier("transcript.playback.failure")
-                }
+            TranscriptParagraphText(text: span.text, accessibilityID: "transcript.text.\(span.id)")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if playbackSpanID == span.id, let error = playbackRequestFailure, playback.playbackState == .failed {
+                Text(error).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                    .accessibilityIdentifier("transcript.playback.failure")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -583,33 +591,41 @@ private nonisolated struct RecordingReadingLayout: Equatable, Sendable {
     let identity: UUID
 }
 
-/// Speaker editing stays scoped to a turn. Each playback control owns one timestamped span.
-struct TranscriptClipRow: View {
-    let paragraph: TimelineParagraph
+/// Speaker editing and playback both stay scoped to a reading turn (block) rather than repeating
+/// a play button beside every individual sentence row.
+struct TranscriptTurnPlayButton: View {
+    let turn: TranscriptReadingTurn
     let playback: AudioPlaybackController
+    var disabled: Bool = false
+    var showUnavailableIndicator: Bool = true
+    let onStart: @MainActor () -> Void
     let onError: @MainActor (Error) async -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            TranscriptParagraphText(text: paragraph.text, accessibilityID: "transcript.text.\(paragraph.id)")
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if paragraph.audioAvailable {
-                let active = playback.activeTarget == .transcript(paragraph.source)
-                let playing = active && playback.playbackState == .playing
-                PlaybackToggleButton(playing: playing, loading: active && playback.playbackState == .loading,
-                    label: playing ? String(localized: "暂停回听这段文字")
-                        : active && playback.playbackState == .paused ? String(localized: "继续回听这段文字") : String(localized: "回听这段文字"),
-                    size: 28, identifier: "transcript.play.\(paragraph.id)") {
-                    Task {
-                        do { try await playback.toggle(paragraph.source) }
-                        catch is CancellationError { }
-                        catch { await onError(error) }
-                    }
+        if turn.audioAvailable {
+            let target = AudioPlaybackTarget.readingTurn(turn)
+            let active = playback.activeTarget == target
+            let playing = active && playback.playbackState == .playing
+            PlaybackToggleButton(
+                playing: playing,
+                loading: active && playback.playbackState == .loading,
+                label: playing ? String(localized: "暂停回听这段文字")
+                    : active && playback.playbackState == .paused
+                        ? String(localized: "继续回听这段文字") : String(localized: "回听这段文字"),
+                size: 28,
+                identifier: "transcript.play.\(turn.id)"
+            ) {
+                onStart()
+                Task {
+                    do { try await playback.toggle(target) }
+                    catch is CancellationError { }
+                    catch { await onError(error) }
                 }
-            } else {
-                Image(systemName: "speaker.slash").foregroundStyle(MoMoPalette.muted)
-                    .accessibilityLabel(Text("原音不可用"))
             }
+            .disabled(disabled)
+        } else if showUnavailableIndicator {
+            Image(systemName: "speaker.slash").foregroundStyle(MoMoPalette.muted)
+                .accessibilityLabel(Text("原音不可用"))
         }
     }
 }
