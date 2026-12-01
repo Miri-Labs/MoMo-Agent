@@ -34,6 +34,7 @@ final class PhoneContextSync {
     var hasLegacyChanges: Bool { !state.forget.isEmpty }
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
     @ObservationIgnored var onConnectionConfirmed: (() -> Void)?
+    @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
     @ObservationIgnored private var authenticationRequired = false
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let deviceID: UUID
@@ -264,6 +265,8 @@ final class PhoneContextSync {
     private func recordAuthenticationFailure(_ error: Error) {
         if case AgentClientError.http(401, _, _, _) = error {
             authenticationRequired = true; background(); onAuthenticationRequired?(error)
+        } else {
+            onLinkFailure?(error)
         }
     }
 
@@ -325,9 +328,7 @@ final class PhoneContextSync {
             failure = nil
         } catch {
             guard !AgentTransportFailure.isCancelled(error) else { return }
-            if case AgentClientError.http(401, _, _, _) = error {
-                authenticationRequired = true; background(); onAuthenticationRequired?(error)
-            }
+            recordAuthenticationFailure(error)
             if case AgentClientError.http(409, "revision_conflict", _, _) = error {
                 try? await synchronizeMemories()
                 failure = String(localized: "该条记忆刚刚已更新，列表已刷新，请核对后再操作。")
@@ -348,9 +349,7 @@ final class PhoneContextSync {
             await refreshMemories()
         } catch {
             guard !AgentTransportFailure.isCancelled(error) else { return }
-            if case AgentClientError.http(401, _, _, _) = error {
-                authenticationRequired = true; background(); onAuthenticationRequired?(error)
-            }
+            recordAuthenticationFailure(error)
             if case AgentClientError.http(409, "revision_conflict", _, _) = error {
                 await refreshMemories()
                 failure = String(localized: "记忆正在后台整理中，稍后自动刷新。")

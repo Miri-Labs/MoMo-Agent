@@ -40,6 +40,7 @@ final class PhoneSourcesSync {
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var active = false
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
+    @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
     private var state: State
     private(set) var busy: Set<PhoneSourceKind> = []
     private(set) var failures: [PhoneSourceKind: String] = [:]
@@ -213,6 +214,7 @@ final class PhoneSourcesSync {
                 return
             } catch {
                 if case AgentClientError.http(401, _, _, _) = error { background(); onAuthenticationRequired?(error); return }
+                onLinkFailure?(error)
                 failures[kind] = preference(kind).enabled ? String(localized: "尚未同步到 Mac，连接后重试。") : String(localized: "连接 Mac 后移除副本。")
                 return
             }
@@ -260,6 +262,7 @@ final class PhoneDeviceTelemetrySync {
     @ObservationIgnored nonisolated(unsafe) private var notificationTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var pendingRefresh = false
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
+    @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
 
     private var state: State
     private(set) var isSyncing = false
@@ -435,6 +438,7 @@ final class PhoneDeviceTelemetrySync {
                     onAuthenticationRequired?(error)
                     return
                 }
+                onLinkFailure?(error)
                 failure = deletionPending
                     ? String(localized: "连接 Mac 后移除设备状态副本。")
                     : String(localized: "尚未同步到 Mac，连接后自动重试。")

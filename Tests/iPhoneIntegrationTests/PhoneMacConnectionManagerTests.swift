@@ -18,8 +18,9 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         manager.foreground(monitor: nil)
         let task = try XCTUnwrap(manager.request(.manual))
         await fulfillment(of: [started], timeout: 2)
+        // Initial path snapshot and duplicate triggers on the same interface join the single in-flight probe.
         manager.pathChanged(signature: "wifi", satisfied: true)
-        manager.pathChanged(signature: "cellular", satisfied: true)
+        manager.pathChanged(signature: "wifi", satisfied: true)
         manager.request(.requestFailure)
         manager.confirmed()
         manager.confirmed()
@@ -132,9 +133,12 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         manager.foreground(monitor: nil)
         await fulfillment(of: [started], timeout: 2)
         manager.pathChanged(signature: "wifi", satisfied: true)
+        // Switching to cellular cancels the hanging Wi-Fi probe and immediately starts a fresh networkPath probe.
         manager.pathChanged(signature: "cellular", satisfied: true)
-        reply?.resume(throwing: AgentClientError.http(status: 401, code: nil, message: nil))
         await fulfillment(of: [restored], timeout: 2)
+        // Late 401 from the cancelled Wi-Fi probe must be completely ignored without expiring pairing.
+        reply?.resume(throwing: AgentClientError.http(status: 401, code: nil, message: nil))
+        await Task.yield()
         XCTAssertEqual(starts, [.foreground, .networkPath])
         XCTAssertEqual(manager.state, .ready)
     }
@@ -199,5 +203,39 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(manager.state, .ready)
         XCTAssertTrue(manager.permitsTransfers)
         XCTAssertEqual(restorations, 2)
+    }
+
+    func testBackgroundDisablesForegroundTransfersAndSeparatesBackgroundDelivery() async throws {
+        var shouldFailAuth = false
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in
+                if shouldFailAuth { throw AgentClientError.http(status: 401, code: nil, message: nil) }
+            },
+            onFailure: { _ in },
+            onRestored: {}
+        )
+        manager.foreground(monitor: nil)
+        let ready = try XCTUnwrap(manager.request(.manual))
+        await ready.value
+        XCTAssertTrue(manager.permitsForegroundTransfers)
+        XCTAssertTrue(manager.permitsBackgroundDelivery)
+
+        // Going to background immediately shuts off foreground transfer polling while keeping background delivery gated separately.
+        manager.background()
+        XCTAssertFalse(manager.permitsForegroundTransfers)
+        XCTAssertFalse(manager.permitsTransfers)
+        XCTAssertTrue(manager.permitsBackgroundDelivery)
+
+        // When authentication expires, both foreground and background delivery gates close.
+        shouldFailAuth = true
+        manager.foreground(monitor: nil)
+        let failed = try XCTUnwrap(manager.request(.manual))
+        await failed.value
+        XCTAssertEqual(manager.state, .authenticationRequired)
+        XCTAssertFalse(manager.permitsForegroundTransfers)
+        XCTAssertFalse(manager.permitsBackgroundDelivery)
+        manager.background()
+        XCTAssertFalse(manager.permitsBackgroundDelivery)
     }
 }

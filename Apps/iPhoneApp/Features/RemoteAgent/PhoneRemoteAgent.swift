@@ -76,7 +76,8 @@ final class PhoneRemoteAgent {
             try await self.probeMac(trigger)
         },
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
-        onRestored: { [weak self] in self?.startConnectedServices() }
+        onRestored: { [weak self] in self?.startConnectedServices() },
+        onPathUpdate: { [weak self] path in self?.tailnet.handleNetworkPathUpdate(path) }
     )
     @ObservationIgnored lazy var contextDelivery = PhoneContextDelivery(
         needsDelivery: { [weak self] in
@@ -86,6 +87,11 @@ final class PhoneRemoteAgent {
                 || self.context?.needsIllustrationRefresh == true
         }, deliver: { [weak self] in
             guard let self, let context = self.context else { throw CancellationError() }
+            if self.connection?.network == "tailscale" {
+                await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host)
+            } else {
+                self.network?.resume()
+            }
             do {
                 try await self.onAudioRelayCycle?()
             } catch {
@@ -137,6 +143,7 @@ final class PhoneRemoteAgent {
         self.directory = directory
         lifeIllustrations = LifeIllustrationStore(directory: directory.appendingPathComponent("life-illustrations"))
         tailnet = EmbeddedTailnet(directory: directory.appendingPathComponent("tailscale"), device: "phone")
+        tailnet.usesExternalPathMonitor = true
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protection)
         try? FileManager.default.setAttributes(protection, ofItemAtPath: directory.path)
@@ -433,6 +440,7 @@ final class PhoneRemoteAgent {
         onSummariesChanged?()
     }
     func leavingForeground() {
+        let wasOffline = connectionManager.isOffline
         active = false
         contentRefresh?.cancel()
         connectionManager.background()
@@ -444,7 +452,19 @@ final class PhoneRemoteAgent {
             do { try context?.requestIllustrationRefresh() }
             catch { failure = String(localized: "同步进度暂时无法保存，已有图片仍保留在手机。") }
         }
-        contextDelivery.request()
+        if wasOffline {
+            // Avoid launching an immediate background delivery pass when the device is already offline;
+            // schedule a deferred OS background task that wakes once connectivity returns.
+            let pending = hasPendingAudioUpload?() == true
+                || context?.needsDelivery == true
+                || context?.needsIllustrationRefresh == true
+            if pending {
+                PhoneContextDeliveryScheduler.schedule(pending: true, minimumDelay: 5 * 60)
+            }
+            suspendTransportIfIdle()
+        } else {
+            contextDelivery.request()
+        }
     }
     func background() {
         if connection != nil { PhoneInboxRefresh.schedule() }
@@ -670,11 +690,36 @@ final class PhoneRemoteAgent {
             self?.connectionConfirmed(tasks)
         }
         sync.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        sync.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         sync.recordingSummaries?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        sync.recordingSummaries?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         sync.recordingSummaries?.onChanged = { [weak self] in self?.onSummariesChanged?() }
         telemetry?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        telemetry?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         health?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        health?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        sources?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
+        lifeIllustrations.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        lifeIllustrations.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         tasks.prepareSubmission = { task in
             try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? [])
         }

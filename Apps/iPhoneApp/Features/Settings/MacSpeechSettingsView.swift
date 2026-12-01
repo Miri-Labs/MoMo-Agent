@@ -71,7 +71,7 @@ struct MacSpeechSettingsView: View {
                     }
                     if !uploader.isUploading, uploader.failedCount > 0 {
                         Button("立即同步") {
-                            if !connectionManager.permitsTransfers { connectionManager.request(.manual) }
+                            if !connectionManager.permitsForegroundTransfers { connectionManager.request(.manual) }
                             uploader.retryNow()
                         }
                     }
