@@ -23,10 +23,7 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var mappedAddresses = Set<String>()
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var up: Task<Void, Never>?
-    @ObservationIgnored private var session: URLSession?
-    @ObservationIgnored private var interactiveSession: URLSession?
-    @ObservationIgnored private var desktopControlSession: URLSession?
-    @ObservationIgnored private var desktopMediaSession: URLSession?
+    @ObservationIgnored private var sessions: [TailnetLane: URLSession] = [:]
     @ObservationIgnored private var clientProxy: TailscaleNode.ClientProxyConfig?
     @ObservationIgnored private var interactiveConsecutiveTimeouts = 0
     @ObservationIgnored private var closing: Task<Void, Never>?
@@ -327,7 +324,7 @@ final class EmbeddedTailnet {
         throw TailnetError.loginTimedOut
     }
 
-    func connectedSession(peer: String? = nil, interactive: Bool = false, desktopControl: Bool = false, media: Bool = false) async throws -> URLSession {
+    func connectedSession(peer: String? = nil, lane: TailnetLane = .bulk) async throws -> URLSession {
         if let peer { diagnostics.observePeer(peer) }
         try await start()
         ensureWatchRunning(attempt: generation)
@@ -381,8 +378,7 @@ final class EmbeddedTailnet {
             try await awaitPeerWarmupIfRunning(maxWait: .milliseconds(1200))
             guard attempt == generation, sessionAttempt == sessionGeneration else { throw CancellationError() }
         }
-        func cached() -> URLSession? { media ? desktopMediaSession : desktopControl ? desktopControlSession : interactive ? interactiveSession : session }
-        if let cached = cached(), clientProxy != nil { return cached }
+        if let cached = sessions[lane], clientProxy != nil { return cached }
         let configuration: URLSessionConfiguration
         let bridge: TailscaleNode.ClientProxyConfig
         do {
@@ -400,13 +396,11 @@ final class EmbeddedTailnet {
         }
         clientProxy = bridge
         // History and uploads must not occupy the chat connection pool.
-        if let cached = cached() { return cached }
+        if let cached = sessions[lane] { return cached }
         configuration.timeoutIntervalForRequest = 95
         configuration.httpMaximumConnectionsPerHost = 12
         let created = URLSession(configuration: configuration, delegate: TailnetNoRedirects(diagnostics: diagnostics), delegateQueue: nil)
-        if media { desktopMediaSession = created }
-        else if desktopControl { desktopControlSession = created }
-        else if interactive { interactiveSession = created; interactiveConsecutiveTimeouts = 0 } else { session = created }
+        sessions[lane] = created
         return created
     }
 
@@ -484,8 +478,8 @@ final class EmbeddedTailnet {
         if cancelProxyCheck {
             proxyCheck?.cancel(); proxyCheck = nil
         }
-        let existing = [session, interactiveSession, desktopControlSession, desktopMediaSession].compactMap { $0 }
-        session = nil; interactiveSession = nil; desktopControlSession = nil; desktopMediaSession = nil
+        let existing = sessions.values
+        sessions.removeAll()
         for item in existing {
             if finishTasks { item.finishTasksAndInvalidate() }
             else { item.invalidateAndCancel() }
@@ -549,7 +543,7 @@ final class EmbeddedTailnet {
     func prewarm(peer: String?) {
         guard !signingOut, !signedOut, proxySettingsError == nil else { return }
         Task { [weak self] in
-            _ = try? await self?.connectedSession(peer: peer, interactive: true)
+            _ = try? await self?.connectedSession(peer: peer, lane: .interactive)
         }
     }
 
@@ -621,18 +615,14 @@ final class EmbeddedTailnet {
         await close()
     }
 
-    private func owns(_ pool: URLSession) -> Bool {
-        pool === session || pool === interactiveSession || pool === desktopControlSession || pool === desktopMediaSession
-    }
-
     func recordSessionSuccess(_ pool: URLSession) {
-        if pool === interactiveSession {
+        if pool === sessions[.interactive] {
             interactiveConsecutiveTimeouts = 0
         }
     }
 
     func bridgeRequest(for request: URLRequest, using pool: URLSession) throws -> URLRequest {
-        guard owns(pool), let bridge = clientProxy else { throw URLError(.networkConnectionLost) }
+        guard let lane = sessions.first(where: { $0.value === pool })?.key, let bridge = clientProxy else { throw URLError(.networkConnectionLost) }
         guard let originalURL = request.url, TailnetEndpoint.accepts(originalURL),
               let peerHost = originalURL.host, let peerPort = originalURL.port else {
             throw TailnetError.invalidEndpoint
@@ -652,8 +642,7 @@ final class EmbeddedTailnet {
         bridged.url = bridgedURL
         bridged.setValue(bridge.token, forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth")
         bridged.setValue("\(peerHost):\(peerPort)", forHTTPHeaderField: "X-MoMo-Tailnet-Peer")
-        let lane = (pool === interactiveSession || pool === desktopControlSession) ? "interactive" : "bulk"
-        bridged.setValue(lane, forHTTPHeaderField: "X-MoMo-Lane")
+        bridged.setValue(lane.rawValue, forHTTPHeaderField: "X-MoMo-Lane")
         return bridged
     }
 
@@ -687,7 +676,7 @@ final class EmbeddedTailnet {
     }
 
     func failedRequest(_ error: Error, session failedSession: URLSession) {
-        guard owns(failedSession) else { return }
+        guard let lane = sessions.first(where: { $0.value === failedSession })?.key else { return }
         guard !AgentTransportFailure.isCancelled(error) else { return }
         let nsError = error as NSError
         let urlCode: URLError.Code? = nsError.domain == NSURLErrorDomain ? URLError.Code(rawValue: nsError.code) : nil
@@ -702,9 +691,7 @@ final class EmbeddedTailnet {
             shouldInvalidate = AgentTransportFailure.isSocketOrLinkFailure(error)
         }
         guard shouldInvalidate else { return }
-        let wasInteractive = failedSession === interactiveSession
-        let wasBulk = failedSession === session
-        if wasInteractive, isTimeout {
+        if lane == .interactive, isTimeout {
             interactiveConsecutiveTimeouts += 1
             if interactiveConsecutiveTimeouts < 2 {
                 // Do not nuke the live interactive SSE/chat pool on a single slow RPC timeout.
@@ -714,19 +701,16 @@ final class EmbeddedTailnet {
             interactiveConsecutiveTimeouts = 0
             diagnostics.recordLink("interactivePool", "rotated-after-repeated-timeouts", error: error)
         }
-        if wasBulk { session = nil }
-        if wasInteractive { interactiveSession = nil; interactiveConsecutiveTimeouts = 0 }
-        if failedSession === desktopControlSession { desktopControlSession = nil }
-        if failedSession === desktopMediaSession { desktopMediaSession = nil }
+        sessions.removeValue(forKey: lane)
+        if lane == .interactive { interactiveConsecutiveTimeouts = 0 }
         failedSession.finishTasksAndInvalidate()
-        // Isolate bulk upload timeouts / stream resets from the live interactive lane:
-        // rotating the bulk pool must NOT rebind magicsock / break DERP while interactive traffic is healthy.
-        if wasBulk, interactiveSession != nil, isTimeout || urlCode == .networkConnectionLost {
-            diagnostics.recordLink("bulkPool", "rotated-isolated", error: error)
+        // A single lane losing its stream does not imply a change to the shared network path.
+        needsProxyCheck = true
+        if !sessions.isEmpty, isTimeout || urlCode == .networkConnectionLost {
+            diagnostics.recordLink("lanePool", "rotated-isolated", details: ["lane": lane.rawValue], error: error)
             return
         }
-        needsProxyCheck = true
-        if !isTimeout || wasInteractive {
+        if !isTimeout || lane == .interactive {
             needsPeerWarmup = true
             if urlCode == .cannotConnectToHost || urlCode == .networkConnectionLost || urlCode == .notConnectedToInternet || isTimeout {
                 needsWake = true
@@ -917,10 +901,7 @@ final class EmbeddedTailnet {
         try await start()
         signingOut = true
         defer { signingOut = false }
-        session?.invalidateAndCancel(); session = nil
-        interactiveSession?.invalidateAndCancel(); interactiveSession = nil
-        desktopControlSession?.invalidateAndCancel(); desktopControlSession = nil
-        desktopMediaSession?.invalidateAndCancel(); desktopMediaSession = nil
+        invalidateCachedSessions(finishTasks: false)
         if let node { try await node.logout() }
         signedOut = true
         await close(); message = nil

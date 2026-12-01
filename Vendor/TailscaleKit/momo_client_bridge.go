@@ -22,7 +22,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -47,17 +47,18 @@ var (
 
 type momoDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// momoLaneTransport multiplexes all requests in one lane (interactive or bulk) over a
+// momoLaneTransport multiplexes all requests in one traffic lane over a
 // persistent HTTP/2 (h2c) TCP connection dialed directly through tsnet.Server.Dial, with
 // automatic sticky fallback to persistent HTTP/1.1 keep-alive for older HTTP/1.1-only Macs.
 type momoLaneTransport struct {
 	h2            *http2.Transport
 	h1            *http.Transport
-	fallbackPeers sync.Map // peer host:port -> struct{}
+	fallbackPeers *sync.Map // peer host:port -> HTTP/1 preference expiry
 }
 
-func newMoMoLaneTransport(dial momoDialFunc) *momoLaneTransport {
+func newMoMoLaneTransport(dial momoDialFunc, legacyPeers *sync.Map) *momoLaneTransport {
 	return &momoLaneTransport{
+		fallbackPeers: legacyPeers,
 		h2: &http2.Transport{
 			AllowHTTP: true,
 			DialTLSContext: func(ctx context.Context, _ string, addr string, _ *tls.Config) (net.Conn, error) {
@@ -86,35 +87,36 @@ func isH2CProtocolRejection(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http2: frame") ||
-		strings.Contains(msg, "malformed http response") ||
-		strings.Contains(msg, "protocol error") ||
-		strings.Contains(msg, "received goaway") ||
-		strings.Contains(msg, "server sent goaway")
+	return strings.Contains(msg, "http/1.1 header") || strings.Contains(msg, "malformed http response")
 }
 
 func (t *momoLaneTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	peer := req.URL.Host
-	if _, useH1 := t.fallbackPeers.Load(peer); useH1 {
+	if until, ok := t.fallbackPeers.Load(peer); ok && time.Now().Before(until.(time.Time)) {
 		return t.h1.RoundTrip(req)
 	}
 	resp, err := t.h2.RoundTrip(req)
 	if err == nil {
 		return resp, nil
 	}
-	if isH2CProtocolRejection(err) {
-		t.fallbackPeers.Store(peer, struct{}{})
-		// Safe to retry on HTTP/1.1 immediately when the request has no body or is replayable.
-		if req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 {
-			return t.h1.RoundTrip(req)
+	if req.Context().Err() != nil {
+		return nil, err
+	}
+	rejected := isH2CProtocolRejection(err)
+	if rejected {
+		t.fallbackPeers.Store(peer, time.Now().Add(10*time.Minute))
+	}
+	// Some HTTP/1-only peers close on the h2 preface before returning a parseable header.
+	// A safe read can try HTTP/1 once. A transient reset alone cannot pin the peer to HTTP/1.
+	closed := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
+	safeRead := (req.Method == http.MethodGet || req.Method == http.MethodHead) && (req.Body == nil || req.Body == http.NoBody)
+	if safeRead && (rejected || closed) {
+		resp, fallbackErr := t.h1.RoundTrip(req)
+		if fallbackErr == nil && !rejected {
+			t.fallbackPeers.Store(peer, time.Now().Add(time.Minute))
 		}
-		if req.GetBody != nil {
-			if clonedBody, bodyErr := req.GetBody(); bodyErr == nil {
-				retryReq := req.Clone(req.Context())
-				retryReq.Body = clonedBody
-				return t.h1.RoundTrip(retryReq)
-			}
-		}
+		return resp, fallbackErr
 	}
 	return nil, err
 }
@@ -125,23 +127,21 @@ func (t *momoLaneTransport) CloseIdleConnections() {
 }
 
 // momoClientBridge exposes a rebindable 127.0.0.1 HTTP forwarder that feeds directly into
-// tsnet.Server.Dial via dual-lane (interactive / bulk) multiplexed h2c transports.
+// tsnet.Server.Dial via independent h2c transports for each traffic lane.
 //
 // When iOS suspends the process and reclaims the loopback listening socket, ensureListener
 // rebinds 127.0.0.1:0 in <1ms without tearing down or cold-restarting the tsnet.Server.
 type momoClientBridge struct {
-	mu                sync.Mutex
-	token             string
-	validatePeer      func(string) (string, error)
-	interactive       *momoLaneTransport
-	bulk              *momoLaneTransport
-	activeInteractive atomic.Int32
-	baseCtx           context.Context
-	cancel            context.CancelFunc
-	ln                net.Listener
-	srv               *http.Server
-	addr              string
-	closed            bool
+	mu           sync.Mutex
+	token        string
+	validatePeer func(string) (string, error)
+	lanes        map[string]*momoLaneTransport
+	baseCtx      context.Context
+	cancel       context.CancelFunc
+	ln           net.Listener
+	srv          *http.Server
+	addr         string
+	closed       bool
 }
 
 func defaultValidateTailnetPeer(raw string) (string, error) {
@@ -161,11 +161,15 @@ func newMoMoClientBridge(dial momoDialFunc, validatePeer func(string) (string, e
 		validatePeer = defaultValidateTailnetPeer
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	legacyPeers := new(sync.Map)
+	lanes := make(map[string]*momoLaneTransport)
+	for _, name := range []string{"interactive", "events", "playback", "stickers", "bulk", "context", "desktop-control", "desktop-media"} {
+		lanes[name] = newMoMoLaneTransport(dial, legacyPeers)
+	}
 	return &momoClientBridge{
 		token:        hex.EncodeToString(raw[:]),
 		validatePeer: validatePeer,
-		interactive:  newMoMoLaneTransport(dial),
-		bulk:         newMoMoLaneTransport(dial),
+		lanes:        lanes,
 		baseCtx:      ctx,
 		cancel:       cancel,
 	}, nil
@@ -200,49 +204,11 @@ func (b *momoClientBridge) newReverseProxy(lane *momoLaneTransport) *httputil.Re
 	return rp
 }
 
-func isLongLivedInteractiveStream(r *http.Request) bool {
-	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
-		return true
-	}
-	p := r.URL.Path
-	return strings.HasSuffix(p, "/subscribe") || strings.HasSuffix(p, "/events") || p == "/desktop/v1/frames"
-}
-
-// pacedBulkReader yields bulk upload bandwidth while bounded interactive RPCs
-// (capabilities, transcript sync, chat fetches, memories) are active so a 200 KB
-// audio upload never creates 10-15s of WireGuard/DERP bufferbloat ahead of user UI.
-type pacedBulkReader struct {
-	ctx               context.Context
-	rc                io.ReadCloser
-	activeInteractive *atomic.Int32
-}
-
-func (p *pacedBulkReader) Read(buf []byte) (int, error) {
-	if p.activeInteractive.Load() > 0 {
-		deadline := time.Now().Add(4 * time.Second)
-		for p.activeInteractive.Load() > 0 && time.Now().Before(deadline) {
-			timer := time.NewTimer(25 * time.Millisecond)
-			select {
-			case <-p.ctx.Done():
-				timer.Stop()
-				return 0, p.ctx.Err()
-			case <-timer.C:
-			}
-		}
-		if p.activeInteractive.Load() > 0 && len(buf) > 8*1024 {
-			buf = buf[:8*1024]
-		}
-	}
-	return p.rc.Read(buf)
-}
-
-func (p *pacedBulkReader) Close() error {
-	return p.rc.Close()
-}
-
 func (b *momoClientBridge) handler() http.Handler {
-	interactiveProxy := b.newReverseProxy(b.interactive)
-	bulkProxy := b.newReverseProxy(b.bulk)
+	proxies := make(map[string]*httputil.ReverseProxy, len(b.lanes))
+	for name, lane := range b.lanes {
+		proxies[name] = b.newReverseProxy(lane)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get(momoLocalProxyAuthHeader)
 		if subtle.ConstantTimeCompare([]byte(auth), []byte(b.token)) != 1 {
@@ -255,22 +221,11 @@ func (b *momoClientBridge) handler() http.Handler {
 			return
 		}
 		r.Header.Set(momoTailnetPeerHeader, peer)
-		if strings.EqualFold(r.Header.Get(momoLaneHeader), "interactive") {
-			if !isLongLivedInteractiveStream(r) {
-				b.activeInteractive.Add(1)
-				defer b.activeInteractive.Add(-1)
-			}
-			interactiveProxy.ServeHTTP(w, r)
-		} else {
-			if r.Body != nil && r.Body != http.NoBody && (r.ContentLength > 8*1024 || r.ContentLength < 0) {
-				r.Body = &pacedBulkReader{
-					ctx:               r.Context(),
-					rc:                r.Body,
-					activeInteractive: &b.activeInteractive,
-				}
-			}
-			bulkProxy.ServeHTTP(w, r)
+		proxy := proxies[strings.ToLower(r.Header.Get(momoLaneHeader))]
+		if proxy == nil {
+			proxy = proxies["bulk"]
 		}
+		proxy.ServeHTTP(w, r)
 	})
 }
 
@@ -326,8 +281,9 @@ func (b *momoClientBridge) ensureListener(forceRebind bool) (string, string, err
 }
 
 func (b *momoClientBridge) closeIdleUpstream() {
-	b.interactive.CloseIdleConnections()
-	b.bulk.CloseIdleConnections()
+	for _, lane := range b.lanes {
+		lane.CloseIdleConnections()
+	}
 }
 
 func (b *momoClientBridge) close() {

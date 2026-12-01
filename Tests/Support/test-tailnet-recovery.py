@@ -243,8 +243,8 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         async let b = network.connectedSession()
         let (first, same) = try await (a, b)
         precondition(first === same, "Concurrent readers must share one cached session")
-        async let chatA = network.connectedSession(interactive: true)
-        async let chatB = network.connectedSession(interactive: true)
+        async let chatA = network.connectedSession(lane: .interactive)
+        async let chatB = network.connectedSession(lane: .interactive)
         let (chat, sameChat) = try await (chatA, chatB)
         precondition(chat === sameChat && chat !== first, "Chat reuses its own pool independently of sync")
         precondition(Probe.counts.0 == 1)
@@ -270,10 +270,10 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let slowPeer = try await network.connectedSession()
         precondition(Probe.counts.0 == nodesBefore, "A slow peer must not restart the healthy local node")
         current = slowPeer
-        let otherPool = try await network.connectedSession(interactive: true)
+        let otherPool = try await network.connectedSession(lane: .interactive)
         network.failedRequest(URLError(.badURL), session: current)
         let repairedPool = try await network.connectedSession()
-        let preservedPool = try await network.connectedSession(interactive: true)
+        let preservedPool = try await network.connectedSession(lane: .interactive)
         do {
             let stale = URLRequest(url: URL(string: "http://100.64.0.2:8767/")!)
             _ = try await TailnetChunkStream.open(stale, session: current, network: network)
@@ -281,12 +281,12 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         } catch let error as URLError where error.code == .networkConnectionLost {}
         precondition(repairedPool !== current, "A healthy probe must not retain a failed URLSession pool")
         precondition(preservedPool === otherPool && Probe.counts.0 == nodesBefore, "Repair only the failed pool, not the node or active chat")
-        let control = try await network.connectedSession(desktopControl: true)
-        let media = try await network.connectedSession(media: true)
+        let control = try await network.connectedSession(lane: .desktopControl)
+        let media = try await network.connectedSession(lane: .desktopMedia)
         precondition(control !== media && control !== preservedPool && media !== repairedPool)
         network.failedRequest(URLError(.badURL), session: media)
-        let newMedia = try await network.connectedSession(media: true)
-        let preservedControl = try await network.connectedSession(desktopControl: true)
+        let newMedia = try await network.connectedSession(lane: .desktopMedia)
+        let preservedControl = try await network.connectedSession(lane: .desktopControl)
         precondition(newMedia !== media && preservedControl === control)
         current = repairedPool
         // Foreground listener rebind: iOS reclaims 127.0.0.1 listener while suspended.
@@ -302,16 +302,16 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(!Probe.wakes.isEmpty, "Foreground resume must trigger node.wake()")
         // Interactive single-timeout resilience: one .timedOut on interactiveSession preserves the live pool;
         // recordSessionSuccess resets the streak; 2 consecutive .timedOut rotate interactiveSession.
-        let liveChat = try await network.connectedSession(interactive: true)
+        let liveChat = try await network.connectedSession(lane: .interactive)
         network.failedRequest(URLError(.timedOut), session: liveChat)
-        let afterSingleTimeout = try await network.connectedSession(interactive: true)
+        let afterSingleTimeout = try await network.connectedSession(lane: .interactive)
         precondition(afterSingleTimeout === liveChat, "Single interactive timeout must NOT nuke active SSE/chat session pool")
         network.recordSessionSuccess(liveChat)
         network.failedRequest(URLError(.timedOut), session: liveChat)
-        let afterResetTimeout = try await network.connectedSession(interactive: true)
+        let afterResetTimeout = try await network.connectedSession(lane: .interactive)
         precondition(afterResetTimeout === liveChat, "Response headers must reset consecutive interactive timeout counter")
         network.failedRequest(URLError(.timedOut), session: liveChat)
-        let afterSecondTimeout = try await network.connectedSession(interactive: true)
+        let afterSecondTimeout = try await network.connectedSession(lane: .interactive)
         precondition(afterSecondTimeout !== liveChat, "Two consecutive interactive timeouts must rotate interactiveSession")
         let closing = Task { await network.close() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
@@ -465,7 +465,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setMappedPeers([])
         zombieNet.prepareForForeground()
         let beforePeerTimeoutNodes = Probe.counts.0
-        let originalChat = try await zombieNet.connectedSession(interactive: true)
+        let originalChat = try await zombieNet.connectedSession(lane: .interactive)
         for _ in 0..<3 {
             do {
                 _ = try await zombieNet.connectedSession(peer: "100.118.16.18")
@@ -473,7 +473,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             } catch let error as URLError where error.code == .notConnectedToInternet {}
         }
         Probe.setMappedPeers(["100.118.16.18"])
-        let resumedChat = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let resumedChat = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
         precondition(resumedChat === originalChat && Probe.counts.0 == beforePeerTimeoutNodes,
                      "Waiting for the Mac to reappear must preserve the healthy node and chat pool")
 
@@ -485,7 +485,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             precondition(replacement !== failedPool, "A failed pool should be renewed")
             failedPool = replacement
         }
-        let chatAfterFailures = try await zombieNet.connectedSession(interactive: true)
+        let chatAfterFailures = try await zombieNet.connectedSession(lane: .interactive)
         precondition(chatAfterFailures === originalChat && Probe.counts.0 == beforePeerTimeoutNodes,
                      "Repeated remote timeouts must not restart a healthy local node")
 
@@ -496,7 +496,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         zombieNet.sessionProtocolClasses = [TransientPeerProtocol.self]
         TransientPeerProtocol.reset(failures: 0)
         let endpoint = URL(string: "http://100.118.16.18:8767")!
-        let session = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let session = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
         let reply = try await TailnetChunkStream.read(URLRequest(url: endpoint), session: session, network: zombieNet, limit: 1024)
         precondition(reply.status == 200)
         precondition(TransientPeerProtocol.lastLane == "interactive", "Interactive pool must route over interactive h2c lane")
@@ -546,6 +546,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let attempts = (end["requests"] as! [[String: Any]]).filter { $0["category"] as? String == "work-overview" }
         let ids = attempts.filter { $0["event"] as? String == "start" }.compactMap { $0["attempt"] as? String }
         precondition(ids.count == 2 && Set(ids).count == 2)
+        precondition(attempts.filter { $0["event"] as? String == "start" }.allSatisfy { $0["lane"] as? String == "interactive" })
         precondition(attempts.contains { $0["event"] as? String == "failure" && $0["attempt"] as? String == ids[0] })
         precondition(attempts.contains { $0["status"] as? Int == 200 && $0["attempt"] as? String == ids[1] })
         print("PASS: missing peer, LocalAPI, ping failure/recovery, distinct HTTP attempts and headers persisted")
@@ -573,13 +574,36 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                      "Large idempotent audio upload must still recover from fast pre-header cutoff")
         precondition(TransientPeerProtocol.lastLane == "bulk", "Audio chunk batch upload must route over bulk h2c lane")
 
+        for (path, lane) in [
+            ("momo/v1/conversation/subscribe", "events"), ("v1/runs/fixture/events", "events"),
+            ("momo/v1/conversation/messages", "interactive"), ("context/v1/audio/clip", "playback"),
+            ("context/v1/audio/stream", "playback"), ("context/v1/life-illustrations/manifest", "stickers"),
+            ("context/v1/life-illustrations/assets/sample", "stickers"), ("context/v1/audio/chunks/batch-status", "bulk"),
+            ("desktop/v1/frame", "desktop-media"), ("desktop/v1/status", "desktop-control")
+        ] {
+            TransientPeerProtocol.reset(failures: 0)
+            var request = URLRequest(url: endpoint.appendingPathComponent(path))
+            request.networkServiceType = .responsiveData
+            let stream = try await transport.open(request)!
+            for try await _ in stream.chunks {}
+            precondition(TransientPeerProtocol.lastLane == lane, "Wrong bridge lane for \(path)")
+        }
+        let eventsPool = try await zombieNet.connectedSession(lane: .events)
+        let playbackPool = try await zombieNet.connectedSession(lane: .playback)
+        let stickerPool = try await zombieNet.connectedSession(lane: .stickers)
+        zombieNet.failedRequest(URLError(.timedOut), session: stickerPool)
+        let sameEvents = try await zombieNet.connectedSession(lane: .events)
+        let samePlayback = try await zombieNet.connectedSession(lane: .playback)
+        let newStickers = try await zombieNet.connectedSession(lane: .stickers)
+        precondition(sameEvents === eventsPool && samePlayback === playbackPool && newStickers !== stickerPool)
+
         // Verify bulk pool failure isolates from live interactive lane: rotating bulk must NOT wake/rebind magicsock!
-        let liveInteractiveBeforeBulkReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
-        let bulkBeforeReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: false)
+        let liveInteractiveBeforeBulkReset = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
+        let bulkBeforeReset = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .bulk)
         Probe.resetWakes()
         zombieNet.failedRequest(URLError(.networkConnectionLost), session: bulkBeforeReset)
-        let liveInteractiveAfterBulkReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
-        let bulkAfterReset = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: false)
+        let liveInteractiveAfterBulkReset = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
+        let bulkAfterReset = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .bulk)
         precondition(liveInteractiveAfterBulkReset === liveInteractiveBeforeBulkReset,
                      "Bulk upload reset must never invalidate the healthy interactive pool")
         precondition(bulkAfterReset !== bulkBeforeReset,
@@ -600,7 +624,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         // proxyConfigurations == [] (completely immune to system VPN/PAC proxies and ATS -1022),
         // and any synthetic -1022 still renews the pool cleanly and remaps to transient TailnetError.unavailable.
         let nodesBeforeATS = Probe.counts.0
-        let poisonedCandidate = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let poisonedCandidate = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .context)
         precondition(poisonedCandidate.configuration.connectionProxyDictionary?.isEmpty == true,
                      "Direct 127.0.0.1 client bridge session must set connectionProxyDictionary = [:] to bypass system VPN/PAC proxies")
         precondition(poisonedCandidate.configuration.proxyConfigurations.isEmpty,
@@ -611,11 +635,11 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let memStream = try await transport.open(memReq)!
         var memBody = Data()
         for try await chunk in memStream.chunks { memBody.append(chunk) }
-        let renewedAfterATS = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let renewedAfterATS = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .context)
         precondition(memStream.status == 200 && TransientPeerProtocol.attempts == 2,
                      "Memories GET must transparently recover from a single -1022 failure")
-        precondition(TransientPeerProtocol.lastLane == "interactive",
-                     "Memories GET must route on the interactive lane, isolated from bulk audio uploads")
+        precondition(TransientPeerProtocol.lastLane == "context",
+                     "Memories GET must route on the context lane, isolated from chat and uploads")
         precondition(renewedAfterATS !== poisonedCandidate && Probe.counts.0 == nodesBeforeATS,
                      "-1022 must renew the URLSession pool without rebuilding the TailscaleNode")
 
@@ -658,7 +682,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         zombieNet.sessionProtocolClasses = nil
         Probe.setBridgeOverride("127.0.0.1:\(bridgePort)")
         zombieNet.failedRequest(URLError(.networkConnectionLost), session: renewedAfterATS)
-        let realBridgeSession = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let realBridgeSession = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
         precondition(realBridgeSession.configuration.connectionProxyDictionary?.isEmpty == true)
         precondition(realBridgeSession.configuration.proxyConfigurations.isEmpty)
         var liveProbeReq = URLRequest(url: endpoint.appendingPathComponent("healthz"))
@@ -688,8 +712,8 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         // pre-header interactive timeout must be counted ONCE (never double-counted by both
         // TailnetChunkStream.didCompleteWithError and EmbeddedTailnetTransport.openOnce).
         zombieNet.sessionProtocolClasses = [TransientPeerProtocol.self]
-        let interactiveBeforeSingleTimeout = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
-        var nonIdempotentPost = URLRequest(url: endpoint.appendingPathComponent("context/v1/audio/chunks/batch-status"))
+        let interactiveBeforeSingleTimeout = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
+        var nonIdempotentPost = URLRequest(url: endpoint.appendingPathComponent("momo/v1/conversation/messages"))
         nonIdempotentPost.httpMethod = "POST"
         nonIdempotentPost.httpBody = Data("{}".utf8)
         TransientPeerProtocol.reset(failures: 1, code: .timedOut)
@@ -697,7 +721,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             _ = try await transport.open(nonIdempotentPost)
             preconditionFailure("Expected single non-idempotent pre-header timeout to throw")
         } catch let error as URLError where error.code == .timedOut {}
-        let interactiveAfterSingleTimeout = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let interactiveAfterSingleTimeout = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
         precondition(interactiveAfterSingleTimeout === interactiveBeforeSingleTimeout,
                      "Single interactive pre-header timeout must NOT be double-counted into pool rotation")
         // A second consecutive interactive timeout DOES rotate the session.
@@ -706,7 +730,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             _ = try await transport.open(nonIdempotentPost)
             preconditionFailure("Expected second consecutive timeout to throw")
         } catch let error as URLError where error.code == .timedOut {}
-        let interactiveAfterTwoTimeouts = try await zombieNet.connectedSession(peer: "100.118.16.18", interactive: true)
+        let interactiveAfterTwoTimeouts = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
         precondition(interactiveAfterTwoTimeouts !== interactiveBeforeSingleTimeout,
                      "Two consecutive interactive timeouts must rotate the interactive session")
 

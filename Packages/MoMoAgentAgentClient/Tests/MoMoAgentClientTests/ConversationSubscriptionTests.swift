@@ -67,8 +67,6 @@ import XCTest
         defer { store.background() }
         try await eventually { await wire.subscriptions.count == 1 }
         await wire.delayPostResponses()
-        var activity: [Bool] = []
-        store.onMessageDeliveryActivity = { activity.append($0) }
         for text in ["first", "second"] {
             store.setDraft(text)
             _ = try store.enqueue()
@@ -77,7 +75,6 @@ import XCTest
         defer { delivery.cancel() }
         try await eventually { store.tasks.count == 2 && store.tasks.allSatisfy { $0.admittedAt != nil } }
         await delivery.value
-        XCTAssertEqual(activity, [true, false, true, false])
         let posts = await wire.requests.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/messages") == true }
         XCTAssertEqual(posts.count, 2)
     }

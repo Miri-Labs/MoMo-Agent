@@ -83,8 +83,6 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private let onTranscriptsUpdated: @MainActor () async -> Void
     @ObservationIgnored private let onLinkFailure: @MainActor (Error) -> Void
     @ObservationIgnored private let onAuthenticationRequired: @MainActor (Error) -> Void
-    // Finish any in-flight idempotent upload, then let the small chat acknowledgement through.
-    @ObservationIgnored var chatDeliveryActive = false
     @ObservationIgnored private var uploadTask: Task<Error?, Never>?
     @ObservationIgnored private var uploadTaskToken = UUID()
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -277,7 +275,6 @@ final class AudioUploadCoordinator {
     }
 
     func requestUpload() {
-        guard !chatDeliveryActive else { return }
         guard uploadTask == nil else {
             retryScheduled = true
             return
@@ -468,17 +465,11 @@ final class AudioUploadCoordinator {
         var attemptedInPass = Set<UUID>()
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
-        while !Task.isCancelled, !chatDeliveryActive {
+        while !Task.isCancelled {
             if let cutoff = backgroundUploadCutoff, uploadedAny, ContinuousClock.now >= cutoff {
                 // Leave the remaining seconds of the 25s OS background grant for transcript pull
                 // instead of starting another 200 KB upload that will be cancelled mid-flight.
                 break
-            }
-            if ownsBackgroundGrant, let activeSync = syncTask {
-                // Yield foreground bulk uploads while an active transcript sync is pulling pages
-                // so interactive traffic gets uncontested DERP bandwidth.
-                await Self.awaitTaskWithBudget(activeSync, maxWait: .seconds(10), cancelOnTimeout: false)
-                if Task.isCancelled { break }
             }
             let fetchLimit: Int
             if adaptiveMaxChunksPerBatch <= 1 {
