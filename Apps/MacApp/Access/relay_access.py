@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import secrets
 import time
@@ -16,6 +17,14 @@ from rtc_transport import permitted_route
 
 
 class RelayTunnel:
+    STABILITY_RESET_SECONDS = 30.0
+    INITIAL_RETRY_DELAY = 1.0
+    MAX_RETRY_DELAY = 60.0
+    IDLE_ROOM_SECONDS = 180.0
+    HANDSHAKE_TIMEOUT_SECONDS = 15.0
+    CONTROL_SEND_TIMEOUT_SECONDS = 10.0
+    PRUNE_INTERVAL_SECONDS = 5.0
+
     def __init__(self, directory, port, url, registration_key='', *, _allow_loopback=False):
         if not isinstance(url, str) or not (url.startswith('https://') or _allow_loopback and url.startswith('http://127.0.0.1:')):
             raise ValueError('Relay requires HTTPS')
@@ -34,13 +43,24 @@ class RelayTunnel:
             with open(file, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
                 json.dump({'code': self.code}, output)
         self.port = port
-        self.state = dict(state='stopped', endpoint=None, mode='relay', provider='alma-relay', error=None, configured_endpoint=self.url)
+        self.state = dict(
+            state='stopped', endpoint=None, mode='relay', provider='alma-relay',
+            error=None, configured_endpoint=self.url,
+            reconnect_count=0, connected_since=None, active_rooms=0,
+        )
         self.worker = None
+
+    def _next_retry_delay(self, current_delay: float, connected_duration: float) -> tuple[float, float]:
+        """Orca/T3 stability-window backoff: reset delay only after sustained uptime, with jitter."""
+        base = self.INITIAL_RETRY_DELAY if connected_duration >= self.STABILITY_RESET_SECONDS else current_delay
+        sleep_seconds = base * random.uniform(0.75, 1.25)
+        next_delay = min(base * 2.0, self.MAX_RETRY_DELAY)
+        return sleep_seconds, next_delay
 
     async def start(self):
         if self.worker and not self.worker.done():
             return
-        self.state.update(state='starting', endpoint=None, error=None)
+        self.state.update(state='starting', endpoint=None, error=None, connected_since=None, active_rooms=0)
         self.worker = asyncio.create_task(self.run())
 
     async def stop(self):
@@ -48,50 +68,82 @@ class RelayTunnel:
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
             self.worker = None
-        self.state.update(state='stopped', endpoint=None, error=None)
+        self.state.update(state='stopped', endpoint=None, error=None, connected_since=None, active_rooms=0)
 
     async def run(self):
         token_hash = hashlib.sha256(routing_token(self.code).encode()).hexdigest()
-        delay = 1
+        delay = self.INITIAL_RETRY_DELAY
         async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10), trust_env=False) as session:
             while True:
+                connected_mono = None
                 try:
                     async with session.ws_connect(self.url.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1) + '/agent?th=' + token_hash,
                                                   heartbeat=15, max_msg_size=1024 * 1024) as socket:
-                        await socket.send_json(dict(t='register', tokenHash=token_hash, name='MoMo Agent', key=self.registration_key))
+                        await asyncio.wait_for(
+                            socket.send_json(dict(t='register', tokenHash=token_hash, name='MoMo Agent', key=self.registration_key)),
+                            self.CONTROL_SEND_TIMEOUT_SECONDS,
+                        )
                         message = await asyncio.wait_for(socket.receive(), 15)
                         registration = message.json() if message.type == WSMsgType.TEXT else None
                         if not isinstance(registration, dict) or registration.get('t') != 'registered':
-                            self.state.update(state='needs_setup', endpoint=None, error='中继拒绝连接，请检查地址与注册密钥。')
+                            self.state.update(state='needs_setup', endpoint=None, error='中继拒绝连接，请检查地址与注册密钥。', connected_since=None, active_rooms=0)
                             return
-                        delay = 1
-                        self.state.update(state='connected', endpoint=self.url, error=None)
+                        connected_mono = time.monotonic()
+                        self.state.update(state='connected', endpoint=self.url, error=None, connected_since=time.time(), active_rooms=0)
                         await self.serve(socket, session)
                         if socket.close_code in (4000, 4002, 4003, 4401):
-                            self.state.update(state='needs_setup', endpoint=None, error='中继身份被替换或拒绝，请检查配置后重新连接。')
+                            self.state.update(state='needs_setup', endpoint=None, error='中继身份被替换或拒绝，请检查配置后重新连接。', connected_since=None, active_rooms=0)
                             return
                 except (OSError, ClientError, asyncio.TimeoutError, ValueError):
                     pass
-                self.state.update(state='reconnecting', error='中继连接中断，正在重试。')
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 30)
+                connected_duration = (time.monotonic() - connected_mono) if connected_mono is not None else 0.0
+                sleep_seconds, delay = self._next_retry_delay(delay, connected_duration)
+                self.state.update(
+                    state='reconnecting',
+                    error='中继连接中断，正在重试。',
+                    connected_since=None,
+                    active_rooms=0,
+                    reconnect_count=self.state.get('reconnect_count', 0) + 1,
+                )
+                await asyncio.sleep(sleep_seconds)
 
     async def serve(self, socket, session):
         rooms = {}
 
+        async def send_control(frame):
+            await asyncio.wait_for(socket.send_json(frame), self.CONTROL_SEND_TIMEOUT_SECONDS)
+
         async def close_room(room_id):
             room = rooms.pop(room_id, None)
+            self.state['active_rooms'] = len(rooms)
             if room:
                 for task in room['tasks'].values(): task.cancel()
                 await asyncio.gather(*room['tasks'].values(), return_exceptions=True)
 
+        async def abort_wedged_socket():
+            try:
+                await asyncio.wait_for(socket.close(), 2)
+            except Exception:
+                pass
+
         async def prune():
             while True:
-                await asyncio.sleep(5)
+                await asyncio.sleep(self.PRUNE_INTERVAL_SECONDS)
+                now = time.monotonic()
                 for room_id, room in list(rooms.items()):
-                    if not room['cipher'].ready and time.monotonic() - room['created'] > 15:
+                    unready_expired = (not room['cipher'].ready) and (now - room['created'] > self.HANDSHAKE_TIMEOUT_SECONDS)
+                    idle_expired = (
+                        room['cipher'].ready
+                        and not room['tasks']
+                        and (now - room['last_active'] > self.IDLE_ROOM_SECONDS)
+                    )
+                    if unready_expired or idle_expired:
                         await close_room(room_id)
-                        await socket.send_json(dict(t='wclose', id=room_id, code=1008))
+                        try:
+                            await send_control(dict(t='wclose', id=room_id, code=1008 if unready_expired else 1000))
+                        except (OSError, ClientError, asyncio.TimeoutError):
+                            await abort_wedged_socket()
+                            return
 
         watchdog = asyncio.create_task(prune())
         try:
@@ -105,23 +157,26 @@ class RelayTunnel:
                     continue
                 if kind == 'wopen':
                     if frame.get('path') != '/__alma_e2e__' or room_id in rooms or len(rooms) >= 64:
-                        await socket.send_json(dict(t='werr', id=room_id, message='E2E required'))
+                        await send_control(dict(t='werr', id=room_id, message='E2E required'))
                         continue
-                    rooms[room_id] = dict(cipher=RelayCipher(self.code), tasks={}, created=time.monotonic(), lock=asyncio.Lock())
-                    await socket.send_json(dict(t='wopened', id=room_id))
+                    now = time.monotonic()
+                    rooms[room_id] = dict(cipher=RelayCipher(self.code), tasks={}, created=now, last_active=now, lock=asyncio.Lock())
+                    self.state['active_rooms'] = len(rooms)
+                    await send_control(dict(t='wopened', id=room_id))
                 elif kind == 'wclose':
                     await close_room(room_id)
                 elif kind == 'hreq':
                     # Never let a relay bypass encryption and impersonate a paired phone.
-                    await socket.send_json(dict(t='hres', id=room_id, status=403, headers={}))
-                    await socket.send_json(dict(t='hend', id=room_id))
+                    await send_control(dict(t='hres', id=room_id, status=403, headers={}))
+                    await send_control(dict(t='hend', id=room_id))
                 elif kind == 'wmsg' and room_id in rooms:
                     room = rooms[room_id]
+                    room['last_active'] = time.monotonic()
                     try:
                         if 's' in frame:
                             if len(frame['s']) > 2048: raise ValueError('Handshake too large')
                             reply = room['cipher'].handshake(json.loads(frame['s']))
-                            if reply: await socket.send_json(dict(t='wmsg', id=room_id, s=json.dumps(reply)))
+                            if reply: await send_control(dict(t='wmsg', id=room_id, s=json.dumps(reply)))
                         else:
                             inner = room['cipher'].open(base64.b64decode(frame['b'], validate=True))
                             request_id = inner.get('id')
@@ -133,15 +188,19 @@ class RelayTunnel:
                                 if request_id in room['tasks'] or len(room['tasks']) >= 32: raise ValueError('Request limit')
                                 task = asyncio.create_task(self.forward(socket, session, room_id, room, inner))
                                 room['tasks'][request_id] = task
-                                task.add_done_callback(lambda _, tasks=room['tasks'], key=request_id: tasks.pop(key, None))
+                                def _on_done(_, target_room=room, key=request_id):
+                                    target_room['tasks'].pop(key, None)
+                                    target_room['last_active'] = time.monotonic()
+                                task.add_done_callback(_on_done)
                             else: raise ValueError('Unsupported application frame')
                     except (ValueError, KeyError, TypeError, InvalidTag):
                         await close_room(room_id)
-                        await socket.send_json(dict(t='wclose', id=room_id, code=1008))
+                        await send_control(dict(t='wclose', id=room_id, code=1008))
         finally:
             watchdog.cancel()
             await asyncio.gather(watchdog, return_exceptions=True)
             for room_id in list(rooms): await close_room(room_id)
+            self.state['active_rooms'] = 0
 
     async def forward(self, socket, session, room_id, room, request):
         async def send(frame):
@@ -149,6 +208,7 @@ class RelayTunnel:
             async with room['lock']:
                 wire = room['cipher'].seal(dict(frame, id=request['id']))
                 await asyncio.wait_for(socket.send_json(dict(t='wmsg', id=room_id, b=base64.b64encode(wire).decode())), 15)
+                room['last_active'] = time.monotonic()
 
         try:
             method, path = request.get('method'), request.get('path')

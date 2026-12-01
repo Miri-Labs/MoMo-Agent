@@ -108,5 +108,158 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await first.stop(); await second.stop()
 
+    async def test_stability_window_backoff_and_jitter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tunnel = RelayTunnel(Path(directory), 8767, 'https://relay.example')
+            # Fast disconnect (< STABILITY_RESET_SECONDS) grows backoff exponentially with bounded jitter.
+            delay = tunnel.INITIAL_RETRY_DELAY
+            expected_bases = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+            for expected in expected_bases:
+                sleep_s, next_delay = tunnel._next_retry_delay(delay, connected_duration=2.0)
+                self.assertGreaterEqual(sleep_s, expected * 0.75)
+                self.assertLessEqual(sleep_s, expected * 1.25)
+                delay = next_delay
+            self.assertEqual(delay, tunnel.MAX_RETRY_DELAY)
+            # Sustained connection (>= STABILITY_RESET_SECONDS) resets backoff to INITIAL_RETRY_DELAY.
+            sleep_s, next_delay = tunnel._next_retry_delay(delay, connected_duration=tunnel.STABILITY_RESET_SECONDS)
+            self.assertGreaterEqual(sleep_s, tunnel.INITIAL_RETRY_DELAY * 0.75)
+            self.assertLessEqual(sleep_s, tunnel.INITIAL_RETRY_DELAY * 1.25)
+            self.assertEqual(next_delay, tunnel.INITIAL_RETRY_DELAY * 2.0)
+
+    async def test_idle_completed_room_reaped_and_control_send_timeout_unblocks(self):
+        from aiohttp import WSMsgType
+        import base64
+
+        class FakeMsg:
+            def __init__(self, payload):
+                self.type = WSMsgType.TEXT
+                self._payload = payload
+            def json(self):
+                return self._payload
+
+        class FakeSocket:
+            def __init__(self, *, hang_send=False):
+                self.incoming = asyncio.Queue()
+                self.sent = []
+                self.closed = False
+                self.hang_send = hang_send
+            async def send_json(self, frame):
+                if self.hang_send:
+                    await asyncio.sleep(5)
+                self.sent.append(frame)
+            async def close(self):
+                self.closed = True
+                await self.incoming.put(None)
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                item = await self.incoming.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+        with tempfile.TemporaryDirectory() as directory:
+            tunnel = RelayTunnel(Path(directory), 8767, 'https://relay.example')
+            tunnel.IDLE_ROOM_SECONDS = 0.08
+            tunnel.PRUNE_INTERVAL_SECONDS = 0.02
+            tunnel.CONTROL_SEND_TIMEOUT_SECONDS = 0.05
+
+            # 1) Verify completed idle room is reaped with code 1000 while a room with an active task survives.
+            sock = FakeSocket()
+            serve_task = asyncio.create_task(tunnel.serve(sock, session=None))
+
+            # Helper to complete real E2E handshake on a room using client-side RelayCipher math.
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+            from cryptography.hazmat.primitives import hashes
+            import hashlib as _hl
+
+            def b64u(raw: bytes) -> str:
+                return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+            async def open_and_handshake(room_id: str):
+                priv = ec.generate_private_key(ec.SECP256R1())
+                pub = priv.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+                nonce = b'\x11' * 16
+                await sock.incoming.put(FakeMsg(dict(t='wopen', id=room_id, path='/__alma_e2e__')))
+                await sock.incoming.put(FakeMsg(dict(t='wmsg', id=room_id, s=json.dumps(dict(t='hi', epk=b64u(pub), n=b64u(nonce))))))
+                # Wait for server 'hi' reply
+                for _ in range(100):
+                    replies = [f for f in sock.sent if f.get('t') == 'wmsg' and f.get('id') == room_id and 's' in f]
+                    if replies:
+                        srv = json.loads(replies[-1]['s'])
+                        srv_pub = base64.urlsafe_b64decode(srv['epk'] + '===')
+                        srv_n = base64.urlsafe_b64decode(srv['n'] + '===')
+                        shared = priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), srv_pub))
+                        transcript = _hl.sha256(b'relay-e2e/v1' + pub + srv_pub + nonce + srv_n).digest()
+                        ci = HKDF(algorithm=hashes.SHA256(), length=32, salt=tunnel.code.encode(), info=b'confirm-i|' + transcript).derive(shared)
+                        await sock.incoming.put(FakeMsg(dict(t='wmsg', id=room_id, s=json.dumps(dict(t='ok', ci=b64u(ci))))))
+                        c2s = HKDF(algorithm=hashes.SHA256(), length=32, salt=tunnel.code.encode(), info=b'c2s|' + transcript).derive(shared)
+                        return c2s
+                    await asyncio.sleep(0.005)
+                self.fail('Timed out waiting for server handshake reply')
+
+            # Patch forward on this tunnel to hold an active streaming task for room-busy.
+            busy_started = asyncio.Event()
+            busy_release = asyncio.Event()
+            async def slow_forward(socket, session, room_id, room, request):
+                busy_started.set()
+                await busy_release.wait()
+            tunnel.forward = slow_forward
+
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            await open_and_handshake('room-idle')
+            c2s_busy = await open_and_handshake('room-busy')
+            # Send an encrypted hreq on room-busy so it holds an active task.
+            iv = bytes(12)
+            wire = iv + AESGCM(c2s_busy).encrypt(iv, json.dumps(dict(t='hreq', id='req-1', method='GET', path='/v1/capabilities')).encode(), None)
+            await sock.incoming.put(FakeMsg(dict(t='wmsg', id='room-busy', b=base64.b64encode(wire).decode())))
+            await asyncio.wait_for(busy_started.wait(), 1.0)
+
+            await asyncio.sleep(0.18)
+            idle_wcloses = [f for f in sock.sent if f.get('t') == 'wclose' and f.get('id') == 'room-idle']
+            busy_wcloses = [f for f in sock.sent if f.get('t') == 'wclose' and f.get('id') == 'room-busy']
+            self.assertEqual(len(idle_wcloses), 1)
+            self.assertEqual(idle_wcloses[0].get('code'), 1000)
+            self.assertEqual(len(busy_wcloses), 0, 'Room with active streaming task must never be idle-reaped')
+            self.assertEqual(tunnel.state['active_rooms'], 1)
+            busy_release.set()
+            await sock.close()
+            await serve_task
+
+            # 2) Verify wedged control socket send raises TimeoutError promptly instead of hanging serve().
+            wedged = FakeSocket(hang_send=True)
+            await wedged.incoming.put(FakeMsg(dict(t='wopen', id='room-hang', path='/__alma_e2e__')))
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(tunnel.serve(wedged, session=None), timeout=1.0)
+
+    async def test_access_service_emits_distinct_runtime_epoch(self):
+        from access_server import AccessService
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / 'connection.json').write_text(json.dumps({
+                'workspace_id': '00000000-0000-0000-0000-000000000001',
+                'assistant_id': '00000000-0000-0000-0000-000000000002',
+                'instance_id': '00000000-0000-0000-0000-000000000003',
+                'port': 8765,
+                'base_url': 'http://127.0.0.1:8765',
+                'data_url': 'http://127.0.0.1:8766',
+            }))
+            (data / 'api-key').write_text('secret-api-key')
+            svc1 = AccessService(data)
+            svc2 = AccessService(data)
+            try:
+                meta1 = svc1.connection_metadata()
+                meta2 = svc2.connection_metadata()
+                self.assertIsNotNone(meta1)
+                self.assertIsNotNone(meta2)
+                self.assertRegex(meta1['runtime_epoch'], r'^[0-9a-f]{16}$')
+                self.assertRegex(meta2['runtime_epoch'], r'^[0-9a-f]{16}$')
+                self.assertNotEqual(meta1['runtime_epoch'], meta2['runtime_epoch'])
+            finally:
+                svc1.store.db.close()
+                svc2.store.db.close()
+
 
 if __name__ == '__main__': unittest.main()
