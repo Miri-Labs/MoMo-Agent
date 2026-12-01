@@ -96,6 +96,15 @@ struct MacAudioUploadStoreTests {
         #expect(unsettled.contains(chunkIDs[1]), "Chunk 1 not yet transcribed must stay unsettled")
         #expect(unsettled.contains(chunkIDs[2]), "Chunk 2 not yet transcribed must stay unsettled")
 
+        _ = try await store.markMacAudioChunksStatus([chunkIDs[1]: "failed"])
+        let waiting = try await store.uploadedUnsettledMacAudioChunkIDs(limit: 16)
+        #expect(!waiting.contains(chunkIDs[1]))
+        let retry = try await store.uploadedUnsettledMacAudioChunks(limit: 16, now: Date().addingTimeInterval(310))
+        #expect(retry.contains { $0.chunkID == chunkIDs[1] && $0.wasFailed })
+        let resumed = try await store.markMacAudioChunksStatus([chunkIDs[1]: "processing"])
+        #expect(resumed == 1)
+        #expect(try await store.uploadedUnsettledMacAudioChunkIDs().contains(chunkIDs[1]))
+
         // Once Mac batch-status explicitly reports silent/done for chunks 1 and 2, they settle cleanly.
         let changed = try await store.markMacAudioChunksStatus([chunkIDs[1]: "silent", chunkIDs[2]: "done"])
         #expect(changed == 2)

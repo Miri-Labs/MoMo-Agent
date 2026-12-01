@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import time
 import uuid
 from pathlib import Path
 
@@ -89,6 +90,47 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.tmp.cleanup()
+
+    def test_transient_inference_failures_survive_restart_without_blocking_another_recording(self):
+        from unittest.mock import patch
+        import urllib.error
+
+        def ingest(seed):
+            cid = str(uuid.uuid4())
+            audio = _fake_wav(seed)
+            self.pipeline.ingest_audio_chunk(meta={
+                "chunk_id": cid, "library_id": str(uuid.uuid4()), "session_id": str(uuid.uuid4()),
+                "device_id": str(uuid.uuid4()), "chunk_seq": 0, "recorded_at": 1000.0,
+                "duration_sec": 30.0, "codec": "wav", "sha256": hashlib.sha256(audio).hexdigest(),
+            }, audio_bytes=audio)
+            return cid
+
+        cid = ingest(b"RETRY")
+        bridge = FakeSpeechBridge()
+        def retry_at():
+            return self.store.db.execute("SELECT retry_at FROM audio_chunks WHERE chunk_id=?", (cid,)).fetchone()[0]
+
+        now = time.time()
+        for attempt in range(4):
+            with patch("mac_audio_pipeline.time.time", return_value=now), patch.object(
+                bridge, "transcribe_window", side_effect=urllib.error.HTTPError("local", 503, "unavailable", {}, None)
+            ):
+                result = self.pipeline.process_next_batch(bridge, flush_immediately=True)
+                self.assertEqual(result["status"], "pending")
+                self.assertAlmostEqual(retry_at() - now, 5 * 2**attempt)
+                self.assertIsNone(self.pipeline.process_next_batch(bridge, flush_immediately=True))
+            if attempt == 0:
+                ingest(b"HEALTHY")
+                with patch("mac_audio_pipeline.time.time", return_value=now):
+                    self.assertEqual(self.pipeline.process_next_batch(bridge, flush_immediately=True)["status"], "done")
+                self.store.close()
+                self.store = ContextStore(self.ctx_dir)
+                self.pipeline = MacAudioPipeline(self.store, data_dir=self.data_dir)
+                self.pipeline.recover_interrupted()
+            now = retry_at() + 1
+        with patch("mac_audio_pipeline.time.time", return_value=now):
+            self.assertEqual(self.pipeline.process_next_batch(bridge, flush_immediately=True)["status"], "done")
+        self.assertEqual(retry_at(), 0)
 
     def test_slice1_out_of_order_chunks_with_same_chunk_seq_never_overwrite_each_other(self):
         """Watch delivers minute 2 before minute 1; even if both arrive with chunk_seq=0,

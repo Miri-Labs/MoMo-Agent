@@ -144,6 +144,24 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
             if started_tx and db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+    if "retry_at" not in {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)")}:
+        own_transaction = not db.in_transaction
+        if own_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            if "retry_at" not in {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)")}:
+                db.execute("ALTER TABLE audio_chunks ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+                # Older engines returned a generic 422 even for recoverable inference errors.
+                db.execute("""UPDATE audio_chunks SET transcription_status='pending', error=NULL, window_id=NULL
+                              WHERE transcription_status='failed' AND (error IN
+                                  ('HTTP Error 422: Unprocessable Entity', 'timed out', 'Remote end closed connection without response')
+                                  OR error LIKE '<urlopen error %>')""")
+            if own_transaction:
+                db.commit()
+        except Exception:
+            if own_transaction:
+                db.rollback()
+            raise
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_status ON audio_chunks(transcription_status, recorded_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
     db.execute(
@@ -298,7 +316,7 @@ class MacAudioPipeline:
         now = time.time()
         with self.store.write():
             recovered = self.db.execute(
-                "UPDATE audio_chunks SET transcription_status='pending', error=NULL, updated_at=? WHERE transcription_status='processing'",
+                "UPDATE audio_chunks SET transcription_status='pending', error=NULL, retry_at=0, updated_at=? WHERE transcription_status='processing'",
                 (now,),
             ).rowcount
             self.db.execute(
@@ -483,7 +501,7 @@ class MacAudioPipeline:
                 self.db.execute(
                     """
                     UPDATE audio_chunks
-                    SET vad_status='pending', transcription_status='pending', error=NULL, updated_at=?
+                    SET vad_status='pending', transcription_status='pending', retry_at=0, error=NULL, updated_at=?
                     WHERE chunk_id=? AND (vad_status='error' OR transcription_status='failed')
                     """,
                     (time.time(), chunk_id),
@@ -943,7 +961,7 @@ class MacAudioPipeline:
             updated = self.db.execute(
                 """
                 UPDATE audio_chunks
-                SET vad_status='pending', transcription_status='pending', window_id=NULL, error=NULL, updated_at=?
+                SET vad_status='pending', transcription_status='pending', retry_at=0, window_id=NULL, error=NULL, updated_at=?
                 WHERE source_id=?
                 """,
                 (time.time(), clean),
@@ -956,6 +974,11 @@ class MacAudioPipeline:
     # ------------------------------------------------------------------
     # Single-Pass VAD + Window Assembly + MOSS CoreML + ReDimNet2+ CoreML
     # ------------------------------------------------------------------
+
+    def _defer_vad(self, chunk_id):
+        with self.store.write():
+            self.db.execute("UPDATE audio_chunks SET retry_at=? WHERE chunk_id=? AND vad_status='pending'",
+                            (time.time() + 30, chunk_id))
 
     def process_next_batch(
         self,
@@ -970,7 +993,7 @@ class MacAudioPipeline:
 
         # Step 1: Run fast Silero VAD on any chunk whose vad_status == 'pending'
         vad_pending = self.db.execute(
-            "SELECT * FROM audio_chunks WHERE vad_status='pending' ORDER BY recorded_at ASC, chunk_seq ASC LIMIT 12"
+            "SELECT * FROM audio_chunks WHERE vad_status='pending' AND retry_at<=? ORDER BY recorded_at ASC, chunk_seq ASC LIMIT 12", (time.time(),)
         ).fetchall()
         for row in vad_pending:
             fpath = self.store.directory / row["relative_path"]
@@ -984,6 +1007,7 @@ class MacAudioPipeline:
             try:
                 vad_res = speech_bridge.vad(str(fpath), threshold=float(settings.get("vad_threshold", 0.45)))
             except urllib.error.HTTPError as exc:
+                exc.close()
                 if 400 <= int(exc.code) < 500:
                     err_msg = f"VAD HTTP {exc.code}: {exc}"[:400]
                     logging.warning("MacSpeech VAD permanent error for %s: %s", row["chunk_id"], err_msg)
@@ -994,10 +1018,12 @@ class MacAudioPipeline:
                         )
                     continue
                 logging.warning("MacSpeech VAD transient HTTP %s for %s: %s", exc.code, row["chunk_id"], exc)
-                return None
+                self._defer_vad(row["chunk_id"])
+                continue
             except Exception as exc:
                 logging.warning("MacSpeech VAD transient failure for %s: %s", row["chunk_id"], exc)
-                return None  # Speech engine might still be booting; retry later
+                self._defer_vad(row["chunk_id"])
+                continue
 
             has_speech = bool(vad_res.get("has_speech"))
             speech_sec = float(vad_res.get("speech_seconds") or 0.0)
@@ -1009,7 +1035,7 @@ class MacAudioPipeline:
                     """
                     UPDATE audio_chunks
                     SET vad_status=?, speech_seconds=?, vad_intervals=?, duration_sec=?,
-                        transcription_status=?, updated_at=?
+                        transcription_status=?, retry_at=0, updated_at=?
                     WHERE chunk_id=?
                     """,
                     (
@@ -1027,9 +1053,9 @@ class MacAudioPipeline:
         ready_rows = self.db.execute(
             """
             SELECT * FROM audio_chunks
-            WHERE vad_status='speech' AND transcription_status='pending'
+            WHERE vad_status='speech' AND transcription_status='pending' AND retry_at<=?
             ORDER BY source_id ASC, recorded_at ASC, chunk_seq ASC, chunk_id ASC
-            """
+            """, (time.time(),)
         ).fetchall()
         if not ready_rows:
             return None
@@ -1140,9 +1166,11 @@ class MacAudioPipeline:
                     attempts = int(prev_err[7:prev_err.index("]")]) + 1
                 except ValueError:
                     attempts = 1
-            should_retry = retryable and attempts < 3
-            next_status = "pending" if should_retry else "failed"
-            err_msg = (f"[retry {attempts}] {exc}" if should_retry else str(exc))[:400]
+            next_status = "pending" if retryable else "failed"
+            delay = min(900, 5 * 2 ** min(attempts - 1, 8))
+            retry_at = time.time() + delay if retryable else 0
+            detail = f"Speech engine returned HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else str(exc)
+            err_msg = (f"[retry {attempts}] {detail}" if retryable else detail)[:400]
             with self.store.write():
                 self.db.execute(
                     "UPDATE transcription_windows SET status='failed', error=?, finished_at=? WHERE window_id=?",
@@ -1150,8 +1178,8 @@ class MacAudioPipeline:
                 )
                 placeholders = ",".join("?" for _ in chunk_ids)
                 self.db.execute(
-                    f"UPDATE audio_chunks SET transcription_status=?, error=?, updated_at=? WHERE chunk_id IN ({placeholders})",
-                    (next_status, err_msg, time.time(), *chunk_ids),
+                    f"UPDATE audio_chunks SET transcription_status=?, error=?, retry_at=?, updated_at=? WHERE chunk_id IN ({placeholders})",
+                    (next_status, err_msg, retry_at, time.time(), *chunk_ids),
                 )
             return {"window_id": window_id, "source_id": source_id, "status": next_status, "error": err_msg}
 
@@ -1163,6 +1191,7 @@ class MacAudioPipeline:
                 extract_speaker_embeddings=True,
             )
         except urllib.error.HTTPError as exc:
+            exc.close()
             return _mark_window_failure(exc, retryable=(int(exc.code) >= 500))
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             return _mark_window_failure(exc, retryable=True)
@@ -1416,7 +1445,7 @@ class MacAudioPipeline:
             )
             placeholders = ",".join("?" for _ in chunk_ids)
             self.db.execute(
-                f"UPDATE audio_chunks SET transcription_status='done', updated_at=? WHERE chunk_id IN ({placeholders})",
+                f"UPDATE audio_chunks SET transcription_status='done', retry_at=0, error=NULL, updated_at=? WHERE chunk_id IN ({placeholders})",
                 (now, *chunk_ids),
             )
         return sync_res
