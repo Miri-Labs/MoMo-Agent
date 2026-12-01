@@ -111,4 +111,31 @@ final class ConnectionArchitectureTests: XCTestCase {
         XCTAssertEqual(stall.noticeTitle, "Mac 刚才卡顿了约 4 秒")
         XCTAssertTrue(stall.noticeDetail.contains("CPU 过载"))
     }
+
+    func testCapabilitiesConnectionMetadataDecodesRuntimeEpoch() throws {
+        let payload = """
+        {
+          "features": { "run_submission": true },
+          "momo_connection": {
+            "runtime_epoch": "0123456789abcdef",
+            "direct_endpoints": [
+              { "base_url": "http://100.64.0.2:8767", "data_url": "http://100.64.0.2:8767/context", "network": "tailscale" }
+            ]
+          }
+        }
+        """
+        let caps = try JSONDecoder().decode(AgentCapabilities.self, from: Data(payload.utf8))
+        XCTAssertEqual(caps.momoConnection?.runtimeEpoch, "0123456789abcdef")
+        XCTAssertEqual(caps.momoConnection?.directEndpoints?.count, 1)
+
+        // Backward compatibility when older Mac servers omit runtime_epoch.
+        let legacyPayload = """
+        {
+          "features": { "run_submission": true },
+          "momo_connection": {}
+        }
+        """
+        let legacy = try JSONDecoder().decode(AgentCapabilities.self, from: Data(legacyPayload.utf8))
+        XCTAssertNil(legacy.momoConnection?.runtimeEpoch)
+    }
 }

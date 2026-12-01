@@ -4,15 +4,22 @@ public struct AgentCapabilities: Codable, Sendable {
     public struct ConnectionMetadata: Codable, Sendable, Equatable {
         public let directEndpoints: [ReportedDirectEndpoint]?
         public let lastStall: HostEventLoopStall?
+        public let runtimeEpoch: String?
 
         enum CodingKeys: String, CodingKey {
             case directEndpoints = "direct_endpoints"
             case lastStall = "last_stall"
+            case runtimeEpoch = "runtime_epoch"
         }
 
-        public init(directEndpoints: [ReportedDirectEndpoint]? = nil, lastStall: HostEventLoopStall? = nil) {
+        public init(
+            directEndpoints: [ReportedDirectEndpoint]? = nil,
+            lastStall: HostEventLoopStall? = nil,
+            runtimeEpoch: String? = nil
+        ) {
             self.directEndpoints = directEndpoints
             self.lastStall = lastStall
+            self.runtimeEpoch = runtimeEpoch
         }
     }
 

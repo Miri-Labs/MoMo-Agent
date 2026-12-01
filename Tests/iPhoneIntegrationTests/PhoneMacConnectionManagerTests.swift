@@ -330,4 +330,87 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         manager.background()
         XCTAssertFalse(manager.permitsBackgroundDelivery)
     }
+
+    func testForegroundLivenessLeaseToleratesSingleTransientMissAndDegradesOnSecondMiss() async throws {
+        var livenessCalls = 0
+        var failures = 0
+        let firstConfirmSucceeded = expectation(description: "second liveness call rescued link after first transient miss")
+        let degradedOnSecondMiss = expectation(description: "two consecutive liveness misses degraded link to retrying")
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { trigger in
+                guard trigger == .liveness else { return }
+                livenessCalls += 1
+                switch livenessCalls {
+                case 1:
+                    // Miss #1: single transient jitter must NOT drop `.ready` or call `onFailure`.
+                    throw URLError(.timedOut)
+                case 2:
+                    // Quick confirmation succeeds: link stays `.ready` with zero disruption.
+                    firstConfirmSucceeded.fulfill()
+                default:
+                    // Sustained drop: two consecutive misses degrade to `.retrying`.
+                    throw URLError(.networkConnectionLost)
+                }
+            },
+            onFailure: { _ in
+                failures += 1
+                if failures == 1 { degradedOnSecondMiss.fulfill() }
+            },
+            onRestored: {}
+        )
+        manager.livenessInterval = .milliseconds(50)
+        manager.livenessRetryDelay = .milliseconds(35)
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.manual))).value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertTrue(manager.permitsForegroundTransfers)
+
+        await fulfillment(of: [firstConfirmSucceeded], timeout: 3)
+        XCTAssertEqual(failures, 0, "A single transient liveness timeout must not fire onFailure")
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertTrue(manager.permitsForegroundTransfers)
+
+        await fulfillment(of: [degradedOnSecondMiss], timeout: 3)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(manager.state, .retrying)
+        XCTAssertFalse(manager.permitsForegroundTransfers)
+        XCTAssertGreaterThanOrEqual(livenessCalls, 4)
+    }
+
+    func testRuntimeEpochChangeTriggersStateResyncWhileReady() async throws {
+        var currentEpoch = "epoch-aaaa1111"
+        var restorations = 0
+        var managerRef: PhoneMacConnectionManager?
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in
+                managerRef?.recordRuntimeEpoch(currentEpoch)
+            },
+            onFailure: { _ in XCTFail("Unexpected failure") },
+            onRestored: { restorations += 1 }
+        )
+        managerRef = manager
+        manager.livenessInterval = nil
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.manual))).value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(manager.lastRuntimeEpoch, "epoch-aaaa1111")
+        XCTAssertEqual(restorations, 1)
+
+        // Same epoch during a live probe must not trigger redundant full restoration.
+        await (try XCTUnwrap(manager.request(.liveness))).value
+        XCTAssertEqual(restorations, 1)
+
+        // Mac daemon restarted with a new runtime_epoch -> live probe triggers onRestored() resync!
+        currentEpoch = "epoch-bbbb2222"
+        await (try XCTUnwrap(manager.request(.liveness))).value
+        XCTAssertEqual(manager.lastRuntimeEpoch, "epoch-bbbb2222")
+        XCTAssertEqual(restorations, 2)
+        XCTAssertEqual(manager.state, .ready)
+    }
 }

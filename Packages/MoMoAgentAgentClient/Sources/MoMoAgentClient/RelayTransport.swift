@@ -32,11 +32,15 @@ public struct RelayTransport: AgentTransport, Sendable {
     }
 
     public func open(_ request: URLRequest) async throws -> AgentByteStream? {
-        guard let url = request.url, url.scheme == endpoint.scheme, url.host == endpoint.host,
-              url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,
-              request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
-        guard (request.httpBody?.count ?? 0) <= 512 * 1024 else { throw RelayError.requestTooLarge }
+        try validateRequest(request)
         return try await pool.open(request)
+    }
+
+    /// Opens an isolated fresh E2E relay exchange with a bounded handshake/header timeout
+    /// so `PhoneMacConnectionManager` can run dual-path silent-socket detection on Relay links too.
+    public func probeFresh(_ request: URLRequest, timeoutSeconds: Double = 4) async throws -> AgentByteStream? {
+        try validateRequest(request)
+        return try await pool.probeFresh(request, timeoutSeconds: timeoutSeconds)
     }
 
     /// Explicitly suspends and closes the persistent relay socket (e.g., on app backgrounding or logout).
@@ -48,13 +52,76 @@ public struct RelayTransport: AgentTransport, Sendable {
     public func resetConnection() async {
         await pool.suspend()
     }
+
+    private func validateRequest(_ request: URLRequest) throws {
+        guard let url = request.url, url.scheme == endpoint.scheme, url.host == endpoint.host,
+              url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,
+              request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
+        guard (request.httpBody?.count ?? 0) <= 512 * 1024 else { throw RelayError.requestTooLarge }
+    }
+}
+
+/// Orca-style traffic-aware, 2-strike WebSocket liveness policy:
+/// - Skips unnecessary control pings while inbound encrypted frames already prove the socket is alive.
+/// - Requires two consecutive missed pings (with a quick 3s confirmation re-probe after miss #1)
+///   so a single cellular jitter or Mac GC pause never reaps all multiplexed streams at once.
+struct RelayPingPolicy: Sendable, Equatable {
+    let intervalSeconds: Double
+    let quickRetrySeconds: Double
+    let pingTimeoutSeconds: Double
+    let maxConsecutiveMisses: Int
+    let trafficSuppressRatio: Double
+
+    static let `default` = RelayPingPolicy(
+        intervalSeconds: 20,
+        quickRetrySeconds: 3,
+        pingTimeoutSeconds: 8,
+        maxConsecutiveMisses: 2,
+        trafficSuppressRatio: 0.75
+    )
+
+    var trafficFreshWindow: Duration {
+        .seconds(intervalSeconds * trafficSuppressRatio)
+    }
+
+    enum PingAction: Sendable, Equatable {
+        case skipDueToRecentTraffic
+        case sendPing
+    }
+
+    enum MissOutcome: Sendable, Equatable {
+        case retryQuickly(after: Duration)
+        case fenceSession
+    }
+
+    func action(lastInboundAt: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) -> PingAction {
+        if lastInboundAt.duration(to: now) < trafficFreshWindow {
+            return .skipDueToRecentTraffic
+        }
+        return .sendPing
+    }
+
+    func evaluateMiss(
+        consecutiveMisses: inout Int,
+        lastInboundAt: ContinuousClock.Instant,
+        pingStartedAt: ContinuousClock.Instant
+    ) -> MissOutcome {
+        if lastInboundAt > pingStartedAt {
+            // Encrypted data arrived from Mac while the control ping was in flight.
+            consecutiveMisses = 0
+            return .retryQuickly(after: .seconds(intervalSeconds))
+        }
+        consecutiveMisses += 1
+        if consecutiveMisses >= maxConsecutiveMisses {
+            return .fenceSession
+        }
+        return .retryQuickly(after: .seconds(quickRetrySeconds))
+    }
 }
 
 private actor RelaySessionPool {
     private static let maxConcurrentStreams = 24
     private static let handshakeTimeoutSeconds: Double = 15
-    private static let pingIntervalSeconds: Double = 20
-    private static let pingTimeoutSeconds: Double = 8
     private static let idleCloseSeconds: Double = 90
 
     private final class PendingRequest {
@@ -81,6 +148,8 @@ private actor RelaySessionPool {
         var readerTask: Task<Void, Never>?
         var pingTask: Task<Void, Never>?
         var idleTimer: Task<Void, Never>?
+        var lastInboundAt: ContinuousClock.Instant = .now
+        var consecutivePingMisses = 0
         var sending = false
         var sendWaiters: [CheckedContinuation<Void, Never>] = []
         var fenced = false
@@ -96,6 +165,8 @@ private actor RelaySessionPool {
     private let code: String
     private var active: ActiveSession?
     private var connecting: Task<ActiveSession, Error>?
+    /// Monotonic fence incremented on `suspend()` so an in-flight handshake can never install an orphaned socket.
+    private var poolGeneration: UInt64 = 0
 
     init(endpoint: URL, code: String) {
         self.endpoint = endpoint
@@ -103,10 +174,31 @@ private actor RelaySessionPool {
     }
 
     func suspend() {
+        poolGeneration &+= 1
         connecting?.cancel()
         connecting = nil
         if let current = active {
             fence(current, error: CancellationError())
+        }
+    }
+
+    func probeFresh(_ request: URLRequest, timeoutSeconds: Double = 4) async throws -> AgentByteStream {
+        try Task.checkCancellation()
+        let bounded = max(1.0, min(timeoutSeconds, Self.handshakeTimeoutSeconds))
+        let (session, socket) = makeWebSocket()
+        let exchange = DedicatedRelayExchange(session: session, socket: socket, code: code)
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(bounded))
+            socket.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+        }
+        defer { deadline.cancel() }
+        return try await withTaskCancellationHandler {
+            try await exchange.open(request, handshakeTimeout: bounded, headerTimeout: bounded)
+        } onCancel: {
+            deadline.cancel()
+            socket.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
         }
     }
 
@@ -142,8 +234,13 @@ private actor RelaySessionPool {
             current.idleTimer = nil
             return current
         }
+        let expectedGeneration = poolGeneration
         if let inFlight = connecting {
-            return try await inFlight.value
+            let established = try await inFlight.value
+            guard self.poolGeneration == expectedGeneration, !established.fenced else {
+                throw CancellationError()
+            }
+            return established
         }
         let task = Task<ActiveSession, Error> {
             try await self.establishSession()
@@ -152,6 +249,10 @@ private actor RelaySessionPool {
         do {
             let established = try await task.value
             if connecting == task { connecting = nil }
+            guard self.poolGeneration == expectedGeneration else {
+                fence(established, error: CancellationError())
+                throw CancellationError()
+            }
             active = established
             startBackgroundLoops(for: established)
             return established
@@ -281,6 +382,8 @@ private actor RelaySessionPool {
             while !Task.isCancelled && !conn.fenced {
                 let message = try await conn.socket.receive()
                 guard !conn.fenced else { return }
+                conn.lastInboundAt = .now
+                conn.consecutivePingMisses = 0
                 guard case .data(let data) = message else {
                     throw RelayError.protocolFailure
                 }
@@ -348,17 +451,39 @@ private actor RelaySessionPool {
     }
 
     private func pingLoop(conn: ActiveSession, generation: UUID) async {
+        let policy = RelayPingPolicy.default
+        var nextWait: Duration = .seconds(policy.intervalSeconds)
         while !Task.isCancelled && !conn.fenced {
             do {
-                try await Task.sleep(for: .seconds(Self.pingIntervalSeconds))
+                try await Task.sleep(for: nextWait)
             } catch {
                 return
             }
             guard !conn.fenced else { return }
-            let ok = await sendPingWithTimeout(socket: conn.socket, seconds: Self.pingTimeoutSeconds)
-            if !ok {
-                fenceIfCurrent(generation: generation, error: RelayError.unavailable)
-                return
+            if policy.action(lastInboundAt: conn.lastInboundAt) == .skipDueToRecentTraffic {
+                conn.consecutivePingMisses = 0
+                nextWait = .seconds(policy.intervalSeconds)
+                continue
+            }
+            let pingStartedAt = ContinuousClock.now
+            let ok = await sendPingWithTimeout(socket: conn.socket, seconds: policy.pingTimeoutSeconds)
+            guard !conn.fenced else { return }
+            if ok {
+                conn.consecutivePingMisses = 0
+                conn.lastInboundAt = .now
+                nextWait = .seconds(policy.intervalSeconds)
+            } else {
+                switch policy.evaluateMiss(
+                    consecutiveMisses: &conn.consecutivePingMisses,
+                    lastInboundAt: conn.lastInboundAt,
+                    pingStartedAt: pingStartedAt
+                ) {
+                case .retryQuickly(let delay):
+                    nextWait = delay
+                case .fenceSession:
+                    fenceIfCurrent(generation: generation, error: RelayError.unavailable)
+                    return
+                }
             }
         }
     }
@@ -515,12 +640,16 @@ private actor DedicatedRelayExchange {
         return try await socket.receive()
     }
 
-    func open(_ request: URLRequest) async throws -> AgentByteStream {
+    func open(
+        _ request: URLRequest,
+        handshakeTimeout: Double = 15,
+        headerTimeout: Double? = nil
+    ) async throws -> AgentByteStream {
         do {
             try Task.checkCancellation()
             socket.resume()
             try await socket.send(.string(String(decoding: JSONEncoder().encode(cipher.hello()), as: UTF8.self)))
-            guard case .string(let hello) = try await receive(timeout: 15), hello.utf8.count <= 2048 else { throw RelayError.authentication }
+            guard case .string(let hello) = try await receive(timeout: handshakeTimeout), hello.utf8.count <= 2048 else { throw RelayError.authentication }
             let confirmation = try cipher.accept(JSONDecoder().decode(RelayFrame.self, from: Data(hello.utf8)))
             try await socket.send(.string(String(decoding: JSONEncoder().encode(confirmation), as: UTF8.self)))
             let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
@@ -528,7 +657,8 @@ private actor DedicatedRelayExchange {
             let frame = RelayFrame(t: "hreq", id: id, method: request.httpMethod ?? "GET", path: path,
                                    headers: request.allHTTPHeaderFields ?? [:], b: request.httpBody?.base64EncodedString())
             try await socket.send(.data(cipher.seal(frame)))
-            guard case .data(let data) = try await receive(timeout: min(max(request.timeoutInterval, 15), 120)) else { throw RelayError.protocolFailure }
+            let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 15), 120)
+            guard case .data(let data) = try await receive(timeout: resolvedHeaderTimeout) else { throw RelayError.protocolFailure }
             let head = try cipher.open(data)
             if head.t == "herr" { throw RelayError.unavailable }
             guard head.t == "hres", head.id == id, let status = head.status, (100...599).contains(status) else { throw RelayError.protocolFailure }

@@ -37,11 +37,14 @@ final class PhoneMacConnectionManager {
         case requestFailure
         case silentSocket
         case betterRoute
+        case liveness
     }
 
     static let defaultLongSuspensionThreshold: Duration = .seconds(45)
     static let defaultBackoffResetAfter: Duration = .seconds(30)
     static let defaultBetterRouteInterval: Duration = .seconds(60)
+    static let defaultLivenessInterval: Duration = .seconds(35)
+    static let defaultLivenessRetryDelay: Duration = .seconds(3)
 
     private(set) var state = State.idle
     /// True while verifying an already-`.ready` session in the background without halting transfers.
@@ -50,6 +53,8 @@ final class PhoneMacConnectionManager {
     private(set) var diagnosis: ConnectionDiagnosis?
     /// Recent Mac event-loop freeze reported by the server over `/v1/capabilities`.
     private(set) var lastHostStall: HostEventLoopStall?
+    /// Latest Mac server process epoch (`momo_connection.runtime_epoch`) for Orca stale-handle detection.
+    private(set) var lastRuntimeEpoch: String?
     /// Current active route kind (updated by `PhoneRemoteAgent` as routes are selected or promoted).
     var activeRouteKind: ConnectionRouteKind = .tailnet
     /// Explicit foreground transfer gate: requires an active foreground session confirmed `.ready`.
@@ -67,6 +72,8 @@ final class PhoneMacConnectionManager {
     @ObservationIgnored var longSuspensionThreshold: Duration = defaultLongSuspensionThreshold
     @ObservationIgnored var backoffResetAfter: Duration = defaultBackoffResetAfter
     @ObservationIgnored var betterRouteInterval: Duration = defaultBetterRouteInterval
+    @ObservationIgnored var livenessInterval: Duration? = defaultLivenessInterval
+    @ObservationIgnored var livenessRetryDelay: Duration = defaultLivenessRetryDelay
 
     @ObservationIgnored private var attemptID = UUID()
     @ObservationIgnored private var active = false
@@ -79,6 +86,9 @@ final class PhoneMacConnectionManager {
     @ObservationIgnored private var stabilityTimer: Task<Void, Never>?
     @ObservationIgnored private var silentCheckTask: Task<Void, Never>?
     @ObservationIgnored private var betterRouteTask: Task<Void, Never>?
+    @ObservationIgnored private var livenessTask: Task<Void, Never>?
+    @ObservationIgnored private var livenessRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var consecutiveLivenessMisses = 0
     @ObservationIgnored private var serverRetryAt: ContinuousClock.Instant?
     @ObservationIgnored private var pathRevision: UInt64 = 0
     @ObservationIgnored private var failures = 0
@@ -94,7 +104,7 @@ final class PhoneMacConnectionManager {
     private let onRestored: () -> Void
     private let onPathUpdate: ((NWPath) -> Void)?
     private let checkHostFresh: (() async -> Bool)?
-    private let onSilentSocketDetected: (() -> Void)?
+    private let onSilentSocketDetected: (() async -> Void)?
     private let checkBetterRoute: (() async -> Bool)?
     private let diagnosticContext: (() -> (tailnetState: String?, pacError: Bool))?
 
@@ -105,7 +115,7 @@ final class PhoneMacConnectionManager {
         onRestored: @escaping () -> Void,
         onPathUpdate: ((NWPath) -> Void)? = nil,
         checkHostFresh: (() async -> Bool)? = nil,
-        onSilentSocketDetected: (() -> Void)? = nil,
+        onSilentSocketDetected: (() async -> Void)? = nil,
         checkBetterRoute: (() async -> Bool)? = nil,
         diagnosticContext: (() -> (tailnetState: String?, pacError: Bool))? = nil
     ) {
@@ -129,6 +139,8 @@ final class PhoneMacConnectionManager {
             return activeRouteKind.isNearby ? .seconds(3) : .seconds(10)
         case .betterRoute:
             return .seconds(3)
+        case .liveness:
+            return activeRouteKind.isNearby ? .seconds(3) : .seconds(6)
         case .foreground, .networkPath, .retry, .requestFailure:
             if activeRouteKind.isNearby { return .seconds(3) }
             return tailnetCold ? .seconds(25) : .seconds(12)
@@ -202,16 +214,19 @@ final class PhoneMacConnectionManager {
         isProbingLiveSession = false
         cancelTimer()
         cancelStabilityTimer()
+        cancelLivenessTasks()
         silentCheckTask?.cancel(); silentCheckTask = nil
         betterRouteTask?.cancel(); betterRouteTask = nil
         failures = 0
         retryAttempts = 0
+        consecutiveLivenessMisses = 0
         needsRestoreNotification = true
         lastProof = nil
         lastError = nil
         if clearHistory {
             lastConfirmedAt = nil
             lastHostStall = nil
+            lastRuntimeEpoch = nil
         }
         state = authenticationRequired ? .authenticationRequired : .idle
         updateDiagnosis()
@@ -228,6 +243,26 @@ final class PhoneMacConnectionManager {
         lastHostStall = nil
     }
 
+    /// Tracks the Mac server's per-process `runtime_epoch` (Orca stale-handle guard).
+    /// Returns `true` when the epoch changes so `confirmed()` fires `onRestored()` and resyncs
+    /// SSE subscriptions, active tasks, and voiceprints automatically after a Mac daemon restart.
+    @discardableResult
+    func recordRuntimeEpoch(_ epoch: String?) -> Bool {
+        guard let epoch, !epoch.isEmpty else { return false }
+        if let previous = lastRuntimeEpoch, previous != epoch {
+            lastRuntimeEpoch = epoch
+            needsRestoreNotification = true
+            return true
+        }
+        lastRuntimeEpoch = epoch
+        return false
+    }
+
+    /// Arms a post-confirmation restoration pass after swapping to a newly promoted route.
+    func markRoutePromoted() {
+        needsRestoreNotification = true
+    }
+
     func pathChanged(signature: String, satisfied: Bool) {
         let previous = pathSignature
         pathSignature = signature
@@ -240,6 +275,8 @@ final class PhoneMacConnectionManager {
         if !satisfied {
             cancelTimer()
             cancelStabilityTimer()
+            cancelLivenessTasks()
+            consecutiveLivenessMisses = 0
             cancelInFlightAttempt()
             if canProbe(false), state != .authenticationRequired {
                 state = .waitingForNetwork
@@ -303,7 +340,8 @@ final class PhoneMacConnectionManager {
                   self.confirmations == seenConfirmations else { return }
             if hostAnswered {
                 // Fresh connection reached Mac while the pooled session stayed silent -> zombie socket!
-                self.onSilentSocketDetected?()
+                await self.onSilentSocketDetected?()
+                guard !Task.isCancelled, self.generation == gen, self.active else { return }
                 self.cancelInFlightAttempt()
                 self.request(.silentSocket)
             }
@@ -335,11 +373,13 @@ final class PhoneMacConnectionManager {
         let thisAttemptID = UUID()
         attemptID = thisAttemptID
 
-        // T3 Code non-disruptive probing:
-        // When the session is ALREADY `.ready` and we receive a transient `.requestFailure` or
-        // `.betterRoute` signal, probe the live session WITHOUT dropping `permitsForegroundTransfers`
-        // to false mid-flight; only transition to `.retrying`/`.unavailable` if the probe fails.
-        let preserveLiveReady = (state == .ready) && (trigger == .requestFailure || trigger == .betterRoute)
+        // T3 Code / Orca non-disruptive probing:
+        // When the session is ALREADY `.ready` and we receive a transient `.requestFailure`,
+        // `.betterRoute`, or `.liveness` signal, probe the live session WITHOUT dropping
+        // `permitsForegroundTransfers` to false mid-flight; only transition to `.retrying`/`.unavailable`
+        // if the probe actually fails (and for `.liveness`, only after 2 consecutive transient misses).
+        let preserveLiveReady = (state == .ready)
+            && (trigger == .requestFailure || trigger == .betterRoute || trigger == .liveness)
         if preserveLiveReady {
             isProbingLiveSession = true
         } else {
@@ -377,6 +417,18 @@ final class PhoneMacConnectionManager {
                     return
                 }
                 let transient = AgentTransportFailure.isTransient(error)
+                // Orca 2-strike heartbeat tolerance: absorb a single transient liveness timeout
+                // while `.ready` and schedule a quick confirmation probe before declaring link loss.
+                if trigger == .liveness, transient, self.state == .ready, self.consecutiveLivenessMisses < 1 {
+                    self.consecutiveLivenessMisses += 1
+                    if (error as? URLError)?.code == .timedOut {
+                        self.scheduleSilentSocketCheck()
+                    }
+                    self.scheduleLivenessConfirmation(generation: generation)
+                    return
+                }
+                self.consecutiveLivenessMisses = 0
+                self.cancelLivenessTasks()
                 self.lastError = error
                 self.cancelStabilityTimer()
                 self.needsRestoreNotification = true
@@ -416,6 +468,8 @@ final class PhoneMacConnectionManager {
         confirmations &+= 1
         cancelTimer()
         silentCheckTask?.cancel(); silentCheckTask = nil
+        livenessRetryTask?.cancel(); livenessRetryTask = nil
+        consecutiveLivenessMisses = 0
         isProbingLiveSession = false
         lastError = nil
         state = .ready
@@ -424,6 +478,7 @@ final class PhoneMacConnectionManager {
         lastProof = .now
         armStabilityBackoffReset()
         startBetterRouteLoopIfNeeded()
+        startLivenessLoopIfNeeded()
         if active, needsRestoreNotification {
             needsRestoreNotification = false
             restorationCount &+= 1
@@ -449,6 +504,57 @@ final class PhoneMacConnectionManager {
     private func cancelStabilityTimer() {
         stabilityTimer?.cancel()
         stabilityTimer = nil
+    }
+
+    /// Orca foreground liveness lease: while idle in foreground `.ready`, sends a lightweight
+    /// non-disruptive heartbeat only when no real app traffic has confirmed the link within
+    /// `livenessInterval` (default 35s), catching silent carrier/NAT drops before the user taps.
+    private func startLivenessLoopIfNeeded() {
+        guard active, let interval = livenessInterval, livenessTask == nil else { return }
+        let gen = self.generation
+        livenessTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let sleepFor: Duration? = {
+                    guard let self, self.generation == gen, self.active else { return nil }
+                    guard let lastProof = self.lastProof else { return interval }
+                    let elapsed = lastProof.duration(to: .now)
+                    return elapsed < interval ? max(interval - elapsed, .milliseconds(10)) : interval
+                }()
+                guard let sleepFor else { return }
+                do { try await Task.sleep(for: sleepFor) } catch { return }
+                let probeTask: Task<Void, Never>? = {
+                    guard let self, self.generation == gen, self.active else { return nil }
+                    guard self.state == .ready, self.attempt == nil, self.livenessRetryTask == nil else { return nil }
+                    if let lastProof = self.lastProof, lastProof.duration(to: .now) < interval {
+                        return nil
+                    }
+                    return self.request(.liveness)
+                }()
+                if let probeTask {
+                    await probeTask.value
+                } else if self == nil {
+                    return
+                }
+            }
+        }
+    }
+
+    private func scheduleLivenessConfirmation(generation: UUID) {
+        livenessRetryTask?.cancel()
+        let delay = livenessRetryDelay
+        livenessRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.generation == generation, self.active, self.state == .ready else { return }
+            self.livenessRetryTask = nil
+            self.request(.liveness)
+        }
+    }
+
+    private func cancelLivenessTasks() {
+        livenessTask?.cancel()
+        livenessTask = nil
+        livenessRetryTask?.cancel()
+        livenessRetryTask = nil
     }
 
     private func startBetterRouteLoopIfNeeded() {

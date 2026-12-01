@@ -9,6 +9,7 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import time
 
@@ -44,6 +45,8 @@ class AccessService:
         self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
         self.last_stall = None
+        # Per-process epoch token (Orca stale-handle guard): clients detect daemon restarts and resync state.
+        self.runtime_epoch = secrets.token_hex(8)
 
     async def monitor_event_loop_stall(self):
         """Record severe Mac event-loop/CPU stalls so mobile clients distinguish host freeze from network drops."""
@@ -76,12 +79,12 @@ class AccessService:
         if stall and time.time() - stall.get('recorded_at', 0) > 300:
             stall = None
             self.last_stall = None
-        meta = {}
+        meta = {'runtime_epoch': self.runtime_epoch}
         if endpoints:
             meta['direct_endpoints'] = endpoints
         if stall:
             meta['last_stall'] = stall
-        return meta or None
+        return meta
 
     @property
     def provider(self): return self.tunnel.provider

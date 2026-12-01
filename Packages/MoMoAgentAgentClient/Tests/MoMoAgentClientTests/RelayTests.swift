@@ -43,6 +43,67 @@ final class RelayTests: XCTestCase {
         request.httpBody = Data(repeating: 0, count: 512 * 1024 + 1)
         do { _ = try await route.open(request); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
+
+        // probeFresh must enforce the same origin and body size boundaries before opening any socket.
+        var badOriginProbe = URLRequest(url: URL(string: "https://other.invalid/v1/capabilities")!)
+        do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
+        catch { XCTAssertEqual(error as? RelayError, .invalidConfiguration) }
+        badOriginProbe.url = URL(string: "https://relay.invalid/v1/capabilities")!
+        badOriginProbe.httpBody = Data(repeating: 0, count: 512 * 1024 + 1)
+        do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
+        catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
+    }
+
+    func testRelayPingPolicySkipsDuringActiveTrafficAndRequiresTwoConsecutiveMisses() {
+        let policy = RelayPingPolicy.default
+        let base = ContinuousClock.now
+
+        // Recent inbound data (< 15s for default 20s * 0.75) suppresses redundant control pings.
+        XCTAssertEqual(
+            policy.action(lastInboundAt: base, now: base.advanced(by: .seconds(10))),
+            .skipDueToRecentTraffic
+        )
+        XCTAssertEqual(
+            policy.action(lastInboundAt: base, now: base.advanced(by: .seconds(16))),
+            .sendPing
+        )
+
+        // First ping timeout with no inbound data schedules a fast 3s confirmation re-probe without fencing.
+        var misses = 0
+        let ping1Start = base.advanced(by: .seconds(20))
+        let firstMiss = policy.evaluateMiss(
+            consecutiveMisses: &misses,
+            lastInboundAt: base,
+            pingStartedAt: ping1Start
+        )
+        XCTAssertEqual(misses, 1)
+        XCTAssertEqual(firstMiss, .retryQuickly(after: .seconds(3)))
+
+        // Inbound encrypted data arriving while a ping was in flight clears the miss counter.
+        let rescued = policy.evaluateMiss(
+            consecutiveMisses: &misses,
+            lastInboundAt: ping1Start.advanced(by: .seconds(2)),
+            pingStartedAt: ping1Start
+        )
+        XCTAssertEqual(misses, 0)
+        XCTAssertEqual(rescued, .retryQuickly(after: .seconds(20)))
+
+        // Two consecutive misses with no inbound frames fence the dead session.
+        let ping2Start = base.advanced(by: .seconds(50))
+        XCTAssertEqual(
+            policy.evaluateMiss(consecutiveMisses: &misses, lastInboundAt: base, pingStartedAt: ping2Start),
+            .retryQuickly(after: .seconds(3))
+        )
+        XCTAssertEqual(misses, 1)
+        XCTAssertEqual(
+            policy.evaluateMiss(
+                consecutiveMisses: &misses,
+                lastInboundAt: base,
+                pingStartedAt: ping2Start.advanced(by: .seconds(11))
+            ),
+            .fenceSession
+        )
+        XCTAssertEqual(misses, 2)
     }
 
     func testNativeCipherRejectsForgedConfirmationAndReplayedResponse() throws {
