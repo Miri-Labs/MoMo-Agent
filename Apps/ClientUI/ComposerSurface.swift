@@ -14,7 +14,7 @@ struct ComposerReturnKeyHandler<Content: View>: View {
     }
 }
 
-private struct ComposerReturnKeyProbe: NSViewRepresentable {
+struct ComposerReturnKeyProbe: NSViewRepresentable {
     var send: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -75,6 +75,104 @@ private struct ComposerReturnKeyProbe: NSViewRepresentable {
             guard modifiers.isEmpty else { return event }
             if !event.isARepeat { send() }
             return nil
+        }
+    }
+}
+
+/// Preserves a single structural identity for the Mac composer `TextField` across compact/expanded transitions
+/// so AppKit never tears down the active `NSTextField` or its field editor while the user is typing.
+struct MacComposerAdaptiveLayout: Layout {
+    var expanded: Bool
+    var hasAttachmentControl: Bool
+    var hasTopAccessories: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = (proposal.width?.isFinite == true) ? max(180, proposal.width!) : 480
+        let offset = hasAttachmentControl ? 1 : 0
+        guard subviews.count >= offset + 3 else { return CGSize(width: width, height: 44) }
+        let attachSize = hasAttachmentControl ? subviews[0].sizeThatFits(.unspecified) : .zero
+        let hintSize = subviews[offset + 1].sizeThatFits(.unspecified)
+        let sendSize = subviews[offset + 2].sizeThatFits(.unspecified)
+
+        if expanded {
+            let topPad: CGFloat = hasTopAccessories ? 8 : 13
+            let inputWidth = max(60, width - 30)
+            let inputSize = subviews[offset].sizeThatFits(ProposedViewSize(width: inputWidth, height: nil))
+            let toolbarHeight = max(attachSize.height, sendSize.height, hintSize.height)
+            return CGSize(width: width, height: topPad + inputSize.height + 8 + toolbarHeight + 7)
+        } else {
+            let leading: CGFloat = hasAttachmentControl ? (7 + attachSize.width + 7 + 2) : 17
+            let trailing: CGFloat = 7 + sendSize.width + 7
+            let inputWidth = max(60, width - leading - trailing)
+            let inputSize = subviews[offset].sizeThatFits(ProposedViewSize(width: inputWidth, height: nil))
+            let height = max(44, inputSize.height + 16, attachSize.height + 14, sendSize.height + 14)
+            return CGSize(width: width, height: height)
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let offset = hasAttachmentControl ? 1 : 0
+        guard subviews.count >= offset + 3 else { return }
+        let attachSize = hasAttachmentControl ? subviews[0].sizeThatFits(.unspecified) : .zero
+        let hintSize = subviews[offset + 1].sizeThatFits(.unspecified)
+        let sendSize = subviews[offset + 2].sizeThatFits(.unspecified)
+
+        if expanded {
+            let topPad: CGFloat = hasTopAccessories ? 8 : 13
+            let inputWidth = max(60, bounds.width - 30)
+            let inputSize = subviews[offset].sizeThatFits(ProposedViewSize(width: inputWidth, height: nil))
+            subviews[offset].place(
+                at: CGPoint(x: bounds.minX + 15, y: bounds.minY + topPad),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: inputWidth, height: inputSize.height)
+            )
+            let toolbarHeight = max(attachSize.height, sendSize.height, hintSize.height)
+            let toolbarCenterY = bounds.minY + topPad + inputSize.height + 8 + toolbarHeight * 0.5
+            if hasAttachmentControl {
+                subviews[0].place(
+                    at: CGPoint(x: bounds.minX + 8, y: toolbarCenterY),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(attachSize)
+                )
+            }
+            subviews[offset + 2].place(
+                at: CGPoint(x: bounds.maxX - 8, y: toolbarCenterY),
+                anchor: .trailing,
+                proposal: ProposedViewSize(sendSize)
+            )
+            subviews[offset + 1].place(
+                at: CGPoint(x: bounds.maxX - 8 - sendSize.width - 8, y: toolbarCenterY),
+                anchor: .trailing,
+                proposal: ProposedViewSize(hintSize)
+            )
+        } else {
+            let leading: CGFloat = hasAttachmentControl ? (7 + attachSize.width + 7 + 2) : 17
+            let trailing: CGFloat = 7 + sendSize.width + 7
+            let inputWidth = max(60, bounds.width - leading - trailing)
+            let inputSize = subviews[offset].sizeThatFits(ProposedViewSize(width: inputWidth, height: nil))
+            let midY = bounds.midY
+            if hasAttachmentControl {
+                subviews[0].place(
+                    at: CGPoint(x: bounds.minX + 7, y: midY),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(attachSize)
+                )
+            }
+            subviews[offset].place(
+                at: CGPoint(x: bounds.minX + leading, y: midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: inputWidth, height: inputSize.height)
+            )
+            subviews[offset + 2].place(
+                at: CGPoint(x: bounds.maxX - 7, y: midY),
+                anchor: .trailing,
+                proposal: ProposedViewSize(sendSize)
+            )
+            subviews[offset + 1].place(
+                at: CGPoint(x: bounds.maxX - 7 - sendSize.width - 8, y: midY),
+                anchor: .trailing,
+                proposal: ProposedViewSize(hintSize)
+            )
         }
     }
 }
