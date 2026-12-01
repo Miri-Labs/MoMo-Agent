@@ -7,6 +7,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from device_telemetry import probe_mac_telemetry
+from mac_audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
 
 WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -93,6 +94,7 @@ def _build_concise_summary(
     mobility: dict,
     body: dict,
     schedule: dict,
+    ambient_acoustics: dict | None = None,
     now_ts: float,
 ) -> str:
     parts: list[str] = []
@@ -193,6 +195,11 @@ def _build_concise_summary(
         if mins <= 120:
             title_short = str(ev0.get("title") or "日程")[:14]
             parts.append(f"日程 {ev0['start_local']} {title_short}")
+
+    if isinstance(ambient_acoustics, dict) and not ambient_acoustics.get("stale"):
+        cue = format_acoustic_cue(ambient_acoustics, max_hints=2)
+        if cue:
+            parts.append(f"声境 {cue[:28]}")
 
     out: list[str] = []
     for seg in parts:
@@ -521,11 +528,41 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "due_reminders": due_reminders,
     }
 
+    # 6. Ambient Acoustics (recent 45 min of AudioSet AST / SoundAnalysis tags across BOTH speech & silent chunks)
+    ambient_acoustics = None
+    recent_ac_chunks = query_acoustic_chunks(
+        store.db,
+        since_ts=now_ts - 45 * 60,
+        until_ts=now_ts + 60,
+        limit=45,
+    )
+    if recent_ac_chunks:
+        agg_ac = aggregate_acoustic_tags([c["acoustic"] for c in recent_ac_chunks])
+        if agg_ac:
+            latest_end = max(float(c["end_at"]) for c in recent_ac_chunks)
+            ac_age = round(max(0.0, now_ts - latest_end), 1)
+            ambient_acoustics = {
+                "engine": agg_ac["engine"],
+                "chunk_count": agg_ac["chunk_count"],
+                "silent_chunk_count": sum(1 for c in recent_ac_chunks if c.get("vad_status") == "silent"),
+                "latest_end_at": latest_end,
+                "latest_local": _fmt_hm(latest_end, tz),
+                "age_seconds": ac_age,
+                "stale": ac_age > 1800,
+                "speech_ratio": agg_ac["speech_ratio"],
+                "music_ratio": agg_ac["music_ratio"],
+                "bgm_dominant": agg_ac["bgm_dominant"],
+                "media_likely": agg_ac["media_likely"],
+                "scene_hints": agg_ac["scene_hints"],
+                "tags": agg_ac["tags"][:6],
+            }
+
     concise_summary = _build_concise_summary(
         devices=devices,
         mobility=mobility_and_place,
         body=body_and_sleep,
         schedule=schedule,
+        ambient_acoustics=ambient_acoustics,
         now_ts=now_ts,
     )
 
@@ -535,5 +572,6 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "mobility_and_place": mobility_and_place,
         "body_and_sleep": body_and_sleep,
         "schedule": schedule,
+        "ambient_acoustics": ambient_acoustics,
         "concise_summary": concise_summary,
     }

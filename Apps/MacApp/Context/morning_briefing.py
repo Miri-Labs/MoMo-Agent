@@ -10,6 +10,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_store import ContextStore, canonical, read_day_start_hour
+from mac_audio_pipeline import format_acoustic_cue, parse_acoustic_tags_json
 from momo_memory import memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span
@@ -197,6 +198,9 @@ def recent_recordings_digest(store: ContextStore, now: float, *, window_hours: f
         else:
             excerpt = joined
 
+        acoustic = parse_acoustic_tags_json(payload.get("acoustic_tags"))
+        acoustic_cue = format_acoustic_cue(acoustic, max_hints=3) if acoustic else ""
+
         items.append({
             "source_id": row["id"],
             "time_local": f"{start_local}–{end_local}" if end_local and start_local else start_local,
@@ -204,6 +208,8 @@ def recent_recordings_digest(store: ContextStore, now: float, *, window_hours: f
             "owner_turns": owner_turns,
             "other_speaker_turns": other_turns,
             "characters": len(full_text),
+            **({"acoustic_cue": acoustic_cue} if acoustic_cue else {}),
+            **({"bgm_dominant": True} if acoustic and acoustic.get("bgm_dominant") else {}),
             "transcript_excerpt": excerpt,
         })
     return items

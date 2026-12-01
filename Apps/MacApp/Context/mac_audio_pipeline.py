@@ -59,6 +59,246 @@ _AUDIO_CHUNK_COLUMNS = (
 _AUDIO_SCHEMA_READY_PATHS: set[str] = set()
 
 
+def parse_acoustic_tags_json(raw: Any) -> dict[str, Any] | None:
+    """Safely parses a stored `acoustic_tags` JSON blob or dict; returns None on empty/malformed input."""
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw if raw.get("total_windows") or raw.get("tags") or raw.get("scene_hints") else None
+    if isinstance(raw, str):
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return None
+        if isinstance(obj, dict) and (obj.get("total_windows") or obj.get("tags") or obj.get("scene_hints")):
+            return obj
+    return None
+
+
+def aggregate_acoustic_tags(items: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Aggregates per-chunk `AcousticAnalysisResult` payloads using multi-window coverage (Lesson #4).
+
+    Never relies on single-frame peaks: weights speech/music ratios and tag ratios by total window
+    counts across chunks, preserves max consecutive window runs, and applies fail-open BGM gating
+    (`music_ratio >= 0.60 and music_ratio > speech_ratio * 1.5`).
+    """
+    valid: list[dict[str, Any]] = []
+    for item in items:
+        parsed = parse_acoustic_tags_json(item)
+        if parsed and int(parsed.get("total_windows") or 0) > 0:
+            valid.append(parsed)
+    if not valid:
+        return None
+
+    total_windows = 0
+    total_duration = 0.0
+    speech_weighted = 0.0
+    music_weighted = 0.0
+    media_weighted = 0.0
+    engines: list[str] = []
+    seen_engines: set[str] = set()
+    tag_acc: dict[str, dict[str, Any]] = {}
+    hint_scores: dict[str, float] = {}
+
+    for chunk in valid:
+        w = max(1, int(chunk.get("total_windows") or 0))
+        total_windows += w
+        total_duration += float(chunk.get("duration_sec") or 0.0)
+        sr = float(chunk.get("speech_ratio") or 0.0)
+        mr = float(chunk.get("music_ratio") or 0.0)
+        speech_weighted += sr * w
+        music_weighted += mr * w
+        if chunk.get("media_likely"):
+            media_weighted += w
+        eng = str(chunk.get("engine") or "").strip()
+        if eng and eng not in seen_engines:
+            seen_engines.add(eng)
+            engines.append(eng)
+        for hint in chunk.get("scene_hints") or []:
+            h = str(hint or "").strip()
+            if h and h != "背景音乐/外放占比高":
+                hint_scores[h] = hint_scores.get(h, 0.0) + w
+        for tag in chunk.get("tags") or []:
+            if not isinstance(tag, dict):
+                continue
+            label = str(tag.get("label") or "").strip()
+            if not label:
+                continue
+            hits = int(tag.get("hit_windows") or round(float(tag.get("window_ratio") or 0.0) * w))
+            hits = max(1, hits)
+            consec = int(tag.get("consecutive_windows") or 1)
+            mean_c = float(tag.get("mean_confidence") or 0.0)
+            peak_c = float(tag.get("peak_confidence") or mean_c)
+            entry = tag_acc.get(label)
+            if entry is None:
+                tag_acc[label] = {
+                    "label": label,
+                    "raw_label": str(tag.get("raw_label") or label),
+                    "category": str(tag.get("category") or "other"),
+                    "hit_windows": hits,
+                    "consecutive_windows": consec,
+                    "conf_weighted": mean_c * hits,
+                    "peak_confidence": peak_c,
+                    "_best_raw_conf": peak_c,
+                }
+            else:
+                entry["hit_windows"] += hits
+                entry["consecutive_windows"] = max(entry["consecutive_windows"], consec)
+                entry["conf_weighted"] += mean_c * hits
+                if peak_c > entry["peak_confidence"]:
+                    entry["peak_confidence"] = peak_c
+                if peak_c > entry["_best_raw_conf"] and tag.get("raw_label"):
+                    entry["_best_raw_conf"] = peak_c
+                    entry["raw_label"] = str(tag["raw_label"])
+
+    if total_windows <= 0:
+        return None
+
+    speech_ratio = round(min(1.0, speech_weighted / total_windows), 3)
+    music_ratio = round(min(1.0, music_weighted / total_windows), 3)
+    media_ratio = media_weighted / total_windows
+    bgm_dominant = music_ratio >= 0.60 and music_ratio > speech_ratio * 1.5
+    media_likely = bgm_dominant or (media_ratio >= 0.65 and speech_ratio <= 0.35)
+
+    tags_out: list[dict[str, Any]] = []
+    for entry in tag_acc.values():
+        hits = int(entry["hit_windows"])
+        ratio = min(1.0, hits / total_windows)
+        mean_c = entry["conf_weighted"] / max(1, hits)
+        tags_out.append(
+            {
+                "label": entry["label"],
+                "raw_label": entry["raw_label"],
+                "category": entry["category"],
+                "window_ratio": round(ratio, 3),
+                "consecutive_windows": int(entry["consecutive_windows"]),
+                "hit_windows": hits,
+                "total_windows": total_windows,
+                "mean_confidence": round(mean_c, 3),
+                "peak_confidence": round(float(entry["peak_confidence"]), 3),
+            }
+        )
+
+    tags_out.sort(
+        key=lambda t: (
+            t["label"] != "speech",
+            round(t["window_ratio"], 2),
+            t["consecutive_windows"],
+            t["mean_confidence"],
+        ),
+        reverse=True,
+    )
+    tags_out = tags_out[:8]
+
+    scene_hints: list[str] = []
+    if bgm_dominant:
+        scene_hints.append("背景音乐/外放占比高")
+    for h, _ in sorted(hint_scores.items(), key=lambda kv: kv[1], reverse=True):
+        if bgm_dominant and h in ("背景音乐", "歌声/演唱", "乐器/音乐"):
+            continue
+        if h not in scene_hints:
+            scene_hints.append(h)
+        if len(scene_hints) >= 5:
+            break
+
+    return {
+        "engine": engines[0] if len(engines) == 1 else (",".join(engines) if engines else "none"),
+        "chunk_count": len(valid),
+        "duration_sec": round(total_duration, 2),
+        "total_windows": total_windows,
+        "speech_ratio": speech_ratio,
+        "music_ratio": music_ratio,
+        "bgm_dominant": bgm_dominant,
+        "media_likely": media_likely,
+        "tags": tags_out,
+        "scene_hints": scene_hints,
+    }
+
+
+def format_acoustic_cue(acoustic: dict[str, Any] | None, *, max_hints: int = 3) -> str:
+    """Renders a concise Chinese acoustic atmosphere cue for prompts and situational summaries."""
+    parsed = parse_acoustic_tags_json(acoustic)
+    if not parsed:
+        return ""
+    hints = [str(h).strip() for h in (parsed.get("scene_hints") or []) if str(h).strip()]
+    if parsed.get("bgm_dominant") and "背景音乐/外放占比高" not in hints:
+        hints.insert(0, "背景音乐/外放占比高")
+    if hints:
+        return "、".join(hints[:max_hints])
+    non_speech = [
+        str(t.get("label") or "").strip()
+        for t in (parsed.get("tags") or [])
+        if isinstance(t, dict) and str(t.get("label") or "").strip() not in ("", "speech")
+    ]
+    return "、".join(non_speech[:max_hints])
+
+
+def query_acoustic_chunks(
+    db: sqlite3.Connection,
+    *,
+    since_ts: float,
+    until_ts: float | None = None,
+    limit: int = 120,
+) -> list[dict[str, Any]]:
+    """Queries audio chunks (BOTH speech and silent!) with stored `acoustic_tags` overlapping a time range."""
+    try:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)").fetchall()}
+    except Exception:
+        return []
+    if "acoustic_tags" not in cols:
+        return []
+    if until_ts is not None:
+        rows = db.execute(
+            """
+            SELECT chunk_id, source_id, recorded_at, duration_sec, timezone_offset,
+                   vad_status, transcription_status, acoustic_tags
+            FROM audio_chunks
+            WHERE acoustic_tags IS NOT NULL
+              AND (recorded_at + duration_sec) >= ?
+              AND recorded_at <= ?
+            ORDER BY recorded_at ASC, chunk_seq ASC
+            LIMIT ?
+            """,
+            (float(since_ts), float(until_ts), int(limit)),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT chunk_id, source_id, recorded_at, duration_sec, timezone_offset,
+                   vad_status, transcription_status, acoustic_tags
+            FROM audio_chunks
+            WHERE acoustic_tags IS NOT NULL
+              AND (recorded_at + duration_sec) >= ?
+            ORDER BY recorded_at DESC, chunk_seq DESC
+            LIMIT ?
+            """,
+            (float(since_ts), int(limit)),
+        ).fetchall()
+        rows = list(reversed(rows))
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        parsed = parse_acoustic_tags_json(r["acoustic_tags"])
+        if not parsed:
+            continue
+        rec = float(r["recorded_at"])
+        dur = float(r["duration_sec"] or 0.0)
+        out.append(
+            {
+                "chunk_id": r["chunk_id"],
+                "source_id": r["source_id"],
+                "recorded_at": rec,
+                "end_at": rec + dur,
+                "duration_sec": dur,
+                "timezone_offset": r["timezone_offset"],
+                "vad_status": r["vad_status"],
+                "transcription_status": r["transcription_status"],
+                "acoustic": parsed,
+            }
+        )
+    return out
+
+
 def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
     db.execute(
         """
@@ -162,6 +402,19 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
             if own_transaction:
                 db.rollback()
             raise
+    if "acoustic_tags" not in {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)")}:
+        own_transaction = not db.in_transaction
+        if own_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            if "acoustic_tags" not in {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)")}:
+                db.execute("ALTER TABLE audio_chunks ADD COLUMN acoustic_tags TEXT")
+            if own_transaction:
+                db.commit()
+        except Exception:
+            if own_transaction:
+                db.rollback()
+            raise
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_status ON audio_chunks(transcription_status, recorded_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
     db.execute(
@@ -179,12 +432,26 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
             raw_text TEXT,
             duration_sec REAL DEFAULT 0.0,
             elapsed_sec REAL DEFAULT 0.0,
+            acoustic_tags TEXT,
             error TEXT,
             created_at REAL NOT NULL,
             finished_at REAL
         )
         """
     )
+    if "acoustic_tags" not in {r[1] for r in db.execute("PRAGMA table_info(transcription_windows)")}:
+        own_transaction = not db.in_transaction
+        if own_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            if "acoustic_tags" not in {r[1] for r in db.execute("PRAGMA table_info(transcription_windows)")}:
+                db.execute("ALTER TABLE transcription_windows ADD COLUMN acoustic_tags TEXT")
+            if own_transaction:
+                db.commit()
+        except Exception:
+            if own_transaction:
+                db.rollback()
+            raise
     db.execute("CREATE INDEX IF NOT EXISTS idx_tx_windows_source ON transcription_windows(source_id, start_at)")
     db.execute(
         """
@@ -235,8 +502,30 @@ class MacSpeechBridgeClient:
                 return stale
             raise
 
-    def vad(self, audio_path: str, threshold: float = 0.45) -> dict[str, Any]:
-        return self._call("POST", "/internal/v1/vad", {"audio_path": audio_path, "threshold": threshold}, timeout=30.0)
+    def vad(
+        self,
+        audio_path: str,
+        threshold: float = 0.45,
+        *,
+        analyze_acoustic: bool = True,
+        acoustic_engine: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "audio_path": audio_path,
+            "threshold": threshold,
+            "analyze_acoustic": bool(analyze_acoustic),
+        }
+        if acoustic_engine:
+            payload["acoustic_engine"] = acoustic_engine
+        return self._call("POST", "/internal/v1/vad", payload, timeout=45.0)
+
+    def acoustic(self, audio_path: str, *, engine: str = "auto") -> dict[str, Any]:
+        return self._call(
+            "POST",
+            "/internal/v1/acoustic",
+            {"audio_path": audio_path, "engine": engine},
+            timeout=45.0,
+        )
 
     def transcribe_window(
         self,
@@ -995,7 +1284,7 @@ class MacAudioPipeline:
                 updated = self.db.execute(
                     """
                     UPDATE audio_chunks
-                    SET vad_status='pending', transcription_status='pending', retry_at=0, window_id=NULL, error=NULL, updated_at=?
+                    SET vad_status='pending', transcription_status='pending', acoustic_tags=NULL, retry_at=0, window_id=NULL, error=NULL, updated_at=?
                     WHERE source_id=?
                     """,
                     (now, clean),
@@ -1095,13 +1384,18 @@ class MacAudioPipeline:
             speech_sec = float(vad_res.get("speech_seconds") or 0.0)
             intervals = vad_res.get("intervals") or []
             actual_dur = float(vad_res.get("duration_sec") or row["duration_sec"])
+            # Fail-open acoustic tagging: persist structured acoustic_tags for BOTH speech AND silent chunks
+            # so ambient scenes (typing, cooking, cat meow, rain, commute, BGM) enrich Life Context even
+            # when VAD skips ASR.
+            acoustic_obj = parse_acoustic_tags_json(vad_res.get("acoustic"))
+            acoustic_json = json.dumps(acoustic_obj, ensure_ascii=False) if acoustic_obj else None
             now = time.time()
             with self.store.write():
                 self.db.execute(
                     """
                     UPDATE audio_chunks
                     SET vad_status=?, speech_seconds=?, vad_intervals=?, duration_sec=?,
-                        transcription_status=?, retry_at=0, updated_at=?
+                        acoustic_tags=?, transcription_status=?, retry_at=0, updated_at=?
                     WHERE chunk_id=?
                     """,
                     (
@@ -1109,6 +1403,7 @@ class MacAudioPipeline:
                         speech_sec,
                         json.dumps(intervals),
                         actual_dur,
+                        acoustic_json,
                         "pending" if has_speech else "silent",
                         now,
                         row["chunk_id"],
@@ -1362,6 +1657,13 @@ class MacAudioPipeline:
             new_spans.append(span_obj)
             tag_span_ids.setdefault(tag, []).append(span_id)
 
+        # Aggregate chunk-level acoustic tags across this transcription window (fail-open).
+        chunk_acoustics = [
+            parse_acoustic_tags_json(r["acoustic_tags"]) if "acoustic_tags" in r.keys() else None
+            for r in chunks
+        ]
+        window_acoustic = aggregate_acoustic_tags(chunk_acoustics)
+
         # Commit spans into ContextStore.sources + record clusters + mark chunks done atomically
         try:
             sync_result = self._commit_window_to_source(
@@ -1379,6 +1681,7 @@ class MacAudioPipeline:
                 raw_text=str(resp.get("raw_text") or ""),
                 duration_sec=float(resp.get("duration_sec") or 0.0),
                 elapsed_sec=elapsed,
+                window_acoustic=window_acoustic,
             )
         except Exception as exc:
             logging.error("Failed committing transcribed window %s for %s: %s", window_id, source_id, exc)
@@ -1456,6 +1759,7 @@ class MacAudioPipeline:
         raw_text: str,
         duration_sec: float,
         elapsed_sec: float,
+        window_acoustic: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # Load existing source payload and merge new spans in chronological order
         row = self.db.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
@@ -1528,19 +1832,71 @@ class MacAudioPipeline:
         ).hexdigest()
         payload["pending_transcription_ranges"] = pending_ranges
 
+        # Attach structured multi-window acoustic context across all tagged chunks of this source
+        # (including silent ambient chunks so downstream Dream/Illustrations/Context see full atmosphere).
+        src_acoustic_rows = self.db.execute(
+            """
+            SELECT chunk_id, recorded_at, duration_sec, vad_status, acoustic_tags
+            FROM audio_chunks
+            WHERE source_id=? AND acoustic_tags IS NOT NULL
+            ORDER BY recorded_at ASC, chunk_seq ASC, chunk_id ASC
+            """,
+            (source_id,),
+        ).fetchall()
+        src_acoustics: list[dict[str, Any]] = []
+        acoustic_windows: list[dict[str, Any]] = []
+        for ar in src_acoustic_rows:
+            parsed_a = parse_acoustic_tags_json(ar["acoustic_tags"])
+            if not parsed_a:
+                continue
+            src_acoustics.append(parsed_a)
+            hints = [str(h) for h in (parsed_a.get("scene_hints") or []) if str(h)]
+            top_non_speech = [
+                {
+                    "label": t.get("label"),
+                    "window_ratio": t.get("window_ratio"),
+                    "consecutive_windows": t.get("consecutive_windows"),
+                }
+                for t in (parsed_a.get("tags") or [])
+                if isinstance(t, dict) and t.get("label") not in (None, "", "speech")
+            ][:4]
+            if hints or top_non_speech or parsed_a.get("bgm_dominant") or parsed_a.get("media_likely"):
+                rec_a = float(ar["recorded_at"])
+                dur_a = float(ar["duration_sec"] or 0.0)
+                acoustic_windows.append(
+                    {
+                        "chunk_id": ar["chunk_id"],
+                        "start": round(rec_a, 2),
+                        "end": round(rec_a + dur_a, 2),
+                        "vad_status": ar["vad_status"],
+                        "speech_ratio": parsed_a.get("speech_ratio", 0.0),
+                        "music_ratio": parsed_a.get("music_ratio", 0.0),
+                        "bgm_dominant": bool(parsed_a.get("bgm_dominant")),
+                        "media_likely": bool(parsed_a.get("media_likely")),
+                        "scene_hints": hints[:4],
+                        "tags": top_non_speech,
+                    }
+                )
+        source_acoustic = aggregate_acoustic_tags(src_acoustics) if src_acoustics else window_acoustic
+        if source_acoustic:
+            payload["acoustic_tags"] = source_acoustic
+        if acoustic_windows:
+            payload["acoustic_windows"] = acoustic_windows[-60:]
+
         sync_res = self.store.sync_source(payload)
 
         now = time.time()
         vp = self.voiceprints
+        window_acoustic_json = json.dumps(window_acoustic, ensure_ascii=False) if window_acoustic else None
         with self.store.write():
             vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
             self.db.execute(
                 """
                 UPDATE transcription_windows
-                SET status='done', raw_text=?, duration_sec=?, elapsed_sec=?, finished_at=?
+                SET status='done', raw_text=?, duration_sec=?, elapsed_sec=?, acoustic_tags=?, finished_at=?
                 WHERE window_id=?
                 """,
-                (raw_text, duration_sec, elapsed_sec, now, window_id),
+                (raw_text, duration_sec, elapsed_sec, window_acoustic_json, now, window_id),
             )
             placeholders = ",".join("?" for _ in chunk_ids)
             self.db.execute(
@@ -1557,7 +1913,7 @@ class MacAudioPipeline:
         rows = self.db.execute(
             """
             SELECT chunk_id, chunk_seq, recorded_at, duration_sec, codec, byte_size, relative_path,
-                   vad_status, transcription_status
+                   vad_status, transcription_status, acoustic_tags
             FROM audio_chunks
             WHERE source_id=?
             ORDER BY recorded_at ASC, chunk_seq ASC, chunk_id ASC
@@ -1580,6 +1936,7 @@ class MacAudioPipeline:
                     "path": str(abs_path),
                     "vad_status": r["vad_status"],
                     "transcription_status": r["transcription_status"],
+                    "acoustic_tags": parse_acoustic_tags_json(r["acoustic_tags"]),
                 }
             )
         return out
