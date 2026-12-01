@@ -10,6 +10,7 @@ struct SpeakerFeedbackMenu: View {
     var initialPeople: [SpeakerProfile] = []
     let archive: ArchiveStore
     var enqueueFeedback: ((_ sources: [SourceReference], _ speakerNameHint: String?, _ feedback: SpeakerFeedback, _ scope: SpeakerFeedbackScope, _ optimisticSpeaker: String?, _ optimisticAttribution: SpeakerAttribution?) -> Void)? = nil
+    var enqueueMacMutation: ((_ sources: [SourceReference], _ previousSpeaker: String?, _ optimisticSpeaker: String?, _ optimisticAttribution: SpeakerAttribution?, _ scope: SpeakerFeedbackScope, _ operation: @escaping @MainActor () async throws -> Void) -> Void)? = nil
     let changed: () async -> Void
     @Environment(PhoneRemoteAgent.self) private var remoteAgent: PhoneRemoteAgent?
     @Environment(AudioUploadCoordinator.self) private var uploader: AudioUploadCoordinator?
@@ -48,9 +49,11 @@ struct SpeakerFeedbackMenu: View {
                 uploader: uploader,
                 sources: [source] + additionalSources,
                 speaker: displayName,
+                rawSpeaker: speaker,
                 attribution: attribution,
                 initialPeople: initialPeople,
                 enqueueFeedback: enqueueFeedback,
+                enqueueMacMutation: enqueueMacMutation,
                 changed: changed
             )
             .presentationDetents([.height(440), .large])
@@ -66,13 +69,15 @@ private struct SpeakerPicker: View {
     let uploader: AudioUploadCoordinator?
     let sources: [SourceReference]
     let speaker: String
+    let rawSpeaker: String?
     let attribution: SpeakerAttribution?
     let initialPeople: [SpeakerProfile]
     let enqueueFeedback: ((_ sources: [SourceReference], _ speakerNameHint: String?, _ feedback: SpeakerFeedback, _ scope: SpeakerFeedbackScope, _ optimisticSpeaker: String?, _ optimisticAttribution: SpeakerAttribution?) -> Void)?
+    let enqueueMacMutation: ((_ sources: [SourceReference], _ previousSpeaker: String?, _ optimisticSpeaker: String?, _ optimisticAttribution: SpeakerAttribution?, _ scope: SpeakerFeedbackScope, _ operation: @escaping @MainActor () async throws -> Void) -> Void)?
     let changed: () async -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var people: [SpeakerProfile]
-    @State private var macProfiles: [VoiceprintProfile] = []
+    @State private var macProfiles: [VoiceprintProfile]
     @State private var wholeGroup: Bool
     @State private var enrollVoiceprint = true
     @State private var groupCount = 0
@@ -112,9 +117,11 @@ private struct SpeakerPicker: View {
         uploader: AudioUploadCoordinator?,
         sources: [SourceReference],
         speaker: String,
+        rawSpeaker: String?,
         attribution: SpeakerAttribution?,
         initialPeople: [SpeakerProfile],
         enqueueFeedback: ((_ sources: [SourceReference], _ speakerNameHint: String?, _ feedback: SpeakerFeedback, _ scope: SpeakerFeedbackScope, _ optimisticSpeaker: String?, _ optimisticAttribution: SpeakerAttribution?) -> Void)?,
+        enqueueMacMutation: ((_ sources: [SourceReference], _ previousSpeaker: String?, _ optimisticSpeaker: String?, _ optimisticAttribution: SpeakerAttribution?, _ scope: SpeakerFeedbackScope, _ operation: @escaping @MainActor () async throws -> Void) -> Void)?,
         changed: @escaping () async -> Void
     ) {
         self.archive = archive
@@ -122,13 +129,16 @@ private struct SpeakerPicker: View {
         self.uploader = uploader
         self.sources = sources
         self.speaker = speaker
+        self.rawSpeaker = rawSpeaker
         self.attribution = attribution
         self.initialPeople = initialPeople
         self.enqueueFeedback = enqueueFeedback
+        self.enqueueMacMutation = enqueueMacMutation
         self.changed = changed
         _people = State(initialValue: initialPeople)
+        _macProfiles = State(initialValue: remoteAgent?.cachedVoiceprintProfiles ?? [])
         _wholeGroup = State(initialValue: attribution?.confirmed != true)
-        _loaded = State(initialValue: enqueueFeedback != nil || !initialPeople.isEmpty)
+        _loaded = State(initialValue: remoteAgent?.speechDataClient != nil || enqueueFeedback != nil || !initialPeople.isEmpty)
     }
 
     var body: some View {
@@ -229,12 +239,14 @@ private struct SpeakerPicker: View {
             .navigationTitle("这是谁")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             }
             .overlay { if (!loaded && failure == nil) || saving { ProgressView() } }
             .task {
-                if let client = macClient {
-                    macProfiles = (try? await client.voiceprintProfiles()) ?? []
+                if let remoteAgent, macClient != nil {
+                    if let fresh = try? await remoteAgent.refreshVoiceprintProfiles(compact: true, timeout: 15) {
+                        macProfiles = fresh
+                    }
                 }
                 do {
                     let latestPeople = try await archive.speakerProfiles()
@@ -289,13 +301,18 @@ private struct SpeakerPicker: View {
         return "\(archive.libraryInstanceID.uuidString.lowercased())/\(first.sessionID.uuidString.lowercased())"
     }
 
+    private func resolvedServerProfileID(_ rawID: String?) -> String? {
+        guard let rawID, !rawID.hasPrefix("optimistic-") else { return nil }
+        return rawID
+    }
+
     private func chooseOwner() {
         if let client = macClient, let sourceID = macSourceID() {
             let ownerProfile = macProfiles.first(where: \.isOwner)
             bindOnMac(
                 client: client,
                 sourceID: sourceID,
-                profileID: ownerProfile?.id,
+                profileID: resolvedServerProfileID(ownerProfile?.id),
                 targetName: ownerProfile?.name ?? "我",
                 isOwner: true
             )
@@ -309,7 +326,7 @@ private struct SpeakerPicker: View {
         bindOnMac(
             client: client,
             sourceID: sourceID,
-            profileID: person.id,
+            profileID: resolvedServerProfileID(person.id),
             targetName: person.name,
             isOwner: person.isOwner
         )
@@ -322,7 +339,7 @@ private struct SpeakerPicker: View {
             bindOnMac(
                 client: client,
                 sourceID: sourceID,
-                profileID: existing?.id,
+                profileID: resolvedServerProfileID(existing?.id),
                 targetName: trimmed,
                 isOwner: existing?.isOwner ?? false
             )
@@ -339,57 +356,105 @@ private struct SpeakerPicker: View {
         isOwner: Bool
     ) {
         guard !saving else { return }
-        saving = true
         let spanIDs = sources.map { $0.spanID.uuidString.lowercased() }
-        let scope = wholeGroup ? "cluster" : "selection"
+        let scopeStr = wholeGroup ? "cluster" : "selection"
+        let feedbackScope: SpeakerFeedbackScope = wholeGroup ? .cluster : .selection
         let enroll = enrollVoiceprint
+        let remoteAgent = self.remoteAgent
+        let uploader = self.uploader
         let notifyChanged = changed
-        Task {
-            do {
-                _ = try await client.bindTranscriptSpeaker(
-                    sourceID: sourceID,
-                    spanIDs: spanIDs,
-                    clusterKey: nil,
-                    profileID: profileID,
-                    targetName: targetName,
-                    isOwner: isOwner,
-                    enrollVoiceprint: enroll,
-                    rematchHistory: enroll,
-                    scope: scope
-                )
-                await uploader?.syncRemoteTranscriptsFromMac(force: true)
-                saving = false
-                dismiss()
-                await notifyChanged()
-            } catch {
-                saving = false
-                failure = error.localizedDescription
+        let optimisticAttr = SpeakerAttribution(
+            clusterID: attribution?.clusterID ?? UUID(),
+            personID: profileID.flatMap(UUID.init(uuidString:)) ?? UUID(),
+            isUser: isOwner,
+            confirmed: true,
+            canLearn: attribution?.canLearn ?? false
+        )
+        let optimisticName = isOwner ? String(localized: "我") : targetName
+        let previousSpeaker = rawSpeaker
+        remoteAgent?.applyOptimisticVoiceprintProfile(name: targetName, isOwner: isOwner)
+
+        let runMutation: @MainActor () async throws -> Void = {
+            let bindRes = try await client.bindTranscriptSpeaker(
+                sourceID: sourceID,
+                spanIDs: spanIDs,
+                clusterKey: nil,
+                profileID: profileID,
+                targetName: targetName,
+                isOwner: isOwner,
+                enrollVoiceprint: enroll,
+                rematchHistory: enroll,
+                asyncRematch: enroll,
+                scope: scopeStr,
+                timeout: 25
+            )
+            // Pull ONLY this single modified recording incrementally (never wipe all historical revisions).
+            await uploader?.syncRemoteTranscriptsFromMac(
+                force: false,
+                prioritySourceID: sourceID,
+                maxWait: .seconds(15)
+            )
+            // Refresh roster cache and any additional rematched recordings silently in the background.
+            Task { [weak remoteAgent, weak uploader] in
+                _ = try? await remoteAgent?.refreshVoiceprintProfiles(compact: true, timeout: 15)
+                if bindRes.rematchScheduled == true {
+                    try? await Task.sleep(for: .seconds(2))
+                    await uploader?.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(10))
+                } else if (bindRes.rematch?.updatedSpans ?? 0) > 0 {
+                    await uploader?.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(10))
+                }
             }
+        }
+
+        if let enqueueMacMutation {
+            enqueueMacMutation(sources, previousSpeaker, optimisticName, optimisticAttr, feedbackScope, runMutation)
+            dismiss()
+            return
+        }
+        dismiss()
+        Task { @MainActor in
+            try? await runMutation()
+            await notifyChanged()
         }
     }
 
     private func rejectMacMatch() {
         guard !saving, let client = macClient, let sourceID = macSourceID() else { return }
-        saving = true
         let spanIDs = sources.map { $0.spanID.uuidString.lowercased() }
-        let profileID = macProfiles.first(where: { $0.name == speaker || ($0.isOwner && speaker == "我") })?.id
+        let profileID = resolvedServerProfileID(
+            macProfiles.first(where: { $0.name == speaker || ($0.isOwner && speaker == "我") })?.id
+        )
+        let uploader = self.uploader
         let notifyChanged = changed
-        Task {
-            do {
-                _ = try await client.rejectSpeakerMatch(
-                    sourceID: sourceID,
-                    profileID: profileID,
-                    speakerName: speaker,
-                    spanIDs: spanIDs
-                )
-                await uploader?.syncRemoteTranscriptsFromMac(force: true)
-                saving = false
-                dismiss()
-                await notifyChanged()
-            } catch {
-                saving = false
-                failure = error.localizedDescription
-            }
+        let previousSpeaker = rawSpeaker
+        let optimisticAttr = attribution.map {
+            SpeakerAttribution(clusterID: $0.clusterID, personID: nil, isUser: false, confirmed: false, canLearn: $0.canLearn)
+        }
+
+        let runMutation: @MainActor () async throws -> Void = {
+            _ = try await client.rejectSpeakerMatch(
+                sourceID: sourceID,
+                profileID: profileID,
+                speakerName: speaker,
+                spanIDs: spanIDs,
+                timeout: 25
+            )
+            await uploader?.syncRemoteTranscriptsFromMac(
+                force: false,
+                prioritySourceID: sourceID,
+                maxWait: .seconds(15)
+            )
+        }
+
+        if let enqueueMacMutation {
+            enqueueMacMutation(sources, previousSpeaker, nil, optimisticAttr, .cluster, runMutation)
+            dismiss()
+            return
+        }
+        dismiss()
+        Task { @MainActor in
+            try? await runMutation()
+            await notifyChanged()
         }
     }
 

@@ -18,6 +18,7 @@ final class PhoneHealthSync {
     @ObservationIgnored private let reader: any PhoneHealthReading
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
+    @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
     private var state: State
     private(set) var isSyncing = false
     private(set) var failure: String?
@@ -131,6 +132,7 @@ final class PhoneHealthSync {
         } catch is CancellationError { }
         catch {
             if case AgentClientError.http(401, _, _, _) = error { background(); onAuthenticationRequired?(error) }
+            else { onLinkFailure?(error) }
             failure = deletionPending ? String(localized: "连接 Mac 后将移除健康副本。") : String(localized: "尚未同步到 Mac，连接后自动重试。")
         }
     }

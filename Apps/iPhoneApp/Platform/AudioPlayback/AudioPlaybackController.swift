@@ -30,6 +30,7 @@ final class AudioPlaybackController {
     @ObservationIgnored var sessionDidDeactivate: () -> Void = {}
     /// Optional Mac backend client for on-demand streaming of audio chunks reclaimed locally after upload.
     @ObservationIgnored var remoteClientProvider: @MainActor () -> AgentClient? = { nil }
+    @ObservationIgnored var onRemoteLinkFailure: (@MainActor (Error) -> Void)?
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let audioSession: PlaybackAudioSession
     @ObservationIgnored private let waveformCache: PlaybackWaveformCache
@@ -486,11 +487,15 @@ final class AudioPlaybackController {
         remoteLoading?.task.cancel()
         let cache = remoteCacheDirectory
         let client = remoteClientProvider()
+        let reportLinkFailure = onRemoteLinkFailure
         let id = UUID()
         let task = Task.detached(priority: .userInitiated) {
             do { return try await Self.fetchRemotePart(part, client: client, directory: cache) }
             catch {
                 if Task.isCancelled || AgentTransportFailure.isCancelled(error) { throw CancellationError() }
+                if let reportLinkFailure, AgentTransportFailure.isSocketOrLinkFailure(error) {
+                    Task { @MainActor in reportLinkFailure(error) }
+                }
                 throw PlaybackError.macAudioUnavailable
             }
         }

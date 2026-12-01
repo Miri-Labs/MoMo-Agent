@@ -8,6 +8,7 @@ public enum SpeechEngineError: Error, LocalizedError, Sendable {
     case inferenceFailed(String)
     case audioTooShort(Double)
     case invalidRequest(String)
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
@@ -16,6 +17,7 @@ public enum SpeechEngineError: Error, LocalizedError, Sendable {
         case .inferenceFailed(let m): return "CoreML inference failed: \(m)"
         case .audioTooShort(let sec): return String(format: "Audio too short: %.2fs", sec)
         case .invalidRequest(let m): return "Invalid request: \(m)"
+        case .cancelled: return "Speech inference cancelled"
         }
     }
 }

@@ -2,26 +2,56 @@ import SwiftUI
 import MoMoAgentClient
 
 struct RemoteTaskRecoveryView: View {
+    struct ConnectionStatus {
+        let isWaitingForNetwork: Bool
+        let isRetrying: Bool
+        let isUnavailable: Bool
+        let isAuthenticationRequired: Bool
+
+        var needsBanner: Bool {
+            isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
+        }
+    }
+
     let store: RemoteTaskStore
+    var connectionStatus: ConnectionStatus? = nil
     var reconnect: (() -> Void)? = nil
     var retry: (() async -> Void)? = nil
     @State private var retrying = false
 
+    private var isAuthRequired: Bool {
+        store.connectionState == .authenticationRequired || connectionStatus?.isAuthenticationRequired == true
+    }
+
+    private var isWaitingForNetwork: Bool {
+        !isAuthRequired && connectionStatus?.isWaitingForNetwork == true
+    }
+
+    private var isRetryingState: Bool {
+        !isAuthRequired && !isWaitingForNetwork && (store.connectionState == .retrying || connectionStatus?.isRetrying == true)
+    }
+
+    private var shouldShow: Bool {
+        store.connectionState != .ready || connectionStatus?.needsBanner == true
+    }
+
     var body: some View {
-        if store.connectionState != .ready {
+        if shouldShow {
             HStack(spacing: 10) {
-                Image(systemName: store.connectionState == .authenticationRequired ? "link.badge.plus" : "wifi.slash")
-                if store.connectionState == .authenticationRequired {
+                Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
+                if isAuthRequired {
                     Text("配对已失效")
                 } else if store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested }) {
                     Text("消息已保存，等待送达确认")
-                } else if store.connectionState == .retrying {
+                } else if isWaitingForNetwork {
+                    Text("等待网络")
+                } else if isRetryingState {
                     Text("正在恢复同步")
                 } else {
                     Text("暂时无法同步")
                 }
                 Spacer(minLength: 8)
-                if store.connectionState != .authenticationRequired {
+                if !isAuthRequired {
                     Button {
                         retrying = true
                         Task {

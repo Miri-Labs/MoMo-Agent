@@ -357,6 +357,20 @@ struct RecordingDetailView: View {
                             if let onSpeakersChanged { await onSpeakersChanged() }
                             await load()
                         }
+                    },
+                    enqueueMacMutation: { sources, previousSpeaker, optimisticSpeaker, optimisticAttribution, scope, operation in
+                        library.enqueueMacSpeakerMutation(
+                            sources: sources,
+                            previousSpeaker: previousSpeaker,
+                            optimisticSpeaker: optimisticSpeaker,
+                            optimisticAttribution: optimisticAttribution,
+                            scope: scope,
+                            clusterID: effective.attribution?.clusterID,
+                            operation: operation
+                        ) {
+                            await library.refresh(inspectFiles: false)
+                            await load()
+                        }
                     }
                 ) {
                     if let onSpeakersChanged { await onSpeakersChanged() }

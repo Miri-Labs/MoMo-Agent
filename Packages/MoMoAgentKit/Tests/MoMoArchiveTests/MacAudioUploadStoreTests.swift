@@ -256,4 +256,39 @@ struct MacAudioUploadStoreTests {
         #expect(v.generation == 0)
         #expect(v.transcriptVersion == 0)
     }
+
+    @Test func legacyFailedChunksAreRecheckedAndResettableForRetry() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let t0 = Date(timeIntervalSince1970: 1_796_000_000)
+
+        let chunkID = UUID()
+        let env = try fixture.envelope(chunkID: chunkID, startFrame: 0, frameCount: 16_000, sequence: 0, sealedAt: t0)
+        _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        // Simulate a legacy failed chunk (error_code != 'mac_transcription_failed')
+        let ticket = try #require(try await store.claimAnalysisJob(configurationHash: "legacy-asr"))
+        try await store.failAnalysis(ticket: ticket, errorCode: "speech_processing", retryable: false)
+        try await store.markMacAudioChunkUploaded(chunkID: chunkID, remoteSHA256: env.manifest.audioSHA256, remoteSourceID: "lib/s")
+
+        // Must be returned by uploadedUnsettledMacAudioChunks even when error_code != 'mac_transcription_failed'
+        let unsettled = try await store.uploadedUnsettledMacAudioChunks(limit: 16, now: t0)
+        #expect(unsettled.map(\.chunkID) == [chunkID])
+        #expect(unsettled.first?.wasFailed == true)
+
+        // Marking "pending" when Mac resumes/requeues must clear the legacy failed state
+        let reopened = try await store.markMacAudioChunksStatus([chunkID: "pending"])
+        #expect(reopened == 1)
+
+        // Marking "failed" sets 5-min recheck backoff; manual resetFailedMacAudioChunksForRetry clears it immediately
+        _ = try await store.markMacAudioChunksStatus([chunkID: "failed"])
+        let deferred = try await store.uploadedUnsettledMacAudioChunks(limit: 16, now: Date())
+        #expect(deferred.isEmpty)
+
+        let resetCount = try await store.resetFailedMacAudioChunksForRetry(sessionID: fixture.sessionID)
+        #expect(resetCount == 1)
+        let afterReset = try await store.uploadedUnsettledMacAudioChunks(limit: 16, now: Date())
+        #expect(afterReset.map(\.chunkID) == [chunkID])
+        #expect(afterReset.first?.wasFailed == false)
+    }
 }

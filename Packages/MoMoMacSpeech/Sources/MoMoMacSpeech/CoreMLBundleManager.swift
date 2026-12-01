@@ -114,6 +114,23 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         return engine
     }
 
+    /// Evicts the cached MOSS CoreML handle so the next call reloads fresh CoreML/ANE state.
+    public func invalidateMOSS() {
+        lock.lock()
+        moss = nil
+        lock.unlock()
+    }
+
+    /// Creates a one-shot fallback MOSS transcriber (e.g. CPU+GPU or CPU-only) without replacing
+    /// the cached ANE handle permanently. Callers should call `invalidateMOSS()` first to avoid
+    /// holding two full model instances in unified memory simultaneously.
+    public func makeFallbackMOSS(computeMode: MOSSTranscriber.ComputeMode) throws -> MOSSTranscriber {
+        guard mossAvailable else {
+            throw SpeechEngineError.invalidBundle("MOSSCoreML bundle missing in \(mossDir.path)")
+        }
+        return try MOSSTranscriber(bundleDirectory: mossDir, computeMode: computeMode)
+    }
+
     public func getReDimNet() throws -> ReDimNetVoiceEncoder {
         lock.lock()
         defer { lock.unlock() }

@@ -14,18 +14,27 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
     public let bundleManager: CoreMLBundleManager
 
     private let listenerQueue = DispatchQueue(label: "com.momoagent.macspeech.http", qos: .userInitiated)
+    private let vadQueue = DispatchQueue(label: "com.momoagent.macspeech.vad", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "com.momoagent.macspeech.inference", qos: .userInitiated)
     private var listener: NWListener?
-    private let encoder: JSONEncoder = {
+
+    private static func makeEncoder() -> JSONEncoder {
         let e = JSONEncoder()
         e.keyEncodingStrategy = .convertToSnakeCase
         return e
-    }()
-    private let decoder: JSONDecoder = {
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
         return d
-    }()
+    }
+
+    private static func logError(_ message: String) {
+        if let data = "[MacSpeechHTTPServer] \(message)\n".data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
 
     public init(port: UInt16, authToken: String, bundleManager: CoreMLBundleManager) {
         self.port = port
@@ -197,12 +206,13 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
             }
         }
 
-        workerQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                switch (method, path) {
-                case ("POST", "/internal/v1/vad"):
-                    let req = try self.decoder.decode(VADRequest.self, from: body)
+        // Run CPU-only Silero VAD (~0.13s) on its own queue so it is never head-of-line blocked
+        // behind multi-minute MOSS CoreML decodes on `workerQueue`.
+        if method == "POST" && path == "/internal/v1/vad" {
+            vadQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    let req = try Self.makeDecoder().decode(VADRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
                     let res = self.bundleManager.getVAD().detectSpeech(
                         samples: decoded.samples,
@@ -211,25 +221,44 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                         minSilenceSec: req.minSilenceSec ?? 0.50
                     )
                     self.sendEncodable(conn: conn, status: 200, value: res)
+                } catch {
+                    self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                }
+            }
+            return
+        }
 
+        let cancelToken = MOSSTranscriber.CancellationToken()
+        monitorClientDisconnect(conn: conn, cancelToken: cancelToken)
+
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                if cancelToken.isCancelled {
+                    throw SpeechEngineError.cancelled
+                }
+                let decoder = Self.makeDecoder()
+                switch (method, path) {
                 case ("POST", "/internal/v1/transcribe-window"):
-                    let req = try self.decoder.decode(TranscribeWindowRequest.self, from: body)
+                    let req = try decoder.decode(TranscribeWindowRequest.self, from: body)
                     guard !req.audioPaths.isEmpty else {
                         throw SpeechEngineError.invalidRequest("audio_paths must not be empty")
                     }
                     let urls = req.audioPaths.map { URL(fileURLWithPath: $0) }
                     let (decoded, _) = try AudioDecoder.decodeConcatenated(urls: urls)
                     let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
-                    let moss = try self.bundleManager.getMOSS()
-                    let tx = try moss.transcribe(
-                        samples: normalized,
-                        hotwords: req.hotwords ?? [],
-                        languageHint: req.languageHint,
-                        allowBisectRetry: req.allowBisectRetry ?? true
-                    )
+                    let tx = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
+                        try moss.transcribe(
+                            samples: normalized,
+                            hotwords: req.hotwords ?? [],
+                            languageHint: req.languageHint,
+                            allowBisectRetry: req.allowBisectRetry ?? true,
+                            cancelToken: cancelToken
+                        )
+                    }
 
                     var speakerEmbeddings: [SpeakerClusterEmbedding] = []
-                    if (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
+                    if !cancelToken.isCancelled && (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
                         if let encoder = try? self.bundleManager.getReDimNet() {
                             let segInputs = tx.segments.map {
                                 SpeakerSegmentInput(speakerTag: $0.speakerTag, startSec: $0.startSec, endSec: $0.endSec)
@@ -258,7 +287,7 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     self.sendEncodable(conn: conn, status: 200, value: resp)
 
                 case ("POST", "/internal/v1/embed"):
-                    let req = try self.decoder.decode(EmbedRequest.self, from: body)
+                    let req = try decoder.decode(EmbedRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
                     let slice: [Float]
                     if let s = req.startSec, let e = req.endSec, e > s {
@@ -276,11 +305,12 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     self.sendEncodable(conn: conn, status: 200, value: res)
 
                 case ("POST", "/internal/v1/dictate"):
-                    let req = try self.decoder.decode(DictateRequest.self, from: body)
+                    let req = try decoder.decode(DictateRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
                     let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
-                    let moss = try self.bundleManager.getMOSS()
-                    let res = try moss.dictate(samples: normalized, hotwords: req.hotwords ?? [])
+                    let res = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
+                        try moss.dictate(samples: normalized, hotwords: req.hotwords ?? [], cancelToken: cancelToken)
+                    }
                     self.sendEncodable(
                         conn: conn,
                         status: 200,
@@ -295,21 +325,79 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     self.sendResponse(conn: conn, status: 404, json: ["error": "Not found: \(method) \(path)"])
                 }
             } catch {
-                let status: Int
-                switch error {
-                case SpeechEngineError.invalidBundle: status = 503
-                case SpeechEngineError.inferenceFailed: status = 500
-                case is DecodingError, SpeechEngineError.invalidRequest, SpeechEngineError.audioDecodeFailed, SpeechEngineError.audioTooShort: status = 422
-                default: status = 500
-                }
-                self.sendResponse(conn: conn, status: status, json: ["error": error.localizedDescription])
+                self.handleRequestError(conn: conn, method: method, path: path, error: error)
             }
         }
     }
 
+    private func monitorClientDisconnect(conn: NWConnection, cancelToken: MOSSTranscriber.CancellationToken) {
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                cancelToken.cancel()
+            default:
+                break
+            }
+        }
+        // Passive receive detects client-side TCP FIN (e.g. Python urllib timeout) immediately while inference runs.
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                cancelToken.cancel()
+            }
+        }
+    }
+
+    private func runMOSSWithSelfHealing<T>(
+        cancelToken: MOSSTranscriber.CancellationToken,
+        operation: (MOSSTranscriber) throws -> T
+    ) throws -> T {
+        do {
+            let moss = try bundleManager.getMOSS()
+            return try operation(moss)
+        } catch SpeechEngineError.inferenceFailed(let reason) {
+            Self.logError("MOSS inference failed (\(reason)); recycling CoreML handle for one-shot recovery")
+            bundleManager.invalidateMOSS()
+            if cancelToken.isCancelled {
+                throw SpeechEngineError.cancelled
+            }
+            if reason.localizedCaseInsensitiveContains("non-finite") {
+                do {
+                    let gpuFallback = try bundleManager.makeFallbackMOSS(computeMode: .cpuAndGPU)
+                    return try operation(gpuFallback)
+                } catch SpeechEngineError.inferenceFailed(let gpuReason) where gpuReason.localizedCaseInsensitiveContains("non-finite") {
+                    Self.logError("MOSS CPU+GPU fallback also hit non-finite (\(gpuReason)); retrying on CPU-only")
+                    if cancelToken.isCancelled {
+                        throw SpeechEngineError.cancelled
+                    }
+                    let cpuFallback = try bundleManager.makeFallbackMOSS(computeMode: .cpuOnly)
+                    return try operation(cpuFallback)
+                }
+            }
+            let fresh = try bundleManager.getMOSS()
+            return try operation(fresh)
+        }
+    }
+
+    private func handleRequestError(conn: NWConnection, method: String, path: String, error: Error) {
+        if case SpeechEngineError.cancelled = error {
+            Self.logError("\(method) \(path) cancelled (client disconnected)")
+            conn.cancel()
+            return
+        }
+        let status: Int
+        switch error {
+        case SpeechEngineError.invalidBundle: status = 503
+        case SpeechEngineError.inferenceFailed: status = 500
+        case is DecodingError, SpeechEngineError.invalidRequest, SpeechEngineError.audioDecodeFailed, SpeechEngineError.audioTooShort: status = 422
+        default: status = 500
+        }
+        Self.logError("\(method) \(path) -> HTTP \(status): \(error.localizedDescription)")
+        self.sendResponse(conn: conn, status: status, json: ["error": error.localizedDescription])
+    }
+
     private func sendEncodable<T: Encodable>(conn: NWConnection, status: Int, value: T) {
         do {
-            let payload = try encoder.encode(value)
+            let payload = try Self.makeEncoder().encode(value)
             sendRaw(conn: conn, status: status, body: payload)
         } catch {
             sendResponse(conn: conn, status: 500, json: ["error": error.localizedDescription])

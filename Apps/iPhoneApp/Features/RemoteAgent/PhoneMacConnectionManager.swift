@@ -22,7 +22,13 @@ final class PhoneMacConnectionManager {
     }
     enum Trigger: String { case foreground, networkPath, manual, retry, requestFailure }
     private(set) var state = State.idle
-    var permitsTransfers: Bool { state == .idle || state == .ready }
+    /// Explicit foreground transfer gate: requires an active foreground session confirmed `.ready`.
+    var permitsForegroundTransfers: Bool { active && state == .ready }
+    /// Explicit background delivery gate: allowed for OS-scheduled background passes unless pairing expired.
+    var permitsBackgroundDelivery: Bool { state != .authenticationRequired }
+    /// Backward-compatible alias for foreground transfer checks (`permitsForegroundTransfers`).
+    var permitsTransfers: Bool { permitsForegroundTransfers }
+    var isOffline: Bool { pathSatisfied == false || state == .waitingForNetwork }
     private(set) var lastConfirmedAt: Date?
     private(set) var restorationCount: UInt64 = 0
     var traceIDs: [String: String] { ["attempt": attemptID.uuidString, "generation": generation.uuidString] }
@@ -45,15 +51,18 @@ final class PhoneMacConnectionManager {
     private let probe: (Trigger) async throws -> Void
     private let onFailure: (Error) -> Void
     private let onRestored: () -> Void
+    private let onPathUpdate: ((NWPath) -> Void)?
 
     init(canProbe: @escaping (Bool) -> Bool,
          probe: @escaping (Trigger) async throws -> Void,
          onFailure: @escaping (Error) -> Void,
-         onRestored: @escaping () -> Void) {
+         onRestored: @escaping () -> Void,
+         onPathUpdate: ((NWPath) -> Void)? = nil) {
         self.canProbe = canProbe
         self.probe = probe
         self.onFailure = onFailure
         self.onRestored = onRestored
+        self.onPathUpdate = onPathUpdate
     }
 
     func foreground(monitor: NWPathMonitor? = NWPathMonitor()) {
@@ -63,15 +72,38 @@ final class PhoneMacConnectionManager {
         guard let monitor else { return }
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
-            let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
-                .map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
             let satisfied = path.status == .satisfied
+            let signature = Self.primaryPathSignature(for: path)
             Task { @MainActor in
                 guard let self, let monitor, self.monitor === monitor else { return }
-                self.pathChanged(signature: "\(satisfied):\(interfaces)", satisfied: satisfied)
+                // Update the underlying tailnet transport deterministically before probing on the new path.
+                self.onPathUpdate?(path)
+                self.pathChanged(signature: signature, satisfied: satisfied)
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.momoagent.remote.path"))
+    }
+
+    /// Computes a path signature anchored to the primary active interface (wired > wifi > cellular > other)
+    /// so iOS Wi-Fi Assist / multipath secondary cellular toggles do not cause spurious `.checking` pauses
+    /// or forced tailnet wakes while real interface switches still re-probe immediately.
+    private nonisolated static func primaryPathSignature(for path: NWPath) -> String {
+        guard path.status == .satisfied else { return "false:none" }
+        let orderedTypes: [(NWInterface.InterfaceType, String)] = [
+            (.wiredEthernet, "wired"),
+            (.wifi, "wifi"),
+            (.cellular, "cellular"),
+            (.other, "other"),
+        ]
+        for (type, label) in orderedTypes where path.usesInterfaceType(type) {
+            let names = path.availableInterfaces
+                .filter { $0.type == type }
+                .map(\.name)
+                .sorted()
+                .joined(separator: ",")
+            return "true:\(label):\(names)"
+        }
+        return "true:other"
     }
 
     func background() {
@@ -107,14 +139,24 @@ final class PhoneMacConnectionManager {
         }
         if !satisfied {
             cancelTimer()
+            cancelInFlightAttempt()
             if canProbe(false), state != .authenticationRequired {
                 state = .waitingForNetwork
                 needsRestoreNotification = true
             }
         } else if previous != nil {
+            // Cancel any probe still hanging on the previous/dead interface so recovery probes
+            // immediately on the new primary interface instead of waiting for a 12-25s timeout.
+            cancelInFlightAttempt()
             needsRestoreNotification = true
             request(.networkPath)
         }
+    }
+
+    private func cancelInFlightAttempt() {
+        attempt?.cancel()
+        attempt = nil
+        attemptID = UUID()
     }
 
     func requestFailed(_ error: Error) {
@@ -144,19 +186,23 @@ final class PhoneMacConnectionManager {
         let generation = self.generation
         let seen = confirmations
         let revision = pathRevision
-        attemptID = UUID()
+        let thisAttemptID = UUID()
+        attemptID = thisAttemptID
+        // Entering `.checking` sets `permitsTransfers = false`; ensure `confirmed()` notifies listeners
+        // (e.g. `AudioUploadCoordinator`) once the probe succeeds so paused transfers always resume.
+        needsRestoreNotification = true
         state = .checking
         let task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.probe(trigger)
                 try Task.checkCancellation()
-                guard self.generation == generation else { return }
+                guard self.generation == generation, self.attemptID == thisAttemptID else { return }
                 guard self.acceptsReply(from: revision) else { return }
                 self.confirmed()
                 self.attempt = nil
             } catch {
-                guard self.generation == generation, !Task.isCancelled else { return }
+                guard self.generation == generation, self.attemptID == thisAttemptID, !Task.isCancelled else { return }
                 guard self.acceptsReply(from: revision) else { return }
                 self.attempt = nil
                 if AgentTransportFailure.isTransient(error), self.confirmations != seen { return }

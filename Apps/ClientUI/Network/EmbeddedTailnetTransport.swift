@@ -22,6 +22,13 @@ enum TailnetLane: String {
                     || (path.hasPrefix("/context/v1/voiceprints/profiles/") && path.contains("/samples"))
                     || (request.networkServiceType != .responsiveData && (request.httpBody?.count ?? 0) > 64 * 1024) {
             self = .bulk
+        } else if path.hasPrefix("/context/v1/voiceprints/")
+                    || path == "/context/v1/transcription/status"
+                    || path == "/context/v1/transcription/retranscribe"
+                    || path == "/context/v1/speech/settings" {
+            // Isolate lightweight user-interactive speaker labeling and speech controls from
+            // multi-MB background transcript/memory syncs on `.context`.
+            self = .interactive
         } else if path.hasPrefix("/context/") {
             self = .context
         } else {

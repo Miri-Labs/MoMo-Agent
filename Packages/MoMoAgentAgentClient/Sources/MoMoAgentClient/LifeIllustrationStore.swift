@@ -25,6 +25,8 @@ public final class LifeIllustrationStore {
     @ObservationIgnored private var refreshedAt = Date.distantPast
     @ObservationIgnored private var mutating = false
     @ObservationIgnored private var synchronizationFailure: Error?
+    @ObservationIgnored public var onAuthenticationRequired: ((Error) -> Void)?
+    @ObservationIgnored public var onLinkFailure: ((Error) -> Void)?
 
     public init(directory: URL) { self.directory = directory }
 
@@ -298,16 +300,20 @@ public final class LifeIllustrationStore {
                 self.error = error.localizedDescription
                 // Pairing/authentication failures block network sync, but do not revoke the phone's saved artifacts.
                 if case AgentClientError.http(let status, _, _, _) = error, [401, 403, 404].contains(status) {
+                    if status == 401 { onAuthenticationRequired?(error) }
                     self.settings = LifeIllustrationSettings()
                     self.hasLoadedSettings = false
                     try? await cache.saveSettings(nil)
-                } else if !self.hasLoadedSettings, AgentTransportFailure.isTransient(error),
-                          let snapshot = try? await cache.load(),
-                          let cachedURLs = try? await cache.existingAssetURLs(for: Array(snapshot.items.values)),
-                          self.revision == revision {
-                    self.settings = snapshot.lastVerifiedSettings ?? LifeIllustrationSettings()
-                    self.assetURLs = cachedURLs
-                    self.publish(snapshot)
+                } else {
+                    onLinkFailure?(error)
+                    if !self.hasLoadedSettings, AgentTransportFailure.isTransient(error),
+                       let snapshot = try? await cache.load(),
+                       let cachedURLs = try? await cache.existingAssetURLs(for: Array(snapshot.items.values)),
+                       self.revision == revision {
+                        self.settings = snapshot.lastVerifiedSettings ?? LifeIllustrationSettings()
+                        self.assetURLs = cachedURLs
+                        self.publish(snapshot)
+                    }
                 }
             }
         }

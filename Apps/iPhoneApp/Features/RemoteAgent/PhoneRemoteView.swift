@@ -208,7 +208,17 @@ private struct RemoteConversationView: View {
             }
             RemoteTaskControlsView(store: store, viewport: viewport, onControlVisibility: agent.notifications.controlVisible,
                                    openDesktop: openDesktop)
-            RemoteTaskRecoveryView(store: store, reconnect: reconnect, retry: { await agent.reconnect() })
+            RemoteTaskRecoveryView(
+                store: store,
+                connectionStatus: .init(
+                    isWaitingForNetwork: agent.connectionManager.state == .waitingForNetwork,
+                    isRetrying: agent.connectionManager.state == .retrying,
+                    isUnavailable: agent.connectionManager.state == .unavailable,
+                    isAuthenticationRequired: agent.connectionManager.state == .authenticationRequired
+                ),
+                reconnect: reconnect,
+                retry: { await agent.reconnect() }
+            )
             if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
                 Text(failure).foregroundStyle(.red).font(.footnote)
             }

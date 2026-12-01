@@ -9,6 +9,7 @@ final class PhoneRecordingSummaries {
     private(set) var failure: String?
     @ObservationIgnored var onChanged: (() -> Void)?
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
+    @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let file: URL
@@ -136,6 +137,8 @@ final class PhoneRecordingSummaries {
             catch {
                 if case AgentClientError.http(401, _, _, _) = error {
                     background(); onAuthenticationRequired?(error)
+                } else {
+                    onLinkFailure?(error)
                 }
                 failure = String(localized: "录音总结尚未完成，连接 Mac 后会继续。")
             }

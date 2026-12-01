@@ -85,8 +85,10 @@ final class PhoneRuntime {
             archive: archive,
             deviceID: deviceID,
             speechStatusProvider: { [weak remoteAgent] in
-                guard let remoteAgent, remoteAgent.store?.canContactServer != false,
-                      remoteAgent.connectionManager.permitsTransfers else { return nil }
+                guard let remoteAgent, remoteAgent.store?.canContactServer != false else { return nil }
+                let permitsForeground = remoteAgent.connectionManager.permitsForegroundTransfers
+                let permitsBackground = remoteAgent.contextDelivery.isActive && remoteAgent.connectionManager.permitsBackgroundDelivery
+                guard permitsForeground || permitsBackground else { return nil }
                 return remoteAgent.speechStatus
             },
             onTranscriptsUpdated: {
@@ -120,6 +122,9 @@ final class PhoneRuntime {
         playback.remoteClientProvider = { [weak remoteAgent] in
             guard let remoteAgent, remoteAgent.store?.canContactServer != false else { return nil }
             return remoteAgent.speechDataClient
+        }
+        playback.onRemoteLinkFailure = { [weak remoteAgent] error in
+            remoteAgent?.connectionManager.requestFailed(error)
         }
 
         speechSettings.onDayStartHourChanged = { [weak self] in
@@ -355,13 +360,15 @@ final class PhoneRuntime {
     }
 
     func didMutateSpeakers() async {
-        await uploader.syncRemoteTranscriptsFromMac(force: true)
+        // Mac's VoiceprintStore increments `revision` & `updated` on every modified source;
+        // incremental sync pulls only changed recordings without wiping historical cache.
+        await uploader.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
         await library.refresh()
         remoteAgent.sourcesChanged()
     }
 
     func didCommitTargetedSpeakerFeedback() async {
-        await uploader.syncRemoteTranscriptsFromMac(force: true)
+        await uploader.syncRemoteTranscriptsFromMac(force: false, maxWait: .seconds(6))
         await library.refresh()
         remoteAgent.sourcesChanged()
     }

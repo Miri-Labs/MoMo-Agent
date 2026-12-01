@@ -282,7 +282,10 @@ class ContextService:
                             self.respond(200, pipeline.transcription_status(service.speech_bridge)); return
                         if url.path == "/v1/transcription/retranscribe" and self.command == "POST":
                             body = json.loads(self._read_body_bytes(65_536) or b"{}")
-                            result = pipeline.request_retranscribe(body["source_id"])
+                            result = pipeline.request_retranscribe(
+                                body["source_id"],
+                                only_failed=bool(body.get("only_failed", False)),
+                            )
                             service.audio_wake.set()
                             self.respond(200, result); return
 
@@ -308,7 +311,8 @@ class ContextService:
 
                         if url.path == "/v1/voiceprints/profiles":
                             if self.command == "GET":
-                                self.respond(200, {"profiles": vp.list_profiles()}); return
+                                compact = query.get("compact", ["0"])[0] == "1"
+                                self.respond(200, {"profiles": vp.list_profiles(compact=compact)}); return
                             if self.command == "POST":
                                 body = json.loads(self._read_body_bytes(65_536) or b"{}")
                                 prof = vp.create_or_update_profile(
@@ -376,6 +380,7 @@ class ContextService:
 
                         if url.path == "/v1/voiceprints/bind-transcript" and self.command == "POST":
                             body = json.loads(self._read_body_bytes(131_072) or b"{}")
+                            async_rematch = bool(body.get("async_rematch", False))
                             result = vp.bind_transcript_speaker(
                                 source_id=body["source_id"],
                                 span_ids=body.get("span_ids"),
@@ -385,9 +390,12 @@ class ContextService:
                                 is_owner=bool(body.get("is_owner", False)),
                                 enroll_voiceprint=bool(body.get("enroll_voiceprint", False)),
                                 rematch_history=bool(body.get("rematch_history", True)),
+                                async_rematch=async_rematch,
                                 scope=str(body.get("scope") or "cluster"),
                                 reason=str(body.get("reason") or "User voiceprint binding"),
                             )
+                            if result.get("rematch_scheduled"):
+                                service.schedule_voiceprint_rematch(profile_id=result.get("profile_id"))
                             self.respond(200, result); return
 
                         if url.path == "/v1/voiceprints/reject" and self.command == "POST":
@@ -613,6 +621,55 @@ class ContextService:
             logging.warning("MoMo Mac audio startup recovery skipped: %s", exc)
         for thread in self.threads:
             thread.start()
+
+    def schedule_voiceprint_rematch(self, profile_id: str | None = None) -> None:
+        """Runs historical voiceprint rematch asynchronously with profile coalescing so
+        interactive speaker binding HTTP requests return immediately without blocking UI."""
+        lock = getattr(self, "_voiceprint_rematch_lock", None)
+        if lock is None:
+            self._voiceprint_rematch_lock = threading.Lock()
+            self._voiceprint_rematch_pending: set[str] = set()
+            self._voiceprint_rematch_all = False
+            self._voiceprint_rematch_running = False
+            lock = self._voiceprint_rematch_lock
+        with lock:
+            if profile_id:
+                self._voiceprint_rematch_pending.add(str(profile_id))
+            else:
+                self._voiceprint_rematch_all = True
+            if self._voiceprint_rematch_running:
+                return
+            self._voiceprint_rematch_running = True
+
+        def _run():
+            while not self.stopped.is_set():
+                with lock:
+                    if not self._voiceprint_rematch_all and not self._voiceprint_rematch_pending:
+                        self._voiceprint_rematch_running = False
+                        return
+                    run_all = self._voiceprint_rematch_all
+                    pids = None if run_all else sorted(self._voiceprint_rematch_pending)
+                    self._voiceprint_rematch_all = False
+                    self._voiceprint_rematch_pending.clear()
+                store = None
+                try:
+                    store = ContextStore(self.directory)
+                    pipeline = MacAudioPipeline(store, data_dir=self.data)
+                    settings = pipeline.read_settings()
+                    pipeline.voiceprints.rematch_history(
+                        profile_ids=pids,
+                        threshold=float(settings.get("speaker_lock_threshold", 0.56)),
+                        margin=float(settings.get("speaker_lock_margin", 0.08)),
+                    )
+                except Exception as exc:
+                    logging.warning("Background voiceprint rematch failed: %s", exc)
+                finally:
+                    if store is not None:
+                        store.close()
+            with lock:
+                self._voiceprint_rematch_running = False
+
+        threading.Thread(target=_run, daemon=True, name="momo-voiceprint-rematch").start()
 
     def trigger_connector_sync(self, connector: str = "all") -> None:
         lock = getattr(self, "_connector_sync_lock", None)

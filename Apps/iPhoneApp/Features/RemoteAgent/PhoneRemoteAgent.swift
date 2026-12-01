@@ -42,7 +42,11 @@ final class PhoneRemoteAgent {
     private(set) var desktopClient: AgentClient?
     private(set) var speechStatus: MacSpeechStatusProbe?
     var speechDataClient: AgentClient? { speechStatus?.client }
+    private(set) var cachedVoiceprintProfiles: [VoiceprintProfile] = []
+    private(set) var hasLoadedVoiceprintProfiles = false
     private(set) var desktopClientID = UUID()
+    @ObservationIgnored private var voiceprintRefreshTask: Task<[VoiceprintProfile], Error>?
+    @ObservationIgnored private var voiceprintCacheFile: URL { directory.appendingPathComponent("voiceprints-cache.json") }
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
@@ -72,7 +76,8 @@ final class PhoneRemoteAgent {
             try await self.probeMac(trigger)
         },
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
-        onRestored: { [weak self] in self?.startConnectedServices() }
+        onRestored: { [weak self] in self?.startConnectedServices() },
+        onPathUpdate: { [weak self] path in self?.tailnet.handleNetworkPathUpdate(path) }
     )
     @ObservationIgnored lazy var contextDelivery = PhoneContextDelivery(
         needsDelivery: { [weak self] in
@@ -82,6 +87,11 @@ final class PhoneRemoteAgent {
                 || self.context?.needsIllustrationRefresh == true
         }, deliver: { [weak self] in
             guard let self, let context = self.context else { throw CancellationError() }
+            if self.connection?.network == "tailscale" {
+                await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host)
+            } else {
+                self.network?.resume()
+            }
             do {
                 try await self.onAudioRelayCycle?()
             } catch {
@@ -133,9 +143,16 @@ final class PhoneRemoteAgent {
         self.directory = directory
         lifeIllustrations = LifeIllustrationStore(directory: directory.appendingPathComponent("life-illustrations"))
         tailnet = EmbeddedTailnet(directory: directory.appendingPathComponent("tailscale"), device: "phone")
+        tailnet.usesExternalPathMonitor = true
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protection)
         try? FileManager.default.setAttributes(protection, ofItemAtPath: directory.path)
+        let vpCacheURL = directory.appendingPathComponent("voiceprints-cache.json")
+        if let rawCache = try? Data(contentsOf: vpCacheURL),
+           let decoded = try? JSONDecoder().decode([VoiceprintProfile].self, from: rawCache) {
+            cachedVoiceprintProfiles = decoded
+            hasLoadedVoiceprintProfiles = !decoded.isEmpty
+        }
         pairing = try PhonePairing(directory: directory)
         notifications.agent = self
         let setupFile = directory.appendingPathComponent("onboarding.json")
@@ -298,6 +315,69 @@ final class PhoneRemoteAgent {
         }
         refreshConnectedContent()
         onConnectionConfirmed?()
+        // Pre-warm the compact voiceprint roster silently in the background so opening the
+        // speaker picker renders immediately with zero blank loading spinner.
+        Task { [weak self] in
+            _ = try? await self?.refreshVoiceprintProfiles(compact: true, timeout: 15)
+        }
+    }
+
+    @discardableResult
+    func refreshVoiceprintProfiles(compact: Bool = true, timeout: TimeInterval = 15) async throws -> [VoiceprintProfile] {
+        guard let client = speechDataClient else { return cachedVoiceprintProfiles }
+        if let existing = voiceprintRefreshTask {
+            return try await existing.value
+        }
+        let task = Task<[VoiceprintProfile], Error> {
+            try await client.voiceprintProfiles(compact: compact, timeout: timeout)
+        }
+        voiceprintRefreshTask = task
+        defer { voiceprintRefreshTask = nil }
+        let fresh = try await task.value
+        storeVoiceprintProfilesCache(fresh)
+        return fresh
+    }
+
+    func upsertCachedVoiceprintProfile(_ profile: VoiceprintProfile) {
+        var updated = cachedVoiceprintProfiles
+        if let idx = updated.firstIndex(where: { $0.id == profile.id }) {
+            updated[idx] = profile
+        } else {
+            updated.append(profile)
+        }
+        storeVoiceprintProfilesCache(updated)
+    }
+
+    func applyOptimisticVoiceprintProfile(name: String, isOwner: Bool) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isOwner {
+            guard !cachedVoiceprintProfiles.contains(where: \.isOwner) else { return }
+        } else if cachedVoiceprintProfiles.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return
+        }
+        let placeholder = VoiceprintProfile(
+            id: "optimistic-\(UUID().uuidString.lowercased())",
+            name: trimmed,
+            isOwner: isOwner
+        )
+        var updated = cachedVoiceprintProfiles
+        if isOwner { updated.insert(placeholder, at: 0) } else { updated.append(placeholder) }
+        storeVoiceprintProfilesCache(updated)
+    }
+
+    func removeCachedVoiceprintProfile(id: String) {
+        var updated = cachedVoiceprintProfiles
+        updated.removeAll { $0.id == id }
+        storeVoiceprintProfilesCache(updated)
+    }
+
+    private func storeVoiceprintProfilesCache(_ profiles: [VoiceprintProfile]) {
+        cachedVoiceprintProfiles = profiles
+        hasLoadedVoiceprintProfiles = true
+        if let encoded = try? JSONEncoder().encode(profiles) {
+            try? encoded.write(to: voiceprintCacheFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     private func refreshConnectedContent() {
@@ -360,6 +440,7 @@ final class PhoneRemoteAgent {
         onSummariesChanged?()
     }
     func leavingForeground() {
+        let wasOffline = connectionManager.isOffline
         active = false
         contentRefresh?.cancel()
         connectionManager.background()
@@ -371,7 +452,19 @@ final class PhoneRemoteAgent {
             do { try context?.requestIllustrationRefresh() }
             catch { failure = String(localized: "同步进度暂时无法保存，已有图片仍保留在手机。") }
         }
-        contextDelivery.request()
+        if wasOffline {
+            // Avoid launching an immediate background delivery pass when the device is already offline;
+            // schedule a deferred OS background task that wakes once connectivity returns.
+            let pending = hasPendingAudioUpload?() == true
+                || context?.needsDelivery == true
+                || context?.needsIllustrationRefresh == true
+            if pending {
+                PhoneContextDeliveryScheduler.schedule(pending: true, minimumDelay: 5 * 60)
+            }
+            suspendTransportIfIdle()
+        } else {
+            contextDelivery.request()
+        }
     }
     func background() {
         if connection != nil { PhoneInboxRefresh.schedule() }
@@ -597,11 +690,36 @@ final class PhoneRemoteAgent {
             self?.connectionConfirmed(tasks)
         }
         sync.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        sync.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         sync.recordingSummaries?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        sync.recordingSummaries?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         sync.recordingSummaries?.onChanged = { [weak self] in self?.onSummariesChanged?() }
         telemetry?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        telemetry?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         health?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        health?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        sources?.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
+        lifeIllustrations.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        lifeIllustrations.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
         tasks.prepareSubmission = { task in
             try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? [])
         }

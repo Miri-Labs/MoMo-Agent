@@ -51,6 +51,9 @@ final class EmbeddedTailnet {
     @ObservationIgnored var recoveryRestartInterval: Duration = .seconds(60)
     @ObservationIgnored var localProxyRebuildInterval: Duration = .milliseconds(500)
     @ObservationIgnored var sessionProtocolClasses: [AnyClass]?
+    /// When true (iPhone app), `PhoneMacConnectionManager` owns the single foreground `NWPathMonitor`
+    /// and forwards updates via `handleNetworkPathUpdate(_:)` to avoid duplicate monitors and ordering races.
+    @ObservationIgnored var usesExternalPathMonitor = false
 
     private static let startupStates: Set<String> = ["starting", "Starting", "NoState", "Stopped", "stopped"]
 
@@ -417,59 +420,67 @@ final class EmbeddedTailnet {
     }
 
     private func startPathMonitor(attempt: UUID) {
-        guard pathMonitor == nil else { return }
+        guard !usesExternalPathMonitor, pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
         pathMonitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
-            let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
-                .map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
-            let signature = "\(path.status):\(interfaces)"
             Task { @MainActor [weak self] in
                 guard let self, self.generation == attempt else { return }
-                let previous = self.lastPathSignature
-                let previousPrimary = self.lastPrimaryInterface
-                self.lastPathSignature = signature
-                let primaryInterface: String
-                if path.status != .satisfied { primaryInterface = "none" }
-                else if path.usesInterfaceType(.wiredEthernet) { primaryInterface = "wired" }
-                else if path.usesInterfaceType(.wifi) { primaryInterface = "wifi" }
-                else if path.usesInterfaceType(.cellular) { primaryInterface = "cellular" }
-                else { primaryInterface = "other" }
-                self.lastPrimaryInterface = primaryInterface
-                let types = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet, .loopback, .other]
-                    .filter { path.usesInterfaceType($0) }.map { String(describing: $0) }
-                var details = [
-                    "interfaces": types.joined(separator: ","), "expensive": String(path.isExpensive),
-                    "constrained": String(path.isConstrained)
-                ]
-                if path.status == .unsatisfied { details["reason"] = String(describing: path.unsatisfiedReason) }
-                self.diagnostics.recordLink("networkPath", String(describing: path.status), details: details)
-                guard previous != nil, previous != signature else { return }
-                if path.status == .unsatisfied {
-                    self.invalidateCachedSessions(finishTasks: false)
-                }
-                if self.node != nil {
-                    // Only break DERP sockets when the primary interface actually switched or recovered
-                    // from .unsatisfied; iOS frequently toggles secondary cellular alongside active Wi-Fi
-                    // (Wi-Fi Assist / multipath), and tearing down a healthy DERP TCP stream causes 15-30s stalls.
-                    let primaryChanged = previousPrimary != nil && previousPrimary != primaryInterface
-                    if primaryChanged || path.status == .unsatisfied {
-                        self.needsProxyCheck = true
-                        self.needsWake = true
-                        self.wakeBreakDERP = true
-                        self.needsPeerWarmup = true
-                        self.lastPeerWarmupAt = nil
-                        if path.status == .satisfied {
-                            // Keep healthy 127.0.0.1 loopback URLSessions alive so WireGuard magicsock roams
-                            // seamlessly across Wi-Fi/Cellular/VPN changes without dropping active SSE streams;
-                            // rebind/restun/break-derp-conns and verify the local bridge in the background.
-                            await self.checkProxyIfNeeded()
-                        }
+                self.handleNetworkPathUpdate(path)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.momoagent.tailnet.path"))
+    }
+
+    func handleNetworkPathUpdate(_ path: NWPath) {
+        let attempt = generation
+        let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
+            .map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
+        let signature = "\(path.status):\(interfaces)"
+        let previous = self.lastPathSignature
+        let previousPrimary = self.lastPrimaryInterface
+        self.lastPathSignature = signature
+        let primaryInterface: String
+        if path.status != .satisfied { primaryInterface = "none" }
+        else if path.usesInterfaceType(.wiredEthernet) { primaryInterface = "wired" }
+        else if path.usesInterfaceType(.wifi) { primaryInterface = "wifi" }
+        else if path.usesInterfaceType(.cellular) { primaryInterface = "cellular" }
+        else { primaryInterface = "other" }
+        self.lastPrimaryInterface = primaryInterface
+        let types = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet, .loopback, .other]
+            .filter { path.usesInterfaceType($0) }.map { String(describing: $0) }
+        var details = [
+            "interfaces": types.joined(separator: ","), "expensive": String(path.isExpensive),
+            "constrained": String(path.isConstrained)
+        ]
+        if path.status == .unsatisfied { details["reason"] = String(describing: path.unsatisfiedReason) }
+        self.diagnostics.recordLink("networkPath", String(describing: path.status), details: details)
+        guard previous != nil, previous != signature else { return }
+        if path.status == .unsatisfied {
+            self.invalidateCachedSessions(finishTasks: false)
+        }
+        if self.node != nil {
+            // Only break DERP sockets when the primary interface actually switched or recovered
+            // from .unsatisfied; iOS frequently toggles secondary cellular alongside active Wi-Fi
+            // (Wi-Fi Assist / multipath), and tearing down a healthy DERP TCP stream causes 15-30s stalls.
+            let primaryChanged = previousPrimary != nil && previousPrimary != primaryInterface
+            if primaryChanged || path.status == .unsatisfied {
+                self.needsProxyCheck = true
+                self.needsWake = true
+                self.wakeBreakDERP = true
+                self.needsPeerWarmup = true
+                self.lastPeerWarmupAt = nil
+                if path.status == .satisfied {
+                    // Keep healthy 127.0.0.1 loopback URLSessions alive so WireGuard magicsock roams
+                    // seamlessly across Wi-Fi/Cellular/VPN changes without dropping active SSE streams;
+                    // rebind/restun/break-derp-conns and verify the local bridge in the background.
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == attempt else { return }
+                        await self.checkProxyIfNeeded()
                     }
                 }
             }
         }
-        monitor.start(queue: DispatchQueue(label: "com.momoagent.tailnet.path"))
     }
 
     private func invalidateCachedSessions(finishTasks: Bool, cancelProxyCheck: Bool = true) {
