@@ -49,15 +49,49 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         app.buttons["lifeIllustration.stamp.sample-code"].tap()
         XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-code"].waitForExistence(timeout: 5))
         let pin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-night"].firstMatch
-        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        let firstPin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-morning"].firstMatch
+        assertStickerVisible(pin)
+        assertStickerVisible(firstPin)
         pin.tap()
         XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-night"].waitForExistence(timeout: 5))
+        assertStickerVisible(firstPin)
+        assertStickerVisible(pin)
         pin.tap()
         XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "04 / 04")
         app.buttons["lifeIllustration.viewer.close"].tap()
         XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-night"].waitForExistence(timeout: 5))
         attach(app, name: "dark_map_selected_record")
+    }
+
+    func testSingleLocatedStickerStaysOnMapWhileReadingUnlocatedRecord() {
+        continueAfterFailure = false
+        let app = launch(appearance: .dark, timelineFixture: "life-illustrations-single-stop")
+        defer { app.terminate() }
+        app.buttons["lifeIllustration.stamp.sample-outdoor"].tap()
+        let pin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-outdoor"].firstMatch
+        assertStickerVisible(pin)
+        app.buttons["lifeIllustration.map.next"].tap()
+        let card = app.buttons["lifeIllustration.map.card.sample-night"]
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["未记录位置"].exists)
+        XCTAssertFalse(card.label.contains("先前途经的地点"))
+        XCTAssertFalse(app.descendants(matching: .any)["lifeIllustration.map.pin.sample-night"].firstMatch.exists)
+        assertStickerVisible(pin)
+        attach(app, name: "single-sticker-with-unlocated-record")
+        pin.tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-outdoor"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["未记录位置"].exists)
+        assertStickerVisible(pin)
+    }
+
+    private func assertStickerVisible(_ pin: XCUIElement) {
+        // The artwork extends above its anchor. Check both selected and unselected pins
+        // after asynchronous decoding, so a number badge or a photo placeholder cannot pass.
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            pin.exists && pin.frame.height > 50
+        }, object: pin)
+        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 8), .completed)
     }
 
     func testRealGeneratedImagesInTimelineViewerAndSettings() throws {
@@ -227,10 +261,10 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-morning"].waitForExistence(timeout: 5))
     }
 
-    private func launch(appearance: XCUIDevice.Appearance) -> XCUIApplication {
+    private func launch(appearance: XCUIDevice.Appearance, timelineFixture: String = "life-illustrations") -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = UUID().uuidString
-        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "life-illustrations"
+        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = timelineFixture
         app.launchEnvironment["MOMO_UI_TEST_WATCH_STATUS"] = "paused"
         app.launchEnvironment["MOMO_UI_TEST_APPEARANCE"] = appearance == .dark ? "dark" : "light"
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
