@@ -108,7 +108,8 @@ func (t *momoLaneTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	// Some HTTP/1-only peers close on the h2 preface before returning a parseable header.
 	// A safe read can try HTTP/1 once. A transient reset alone cannot pin the peer to HTTP/1.
-	closed := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+	// x/net/http2 can discard the preface read error when its connection closes during setup.
+	closed := err.Error() == "http2: client conn could not be established" || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 	safeRead := (req.Method == http.MethodGet || req.Method == http.MethodHead) && (req.Body == nil || req.Body == http.NoBody)
 	if safeRead && (rejected || closed) {
