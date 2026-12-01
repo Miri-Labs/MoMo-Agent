@@ -6,11 +6,12 @@
 
 **Make Life Your Context — An Open-Source, Self-Hosted 24/7 Personal Agent for Apple Watch, iPhone & Mac**
 
-*Free On-Device Speech Transcription · Powered by Your Codex or Claude Subscription · Self-Organizing Living Memory*
+*Free Local CoreML Speech & Acoustic Context · Powered by Your Codex or Claude Subscription · Self-Organizing Living Memory*
 
-[![Version](https://img.shields.io/badge/version-v0.5.3-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.30-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
+[![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20Models-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -22,7 +23,7 @@ MoMo Agent is fully open source, and we thank the people behind every project we
 
 **MoMo Agent** is an open-source, fully self-hosted **all-day personal agent** built natively for **Apple Watch, iPhone, and Mac**.
 
-Capture your day effortlessly from your **Apple Watch** or **Bluetooth earphones**, transcribe speech **100% locally on your device at $0 cost**, and let **Momo** on your Mac turn fleeting conversations into **self-organizing long-term memory**, **timely reminders & morning briefings**, and **illustrated daily life journals**—using the **Codex** or **Claude** subscription you already have, without ever sending your life data to a third-party cloud.
+Capture your day effortlessly from your **Apple Watch** or **Bluetooth earphones**, transcribe speech, recognize speakers, and sense ambient life scenes **100% locally on your own Apple Silicon Mac & iPhone at $0 cost**, and let **Momo** turn fleeting conversations into **self-organizing long-term memory**, **timely reminders & morning briefings**, and **illustrated daily life journals**—using the **Codex** or **Claude** subscription you already have, without ever sending your life data to a third-party cloud.
 
 <p align="center">
   <img src="docs/assets/devices-3d-en.png" width="100%" alt="Apple Watch, iPhone, and Mac mini working together as your self-hosted personal agent." />
@@ -33,10 +34,11 @@ Capture your day effortlessly from your **Apple Watch** or **Bluetooth earphones
 ### Why MoMo Agent?
 
 - **A Living Memory That Organizes Itself**: Stop filing notes by hand. MoMo quietly distills your daily conversations into an Obsidian-style multi-level knowledge vault—connecting people, projects, and ideas automatically, keeping every memory one tap away from the original voice moment, and updating both notes and speaker names when you ask in plain language.
+- **Native Apple Silicon CoreML Speech & Dual-Engine Acoustic Life Context**: Runs `MOSS-Transcribe-Diarize 0.9B`, `ReDimNet2+`, `Silero VAD v6`, and **dual-engine ambient acoustic tagging** (Apple `SoundAnalysis` + `MIT/ast-finetuned-audioset` CoreML INT8) locally on Mac—distinguishing real conversations from background music/TV and capturing rich environmental context (rain, cafe, cooking, typing, transit, pets) to ground Dream memory reviews and daily illustrations.
 - **A Proactive Butler That Only Acts for *You***: Wake up to a concise **Morning Briefing**, and let Momo turn *your* spoken commitments into Apple Reminders, Calendar events, and Notes—anchored to your voiceprint so another speaker's remarks never end up on your to-do list.
-- **Your Day as an Illustrated Visual Journal**: Turns meaningful moments and real places you visited into warm kiss-cut sticker illustrations and an interactive daily footprint map—making your life log something you genuinely enjoy looking back on, not a wall of raw transcripts.
-- **$0 Extra AI Bills — Reuse the Subscription You Already Own**: An all-day personal agent shouldn't rack up surprise API bills. Sign in with **OpenAI Codex** or **Claude** (or any custom API), switch providers anytime in one click, and transcribe unlimited audio locally on-device for **$0**.
-- **100% Self-Hosted, Private & Effortless Capture**: Record naturally from your wrist on Apple Watch (with fast local Wi-Fi sync) or via Bluetooth earphones, and stay privately connected to your Mac from anywhere—your audio, voiceprints, and plain-Markdown memories never leave your own devices.
+- **Your Day as an Illustrated Visual Journal**: Turns meaningful moments, ambient atmosphere, and real places you visited into warm kiss-cut sticker illustrations and an interactive daily footprint map—making your life log something you genuinely enjoy looking back on, not a wall of raw transcripts.
+- **$0 Extra AI Bills — Reuse the Subscription You Already Own**: An all-day personal agent shouldn't rack up surprise API bills. Sign in with **OpenAI Codex** or **Claude** (or any custom API), switch providers anytime in one click, and run unlimited local speech, speaker, and acoustic models for **$0**.
+- **Rock-Solid Private Connectivity & Low-Latency Remote Desktop**: Stay connected to your home Mac from anywhere via built-in **Tailscale** private mesh or a persistent E2E-encrypted multiplexed WebSocket **Relay**—complete with multi-route priority racing, automatic better-route promotion, 2-strike heartbeat & liveness leases, silent-socket healing, `runtime_epoch` auto-resync, and zero-copy NV12 WebRTC remote desktop control.
 
 ---
 
@@ -68,17 +70,17 @@ Capture your day effortlessly from your **Apple Watch** or **Bluetooth earphones
 
 ```mermaid
 flowchart LR
-    W["Apple Watch / Earphones\nAll-Day Hands-Free Capture"] --> P["iPhone\nFree On-Device Transcription\nJournal · Footprint Map · Mobile Memory"]
-    P <-->|"Encrypted Private Mesh\n(Built-in Tailscale / Local Wi-Fi)"| M["Mac (Self-Hosted Hub)\nProactive Butler · Living Markdown Vault\nReminders / Calendar / Notes · Life Illustrations"]
+    W["Apple Watch / Earphones\nAll-Day Hands-Free Capture"] --> P["iPhone\nCapture Relay · Block Audio Replay\nJournal · Footprint Map · Mobile Memory"]
+    P <-->|"Multi-Route Encrypted Link\n(LAN / Built-in Tailscale / E2E Multiplexed Relay)"| M["Mac (Self-Hosted Hub)\nCoreML MOSS + ReDimNet2+ + AudioSet AST\nProactive Butler · Living Vault · Remote Desktop"]
     M <--> AI["Your Existing Subscription\nCodex · Claude"]
 ```
 
 | Device / Layer | What It Does for You | Ongoing Cost |
 | :--- | :--- | :--- |
-| **Apple Watch & Earphones** | Continuous hands-free capture with mute, bookmark, and automatic high-speed sync | **$0** |
-| **iPhone** | Offline neural speech transcription, speaker recognition, illustrated timeline, footprint map & mobile memory vault | **$0** |
-| **Private Connectivity** | Built-in Tailscale peer-to-peer mesh—reach your home Mac securely over Wi-Fi or cellular with zero port forwarding | **$0** (Tailscale Free Plan) |
-| **Mac Hub & Living Vault** | Self-organizing Markdown memory, Morning Briefing, Apple Reminders / Calendar / Notes automation, remote desktop & daily life stamps | **Included in your Codex / Claude subscription** |
+| **Apple Watch & Earphones** | Continuous hands-free capture with mute, bookmark, and automatic high-speed local Wi-Fi sync | **$0** |
+| **iPhone** | Mobile capture sync, speaker-aware transcript review with block clip replay, illustrated journal, footprint map, mobile memory vault & low-latency Mac remote desktop | **$0** |
+| **Private Connectivity** | Multi-route priority engine (LAN → built-in Tailscale mesh → persistent E2E multiplexed Relay) with automatic route promotion, 2-strike liveness lease, silent-socket healing & `runtime_epoch` resync | **$0** (Tailscale Free Plan / Self-hosted Relay) |
+| **Mac Hub & CoreML Speech Engine** | Local Apple Silicon CoreML transcription, speaker diarization, voiceprints & dual-engine acoustic scene tagging (`SoundAnalysis` + `AudioSet AST`), self-organizing Markdown vault, Morning Briefing, Apple Reminders / Calendar / Notes & life illustrations | **Included in your Codex / Claude subscription** |
 
 ---
 
@@ -160,7 +162,9 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 - [x] **v0.0.1 — Self-Hosted Foundation**: Apple Watch all-day capture, free offline transcription & speaker diarization, built-in Tailscale private mesh, and Mac agent hub.
 - [x] **v0.3.x — Faster On-Device Speech & Earphone Capture**: Apple Neural Engine speech models, Watch local Wi-Fi fast sync, and Bluetooth earphone recording.
 - [x] **v0.4.x — Proactive Butler & Apple Ecosystem**: Daily Morning Briefing, voiceprint-grounded owner-only task creation, and native Apple Reminders, Calendar & Notes integration.
-- [x] **v0.5.3 — Self-Organizing Memory Vault, Life Illustrations & 3-Way Subscriptions**: Multi-level Obsidian-style Markdown vault with audio proof and plain-language editing, illustrated daily life stamps & footprint map, plus seamless switching across **Codex**, **Claude**, and **Antigravity**.
+- [x] **v0.5.3 — Self-Organizing Memory Vault, Life Illustrations & Subscription Switching**: Multi-level Obsidian-style Markdown vault with audio proof and plain-language editing, illustrated daily life stamps & footprint map, plus seamless switching across **Codex** and **Claude** subscriptions.
+- [x] **v0.6.x – v0.7.x — Native Mac CoreML Speech Engine & Situational Context**: Apple Silicon `MOSS-Transcribe-Diarize 0.9B` + `ReDimNet2+` + `Silero VAD v6` CoreML bundle with 1-click Hugging Face auto-download, speaker-locked voiceprint learning, HealthKit/motion/calendar situational context, and block-level transcript audio playback.
+- [x] **v0.8.x — Dual-Engine Acoustic Context, Orca-Grade Connectivity & Low-Latency Remote Desktop**: `MIT/ast-finetuned-audioset` CoreML + Apple `SoundAnalysis` ambient scene tagging wired into Life Context, Dream & Illustrations; Orca/T3-grade multi-route & persistent E2E multiplexed Relay resilience (`runtime_epoch` resync, 2-strike heartbeat/liveness lease, silent-socket healing, live route promotion); and zero-copy NV12 WebRTC remote desktop.
 - [ ] **AirPods Seamless Route Switching**: Smooth automatic audio routing when wearing AirPods.
 - [ ] **Two-Way External Vault & Workflow Sync**: Direct two-way sync with external Obsidian vaults, Things 3, and local Git repositories.
 
@@ -168,7 +172,7 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 
 ### Acknowledgments
 
-MoMo Agent builds upon outstanding open-source work from [DeepSeek SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), [SenseVoice](https://github.com/FunAudioLLM/SenseVoice), **X-ASR**, **FunASR-Nano**, [Silero VAD](https://github.com/snakers4/silero-vad), [libfvad](https://github.com/dpirch/libfvad), [Tailscale](https://github.com/tailscale/tailscale), and [Hermes Agent](https://github.com/NousResearch).
+MoMo Agent builds upon outstanding open-source work from [DeepSeek SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype), [MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize), [ReDimNet](https://github.com/IDRnD/ReDimNet), [Audio Spectrogram Transformer (MIT AST)](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), [SenseVoice](https://github.com/FunAudioLLM/SenseVoice), **X-ASR**, **FunASR-Nano**, [Silero VAD](https://github.com/snakers4/silero-vad), [libfvad](https://github.com/dpirch/libfvad), [Tailscale](https://github.com/tailscale/tailscale), and [Hermes Agent](https://github.com/NousResearch).
 
 ---
 
