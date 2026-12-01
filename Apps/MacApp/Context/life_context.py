@@ -253,6 +253,12 @@ def ambient_situation_digest(
         body = sit.get("body_and_sleep") or {}
         sched = sit.get("schedule") or {}
         devs = sit.get("devices") or {}
+        acoustics = sit.get("ambient_acoustics")
+        fresh_acoustics = (
+            acoustics
+            if isinstance(acoustics, dict) and not acoustics.get("stale") and (acoustics.get("scene_hints") or acoustics.get("tags"))
+            else None
+        )
 
         has_signal = bool(
             mobility.get("visit")
@@ -263,6 +269,7 @@ def ambient_situation_digest(
             or sched.get("due_reminders")
             or devs.get("phone")
             or devs.get("watch")
+            or fresh_acoustics
         )
         if not has_signal:
             return None
@@ -311,6 +318,30 @@ def ambient_situation_digest(
             **({"latest_sleep": sleep_summary} if sleep_summary else {}),
             **({"today_steps": int(round(body["today_activity"]["steps"]))} if (body.get("today_activity") or {}).get("steps") is not None else {}),
             **({"vitals": fresh_vitals} if fresh_vitals else {}),
+            **(
+                {
+                    "ambient_acoustics": {
+                        "scene_hints": fresh_acoustics.get("scene_hints") or [],
+                        "bgm_dominant": bool(fresh_acoustics.get("bgm_dominant")),
+                        "media_likely": bool(fresh_acoustics.get("media_likely")),
+                        "speech_ratio": fresh_acoustics.get("speech_ratio"),
+                        "music_ratio": fresh_acoustics.get("music_ratio"),
+                        "latest_local": fresh_acoustics.get("latest_local"),
+                        "age_seconds": fresh_acoustics.get("age_seconds"),
+                        "tags": [
+                            {
+                                "label": t.get("label"),
+                                "window_ratio": t.get("window_ratio"),
+                                "consecutive_windows": t.get("consecutive_windows"),
+                            }
+                            for t in (fresh_acoustics.get("tags") or [])[:4]
+                            if isinstance(t, dict)
+                        ],
+                    }
+                }
+                if fresh_acoustics
+                else {}
+            ),
             **(
                 {
                     "upcoming_events_12h": [

@@ -5,9 +5,12 @@ public struct SpeechBundleStatus: Codable, Sendable {
     public let sileroAvailable: Bool
     public let mossAvailable: Bool
     public let redimnetAvailable: Bool
+    public let audioSetAvailable: Bool
+    public let soundAnalysisAvailable: Bool
     public let sileroLoaded: Bool
     public let mossLoaded: Bool
     public let redimnetLoaded: Bool
+    public let audioSetLoaded: Bool
     public let mossAcceleratorMask: Int32
     public let redimnetAcceleratorMask: Int32
     public let idleEvictionSeconds: Double
@@ -21,7 +24,7 @@ public struct SpeechBundleStatus: Codable, Sendable {
 
 /// Manages lazy loading, serial CoreML execution, and automatic idle eviction of
 /// `SileroVAD.mlmodelc`, `MOSSCoreML` (`MOSSAudioEncoder` + `MOSSDecoder` + `embedding.int8.bin`),
-/// and `ReDimNet2Plus` (`ReDimNet2Plus.mlmodelc`).
+/// `ReDimNet2Plus` (`ReDimNet2Plus.mlmodelc`), and `AudioSetAST` (`AudioSetAST.mlmodelc`).
 public final class CoreMLBundleManager: @unchecked Sendable {
     public let modelsRoot: URL
     public let idleEvictionSeconds: TimeInterval
@@ -30,6 +33,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     private var vad: SileroVADRunner?
     private var moss: MOSSTranscriber?
     private var redimnet: ReDimNetVoiceEncoder?
+    private var audioSet: AudioSetASTRunner?
     private var lastUsedDate: Date?
     private var idleTimer: DispatchSourceTimer?
 
@@ -56,6 +60,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     public var sileroDir: URL { modelsRoot.appendingPathComponent("SileroVAD", isDirectory: true) }
     public var mossDir: URL { modelsRoot.appendingPathComponent("MOSSCoreML", isDirectory: true) }
     public var redimnetDir: URL { modelsRoot.appendingPathComponent("ReDimNet2Plus", isDirectory: true) }
+    public var audioSetDir: URL { modelsRoot.appendingPathComponent("AudioSetAST", isDirectory: true) }
 
     public var sileroAvailable: Bool {
         let fm = FileManager.default
@@ -82,6 +87,15 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             && fm.fileExists(atPath: redimnetDir.appendingPathComponent("hamming_window_400.bin").path)
     }
 
+    public var audioSetAvailable: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: audioSetDir.appendingPathComponent("AudioSetAST.mlmodelc/weights/weight.bin").path)
+            && fm.fileExists(atPath: audioSetDir.appendingPathComponent("ast_config.json").path)
+            && fm.fileExists(atPath: audioSetDir.appendingPathComponent("audioset_labels.json").path)
+            && fm.fileExists(atPath: audioSetDir.appendingPathComponent("kaldi_mel_128x257.bin").path)
+            && fm.fileExists(atPath: audioSetDir.appendingPathComponent("hanning_window_400.bin").path)
+    }
+
     public var allAvailable: Bool {
         sileroAvailable && mossAvailable && redimnetAvailable
     }
@@ -94,9 +108,12 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             sileroAvailable: sileroAvailable,
             mossAvailable: mossAvailable,
             redimnetAvailable: redimnetAvailable,
+            audioSetAvailable: audioSetAvailable,
+            soundAnalysisAvailable: true,
             sileroLoaded: vad?.usesCoreML ?? false,
             mossLoaded: moss != nil,
             redimnetLoaded: redimnet != nil,
+            audioSetLoaded: audioSet != nil,
             mossAcceleratorMask: moss?.acceleratorMask ?? 0,
             redimnetAcceleratorMask: redimnet?.acceleratorMask ?? 0,
             idleEvictionSeconds: idleEvictionSeconds,
@@ -165,6 +182,21 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         return encoder
     }
 
+    public func getAudioSetAST() throws -> AudioSetASTRunner {
+        lock.lock()
+        defer { lock.unlock() }
+        lastUsedDate = Date()
+        if let existing = audioSet { return existing }
+        guard audioSetAvailable else {
+            throw SpeechEngineError.invalidBundle(
+                "AudioSetAST bundle missing in \(audioSetDir.path). Export via Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py or download Mac speech models."
+            )
+        }
+        let runner = try AudioSetASTRunner(bundleDirectory: audioSetDir)
+        audioSet = runner
+        return runner
+    }
+
     /// Pre-loads CoreML bundles quietly on a utility background queue so first-time e5rt specialization
     /// finishes before the user's first recording or dictation arrives.
     public func warmUpInBackground() {
@@ -173,6 +205,9 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             let thermal = ProcessInfo.processInfo.thermalState
             guard thermal == .nominal || thermal == .fair else { return }
             _ = self.getVAD()
+            if self.audioSetAvailable {
+                _ = try? self.getAudioSetAST()
+            }
             if self.redimnetAvailable {
                 _ = try? self.getReDimNet()
             }
@@ -182,11 +217,12 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         }
     }
 
-    /// Unloads heavy CoreML handles (MOSS + ReDimNet2+) to release unified memory.
+    /// Unloads heavy CoreML handles (MOSS + ReDimNet2+ + AudioSetAST) to release unified memory.
     public func unloadHeavyModels() {
         lock.lock()
         moss = nil
         redimnet = nil
+        audioSet = nil
         lock.unlock()
     }
 
@@ -195,6 +231,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         vad = nil
         moss = nil
         redimnet = nil
+        audioSet = nil
         lock.unlock()
     }
 
@@ -206,7 +243,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             let shouldEvict: Bool
-            if let last = self.lastUsedDate, (self.moss != nil || self.redimnet != nil) {
+            if let last = self.lastUsedDate, (self.moss != nil || self.redimnet != nil || self.audioSet != nil) {
                 shouldEvict = Date().timeIntervalSince(last) >= self.idleEvictionSeconds
             } else {
                 shouldEvict = false
@@ -214,6 +251,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             if shouldEvict {
                 self.moss = nil
                 self.redimnet = nil
+                self.audioSet = nil
             }
             self.lock.unlock()
         }

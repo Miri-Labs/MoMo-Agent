@@ -3,7 +3,8 @@ import Network
 
 /// Loopback-only HTTP/1.1 service exposing native CoreML speech capabilities to `context_server.py`:
 ///   - `GET  /internal/v1/health`
-///   - `POST /internal/v1/vad`
+///   - `POST /internal/v1/vad` (Silero VAD + fail-open in-memory acoustic context tagging)
+///   - `POST /internal/v1/acoustic` (MIT AST AudioSet CoreML / Apple SoundAnalysis)
 ///   - `POST /internal/v1/transcribe-window`
 ///   - `POST /internal/v1/embed`
 ///   - `POST /internal/v1/dictate`
@@ -206,8 +207,8 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
             }
         }
 
-        // Run CPU-only Silero VAD (~0.13s) on its own queue so it is never head-of-line blocked
-        // behind multi-minute MOSS CoreML decodes on `workerQueue`.
+        // Run CPU-only Silero VAD (~0.13s) + fail-open in-memory acoustic tagging on `vadQueue`
+        // so chunks are never head-of-line blocked behind multi-minute MOSS CoreML decodes on `workerQueue`.
         if method == "POST" && path == "/internal/v1/vad" {
             vadQueue.async { [weak self] in
                 guard let self else { return }
@@ -219,6 +220,39 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                         threshold: req.threshold ?? 0.45,
                         minSpeechSec: req.minSpeechSec ?? 0.25,
                         minSilenceSec: req.minSilenceSec ?? 0.50
+                    )
+                    let acoustic: AcousticAnalysisResult?
+                    if req.analyzeAcoustic ?? true {
+                        let pref = req.acousticEngine.flatMap(AcousticEnginePreference.init(rawValue:)) ?? .auto
+                        let analyzed = AcousticContextAnalyzer.analyze(
+                            samples: decoded.samples,
+                            bundleManager: self.bundleManager,
+                            preference: pref
+                        )
+                        acoustic = analyzed.totalWindows > 0 ? analyzed : nil
+                    } else {
+                        acoustic = nil
+                    }
+                    let resp = VADWithAcousticResponse(vad: res, acoustic: acoustic)
+                    self.sendEncodable(conn: conn, status: 200, value: resp)
+                } catch {
+                    self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/internal/v1/acoustic" {
+            vadQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    let req = try Self.makeDecoder().decode(AcousticRequest.self, from: body)
+                    let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
+                    let pref = req.engine.flatMap(AcousticEnginePreference.init(rawValue:)) ?? .auto
+                    let res = AcousticContextAnalyzer.analyze(
+                        samples: decoded.samples,
+                        bundleManager: self.bundleManager,
+                        preference: pref
                     )
                     self.sendEncodable(conn: conn, status: 200, value: res)
                 } catch {
@@ -436,6 +470,35 @@ private struct VADRequest: Decodable {
     let threshold: Double?
     let minSpeechSec: Double?
     let minSilenceSec: Double?
+    let analyzeAcoustic: Bool?
+    let acousticEngine: String?
+}
+
+private struct VADWithAcousticResponse: Encodable {
+    let durationSec: Double
+    let speechSeconds: Double
+    let intervals: [SpeechInterval]
+    let hasSpeech: Bool
+    let rmsDb: Double
+    let snrDb: Double
+    let engine: String
+    let acoustic: AcousticAnalysisResult?
+
+    init(vad: VADResult, acoustic: AcousticAnalysisResult?) {
+        self.durationSec = vad.durationSec
+        self.speechSeconds = vad.speechSeconds
+        self.intervals = vad.intervals
+        self.hasSpeech = vad.hasSpeech
+        self.rmsDb = vad.rmsDb
+        self.snrDb = vad.snrDb
+        self.engine = vad.engine
+        self.acoustic = acoustic
+    }
+}
+
+private struct AcousticRequest: Decodable {
+    let audioPath: String
+    let engine: String?
 }
 
 private struct TranscribeWindowRequest: Decodable {

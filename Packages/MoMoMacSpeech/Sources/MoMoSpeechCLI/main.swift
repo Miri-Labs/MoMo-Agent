@@ -28,6 +28,19 @@ struct MoMoSpeechCLI {
                 let res = mgr.getVAD().detectSpeech(samples: decoded.samples)
                 try printJSON(res)
 
+            case "acoustic":
+                guard let path = argValue(args, flag: "--audio") else {
+                    throw SpeechEngineError.invalidRequest("Missing --audio")
+                }
+                let modelsDir = argValue(args, flag: "--models-dir").map(URL.init(fileURLWithPath:))
+                    ?? CoreMLBundleManager.defaultModelsRoot
+                let engineArg = argValue(args, flag: "--engine")
+                let pref = engineArg.flatMap(AcousticEnginePreference.init(rawValue:)) ?? .auto
+                let mgr = CoreMLBundleManager(modelsRoot: modelsDir, idleEvictionSeconds: 0)
+                let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: path))
+                let res = AcousticContextAnalyzer.analyze(samples: decoded.samples, bundleManager: mgr, preference: pref)
+                try printJSON(res)
+
             case "embed":
                 guard let path = argValue(args, flag: "--audio") else {
                     throw SpeechEngineError.invalidRequest("Missing --audio")
@@ -96,6 +109,7 @@ struct MoMoSpeechCLI {
         Usage:
           momo-speech-cli health [--models-dir PATH]
           momo-speech-cli vad --audio PATH [--models-dir PATH]
+          momo-speech-cli acoustic --audio PATH [--engine auto|ast|sound_analysis] [--models-dir PATH]
           momo-speech-cli embed --audio PATH [--models-dir PATH]
           momo-speech-cli transcribe --audio PATH [--hotwords w1,w2] [--models-dir PATH]
           momo-speech-cli serve --port PORT [--token SECRET] [--models-dir PATH]

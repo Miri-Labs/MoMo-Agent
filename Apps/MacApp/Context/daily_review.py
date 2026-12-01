@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from momo_memory import memory_home
 from context_store import Conflict, canonical, digest
+from mac_audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
 import memory_review as review
 import transcript_ingestion as ingestion
 
@@ -76,6 +77,68 @@ def _health_and_activity_summary(store, now):
     return out
 
 
+def _acoustic_timeline_summary(store, now):
+    """Build a compact 36h timeline of sustained acoustic atmosphere (covering BOTH speech and silent chunks)."""
+    chunks = query_acoustic_chunks(store.db, since_ts=now - 36 * 3600, until_ts=now + 60, limit=300)
+    if not chunks:
+        return None
+    agg = aggregate_acoustic_tags([c["acoustic"] for c in chunks])
+    if not agg:
+        return None
+
+    tz = _dt.datetime.fromtimestamp(now).astimezone().tzinfo or _dt.timezone.utc
+    blocks = []
+    for item in chunks:
+        ac = item["acoustic"]
+        cue = format_acoustic_cue(ac, max_hints=3)
+        if not cue and not ac.get("bgm_dominant"):
+            continue
+        start_ts = float(item["recorded_at"])
+        end_ts = float(item["end_at"])
+        if blocks and blocks[-1]["cue"] == cue and (start_ts - blocks[-1]["_end_ts"]) <= 180.0:
+            blocks[-1]["_end_ts"] = max(blocks[-1]["_end_ts"], end_ts)
+            blocks[-1]["chunks"] += 1
+            if item.get("vad_status") == "silent":
+                blocks[-1]["silent_chunks"] += 1
+            if ac.get("bgm_dominant"):
+                blocks[-1]["bgm_dominant"] = True
+        else:
+            blocks.append({
+                "_start_ts": start_ts,
+                "_end_ts": end_ts,
+                "cue": cue or "背景音乐/外放占比高",
+                "chunks": 1,
+                "silent_chunks": 1 if item.get("vad_status") == "silent" else 0,
+                "bgm_dominant": bool(ac.get("bgm_dominant")),
+            })
+
+    timeline = []
+    for blk in blocks[-24:]:
+        s_dt = _dt.datetime.fromtimestamp(blk["_start_ts"], tz)
+        e_dt = _dt.datetime.fromtimestamp(blk["_end_ts"], tz)
+        timeline.append({
+            "window_local": f"{s_dt.strftime('%m-%d %H:%M')}–{e_dt.strftime('%H:%M')}",
+            "cue": blk["cue"],
+            "chunks": blk["chunks"],
+            "silent_chunks": blk["silent_chunks"],
+            "bgm_dominant": blk["bgm_dominant"],
+        })
+
+    return {
+        "engine": agg["engine"],
+        "chunk_count": agg["chunk_count"],
+        "silent_chunk_count": sum(1 for c in chunks if c.get("vad_status") == "silent"),
+        "bgm_dominant_chunks": sum(1 for c in chunks if c["acoustic"].get("bgm_dominant")),
+        "top_scene_hints": agg.get("scene_hints") or [],
+        "timeline": timeline,
+        "guidance": (
+            "Structured multi-window acoustic context (AudioSet AST / Apple SoundAnalysis) spanning both speech and silent chunks. "
+            "Use bgm_dominant=true to filter background music/TV/short-video audio from real user life events, and sustained scene cues "
+            "(typing, cooking, cat meow/purr, rain, commute) to corroborate daily rhythm in journal synthesis. Do NOT write raw acoustic ratios into MEMORY.md or USER.md."
+        ),
+    }
+
+
 def enqueue(store, data, now, manual=False):
     with store.write():
         active = store.db.execute("""
@@ -126,13 +189,17 @@ def enqueue(store, data, now, manual=False):
 
         page = 0
         health_summary = _health_and_activity_summary(store, now)
+        acoustic_summary = _acoustic_timeline_summary(store, now)
 
         def append(job_id, batch):
-            nonlocal page, health_summary
+            nonlocal page, health_summary, acoustic_summary
             page += 1
             if health_summary is not None:
                 batch = {**batch, "health_and_activity_summary": health_summary}
                 health_summary = None
+            if acoustic_summary is not None:
+                batch = {**batch, "acoustic_timeline_summary": acoustic_summary}
+                acoustic_summary = None
             store.db.execute("INSERT INTO daily_review_pages(review_id,page,job_id,evidence) VALUES(?,?,?,?)",
                              (job["id"], page, job_id, canonical(batch)))
 
@@ -150,7 +217,7 @@ def enqueue(store, data, now, manual=False):
                     store.db.execute("UPDATE jobs SET input=? WHERE id=?", (canonical(batch), job_id))
                     ingestion.finish_in_transaction(store, source_job, None)
                 job_id = ingestion.next_page_job_id(job_id)
-        if page == 0 and health_summary is not None:
+        if page == 0 and (health_summary is not None or acoustic_summary is not None):
             append(None, {})
         return job, True
 
@@ -253,10 +320,12 @@ def prompt(store, job):
         now_ts = _time.time()
         synth_rhythm = compute_health_rhythm_digest(store, now_ts)
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
-        if synth_rhythm or synth_recs:
+        synth_acoustics = _acoustic_timeline_summary(store, now_ts)
+        if synth_rhythm or synth_recs or synth_acoustics:
             evidence["final_synthesis_context"] = {
                 "health_rhythm": synth_rhythm,
                 "recent_recordings_30h": synth_recs,
+                **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
             }
     instruction = ("逐页处理本批证据。确认本页需要的写入均已成功，或确实无需写入后，再用 read_daily_evidence "
                    "传 review_id、page=next_page 和 completed_page=当前页码。最后一页用最终回执确认。")

@@ -16,6 +16,7 @@ import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_store import canonical, digest, read_day_start_hour, read_early_transcript_hour, source_clock
+from mac_audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
 
 INTERVALS = (2, 3, 4, 6)
 SETTLE_SECONDS = 600
@@ -331,12 +332,47 @@ def _preload_source_entries(context):
             max_ts = max(span['recorded_at'] for span in spans)
         else:
             min_ts = max_ts = None
-        entries.append((row['id'], row['revision'], spans, pending_ranges, min_ts, max_ts))
+        entries.append((row['id'], row['revision'], spans, pending_ranges, min_ts, max_ts, payload.get('acoustic_tags'), payload.get('acoustic_windows')))
     return entries
+
+
+def acoustic_evidence(context, start, end, source_acoustics=()):
+    """Aggregate structured acoustic tags overlapping `[start, end]` from audio_chunks (speech + silent) or source payloads."""
+    chunk_rows = query_acoustic_chunks(context.db, since_ts=start, until_ts=end, limit=80)
+    if chunk_rows:
+        agg = aggregate_acoustic_tags([c['acoustic'] for c in chunk_rows])
+        if agg:
+            return agg
+    candidates = []
+    for src_tags, src_windows in source_acoustics:
+        if isinstance(src_windows, list) and src_windows:
+            matched_wins = [
+                w for w in src_windows
+                if isinstance(w, dict) and float(w.get('end') or 0.0) >= start and float(w.get('start') or 0.0) <= end
+            ]
+            if matched_wins:
+                for w in matched_wins:
+                    candidates.append({
+                        'engine': (src_tags or {}).get('engine', 'ast_audioset_coreml') if isinstance(src_tags, dict) else 'ast_audioset_coreml',
+                        'duration_sec': max(0.0, float(w.get('end') or 0.0) - float(w.get('start') or 0.0)),
+                        'total_windows': 1,
+                        'speech_ratio': float(w.get('speech_ratio') or 0.0),
+                        'music_ratio': float(w.get('music_ratio') or 0.0),
+                        'bgm_dominant': bool(w.get('bgm_dominant')),
+                        'media_likely': bool(w.get('media_likely')),
+                        'scene_hints': list(w.get('scene_hints') or []),
+                        'tags': list(w.get('tags') or []),
+                    })
+                continue
+        parsed = parse_acoustic_tags_json(src_tags)
+        if parsed:
+            candidates.append(parsed)
+    return aggregate_acoustic_tags(candidates) if candidates else None
 
 
 def evidence_for(context, start, end, source_entries=None, include_summaries=True):
     passages, versions, pending = [], {}, False
+    matched_source_acoustics = []
     if include_summaries:
         summaries = {row['fingerprint']: row['result'] for row in context.db.execute(
             "SELECT fingerprint,result FROM recording_summaries WHERE state='done' AND result IS NOT NULL")}
@@ -345,7 +381,10 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
     else:
         summaries, active = {}, set()
     entries = _preload_source_entries(context) if source_entries is None else source_entries
-    for source_id, revision, all_spans, pending_ranges, min_ts, max_ts in entries:
+    for entry in entries:
+        source_id, revision, all_spans, pending_ranges, min_ts, max_ts = entry[:6]
+        src_acoustic = entry[6] if len(entry) > 6 else None
+        src_acoustic_windows = entry[7] if len(entry) > 7 else None
         if pending_ranges:
             pending |= any(p_start < end and p_end > start for p_start, p_end in pending_ranges)
         if min_ts is None or max_ts < start or min_ts >= end:
@@ -355,6 +394,8 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
         if not spans:
             continue
         versions[source_id] = revision
+        if src_acoustic or src_acoustic_windows:
+            matched_source_acoustics.append((src_acoustic, src_acoustic_windows))
         complete_summaries = []
         if include_summaries:
             # Consume complete transcripts and complete matching summaries, never UI previews.
@@ -370,7 +411,10 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
         passages.append(dict(source_id=source_id, source_revision=revision,
                              summary='\n\n'.join(complete_summaries) or None, spans=spans))
     visits = visit_evidence(context, start, end)
+    acoustics = acoustic_evidence(context, start, end, matched_source_acoustics)
     evidence = dict(passages=passages, visits=visits)
+    if acoustics:
+        evidence['acoustic_tags'] = acoustics
     semantic = canonical([(part['source_id'], [(span['id'], span['recorded_at'], span.get('speaker'), span.get('is_owner'), semantic_text(span['text']))
                                               for span in part['spans']]) for part in passages])
     return evidence, versions, digest(semantic), pending
