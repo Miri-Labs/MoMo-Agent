@@ -15,6 +15,40 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertEqual(segs[1].text, "好的，我觉得声纹绑定很实用。")
     }
 
+    func testMOSSSegmentParserSalvagesUnclosedTrailingSegmentAndSkipsEmptyTags() {
+        // Unclosed trailing segment aborted mid-repetition loop must salvage valid prefix
+        let raw = "[0.20][S01]第一句正常结束。[2.50]\n[2.80][S02]我们先把接口调通，然后但是但是但是但是[12."
+        let segs = MOSSTranscriber.parseSegments(raw, clipDurationSec: 10.0)
+        XCTAssertEqual(segs.count, 2)
+        XCTAssertEqual(segs[0].text, "第一句正常结束。")
+        XCTAssertEqual(segs[1].speakerTag, "S02")
+        XCTAssertEqual(segs[1].startSec, 2.80, accuracy: 0.001)
+        XCTAssertEqual(segs[1].endSec, 10.0, accuracy: 0.001)
+        XCTAssertEqual(segs[1].text, "我们先把接口调通，然后但是")
+
+        // Unclosed empty tag preceding a real segment must not swallow the real segment
+        let withEmpty = "[1.00][S01]\n[2.10][S01][2.30][3.00][S02]这里有真实说话内容。[5.50]"
+        let parsed = MOSSTranscriber.parseSegments(withEmpty, clipDurationSec: 10.0)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[0].speakerTag, "S02")
+        XCTAssertEqual(parsed[0].text, "这里有真实说话内容。")
+    }
+
+    func testMOSSEmptyTagLoopAndPhraseRepetitionDetectors() {
+        let emptyLoop = "[2.91][S01][3.13][3.81][S01][4.03][4.25][S01][4.94][5.10][S01][5.60][6.00][S01][6.40][7.00][S01][7.30]"
+        XCTAssertTrue(MOSSTranscriber.hasEmptyTagLoop(emptyLoop))
+
+        let unclosedEmptyLoop = "[1.0][S01]\n[2.0][S01]\n[3.0][S01]\n[4.0][S01]\n[5.0][S01]\n[6.0][S01]"
+        XCTAssertTrue(MOSSTranscriber.hasEmptyTagLoop(unclosedEmptyLoop))
+
+        let normalSpeech = "[0.15][S01]你好[1.20][1.30][S02][1.50][1.60][S02]在的[2.40]"
+        XCTAssertFalse(MOSSTranscriber.hasEmptyTagLoop(normalSpeech))
+
+        XCTAssertTrue(MOSSTranscriber.hasTrailingPhraseRepetition("前面是正常内容但是但是但是但是"))
+        XCTAssertFalse(MOSSTranscriber.hasTrailingPhraseRepetition("哈哈哈今天真开心嗯嗯嗯"))
+        XCTAssertEqual(MOSSTranscriber.stripTrailingRepetitionLoop("正常前半句，可以可以可以可以"), "正常前半句，可以")
+    }
+
     func testReDimNetBucketSelection() {
         XCTAssertEqual(ReDimNetMelFrontend.selectBucket(forSampleCount: 16_000 * 2), 200)
         XCTAssertEqual(ReDimNetMelFrontend.selectBucket(forSampleCount: 16_000 * 4), 400)

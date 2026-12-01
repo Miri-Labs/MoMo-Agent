@@ -241,12 +241,22 @@ class MmapEmbeddingTable {
 };
 
 API_AVAILABLE(macos(15.0))
-MLModel *LoadCoreMLModel(NSURL *url, NSString *functionName, bool *outAccelerated) {
-    NSArray<NSNumber *> *candidates = @[
-        @(MLComputeUnitsCPUAndNeuralEngine),
-        @(MLComputeUnitsAll),
-        @(MLComputeUnitsCPUOnly)
-    ];
+MLModel *LoadCoreMLModel(NSURL *url, NSString *functionName, int32_t computeMode, bool *outAccelerated) {
+    NSArray<NSNumber *> *candidates;
+    if (computeMode == 2) {
+        candidates = @[ @(MLComputeUnitsCPUOnly) ];
+    } else if (computeMode == 1) {
+        candidates = @[
+            @(MLComputeUnitsCPUAndGPU),
+            @(MLComputeUnitsCPUOnly)
+        ];
+    } else {
+        candidates = @[
+            @(MLComputeUnitsCPUAndNeuralEngine),
+            @(MLComputeUnitsAll),
+            @(MLComputeUnitsCPUOnly)
+        ];
+    }
     NSError *lastErr = nil;
     for (NSNumber *cu in candidates) {
         MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
@@ -473,7 +483,7 @@ struct DecoderKVSlot {
                                                                   options:prefill_options
                                                                     error:&err];
         if (!out) {
-            ResetState();
+            ReleaseState();
             throw std::runtime_error(err ? [[err localizedDescription] UTF8String] : "MOSS prefill failed");
         }
     }
@@ -531,7 +541,7 @@ struct DecoderKVSlot {
                                                                  options:decode_options
                                                                    error:&err];
         if (!out) {
-            ResetState();
+            ReleaseState();
             throw std::runtime_error(err ? [[err localizedDescription] UTF8String] : "MOSS decode failed");
         }
         if (!want_argmax) {
@@ -548,7 +558,7 @@ struct DecoderKVSlot {
             }
         }];
         if (!finite_ok) {
-            ResetState();
+            ReleaseState();
             throw std::runtime_error("Non-finite logits detected in MOSSDecoder CoreML output");
         }
         return best_id;
@@ -558,11 +568,16 @@ struct DecoderKVSlot {
 API_AVAILABLE(macos(15.0))
 static bool LoadDecoderPairParallel(NSURL *decURL, NSString *preFn, NSString *decFn,
                                     MLComputeUnits preferredCU, bool tryAllTiers,
+                                    int32_t computeMode,
                                     MLModel **outPre, MLModel **outDec,
                                     MLComputeUnits *outUsedCU, std::string *outErr) {
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     std::vector<MLComputeUnits> tiers;
-    if (tryAllTiers) {
+    if (computeMode == 2) {
+        tiers = {MLComputeUnitsCPUOnly};
+    } else if (computeMode == 1) {
+        tiers = {MLComputeUnitsCPUAndGPU, MLComputeUnitsCPUOnly};
+    } else if (tryAllTiers) {
         tiers = {
             MLComputeUnitsCPUAndNeuralEngine,
             MLComputeUnitsAll,
@@ -641,6 +656,7 @@ struct MoMoMOSSCoreMLHandle {
 
     NSURL *decoder_url = nil;
     MLComputeUnits decoder_cu = MLComputeUnitsCPUAndNeuralEngine;
+    int32_t compute_mode = 0;
 
     MLModel *encoder_model = nil;
     MLMultiArray *enc_mel = nil;
@@ -663,7 +679,7 @@ struct MoMoMOSSCoreMLHandle {
             MLModel *pm = nil;
             MLModel *dm = nil;
             std::string errMsg;
-            if (!LoadDecoderPairParallel(decoder_url, @"prefill", @"decode", decoder_cu, false, &pm, &dm, nullptr, &errMsg)) {
+            if (!LoadDecoderPairParallel(decoder_url, @"prefill", @"decode", decoder_cu, false, compute_mode, &pm, &dm, nullptr, &errMsg)) {
                 throw std::runtime_error("Lazy-load MOSS long-KV decoder failed: " + errMsg);
             }
             long_slot.InitFromModels(pm, dm, max_kv_len, prefill_len);
@@ -685,7 +701,7 @@ struct MoMoMOSSCoreMLHandle {
     }
 
     API_AVAILABLE(macos(15.0))
-    void RunGenerateOnSlot(
+    bool RunGenerateOnSlot(
         DecoderKVSlot &slot,
         const std::vector<uint16_t> &ctx_fp16,
         int32_t prompt_len,
@@ -695,12 +711,17 @@ struct MoMoMOSSCoreMLHandle {
         int32_t *out_token_ids,
         int32_t *out_generated_count,
         int32_t *out_possibly_truncated,
-        int32_t *out_final_pos) {
+        int32_t *out_final_pos,
+        MoMoMOSSStepCallback step_cb,
+        void *step_user_data) {
         ActivateExclusiveState(slot);
         slot.decode_mask_allowed = -1;
         int32_t pos = 0;
         const int32_t prefill_target = prompt_len - 1;
         while (pos + slot.prefill_len <= prefill_target) {
+            if (step_cb && step_cb(-1, 0, step_user_data) == 2) {
+                return false;
+            }
             slot.RunChunkPrefill(
                 ctx_fp16.data() + static_cast<size_t>(pos) * kHiddenSize,
                 pos,
@@ -712,6 +733,9 @@ struct MoMoMOSSCoreMLHandle {
         }
         const int32_t tail_rem = prefill_target - pos;
         if (tail_rem >= 5 && pos + slot.prefill_len <= slot.kv_len) {
+            if (step_cb && step_cb(-1, 0, step_user_data) == 2) {
+                return false;
+            }
             slot.RunChunkPrefill(
                 ctx_fp16.data() + static_cast<size_t>(pos) * kHiddenSize,
                 pos,
@@ -724,6 +748,9 @@ struct MoMoMOSSCoreMLHandle {
 
         int32_t best_id = eos_token_id;
         while (pos < prompt_len) {
+            if (step_cb && step_cb(-1, 0, step_user_data) == 2) {
+                return false;
+            }
             const bool is_last_prompt = (pos == prompt_len - 1);
             best_id = slot.RunSingleDecode(
                 ctx_fp16.data() + static_cast<size_t>(pos) * kHiddenSize,
@@ -745,6 +772,18 @@ struct MoMoMOSSCoreMLHandle {
                 break;
             }
             out_token_ids[gen_count++] = best_id;
+            if (step_cb) {
+                int32_t action = step_cb(best_id, gen_count, step_user_data);
+                if (action == 2) {
+                    return false;
+                } else if (action == 1) {
+                    truncated = 1;
+                    break;
+                } else if (action == 3) {
+                    truncated = 2;
+                    break;
+                }
+            }
             // Fast repetition-loop guard: abort early if the last 12-token block repeats 3x consecutively
             if (gen_count >= 36) {
                 bool loopFound = false;
@@ -788,6 +827,7 @@ struct MoMoMOSSCoreMLHandle {
         *out_generated_count = gen_count;
         *out_possibly_truncated = truncated;
         if (out_final_pos) *out_final_pos = pos;
+        return true;
     }
 };
 
@@ -801,6 +841,27 @@ MoMoMOSSCoreMLHandle *MoMoMOSSCreate(
     int32_t prefill_len,
     char *error_buf,
     size_t error_buf_size) {
+    return MoMoMOSSCreateWithMode(
+        encoder_mlmodelc_path,
+        decoder_mlmodelc_path,
+        embedding_int8_path,
+        max_kv_len,
+        prefill_len,
+        0,
+        error_buf,
+        error_buf_size
+    );
+}
+
+MoMoMOSSCoreMLHandle *MoMoMOSSCreateWithMode(
+    const char *encoder_mlmodelc_path,
+    const char *decoder_mlmodelc_path,
+    const char *embedding_int8_path,
+    int32_t max_kv_len,
+    int32_t prefill_len,
+    int32_t compute_mode,
+    char *error_buf,
+    size_t error_buf_size) {
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
             try {
@@ -810,6 +871,7 @@ MoMoMOSSCoreMLHandle *MoMoMOSSCreate(
                 auto h = std::make_unique<MoMoMOSSCoreMLHandle>();
                 h->max_kv_len = max_kv_len > 0 ? max_kv_len : 4096;
                 h->prefill_len = prefill_len > 0 ? prefill_len : 128;
+                h->compute_mode = compute_mode;
                 h->embedding = std::make_unique<MmapEmbeddingTable>(embedding_int8_path);
                 if (h->embedding->hidden_size() != kHiddenSize || h->embedding->vocab_size() != kVocabSize) {
                     throw std::runtime_error("Unexpected MOSS embedding.int8.bin dimensions");
@@ -840,7 +902,7 @@ MoMoMOSSCoreMLHandle *MoMoMOSSCreate(
                     @autoreleasepool {
                         try {
                             bool acc = false;
-                            loadedEnc = LoadCoreMLModel(encURL, nil, &acc);
+                            loadedEnc = LoadCoreMLModel(encURL, nil, compute_mode, &acc);
                             encAcc = acc;
                         } catch (const std::exception &e) {
                             *pErrEnc = e.what();
@@ -853,7 +915,7 @@ MoMoMOSSCoreMLHandle *MoMoMOSSCreate(
                         MLModel *dm = nil;
                         MLComputeUnits cu = MLComputeUnitsCPUAndNeuralEngine;
                         std::string err;
-                        if (LoadDecoderPairParallel(decURL, initPreFn, initDecFn, MLComputeUnitsCPUAndNeuralEngine, true, &pm, &dm, &cu, &err)) {
+                        if (LoadDecoderPairParallel(decURL, initPreFn, initDecFn, MLComputeUnitsCPUAndNeuralEngine, true, compute_mode, &pm, &dm, &cu, &err)) {
                             loadedPrefill = pm;
                             loadedDecode = dm;
                             usedDecCU = cu;
@@ -1034,6 +1096,43 @@ int32_t MoMoMOSSGenerate(
     int32_t *out_possibly_truncated,
     char *error_buf,
     size_t error_buf_size) {
+    return MoMoMOSSGenerateEx(
+        handle,
+        token_ids,
+        prompt_len,
+        audio_token_id,
+        audio_embeds,
+        num_audio_tokens,
+        eos_token_id,
+        im_end_token_id,
+        max_new_tokens,
+        out_token_ids,
+        out_generated_count,
+        out_possibly_truncated,
+        nullptr,
+        nullptr,
+        error_buf,
+        error_buf_size
+    );
+}
+
+int32_t MoMoMOSSGenerateEx(
+    MoMoMOSSCoreMLHandle *handle,
+    const int32_t *token_ids,
+    int32_t prompt_len,
+    int32_t audio_token_id,
+    const float *audio_embeds,
+    int32_t num_audio_tokens,
+    int32_t eos_token_id,
+    int32_t im_end_token_id,
+    int32_t max_new_tokens,
+    int32_t *out_token_ids,
+    int32_t *out_generated_count,
+    int32_t *out_possibly_truncated,
+    MoMoMOSSStepCallback step_cb,
+    void *step_user_data,
+    char *error_buf,
+    size_t error_buf_size) {
     if (!handle || !token_ids || prompt_len <= 0 || !out_token_ids || !out_generated_count || !out_possibly_truncated) {
         WriteErr(error_buf, error_buf_size, "Invalid argument to MoMoMOSSGenerate");
         return -1;
@@ -1074,22 +1173,45 @@ int32_t MoMoMOSSGenerate(
                     && (prompt_len <= handle->short_slot.kv_len - 480)
                     && (prompt_len + 160 <= handle->short_slot.kv_len);
                 if (tryShort) {
-                    handle->RunGenerateOnSlot(
-                        handle->short_slot,
-                        ctx_fp16,
-                        prompt_len,
-                        eos_token_id,
-                        im_end_token_id,
-                        max_new_tokens,
-                        out_token_ids,
-                        &gen_count,
-                        &truncated,
-                        &final_pos
-                    );
-                    if (truncated != 0 && final_pos >= handle->short_slot.kv_len && handle->short_slot.kv_len < handle->max_kv_len) {
+                    if (!handle->RunGenerateOnSlot(
+                            handle->short_slot,
+                            ctx_fp16,
+                            prompt_len,
+                            eos_token_id,
+                            im_end_token_id,
+                            max_new_tokens,
+                            out_token_ids,
+                            &gen_count,
+                            &truncated,
+                            &final_pos,
+                            step_cb,
+                            step_user_data)) {
+                        WriteErr(error_buf, error_buf_size, "Cancelled");
+                        return -2;
+                    }
+                    if (truncated == 1 && final_pos >= handle->short_slot.kv_len && handle->short_slot.kv_len < handle->max_kv_len) {
                         // Rare high-density speech overflowed short KV bucket -> rerun transparently on 4096 KV
                         DecoderKVSlot &longSlot = handle->EnsureLongSlotLoaded();
-                        handle->RunGenerateOnSlot(
+                        if (!handle->RunGenerateOnSlot(
+                                longSlot,
+                                ctx_fp16,
+                                prompt_len,
+                                eos_token_id,
+                                im_end_token_id,
+                                max_new_tokens,
+                                out_token_ids,
+                                &gen_count,
+                                &truncated,
+                                &final_pos,
+                                step_cb,
+                                step_user_data)) {
+                            WriteErr(error_buf, error_buf_size, "Cancelled");
+                            return -2;
+                        }
+                    }
+                } else {
+                    DecoderKVSlot &longSlot = handle->EnsureLongSlotLoaded();
+                    if (!handle->RunGenerateOnSlot(
                             longSlot,
                             ctx_fp16,
                             prompt_len,
@@ -1099,23 +1221,12 @@ int32_t MoMoMOSSGenerate(
                             out_token_ids,
                             &gen_count,
                             &truncated,
-                            &final_pos
-                        );
+                            &final_pos,
+                            step_cb,
+                            step_user_data)) {
+                        WriteErr(error_buf, error_buf_size, "Cancelled");
+                        return -2;
                     }
-                } else {
-                    DecoderKVSlot &longSlot = handle->EnsureLongSlotLoaded();
-                    handle->RunGenerateOnSlot(
-                        longSlot,
-                        ctx_fp16,
-                        prompt_len,
-                        eos_token_id,
-                        im_end_token_id,
-                        max_new_tokens,
-                        out_token_ids,
-                        &gen_count,
-                        &truncated,
-                        &final_pos
-                    );
                 }
 
                 *out_generated_count = gen_count;

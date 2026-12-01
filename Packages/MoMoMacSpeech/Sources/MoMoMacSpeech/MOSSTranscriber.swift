@@ -51,6 +51,31 @@ private struct MOSSBundleConfig: Decodable {
 /// stateful Qwen3-0.6B chunked prefill + greedy decode, `[start][Sxx]text[end]` parsing, and
 /// automatic silence-point bisection retry if truncation or repetition occurs.
 public final class MOSSTranscriber: @unchecked Sendable {
+    public enum ComputeMode: Int32, Sendable {
+        case auto = 0
+        case cpuAndGPU = 1
+        case cpuOnly = 2
+    }
+
+    public final class CancellationToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        public init() {}
+
+        public var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        public func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     public static let whisperChunkSamples = 480_000
     public static let audioChunkTokens = 375
     public static let hiddenSize = 1024
@@ -74,7 +99,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         return handle.map { MoMoMOSSShortKvLen($0) } ?? 0
     }
 
-    public init(bundleDirectory: URL) throws {
+    public init(bundleDirectory: URL, computeMode: ComputeMode = .auto) throws {
         self.bundleDir = bundleDirectory
         let cfgURL = bundleDirectory.appendingPathComponent("moss_coreml_config.json")
         let cfgData = try Data(contentsOf: cfgURL)
@@ -106,12 +131,13 @@ public final class MOSSTranscriber: @unchecked Sendable {
         }
 
         var errBuf = [CChar](repeating: 0, count: 1024)
-        let createdHandle = MoMoMOSSCreate(
+        let createdHandle = MoMoMOSSCreateWithMode(
             encPath,
             decPath,
             embPath,
             cfg.maxKvLen,
             cfg.prefillLen,
+            computeMode.rawValue,
             &errBuf,
             errBuf.count
         )
@@ -145,13 +171,15 @@ public final class MOSSTranscriber: @unchecked Sendable {
         samples: [Float],
         hotwords: [String] = [],
         languageHint: String? = nil,
-        allowBisectRetry: Bool = true
+        allowBisectRetry: Bool = true,
+        cancelToken: CancellationToken? = nil
     ) throws -> MOSSTranscriptionResult {
         try transcribeInternal(
             samples: samples,
             hotwords: hotwords,
             languageHint: languageHint,
-            bisectDepth: allowBisectRetry ? 2 : 0
+            bisectDepth: allowBisectRetry ? 2 : 0,
+            cancelToken: cancelToken
         )
     }
 
@@ -159,8 +187,12 @@ public final class MOSSTranscriber: @unchecked Sendable {
         samples: [Float],
         hotwords: [String],
         languageHint: String?,
-        bisectDepth: Int
+        bisectDepth: Int,
+        cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
+        if cancelToken?.isCancelled == true {
+            throw SpeechEngineError.cancelled
+        }
         guard !samples.isEmpty else {
             return MOSSTranscriptionResult(
                 segments: [], rawText: "", durationSec: 0, encodeSec: 0, decodeSec: 0, totalSec: 0,
@@ -178,27 +210,51 @@ public final class MOSSTranscriber: @unchecked Sendable {
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
-                remainingDepth: bisectDepth - 1
+                remainingDepth: bisectDepth - 1,
+                cancelToken: cancelToken
             )
         }
 
-        let first = try transcribeSinglePass(samples: samples, hotwords: hotwords, languageHint: languageHint)
+        let (first, emptyTagLoop) = try transcribeSinglePass(
+            samples: samples,
+            hotwords: hotwords,
+            languageHint: languageHint,
+            cancelToken: cancelToken
+        )
+        if cancelToken?.isCancelled == true {
+            throw SpeechEngineError.cancelled
+        }
+        // Avoid recursive 7x bisection storms when a single <=65s noise/cough chunk produces only empty tags.
+        if emptyTagLoop && first.segments.isEmpty && dur <= 65.0 {
+            return first
+        }
         if bisectDepth > 0 && dur >= 25.0 && (first.possiblyTruncated || detectRepetitionAnomaly(first.rawText, segments: first.segments)) {
+            let nextDepth = emptyTagLoop ? min(bisectDepth - 1, 1) : (bisectDepth - 1)
             return try transcribeBisected(
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
-                remainingDepth: bisectDepth - 1
+                remainingDepth: nextDepth,
+                cancelToken: cancelToken
             )
         }
         return first
     }
 
     /// Lightweight short dictation mode (e.g. iPhone chat voice input <= 120s), returning clean joined text.
-    public func dictate(samples: [Float], hotwords: [String] = []) throws -> (text: String, durationSec: Double, elapsedSec: Double) {
+    public func dictate(
+        samples: [Float],
+        hotwords: [String] = [],
+        cancelToken: CancellationToken? = nil
+    ) throws -> (text: String, durationSec: Double, elapsedSec: Double) {
         let dur = Double(samples.count) / Double(config.sampleRate)
         let maxSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
-        let res = try transcribe(samples: samples, hotwords: hotwords, allowBisectRetry: dur > maxSinglePassSec)
+        let res = try transcribe(
+            samples: samples,
+            hotwords: hotwords,
+            allowBisectRetry: dur > maxSinglePassSec,
+            cancelToken: cancelToken
+        )
         let joined: String
         if !res.segments.isEmpty {
             joined = res.segments.map(\.text).filter { !$0.isEmpty }.joined(separator: " ")
@@ -210,11 +266,24 @@ public final class MOSSTranscriber: @unchecked Sendable {
 
     // MARK: - Core single-pass execution
 
+    private final class StepGuardContext {
+        let tokenizer: BPEQwenTokenizer
+        let cancelToken: CancellationToken?
+        var tokens: [Int32] = []
+
+        init(tokenizer: BPEQwenTokenizer, cancelToken: CancellationToken?) {
+            self.tokenizer = tokenizer
+            self.cancelToken = cancelToken
+            self.tokens.reserveCapacity(256)
+        }
+    }
+
     private func transcribeSinglePass(
         samples: [Float],
         hotwords: [String],
-        languageHint: String?
-    ) throws -> MOSSTranscriptionResult {
+        languageHint: String?,
+        cancelToken: CancellationToken?
+    ) throws -> (result: MOSSTranscriptionResult, emptyTagLoop: Bool) {
         lock.lock()
         defer { lock.unlock() }
         guard let h = handle else {
@@ -233,6 +302,9 @@ public final class MOSSTranscriber: @unchecked Sendable {
 
         var start = 0
         while start < samples.count {
+            if cancelToken?.isCancelled == true {
+                throw SpeechEngineError.cancelled
+            }
             let end = min(samples.count, start + Self.whisperChunkSamples)
             let chunkCount = end - start
             let tokLen = min(Self.audioChunkTokens, (chunkCount - 1) / strideSamples + 1)
@@ -273,27 +345,59 @@ public final class MOSSTranscriber: @unchecked Sendable {
         var genCount: Int32 = 0
         var truncated: Int32 = 0
 
-        let rc = fullIds.withUnsafeBufferPointer { idPtr in
-            allAudioEmbeds.withUnsafeBufferPointer { embPtr in
-                outIds.withUnsafeMutableBufferPointer { outPtr in
-                    MoMoMOSSGenerate(
-                        h,
-                        idPtr.baseAddress!,
-                        Int32(fullIds.count),
-                        config.audioTokenId,
-                        embPtr.baseAddress!,
-                        Int32(totalAudioTokens),
-                        config.eosTokenId,
-                        config.imEndTokenId,
-                        Int32(maxNewTokens),
-                        outPtr.baseAddress!,
-                        &genCount,
-                        &truncated,
-                        &errBuf,
-                        errBuf.count
-                    )
+        let stepCtx = StepGuardContext(tokenizer: tokenizer, cancelToken: cancelToken)
+        let stepCallback: MoMoMOSSStepCallback = { tokenId, count, userData in
+            guard let userData else { return 0 }
+            let ctx = Unmanaged<StepGuardContext>.fromOpaque(userData).takeUnretainedValue()
+            if ctx.cancelToken?.isCancelled == true {
+                return 2
+            }
+            if tokenId < 0 {
+                return 0
+            }
+            ctx.tokens.append(tokenId)
+            if count >= 48 && count % 8 == 0 {
+                let tailSlice = Array(ctx.tokens.suffix(220))
+                let tailText = ctx.tokenizer.decode(tailSlice, skipSpecialTokens: true)
+                if MOSSTranscriber.hasEmptyTagLoop(tailText) {
+                    return 3
+                }
+                if MOSSTranscriber.hasTrailingPhraseRepetition(tailText) {
+                    return 1
                 }
             }
+            return 0
+        }
+
+        let rc = withExtendedLifetime(stepCtx) {
+            let opaqueCtx = Unmanaged.passUnretained(stepCtx).toOpaque()
+            return fullIds.withUnsafeBufferPointer { idPtr in
+                allAudioEmbeds.withUnsafeBufferPointer { embPtr in
+                    outIds.withUnsafeMutableBufferPointer { outPtr in
+                        MoMoMOSSGenerateEx(
+                            h,
+                            idPtr.baseAddress!,
+                            Int32(fullIds.count),
+                            config.audioTokenId,
+                            embPtr.baseAddress!,
+                            Int32(totalAudioTokens),
+                            config.eosTokenId,
+                            config.imEndTokenId,
+                            Int32(maxNewTokens),
+                            outPtr.baseAddress!,
+                            &genCount,
+                            &truncated,
+                            stepCallback,
+                            opaqueCtx,
+                            &errBuf,
+                            errBuf.count
+                        )
+                    }
+                }
+            }
+        }
+        if rc == -2 {
+            throw SpeechEngineError.cancelled
         }
         if rc != 0 {
             let msg = errBuf.withUnsafeBufferPointer { ptr in
@@ -306,8 +410,9 @@ public final class MOSSTranscriber: @unchecked Sendable {
         let actualIds = Array(outIds.prefix(Int(genCount)))
         let rawText = tokenizer.decode(actualIds, skipSpecialTokens: true).trimmingCharacters(in: .whitespacesAndNewlines)
         let segments = Self.parseSegments(rawText, clipDurationSec: duration)
+        let emptyTagLoop = (truncated == 2) || Self.hasEmptyTagLoop(rawText)
 
-        return MOSSTranscriptionResult(
+        let res = MOSSTranscriptionResult(
             segments: segments,
             rawText: rawText,
             durationSec: duration,
@@ -319,21 +424,38 @@ public final class MOSSTranscriber: @unchecked Sendable {
             retriedWithBisection: false,
             acceleratorMask: MoMoMOSSAcceleratorMask(h)
         )
+        return (res, emptyTagLoop)
     }
 
     private func transcribeBisected(
         samples: [Float],
         hotwords: [String],
         languageHint: String?,
-        remainingDepth: Int
+        remainingDepth: Int,
+        cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
+        if cancelToken?.isCancelled == true {
+            throw SpeechEngineError.cancelled
+        }
         let splitIdx = findQuietSplitIndex(samples)
         let leftSamples = Array(samples[0..<splitIdx])
         let rightSamples = Array(samples[splitIdx..<samples.count])
         let offsetSec = Double(splitIdx) / Double(config.sampleRate)
 
-        let left = try transcribeInternal(samples: leftSamples, hotwords: hotwords, languageHint: languageHint, bisectDepth: remainingDepth)
-        let right = try transcribeInternal(samples: rightSamples, hotwords: hotwords, languageHint: languageHint, bisectDepth: remainingDepth)
+        let left = try transcribeInternal(
+            samples: leftSamples,
+            hotwords: hotwords,
+            languageHint: languageHint,
+            bisectDepth: remainingDepth,
+            cancelToken: cancelToken
+        )
+        let right = try transcribeInternal(
+            samples: rightSamples,
+            hotwords: hotwords,
+            languageHint: languageHint,
+            bisectDepth: remainingDepth,
+            cancelToken: cancelToken
+        )
 
         // Offset right speaker tags so downstream ReDimNet2+ clustering merges across the split cleanly
         var mergedSegs = left.segments
@@ -435,36 +557,166 @@ public final class MOSSTranscriber: @unchecked Sendable {
         return output
     }
 
+    private static let openingTagRegex = try! NSRegularExpression(pattern: #"\[(\d+(?:\.\d+)?)\]\[(S\d+)\]"#)
+    private static let trailingTimestampRegex = try! NSRegularExpression(pattern: #"\[(\d+(?:\.\d+)?)\]\s*$"#)
+    private static let speakerTagRegex = try! NSRegularExpression(pattern: #"\[S\d+\]"#)
+    private static let allTagsRegex = try! NSRegularExpression(pattern: #"\[\d+(?:\.\d+)?\]|\[S\d+\]"#)
+    private static let danglingPartialTagRegex = try! NSRegularExpression(pattern: #"\[(?:S?\d*(?:\.\d*)?)?\s*$"#)
+
     /// Parses MOSS output lines `[0.20][S01]你好世界[2.45]` into structured segments.
+    /// Also salvages a valid unclosed trailing segment `[start][Sxx]text...` when decoding stopped
+    /// mid-utterance (e.g. token limit or repetition guard abort), stripping any trailing loop suffix.
     public static func parseSegments(_ rawText: String, clipDurationSec: Double) -> [MOSSSegment] {
-        let pattern = #"\[(\d+(?:\.\d+)?)\]\[(S\d+)\](.*?)\[(\d+(?:\.\d+)?)\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
-            return []
-        }
         let nsText = rawText as NSString
-        let matches = regex.matches(in: rawText, range: NSRange(location: 0, length: nsText.length))
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let openings = openingTagRegex.matches(in: rawText, range: fullRange)
+        guard !openings.isEmpty else { return [] }
+
         var out: [MOSSSegment] = []
-        out.reserveCapacity(matches.count)
-        for m in matches {
-            guard m.numberOfRanges == 5 else { continue }
+        out.reserveCapacity(openings.count)
+
+        for idx in 0..<openings.count {
+            let m = openings[idx]
+            guard m.numberOfRanges == 3 else { continue }
             let sStr = nsText.substring(with: m.range(at: 1))
             let spk = nsText.substring(with: m.range(at: 2))
-            let body = nsText.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let eStr = nsText.substring(with: m.range(at: 4))
-            guard let sVal = Double(sStr), let eVal = Double(eStr), !body.isEmpty else { continue }
+            guard let sVal = Double(sStr) else { continue }
+
+            let bodyStart = m.range.location + m.range.length
+            let bodyEnd = (idx + 1 < openings.count) ? openings[idx + 1].range.location : nsText.length
+            guard bodyEnd > bodyStart else { continue }
+            let slice = nsText.substring(with: NSRange(location: bodyStart, length: bodyEnd - bodyStart))
+            let nsSlice = slice as NSString
+            let sliceRange = NSRange(location: 0, length: nsSlice.length)
+
+            let eVal: Double
+            var body: String
+            if let endMatch = trailingTimestampRegex.firstMatch(in: slice, range: sliceRange),
+               endMatch.numberOfRanges == 2,
+               let parsedEnd = Double(nsSlice.substring(with: endMatch.range(at: 1))) {
+                eVal = parsedEnd
+                body = nsSlice.substring(to: endMatch.range.location)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                // Unclosed segment (usually trailing segment after repetition/KV abort)
+                var cleaned = danglingPartialTagRegex.stringByReplacingMatches(
+                    in: slice,
+                    range: sliceRange,
+                    withTemplate: ""
+                )
+                cleaned = stripTrailingRepetitionLoop(cleaned)
+                body = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                if idx + 1 < openings.count,
+                   let nextStart = Double(nsText.substring(with: openings[idx + 1].range(at: 1))) {
+                    eVal = max(sVal + 0.05, nextStart)
+                } else {
+                    eVal = max(sVal + 0.05, clipDurationSec)
+                }
+            }
+
+            // Ignore slices that only contain stray timestamp/speaker tags with no spoken text
+            let plainBody = stripTags(body)
+            guard !plainBody.isEmpty else { continue }
             let clampedStart = max(0.0, min(clipDurationSec, sVal))
             let clampedEnd = max(clampedStart + 0.05, min(clipDurationSec, eVal))
-            out.append(MOSSSegment(startSec: clampedStart, endSec: clampedEnd, speakerTag: spk, text: body))
+            out.append(MOSSSegment(startSec: clampedStart, endSec: clampedEnd, speakerTag: spk, text: plainBody))
         }
         return out
     }
 
     public static func stripTags(_ raw: String) -> String {
-        let pattern = #"\[\d+(?:\.\d+)?\]|\[S\d+\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
         let range = NSRange(location: 0, length: (raw as NSString).length)
-        return regex.stringByReplacingMatches(in: raw, range: range, withTemplate: "")
+        return allTagsRegex.stringByReplacingMatches(in: raw, range: range, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Detects incrementing-timestamp empty-tag hallucination loops such as:
+    /// `[2.91][S01][3.13][3.81][S01][4.03]...` or `[2.91][S01]\n[3.81][S01]...`
+    public static func hasEmptyTagLoop(_ text: String, threshold: Int = 6) -> Bool {
+        let ns = text as NSString
+        let matches = speakerTagRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard matches.count >= threshold else { return false }
+        var consecutiveEmpty = 0
+        for i in 0..<matches.count {
+            let start = matches[i].range.location + matches[i].range.length
+            let end = (i + 1 < matches.count) ? matches[i + 1].range.location : ns.length
+            if end < start { continue }
+            let between = ns.substring(with: NSRange(location: start, length: end - start))
+            let stripped = stripTags(between)
+            if stripped.isEmpty {
+                consecutiveEmpty += 1
+                if consecutiveEmpty >= threshold {
+                    return true
+                }
+            } else {
+                consecutiveEmpty = 0
+            }
+        }
+        return false
+    }
+
+    /// Detects phrase/character repetition loops at the tail of streaming text (even across BPE boundaries).
+    public static func hasTrailingPhraseRepetition(_ text: String) -> Bool {
+        let plain = stripTags(text)
+        let chars = Array(plain)
+        let n = chars.count
+        guard n >= 12 else { return false }
+        let maxPeriod = min(32, n / 4)
+        for period in 1...maxPeriod {
+            let minRepeats = period == 1 ? 8 : 4
+            let span = period * minRepeats
+            guard n >= span else { continue }
+            let base = n - span
+            var match = true
+            for k in 0..<(span - period) {
+                if chars[base + k] != chars[base + k + period] {
+                    match = false
+                    break
+                }
+            }
+            if match {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Collapses a hallucinated repeating suffix from an unclosed segment while preserving the valid prefix.
+    public static func stripTrailingRepetitionLoop(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var chars = Array(trimmed)
+        let n = chars.count
+        guard n >= 8 else { return trimmed }
+
+        let maxPeriod = min(40, n / 3)
+        for period in 1...maxPeriod {
+            let minRepeats = period == 1 ? 6 : 4
+            guard n >= period * minRepeats else { continue }
+            var repeats = 1
+            while n >= period * (repeats + 1) {
+                let leftStart = n - period * (repeats + 1)
+                let rightStart = n - period * repeats
+                var same = true
+                for k in 0..<period {
+                    if chars[leftStart + k] != chars[rightStart + k] {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    repeats += 1
+                } else {
+                    break
+                }
+            }
+            if repeats >= minRepeats {
+                // Keep a single copy of the unit and discard the hallucinated repeats
+                let keepCount = n - period * (repeats - 1)
+                chars = Array(chars.prefix(keepCount))
+                return String(chars).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return trimmed
     }
 
     private func detectRepetitionAnomaly(_ rawText: String, segments: [MOSSSegment]) -> Bool {
@@ -480,7 +732,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
                 }
             }
         }
-        if rawText.count >= 240 && segments.isEmpty {
+        if rawText.count >= 240 && segments.isEmpty && !Self.hasEmptyTagLoop(rawText) {
             return true
         }
         return false

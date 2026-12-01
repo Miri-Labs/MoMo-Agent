@@ -893,22 +893,39 @@ class MacAudioPipeline:
             f"SELECT chunk_id, sha256, vad_status, transcription_status, speech_seconds, error, relative_path, byte_size, source_id FROM audio_chunks WHERE chunk_id IN ({placeholders})",
             tuple(clean),
         ).fetchall()
-        found = {
-            r["chunk_id"]: {
+        found: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            tx_status = r["transcription_status"]
+            # If Mac lost the audio file for a failed/pending chunk (never pruned while unsettled),
+            # report uploaded=False so iPhone can automatically re-upload its intact copy to heal it.
+            if tx_status in ("failed", "pending"):
+                fpath = self.store.directory / r["relative_path"]
+                if not fpath.is_file():
+                    found[r["chunk_id"]] = {
+                        "uploaded": False,
+                        "sha256": r["sha256"],
+                        "vad_status": r["vad_status"],
+                        "transcription_status": tx_status,
+                        "speech_seconds": round(float(r["speech_seconds"] or 0.0), 2),
+                        "error": r["error"] or "Missing audio file",
+                    }
+                    continue
+            found[r["chunk_id"]] = {
                 "uploaded": True,
                 "sha256": r["sha256"],
                 "vad_status": r["vad_status"],
-                "transcription_status": r["transcription_status"],
+                "transcription_status": tx_status,
                 "speech_seconds": round(float(r["speech_seconds"] or 0.0), 2),
                 "error": r["error"],
             }
-            for r in rows
-        }
         if verify_files:
             for row in rows:
+                entry = found.get(row["chunk_id"])
+                if not entry or not entry.get("uploaded"):
+                    continue
                 path = self.store.directory / row["relative_path"]
                 if self._file_matches_receipt(path, row["byte_size"], row["sha256"]):
-                    found[row["chunk_id"]]["verified_source_id"] = row["source_id"]
+                    entry["verified_source_id"] = row["source_id"]
         response = {"statuses": {cid: found.get(cid, {"uploaded": False}) for cid in clean}}
         if verify_files:
             response["files_verified"] = True
@@ -955,25 +972,74 @@ class MacAudioPipeline:
             "voiceprint_count": int(self.db.execute("SELECT COUNT(*) FROM voice_profiles").fetchone()[0]),
         }
 
-    def request_retranscribe(self, source_id: str) -> dict[str, Any]:
+    def request_retranscribe(self, source_id: str, *, only_failed: bool = False) -> dict[str, Any]:
         clean = str(source_id or "").strip().lower()
+        now = time.time()
         with self.store.write():
-            updated = self.db.execute(
-                """
-                UPDATE audio_chunks
-                SET vad_status='pending', transcription_status='pending', retry_at=0, window_id=NULL, error=NULL, updated_at=?
-                WHERE source_id=?
-                """,
-                (time.time(), clean),
-            ).rowcount
-            self.db.execute("DELETE FROM session_speaker_clusters WHERE source_id=? AND locked_by_user=0", (clean,))
+            if only_failed:
+                # Surgical retry: only requeue failed/error chunks individually without re-transcribing healthy chunks.
+                updated = self.db.execute(
+                    """
+                    UPDATE audio_chunks
+                    SET vad_status=CASE WHEN vad_status='error' THEN 'pending' ELSE vad_status END,
+                        transcription_status='pending',
+                        retry_at=0,
+                        window_id=NULL,
+                        error='[isolate] Manual retry',
+                        updated_at=?
+                    WHERE source_id=? AND (transcription_status='failed' OR vad_status='error')
+                    """,
+                    (now, clean),
+                ).rowcount
+            else:
+                updated = self.db.execute(
+                    """
+                    UPDATE audio_chunks
+                    SET vad_status='pending', transcription_status='pending', retry_at=0, window_id=NULL, error=NULL, updated_at=?
+                    WHERE source_id=?
+                    """,
+                    (now, clean),
+                ).rowcount
+                self.db.execute("DELETE FROM session_speaker_clusters WHERE source_id=? AND locked_by_user=0", (clean,))
             if updated:
                 self.store.advance()
-        return {"requeued_chunks": updated, "source_id": clean}
+        return {"requeued_chunks": updated, "source_id": clean, "only_failed": bool(only_failed)}
 
     # ------------------------------------------------------------------
     # Single-Pass VAD + Window Assembly + MOSS CoreML + ReDimNet2+ CoreML
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
+        raw = b""
+        try:
+            raw = exc.read(4096) or b""
+        except Exception:
+            raw = b""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        detail = ""
+        if raw:
+            text = raw.decode("utf-8", errors="replace").strip()
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    err = parsed.get("error")
+                    if isinstance(err, dict):
+                        detail = str(err.get("message") or err.get("code") or "").strip()
+                    elif err:
+                        detail = str(err).strip()
+            except Exception:
+                detail = text
+        return detail or str(exc)
+
+    @staticmethod
+    def _needs_single_chunk_isolation(row: sqlite3.Row) -> bool:
+        err = str(row["error"] or "")
+        return "[isolate]" in err or err.startswith("[retry ")
 
     def _defer_vad(self, chunk_id):
         with self.store.write():
@@ -1007,9 +1073,9 @@ class MacAudioPipeline:
             try:
                 vad_res = speech_bridge.vad(str(fpath), threshold=float(settings.get("vad_threshold", 0.45)))
             except urllib.error.HTTPError as exc:
-                exc.close()
+                detail = self._read_http_error_detail(exc)
                 if 400 <= int(exc.code) < 500:
-                    err_msg = f"VAD HTTP {exc.code}: {exc}"[:400]
+                    err_msg = f"VAD HTTP {exc.code}: {detail}"[:400]
                     logging.warning("MacSpeech VAD permanent error for %s: %s", row["chunk_id"], err_msg)
                     with self.store.write():
                         self.db.execute(
@@ -1017,7 +1083,7 @@ class MacAudioPipeline:
                             (err_msg, time.time(), row["chunk_id"]),
                         )
                     continue
-                logging.warning("MacSpeech VAD transient HTTP %s for %s: %s", exc.code, row["chunk_id"], exc)
+                logging.warning("MacSpeech VAD transient HTTP %s for %s: %s", exc.code, row["chunk_id"], detail)
                 self._defer_vad(row["chunk_id"])
                 continue
             except Exception as exc:
@@ -1080,6 +1146,10 @@ class MacAudioPipeline:
             acc_dur = 0.0
             for r in rows:
                 if group:
+                    # Isolate previously failed/retried chunks into single-chunk windows so one corrupt
+                    # chunk never fails healthy neighbors and heavy 180s retries downshift to fast 60s short-KV.
+                    if self._needs_single_chunk_isolation(group[0]) or self._needs_single_chunk_isolation(r):
+                        break
                     prev = group[-1]
                     gap = float(r["recorded_at"]) - (float(prev["recorded_at"]) + float(prev["duration_sec"]))
                     if gap > 20.0 or (acc_dur + float(r["duration_sec"]) > max_win_sec):
@@ -1102,7 +1172,8 @@ class MacAudioPipeline:
             ).fetchone()
             followed_by_silence = next_chunk is not None and next_chunk["vad_status"] == "silent"
             is_full = acc_dur >= max_win_sec * 0.85
-            is_settled = flush_immediately or followed_by_silence or is_full or (now - last_updated >= flush_age_sec) or len(group) < len(rows)
+            is_isolated = self._needs_single_chunk_isolation(group[0])
+            is_settled = flush_immediately or is_isolated or followed_by_silence or is_full or (now - last_updated >= flush_age_sec) or len(group) < len(rows)
             if is_settled:
                 chosen_source = sid
                 chosen_chunks = group
@@ -1158,7 +1229,7 @@ class MacAudioPipeline:
         hotwords = self.voiceprints.build_hotwords(settings.get("custom_hotwords") or [])
         t0 = time.perf_counter()
 
-        def _mark_window_failure(exc: Exception, *, retryable: bool) -> dict[str, Any]:
+        def _mark_window_failure(detail: str, *, retryable: bool, http_status: int | None = None) -> dict[str, Any]:
             prev_err = str(chunks[0]["error"] or "")
             attempts = 1
             if prev_err.startswith("[retry ") and "]" in prev_err:
@@ -1166,11 +1237,28 @@ class MacAudioPipeline:
                     attempts = int(prev_err[7:prev_err.index("]")]) + 1
                 except ValueError:
                     attempts = 1
-            next_status = "pending" if retryable else "failed"
-            delay = min(900, 5 * 2 ** min(attempts - 1, 8))
-            retry_at = time.time() + delay if retryable else 0
-            detail = f"Speech engine returned HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else str(exc)
-            err_msg = (f"[retry {attempts}] {detail}" if retryable else detail)[:400]
+            # When a multi-chunk window fails (even on HTTP 422 decode error), split into single-chunk
+            # retries so one corrupt chunk never poisons healthy neighbors and heavy 180s windows
+            # automatically downshift to fast 60s short-KV windows.
+            split_multi = len(chunks) > 1
+            effective_retryable = retryable or split_multi
+            next_status = "pending" if effective_retryable else "failed"
+            if split_multi and not retryable:
+                retry_at = 0.0
+                err_msg = f"[isolate] {detail}"[:400]
+            elif effective_retryable:
+                delay = min(900, 5 * 2 ** min(attempts - 1, 8))
+                retry_at = time.time() + delay
+                prefix = f"[retry {attempts}][isolate]" if split_multi else f"[retry {attempts}]"
+                err_msg = f"{prefix} {detail}"[:400]
+            else:
+                retry_at = 0.0
+                err_msg = detail[:400]
+            logging.warning(
+                "MacSpeech window %s (%d chunk(s)) failed (status=%s, http=%s, next=%s): %s",
+                window_id[:8], len(chunks), "split" if split_multi else ("retry" if effective_retryable else "permanent"),
+                http_status, next_status, err_msg,
+            )
             with self.store.write():
                 self.db.execute(
                     "UPDATE transcription_windows SET status='failed', error=?, finished_at=? WHERE window_id=?",
@@ -1191,34 +1279,35 @@ class MacAudioPipeline:
                 extract_speaker_embeddings=True,
             )
         except urllib.error.HTTPError as exc:
-            exc.close()
-            return _mark_window_failure(exc, retryable=(int(exc.code) >= 500))
+            code = int(exc.code)
+            detail = self._read_http_error_detail(exc)
+            return _mark_window_failure(f"Speech engine HTTP {code}: {detail}", retryable=(code >= 500), http_status=code)
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
-            return _mark_window_failure(exc, retryable=True)
+            return _mark_window_failure(str(exc), retryable=True)
         except Exception as exc:
-            return _mark_window_failure(exc, retryable=False)
+            return _mark_window_failure(str(exc), retryable=False)
 
         elapsed = time.perf_counter() - t0
         segments = resp.get("segments") or []
         speaker_embeddings = resp.get("speaker_embeddings") or []
 
-        # Map each concatenated window offset back to exact wall-clock timestamps per chunk
-        chunk_offsets: list[tuple[float, float, float]] = []
+        # Map each concatenated window offset back to exact wall-clock timestamps & owning chunk_id
+        chunk_offsets: list[tuple[float, float, float, str]] = []
         cursor = 0.0
         for r in chunks:
             d = float(r["duration_sec"])
-            chunk_offsets.append((cursor, cursor + d, float(r["recorded_at"])))
+            chunk_offsets.append((cursor, cursor + d, float(r["recorded_at"]), str(r["chunk_id"])))
             cursor += d
 
-        def _window_sec_to_wall(sec: float) -> float:
+        def _window_sec_to_wall_and_chunk(sec: float) -> tuple[float, str]:
             clamped = max(0.0, min(cursor, sec))
-            for idx, (c_start, c_end, wall_start) in enumerate(chunk_offsets):
+            for idx, (c_start, c_end, wall_start, cid) in enumerate(chunk_offsets):
                 is_last = idx == len(chunk_offsets) - 1
                 if clamped < c_end or is_last:
                     chunk_dur = max(0.0, c_end - c_start)
                     offset_in_chunk = min(max(0.0, clamped - c_start), max(0.0, chunk_dur - 0.005))
-                    return wall_start + offset_in_chunk
-            return start_at + clamped
+                    return wall_start + offset_in_chunk, cid
+            return start_at + clamped, str(chunks[-1]["chunk_id"])
 
         # Resolve speakers via VoiceprintStore (enrolled profiles + session continuity)
         # Ensure every speaker tag present in segments has an entry even if clip < 1.2s
@@ -1252,11 +1341,13 @@ class MacAudioPipeline:
                 "profile_id": None,
             }
             span_id = str(uuid.uuid4())
-            s_wall = _window_sec_to_wall(float(seg.get("start_sec") or 0.0))
-            e_wall = max(s_wall + 0.1, _window_sec_to_wall(float(seg.get("end_sec") or 0.0)))
+            s_wall, owner_chunk_id = _window_sec_to_wall_and_chunk(float(seg.get("start_sec") or 0.0))
+            e_wall_raw, _ = _window_sec_to_wall_and_chunk(float(seg.get("end_sec") or 0.0))
+            e_wall = max(s_wall + 0.1, e_wall_raw)
             label = spk_info["label"]
             span_obj: dict[str, Any] = {
                 "id": span_id,
+                "chunk_id": owner_chunk_id,
                 "recorded_at": round(s_wall, 3),
                 "end_at": round(e_wall, 3),
                 "text": f"[{label}] {text_body}",
@@ -1291,7 +1382,7 @@ class MacAudioPipeline:
             )
         except Exception as exc:
             logging.error("Failed committing transcribed window %s for %s: %s", window_id, source_id, exc)
-            return _mark_window_failure(exc, retryable=True)
+            return _mark_window_failure(str(exc), retryable=True)
 
         if on_source_committed and new_spans:
             try:
@@ -1387,11 +1478,18 @@ class MacAudioPipeline:
                 "end_at": window_end,
             }
 
-        # Replace any previously generated spans within [window_start - 0.1, window_end + 0.1] (idempotent re-transcribe)
-        kept_spans = [
-            sp for sp in existing_spans
-            if not (window_start - 0.05 <= float(sp.get("recorded_at") or 0.0) <= window_end + 0.05)
-        ]
+        # Replace previously generated spans owned by this window's chunks without wiping adjacent
+        # boundary spans (previous chunk's 59.995s or next chunk's 0.000s).
+        chunk_id_set = set(chunk_ids)
+
+        def _belongs_to_this_window(sp: dict[str, Any]) -> bool:
+            sp_chunk = sp.get("chunk_id")
+            if sp_chunk:
+                return sp_chunk in chunk_id_set
+            rec_at = float(sp.get("recorded_at") or 0.0)
+            return (window_start - 0.001) <= rec_at < (window_end - 0.001)
+
+        kept_spans = [sp for sp in existing_spans if not _belongs_to_this_window(sp)]
         merged_spans = sorted(kept_spans + new_spans, key=lambda s: float(s.get("recorded_at") or 0.0))
 
         # Recompute pending ranges from remaining non-done chunks in this source
@@ -1433,8 +1531,9 @@ class MacAudioPipeline:
         sync_res = self.store.sync_source(payload)
 
         now = time.time()
+        vp = self.voiceprints
         with self.store.write():
-            self.voiceprints.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
+            vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
             self.db.execute(
                 """
                 UPDATE transcription_windows

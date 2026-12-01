@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import sys
 import tempfile
@@ -379,6 +380,208 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         self.assertTrue(all(r["accepted"] and r["deduplicated"] for r in replay["results"]))
         listed = self.pipeline.list_source_audio_chunks(f"{lib_id}/{sess_id}")
         self.assertEqual([c["chunk_id"] for c in listed], [c1, c3])
+
+    def test_poison_chunk_isolation_http_error_detail_and_only_failed_retry(self):
+        """A 3-chunk window hitting HTTP 422 on one corrupt chunk must isolate into single-chunk retries
+        so healthy neighbors succeed, preserve the real JSON error detail, and support surgical only_failed retry."""
+        import io
+        import urllib.error
+
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        source_id = f"{lib_id}/{sess_id}"
+        c1, c2, c3 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        for idx, cid in enumerate((c1, c2, c3)):
+            wav = _fake_wav(f"ISO_{idx}_".encode())
+            self.pipeline.ingest_audio_chunk(
+                meta={
+                    "chunk_id": cid,
+                    "library_id": lib_id,
+                    "session_id": sess_id,
+                    "device_id": dev_id,
+                    "chunk_seq": idx,
+                    "recorded_at": 1_760_000_000.0 + idx * 60.0,
+                    "duration_sec": 60.0,
+                    "codec": "wav",
+                    "sha256": hashlib.sha256(wav).hexdigest(),
+                },
+                audio_bytes=wav,
+            )
+
+        bad_path = str(
+            self.store.directory
+            / self.store.db.execute("SELECT relative_path FROM audio_chunks WHERE chunk_id=?", (c2,)).fetchone()["relative_path"]
+        )
+        transcribe_calls: list[list[str]] = []
+
+        class FakeBridge:
+            def vad(self, audio_path, threshold=0.45):
+                return {"has_speech": True, "speech_seconds": 10.0, "intervals": [[0.0, 10.0]], "duration_sec": 60.0}
+
+            def transcribe_window(self, audio_paths, **_kwargs):
+                transcribe_calls.append(list(audio_paths))
+                if bad_path in audio_paths:
+                    body = json.dumps({"error": "Audio decode failed: corrupt m4a frame"}).encode()
+                    raise urllib.error.HTTPError(
+                        "http://127.0.0.1:8779/internal/v1/transcribe-window",
+                        422,
+                        "Unprocessable Entity",
+                        {},
+                        io.BytesIO(body),
+                    )
+                return {
+                    "segments": [{"start_sec": 1.0, "end_sec": 4.0, "speaker_tag": "S01", "text": "正常语音"}],
+                    "speaker_embeddings": [],
+                    "raw_text": "[1.0][S01]正常语音[4.0]",
+                    "duration_sec": 60.0 * len(audio_paths),
+                }
+
+        bridge = FakeBridge()
+        # Pass 1: 3-chunk window fails on c2 -> splits into [isolate] single-chunk retries
+        r1 = self.pipeline.process_next_batch(bridge, flush_immediately=True)
+        self.assertEqual(r1["status"], "pending")
+        self.assertIn("corrupt m4a frame", r1["error"])
+        self.assertEqual(len(transcribe_calls[-1]), 3)
+
+        # Passes 2, 3, 4: each chunk runs alone -> c1 succeeds, c2 fails alone, c3 succeeds!
+        for _ in range(3):
+            self.pipeline.process_next_batch(bridge, flush_immediately=True)
+        self.assertEqual([len(c) for c in transcribe_calls], [3, 1, 1, 1])
+
+        statuses = {
+            r["chunk_id"]: (r["transcription_status"], r["error"])
+            for r in self.store.db.execute("SELECT chunk_id, transcription_status, error FROM audio_chunks").fetchall()
+        }
+        self.assertEqual(statuses[c1][0], "done")
+        self.assertEqual(statuses[c2][0], "failed")
+        self.assertIn("corrupt m4a frame", statuses[c2][1])
+        self.assertEqual(statuses[c3][0], "done")
+
+        # Surgical only_failed retry must ONLY requeue c2 without touching done c1/c3
+        requeued = self.pipeline.request_retranscribe(source_id, only_failed=True)
+        self.assertEqual(requeued["requeued_chunks"], 1)
+        statuses_after = {
+            r["chunk_id"]: r["transcription_status"]
+            for r in self.store.db.execute("SELECT chunk_id, transcription_status FROM audio_chunks").fetchall()
+        }
+        self.assertEqual(statuses_after, {c1: "done", c2: "pending", c3: "done"})
+
+    def test_boundary_span_preservation_on_out_of_order_retry_commit(self):
+        """Retrying chunk 1 [t0, t0+60] must NOT delete chunk 2's span starting at exact boundary t0+60.000."""
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        source_id = f"{lib_id}/{sess_id}"
+        c1, c2 = str(uuid.uuid4()), str(uuid.uuid4())
+        t0 = 1_760_100_000.0
+        for idx, cid in enumerate((c1, c2)):
+            wav = _fake_wav(f"BND_{idx}_".encode())
+            self.pipeline.ingest_audio_chunk(
+                meta={
+                    "chunk_id": cid, "library_id": lib_id, "session_id": sess_id, "device_id": dev_id,
+                    "chunk_seq": idx, "recorded_at": t0 + idx * 60.0, "duration_sec": 60.0,
+                    "codec": "wav", "sha256": hashlib.sha256(wav).hexdigest(),
+                },
+                audio_bytes=wav,
+            )
+
+        # Chunk 2 commits FIRST with a span at exact recorded_at = t0 + 60.000 (no chunk_id to also test legacy spans!)
+        self.pipeline._commit_window_to_source(
+            source_id=source_id, library_id=lib_id, session_id=sess_id, device_id=dev_id,
+            window_id="w2", window_start=t0 + 60.0, window_end=t0 + 120.0,
+            new_spans=[{"id": str(uuid.uuid4()), "recorded_at": t0 + 60.0, "end_at": t0 + 69.0, "text": "[说话人 1] 边界零点句子", "speaker": "说话人 1", "is_owner": False}],
+            resolved_speakers={}, tag_span_ids={}, chunk_ids=[c2], raw_text="", duration_sec=60.0, elapsed_sec=1.0,
+        )
+        # Chunk 1 commits SECOND [t0, t0 + 60.0] with a span near 59.995s
+        self.pipeline._commit_window_to_source(
+            source_id=source_id, library_id=lib_id, session_id=sess_id, device_id=dev_id,
+            window_id="w1", window_start=t0, window_end=t0 + 60.0,
+            new_spans=[{"id": str(uuid.uuid4()), "chunk_id": c1, "recorded_at": t0 + 59.995, "end_at": t0 + 60.095, "text": "[说话人 1] 前一段末尾", "speaker": "说话人 1", "is_owner": False}],
+            resolved_speakers={}, tag_span_ids={}, chunk_ids=[c1], raw_text="", duration_sec=60.0, elapsed_sec=1.0,
+        )
+
+        payload = json.loads(self.store.db.execute("SELECT payload FROM sources WHERE id=?", (source_id,)).fetchone()["payload"])
+        texts = [sp["text"] for sp in payload["spans"]]
+        self.assertIn("[说话人 1] 边界零点句子", texts, "Boundary span at t0+60.000 must NOT be wiped by previous window commit!")
+        self.assertIn("[说话人 1] 前一段末尾", texts)
+
+    def test_batch_chunk_status_reports_missing_failed_file_as_not_uploaded(self):
+        """If Mac lost the audio file of a failed chunk, batch_chunk_status must report uploaded=False
+        so iPhone automatically re-uploads its local copy and repairs it."""
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        cid = str(uuid.uuid4())
+        wav = _fake_wav(b"MISSING_HEAL_")
+        self.pipeline.ingest_audio_chunk(
+            meta={
+                "chunk_id": cid, "library_id": lib_id, "session_id": sess_id, "device_id": dev_id,
+                "chunk_seq": 0, "recorded_at": 1_760_200_000.0, "duration_sec": 60.0,
+                "codec": "wav", "sha256": hashlib.sha256(wav).hexdigest(),
+            },
+            audio_bytes=wav,
+        )
+        rel = self.store.db.execute("SELECT relative_path FROM audio_chunks WHERE chunk_id=?", (cid,)).fetchone()["relative_path"]
+        (self.store.directory / rel).unlink()
+        with self.store.write():
+            self.store.db.execute(
+                "UPDATE audio_chunks SET vad_status='error', transcription_status='failed', error='Missing audio file' WHERE chunk_id=?",
+                (cid,),
+            )
+        status = self.pipeline.batch_chunk_status([cid])["statuses"][cid]
+        self.assertFalse(status["uploaded"])
+        self.assertEqual(status["error"], "Missing audio file")
+
+    def test_voiceprint_compact_profiles_bounded_enrollment_and_async_rematch_flag(self):
+        """Compact profile listing must skip sample rows; bind_transcript_speaker must cap auto-bind
+        embeddings to 3 diverse samples per bind and support async_rematch=True."""
+        vp = self.pipeline.voiceprints
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        source_id = f"{lib_id}/{sess_id}"
+        span_id = str(uuid.uuid4())
+        span_text = "[说话人 1] 你好"
+        self.store.sync_source({
+            "library_id": lib_id,
+            "session_id": sess_id,
+            "device_id": dev_id,
+            "generation": 1,
+            "version": 1,
+            "deleted": False,
+            "recorded_at": 1_760_300_000.0,
+            "end_at": 1_760_300_010.0,
+            "text_sha256": hashlib.sha256(span_text.encode("utf-8")).hexdigest(),
+            "spans": [{"id": span_id, "recorded_at": 1_760_300_001.0, "end_at": 1_760_300_005.0, "text": span_text, "speaker": "说话人 1", "is_owner": False}],
+        })
+        from voiceprint_store import EMBEDDING_DIM, pack_embedding
+        with self.store.write():
+            for idx in range(6):
+                vec = [0.0] * EMBEDDING_DIM
+                vec[idx] = 1.0
+                self.store.db.execute(
+                    """
+                    INSERT INTO session_speaker_clusters(
+                        source_id, cluster_key, window_id, raw_speaker_tag, embedding,
+                        clean_seconds, snr_db, matched_name, span_ids, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (source_id, f"w{idx}:S01", f"w{idx}", "S01", pack_embedding(vec), 5.0 + idx, 18.0, "说话人 1", json.dumps([span_id] if idx == 0 else []), 1_760_300_000.0),
+                )
+
+        res = vp.bind_transcript_speaker(
+            source_id=source_id,
+            span_ids=[span_id],
+            target_name="Alice",
+            enroll_voiceprint=True,
+            rematch_history=True,
+            async_rematch=True,
+            scope="cluster",
+        )
+        self.assertTrue(res["success"])
+        self.assertEqual(res["enrolled_samples"], 3, "Must enroll at most 3 diverse clusters per bind")
+        self.assertTrue(res["rematch_scheduled"])
+        self.assertIsNone(res["rematch"])
+
+        compact = vp.list_profiles(compact=True)
+        self.assertEqual(len(compact), 1)
+        self.assertEqual(compact[0]["sample_count"], 3)
+        self.assertEqual(compact[0]["samples"], [])
+        full = vp.list_profiles(compact=False)
+        self.assertEqual(len(full[0]["samples"]), 3)
 
 
 if __name__ == "__main__":
