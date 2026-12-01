@@ -40,7 +40,7 @@ private final class MockModelURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        let name = url.lastPathComponent
+        let name = url.path.hasPrefix("/release/") ? String(url.path.dropFirst("/release/".count)) : url.lastPathComponent
         let rangeHeader = request.value(forHTTPHeaderField: "Range")
 
         Self.lock.lock()
@@ -106,9 +106,9 @@ final class MacSpeechModelInstallerTests: XCTestCase {
     func testBundledCatalogIsValidAndPinnedToRelease() throws {
         let catalog = try MacSpeechModelCatalog.bundled()
         XCTAssertEqual(catalog.identifier, MacSpeechModelCatalog.defaultIdentifier)
-        XCTAssertEqual(
-            catalog.baseURL.absoluteString,
-            "https://github.com/Miri-Labs/MoMo-Agent/releases/download/models-mac-speech-coreml-v1/"
+        XCTAssertTrue(
+            catalog.baseURL.absoluteString.hasPrefix("https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/"),
+            "Unexpected baseURL: \(catalog.baseURL)"
         )
         XCTAssertEqual(catalog.files.count, 30)
         XCTAssertTrue(catalog.files.first?.path.hasPrefix("SileroVAD/") == true)
@@ -159,8 +159,8 @@ final class MacSpeechModelInstallerTests: XCTestCase {
             identifier: "test-bundle",
             baseURL: URL(string: "https://mac-speech-models.test/release/")!,
             files: [
-                .init(path: "SileroVAD/a.bin", asset: "SileroVAD__a.bin", byteCount: Int64(dataA.count), sha256: Self.sha256(dataA)),
-                .init(path: "ReDimNet2Plus/b.bin", asset: "ReDimNet2Plus__b.bin", byteCount: Int64(dataB.count), sha256: Self.sha256(dataB)),
+                .init(path: "SileroVAD/a.bin", asset: "SileroVAD/a.bin", byteCount: Int64(dataA.count), sha256: Self.sha256(dataA)),
+                .init(path: "ReDimNet2Plus/b.bin", asset: "ReDimNet2Plus/b.bin", byteCount: Int64(dataB.count), sha256: Self.sha256(dataB)),
             ]
         )
 
@@ -170,8 +170,8 @@ final class MacSpeechModelInstallerTests: XCTestCase {
         try dataA.prefix(40).write(to: staging.appendingPathComponent("SileroVAD__a.bin.partial"))
 
         MockModelURLProtocol.reset(assets: [
-            "SileroVAD__a.bin": .init(data: dataA, ignoreRange: false, overrideStatusCode: nil),
-            "ReDimNet2Plus__b.bin": .init(data: dataB, ignoreRange: true, overrideStatusCode: nil),
+            "SileroVAD/a.bin": .init(data: dataA, ignoreRange: false, overrideStatusCode: nil),
+            "ReDimNet2Plus/b.bin": .init(data: dataB, ignoreRange: true, overrideStatusCode: nil),
         ])
 
         let installer = try MacSpeechModelInstaller(
@@ -207,8 +207,8 @@ final class MacSpeechModelInstallerTests: XCTestCase {
 
         // Verify Range resumed from byte 40 for asset A (40-71, 72-99) and accepted 200 full body for asset B
         let reqs = MockModelURLProtocol.recordedRequests()
-        XCTAssertEqual(reqs.filter { $0.path == "SileroVAD__a.bin" }.map(\.range), ["bytes=40-71", "bytes=72-99"])
-        XCTAssertEqual(reqs.filter { $0.path == "ReDimNet2Plus__b.bin" }.count, 1)
+        XCTAssertEqual(reqs.filter { $0.path == "SileroVAD/a.bin" }.map(\.range), ["bytes=40-71", "bytes=72-99"])
+        XCTAssertEqual(reqs.filter { $0.path == "ReDimNet2Plus/b.bin" }.count, 1)
 
         // Running install a second time must skip all verified files with zero HTTP requests
         MockModelURLProtocol.reset(assets: [:])

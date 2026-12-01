@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -65,7 +66,7 @@ def load_catalog(path: Path) -> dict:
         digest = str(entry["sha256"])
         if rel.startswith("/") or ".." in Path(rel).parts or rel in seen_paths:
             raise ValueError(f"Unsafe or duplicate catalog path: {rel}")
-        if "/" in asset or asset in seen_assets:
+        if asset.startswith("/") or ".." in Path(asset).parts or asset in seen_assets:
             raise ValueError(f"Unsafe or duplicate catalog asset: {asset}")
         if size <= 0 or len(digest) != 64:
             raise ValueError(f"Invalid size or sha256 for {rel}")
@@ -124,8 +125,17 @@ def verify_only(output_dir: Path, catalog: dict) -> int:
     return 0
 
 
+def resolve_base_url(catalog_base_url: str, base_url_override: str | None) -> str:
+    if base_url_override:
+        return base_url_override.rstrip("/") + "/"
+    hf_endpoint = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+    if hf_endpoint and catalog_base_url.startswith("https://huggingface.co/"):
+        return hf_endpoint + catalog_base_url[len("https://huggingface.co"):]
+    return catalog_base_url.rstrip("/") + "/"
+
+
 def prepare(output_dir: Path, catalog: dict, base_url_override: str | None = None) -> None:
-    base_url = (base_url_override or str(catalog["baseURL"])).rstrip("/") + "/"
+    base_url = resolve_base_url(str(catalog["baseURL"]), base_url_override)
     output_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = output_dir / ".downloads"
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -146,7 +156,7 @@ def prepare(output_dir: Path, catalog: dict, base_url_override: str | None = Non
             print(f"[{idx}/{len(files)}] OK (cached) {rel}")
             continue
 
-        partial = staging_dir / f"{asset}.partial"
+        partial = staging_dir / f"{asset.replace('/', '__')}.partial"
         url = base_url + asset
         print(f"[{idx}/{len(files)}] Downloading {rel} ({size / (1024 * 1024):.2f} MiB)...")
         download_asset(url, partial, size)
@@ -193,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         "--base-url",
         type=str,
         default=None,
-        help="Optional mirror base URL overriding catalog baseURL (for example a GitHub mirror prefix)",
+        help="Optional mirror base URL overriding catalog baseURL (or set HF_ENDPOINT=https://hf-mirror.com)",
     )
     parser.add_argument(
         "--verify-only",

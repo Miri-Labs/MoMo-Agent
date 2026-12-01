@@ -36,9 +36,9 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
         mod = _load_module()
         catalog = mod.load_catalog(CATALOG_PATH)
         self.assertEqual(catalog["identifier"], "momo-mac-speech-coreml-v1")
-        self.assertEqual(
+        self.assertTrue(
+            catalog["baseURL"].startswith("https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/"),
             catalog["baseURL"],
-            "https://github.com/Miri-Labs/MoMo-Agent/releases/download/models-mac-speech-coreml-v1/",
         )
         self.assertEqual(len(catalog["files"]), 30)
         paths = [f["path"] for f in catalog["files"]]
@@ -48,11 +48,31 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
         self.assertIn("MOSSCoreML/MOSSDecoder.mlmodelc/weights/weight.bin", paths)
         self.assertIn("MOSSCoreML/embedding.int8.bin", paths)
 
+    def test_hf_endpoint_mirror_override(self):
+        import os
+        mod = _load_module()
+        prev = os.environ.get("HF_ENDPOINT")
+        try:
+            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com/"
+            resolved = mod.resolve_base_url(
+                "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
+                None,
+            )
+            self.assertEqual(
+                resolved,
+                "https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
+            )
+        finally:
+            if prev is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = prev
+
     def test_download_skip_cached_and_verify_only(self):
         mod = _load_module()
         assets = {
-            "SileroVAD__cfg.json": b'{"ok":true}\n',
-            "ReDimNet2Plus__w.bin": b"0123456789" * 16,
+            "SileroVAD/cfg.json": b'{"ok":true}\n',
+            "ReDimNet2Plus/w.bin": b"0123456789" * 16,
         }
         hit_counts = {name: 0 for name in assets}
 
@@ -90,15 +110,15 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
                     "files": [
                         {
                             "path": "SileroVAD/cfg.json",
-                            "asset": "SileroVAD__cfg.json",
-                            "byteCount": len(assets["SileroVAD__cfg.json"]),
-                            "sha256": hashlib.sha256(assets["SileroVAD__cfg.json"]).hexdigest(),
+                            "asset": "SileroVAD/cfg.json",
+                            "byteCount": len(assets["SileroVAD/cfg.json"]),
+                            "sha256": hashlib.sha256(assets["SileroVAD/cfg.json"]).hexdigest(),
                         },
                         {
                             "path": "ReDimNet2Plus/w.bin",
-                            "asset": "ReDimNet2Plus__w.bin",
-                            "byteCount": len(assets["ReDimNet2Plus__w.bin"]),
-                            "sha256": hashlib.sha256(assets["ReDimNet2Plus__w.bin"]).hexdigest(),
+                            "asset": "ReDimNet2Plus/w.bin",
+                            "byteCount": len(assets["ReDimNet2Plus/w.bin"]),
+                            "sha256": hashlib.sha256(assets["ReDimNet2Plus/w.bin"]).hexdigest(),
                         },
                     ],
                 }
@@ -111,10 +131,10 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
                 # First download fetches both files and verifies them
                 rc = mod.main(["--catalog", str(cat_file), "--output-dir", str(out_dir)])
                 self.assertEqual(rc, 0)
-                self.assertEqual(hit_counts["SileroVAD__cfg.json"], 1)
-                self.assertEqual(hit_counts["ReDimNet2Plus__w.bin"], 1)
-                self.assertEqual((out_dir / "SileroVAD/cfg.json").read_bytes(), assets["SileroVAD__cfg.json"])
-                self.assertEqual((out_dir / "ReDimNet2Plus/w.bin").read_bytes(), assets["ReDimNet2Plus__w.bin"])
+                self.assertEqual(hit_counts["SileroVAD/cfg.json"], 1)
+                self.assertEqual(hit_counts["ReDimNet2Plus/w.bin"], 1)
+                self.assertEqual((out_dir / "SileroVAD/cfg.json").read_bytes(), assets["SileroVAD/cfg.json"])
+                self.assertEqual((out_dir / "ReDimNet2Plus/w.bin").read_bytes(), assets["ReDimNet2Plus/w.bin"])
 
                 # --verify-only passes now
                 rc = mod.main(["--catalog", str(cat_file), "--output-dir", str(out_dir), "--verify-only"])
@@ -123,8 +143,8 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
                 # Re-running download skips cached files (zero new HTTP requests)
                 rc = mod.main(["--catalog", str(cat_file), "--output-dir", str(out_dir)])
                 self.assertEqual(rc, 0)
-                self.assertEqual(hit_counts["SileroVAD__cfg.json"], 1)
-                self.assertEqual(hit_counts["ReDimNet2Plus__w.bin"], 1)
+                self.assertEqual(hit_counts["SileroVAD/cfg.json"], 1)
+                self.assertEqual(hit_counts["ReDimNet2Plus/w.bin"], 1)
 
                 # Tampering with a file causes --verify-only to fail
                 (out_dir / "SileroVAD/cfg.json").write_bytes(b'{"ok":false}')

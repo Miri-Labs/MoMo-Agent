@@ -2,7 +2,46 @@
 
 供维护本仓库的开发者和 AI agent 使用。**装不进去时，先查设备连接，再查开发服务，最后查签名与安装。** 不要把所有失败都当成 Wi-Fi 问题。
 
-快速入口：[这次怎么连上的](#connection-recovery-20261027) · [以后连接失败按什么顺序查](#connection-checklist) · [Mac 更换应用后保住连接](#mac-connection-migration) · [Tailscale 与代理](#mac-proxy-recovery) · [按错误阶段恢复](#5-按错误阶段恢复)。后面的原有安装流程保留作为查阅资料。
+快速入口：[Mac CoreML 语音模型安装](#mac-speech-coreml-models) · [这次怎么连上的](#connection-recovery-20261027) · [以后连接失败按什么顺序查](#connection-checklist) · [Mac 更换应用后保住连接](#mac-connection-migration) · [Tailscale 与代理](#mac-proxy-recovery) · [按错误阶段恢复](#5-按错误阶段恢复)。后面的原有安装流程保留作为查阅资料。
+
+<a id="mac-speech-coreml-models"></a>
+
+## Mac CoreML 语音与声纹模型（MOSS / ReDimNet2+ / Silero VAD）
+
+Apple Silicon Mac 端的本地转录、说话人区分与声纹识别依赖原生 CoreML 模型包 `speech-coreml-v1`（约 1.33 GB），包含：
+
+- `MOSSCoreML/`：`OpenMOSS-Team/MOSS-Transcribe-Diarize`（0.9B，Apache-2.0）
+- `ReDimNet2Plus/`：`lab260/redimnet2-plus`（B6 LMFT 192-d，MIT）
+- `SileroVAD/`：`snakers4/silero-vad`（v6，MIT）
+
+官方预编译 CoreML 权重托管在 Hugging Face：[`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)，固定 SHA-256 清单见 `Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json`。
+
+可通过以下任一方式准备到 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/`：
+
+1. **自动下载（推荐）**：启动 Mac 端 MoMo Agent 后自动断点续传下载并校验 SHA-256；可在「设置 → 声纹与转录」查看进度或手动重试。
+2. **命令行脚本（支持国内镜像与 SHA-256 校验）**：
+
+```sh
+uv run Native/SpeechVendor/prepare-mac-speech-models.py
+# 国内镜像加速：
+HF_ENDPOINT=https://hf-mirror.com uv run Native/SpeechVendor/prepare-mac-speech-models.py
+# 仅校验已有目录：
+uv run Native/SpeechVendor/prepare-mac-speech-models.py --verify-only
+```
+
+3. **直接使用 Hugging Face CLI 下载**：
+
+```sh
+uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreML \
+  --local-dir "$HOME/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1"
+```
+
+4. **从上游开源权重本地自行导出 CoreML**（参数见各脚本头部注释）：
+   - `Tools/SileroVADCoreML/export_silero_vad_coreml.py`
+   - `Tools/ReDimNetCoreML/export_redimnet2_coreml.py`
+   - `Tools/MOSSCoreML/export_moss_coreml.py`
+
+> 说明：`Native/SpeechVendor/prepare-models.py` 准备的是旧端侧 ONNX 模型到仓库 `Models/Speech/`；Mac 端 Apple Silicon CoreML 语音服务读取的是上述 `speech-coreml-v1` 目录。
 
 ## Mac 内置运行环境（2026-10-30）
 

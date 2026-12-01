@@ -76,7 +76,7 @@ public struct MacSpeechModelCatalog: Codable, Equatable, Sendable {
             let pathComponents = file.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
             let assetComponents = file.asset.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
             guard pathComponents.allSatisfy(isSafeComponent),
-                  assetComponents.count == 1,
+                  !assetComponents.isEmpty,
                   assetComponents.allSatisfy(isSafeComponent),
                   (1...4_294_967_296).contains(file.byteCount),
                   isValidSHA256(file.sha256),
@@ -203,7 +203,7 @@ public actor MacSpeechModelInstaller {
             if try Self.isVerifiedFile(at: target, expected: file, verifyHash: true) {
                 verifiedPaths.insert(file.path)
             } else {
-                let partial = stagingDir.appendingPathComponent(file.asset + ".partial")
+                let partial = stagingDir.appendingPathComponent(Self.stagingFilename(for: file.asset))
                 let existingPartial = (try? Self.fileSize(at: partial)) ?? 0
                 let clampedPartial = min(existingPartial, file.byteCount)
                 remainingBytes += max(0, file.byteCount - clampedPartial)
@@ -255,7 +255,7 @@ public actor MacSpeechModelInstaller {
                 continue
             }
 
-            let partial = stagingDir.appendingPathComponent(file.asset + ".partial")
+            let partial = stagingDir.appendingPathComponent(Self.stagingFilename(for: file.asset))
             var offset = (try? Self.fileSize(at: partial)) ?? 0
             if offset > file.byteCount {
                 try? fm.removeItem(at: partial)
@@ -367,8 +367,9 @@ public actor MacSpeechModelInstaller {
         for attempt in 1...maxChunkAttempts {
             try Task.checkCancellation()
             do {
+                let assetURL = Self.assetURL(baseURL: catalog.baseURL, asset: file.asset)
                 var request = URLRequest(
-                    url: catalog.baseURL.appendingPathComponent(file.asset),
+                    url: assetURL,
                     cachePolicy: .reloadIgnoringLocalCacheData,
                     timeoutInterval: 120
                 )
@@ -422,6 +423,18 @@ public actor MacSpeechModelInstaller {
     }
 
     // MARK: - File Utilities
+
+    private static func stagingFilename(for asset: String) -> String {
+        asset.replacingOccurrences(of: "/", with: "__") + ".partial"
+    }
+
+    private static func assetURL(baseURL: URL, asset: String) -> URL {
+        var url = baseURL
+        for component in asset.split(separator: "/") {
+            url.appendPathComponent(String(component))
+        }
+        return url
+    }
 
     private static func isVerifiedFile(
         at url: URL,

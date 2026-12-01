@@ -55,16 +55,16 @@ Unchanged FP32 ONNX weights verified against speaker-manifest.json. No endorseme
 
 MOSS-Transcribe-Diarize 0.9B — OpenMOSS Team. Apache License 2.0.
 Original model: https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize
-Published CoreML ANE bundle: https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1
+Published CoreML ANE bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML
 Exported via Tools/MOSSCoreML/export_moss_coreml.py and pinned in Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json.
 The Apache 2.0 license text is in sherpa-onnx-APACHE-2.0.txt.
 
 ReDimNet2+ LMFT B6 — Lab260. MIT License.
 Original model: https://github.com/IDRnD/ReDimNet / lab260/redimnet2-plus
-Published CoreML ANE bundle: https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1
+Published CoreML ANE bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML
 Exported via Tools/ReDimNetCoreML/export_redimnet2_coreml.py and pinned in Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json.
 
 Silero VAD v6 CoreML — Silero Team. MIT License. See Silero-MIT.txt.
 Original model: https://github.com/snakers4/silero-vad
-Published CoreML bundle: https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1
+Published CoreML bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML
 Exported via Tools/SileroVADCoreML/export_silero_vad_coreml.py and pinned in Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json.

@@ -34,12 +34,14 @@ App 的 `Speech/` 包含 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`、
 
 Apple Silicon Mac 端通过 `Packages/MoMoMacSpeech` 运行原生 Core ML 语音引擎（`SileroVAD`、`ReDimNet2Plus`、`MOSSCoreML`），不依赖 `sherpa-onnx`。
 
-- **官方权重发布**：[`models-mac-speech-coreml-v1`](https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1)（总计 30 个运行文件，约 1.33 GB，固定 SHA-256 清单见 [`mac-speech-coreml-v1.json`](../../Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json)）。
+- **官方权重发布**：Hugging Face [`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)（总计 30 个运行文件，约 1.33 GB，固定提交与 SHA-256 清单见 [`mac-speech-coreml-v1.json`](../../Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json)）。
 - **自动下载**：`MoMoAgentMac` 启动检测到 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/` 缺件时自动断点续传下载并逐文件校验 SHA-256；也可在 Mac「设置 → 声纹与转录」查看进度或重试。
 - **命令行准备**：
 
 ```sh
 uv run Native/SpeechVendor/prepare-mac-speech-models.py
+# 国内镜像：
+HF_ENDPOINT=https://hf-mirror.com uv run Native/SpeechVendor/prepare-mac-speech-models.py
 # 仅校验已有目录：
 uv run Native/SpeechVendor/prepare-mac-speech-models.py --verify-only
 ```
