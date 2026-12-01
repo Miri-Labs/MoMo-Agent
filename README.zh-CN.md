@@ -6,11 +6,12 @@
 
 **让生活成为你的上下文 —— 全天候无感记录 · 完全自托管（Self-Hosted）的开源个人智能体**
 
-*端侧语音转录永久免费 · 直接复用 Codex / Claude 订阅 · 会自己生长与整理的长期记忆*
+*本地 CoreML 语音转录与环境感知永久免费 · 直接复用 Codex / Claude 订阅 · 会自己生长与整理的长期记忆*
 
-[![Version](https://img.shields.io/badge/version-v0.5.3-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.30-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
+[![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20模型包-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
 
 [English](./README.md) | 简体中文
 
@@ -22,7 +23,7 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 
 **MoMo Agent** 是专为 **Apple Watch、iPhone 与 Mac** 原生打造的开源、完全自托管（Self-Hosted）**全天候个人智能体**。
 
-戴上手表或蓝牙耳机自然度过每一天：iPhone 在本地**永久免费**完成语音转写与说话人识别，并通过内置加密私网同步到你的 **Mac**。在那里，贴心管家 **Momo** 直接复用你已有的 **Codex** 或 **Claude** 订阅，把散落的对话沉淀为**会自己整理的长期记忆库**、生成**晨间简报与每日手账插画**，并替你打理提醒事项、日历与备忘录——**不经过任何第三方云端，也没有额外 API Token 账单。**
+戴上手表或蓝牙耳机自然度过每一天：录音通过内置加密私网无缝同步到你自己的 **Apple Silicon Mac**，在本地**永久免费**完成高精度 CoreML 语音转写、说话人声纹识别与双引擎环境声学感知。贴心管家 **Momo** 直接复用你已有的 **Codex** 或 **Claude** 订阅，把散落的对话与生活氛围沉淀为**会自己整理的长期记忆库**、生成**晨间简报与每日手账插画**，并替你打理提醒事项、日历与备忘录——**不经过任何第三方云端，也没有额外 API Token 账单。**
 
 <p align="center">
   <img src="docs/assets/devices-3d-zh.png" width="100%" alt="Apple Watch、iPhone 与 Mac mini 协同工作的自托管个人智能体。" />
@@ -33,10 +34,11 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 ### 为什么选择 MoMo Agent？
 
 - **不用手动记笔记，记忆会自己生长与归档**：告别建文件夹和整理会议纪要的负担。MoMo 会在后台把每天的对话自动提炼为像 Obsidian 一样清晰的多级知识库，自动串联人物、项目与想法；每条记忆点一下就能听回当时的原音，说一句话就能同时改好笔记和说话人声纹。
+- **Mac 原生 CoreML 语音 + 双引擎环境声学感知**：在 Apple Silicon 上本地运行 `MOSS-Transcribe-Diarize 0.9B`、`ReDimNet2+`、`Silero VAD v6` 及**双引擎环境音识别**（Apple `SoundAnalysis` 零磁盘 IO + `MIT/ast-finetuned-audioset` 527 类 CoreML INT8），区分真实对话与背景音乐/电视，并捕捉雨声、咖啡馆、做饭、敲键盘、通勤、宠物等生活氛围，赋能 Dream 记忆整理、每日插画与晨间简报。
 - **懂分寸的主动式管家，只为你本人的承诺行动**：每天早上送上一份清爽的**晨间简报**；平时听到*你本人*亲口答应的待办与日程，自动帮你记进 Apple 提醒事项、日历和备忘录——依托你的个人声纹识别，绝不会把同事或旁人的话误记成你的任务。
-- **把每一天变成有温度的插画手账与足迹**：不只是冷冰冰的文字流水账。MoMo 会结合你当天真实走过的停留点与难忘片段，自动绘制温暖的模切贴纸插画与今日足迹地图，让日常回看真正成为一种享受。
-- **零额外 AI 账单，复用已有订阅随心切换**：全天候运行个人智能体，不该变成昂贵的按量计费黑洞。直接登录你已有的 **OpenAI Codex** 或 **Claude** 订阅（也支持自定义 API），在设置里一键随时切换；手机端语音转写更是 **100% 本地免费**。
-- **100% 自托管隐私与无感随身采集**：抬腕用 Apple Watch 持续记录（同网自动走高速 Wi-Fi 秒传），没戴手表也能用蓝牙耳机采集；内置私网让你在外网也能安全直连家中 Mac，所有原始录音、声纹与纯文本 Markdown 记忆永远只留在你自己的设备里。
+- **把每一天变成有温度的插画手账与足迹**：不只是冷冰冰的文字流水账。MoMo 会结合你当天真实走过的停留点、环境氛围与难忘片段，自动绘制温暖的模切贴纸插画与今日足迹地图，让日常回看真正成为一种享受。
+- **零额外 AI 账单，复用已有订阅随心切换**：全天候运行个人智能体，不该变成昂贵的按量计费黑洞。直接登录你已有的 **OpenAI Codex** 或 **Claude** 订阅（也支持自定义 API），在设置里一键随时切换；本地语音、声纹与环境声模型更是 **100% 免费**。
+- **Orca 级高可靠私密互联与低延迟远程桌面**：同时支持局域网直连、内置 **Tailscale** 私网与持久化 E2E 加密复用 WebSocket **Relay**，具备多路由并发竞速与自动升迁、流量感知双次容错心跳与前台活性租约、双路径静默断链自愈、`runtime_epoch` 重启自动重同步，以及零拷贝 NV12 WebRTC 低延迟远程桌面控制。
 
 ---
 
@@ -53,7 +55,7 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 - **3. 生活插画手账与转录时间轴**：顶部呈现今日手账插画与真实足迹地图，下方按说话人清晰展示离线转写并支持跳过静音回放。
 - **4. 随身多级记忆库**：像翻阅个人知识库一样按层级查看项目、人物与日志，一键回听原音证据，或直接口述修改。
 
-#### 2. Mac 自托管中枢 · 多级记忆阅读器 · 三大订阅一键切换（`macOS`）
+#### 2. Mac 自托管中枢 · 多级记忆阅读器 · 订阅模型一键切换（`macOS`）
 
 <p align="center">
   <img src="docs/assets/mac-agent-zh.png" width="100%" alt="MoMo Agent Mac 端：多级记忆知识库与多模型订阅切换" />
@@ -68,17 +70,17 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 
 ```mermaid
 flowchart LR
-    W["Apple Watch / 蓝牙耳机\n全天候无感采集"] --> P["iPhone\n本地免费语音转写与声纹识别\n插画手账 · 足迹地图 · 随身记忆"]
-    P <-->|"内置加密私网直连\n(Tailscale / 局域网高速通道)"| M["Mac 自托管中枢\n主动式管家 · 多级 Markdown 记忆库\n提醒事项 / 日历 / 备忘录 · 每日手账插画"]
+    W["Apple Watch / 蓝牙耳机\n全天候无感采集"] --> P["iPhone\n录音接力 · 分块原音回放\n插画手账 · 足迹地图 · 随身记忆"]
+    P <-->|"多路由加密直连\n(局域网 / 内置 Tailscale / E2E 复用中继)"| M["Mac 自托管中枢\nCoreML MOSS + ReDimNet2+ + AudioSet AST\n主动式管家 · 多级记忆库 · 低延迟远程桌面"]
     M <--> AI["直接复用已有订阅\nCodex · Claude"]
 ```
 
 | 终端 / 层级 | 为你解决什么问题 | 持续使用成本 |
 | :--- | :--- | :--- |
-| **Apple Watch 与耳机** | 全天候免提无感采集，随时静音、打标记，回传省心快速 | **免费 ($0)** |
-| **iPhone 随身端** | 本地离线高精度语音转写、说话人区分、手账时间轴、足迹地图与随身知识库 | **免费 ($0)** |
-| **跨网私密互联** | 应用内置 Tailscale 加密直连，无需公网 IP 或端口转发，在外也能安全连回家中 Mac | **免费**（Tailscale 个人免费版） |
-| **Mac 管家与记忆中枢** | 自主整理多级记忆、晨间简报、自动同步 Apple 提醒事项/日历/备忘录、远程桌面与手账插画 | **直接复用已有 Codex / Claude 订阅** |
+| **Apple Watch 与耳机** | 全天候免提无感采集，随时静音、打标记，局域网 Wi-Fi 高速回传 | **免费 ($0)** |
+| **iPhone 随身端** | 录音同步接力、按说话人分块原音回放、插画手账、足迹地图、随身知识库与低延迟远程控 Mac | **免费 ($0)** |
+| **跨网私密互联** | 多路由优先引擎（局域网 → 内置 Tailscale 私网 → E2E 持久化复用 Relay），支持自动更优路由升迁、双次容错心跳、静默断链自愈与 `runtime_epoch` 重启自动重同步 | **免费**（Tailscale 个人免费版 / 自建中继） |
+| **Mac 管家与 CoreML 引擎** | Apple Silicon 本地 CoreML 语音转写、声纹识别与双引擎环境声学感知（`SoundAnalysis` + `AudioSet AST`）、多级记忆库、晨间简报、Apple 提醒事项/日历/备忘录与每日手账插画 | **直接复用已有 Codex / Claude 订阅** |
 
 ---
 
@@ -162,7 +164,9 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 - [x] **v0.0.1 — 自托管底座**：Apple Watch 全天候录音、手机端免费离线转录与声纹分离、内置 Tailscale 私网互联、Mac 智能体中枢。
 - [x] **v0.3.x — 端侧加速与多设备采集**：神经网络加速离线语音模型、手表局域网高速快传、支持蓝牙耳机采集。
 - [x] **v0.4.x — 主动式管家与 Apple 生态打通**：每日晨间简报、声纹驱动的「本人承诺才建待办」机制，原生联动提醒事项、日历与备忘录。
-- [x] **v0.5.3 — 多级记忆库、生活插画手账与三大订阅自由切换**：会自主整理的多级双向链接记忆库（支持原音回听与一句话改笔记/声纹）、每日生活插画与足迹地图，以及 **Codex · Claude · Antigravity** 三大订阅随时热切换。
+- [x] **v0.5.3 — 多级记忆库、生活插画手账与订阅自由切换**：会自主整理的多级双向链接记忆库（支持原音回听与一句话改笔记/声纹）、每日生活插画与足迹地图，以及 **Codex · Claude** 订阅随时热切换。
+- [x] **v0.6.x – v0.7.x — Mac 原生 CoreML 语音引擎与情境上下文**：Apple Silicon 原生 `MOSS-Transcribe-Diarize 0.9B` + `ReDimNet2+` + `Silero VAD v6` 一键 Hugging Face 自动下载与校验、声纹锁定学习、健康/运动/日程情境融合，以及分块级原音片段回放。
+- [x] **v0.8.x — 双引擎环境声学感知、Orca 级稳定连接与低延迟远程桌面**：`MIT/ast-finetuned-audioset` CoreML + Apple `SoundAnalysis` 双引擎环境音标签接入 Life Context / Dream / 插画；Orca/T3 级多路由与 E2E 持久化复用中继加固（`runtime_epoch` 重启自动重同步、双次容错心跳与前台活性租约、静默断链自愈、自动更优路由升迁）；以及零拷贝 NV12 WebRTC 远程桌面。
 - [ ] **AirPods 无缝音频路由**：优化佩戴 AirPods 时的通话与媒体路由自动切换体验。
 - [ ] **外部知识库与效率工具双向同步**：支持与本地外部 Obsidian 仓库、Things 3 及 Git 仓库直接双向同步。
 
@@ -170,7 +174,7 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 
 ### 致谢
 
-MoMo Agent 基于众多优秀的开源项目构建：[DeepSeek SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)、**X-ASR**、**FunASR-Nano**、[Silero VAD](https://github.com/snakers4/silero-vad)、[libfvad](https://github.com/dpirch/libfvad)、[Tailscale](https://github.com/tailscale/tailscale) 与 [Hermes Agent](https://github.com/NousResearch)。
+MoMo Agent 基于众多优秀的开源项目构建：[DeepSeek SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype)、[MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)、[ReDimNet](https://github.com/IDRnD/ReDimNet)、[Audio Spectrogram Transformer (MIT AST)](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)、**X-ASR**、**FunASR-Nano**、[Silero VAD](https://github.com/snakers4/silero-vad)、[libfvad](https://github.com/dpirch/libfvad)、[Tailscale](https://github.com/tailscale/tailscale) 与 [Hermes Agent](https://github.com/NousResearch)。
 
 ---
 
