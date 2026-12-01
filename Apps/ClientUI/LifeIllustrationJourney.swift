@@ -155,21 +155,6 @@ struct JourneyProjection: Equatable {
     var cameraCustomized = false
 }
 
-struct JourneyPebble: Shape {
-    func path(in rect: CGRect) -> Path {
-        Path { path in
-            path.move(to: CGPoint(x: rect.minX + rect.width * 0.12, y: rect.midY))
-            path.addCurve(to: CGPoint(x: rect.maxX - 2, y: rect.midY - 2.5),
-                control1: CGPoint(x: rect.minX + 3, y: rect.minY - 3.5),
-                control2: CGPoint(x: rect.maxX - 2, y: rect.minY))
-            path.addCurve(to: CGPoint(x: rect.minX + rect.width * 0.12, y: rect.midY),
-                control1: CGPoint(x: rect.maxX + 2.5, y: rect.maxY + 3.5),
-                control2: CGPoint(x: rect.minX - 5, y: rect.maxY + 1))
-            path.closeSubpath()
-        }
-    }
-}
-
 func journeySmoothedPoints(_ raw: [CGPoint], seed: Int = 0) -> [CGPoint] {
     var deduped: [CGPoint] = []
     for point in raw {

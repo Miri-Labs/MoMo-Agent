@@ -107,14 +107,7 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     private func displayPlace(for stop: IllustrationJourneyStop) -> String? {
-        if let place = stop.place, !place.isEmpty { return place }
-        if let resolved = resolvedPlaces[stop.id], !resolved.isEmpty { return resolved }
-        if let pointTitle = stop.illustrations.flatMap(\.routePoints)
-            .compactMap({ $0.title?.trimmingCharacters(in: .whitespacesAndNewlines) })
-            .first(where: { !$0.isEmpty }) {
-            return pointTitle
-        }
-        return nil
+        stop.place ?? resolvedPlaces[stop.id]
     }
 
     private func resolveMissingPlaceNames() async {
@@ -145,6 +138,7 @@ struct LifeIllustrationJourneyMapView: View {
         if !geographic {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    Text("未记录位置").font(.subheadline).foregroundStyle(.secondary)
                     ForEach(items) { item in
                         Button { detail = item } label: {
                             HStack(spacing: 14) {
@@ -185,6 +179,8 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     private var mapScene: some View {
+        let items = self.items
+        let stops = IllustrationJourneyStop.group(items: items)
         let legs = IllustrationJourneyLeg.make(stops: stops, allItems: items)
         let placeTitles = Dictionary(uniqueKeysWithValues: stops.compactMap { stop -> (String, String)? in
             guard let place = displayPlace(for: stop), !place.isEmpty else { return nil }
@@ -197,7 +193,9 @@ struct LifeIllustrationJourneyMapView: View {
             isDark: colorScheme == .dark,
             command: mapCommand,
             featuredItem: featuredItem,
-            featuredArtwork: featuredItem.flatMap { store.imageURL(for: $0) },
+            artworkURLs: Dictionary(uniqueKeysWithValues: items.compactMap { item in
+                store.imageURL(for: item).map { (item.id, $0) }
+            }),
             onSelectStop: { stop in
                 if let featuredItem, stop.contains(id: featuredItem.id) {
                     detail = featuredItem
@@ -253,6 +251,9 @@ struct LifeIllustrationJourneyMapView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(time).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                    if stop.coordinate == nil {
+                        Text("未记录位置").font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
                     if records.count > 1 {
                         recordArrow(previous: true, disabled: index == 0) { selectRecord(records[index - 1]) }

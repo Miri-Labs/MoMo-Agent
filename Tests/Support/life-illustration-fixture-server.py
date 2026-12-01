@@ -95,21 +95,30 @@ def main():
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.headers.get('Authorization') != 'Bearer life-illustration-fixture':
+            token = self.headers.get('Authorization')
+            if token not in ('Bearer life-illustration-fixture', 'Bearer life-illustration-fixture-single-stop'):
                 return self.send({'error': 'unauthorized'}, 401)
             url = urlsplit(self.path)
             if url.path.endswith('/settings'):
                 return self.send(settings)
             if url.path.endswith('/manifest'):
                 cursor = int(parse_qs(url.query).get('cursor', ['0'])[0])
-                return self.send(dict(items=items[cursor:], next_cursor=str(len(items)), has_more=False))
+                page = items[cursor:]
+                if token == 'Bearer life-illustration-fixture-single-stop':
+                    # Legacy records can contain an earlier named waypoint without a location for this record.
+                    page = [dict(row, place=None, latitude=None, longitude=None, place_start=None, place_end=None,
+                                 route_points=[dict(kind='waypoint', latitude=39.99, longitude=116.47,
+                                                    timestamp=row['window_start'] - 3600, title='先前途经的地点')])
+                            if not row.get('deleted') and row['id'] != 'sample-outdoor' else row for row in page]
+                return self.send(dict(items=page, next_cursor=str(len(items)), has_more=False))
             sha = url.path.rsplit('/', 1)[-1]
             if '/assets/' in url.path and sha in assets:
                 return self.send(assets[sha])
             self.send({'error': 'not_found'}, 404)
 
         def do_POST(self):
-            if self.headers.get('Authorization') != 'Bearer life-illustration-fixture':
+            token = self.headers.get('Authorization')
+            if token not in ('Bearer life-illustration-fixture', 'Bearer life-illustration-fixture-single-stop'):
                 return self.send({'error': 'unauthorized'}, 401)
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
             if self.path.endswith('/settings'):

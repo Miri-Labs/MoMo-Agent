@@ -23,7 +23,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
     var isDark: Bool = false
     var command: JourneyMapCommand? = nil
     var featuredItem: LifeIllustration? = nil
-    var featuredArtwork: URL? = nil
+    var artworkURLs: [String: URL] = [:]
     var onSelectStop: (IllustrationJourneyStop) -> Void = { _ in }
     let project: (JourneyProjection) -> Void
 
@@ -42,7 +42,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         map.isScrollEnabled = true
         map.isRotateEnabled = false
         map.isPitchEnabled = false
-        map.register(JourneyPebbleAnnotationView.self, forAnnotationViewWithReuseIdentifier: JourneyPebbleAnnotationView.reuseID)
+        map.register(JourneyStickerAnnotationView.self, forAnnotationViewWithReuseIdentifier: JourneyStickerAnnotationView.reuseID)
         map.delegate = coordinator
         map.setupDecorationOverlay()
         map.cameraDidInteract = { [weak coordinator] in coordinator?.cameraDidInteract() }
@@ -151,7 +151,6 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         var parent: LifeIllustrationMapSurface
         private var signature = ""
         private var lastOverlaySignature = ""
-        private var lastAnnotationSignature = ""
         private var lastCommandID: Int?
         private var size = CGSize.zero
         private var cameraCustomized = false
@@ -299,50 +298,36 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         }
 
         private func syncAnnotations(on map: MKMapView) {
-            let recordNumbers = Dictionary(uniqueKeysWithValues: parent.stops.flatMap(\.illustrations).enumerated().map {
-                ($0.element.id, $0.offset + 1)
-            })
-            let locatedStops = parent.stops.enumerated().compactMap { idx, stop -> (Int, IllustrationJourneyStop, CLLocationCoordinate2D)? in
-                guard let coord = stop.coordinate else { return nil }
-                let recordID = parent.featuredItem.flatMap { stop.contains(id: $0.id) ? $0.id : nil } ?? stop.primary.id
-                return (recordNumbers[recordID] ?? idx + 1, stop, coord)
+            let locatedStops = parent.stops.compactMap { stop in
+                stop.coordinate.map { (stop, $0) }
             }
-            let featuredStop = parent.featuredItem.flatMap { item in parent.stops.first { $0.contains(id: item.id) } }
-            let featureKey = [featuredStop?.id, parent.featuredArtwork?.absoluteString].compactMap { $0 }.joined(separator: ":")
-            let sig = featureKey + "|" + locatedStops.map { number, stop, coord in
-                let label = parent.placeTitles[stop.id] ?? stop.place ?? stop.stayCaption
-                return "\(stop.id):\(number):\(coord.latitude),\(coord.longitude):\(label):\(parent.isDark)"
-            }.joined(separator: "|")
-            guard sig != lastAnnotationSignature else { return }
-            lastAnnotationSignature = sig
-
-            let validIDs = Set(locatedStops.map { $0.1.id })
+            let validIDs = Set(locatedStops.map { $0.0.id })
             let removed = stopAnnotations.filter { !validIDs.contains($0.key) }
             if !removed.isEmpty {
                 map.removeAnnotations(Array(removed.values))
                 for key in removed.keys { stopAnnotations.removeValue(forKey: key) }
             }
             var toAdd: [JourneyStopAnnotation] = []
-            for (number, stop, coord) in locatedStops {
+            for (stop, coord) in locatedStops {
                 let label = parent.placeTitles[stop.id] ?? stop.place ?? stop.stayCaption
-                let featured = stop.id == featuredStop?.id
-                let artwork = featured ? parent.featuredArtwork : nil
+                let selection = parent.featuredItem.flatMap { stop.contains(id: $0.id) ? $0 : nil }
+                let featured = selection != nil
+                let artwork = parent.artworkURLs[(selection ?? stop.primary).id]
                 if let existing = stopAnnotations[stop.id] {
                     if existing.coordinate.latitude != coord.latitude || existing.coordinate.longitude != coord.longitude {
                         existing.coordinate = coord
                     }
-                    let appearanceChanged = existing.number != number || existing.isDark != parent.isDark || existing.labelText != label
+                    let appearanceChanged = existing.isDark != parent.isDark || existing.labelText != label
                         || existing.featured != featured || existing.artwork != artwork
                     existing.featured = featured
                     existing.artwork = artwork
-                    existing.number = number
                     existing.isDark = parent.isDark
                     existing.labelText = label
-                    if appearanceChanged, let view = map.view(for: existing) as? JourneyPebbleAnnotationView {
+                    if appearanceChanged, let view = map.view(for: existing) as? JourneyStickerAnnotationView {
                         view.configure(with: existing)
                     }
                 } else {
-                    let annotation = JourneyStopAnnotation(stopID: stop.id, coordinate: coord, number: number, labelText: label, isDark: parent.isDark)
+                    let annotation = JourneyStopAnnotation(stopID: stop.id, coordinate: coord, labelText: label, isDark: parent.isDark)
                     annotation.featured = featured
                     annotation.artwork = artwork
                     stopAnnotations[stop.id] = annotation
@@ -442,11 +427,11 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         func mapView(_ mapView: MKMapView, viewFor annotation: any MKAnnotation) -> MKAnnotationView? {
             guard let stopAnnotation = annotation as? JourneyStopAnnotation else { return nil }
             let view = (mapView.dequeueReusableAnnotationView(
-                withIdentifier: JourneyPebbleAnnotationView.reuseID,
+                withIdentifier: JourneyStickerAnnotationView.reuseID,
                 for: stopAnnotation
-            ) as? JourneyPebbleAnnotationView) ?? JourneyPebbleAnnotationView(
+            ) as? JourneyStickerAnnotationView) ?? JourneyStickerAnnotationView(
                 annotation: stopAnnotation,
-                reuseIdentifier: JourneyPebbleAnnotationView.reuseID
+                reuseIdentifier: JourneyStickerAnnotationView.reuseID
             )
             view.configure(with: stopAnnotation)
             return view
@@ -644,31 +629,33 @@ private final class JourneyRouteRenderer: MKOverlayRenderer {
 private final class JourneyStopAnnotation: NSObject, MKAnnotation {
     let stopID: String
     dynamic var coordinate: CLLocationCoordinate2D
-    var number: Int
     var labelText: String
     var featured = false
     var artwork: URL?
     var isDark: Bool
 
-    init(stopID: String, coordinate: CLLocationCoordinate2D, number: Int, labelText: String, isDark: Bool) {
+    init(stopID: String, coordinate: CLLocationCoordinate2D, labelText: String, isDark: Bool) {
         self.stopID = stopID
         self.coordinate = coordinate
-        self.number = number
         self.labelText = labelText
         self.isDark = isDark
         super.init()
     }
 }
 
-private final class JourneyPebbleAnnotationView: MKAnnotationView {
-    static let reuseID = "JourneyPebbleAnnotationView"
-    private var renderedKey: String?
+private final class JourneyStickerAnnotationView: MKAnnotationView {
+    static let reuseID = "JourneyStickerAnnotationView"
+    private var artworkURL: URL?
+    private var artwork: PlatformIllustrationImage?
     private var artworkTask: Task<Void, Never>?
 
     override func prepareForReuse() {
         super.prepareForReuse()
         artworkTask?.cancel()
-        renderedKey = nil
+        artworkTask = nil
+        artworkURL = nil
+        artwork = nil
+        image = nil
         centerOffset = .zero
     }
 
@@ -679,7 +666,6 @@ private final class JourneyPebbleAnnotationView: MKAnnotationView {
         zPriority = .max
         collisionMode = .none
         centerOffset = .zero
-        frame = CGRect(x: 0, y: 0, width: 32, height: 28)
     }
 
     @available(*, unavailable)
@@ -690,112 +676,79 @@ private final class JourneyPebbleAnnotationView: MKAnnotationView {
         #if os(iOS)
         self.accessibilityIdentifier = "lifeIllustration.map.pin.\(stop.stopID)"
         self.accessibilityLabel = stop.labelText
-        let scale = window?.screen.scale ?? traitCollection.displayScale
+        if stop.featured { accessibilityTraits.insert(.selected) } else { accessibilityTraits.remove(.selected) }
         #else
         self.setAccessibilityIdentifier("lifeIllustration.map.pin.\(stop.stopID)")
         self.setAccessibilityLabel(stop.labelText)
-        let scale = window?.backingScaleFactor ?? 2.0
+        self.setAccessibilitySelected(stop.featured)
         #endif
-        let effectiveScale = max(2.0, scale)
-        let key = "\(stop.number):\(stop.isDark):\(effectiveScale):\(stop.featured):\(stop.artwork?.absoluteString ?? "")"
-        guard renderedKey != key else { return }
-        renderedKey = key
-        image = Self.renderPebbleImage(number: stop.number, isDark: stop.isDark, scale: effectiveScale)
-        artworkTask?.cancel()
-        centerOffset = .zero
         zPriority = stop.featured ? .max : .defaultUnselected
-        guard stop.featured, let url = stop.artwork else { return }
-        artworkTask = Task { @MainActor [weak self] in
-            guard let artwork = await LifeIllustrationImageCache.shared.loadArtwork(url),
-                  !Task.isCancelled, let self, self.renderedKey == key else { return }
-            let marker = JourneyArtworkMarker(artwork: artwork, isDark: stop.isDark)
-            let renderer = ImageRenderer(content: marker)
-            renderer.scale = effectiveScale
-            #if os(iOS)
-            let renderedImage = renderer.uiImage
-            #else
-            let renderedImage = renderer.nsImage
-            #endif
-            guard let markerImage = renderedImage else { return }
-            self.image = markerImage
-            self.centerOffset = CGPoint(x: 0, y: -(markerImage.size.height / 2 - JourneyArtworkMarker.dotDiameter / 2))
+        if artworkURL != stop.artwork {
+            artworkTask?.cancel()
+            artworkURL = stop.artwork
+            artwork = nil
+            if let url = stop.artwork {
+                artworkTask = Task { [weak self] in
+                    let loaded = await LifeIllustrationImageCache.shared.loadArtwork(url)
+                    guard !Task.isCancelled, let self, self.artworkURL == url,
+                          let current = self.annotation as? JourneyStopAnnotation else { return }
+                    self.artwork = loaded
+                    self.drawMarker(for: current)
+                }
+            }
         }
+        drawMarker(for: stop)
     }
 
-    #if os(iOS)
-    private static func renderPebbleImage(number: Int, isDark: Bool, scale: CGFloat) -> UIImage {
-        let size = CGSize(width: 32, height: 28)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        format.opaque = false
-        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            drawPebble(in: ctx.cgContext, size: size, number: number, isDark: isDark)
+    private func drawMarker(for stop: JourneyStopAnnotation) {
+        let marker = JourneyArtworkMarker(artwork: artwork, featured: stop.featured, isDark: stop.isDark)
+        let renderer = ImageRenderer(content: marker)
+        #if os(iOS)
+        renderer.scale = max(2, traitCollection.displayScale)
+        image = renderer.uiImage
+        #else
+        renderer.scale = window?.backingScaleFactor ?? 2
+        image = renderer.nsImage
+        #endif
+        if let image {
+            centerOffset = CGPoint(x: 0, y: -(image.size.height - JourneyArtworkMarker.anchorSize) / 2)
         }
-    }
-    #else
-    private static func renderPebbleImage(number: Int, isDark: Bool, scale: CGFloat) -> NSImage {
-        let size = CGSize(width: 32, height: 28)
-        let image = NSImage(size: size, flipped: true) { rect in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            drawPebble(in: ctx, size: rect.size, number: number, isDark: isDark)
-            return true
-        }
-        return image
-    }
-    #endif
-
-    private static func drawPebble(in context: CGContext, size: CGSize, number: Int, isDark: Bool) {
-        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-        let pinRect = CGRect(x: center.x - 13, y: center.y - 11, width: 26, height: 22)
-        let shadowRect = pinRect.offsetBy(dx: 0, dy: 1.8)
-        let shadowPath = JourneyPebble().path(in: shadowRect).cgPath
-        let pebblePath = JourneyPebble().path(in: pinRect).cgPath
-
-        context.saveGState()
-        context.addPath(shadowPath)
-        context.setFillColor(CGColor(gray: 0, alpha: isDark ? 0.34 : 0.14))
-        context.fillPath()
-
-        context.addPath(pebblePath)
-        context.setFillColor(JourneySurfaceColors.pinFill(isDark: isDark))
-        context.fillPath()
-
-        context.addPath(pebblePath)
-        context.setStrokeColor(JourneySurfaceColors.pinRim(isDark: isDark))
-        context.setLineWidth(1.8)
-        context.strokePath()
-
-        let text = "\(number)" as NSString
-        let font = JourneyNativeFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: JourneySurfaceColors.nativePinText(isDark: isDark)
-        ]
-        let textSize = text.size(withAttributes: attrs)
-        let textOrigin = CGPoint(x: center.x - textSize.width * 0.5, y: center.y - textSize.height * 0.5)
-        text.draw(at: textOrigin, withAttributes: attrs)
-        context.restoreGState()
     }
 }
 
 private struct JourneyArtworkMarker: View {
-    static let dotDiameter: CGFloat = 9
-    let artwork: PlatformIllustrationImage
+    static let anchorSize: CGFloat = 12
+    let artwork: PlatformIllustrationImage?
+    let featured: Bool
     let isDark: Bool
 
     var body: some View {
-        VStack(spacing: 3) {
-            Image(illustration: artwork)
-                .resizable().scaledToFit()
-                .frame(width: 86, height: 67, alignment: .bottom)
-                .shadow(color: .black.opacity(0.14), radius: 1.5, y: 1)
-            Circle()
-                .fill(isDark ? Color.white : Color.black)
-                .overlay { Circle().strokeBorder(isDark ? Color.black : Color.white, lineWidth: 1.5) }
-                .frame(width: Self.dotDiameter, height: Self.dotDiameter)
+        let ink: Color = isDark ? .white : .black
+        let rim: Color = isDark ? .black : .white
+        VStack(spacing: 2) {
+            if let artwork {
+                Image(illustration: artwork)
+                    .resizable().scaledToFit()
+                    .frame(width: featured ? 80 : 62, height: featured ? 60 : 46, alignment: .bottom)
+                    .shadow(color: .black.opacity(0.14), radius: 1.5, y: 1)
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(ink)
+                    .frame(width: 32, height: 26)
+                    .background(rim, in: RoundedRectangle(cornerRadius: 6))
+                    .padding(.horizontal, 6).padding(.top, 4)
+            }
+            ZStack {
+                if featured {
+                    Circle().fill(rim)
+                    Circle().strokeBorder(ink, lineWidth: 1.5)
+                }
+                Circle().fill(ink).frame(width: 7, height: 7)
+                    .overlay { Circle().strokeBorder(rim, lineWidth: 1) }
+            }
+            .frame(width: Self.anchorSize, height: Self.anchorSize)
         }
-        .padding(.horizontal, 3)
-        .padding(.top, 2)
     }
 }
 
@@ -935,12 +888,6 @@ private enum JourneySurfaceColors {
             : CGColor(srgbRed: 0.22, green: 0.20, blue: 0.18, alpha: 0.60)
     }
 
-    static func pinFill(isDark: Bool) -> CGColor {
-        isDark
-            ? CGColor(srgbRed: 0.935, green: 0.914, blue: 0.872, alpha: 1.0)
-            : CGColor(srgbRed: 0.145, green: 0.136, blue: 0.125, alpha: 1.0)
-    }
-
     static func pinRim(isDark: Bool) -> CGColor {
         isDark
             ? CGColor(srgbRed: 0.13, green: 0.12, blue: 0.11, alpha: 1.0)
@@ -957,12 +904,6 @@ private enum JourneySurfaceColors {
         isDark
             ? CGColor(srgbRed: 0.94, green: 0.92, blue: 0.88, alpha: 0.14)
             : CGColor(srgbRed: 0.14, green: 0.13, blue: 0.11, alpha: 0.13)
-    }
-
-    static func nativePinText(isDark: Bool) -> JourneyNativeColor {
-        isDark
-            ? JourneyNativeColor(red: 0.12, green: 0.11, blue: 0.10, alpha: 1.0)
-            : JourneyNativeColor(red: 0.985, green: 0.978, blue: 0.960, alpha: 1.0)
     }
 
     static func nativeCardInk(isDark: Bool) -> JourneyNativeColor {

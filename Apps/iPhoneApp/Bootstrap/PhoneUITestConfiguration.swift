@@ -17,6 +17,7 @@ struct PhoneUITestConfiguration {
     var timelineTurnsFixture = false
     var playerInteractionFixture = false
     var lifeIllustrationsFixture = false
+    var singleLocatedIllustrationFixture = false
     var documentChange: DocumentChange? = nil
     var useSilentAudio = false
     var padSpeechForPlayback = false
@@ -42,7 +43,8 @@ struct PhoneUITestConfiguration {
         let fixture = environment["MOMO_UI_TEST_IMPORT_FIXTURE"]
         var result = Self(runID: runID, rootURL: root, importFixture: fixture.map { ["1", "silence", "speech-playback"].contains($0) } ?? false)
         let timelineFixture = environment["MOMO_UI_TEST_TIMELINE_FIXTURE"]
-        result.lifeIllustrationsFixture = timelineFixture == "life-illustrations"
+        result.singleLocatedIllustrationFixture = timelineFixture == "life-illustrations-single-stop"
+        result.lifeIllustrationsFixture = timelineFixture == "life-illustrations" || result.singleLocatedIllustrationFixture
         result.timelineScrollFixture = timelineFixture == "scroll"
         result.timelineTurnsFixture = timelineFixture == "turns"
         result.playerInteractionFixture = timelineFixture == "player"
@@ -70,7 +72,8 @@ struct PhoneUITestConfiguration {
         struct Fixture: Decodable { let baseURL: URL; let credential: String }
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: documents.appendingPathComponent("life-illustrations-fixture.json")))
         guard ["127.0.0.1", "localhost"].contains(fixture.baseURL.host), fixture.baseURL.scheme == "http" else { throw FixtureError.invalidRunID }
-        let client = try AgentClient(baseURL: fixture.baseURL, credential: fixture.credential, assistantID: runID)
+        let credential = singleLocatedIllustrationFixture ? fixture.credential + "-single-stop" : fixture.credential
+        let client = try AgentClient(baseURL: fixture.baseURL, credential: credential, assistantID: runID)
         store.configure(client: client, scope: "life-illustrations-fixture-" + runID.uuidString)
         await store.refresh()
         store.startPolling()
