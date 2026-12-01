@@ -1667,6 +1667,25 @@ class SuperAgentGateway:
             return web.json_response({"ok": False, "error": "no_evidence_available"}, status=409)
         return web.json_response({"ok": True, **result})
 
+    def _ticket_summary_text(self, ticket: dict) -> str:
+        raw_summary = str(ticket.get("summary") or "").strip()
+        if not raw_summary and isinstance(ticket.get("report"), dict):
+            raw_summary = str(ticket["report"].get("summary") or "").strip()[:240]
+        if not raw_summary:
+            raw_assignments = ticket.get("assignments")
+            if isinstance(raw_assignments, list):
+                for assign in reversed(raw_assignments):
+                    if isinstance(assign, dict) and isinstance(assign.get("report"), dict):
+                        rep_sum = str(assign["report"].get("summary") or "").strip()
+                        if rep_sum:
+                            raw_summary = rep_sum[:240]
+                            break
+        if not raw_summary:
+            ended_info = ticket.get("ended")
+            if isinstance(ended_info, dict) and ended_info.get("reason"):
+                raw_summary = str(ended_info["reason"]).strip()[:240]
+        return raw_summary
+
     def _recent_proactive_ticket_summaries(
         self,
         *,
@@ -1674,7 +1693,14 @@ class SuperAgentGateway:
         now: float | None = None,
         max_items: int = 8,
     ) -> list[dict]:
+        from life_pulse import compute_proactive_engagement_records, is_deposited_summary
+
         ref_now = now if now is not None else time.time()
+        engagement_by_ticket = {
+            rec["ticket_id"]: rec
+            for rec in compute_proactive_engagement_records(self.data, now_ts=ref_now, lookback_days=7)
+            if rec.get("ticket_id")
+        }
         items: list[dict] = []
         for t in self._cached_tickets:
             if not isinstance(t, dict) or not t.get("id"):
@@ -1696,7 +1722,10 @@ class SuperAgentGateway:
                 "canceled",
                 "cancelled",
             )
+            raw_summary = self._ticket_summary_text(t)
             status_label = (ended_outcome or t_state or "ended") if is_ended else "open"
+            if status_label == "dropped" and is_deposited_summary(raw_summary):
+                status_label = "deposited"
             updated_at = (
                 self._iso_to_epoch(t.get("updatedAt"))
                 or (self._iso_to_epoch(ended_info.get("at")) if isinstance(ended_info, dict) else None)
@@ -1715,19 +1744,28 @@ class SuperAgentGateway:
                         if ticket_sid:
                             break
             same_source = bool(source_id and ticket_sid == source_id)
-            recent_enough = not is_ended or (updated_at is not None and (ref_now - updated_at) <= 12 * 3600)
+            recent_enough = not is_ended or (updated_at is not None and (ref_now - updated_at) <= 24 * 3600)
             if not same_source and not recent_enough:
                 continue
-            scope_txt = str(mandate.get("scope") or t.get("summary") or "").strip()[:140]
-            items.append(
-                {
-                    "id": tid,
-                    "title": str(t.get("title") or tid)[:80],
-                    "status": status_label,
-                    "same_source": same_source,
-                    **({"scope": scope_txt} if scope_txt else {}),
-                }
-            )
+            scope_txt = str(mandate.get("scope") or raw_summary or "").strip()[:140]
+            entry: dict = {
+                "id": tid,
+                "title": str(t.get("title") or tid)[:80],
+                "status": status_label,
+                "same_source": same_source,
+                **({"scope": scope_txt} if scope_txt else {}),
+            }
+            eng = engagement_by_ticket.get(tid)
+            if eng is not None:
+                entry["delivered_to_chat"] = True
+                entry["has_attachment"] = eng["has_attachment"]
+                entry["has_choice_card"] = eng["has_choice_card"]
+                entry["user_engagement"] = eng["engagement"]
+                if eng.get("user_reply_excerpt"):
+                    entry["user_reply_excerpt"] = eng["user_reply_excerpt"]
+            elif status_label in ("deposited", "dropped"):
+                entry["delivered_to_chat"] = False
+            items.append(entry)
             if len(items) >= max_items:
                 break
         return items
@@ -1841,14 +1879,32 @@ class SuperAgentGateway:
                 recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, now=now, max_items=6)
                 recent_ticket_note = ""
                 if recent_tickets:
-                    formatted_tickets = "；".join(
-                        f"{rt['id']}《{rt['title']}》[{rt['status']}{',同录音' if rt.get('same_source') else ''}]"
-                        for rt in recent_tickets
-                    )
+                    def _fmt_rt(rt: dict) -> str:
+                        tags = [str(rt["status"])]
+                        if rt.get("same_source"):
+                            tags.append("同录音")
+                        if rt.get("user_engagement"):
+                            tags.append(f"互动={rt['user_engagement']}")
+                        if rt.get("has_attachment"):
+                            tags.append("含附件")
+                        return f"{rt['id']}《{rt['title']}》[{','.join(tags)}]"
+
+                    formatted_tickets = "；".join(_fmt_rt(rt) for rt in recent_tickets)
                     recent_ticket_note = (
                         f"[近期相关工单：{formatted_tickets}。"
                         f"若本段仅是对上述已建单/已结案事项的延续或重复讨论且无新增独立诉求，请勿重复建单。]\n"
                     )
+
+                proactive_feedback_note = ""
+                try:
+                    from life_pulse import compute_proactive_engagement_feedback, format_proactive_feedback_lines
+
+                    fb = compute_proactive_engagement_feedback(self.data, now_ts=now, lookback_days=7, max_examples=3)
+                    fb_lines = format_proactive_feedback_lines(fb, max_replied=2, max_ignored=3)
+                    if fb_lines:
+                        proactive_feedback_note = "\n".join(fb_lines) + "\n"
+                except Exception:
+                    proactive_feedback_note = ""
 
                 title = payload.get("title") or sid
                 now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
@@ -1923,7 +1979,7 @@ class SuperAgentGateway:
                     trigger_id = f"momo:{event_id}"
                     text = (
                         f"[MoMo 同步录音转写 | source_id={sid} | 标题={title} | 录音时间={rec_time_label} | 当前时间={now_str} | 同步状态={sync_status}]\n"
-                        f"{date_anchor_note}{recent_ticket_note}{context_prefix}{body}"
+                        f"{date_anchor_note}{recent_ticket_note}{proactive_feedback_note}{context_prefix}{body}"
                     )
                     self.bridge.enqueue_trigger(
                         trigger_id=trigger_id,
@@ -3429,11 +3485,20 @@ class SuperAgentGateway:
         if not is_ended and is_proactive and t_stage == "person" and t_action in ("blocked", "failed") and not ticket.get("attention"):
             return None
 
+        from life_pulse import is_deposited_summary
+
+        raw_summary = self._ticket_summary_text(ticket) or None
+        is_deposited = is_deposited_summary(raw_summary)
+
         if is_ended:
             outcome = ended_outcome or t_state
             if outcome in ("dropped",):
-                mapped_state = "dropped"
-                native_state = "proactive:dropped" if is_proactive else "dropped"
+                if is_proactive and is_deposited:
+                    mapped_state = "completed"
+                    native_state = "proactive:deposited"
+                else:
+                    mapped_state = "dropped"
+                    native_state = "proactive:dropped" if is_proactive else "dropped"
             elif outcome in ("stopped", "canceled", "cancelled"):
                 mapped_state = "cancelled"
                 native_state = "stopped"
@@ -3466,17 +3531,6 @@ class SuperAgentGateway:
         created_at = self._iso_to_epoch(ticket.get("createdAt"))
         ended_at = self._iso_to_epoch(ended_info.get("at")) if isinstance(ended_info, dict) else None
         updated_at = self._iso_to_epoch(ticket.get("updatedAt")) or ended_at or created_at
-        raw_summary = str(ticket.get("summary") or "").strip() or None
-        raw_assignments = ticket.get("assignments")
-        if not raw_summary and isinstance(raw_assignments, list):
-            for assign in reversed(raw_assignments):
-                if isinstance(assign, dict) and isinstance(assign.get("report"), dict):
-                    rep_sum = str(assign["report"].get("summary") or "").strip()
-                    if rep_sum:
-                        raw_summary = rep_sum[:240]
-                        break
-        if not raw_summary and isinstance(ended_info, dict) and ended_info.get("reason"):
-            raw_summary = str(ended_info["reason"]).strip()[:240] or None
         if not is_ended and self._is_swallowed_agy_error_summary(raw_summary):
             raw_summary = "先前遇到临时网络或模型限流波动，正在自动恢复执行…"
 
@@ -3716,12 +3770,14 @@ class SuperAgentGateway:
                     title = "向你发起确认提问" if purpose == "attention" else "向对话发送回复"
                     detail = msg_txt[:220] if msg_txt else None
                 elif name == "orchestrator_report":
+                    from life_pulse import is_deposited_summary
+
                     kind = "report"
                     rep_state = str(args.get("state") or "")
                     rep_sum = " ".join(str(args.get("summary") or "").split()).strip()
                     label_map = {
                         "ready": "提交任务完成结论",
-                        "dropped": "核查后静默跳过",
+                        "dropped": "静默沉淀进记忆" if is_deposited_summary(rep_sum) else "核查后静默跳过",
                         "waiting": "阶段性汇报并等待",
                         "blocked": "汇报任务受阻",
                         "failed": "汇报执行失败",
@@ -3875,13 +3931,16 @@ class SuperAgentGateway:
                 source_key=f"work-detail:{tid}",
             )
 
+            from life_pulse import is_deposited_summary
+
+            deposited_done = is_deposited_summary(summary)
             status_labels = {
                 "queued": "排队等待执行",
                 "running": "正在等待你的确认" if attention_question else "正在执行",
                 "waiting_for_input": "等待你的确认",
                 "finalizing": "正在整理交付结果",
-                "completed": "已完成",
-                "dropped": "核查后静默跳过",
+                "completed": "静默沉淀进记忆" if deposited_done else "已完成",
+                "dropped": "静默沉淀进记忆" if deposited_done else "核查后静默跳过",
                 "cancelled": "已停止",
                 "failed": "无法完成",
             }
@@ -4626,6 +4685,7 @@ class SuperAgentGateway:
         except ValueError:
             limit = 20
         from life_context import build_life_context_pack
+        from life_pulse import compute_proactive_engagement_feedback
 
         if thread_id.startswith("transcript:") or source_id:
             raw_tid = thread_id.partition(":")[2]
@@ -4634,6 +4694,7 @@ class SuperAgentGateway:
                 sid, message_id=message_id, cursor=cursor, limit=limit
             )
             recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
+            proactive_feedback = compute_proactive_engagement_feedback(self.data)
             life_ctx = await asyncio.to_thread(
                 build_life_context_pack,
                 self.data,
@@ -4649,6 +4710,7 @@ class SuperAgentGateway:
                 "body": {
                     "source_id": sid,
                     **({"recent_tickets": recent_tickets} if recent_tickets else {}),
+                    **({"proactive_feedback": proactive_feedback} if proactive_feedback else {}),
                     **({"life_context": life_ctx} if life_ctx else {}),
                 },
             }
@@ -4674,6 +4736,7 @@ class SuperAgentGateway:
                 for row in reversed(sig_rows)
             ]
             recent_tickets = self._recent_proactive_ticket_summaries(max_items=8)
+            proactive_feedback = compute_proactive_engagement_feedback(self.data)
             life_ctx = await asyncio.to_thread(
                 build_life_context_pack,
                 self.data,
@@ -4689,6 +4752,7 @@ class SuperAgentGateway:
                     "body": {
                         "thread_id": clean_tid,
                         **({"recent_tickets": recent_tickets} if recent_tickets else {}),
+                        **({"proactive_feedback": proactive_feedback} if proactive_feedback else {}),
                         **({"life_context": life_ctx} if life_ctx else {}),
                     },
                 }
@@ -4916,10 +4980,22 @@ class SuperAgentGateway:
         )
 
     def _clean_outbound_reply_text(self, text: str, deliverables: list[dict] | None) -> str:
-        """Strip ugly raw workspace filesystem paths from chat bubbles once deliverables are attached."""
+        """Strip ugly raw workspace filesystem paths from chat bubbles once deliverables are attached.
+
+        Preserves any ```momo-choices JSON block untouched so interactive confirmation cards remain valid JSON.
+        """
         if not text or not deliverables:
             return text
-        cleaned = text
+        from life_pulse import _CHOICE_BLOCK_RE
+
+        saved_blocks: list[str] = []
+
+        def _stash(match: re.Match[str]) -> str:
+            idx = len(saved_blocks)
+            saved_blocks.append(match.group(0))
+            return f"__MOMO_CHOICE_BLOCK_{idx}__"
+
+        cleaned = _CHOICE_BLOCK_RE.sub(_stash, text)
         roots: list[str] = ["$DSH_SUPERAGENT_MOMO_WORKSPACE"]
         for root in (self.data / "workspace", self.dsh_work_dir):
             for candidate in (str(root), str(root.expanduser())):
@@ -4937,6 +5013,8 @@ class SuperAgentGateway:
             path_pat = rf"`?(?:{root_alt})/[^`\r\n]*?{re.escape(name)}`?"
             cleaned = re.sub(rf"\s*[：:]\s*{path_pat}(?P<end>[。！？.!?\s]*)$", lambda m: "。" if "。" in m.group("end") or "." in m.group("end") else m.group("end"), cleaned)
             cleaned = re.sub(path_pat, f"「{name}」", cleaned)
+        for idx, block in enumerate(saved_blocks):
+            cleaned = cleaned.replace(f"__MOMO_CHOICE_BLOCK_{idx}__", block)
         return cleaned.strip() or text
 
     async def handle_internal_outbound(self, request: web.Request) -> web.Response:

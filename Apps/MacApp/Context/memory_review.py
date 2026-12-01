@@ -314,7 +314,7 @@ DREAM_INSTRUCTION = """
    - 回查录音、`phone_context` 与用户聊天，不只提取工作会议：主动梳理并更新用户的**家庭与同住成员、宠物（名字及常见 ASR 同音词如“皮皮/屁屁”、品种猫/狗、外貌习性）、常驻城市与家/办公地点轨迹、运动娱乐与日常节律**（结合证据附带的 `acoustic_tags` / `acoustic_timeline_summary`：若 `bgm_dominant=true` 或 `media_likely=true`，主动剥离手机/电脑外放的音乐、短视频、赛事直播或同事个人经历；持续命中的环境声境如键盘敲击、猫咪叫/呼噜、烹饪、雨声、地铁等可佐证真实居家/办公/通勤节奏，但勿将原始声学数值写入 `MEMORY.md` 或 `USER.md`）。
    - 若当前 `USER.md` / `MEMORY.md` 尚未完整沉淀家庭结构、宠物具体物种与名字、或常驻城市与住处/办公地脉络，主动调用 `search_memory`（搜索居家、家人、猫狗宠物、回家/公司等跨日线索）配合 `read_memory_evidence` 与 `phone_context(kind='visits')` 回溯历史原音补齐，不必只看本批增量页。
    - 将稳定确认的家庭/宠物/常驻地/偏好画像维护进 `USER.md`；将活跃生活与工作索引维护进 `MEMORY.md`；需要展开的生活、家庭、地点或人物背景自然沉淀到对应活页（用温暖干净的管家笔触书写，清除冷冰冰的长篇免责套话或连篇“已撤回归因”流水账）。
-   - 若用户在聊天中明确表达了对主动提醒的话题、时机或打扰分寸偏好，将其整理保存至 `PROACTIVE_PREFERENCES.md`（单次说“这次不用”不视为长期退订）。
+   - 若用户在聊天中明确表达了对主动提醒的话题、时机或打扰分寸偏好，将其整理保存至 `PROACTIVE_PREFERENCES.md`（单次说“这次不用”不视为长期退订）；同时参考末页 `final_synthesis_context.proactive_feedback` 中过去 7 天的真实互动统计（用户实际回复/点选的主题 vs 多次已读未回的附件类型），将跨日稳定呈现的品味偏好自然沉淀进 `PROACTIVE_PREFERENCES.md`（例如哪类内容用户更偏好静默沉淀进记忆活页而非直接推聊天，哪类事项更偏好交互选择卡片一键确认）。
    - 对确有长期价值的候选说话人用 relabel_speakers 提交精确片段建议；仅在收到 applied 回执后按已确认身份记述。
 2. 【知识库有机归整、自动 Compact 与 COLD 归档（`notebook(action='list'/'read'/'write'/'move'/'remove')` + `memory`）】
    - 先用 `notebook(action='list')` 审视相关目录与字数，保持知识库精悍清晰：

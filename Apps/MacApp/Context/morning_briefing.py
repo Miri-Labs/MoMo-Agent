@@ -376,12 +376,16 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
     if connector_digest:
         evidence_list.append({"recent_connector_updates": connector_digest})
 
+    substantive_requests = [
+        (msg, at) for msg, at in requests
+        if len(" ".join(msg.split())) >= 6
+    ]
     fallback = None
     if recordings:
         rec0 = recordings[0]
         fallback = f"昨日至近期的录音（{rec0['time_local']}）与今日待办已就绪，稍后可随时展开梳理。"
-    elif requests:
-        last, at = requests[0]
+    elif substantive_requests:
+        last, at = substantive_requests[0]
         preview = " ".join(last.split())
         if len(preview) > 100:
             preview = preview[:99] + "…"
