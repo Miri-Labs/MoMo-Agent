@@ -13,6 +13,10 @@ public struct SpeechBundleStatus: Codable, Sendable {
     public let idleEvictionSeconds: Double
     public let lastUsedUnix: Double?
     public let thermalState: String
+
+    public var allAvailable: Bool {
+        sileroAvailable && mossAvailable && redimnetAvailable
+    }
 }
 
 /// Manages lazy loading, serial CoreML execution, and automatic idle eviction of
@@ -54,21 +58,32 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     public var redimnetDir: URL { modelsRoot.appendingPathComponent("ReDimNet2Plus", isDirectory: true) }
 
     public var sileroAvailable: Bool {
-        FileManager.default.fileExists(atPath: sileroDir.appendingPathComponent("SileroVAD.mlmodelc").path)
+        let fm = FileManager.default
+        return fm.fileExists(atPath: sileroDir.appendingPathComponent("SileroVAD.mlmodelc/weights/weight.bin").path)
+            && fm.fileExists(atPath: sileroDir.appendingPathComponent("SileroVAD.mlmodelc/model.mil").path)
     }
 
     public var mossAvailable: Bool {
         let fm = FileManager.default
-        return fm.fileExists(atPath: mossDir.appendingPathComponent("MOSSAudioEncoder.mlmodelc").path)
-            && fm.fileExists(atPath: mossDir.appendingPathComponent("MOSSDecoder.mlmodelc").path)
+        return fm.fileExists(atPath: mossDir.appendingPathComponent("MOSSAudioEncoder.mlmodelc/weights/weight.bin").path)
+            && fm.fileExists(atPath: mossDir.appendingPathComponent("MOSSDecoder.mlmodelc/weights/weight.bin").path)
             && fm.fileExists(atPath: mossDir.appendingPathComponent("embedding.int8.bin").path)
             && fm.fileExists(atPath: mossDir.appendingPathComponent("moss_coreml_config.json").path)
+            && fm.fileExists(atPath: mossDir.appendingPathComponent("whisper_mel_filters_80x201.bin").path)
+            && fm.fileExists(atPath: mossDir.appendingPathComponent("vocab.json").path)
+            && fm.fileExists(atPath: mossDir.appendingPathComponent("merges.txt").path)
     }
 
     public var redimnetAvailable: Bool {
         let fm = FileManager.default
-        return fm.fileExists(atPath: redimnetDir.appendingPathComponent("ReDimNet2Plus.mlmodelc").path)
+        return fm.fileExists(atPath: redimnetDir.appendingPathComponent("ReDimNet2Plus.mlmodelc/weights/weight.bin").path)
             && fm.fileExists(atPath: redimnetDir.appendingPathComponent("redimnet2_config.json").path)
+            && fm.fileExists(atPath: redimnetDir.appendingPathComponent("mel_filterbank_72x256.bin").path)
+            && fm.fileExists(atPath: redimnetDir.appendingPathComponent("hamming_window_400.bin").path)
+    }
+
+    public var allAvailable: Bool {
+        sileroAvailable && mossAvailable && redimnetAvailable
     }
 
     public func status() -> SpeechBundleStatus {
@@ -94,7 +109,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         lastUsedDate = Date()
-        if let existing = vad { return existing }
+        if let existing = vad, (existing.usesCoreML || !sileroAvailable) { return existing }
         let url = sileroAvailable ? sileroDir.appendingPathComponent("SileroVAD.mlmodelc") : nil
         let runner = SileroVADRunner(modelURL: url)
         vad = runner
@@ -107,7 +122,9 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         lastUsedDate = Date()
         if let existing = moss { return existing }
         guard mossAvailable else {
-            throw SpeechEngineError.invalidBundle("MOSSCoreML bundle missing in \(mossDir.path)")
+            throw SpeechEngineError.invalidBundle(
+                "MOSSCoreML bundle missing in \(mossDir.path). Download Mac speech models in Settings (Voiceprints & Transcription) or run: uv run Native/SpeechVendor/prepare-mac-speech-models.py"
+            )
         }
         let engine = try MOSSTranscriber(bundleDirectory: mossDir)
         moss = engine
@@ -126,7 +143,9 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     /// holding two full model instances in unified memory simultaneously.
     public func makeFallbackMOSS(computeMode: MOSSTranscriber.ComputeMode) throws -> MOSSTranscriber {
         guard mossAvailable else {
-            throw SpeechEngineError.invalidBundle("MOSSCoreML bundle missing in \(mossDir.path)")
+            throw SpeechEngineError.invalidBundle(
+                "MOSSCoreML bundle missing in \(mossDir.path). Download Mac speech models in Settings (Voiceprints & Transcription) or run: uv run Native/SpeechVendor/prepare-mac-speech-models.py"
+            )
         }
         return try MOSSTranscriber(bundleDirectory: mossDir, computeMode: computeMode)
     }
@@ -137,7 +156,9 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         lastUsedDate = Date()
         if let existing = redimnet { return existing }
         guard redimnetAvailable else {
-            throw SpeechEngineError.invalidBundle("ReDimNet2Plus bundle missing in \(redimnetDir.path)")
+            throw SpeechEngineError.invalidBundle(
+                "ReDimNet2Plus bundle missing in \(redimnetDir.path). Download Mac speech models in Settings (Voiceprints & Transcription) or run: uv run Native/SpeechVendor/prepare-mac-speech-models.py"
+            )
         }
         let encoder = try ReDimNetVoiceEncoder(bundleDirectory: redimnetDir)
         redimnet = encoder

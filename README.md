@@ -129,6 +129,18 @@ To build the Mac app from source after step 1, run:
 xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Release build
 ```
 
+**Mac CoreML Speech Models (`speech-coreml-v1`, ~1.33 GB)**: On Apple Silicon Macs, MoMo Agent runs native CoreML transcription, speaker diarization, and voiceprint matching (`MOSS-Transcribe-Diarize 0.9B`, `ReDimNet2+`, and `Silero VAD v6`). The Mac app automatically downloads and SHA-256 verifies these models from the [`models-mac-speech-coreml-v1`](https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1) release into `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/` (progress and retry are shown in **Settings → Voiceprints & Transcription**). You can also pre-download them via CLI, or export them locally from upstream Hugging Face checkpoints:
+
+```bash
+# Option A: Download and verify the official CoreML bundle via CLI
+uv run Native/SpeechVendor/prepare-mac-speech-models.py
+
+# Option B: Reproducible local CoreML export from upstream weights (see Tools/*/export_*_coreml.py)
+# Tools/SileroVADCoreML/export_silero_vad_coreml.py
+# Tools/ReDimNetCoreML/export_redimnet2_coreml.py
+# Tools/MOSSCoreML/export_moss_coreml.py
+```
+
 #### 3. Install the iPhone and Watch apps
 
 1. Sign in to your Apple developer account in Xcode. Enable Developer Mode on the iPhone and paired Apple Watch.

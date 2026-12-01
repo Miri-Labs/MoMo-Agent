@@ -129,6 +129,18 @@ bash Scripts/build-tailscale-kit.sh
 xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Release build
 ```
 
+**Mac 端 CoreML 语音与声纹模型（`speech-coreml-v1`，约 1.33 GB）**：在 Apple Silicon Mac 上，本地转录、说话人区分与声纹识别使用原生 CoreML 模型（`MOSS-Transcribe-Diarize 0.9B`、`ReDimNet2+`、`Silero VAD v6`）。Mac App 启动后会自动从 [`models-mac-speech-coreml-v1`](https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1) 下载并校验 SHA-256 至 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/`（可在 Mac「设置 → 声纹与转录」查看进度或手动重试）。也可通过命令行预先准备，或使用仓库脚本从上游权重自行导出：
+
+```bash
+# 方式 A：命令行一键下载并校验官方 CoreML 模型包（支持 --base-url 指定镜像与断点续传）
+uv run Native/SpeechVendor/prepare-mac-speech-models.py
+
+# 方式 B：从上游开源权重本地自行导出 CoreML（用法见各脚本头部注释）
+# Tools/SileroVADCoreML/export_silero_vad_coreml.py
+# Tools/ReDimNetCoreML/export_redimnet2_coreml.py
+# Tools/MOSSCoreML/export_moss_coreml.py
+```
+
 #### 3. 安装 iPhone 和手表 App
 
 1. 在 Xcode 中登录 Apple 开发者账号。在 iPhone 和配对的 Apple Watch 上启用开发者模式。

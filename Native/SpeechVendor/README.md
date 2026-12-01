@@ -30,6 +30,22 @@ App 的 `Speech/` 包含 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`、
 
 下载中断时保留完整的 HTTP 分块；重试从已保存位置继续。下载、校验和模型加载均不在主线程运行。模型成功加载后才保存选择；切换不重跑已有转录。历史的 FluidAudio 实施记录及模型清单只用于追溯旧版本。
 
+## Mac 原生 Core ML 语音与声纹模型（`speech-coreml-v1`）
+
+Apple Silicon Mac 端通过 `Packages/MoMoMacSpeech` 运行原生 Core ML 语音引擎（`SileroVAD`、`ReDimNet2Plus`、`MOSSCoreML`），不依赖 `sherpa-onnx`。
+
+- **官方权重发布**：[`models-mac-speech-coreml-v1`](https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-mac-speech-coreml-v1)（总计 30 个运行文件，约 1.33 GB，固定 SHA-256 清单见 [`mac-speech-coreml-v1.json`](../../Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json)）。
+- **自动下载**：`MoMoAgentMac` 启动检测到 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/` 缺件时自动断点续传下载并逐文件校验 SHA-256；也可在 Mac「设置 → 声纹与转录」查看进度或重试。
+- **命令行准备**：
+
+```sh
+uv run Native/SpeechVendor/prepare-mac-speech-models.py
+# 仅校验已有目录：
+uv run Native/SpeechVendor/prepare-mac-speech-models.py --verify-only
+```
+
+- **从上游源码本地导出**：`Tools/SileroVADCoreML/export_silero_vad_coreml.py`、`Tools/ReDimNetCoreML/export_redimnet2_coreml.py`、`Tools/MOSSCoreML/export_moss_coreml.py`。
+
 ## sherpa 接口补丁
 
 首次打开 Xcode 或运行依赖 MoMoAgentKit 的 SwiftPM 命令前，先准备固定运行库。脚本从 sherpa-onnx 的公开仓库取固定提交，校验上游归档的 SHA256，并用 Xcode 构建 iOS 和 macOS 框架。再次运行会逐文件校验并复用现有框架。

@@ -165,6 +165,10 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     private var transcriptionSection: some View {
         Section("转录") {
+            if model.speechHost.hasMissingModels || model.speechHost.downloadState != .idle {
+                modelDownloadRow
+            }
+
             Toggle(isOn: Binding(
                 get: { !settings.paused },
                 set: { active in
@@ -199,6 +203,78 @@ struct DesktopVoiceprintsAndSpeechView: View {
             TextField("热词", text: $hotwordsText, prompt: Text("人名、专有名词，逗号分隔"))
                 .onSubmit { Task { await saveSettings(silent: false) } }
         }
+    }
+
+    @ViewBuilder
+    private var modelDownloadRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch model.speechHost.downloadState {
+            case .downloading(let received, let total, _):
+                let fraction = total > 0 ? min(1.0, max(0.0, Double(received) / Double(total))) : 0.0
+                HStack {
+                    Text("正在下载 Mac 语音与声纹模型")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Text("\(Self.formatByteCount(received)) / \(Self.formatByteCount(total))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("取消") {
+                        model.speechHost.cancelModelDownload()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+
+            case .verifying(let received, let total, _):
+                HStack {
+                    ProgressView().controlSize(.mini)
+                    Text("正在校验语音模型完整性…")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Text("\(Self.formatByteCount(received)) / \(Self.formatByteCount(total))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+            case .failed(let message):
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mac 语音模型下载失败")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(MoMoPalette.failure)
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("重试下载") {
+                        model.speechHost.ensureModelsDownloaded()
+                    }
+                }
+
+            case .idle:
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("缺少 Mac CoreML 语音模型")
+                            .font(.callout.weight(.medium))
+                        Text("缺少：\(model.speechHost.missingModelNames.joined(separator: "、"))（约 1.33 GB，下载后自动启用本地转录与声纹）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("下载语音模型") {
+                        model.speechHost.ensureModelsDownloaded()
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private static func formatByteCount(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
     // MARK: - 3. Advanced (Collapsed by default)

@@ -417,6 +417,7 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
         case 401: reason = "Unauthorized"
         case 404: reason = "Not Found"
         case 422: reason = "Unprocessable Entity"
+        case 503: reason = "Service Unavailable"
         default: reason = "Internal Server Error"
         }
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
