@@ -298,7 +298,7 @@ public struct RecordingSearchMatch: Decodable, Identifiable, Sendable {
     }
 }
 
-public struct SourceTextSpan: Decodable, Sendable, Identifiable, Equatable {
+public struct SourceTextSpan: Codable, Sendable, Identifiable, Equatable {
     public let timezoneOffset: Int?
     public let endAt: Double?
     public let id: String

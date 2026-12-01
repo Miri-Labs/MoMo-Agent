@@ -319,12 +319,19 @@ final class AudioUploadCoordinator {
     /// and keeps `BGProcessingTask` scheduled.
     func deliverInBackgroundPass() async throws {
         let passStartedAt = ContinuousClock.now
+        async let transcriptSync: Void = syncRemoteTranscriptsFromMac(
+            maxWait: .seconds(22), cancelOnTimeout: true, quickBackground: true
+        )
         // Prevent any active foreground pass's defer from spawning an extra foreground grant behind our back.
         retryScheduled = false
         while let existing = uploadTask {
             let err = await existing.value
             try Task.checkCancellation()
-            if let err { throw err }
+            if let err {
+                await transcriptSync
+                try Task.checkCancellation()
+                throw err
+            }
         }
         let token = UUID()
         uploadTaskToken = token
@@ -358,21 +365,9 @@ final class AudioUploadCoordinator {
             task.cancel()
         }
         try Task.checkCancellation()
-        if let failure {
-            throw failure
-        }
-        // Best-effort quick transcript pull using the remaining time in the 25s OS background grant
-        // so Watch recordings automatically pull Mac transcripts without waiting for foreground open.
-        let elapsed = passStartedAt.duration(to: .now)
-        let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-        let remainingBudget = min(14.0, max(0.0, 22.0 - elapsedSeconds))
-        if !Task.isCancelled && remainingBudget >= 4.0 {
-            await syncRemoteTranscriptsFromMac(
-                maxWait: .milliseconds(Int(remainingBudget * 1000)),
-                cancelOnTimeout: true,
-                quickBackground: true
-            )
-        }
+        await transcriptSync
+        try Task.checkCancellation()
+        if let failure { throw failure }
     }
 
     func refreshCounts() async {
@@ -1487,10 +1482,10 @@ final class AudioUploadCoordinator {
         quickBackground: Bool = false
     ) async {
         if let existing = syncTask {
-            await Self.awaitTaskWithBudget(existing, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
+            await Self.awaitTaskWithBudget(existing, maxWait: maxWait, cancelOnTimeout: false)
             if !force || Task.isCancelled { return }
             if let stillRunning = syncTask {
-                await Self.awaitTaskWithBudget(stillRunning, maxWait: maxWait, cancelOnTimeout: cancelOnTimeout)
+                await Self.awaitTaskWithBudget(stillRunning, maxWait: maxWait, cancelOnTimeout: false)
                 if syncTask != nil || Task.isCancelled { return }
             }
         }
@@ -1646,6 +1641,12 @@ final class AudioUploadCoordinator {
                         var allRawSpans: [SourceTextSpan] = []
                         var seenSpanIDs = Set<String>()
                         var textOffset = 0
+                        let saved = try await archive.macTranscriptDownloadPages(sourceID: src.id, revision: src.revision)
+                        for page in saved {
+                            let spans = try JSONDecoder().decode([SourceTextSpan].self, from: page.spans)
+                            allRawSpans.append(contentsOf: spans.filter { seenSpanIDs.insert($0.id).inserted })
+                            textOffset = page.nextOffset
+                        }
                         var pageGuard = 0
                         var completedAllPages = false
                         while pageGuard < 512 {
@@ -1660,12 +1661,23 @@ final class AudioUploadCoordinator {
                                 compact: true,
                                 timeout: sourceTextTimeout
                             )
+                            guard textPage.sourceRevision == src.revision, textPage.offset == textOffset,
+                                  textPage.end >= textOffset, textPage.end <= textPage.totalCharacters,
+                                  textPage.nextOffset == (textPage.end < textPage.totalCharacters ? textPage.end : nil),
+                                  textPage.nextOffset == nil || textPage.end > textOffset else {
+                                throw ArchiveError.invalidQuery
+                            }
                             if let batchSpans = textPage.spans {
                                 for sp in batchSpans where seenSpanIDs.insert(sp.id).inserted {
                                     allRawSpans.append(sp)
                                 }
                             }
                             if let next = textPage.nextOffset, next > textOffset {
+                                try await archive.saveMacTranscriptDownloadPage(
+                                    sourceID: src.id, revision: src.revision, sessionID: sessionUUID,
+                                    offset: textOffset, nextOffset: next,
+                                    spans: try JSONEncoder().encode(textPage.spans ?? [])
+                                )
                                 textOffset = next
                             } else {
                                 completedAllPages = true

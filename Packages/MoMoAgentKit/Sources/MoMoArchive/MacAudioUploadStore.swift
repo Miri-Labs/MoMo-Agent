@@ -221,16 +221,48 @@ extension ArchiveStore {
         return result
     }
 
-    public func setMacSyncedSourceRevision(sourceID: String, revision: String) throws {
+    /// Only complete, consecutive pages of one revision may seed a resumed download.
+    public func macTranscriptDownloadPages(sourceID: String, revision: String) throws -> [(nextOffset: Int, spans: Data)] {
+        try database.execute("DELETE FROM mac_transcript_download_pages WHERE source_id = ? AND revision != ?", [.text(sourceID), .text(revision)])
+        let rows = try database.rows("""
+            SELECT offset, next_offset, spans FROM mac_transcript_download_pages
+            WHERE source_id = ? AND revision = ? ORDER BY offset
+            """, [.text(sourceID), .text(revision)])
+        var offset = 0
+        var pages: [(nextOffset: Int, spans: Data)] = []
+        for row in rows {
+            guard try row.requireInt(0) == offset else { break }
+            offset = Int(try row.requireInt(1))
+            pages.append((offset, try row.requireData(2)))
+        }
+        return pages
+    }
+
+    public func saveMacTranscriptDownloadPage(sourceID: String, revision: String, sessionID: UUID,
+                                             offset: Int, nextOffset: Int, spans: Data) throws {
         try database.execute("""
-            INSERT INTO mac_synced_source_revisions(source_id, revision, updated_at)
-            VALUES(?, ?, ?)
-            ON CONFLICT(source_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at
-            """, [.text(sourceID), .text(revision), .double(Date().timeIntervalSince1970)])
+            INSERT OR REPLACE INTO mac_transcript_download_pages(source_id, revision, session_id, offset, next_offset, spans)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """, [.text(sourceID), .text(revision), .text(sessionID.uuidString),
+                  .integer(Int64(offset)), .integer(Int64(nextOffset)), .blob(spans)])
+    }
+
+    public func setMacSyncedSourceRevision(sourceID: String, revision: String) throws {
+        try database.transaction {
+            try database.execute("""
+                INSERT INTO mac_synced_source_revisions(source_id, revision, updated_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at
+                """, [.text(sourceID), .text(revision), .double(Date().timeIntervalSince1970)])
+            try database.execute("DELETE FROM mac_transcript_download_pages WHERE source_id = ?", [.text(sourceID)])
+        }
     }
 
     public func clearMacSyncedSourceRevisions() throws {
-        try database.execute("DELETE FROM mac_synced_source_revisions")
+        try database.transaction {
+            try database.execute("DELETE FROM mac_synced_source_revisions")
+            try database.execute("DELETE FROM mac_transcript_download_pages")
+        }
     }
 
     /// Returns uploaded chunk IDs whose local `transcription_jobs` row is still pending so iPhone
