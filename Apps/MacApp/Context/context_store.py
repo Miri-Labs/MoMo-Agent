@@ -378,14 +378,18 @@ class ContextStore:
                 source_id = f'{reference["library_id"]}/{session_id}'
                 row = self.source(source_id)
                 version, generation = session["version"], session["generation"]
-                if row["version"] != version or row["generation"] != generation:
+                # Append-only live transcription and speaker-relabel refreshes bump `version`
+                # while keeping `generation` and prior `span_id`s intact. Reject only when the
+                # session was replaced (`generation` changed), server is behind the quoted
+                # version (`row["version"] < version`), deleted, or any selected span is gone.
+                if row["generation"] != generation or row["version"] < version:
                     raise Conflict("Recording reference changed")
                 wanted = set(session["span_ids"])
                 matches = [span for span in json.loads(row["payload"])["spans"] if span["id"].lower() in wanted]
                 if len(matches) != len(wanted) or {span["id"].lower() for span in matches} != wanted:
                     raise Conflict("Recording reference changed")
                 for span in self._apply_speaker_overrides(source_id, matches):
-                    citation = f'momoagent://source/{session_id}/{span["id"]}?version={version}&generation={generation}'
+                    citation = f'momoagent://source/{session_id}/{span["id"]}?version={row["version"]}&generation={row["generation"]}'
                     selected.append(dict(span, citation_url=citation))
         return sorted(selected, key=lambda span: span["recorded_at"])
 
