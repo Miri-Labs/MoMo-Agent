@@ -486,11 +486,13 @@ def prepare_superagent(
     runner = superagent_runner_dir(data)
     marker = runner / "prepared.json"
     expected = superagent_fingerprint()
+    previous_dsh: str | None = None
     if marker.is_file() and (runner / "node_modules/.bin/dsh").exists():
         try:
             current = json.loads(marker.read_text(encoding="utf-8"))
         except ValueError:
             current = {}
+        previous_dsh = current.get("dsh_version") if isinstance(current, dict) else None
         if _superagent_identity(current) == _superagent_identity(expected):
             # Refresh symlinked file: package if source moved, otherwise fast-return.
             if current != expected:
@@ -506,6 +508,10 @@ def prepare_superagent(
             return
 
     runner.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if previous_dsh and previous_dsh != expected["dsh_version"]:
+        # Drop the runner's previous pnpm-lock.yaml on dsh major/minor/rc upgrades so transitive
+        # peers (e.g. dsh-client-ui-slots, cordis-plugin-group) resolve cleanly to the new release.
+        (runner / "pnpm-lock.yaml").unlink(missing_ok=True)
     _write_runner_manifest(runner)
     progress("agent")
     offline = subprocess.run(
