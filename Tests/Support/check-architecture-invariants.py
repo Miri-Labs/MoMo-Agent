@@ -161,12 +161,24 @@ def main() -> int:
     check("case longForeground" in conn_mgr
           and "func reportUnansweredRequest(" in conn_mgr
           and "backoffResetAfter" in conn_mgr
-          and "isProbingLiveSession" in conn_mgr,
-          "PhoneMacConnectionManager.swift: must implement long-resume fast probe, silent-socket check, stability window, and non-disruptive live probe")
+          and "isProbingLiveSession" in conn_mgr
+          and "case liveness" in conn_mgr
+          and "func recordRuntimeEpoch(" in conn_mgr,
+          "PhoneMacConnectionManager.swift: must implement long-resume fast probe, silent-socket check, stability window, non-disruptive live probe, liveness lease, and runtime_epoch tracking")
     relay_transport = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayTransport.swift")
     check("private actor RelaySessionPool" in relay_transport
-          and "t: \"hcancel\"" in relay_transport,
-          "RelayTransport.swift: must multiplex concurrent streams over a persistent E2E WebSocket session with hcancel")
+          and "t: \"hcancel\"" in relay_transport
+          and "struct RelayPingPolicy" in relay_transport
+          and "poolGeneration" in relay_transport
+          and "func probeFresh(" in relay_transport,
+          "RelayTransport.swift: must multiplex concurrent streams with hcancel, 2-strike traffic-aware ping policy, poolGeneration fencing, and probeFresh")
+    relay_py = read("Apps/MacApp/Access/relay_access.py")
+    check("STABILITY_RESET_SECONDS" in relay_py
+          and "IDLE_ROOM_SECONDS" in relay_py
+          and "CONTROL_SEND_TIMEOUT_SECONDS" in relay_py,
+          "relay_access.py: must enforce stability-window backoff reset, idle room reaping, and bounded control writes")
+    check("runtime_epoch" in access_py,
+          "access_server.py: must emit runtime_epoch in connection_metadata for stale-handle detection")
 
     # 11. Remote Desktop UU-style low-latency invariants (zero-alloc multi-source UDP bridge, NV12 zero-copy, async capture, fast in-process input)
     momo_media = read("Vendor/TailscaleKit/momo_media.go")
