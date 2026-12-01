@@ -186,6 +186,13 @@ final class ArchiveDatabase: @unchecked Sendable {
                 try execute("DROP INDEX IF EXISTS mac_audio_uploads_state")
             }
             try execute("CREATE INDEX IF NOT EXISTS mac_audio_uploads_state ON mac_audio_uploads(upload_state, next_retry_at, chunk_id)")
+            try execute("""
+                CREATE TABLE IF NOT EXISTS mac_transcript_download_pages(
+                    source_id TEXT NOT NULL, revision TEXT NOT NULL,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL, next_offset INTEGER NOT NULL CHECK(next_offset > offset),
+                    spans BLOB NOT NULL, PRIMARY KEY(source_id, offset))
+                """)
             try execute("CREATE TABLE IF NOT EXISTS mac_synced_source_revisions(source_id TEXT PRIMARY KEY,revision TEXT NOT NULL,updated_at REAL NOT NULL)")
             // Overlap joining reads one durable neighbor, not every completed window in a long recording.
             try execute("CREATE INDEX IF NOT EXISTS analysis_windows_core_ends ON analysis_windows(configuration_hash,epoch_id,json_extract(CAST(descriptor AS TEXT),'$.coreFrames.start')+json_extract(CAST(descriptor AS TEXT),'$.coreFrames.count')) WHERE state='complete'")

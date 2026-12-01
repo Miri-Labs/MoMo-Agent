@@ -598,6 +598,62 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(counts.failed, 1)
     }
 
+    func testBackgroundDownloadResumesAfterRestartWhileUploadsFail() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), session = UUID()
+        let date = Date().addingTimeInterval(-60)
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 1, wallClock: date)
+        let source = "\(archive.libraryInstanceID.uuidString.lowercased())/\(session.uuidString.lowercased())"
+        let revision = "1:2:abc:0"
+        let spanIDs = [UUID().uuidString, UUID().uuidString]
+
+        for pass in 1...2 {
+            let store = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+            let client = try makeStubClient { request, _ in
+                let url = request.url!
+                var body: [String: Any]
+                switch url.lastPathComponent {
+                case "sources":
+                    body = ["revision": 2, "items": [["id": source, "revision": revision, "text_sha256": "abc",
+                            "total_characters": 6, "preview": "", "recorded_at": date.timeIntervalSince1970]]]
+                case "source":
+                    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                    let offset = Int(query?.first { $0.name == "offset" }?.value ?? "0")
+                    if pass == 1 && offset == 3 { return (503, [:], Data()) }
+                    if pass == 2 && offset == 0 {
+                        XCTFail("The second launch requested the first page again")
+                        return (409, [:], Data())
+                    }
+                    let index = offset == 0 ? 0 : 1
+                    let text = index == 0 ? "one" : "two"
+                    body = ["source_revision": revision, "offset": index * 3, "end": (index + 1) * 3,
+                            "total_characters": 6, "text": "", "spans": [["id": spanIDs[index], "text": text,
+                            "recorded_at": date.timeIntervalSince1970 + Double(index) * 0.5]]]
+                    if index == 0 { body["next_offset"] = 3 }
+                case "batch-status": body = ["statuses": [:]]
+                default: return (503, [:], Data())
+                }
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            let probe = MacSpeechStatusProbe(client: client)
+            let uploader = AudioUploadCoordinator(archive: store, deviceID: device, speechStatusProvider: { probe })
+            _ = try? await uploader.deliverInBackgroundPass()
+            let pages = try await store.macTranscriptDownloadPages(sourceID: source, revision: revision)
+            let revisions = try await store.macSyncedSourceRevisions()
+            if pass == 1 {
+                XCTAssertEqual(pages.map(\.nextOffset), [3])
+                XCTAssertNil(revisions[source])
+            } else {
+                XCTAssertTrue(pages.isEmpty)
+                XCTAssertEqual(revisions[source], revision)
+                let snapshot = try await store.transcriptSnapshot(sessionID: session)
+                XCTAssertEqual(snapshot.document.spans.map(\.text), ["one", "two"])
+            }
+        }
+    }
+
     /// Slice 5 (Background delivery budget ownership & failure propagation): When Mac returns 503,
     /// `deliverInBackgroundPass()` throws so `PhoneContextDelivery` reports `success == false`
     /// and keeps `BGProcessingTask` scheduled for retry.
