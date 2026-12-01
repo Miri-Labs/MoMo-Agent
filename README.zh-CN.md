@@ -129,7 +129,7 @@ bash Scripts/build-tailscale-kit.sh
 xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Release build
 ```
 
-**Mac 端 CoreML 语音与声纹模型（`speech-coreml-v1`，约 1.33 GB）**：在 Apple Silicon Mac 上，本地转录、说话人区分与声纹识别使用原生 CoreML 模型（`MOSS-Transcribe-Diarize 0.9B`、`ReDimNet2+`、`Silero VAD v6`）。官方预编译模型包托管在 Hugging Face：[`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)。Mac App 启动后会自动下载并校验 SHA-256 至 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/`（可在「设置 → 声纹与转录」查看进度或手动重试）；也可以用命令行下载（支持 `hf-mirror.com` 镜像）或本地从上游权重导出，详见 [`install.md`](./install.md#mac-speech-coreml-models)：
+**Mac 端 CoreML 语音、声纹与环境声模型（`speech-coreml-v1`，约 1.41 GB）**：在 Apple Silicon Mac 上，本地转录、说话人区分、声纹识别与环境声学感知使用原生 CoreML 模型（`MOSS-Transcribe-Diarize 0.9B`、`ReDimNet2+`、`Silero VAD v6`、`MIT/ast-finetuned-audioset`）。官方预编译模型包托管在 Hugging Face：[`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)。Mac App 启动后会自动下载并校验 SHA-256 至 `~/Library/Application Support/MoMoAgent/Agent/models/speech-coreml-v1/`（可在「设置 → 声纹与转录」查看进度或手动重试）；也可以用命令行下载（支持 `hf-mirror.com` 镜像）或本地从上游权重导出，详见 [`install.md`](./install.md#mac-speech-coreml-models)：
 
 ```bash
 # 方式 A：命令行一键下载并校验 SHA-256（支持国内镜像）
@@ -145,6 +145,7 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 # Tools/SileroVADCoreML/export_silero_vad_coreml.py
 # Tools/ReDimNetCoreML/export_redimnet2_coreml.py
 # Tools/MOSSCoreML/export_moss_coreml.py
+# Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py
 ```
 
 #### 3. 安装 iPhone 和手表 App

@@ -1,6 +1,6 @@
 {
   "identifier": "momo-mac-speech-coreml-v1",
-  "baseURL": "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/a9ff86187e79a5ce943c2a3975516b61356e71f7/",
+  "baseURL": "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/ef0558726e736ebb1dbea3fb45bcadb4457df124/",
   "files": [
     {
       "path": "SileroVAD/silero_vad_config.json",
@@ -181,6 +181,60 @@
       "asset": "MOSSCoreML/embedding.int8.bin",
       "byteCount": 155886400,
       "sha256": "72f5e4a441f126c562341ff80c6440fce9c058efd51dc6ae01d0d89ad3a7fa46"
+    },
+    {
+      "path": "AudioSetAST/ast_config.json",
+      "asset": "AudioSetAST/ast_config.json",
+      "byteCount": 2034,
+      "sha256": "b3e7776d6d43ada4dab302c595f53ce86da427bf0164bfaa4ba7784bf6b8a343"
+    },
+    {
+      "path": "AudioSetAST/audioset_labels.json",
+      "asset": "AudioSetAST/audioset_labels.json",
+      "byteCount": 8975,
+      "sha256": "b89006c73acbd350ce10fb8d73e18f71a04a36c9a47c207ca01318da8a444524"
+    },
+    {
+      "path": "AudioSetAST/hanning_window_400.bin",
+      "asset": "AudioSetAST/hanning_window_400.bin",
+      "byteCount": 1600,
+      "sha256": "378123c18692bacb91d2c4a12eb7ce4d16bc4fe64f85761c4c5be8e4c31230a6"
+    },
+    {
+      "path": "AudioSetAST/kaldi_mel_128x257.bin",
+      "asset": "AudioSetAST/kaldi_mel_128x257.bin",
+      "byteCount": 131584,
+      "sha256": "58e08135ab241952c53d2a420d03acf8797eed515c250af62c1f34a119e79e54"
+    },
+    {
+      "path": "AudioSetAST/AudioSetAST.mlmodelc/analytics/coremldata.bin",
+      "asset": "AudioSetAST/AudioSetAST.mlmodelc/analytics/coremldata.bin",
+      "byteCount": 243,
+      "sha256": "788dc65073d013a22a74ce6e144cb9a20383e4956f0635700b4bca1bfbb27850"
+    },
+    {
+      "path": "AudioSetAST/AudioSetAST.mlmodelc/coremldata.bin",
+      "asset": "AudioSetAST/AudioSetAST.mlmodelc/coremldata.bin",
+      "byteCount": 371,
+      "sha256": "aaf5d6a4dfaa7a9a7e554a9d2d38edadab92c975c6eacd0a2ac5c8a884e6adb9"
+    },
+    {
+      "path": "AudioSetAST/AudioSetAST.mlmodelc/metadata.json",
+      "asset": "AudioSetAST/AudioSetAST.mlmodelc/metadata.json",
+      "byteCount": 2040,
+      "sha256": "6ff4f69724b1dff9664ac749e3c2305728002a6a354a95774c86d56fc550a451"
+    },
+    {
+      "path": "AudioSetAST/AudioSetAST.mlmodelc/model.mil",
+      "asset": "AudioSetAST/AudioSetAST.mlmodelc/model.mil",
+      "byteCount": 205313,
+      "sha256": "a1c6a4ef4194e15f03f6d17bbe1ed030bea25962a79a589d8d7092c24ef453de"
+    },
+    {
+      "path": "AudioSetAST/AudioSetAST.mlmodelc/weights/weight.bin",
+      "asset": "AudioSetAST/AudioSetAST.mlmodelc/weights/weight.bin",
+      "byteCount": 86904478,
+      "sha256": "864efec8ca57e9e4ef55409fc9d063976a5d51b308d0f101f5e3d2ea6672fffe"
     }
   ]
 }

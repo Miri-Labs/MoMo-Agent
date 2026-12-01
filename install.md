@@ -6,13 +6,14 @@
 
 <a id="mac-speech-coreml-models"></a>
 
-## Mac CoreML 语音与声纹模型（MOSS / ReDimNet2+ / Silero VAD）
+## Mac CoreML 语音、声纹与环境声模型（MOSS / ReDimNet2+ / Silero VAD / AudioSet AST）
 
-Apple Silicon Mac 端的本地转录、说话人区分与声纹识别依赖原生 CoreML 模型包 `speech-coreml-v1`（约 1.33 GB），包含：
+Apple Silicon Mac 端的本地转录、说话人区分、声纹识别与环境声学感知依赖原生 CoreML 模型包 `speech-coreml-v1`（39 个文件，约 1.41 GB），包含：
 
 - `MOSSCoreML/`：`OpenMOSS-Team/MOSS-Transcribe-Diarize`（0.9B，Apache-2.0）
 - `ReDimNet2Plus/`：`lab260/redimnet2-plus`（B6 LMFT 192-d，MIT）
 - `SileroVAD/`：`snakers4/silero-vad`（v6，MIT）
+- `AudioSetAST/`：`MIT/ast-finetuned-audioset-10-10-0.4593`（527 类环境音 INT8，BSD-3-Clause）
 
 官方预编译 CoreML 权重托管在 Hugging Face：[`xilanhua12138/MoMo-Agent-Mac-Speech-CoreML`](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)，固定 SHA-256 清单见 `Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json`。
 
@@ -40,6 +41,7 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
    - `Tools/SileroVADCoreML/export_silero_vad_coreml.py`
    - `Tools/ReDimNetCoreML/export_redimnet2_coreml.py`
    - `Tools/MOSSCoreML/export_moss_coreml.py`
+   - `Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py`
 
 > 说明：`Native/SpeechVendor/prepare-models.py` 准备的是旧端侧 ONNX 模型到仓库 `Models/Speech/`；Mac 端 Apple Silicon CoreML 语音服务读取的是上述 `speech-coreml-v1` 目录。
 

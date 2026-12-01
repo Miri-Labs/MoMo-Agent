@@ -68,3 +68,8 @@ Silero VAD v6 CoreML — Silero Team. MIT License. See Silero-MIT.txt.
 Original model: https://github.com/snakers4/silero-vad
 Published CoreML bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML
 Exported via Tools/SileroVADCoreML/export_silero_vad_coreml.py and pinned in Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json.
+
+Audio Spectrogram Transformer (MIT/ast-finetuned-audioset-10-10-0.4593) — MIT CSAIL. BSD-3-Clause License.
+Original model: https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593
+Published CoreML INT8 bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML
+Exported via Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py and pinned in Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json.
