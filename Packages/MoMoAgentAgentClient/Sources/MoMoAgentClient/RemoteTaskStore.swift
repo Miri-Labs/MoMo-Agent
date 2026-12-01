@@ -244,7 +244,6 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private let journalWriter: JournalWriter
     @ObservationIgnored private var pendingMessagePost: (operation: UUID, task: Task<AgentRun, Error>)?
-    @ObservationIgnored public var onMessageDeliveryActivity: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     @ObservationIgnored private let now: () -> Date
 
@@ -1005,8 +1004,6 @@ public final class RemoteTaskStore {
         // New messages require the server-owned identity. A failed discovery must
         // never silently bypass its durable inbox through the legacy /v1/runs door.
         guard original.sessionID != sharedSessionID || conversation != nil else { return }
-        if repairConnection { onMessageDeliveryActivity?(true) }
-        defer { if repairConnection { onMessageDeliveryActivity?(false) } }
         do {
             if original.firstAttemptAt == nil {
                 if original.attachments?.contains(where: { $0.recording != nil }) == true {

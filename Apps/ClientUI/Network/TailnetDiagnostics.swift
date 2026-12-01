@@ -210,13 +210,14 @@ final class TailnetDiagnostics: @unchecked Sendable {
 
     static let attemptHeader = "X-MoMo-Connection-Attempt"
 
-    func recordAttempt(_ request: URLRequest, event: String, http: Int? = nil) {
+    func recordAttempt(_ request: URLRequest, event: String, http: Int? = nil, lane: TailnetLane? = nil) {
         guard let category = Self.category(request.url),
               let attempt = request.value(forHTTPHeaderField: Self.attemptHeader) else { return }
         let at = Date().timeIntervalSince1970
         queue.async {
             var entry: [String: Any] = ["at": at, "category": category, "attempt": attempt, "event": event]
             entry["status"] = http
+            entry["lane"] = lane?.rawValue
             self.requests.append(entry)
             self.requests = Array(self.requests.suffix(96))
             self.scheduleWrite()

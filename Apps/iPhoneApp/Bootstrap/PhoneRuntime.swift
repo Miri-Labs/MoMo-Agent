@@ -108,9 +108,6 @@ final class PhoneRuntime {
         remoteAgent.hasPendingAudioUpload = { [weak uploader] in
             uploader?.hasPendingWork == true
         }
-        remoteAgent.onMessageDeliveryActivity = { [weak uploader] active in
-            uploader?.chatDeliveryActive = active
-        }
         remoteAgent.onAudioRelayCycle = { [weak uploader] in
             try await uploader?.deliverInBackgroundPass()
         }

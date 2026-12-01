@@ -77,7 +77,7 @@ def main() -> int:
     check("code == .timedOut" in transport and "32 * 1024" in transport,
           "EmbeddedTailnetTransport.swift: must fail fast on .timedOut for bodies > 32 KB")
 
-    # 5b. Rebindable dual-lane h2c client bridge, h2c Mac proxy, in-memory wake/ping/login,
+    # 5b. Rebindable per-lane h2c client bridge, h2c Mac proxy, in-memory wake/ping/login,
     #     submitMessage Idempotency-Key + scaled timeout, live-SSE isolation, and 10s/45s SSE headroom
     momo_proxy = read("Vendor/TailscaleKit/momo_proxy.go")
     check("h2c.NewHandler(" in momo_proxy
@@ -94,7 +94,7 @@ def main() -> int:
           and "configuration.proxyConfigurations = []" in embedded_tailnet
           and "X-MoMo-Lane" in embedded_tailnet
           and "interactiveConsecutiveTimeouts" in embedded_tailnet,
-          "EmbeddedTailnet.swift: must use direct 127.0.0.1 dual-lane h2c bridge and preserve interactiveSession on single timeout")
+          "EmbeddedTailnet.swift: must use direct 127.0.0.1 per-lane h2c bridge and preserve interactiveSession on single timeout")
     shared_conv = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SharedConversation.swift")
     m_submit = re.search(r"public func submitMessage\([\s\S]{0,1400}", shared_conv)
     check(bool(m_submit and "operationID: operationID" in m_submit.group(0) and "32 * 1024" in m_submit.group(0)),

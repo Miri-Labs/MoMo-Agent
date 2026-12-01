@@ -60,7 +60,7 @@ import TailscaleKit
                 }
                 try check(client.generation == generation, "Foreground restarted a healthy node")
             }
-            let chat = try await client.connectedSession(peer: address, interactive: true)
+            let chat = try await client.connectedSession(peer: address, lane: .interactive)
             client.peerMapTimeout = .milliseconds(250)
             for _ in 0..<3 {
                 do {
@@ -88,7 +88,7 @@ import TailscaleKit
                 current = session
             }
             try await server.serveLoopbackHTTP(port: port)
-            let resumedChat = try await client.connectedSession(peer: address, interactive: true)
+            let resumedChat = try await client.connectedSession(peer: address, lane: .interactive)
             try check(resumedChat === chat, "Peer outage replaced the independent chat session")
             try await read(resumedChat)
 

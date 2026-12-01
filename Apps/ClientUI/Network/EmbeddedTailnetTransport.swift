@@ -1,6 +1,35 @@
 import Foundation
 import MoMoAgentClient
 
+enum TailnetLane: String {
+    case interactive, events, playback, stickers, bulk, context
+    case desktopControl = "desktop-control"
+    case desktopMedia = "desktop-media"
+
+    init(request: URLRequest, url: URL) {
+        let path = url.path
+        if path.hasPrefix("/desktop/") {
+            self = ["frame", "frames"].contains(url.lastPathComponent) ? .desktopMedia : .desktopControl
+        } else if path == "/momo/v1/conversation/subscribe" || (path.hasPrefix("/v1/runs/") && path.hasSuffix("/events")) {
+            self = .events
+        } else if path.hasPrefix("/context/v1/life-illustrations/") {
+            self = .stickers
+        } else if path == "/context/v1/audio/clip" || path == "/context/v1/audio/stream"
+                    || (path.hasPrefix("/context/v1/voiceprints/profiles/") && path.hasSuffix("/audio")) {
+            self = .playback
+        } else if path == "/context/v1/audio/chunks" || path.hasPrefix("/context/v1/audio/chunks/")
+                    || path == "/context/v1/speech/dictate"
+                    || (path.hasPrefix("/context/v1/voiceprints/profiles/") && path.contains("/samples"))
+                    || (request.networkServiceType != .responsiveData && (request.httpBody?.count ?? 0) > 64 * 1024) {
+            self = .bulk
+        } else if path.hasPrefix("/context/") {
+            self = .context
+        } else {
+            self = .interactive
+        }
+    }
+}
+
 struct EmbeddedTailnetTransport: AgentTransport {
     let network: EmbeddedTailnet
     let endpoint: URL
@@ -9,13 +38,12 @@ struct EmbeddedTailnetTransport: AgentTransport {
     func open(_ request: URLRequest) async throws -> AgentByteStream? {
         guard TailnetEndpoint.isOrigin(endpoint), let url = request.url, TailnetEndpoint.accepts(url),
               url.host == endpoint.host, url.port == endpoint.port else { throw TailnetError.invalidEndpoint }
-        let desktop = url.path.hasPrefix("/desktop/")
-        let media = desktop && ["frame", "frames"].contains(url.lastPathComponent)
+        let lane = TailnetLane(request: request, url: url)
         let retryBackoffs: [Duration] = [.milliseconds(250), .milliseconds(750)]
         var attempt = 0
         while true {
             do {
-                return try await openOnce(request, url: url, desktop: desktop, media: media)
+                return try await openOnce(request, url: url, lane: lane)
             } catch {
                 guard attempt < retryBackoffs.count, Self.canRetryBeforeResponse(request, after: error) else {
                     throw Self.remapResidualPolicyBypass(error)
@@ -40,50 +68,18 @@ struct EmbeddedTailnetTransport: AgentTransport {
         return error
     }
 
-    static func usesBulkLane(url: URL, method: String, bodySize: Int) -> Bool {
-        let path = url.path
-        if path == "/context/v1/audio/chunks"
-            || path == "/context/v1/audio/chunks/batch"
-            || path == "/context/v1/audio/stream" {
-            return true
-        }
-        if path == "/context/v1/life-illustrations/manifest"
-            || path.hasPrefix("/context/v1/life-illustrations/assets/")
-            || path == "/context/v1/speech/dictate" {
-            return true
-        }
-        if path.hasPrefix("/context/v1/voiceprints/profiles/") && path.contains("/samples") {
-            return true
-        }
-        if path == "/desktop/v1/frame" || path == "/desktop/v1/frames" {
-            return true
-        }
-        if !path.hasPrefix("/momo/v1/conversation"), bodySize > 64 * 1024 {
-            return true
-        }
-        return false
-    }
-
-    private func openOnce(_ request: URLRequest, url: URL, desktop: Bool, media: Bool) async throws -> AgentByteStream {
+    private func openOnce(_ request: URLRequest, url: URL, lane: TailnetLane) async throws -> AgentByteStream {
+        let desktop = lane == .desktopControl || lane == .desktopMedia
         var tagged = request
         let diagnostics = network.diagnostics
         if !desktop, TailnetDiagnostics.category(url) != nil {
             tagged.setValue(UUID().uuidString, forHTTPHeaderField: TailnetDiagnostics.attemptHeader)
-            diagnostics.recordAttempt(tagged, event: "start")
+            diagnostics.recordAttempt(tagged, event: "start", lane: lane)
         }
         let request = tagged
-        let isInteractive = !desktop && (
-            request.networkServiceType == .responsiveData
-            || !Self.usesBulkLane(
-                url: url,
-                method: request.httpMethod ?? "GET",
-                bodySize: request.httpBody?.count ?? 0
-            )
-        )
         let session: URLSession
         do {
-            session = try await network.connectedSession(peer: endpoint.host, interactive: isInteractive,
-                                                         desktopControl: desktop && !media, media: media)
+            session = try await network.connectedSession(peer: endpoint.host, lane: lane)
         } catch {
             diagnostics.recordFailure(error, request: request, stage: "session-setup")
             throw error

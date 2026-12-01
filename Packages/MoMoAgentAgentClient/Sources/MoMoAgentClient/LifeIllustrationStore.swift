@@ -23,7 +23,6 @@ public final class LifeIllustrationStore {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var refreshedAt = Date.distantPast
-    @ObservationIgnored private var chatDeliveryActive = false
     @ObservationIgnored private var mutating = false
     @ObservationIgnored private var synchronizationFailure: Error?
 
@@ -95,16 +94,11 @@ public final class LifeIllustrationStore {
         polling?.cancel(); polling = nil
     }
 
-    public func setChatDeliveryActive(_ active: Bool) {
-        chatDeliveryActive = active
-        if active { cancelSynchronization() }
-    }
-
     public func cancelSynchronization() { refreshTask?.cancel() }
 
     /// Background owners need a confirmed disk commit, rather than a UI refresh that reports errors in state.
     public func synchronize() async throws {
-        guard !mutating, !chatDeliveryActive, isConfigured else { throw LifeIllustrationError.unavailable }
+        guard !mutating, isConfigured else { throw LifeIllustrationError.unavailable }
         let owner = revision
         await refresh()
         try checkCurrent(owner)
@@ -130,7 +124,7 @@ public final class LifeIllustrationStore {
             await existingTask.value
             return
         }
-        guard !mutating, !chatDeliveryActive, let client, let cache,
+        guard !mutating, let client, let cache,
               Date().timeIntervalSince(refreshedAt) >= minimumInterval else { return }
         let revision = revision
         isRefreshing = true

@@ -239,6 +239,19 @@ func TestMoMoClientBridgeFallsBackToHTTP11AndClosesOnDialFailure(t *testing.T) {
 		t.Fatalf("expected HTTP/1.1 fallback 200, got %d %s", resp.StatusCode, string(body))
 	}
 
+	// Negotiating with an older Mac on chat also prepares a new upload lane for its first POST.
+	upload, _ := http.NewRequest("POST", "http://"+addr+"/context/v1/audio/chunks", strings.NewReader("recording"))
+	upload.Header = req.Header.Clone()
+	upload.Header.Set(momoLaneHeader, "bulk")
+	uploadResp, err := client.Do(upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploadResp.Body.Close()
+	if uploadResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy upload returned %d", uploadResp.StatusCode)
+	}
+
 	// Verify closed/unreachable backend triggers clean socket close (transport error, NOT fake 502).
 	legacy.Close()
 	deadReq, _ := http.NewRequest("GET", "http://"+addr+"/v1/capabilities", nil)
@@ -297,37 +310,120 @@ func TestMoMoProxySupportsH2CMultiplexing(t *testing.T) {
 	}
 }
 
-func TestPacedBulkReaderYieldsWhileInteractiveRPCActive(t *testing.T) {
-	var active atomic.Int32
-	active.Store(1)
-	payload := strings.Repeat("a", 32*1024)
-	reader := &pacedBulkReader{
-		ctx:               context.Background(),
-		rc:                io.NopCloser(strings.NewReader(payload)),
-		activeInteractive: &active,
+func TestIndependentTrafficProgressWithHeldChatAndSticker(t *testing.T) {
+	// Hold chat before its receipt, a sticker partway through download, and the event stream open.
+	hold := make(chan struct{})
+	arrived := make(chan string, 4)
+	payload := strings.Repeat("a", 128<<10)
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Test-Connection", r.RemoteAddr)
+		switch r.URL.Path {
+		case "/chat", "/stickers", "/events", "/backlog":
+			if r.URL.Path == "/stickers" || r.URL.Path == "/events" {
+				fmt.Fprint(w, "start")
+				w.(http.Flusher).Flush()
+			}
+			arrived <- r.URL.Path
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				return
+			}
+		case "/upload":
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != payload {
+				t.Errorf("incomplete upload: size=%d err=%v", len(body), err)
+			}
+		}
+		fmt.Fprint(w, "done")
+	})
+	backend := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	defer backend.Close()
+	peer := backend.Listener.Addr().String()
+	bridge, err := newMoMoClientBridge((&net.Dialer{}).DialContext, func(string) (string, error) { return peer, nil })
+	if err != nil {
+		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(120 * time.Millisecond)
-		active.Store(0)
-	}()
-	start := time.Now()
-	buf := make([]byte, 32*1024)
-	n, err := reader.Read(buf)
-	elapsed := time.Since(start)
-	if err != nil || n != len(payload) {
-		t.Fatalf("expected full read after interactive finished, got n=%d err=%v", n, err)
+	defer bridge.close()
+	addr, token, err := bridge.ensureListener(false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if elapsed < 100*time.Millisecond {
-		t.Fatalf("expected bulk reader to yield while interactive active, elapsed=%v", elapsed)
+	client := &http.Client{Timeout: 5 * time.Second}
+	type result struct {
+		path, connection string
+		err              error
 	}
-	// Long-lived SSE streams must not block bulk uploads.
-	sseReq, _ := http.NewRequest("GET", "http://100.64.0.2:8767/momo/v1/conversation/subscribe", nil)
-	sseReq.Header.Set("Accept", "text/event-stream")
-	if !isLongLivedInteractiveStream(sseReq) {
-		t.Fatalf("expected SSE subscribe request to be classified as long-lived stream")
+	send := func(lane, path, method string, body io.Reader) <-chan result {
+		ch := make(chan result, 1)
+		go func() {
+			req, _ := http.NewRequest(method, "http://"+addr+path, body)
+			req.Header.Set(momoLocalProxyAuthHeader, token)
+			req.Header.Set(momoTailnetPeerHeader, peer)
+			req.Header.Set(momoLaneHeader, lane)
+			resp, err := client.Do(req)
+			var conn string
+			if err == nil {
+				conn = resp.Header.Get("X-Test-Connection")
+				data, readErr := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				err = readErr
+				if err == nil && (resp.StatusCode != 200 || !strings.HasSuffix(string(data), "done")) {
+					err = fmt.Errorf("incomplete response: %d", resp.StatusCode)
+				}
+			}
+			ch <- result{path, conn, err}
+		}()
+		return ch
 	}
-	rpcReq, _ := http.NewRequest("GET", "http://100.64.0.2:8767/context/v1/source", nil)
-	if isLongLivedInteractiveStream(rpcReq) {
-		t.Fatalf("expected bounded source RPC to count as active interactive RPC")
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(hold) }) }
+	defer unblock()
+	held := []<-chan result{
+		send("interactive", "/chat", "POST", strings.NewReader("hello")),
+		send("events", "/events", "GET", nil),
+		send("stickers", "/stickers", "GET", nil),
+		send("bulk", "/backlog", "POST", strings.NewReader(payload)),
+	}
+	for range held {
+		select {
+		case <-arrived:
+		case <-time.After(3 * time.Second):
+			t.Fatal("held requests did not reach the backend")
+		}
+	}
+	uploads := send("bulk", "/upload", "POST", strings.NewReader(payload))
+	clips := send("playback", "/clip", "GET", nil)
+	chat := send("interactive", "/next-message", "POST", strings.NewReader("next"))
+	byPath := map[string]string{}
+	check := func(ch <-chan result) {
+		t.Helper()
+		select {
+		case r := <-ch:
+			if r.err != nil || r.connection == "" {
+				t.Fatalf("%s failed: %v", r.path, r.err)
+			}
+			byPath[r.path] = r.connection
+		case <-time.After(2 * time.Second):
+			t.Fatal("unrelated request waited on a held lane")
+		}
+	}
+	check(uploads)
+	check(clips)
+	check(chat)
+	unblock()
+	for _, ch := range held {
+		check(ch)
+	}
+	if byPath["/next-message"] != byPath["/chat"] || byPath["/backlog"] != byPath["/upload"] {
+		t.Fatal("same-lane streams did not reuse their HTTP/2 connection")
+	}
+	seen := map[string]string{}
+	for _, path := range []string{"/chat", "/events", "/stickers", "/upload", "/clip"} {
+		conn := byPath[path]
+		if other, ok := seen[conn]; ok {
+			t.Fatalf("%s and %s shared the same upstream TCP connection", path, other)
+		}
+		seen[conn] = path
 	}
 }
