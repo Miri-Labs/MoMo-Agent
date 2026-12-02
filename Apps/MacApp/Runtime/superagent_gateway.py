@@ -514,6 +514,9 @@ class SuperAgentGateway:
         self._seen_dsh_failure_keys: set[str] = set()
         self._source_meta_cache: dict[str, tuple[str | None, float | None]] = {}
         self._active_api_runs: set[str] = set()
+        self._interest_reading_task: asyncio.Task | None = None
+        self._interest_reading_stop: threading.Event | None = None
+        self._interest_reading_last_attempt: dict[str, float] = {}
         self._stopping = False
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
@@ -530,6 +533,10 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/proactive", self.handle_post_proactive)
         app.router.add_post("/momo/v1/proactive/ingest", self.handle_proactive_ingest)
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
+        app.router.add_get("/momo/v1/briefing/reading", self.handle_get_interest_reading)
+        app.router.add_post("/momo/v1/briefing/reading/refresh", self.handle_refresh_interest_reading)
+        app.router.add_post("/momo/v1/briefing/reading/feedback", self.handle_interest_reading_feedback)
+        app.router.add_get("/momo/v1/briefing/reading/image/{filename}", self.handle_interest_reading_image)
         app.router.add_route("*", "/momo/v1/conversation{tail:.*}", self.handle_conversation)
         app.router.add_get("/momo/internal/superagent/triggers", self.handle_internal_triggers)
         app.router.add_get("/momo/internal/superagent/context", self.handle_internal_context)
@@ -589,6 +596,12 @@ class SuperAgentGateway:
 
     async def on_cleanup(self, _: web.Application) -> None:
         self._stopping = True
+        if self._interest_reading_stop is not None:
+            self._interest_reading_stop.set()
+        if self._interest_reading_task is not None and not self._interest_reading_task.done():
+            self._interest_reading_task.cancel()
+            with suppress(Exception):
+                await self._interest_reading_task
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -1549,6 +1562,7 @@ class SuperAgentGateway:
             try:
                 self._deliver_speaker_proposal()
                 await self._deliver_morning_briefing()
+                self._maybe_ensure_today_interest_reading()
             except Exception:
                 log.exception("Morning briefing delivery failed")
             await asyncio.sleep(60)
@@ -1603,6 +1617,10 @@ class SuperAgentGateway:
             ("dream-briefing:" + day, "# %" + day + "%"),
         ).fetchone():
             return None
+
+        # Kick off 'Related to your interests' discovery in parallel (decoupled so it never blocks BRIEFING.md).
+        with suppress(Exception):
+            self._schedule_interest_reading(day, force=force)
 
         note = self.data / "memories/BRIEFING.md"
         if not note.is_file():
@@ -1666,6 +1684,167 @@ class SuperAgentGateway:
         if result is None:
             return web.json_response({"ok": False, "error": "no_evidence_available"}, status=409)
         return web.json_response({"ok": True, **result})
+
+    # ── Morning Briefing 'Related to Your Interests' Discovery ──────────────────
+
+    def _is_interest_reading_running(self) -> bool:
+        return self._interest_reading_task is not None and not self._interest_reading_task.done()
+
+    def _maybe_ensure_today_interest_reading(self) -> None:
+        if self._stopping or self._is_interest_reading_running():
+            return
+        now_dt = datetime.now()
+        if now_dt.hour < read_day_start_hour(self.data):
+            return
+        day = now_dt.date().isoformat()
+        last_try = self._interest_reading_last_attempt.get(day, 0.0)
+        if time.time() - last_try < 1800.0:
+            return
+        try:
+            import interest_reading
+
+            store = interest_reading.InterestReadingStore(self.data)
+            if not store.has_edition_for_day(day):
+                self._schedule_interest_reading(day, force=False)
+        except Exception:
+            log.debug("Skipping background interest reading check", exc_info=True)
+
+    def _schedule_interest_reading(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+        if self._stopping:
+            return None
+        if self._is_interest_reading_running():
+            return self._interest_reading_task
+        import interest_reading
+
+        if not force and interest_reading.InterestReadingStore(self.data).has_edition_for_day(day):
+            return None
+
+        self._interest_reading_last_attempt[day] = time.time()
+        stop_evt = threading.Event()
+        self._interest_reading_stop = stop_evt
+
+        async def _runner() -> dict | None:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        interest_reading.generate_interest_reading,
+                        self.data,
+                        day=day,
+                        stop=stop_evt,
+                    ),
+                    timeout=180,
+                )
+            except asyncio.CancelledError:
+                stop_evt.set()
+                raise
+            except Exception as exc:
+                stop_evt.set()
+                log.warning("Interest reading generation failed for %s: %s", day, exc)
+                return None
+
+        task = asyncio.create_task(_runner(), name=f"interest-reading:{day}")
+        self._interest_reading_task = task
+        return task
+
+    async def handle_get_interest_reading(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        query_day = request.query.get("day", "").strip() or None
+        if query_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query_day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        edition = await asyncio.to_thread(store.load_edition, query_day)
+        generating = self._is_interest_reading_running()
+        if generating and edition.get("status") == "idle":
+            edition["status"] = "generating"
+        edition["generating"] = generating
+        return web.json_response(edition)
+
+    async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        body: dict = {}
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        body = loaded
+                except json.JSONDecodeError:
+                    return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+
+        day = str(body.get("day") or datetime.now().date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        wait_sync = bool(body.get("wait", False))
+        task = self._schedule_interest_reading(day, force=True)
+        if wait_sync and task is not None:
+            await task
+        store = interest_reading.InterestReadingStore(self.data)
+        edition = await asyncio.to_thread(store.load_edition, day)
+        generating = self._is_interest_reading_running()
+        if generating and edition.get("status") == "idle":
+            edition["status"] = "generating"
+        edition["generating"] = generating
+        return web.json_response({"ok": True, **edition})
+
+    async def handle_interest_reading_feedback(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in interest_reading.VALID_FEEDBACK_ACTIONS:
+            return web.json_response(
+                {"error": {"code": "invalid_action", "message": "action must be opened, saved, or dismissed"}},
+                status=400,
+            )
+        store = interest_reading.InterestReadingStore(self.data)
+        receipt = await asyncio.to_thread(
+            store.record_feedback,
+            day=str(payload.get("day") or datetime.now().date().isoformat()),
+            item_id=str(payload.get("item_id") or ""),
+            action=action,
+            title=str(payload.get("title") or ""),
+            url=str(payload.get("url") or ""),
+            topic_slug=str(payload.get("topic_slug") or ""),
+        )
+        return web.json_response(receipt)
+
+    async def handle_interest_reading_image(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        filename = request.match_info.get("filename", "")
+        if not interest_reading.is_safe_image_filename(filename):
+            return web.json_response({"error": {"code": "invalid_filename", "message": "Invalid image filename"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        image_path = (store.images_dir / filename).resolve()
+        try:
+            image_path.relative_to(store.images_dir.resolve())
+        except ValueError:
+            return web.json_response({"error": {"code": "forbidden", "message": "Forbidden path"}}, status=403)
+        if not image_path.is_file():
+            return web.json_response({"error": {"code": "not_found", "message": "Image not found"}}, status=404)
+        data = await asyncio.to_thread(image_path.read_bytes)
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=604800"},
+        )
 
     def _ticket_summary_text(self, ticket: dict) -> str:
         raw_summary = str(ticket.get("summary") or "").strip()

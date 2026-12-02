@@ -12,6 +12,7 @@ import MoMoArchive
 final class PhoneRemoteAgent {
     private(set) var context: PhoneContextSync?
     let lifeIllustrations: LifeIllustrationStore
+    let interestReading: InterestReadingStore
     var transcriptionFingerprint: String? {
         didSet { context?.configurationFingerprint = transcriptionFingerprint }
     }
@@ -164,6 +165,7 @@ final class PhoneRemoteAgent {
         self.archive = archive; self.deviceID = deviceID
         self.directory = directory
         lifeIllustrations = LifeIllustrationStore(directory: directory.appendingPathComponent("life-illustrations"))
+        interestReading = InterestReadingStore(directory: directory.appendingPathComponent("interest-reading"))
         tailnet = EmbeddedTailnet(directory: directory.appendingPathComponent("tailscale"), device: "phone")
         tailnet.usesExternalPathMonitor = true
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
@@ -638,11 +640,12 @@ final class PhoneRemoteAgent {
 
     private func refreshConnectedContent() {
         contentRefresh?.cancel()
-        contentRefresh = Task { [weak store, weak sync = context] in
+        contentRefresh = Task { [weak store, weak sync = context, weak reading = interestReading] in
             guard let store, !Task.isCancelled else { return }
             async let chat: Void = store.retryConnection(ifNeeded: true)
             async let memories: Void = sync?.refreshMemories() ?? ()
-            await chat; await memories
+            async let interest: Void = reading?.refresh(minimumInterval: 60) ?? ()
+            await chat; await memories; await interest
         }
     }
 
@@ -903,6 +906,7 @@ final class PhoneRemoteAgent {
         let relay = explicitTransport as? RelayTransport
         let route = explicitTransport ?? network
         let client = try AgentClient(baseURL: connection.baseURL, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
+        interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
         let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, transport: route)
         sync.configurationFingerprint = transcriptionFingerprint
         let telemetry = try? PhoneDeviceTelemetrySync(
@@ -941,6 +945,7 @@ final class PhoneRemoteAgent {
             sync?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
             self.lifeIllustrations.stopPolling()
             self.lifeIllustrations.invalidateSupport()
+            self.interestReading.invalidate()
         }
         tasks.onConnectionRestored = { [weak self, weak tasks] in
             guard let tasks else { return }

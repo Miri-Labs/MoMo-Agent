@@ -184,27 +184,45 @@ private struct RemoteConversationView: View {
                 }
                 .phoneScrollHeader { identityHeader(isEmpty: false) }
             }
-            if draftEmpty, !store.hasActiveTask, let doc = briefingDocument,
-               !doc.cards.filter({ !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }).isEmpty {
-                DreamHomeCardsSection(
-                    document: doc,
-                    dismissedIDs: $dismissedBriefingCardIDs,
-                    compact: !isEmpty,
-                    onSelectCard: { card in
-                        do {
-                            try store.enqueueIndependentMessage(card.prompt)
-                            sendFailure = nil
-                            composeRevision += 1
-                            Task { await store.refresh(userInitiated: true) }
-                        } catch {
-                            sendFailure = error.localizedDescription
+            if draftEmpty, !store.hasActiveTask {
+                let visibleDreamCards = briefingDocument.map { doc in
+                    doc.cards.filter { !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }
+                } ?? []
+                let showBriefingEntry = briefingDocument != nil || !agent.interestReading.items.isEmpty || agent.interestReading.isGenerating
+                if showBriefingEntry || !visibleDreamCards.isEmpty {
+                    VStack(spacing: 8) {
+                        if showBriefingEntry {
+                            MorningBriefingEntryPill(
+                                headline: briefingDocument?.headline,
+                                readingCount: agent.interestReading.items.count,
+                                isGeneratingReading: agent.interestReading.isGenerating,
+                                onOpen: { showingBriefingDetail = true }
+                            )
+                            .padding(.horizontal, 16)
                         }
-                    },
-                    onOpenBriefing: { showingBriefingDetail = true },
-                    onOpenNotebook: { openNotebook(nil) }
-                )
-                .padding(.top, isEmpty ? 0 : 8)
-                .padding(.bottom, 8)
+                        if let doc = briefingDocument, !visibleDreamCards.isEmpty {
+                            DreamHomeCardsSection(
+                                document: doc,
+                                dismissedIDs: $dismissedBriefingCardIDs,
+                                compact: !isEmpty,
+                                onSelectCard: { card in
+                                    do {
+                                        try store.enqueueIndependentMessage(card.prompt)
+                                        sendFailure = nil
+                                        composeRevision += 1
+                                        Task { await store.refresh(userInitiated: true) }
+                                    } catch {
+                                        sendFailure = error.localizedDescription
+                                    }
+                                },
+                                onOpenBriefing: { showingBriefingDetail = true },
+                                onOpenNotebook: { openNotebook(nil) }
+                            )
+                        }
+                    }
+                    .padding(.top, isEmpty ? 0 : 8)
+                    .padding(.bottom, 8)
+                }
             }
             RemoteTaskControlsView(store: store, viewport: viewport, onControlVisibility: agent.notifications.controlVisible,
                                    openDesktop: openDesktop)
@@ -229,7 +247,10 @@ private struct RemoteConversationView: View {
         .onChange(of: agent.notifications.navigationRevision) { _, _ in
             if agent.notifications.focusedTarget?.messageID == nil { composeRevision += 1 }
         }
-        .task { await agent.context?.refreshMemories() }
+        .task {
+            await agent.context?.refreshMemories()
+            await agent.interestReading.refresh(minimumInterval: 60)
+        }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
         .scrollDismissesKeyboard(.interactively)
@@ -244,15 +265,24 @@ private struct RemoteConversationView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showingBriefingDetail) {
-            if let doc = briefingDocument {
+            if briefingDocument != nil || !agent.interestReading.items.isEmpty {
                 NavigationStack {
                     ScrollView {
-                        MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "assistant.dreamBriefingMarkdown", handwriting: true)
-                            .memoryNotebookPage()
-                            .padding(20)
+                        VStack(alignment: .leading, spacing: 20) {
+                            if let doc = briefingDocument {
+                                MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "assistant.dreamBriefingMarkdown", handwriting: true)
+                                    .memoryNotebookPage()
+                            }
+                            InterestReadingSectionView(
+                                store: agent.interestReading,
+                                showsRefreshWhenEmpty: true,
+                                showsTopDivider: briefingDocument != nil
+                            )
+                        }
+                        .padding(20)
                     }
                     .phonePageSurface()
-                    .navigationTitle(doc.headline)
+                    .navigationTitle(briefingDocument?.headline ?? "晨间简报")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -262,6 +292,9 @@ private struct RemoteConversationView: View {
                 }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+                .task {
+                    await agent.interestReading.refresh(minimumInterval: 20)
+                }
             }
         }
         .environment(\.openURL, OpenURLAction { url in

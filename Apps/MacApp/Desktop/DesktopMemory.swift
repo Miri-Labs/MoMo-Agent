@@ -460,37 +460,75 @@ struct DesktopMemory: View {
                     .frame(height: 0.5)
                     .accessibilityHidden(true)
 
-                MacNoteDocumentReaderHost(
-                    memory: memory,
-                    outgoingMemories: outgoing,
-                    incomingMemories: incoming,
-                    onOpenLink: { url in
-                        if url.scheme?.lowercased() == "momoagent", url.host?.lowercased() == "evidence" {
-                            if let idx = Int(url.lastPathComponent),
-                               memory.evidence.indices.contains(idx) {
-                                let ev = memory.evidence[idx]
-                                if let src = sourceMap["\(ev.sourceId)|\(ev.sourceRevision)"] {
-                                    readingSource = src
-                                }
-                            }
-                            return
+                if memory.kind == "briefing" {
+                    let digest = MemoryCardDigest.cached(for: memory)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 22) {
+                            MarkdownReadingView(
+                                markdown: digest.cleanedNotebookMarkdown,
+                                accessibilityID: "remote.memoryText",
+                                handwriting: true
+                            )
+                            .equatable()
+                            .memoryNotebookPage()
+
+                            InterestReadingSectionView(
+                                store: model.interestReading,
+                                showsRefreshWhenEmpty: true,
+                                showsTopDivider: true
+                            )
                         }
-                        if url.scheme?.lowercased() == "momoagent", url.host?.lowercased() == "memory-id" {
-                            let targetID = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
-                            if vault.byID[targetID] != nil, targetID != memory.id {
-                                navigateToNote(targetID, currentID: memory.id)
-                            }
-                            return
-                        }
+                        .frame(maxWidth: 720, alignment: .leading)
+                        .padding(.horizontal, 44)
+                        .padding(.vertical, 26)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .environment(\.openURL, OpenURLAction { url in
                         if let next = DreamMemoryLinkResolver.resolve(url: url, in: vault.activeMemories), next.id != memory.id {
                             navigateToNote(next.id, currentID: memory.id)
-                            return
+                            return .handled
                         }
                         NSWorkspace.shared.open(url)
+                        return .handled
+                    })
+                    .momoScrollEdgeFade(top: 12, surface: MoMoPalette.pane)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task(id: memory.id) {
+                        await model.interestReading.refresh(minimumInterval: 30)
                     }
-                )
-                .momoScrollEdgeFade(top: 12, surface: MoMoPalette.pane)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    MacNoteDocumentReaderHost(
+                        memory: memory,
+                        outgoingMemories: outgoing,
+                        incomingMemories: incoming,
+                        onOpenLink: { url in
+                            if url.scheme?.lowercased() == "momoagent", url.host?.lowercased() == "evidence" {
+                                if let idx = Int(url.lastPathComponent),
+                                   memory.evidence.indices.contains(idx) {
+                                    let ev = memory.evidence[idx]
+                                    if let src = sourceMap["\(ev.sourceId)|\(ev.sourceRevision)"] {
+                                        readingSource = src
+                                    }
+                                }
+                                return
+                            }
+                            if url.scheme?.lowercased() == "momoagent", url.host?.lowercased() == "memory-id" {
+                                let targetID = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+                                if vault.byID[targetID] != nil, targetID != memory.id {
+                                    navigateToNote(targetID, currentID: memory.id)
+                                }
+                                return
+                            }
+                            if let next = DreamMemoryLinkResolver.resolve(url: url, in: vault.activeMemories), next.id != memory.id {
+                                navigateToNote(next.id, currentID: memory.id)
+                                return
+                            }
+                            NSWorkspace.shared.open(url)
+                        }
+                    )
+                    .momoScrollEdgeFade(top: 12, surface: MoMoPalette.pane)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             .background(MoMoPalette.pane)
         } else {
@@ -1980,6 +2018,18 @@ private struct DesktopMemoryDetail: View {
                         try await DesktopMemory.dispatchInstruction(prompt, model: model)
                     } : nil
                 )
+
+                if memory.kind == "briefing" {
+                    InterestReadingSectionView(
+                        store: model.interestReading,
+                        showsRefreshWhenEmpty: true,
+                        showsTopDivider: true
+                    )
+                    .padding(.top, 6)
+                    .task(id: memory.id) {
+                        await model.interestReading.refresh(minimumInterval: 30)
+                    }
+                }
 
                 if let error {
                     Text(error).foregroundStyle(MoMoPalette.failure).padding(.horizontal, 6)

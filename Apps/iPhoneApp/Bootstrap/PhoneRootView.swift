@@ -92,7 +92,7 @@ struct PhoneRootView: View {
             Tab(String(localized: "记忆"), systemImage: "brain", value: .memory) {
                 NavigationStack {
                     if let sync = runtime.remoteAgent.context {
-                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, notebookTarget: $notebookTarget) { card in
+                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, interestReading: runtime.remoteAgent.interestReading, notebookTarget: $notebookTarget) { card in
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)

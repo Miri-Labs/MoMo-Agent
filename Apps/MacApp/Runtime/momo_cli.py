@@ -516,13 +516,24 @@ class _ReadableHTMLParser(HTMLParser):
             self.chunks.append(data)
 
 
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
 def _is_public_http_url(url: str) -> bool:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
     host = parsed.hostname.strip().lower()
-    if host in ("localhost", "ip6-localhost") or host.endswith(".local"):
+    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
         return False
+    is_literal_ip = False
+    try:
+        lit = ipaddress.ip_address(host.strip("[]"))
+        is_literal_ip = True
+        if lit.is_private or lit.is_loopback or lit.is_link_local or lit.is_multicast or lit.is_reserved or lit.is_unspecified:
+            return False
+    except ValueError:
+        pass
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     except OSError:
@@ -535,6 +546,8 @@ def _is_public_http_url(url: str) -> bool:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             return False
+        if not is_literal_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
+            continue
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
             return False
     return True

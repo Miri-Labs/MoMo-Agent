@@ -1,0 +1,1598 @@
+"""Dayflow-inspired 'Related to your interests' discovery pipeline for MoMo Morning Briefing.
+
+Runs decoupled/in-parallel alongside the 4D internal Morning Briefing so external web
+discovery never blocks or degrades BRIEFING.md. Features:
+- Multi-source interest synthesis (36h recordings, journals, projects, chats, connectors, USER.md)
+- Parallel multi-turn web_search + web_extract grounding (zero hallucinated links)
+- 4-layer anti-repetition SQLite ledger (60d URL dedupe, 14d topic cooldown, 7d domain cooldown
+  with multi-author platform exemption, and already-seen URL exclusion)
+- 21-day explicit engagement feedback loop (opened / saved / dismissed) fed back to curation
+- Concurrent live HTTP verification (drops 404/410 dead links, tolerates 403/429 bot gates)
+  and smart og:image / twitter:image caching with aspect/size/title-card guards.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+from contextlib import closing
+import datetime as _dt
+import hashlib
+import html
+import io
+import ipaddress
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+
+log = logging.getLogger("momo.interest_reading")
+
+READING_LEDGER_DAYS = 30
+READING_TOPIC_COOLDOWN_DAYS = 14
+READING_DOMAIN_COOLDOWN_DAYS = 7
+READING_HARD_DEDUPE_DAYS = 60
+READING_FEEDBACK_DAYS = 21
+IMAGE_RETENTION_DAYS = 30
+
+MIN_IMAGE_WIDTH = 400
+MIN_IMAGE_HEIGHT = 200
+MIN_IMAGE_ASPECT = 1.2
+MAX_IMAGE_ASPECT = 3.2
+MAX_IMAGE_EDGE = 1200
+MAX_HTML_BYTES = 3 * 1024 * 1024
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+MULTI_AUTHOR_DOMAINS: frozenset[str] = frozenset({
+    "github.com",
+    "arxiv.org",
+    "huggingface.co",
+    "youtube.com",
+    "youtu.be",
+    "medium.com",
+    "dev.to",
+    "substack.com",
+    "reddit.com",
+    "news.ycombinator.com",
+    "zhihu.com",
+    "mp.weixin.qq.com",
+    "bilibili.com",
+    "juejin.cn",
+    "x.com",
+    "twitter.com",
+    "podcasts.apple.com",
+    "xiaoyuzhoufm.com",
+    "openreview.net",
+    "lesswrong.com",
+    "alignmentforum.org",
+    "notion.site",
+    "mirror.xyz",
+    "wordpress.com",
+    "blogspot.com",
+    "yuque.com",
+})
+
+TRACKING_QUERY_PARAMS: frozenset[str] = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+    "ref", "ref_src", "fbclid", "gclid", "mc_cid", "mc_eid", "s", "si", "os", "source",
+    "spm", "from", "isappinstalled", "chksm", "poc_token", "share_token", "vd_source",
+    "share_source", "share_medium", "share_plat", "share_session_id", "share_tag",
+    "timestamp", "igshid", "yclid", "msclkid",
+})
+
+TITLE_CARD_IMAGE_SUBSTRINGS: tuple[str, ...] = (
+    "opengraph.githubassets.com",
+    "og.github.com",
+    "s0.wp.com/mshots",
+    "/api/og",
+    "/og-image",
+    "/og_image",
+    "social-card",
+    "social_card",
+)
+
+VALID_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"opened", "saved", "dismissed"})
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_META_TAG_RE = re.compile(r"<meta\b[^>]+>", re.IGNORECASE)
+_ATTR_RE = re.compile(
+    r"""([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+_IMAGE_FILENAME_RE = re.compile(r"^[a-f0-9]{16,64}\.jpg$")
+
+_SCHEMA_READY_PATHS: set[str] = set()
+_SCHEMA_LOCK = threading.Lock()
+
+
+# ── URL hygiene, SSRF guard & canonicalization ─────────────────────────────────
+
+
+def _is_public_host(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        return not (
+            ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+        )
+    except ValueError:
+        pass
+    return True
+
+
+def _is_resolved_public_host(hostname: str) -> bool:
+    if not _is_public_host(hostname):
+        return False
+    # Reject literal IPv4/IPv6 private addresses (already filtered by _is_public_host),
+    # while allowing synthetic RFC 2544 TUN Fake-IP (198.18.0.0/15) returned by macOS
+    # Clash/Surge/Mihomo proxy DNS for genuine public domain names.
+    is_literal_ip = False
+    try:
+        ipaddress.ip_address(hostname.strip("[]"))
+        is_literal_ip = True
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return True
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+            if not is_literal_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
+                continue
+            if (
+                ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+            ):
+                return False
+        except ValueError:
+            continue
+    return True
+
+
+def is_valid_direct_url(raw: str | None) -> bool:
+    """Validate that a candidate URL is a direct public web URL (never Google/Vertex redirects)."""
+    if not isinstance(raw, str):
+        return False
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 2048:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host or "." not in host or not _is_public_host(host):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    # Reject search-engine grounding / click-tracking redirects (Dayflow rule).
+    if host == "vertexaisearch.cloud.google.com" or host.endswith(".vertexaisearch.cloud.google.com"):
+        return False
+    if host in ("google.com", "www.google.com") and parsed.path.startswith("/url"):
+        return False
+    if host in ("bing.com", "www.bing.com") and parsed.path.startswith("/ck/"):
+        return False
+    return True
+
+
+def normalized_domain(raw: str | None) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        host = (urllib.parse.urlsplit(raw.strip()).hostname or "").lower()
+    except ValueError:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def is_multi_author_domain(domain: str) -> bool:
+    dom = (domain or "").strip().lower()
+    if dom.startswith("www."):
+        dom = dom[4:]
+    if dom in MULTI_AUTHOR_DOMAINS:
+        return True
+    return dom.endswith(".substack.com") or dom.endswith(".medium.com") or dom.endswith(".github.io")
+
+
+def canonical_url(raw: str | None) -> str:
+    """Normalize a URL for 60-day dedupe: strip www., fragment, trailing slash, tracking params."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return cleaned.lower().rstrip("/")
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return cleaned.lower().rstrip("/")
+    scheme = (parsed.scheme or "https").lower()
+    port = parsed.port
+    netloc = f"{host}:{port}" if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)) else host
+    path = parsed.path or ""
+    if path != "/":
+        path = path.rstrip("/")
+    else:
+        path = ""
+    kept_query: list[tuple[str, str]] = []
+    if parsed.query:
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            kl = k.lower()
+            if kl.startswith("utm_") or kl in TRACKING_QUERY_PARAMS:
+                continue
+            kept_query.append((k, v))
+        kept_query.sort()
+    query_str = urllib.parse.urlencode(kept_query, doseq=True)
+    return urllib.parse.urlunsplit((scheme, netloc, path, query_str, ""))
+
+
+def normalize_topic_slug(raw: str | None, fallback_title: str = "") -> str:
+    text = (raw or "").strip().lower().replace("_", "-").replace(" ", "-")
+    text = _SLUG_CLEAN_RE.sub("-", text).strip("-")
+    text = re.sub(r"-{2,}", "-", text)
+    if text:
+        parts = [p for p in text.split("-") if p][:4]
+        return "-".join(parts)
+    if fallback_title:
+        digest = hashlib.sha256(fallback_title.encode("utf-8")).hexdigest()[:8]
+        return f"topic-{digest}"
+    return "general-reading"
+
+
+def make_item_id(day: str, url: str) -> str:
+    basis = f"{day}|{canonical_url(url) or url}"
+    return "ir_" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def extract_urls_from_text(text: str) -> set[str]:
+    found: set[str] = set()
+    if not text:
+        return found
+    for match in _URL_IN_TEXT_RE.findall(text):
+        cleaned = match.rstrip(".,;:!?。，；：！？）》】")
+        if is_valid_direct_url(cleaned):
+            canon = canonical_url(cleaned)
+            if canon:
+                found.add(canon)
+    return found
+
+
+def is_safe_image_filename(filename: str | None) -> bool:
+    return isinstance(filename, str) and bool(_IMAGE_FILENAME_RE.fullmatch(filename))
+
+
+# ── SQLite Ledger & Engagement Feedback Store ──────────────────────────────────
+
+
+class InterestReadingStore:
+    """SQLite persistence for editions, 60-day dedupe ledger, and 21-day user feedback."""
+
+    def __init__(self, data_dir: Path | str):
+        self.data_dir = Path(data_dir)
+        self.runtime_dir = self.data_dir / "runtime"
+        self.db_path = self.runtime_dir / "interest_reading.sqlite"
+        self.images_dir = self.runtime_dir / "briefing_images"
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _ensure_schema(self) -> None:
+        key = str(self.db_path.resolve())
+        with _SCHEMA_LOCK:
+            if key in _SCHEMA_READY_PATHS and self.db_path.is_file():
+                return
+            self.runtime_dir.mkdir(parents=True, exist_ok=True)
+            with closing(self._connect()) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS reading_editions (
+                        day TEXT PRIMARY KEY,
+                        status TEXT NOT NULL DEFAULT 'ready',
+                        generated_at REAL NOT NULL,
+                        items_json TEXT NOT NULL DEFAULT '[]',
+                        notes TEXT NOT NULL DEFAULT '',
+                        error TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE IF NOT EXISTS reading_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        day TEXT NOT NULL,
+                        canonical_url TEXT NOT NULL,
+                        url TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        topic_slug TEXT NOT NULL,
+                        angle TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        hook TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        UNIQUE(day, canonical_url)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_reading_history_created
+                        ON reading_history(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_reading_history_day
+                        ON reading_history(day DESC);
+                    CREATE TABLE IF NOT EXISTS reading_feedback (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        day TEXT NOT NULL,
+                        item_id TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        url TEXT NOT NULL DEFAULT '',
+                        canonical_url TEXT NOT NULL DEFAULT '',
+                        topic_slug TEXT NOT NULL DEFAULT '',
+                        action TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_reading_feedback_created
+                        ON reading_feedback(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_reading_feedback_item
+                        ON reading_feedback(item_id, action);
+                    """
+                )
+                conn.commit()
+            _SCHEMA_READY_PATHS.add(key)
+
+    def has_edition_for_day(self, day: str) -> bool:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT status FROM reading_editions WHERE day=?",
+                (day,),
+            ).fetchone()
+            return row is not None and row["status"] in ("ready", "empty")
+
+    def save_edition(
+        self,
+        day: str,
+        items: list[dict[str, Any]],
+        *,
+        status: str | None = None,
+        notes: str = "",
+        error: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        resolved_status = status or ("ready" if items else "empty")
+        encoded = json.dumps(items, ensure_ascii=False)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """INSERT INTO reading_editions(day, status, generated_at, items_json, notes, error)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(day) DO UPDATE SET
+                     status=excluded.status,
+                     generated_at=excluded.generated_at,
+                     items_json=excluded.items_json,
+                     notes=excluded.notes,
+                     error=excluded.error""",
+                (day, resolved_status, ts, encoded, notes or "", error or ""),
+            )
+            for item in items:
+                url = str(item.get("url") or "").strip()
+                canon = canonical_url(url)
+                if not canon:
+                    continue
+                conn.execute(
+                    """INSERT INTO reading_history(day, canonical_url, url, domain, topic_slug, angle, title, hook, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(day, canonical_url) DO UPDATE SET
+                         url=excluded.url,
+                         domain=excluded.domain,
+                         topic_slug=excluded.topic_slug,
+                         angle=excluded.angle,
+                         title=excluded.title,
+                         hook=excluded.hook,
+                         created_at=excluded.created_at""",
+                    (
+                        day,
+                        canon,
+                        url,
+                        normalized_domain(url),
+                        str(item.get("topic_slug") or ""),
+                        str(item.get("angle") or ""),
+                        str(item.get("title") or ""),
+                        str(item.get("hook") or ""),
+                        ts,
+                    ),
+                )
+            conn.commit()
+        return self.load_edition(day=day)
+
+    def load_edition(
+        self,
+        day: str | None = None,
+        *,
+        include_dismissed: bool = False,
+        include_audit_why: bool = False,
+        fallback_recent_days: int = 3,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            row = None
+            if day:
+                row = conn.execute(
+                    "SELECT day, status, generated_at, items_json, notes, error FROM reading_editions WHERE day=?",
+                    (day,),
+                ).fetchone()
+            if row is None and fallback_recent_days > 0:
+                cutoff_day = (_dt.datetime.fromtimestamp(ts) - _dt.timedelta(days=fallback_recent_days)).date().isoformat()
+                row = conn.execute(
+                    """SELECT day, status, generated_at, items_json, notes, error
+                       FROM reading_editions
+                       WHERE day >= ? AND status IN ('ready', 'empty')
+                       ORDER BY day DESC LIMIT 1""",
+                    (cutoff_day,),
+                ).fetchone()
+            if row is None:
+                return {
+                    "day": day or _dt.datetime.fromtimestamp(ts).date().isoformat(),
+                    "status": "idle",
+                    "generated_at": None,
+                    "items": [],
+                }
+
+            try:
+                raw_items = json.loads(row["items_json"] or "[]")
+                if not isinstance(raw_items, list):
+                    raw_items = []
+            except Exception:
+                raw_items = []
+
+            feedback_rows = conn.execute(
+                """SELECT item_id, canonical_url, action FROM reading_feedback
+                   WHERE created_at >= ?""",
+                (ts - READING_HARD_DEDUPE_DAYS * 86400,),
+            ).fetchall()
+
+        dismissed_ids: set[str] = set()
+        dismissed_urls: set[str] = set()
+        opened_ids: set[str] = set()
+        opened_urls: set[str] = set()
+        saved_ids: set[str] = set()
+        for fb in feedback_rows:
+            act = fb["action"]
+            iid = fb["item_id"] or ""
+            curl = fb["canonical_url"] or ""
+            if act == "dismissed":
+                if iid:
+                    dismissed_ids.add(iid)
+                if curl:
+                    dismissed_urls.add(curl)
+            elif act == "opened":
+                if iid:
+                    opened_ids.add(iid)
+                if curl:
+                    opened_urls.add(curl)
+            elif act == "saved":
+                if iid:
+                    saved_ids.add(iid)
+
+        public_items: list[dict[str, Any]] = []
+        edition_day = str(row["day"])
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get("id") or make_item_id(edition_day, str(entry.get("url") or "")))
+            canon = canonical_url(str(entry.get("url") or ""))
+            if not include_dismissed and (item_id in dismissed_ids or (canon and canon in dismissed_urls)):
+                continue
+            image_file = entry.get("image_file")
+            if not is_safe_image_filename(image_file) or not (self.images_dir / str(image_file)).is_file():
+                image_file = None
+            pub: dict[str, Any] = {
+                "id": item_id,
+                "day": edition_day,
+                "title": str(entry.get("title") or "").strip(),
+                "source": str(entry.get("source") or "").strip(),
+                "url": str(entry.get("url") or "").strip(),
+                "hook": str(entry.get("hook") or "").strip(),
+                "reason": str(entry.get("reason") or "").strip(),
+                "minutes": int(entry["minutes"]) if isinstance(entry.get("minutes"), (int, float)) and int(entry["minutes"]) > 0 else None,
+                "topic_slug": str(entry.get("topic_slug") or "").strip(),
+                "angle": str(entry.get("angle") or "").strip(),
+                "image_file": image_file,
+                "image_is_title_card": bool(entry.get("image_is_title_card", False)),
+                "opened": (item_id in opened_ids) or bool(canon and canon in opened_urls),
+                "saved": item_id in saved_ids,
+            }
+            if include_audit_why and entry.get("why"):
+                pub["why"] = str(entry["why"])
+            public_items.append(pub)
+
+        status = str(row["status"])
+        if status == "ready" and not public_items:
+            status = "empty"
+        return {
+            "day": edition_day,
+            "status": status,
+            "generated_at": float(row["generated_at"]),
+            "items": public_items,
+        }
+
+    def record_feedback(
+        self,
+        *,
+        day: str,
+        item_id: str,
+        action: str,
+        title: str = "",
+        url: str = "",
+        topic_slug: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act not in VALID_FEEDBACK_ACTIONS:
+            raise ValueError(f"Unsupported feedback action: {action!r}")
+        ts = time.time() if now is None else float(now)
+        canon = canonical_url(url)
+        clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
+        clean_id = str(item_id or make_item_id(clean_day, url)).strip()
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """INSERT INTO reading_feedback(day, item_id, title, url, canonical_url, topic_slug, action, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    clean_day,
+                    clean_id,
+                    str(title or "")[:240],
+                    str(url or "")[:1024],
+                    canon,
+                    str(topic_slug or "")[:80],
+                    act,
+                    ts,
+                ),
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "day": clean_day,
+            "item_id": clean_id,
+            "action": act,
+            "recorded_at": ts,
+        }
+
+    def recent_history(
+        self,
+        days: int = READING_LEDGER_DAYS,
+        *,
+        exclude_day: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - days * 86400
+        with closing(self._connect()) as conn:
+            if exclude_day:
+                rows = conn.execute(
+                    """SELECT day, canonical_url, url, domain, topic_slug, angle, title, hook, created_at
+                       FROM reading_history
+                       WHERE created_at >= ? AND day != ?
+                       ORDER BY day DESC, id DESC""",
+                    (cutoff, exclude_day),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT day, canonical_url, url, domain, topic_slug, angle, title, hook, created_at
+                       FROM reading_history
+                       WHERE created_at >= ?
+                       ORDER BY day DESC, id DESC""",
+                    (cutoff,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cooldown_sets(
+        self,
+        *,
+        exclude_day: str | None = None,
+        now: float | None = None,
+    ) -> tuple[set[str], set[str], set[str]]:
+        """Return (blocked_canonical_urls_60d, cooled_topic_slugs_14d, cooled_domains_7d)."""
+        ts = time.time() if now is None else float(now)
+        cutoff_60d = ts - READING_HARD_DEDUPE_DAYS * 86400
+        cutoff_14d = ts - READING_TOPIC_COOLDOWN_DAYS * 86400
+        cutoff_7d = ts - READING_DOMAIN_COOLDOWN_DAYS * 86400
+
+        blocked_urls: set[str] = set()
+        cooled_topics: set[str] = set()
+        cooled_domains: set[str] = set()
+
+        with closing(self._connect()) as conn:
+            params_60 = (cutoff_60d, exclude_day) if exclude_day else (cutoff_60d,)
+            where_excl = " AND day != ?" if exclude_day else ""
+            for r in conn.execute(
+                f"SELECT canonical_url, domain, topic_slug, created_at FROM reading_history WHERE created_at >= ?{where_excl}",
+                params_60,
+            ).fetchall():
+                curl = r["canonical_url"]
+                if curl:
+                    blocked_urls.add(curl)
+                created = float(r["created_at"])
+                slug = (r["topic_slug"] or "").strip().lower()
+                dom = (r["domain"] or "").strip().lower()
+                if created >= cutoff_14d and slug:
+                    cooled_topics.add(slug)
+                if created >= cutoff_7d and dom and not is_multi_author_domain(dom):
+                    cooled_domains.add(dom)
+
+            # Dismissed URLs and their topics stay blocked / cooled even if from the same day.
+            for fb in conn.execute(
+                "SELECT canonical_url, topic_slug, created_at FROM reading_feedback WHERE action='dismissed' AND created_at >= ?",
+                (cutoff_60d,),
+            ).fetchall():
+                if fb["canonical_url"]:
+                    blocked_urls.add(fb["canonical_url"])
+                if float(fb["created_at"]) >= cutoff_14d and fb["topic_slug"]:
+                    cooled_topics.add(str(fb["topic_slug"]).strip().lower())
+
+        return blocked_urls, cooled_topics, cooled_domains
+
+    def build_ledger_prompt_block(
+        self,
+        *,
+        exclude_day: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        ts = time.time() if now is None else float(now)
+        history = self.recent_history(READING_LEDGER_DAYS, exclude_day=exclude_day, now=ts)
+        _, cooled_topics, cooled_domains = self.cooldown_sets(exclude_day=exclude_day, now=ts)
+        if not history and not cooled_topics and not cooled_domains:
+            return "(过去 30 天尚无历史推荐记录。)"
+
+        lines: list[str] = []
+        if cooled_topics:
+            lines.append("14 天内冷却的 topic_slug（禁止复用或换壳重复）: " + ", ".join(sorted(cooled_topics)))
+        if cooled_domains:
+            lines.append("7 天内冷却的独立站点域名（禁止再次推荐同站）: " + ", ".join(sorted(cooled_domains)))
+        if history:
+            lines.append("过去 30 天已推荐过的文章（绝对禁止重复推荐同链接或同角度）:")
+            for h in history[:30]:
+                slug = h.get("topic_slug") or "-"
+                angle = h.get("angle") or ""
+                angle_part = f" | angle={angle}" if angle else ""
+                lines.append(
+                    f"- [{h['day']}] topic={slug}{angle_part} | {h['title']} ({h['domain']}) | {h['url']}"
+                )
+        return "\n".join(lines)
+
+    def build_feedback_prompt_block(
+        self,
+        days: int = READING_FEEDBACK_DAYS,
+        *,
+        now: float | None = None,
+    ) -> str:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - days * 86400
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT day, action, title, url, topic_slug, created_at
+                   FROM reading_feedback
+                   WHERE created_at >= ?
+                   ORDER BY created_at DESC LIMIT 30""",
+                (cutoff,),
+            ).fetchall()
+        if not rows:
+            return "(过去 21 天尚无阅读卡片点击或关闭反馈。)"
+
+        counts = {"opened": 0, "saved": 0, "dismissed": 0}
+        for r in rows:
+            act = r["action"]
+            if act in counts:
+                counts[act] += 1
+
+        lines = [
+            f"过去 {days} 天阅读卡片真实交互统计：打开阅读 {counts['opened']} 次，收藏 {counts['saved']} 次，点击 X 关掉 {counts['dismissed']} 次。",
+            "原则：用户主动打开/收藏的题材与角度代表真实口味；点击 X 关掉是强烈负反馈，务必避开相近题材、来源与行文风格。",
+            "近期交互明细（新→旧）：",
+        ]
+        for r in rows:
+            act_cn = {"opened": "打开阅读", "saved": "收藏", "dismissed": "点X关闭"}.get(r["action"], r["action"])
+            slug = f" [{r['topic_slug']}]" if r["topic_slug"] else ""
+            dom = normalized_domain(r["url"])
+            dom_part = f" ({dom})" if dom else ""
+            lines.append(f"- [{r['day']}] {act_cn}{slug}：{r['title']}{dom_part}")
+        return "\n".join(lines)
+
+
+# ── Deduplication & Quality Post-Filtering ─────────────────────────────────────
+
+
+def deduplicate_reading_items(
+    items: list[dict[str, Any]],
+    *,
+    blocked_urls: set[str],
+    cooled_topics: set[str],
+    cooled_domains: set[str],
+    already_seen_urls: set[str] | None = None,
+    discovered_urls: set[str] | None = None,
+    max_items: int = 4,
+) -> list[dict[str, Any]]:
+    """Apply Dayflow's 4-layer anti-repetition, grounding, and editorial hygiene filters."""
+    seen_urls_ext = already_seen_urls or set()
+    kept: list[dict[str, Any]] = []
+    used_urls: set[str] = set()
+    used_topics: set[str] = set()
+    used_domains: set[str] = set()
+
+    # Precompute discovered domains + normalized paths for redirect-tolerant grounding check.
+    discovered_canon = {canonical_url(u) for u in (discovered_urls or set()) if u}
+    discovered_canon.discard("")
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        url = str(raw.get("url") or "").strip()
+        if not is_valid_direct_url(url):
+            continue
+        canon = canonical_url(url)
+        if not canon:
+            continue
+
+        # Anti-hallucination guard: when search/extract ran, URL must come from tool output.
+        if discovered_canon and canon not in discovered_canon:
+            # Allow minor trailing/http->https or prefix match only if exact path matches a discovered URL.
+            raw_no_scheme = canon.split("://", 1)[-1]
+            if not any(dc.split("://", 1)[-1] == raw_no_scheme for dc in discovered_canon):
+                log.info("Dropping ungrounded interest reading URL not seen in tool results: %s", url)
+                continue
+
+        if canon in blocked_urls or canon in seen_urls_ext or canon in used_urls:
+            continue
+
+        title = _clean_single_line(str(raw.get("title") or ""))
+        source = _clean_single_line(str(raw.get("source") or "")) or normalized_domain(url)
+        hook = _clean_hook(str(raw.get("hook") or ""))
+        reason = _clean_single_line(str(raw.get("reason") or ""))
+        if not title or not hook or not reason:
+            continue
+
+        slug = normalize_topic_slug(str(raw.get("topic_slug") or ""), fallback_title=title)
+        if slug in cooled_topics or slug in used_topics:
+            continue
+
+        dom = normalized_domain(url)
+        if dom and not is_multi_author_domain(dom):
+            if dom in cooled_domains or dom in used_domains:
+                continue
+
+        minutes_raw = raw.get("minutes")
+        minutes: int | None = None
+        if isinstance(minutes_raw, (int, float)) and 1 <= int(minutes_raw) <= 180:
+            minutes = int(minutes_raw)
+        elif isinstance(minutes_raw, str) and minutes_raw.strip().isdigit():
+            val = int(minutes_raw.strip())
+            if 1 <= val <= 180:
+                minutes = val
+
+        image_url_raw = raw.get("image_url")
+        image_url = str(image_url_raw).strip() if isinstance(image_url_raw, str) and is_valid_direct_url(image_url_raw) else None
+
+        used_urls.add(canon)
+        used_topics.add(slug)
+        if dom and not is_multi_author_domain(dom):
+            used_domains.add(dom)
+
+        kept.append({
+            "title": title[:160],
+            "source": source[:60],
+            "url": url,
+            "hook": hook[:80],
+            "reason": reason[:140],
+            "minutes": minutes,
+            "topic_slug": slug,
+            "angle": _clean_single_line(str(raw.get("angle") or ""))[:140],
+            "image_url": image_url,
+            "why": _clean_single_line(str(raw.get("why") or ""))[:320],
+        })
+        if len(kept) >= max_items:
+            break
+
+    return kept
+
+
+def _clean_single_line(text: str) -> str:
+    return " ".join((text or "").split()).strip()
+
+
+def _clean_hook(text: str) -> str:
+    cleaned = _clean_single_line(text)
+    cleaned = cleaned.rstrip("!！")
+    return cleaned
+
+
+# ── Concurrent Link Verification & Smart Cover Image Selection ─────────────────
+
+
+def _extract_meta_images(html_text: str, base_url: str) -> list[str]:
+    """Parse og:image / twitter:image URLs from HTML head (supporting any attribute order)."""
+    head_slice = html_text[:250_000]
+    og_urls: list[str] = []
+    tw_urls: list[str] = []
+    for tag in _META_TAG_RE.findall(head_slice):
+        attrs: dict[str, str] = {}
+        for m in _ATTR_RE.finditer(tag):
+            key = m.group(1).lower()
+            val = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+            attrs[key] = html.unescape(val.strip())
+        prop = (attrs.get("property") or attrs.get("name") or "").lower()
+        content = attrs.get("content") or ""
+        if not content:
+            continue
+        if prop in ("og:image", "og:image:secure_url", "og:image:url"):
+            resolved = urllib.parse.urljoin(base_url, content)
+            if is_valid_direct_url(resolved) and resolved not in og_urls:
+                og_urls.append(resolved)
+        elif prop in ("twitter:image", "twitter:image:src"):
+            resolved = urllib.parse.urljoin(base_url, content)
+            if is_valid_direct_url(resolved) and resolved not in tw_urls:
+                tw_urls.append(resolved)
+    return og_urls + [u for u in tw_urls if u not in og_urls]
+
+
+def _is_known_title_card_url(image_url: str) -> bool:
+    low = (image_url or "").lower()
+    return any(sub in low for sub in TITLE_CARD_IMAGE_SUBSTRINGS)
+
+
+def _fetch_page_status_and_html(url: str, *, timeout: float = 12.0) -> tuple[int | None, str, str]:
+    """Fetch a candidate URL once. Returns (http_status_or_None, final_url, html_text)."""
+    parsed = urllib.parse.urlsplit(url)
+    if not _is_resolved_public_host(parsed.hostname or ""):
+        return 403, url, ""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": DEFAULT_BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode() or 200
+            final_url = resp.geturl() or url
+            if not is_valid_direct_url(final_url):
+                return 403, final_url, ""
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "xhtml" not in ctype and "xml" not in ctype and ctype:
+                return int(status), final_url, ""
+            raw = resp.read(MAX_HTML_BYTES)
+            return int(status), final_url, raw.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), url, ""
+    except urllib.error.URLError as exc:
+        # Permanent DNS failure (nodename nor servname / NXDOMAIN) indicates dead link.
+        if isinstance(exc.reason, socket.gaierror):
+            return 404, url, ""
+        return None, url, ""
+    except Exception:
+        return None, url, ""
+
+
+def _download_bytes(url: str, *, max_bytes: int = MAX_IMAGE_BYTES, timeout: float = 10.0) -> bytes | None:
+    if not is_valid_direct_url(url):
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    if not _is_resolved_public_host(parsed.hostname or ""):
+        return None
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": DEFAULT_BROWSER_UA,
+            "Accept": "image/avif,image/webp,image/apng,image/jpeg,image/png,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode() or 200
+            if status < 200 or status >= 300:
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "svg" in ctype or "html" in ctype or "json" in ctype:
+                return None
+            data = resp.read(max_bytes + 1)
+            if not data or len(data) > max_bytes:
+                return None
+            return data
+    except Exception:
+        return None
+
+
+def _process_and_save_cover_image(
+    raw_bytes: bytes,
+    image_url: str,
+    image_dir: Path,
+) -> tuple[str | None, bool]:
+    """Validate dimensions/aspect ratio, downscale to JPEG, and save. Returns (filename, is_title_card)."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None, False
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            w, h = img.size
+            if w < MIN_IMAGE_WIDTH or h < MIN_IMAGE_HEIGHT:
+                return None, False
+            aspect = float(w) / float(h)
+            if aspect < MIN_IMAGE_ASPECT or aspect > MAX_IMAGE_ASPECT:
+                return None, False
+
+            is_title_card = _is_known_title_card_url(image_url)
+
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (248, 246, 242))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img.copy()
+
+            if max(rgb.size) > MAX_IMAGE_EDGE:
+                rgb.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=82, optimize=True)
+            jpeg_bytes = buf.getvalue()
+    except Exception:
+        return None, False
+
+    digest = hashlib.sha256(jpeg_bytes).hexdigest()[:24]
+    filename = f"{digest}.jpg"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    target = image_dir / filename
+    if not target.is_file():
+        tmp = image_dir / f".{filename}.{os.getpid()}.tmp"
+        tmp.write_bytes(jpeg_bytes)
+        tmp.replace(target)
+    return filename, is_title_card
+
+
+def prune_old_briefing_images(image_dir: Path, *, max_age_days: int = IMAGE_RETENTION_DAYS, now: float | None = None) -> int:
+    if not image_dir.is_dir():
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - max_age_days * 86400
+    removed = 0
+    for path in image_dir.iterdir():
+        if not path.is_file() or not is_safe_image_filename(path.name):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def verify_and_enrich_items(
+    items: list[dict[str, Any]],
+    image_dir: Path,
+    *,
+    day: str,
+    page_fetcher: Callable[[str], tuple[int | None, str, str]] | None = None,
+    image_downloader: Callable[[str], bytes | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Concurrently verify live URLs (drop 404/410, keep 403/429) and cache clean og:image covers."""
+    if not items:
+        return []
+
+    fetch_page = page_fetcher or _fetch_page_status_and_html
+    download_img = image_downloader or _download_bytes
+
+    def process_one(item: dict[str, Any]) -> dict[str, Any] | None:
+        url = str(item.get("url") or "").strip()
+        if not is_valid_direct_url(url):
+            return None
+
+        status, final_url, html_text = fetch_page(url)
+        # Drop confirmed dead links (404 / 410); tolerate 403 / 429 / bot blocks / transient errors!
+        if status in (404, 410):
+            log.info("Dropping dead interest reading link (HTTP %d): %s", status, url)
+            return None
+
+        effective_url = final_url if (final_url and is_valid_direct_url(final_url)) else url
+        candidates: list[str] = []
+        if html_text:
+            candidates.extend(_extract_meta_images(html_text, effective_url))
+        hint = item.get("image_url")
+        if isinstance(hint, str) and is_valid_direct_url(hint) and hint not in candidates:
+            candidates.append(hint)
+
+        # Prefer non-title-card candidates first; fall back to None so UI shows the crisp Serif poster.
+        ordered_candidates = [u for u in candidates if not _is_known_title_card_url(u)]
+
+        image_file: str | None = None
+        image_is_title_card = False
+        for img_url in ordered_candidates[:3]:
+            raw_img = download_img(img_url)
+            if not raw_img:
+                continue
+            saved_name, is_tc = _process_and_save_cover_image(raw_img, img_url, image_dir)
+            if saved_name and not is_tc:
+                image_file = saved_name
+                image_is_title_card = False
+                break
+
+        enriched = dict(item)
+        enriched["id"] = make_item_id(day, url)
+        enriched["day"] = day
+        enriched["image_file"] = image_file
+        enriched["image_is_title_card"] = image_is_title_card
+        return enriched
+
+    results: list[dict[str, Any] | None] = [None] * len(items)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as pool:
+        future_map = {pool.submit(process_one, it): idx for idx, it in enumerate(items)}
+        for fut in concurrent.futures.as_completed(future_map):
+            idx = future_map[fut]
+            try:
+                results[idx] = fut.result()
+            except Exception as exc:
+                log.warning("Interest reading item enrichment failed: %s", exc)
+                results[idx] = None
+
+    with contextlib.suppress(Exception):
+        prune_old_briefing_images(image_dir)
+
+    return [r for r in results if r is not None]
+
+
+# ── Context Assembly & Editorial Prompt ────────────────────────────────────────
+
+
+def build_interest_context_pack(
+    data_dir: Path | str,
+    *,
+    chat_db: sqlite3.Connection | None = None,
+    day: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Assemble multi-source personal+work interest context alongside cooldown ledger & feedback."""
+    import morning_briefing
+
+    base = Path(data_dir)
+    now_ts = time.time() if now is None else float(now)
+    target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
+
+    opened_chat_db: sqlite3.Connection | None = None
+    db = chat_db
+    if db is None:
+        for candidate in (base / "runtime/conversation.sqlite", base / "conversation.sqlite"):
+            if candidate.is_file():
+                opened_chat_db = sqlite3.connect(str(candidate), timeout=5.0)
+                db = opened_chat_db
+                break
+
+    try:
+        if db is not None:
+            bundle = morning_briefing.build_holistic_briefing_pack(base, db, now=now_ts)
+            pack = bundle.get("pack") or {}
+        else:
+            pack = {}
+    finally:
+        if opened_chat_db is not None:
+            opened_chat_db.close()
+
+    # Keep only interest-relevant sections (skip raw physiological vitals & device telemetry).
+    interest_pack = {
+        "user_and_core_memory": pack.get("user_and_core_memory"),
+        "recent_recordings_36h": pack.get("recent_recordings_36h") or [],
+        "recent_journals": pack.get("recent_journals") or [],
+        "project_and_core_notes": pack.get("project_and_core_notes") or [],
+        "recent_chat_requests": pack.get("recent_chat_requests") or [],
+        "recent_connector_updates": pack.get("recent_connector_updates") or [],
+        "proactive_preferences": pack.get("proactive_preferences"),
+    }
+
+    has_signal = bool(
+        interest_pack["recent_recordings_36h"]
+        or interest_pack["recent_journals"]
+        or interest_pack["project_and_core_notes"]
+        or interest_pack["recent_chat_requests"]
+        or interest_pack["recent_connector_updates"]
+        or (interest_pack["user_and_core_memory"] or {}).get("user_profile")
+        or (interest_pack["user_and_core_memory"] or {}).get("core_memory")
+    )
+
+    # Extract URLs already mentioned in recent user context so we never recommend pages already viewed.
+    already_seen_urls = extract_urls_from_text(json.dumps(interest_pack, ensure_ascii=False))
+
+    store = InterestReadingStore(base)
+    ledger_block = store.build_ledger_prompt_block(exclude_day=target_day, now=now_ts)
+    feedback_block = store.build_feedback_prompt_block(READING_FEEDBACK_DAYS, now=now_ts)
+    blocked_urls, cooled_topics, cooled_domains = store.cooldown_sets(exclude_day=target_day, now=now_ts)
+
+    return {
+        "day": target_day,
+        "has_signal": has_signal,
+        "interest_pack": interest_pack,
+        "already_seen_urls": already_seen_urls,
+        "ledger_block": ledger_block,
+        "feedback_block": feedback_block,
+        "blocked_urls": blocked_urls,
+        "cooled_topics": cooled_topics,
+        "cooled_domains": cooled_domains,
+    }
+
+
+def build_interest_reading_prompt(context_pack: dict[str, Any]) -> tuple[str, str]:
+    """Return (system_prompt, user_prompt) capturing Dayflow's editorial taste for MoMo."""
+    day = context_pack["day"]
+    pack_json = json.dumps(context_pack["interest_pack"], ensure_ascii=False, indent=2)
+    # Cap huge vaults cleanly so tool calls stay fast & focused.
+    if len(pack_json) > 22_000:
+        pack_json = pack_json[:22_000] + "\n...[truncated]"
+
+    system_prompt = (
+        "你是 MoMo 的晨间精选主编，负责为用户的晨间简报策划「与你关心有关」（Related to your interests）阅读卡片。\n"
+        "你的目标不是罗列新闻，也不是凑数，而是像一位极有品味、真正了解用户的朋友，从公开互联网上挑出 2 到 4 篇"
+        "「用户今天点开后会觉得太值了、甚至会心一笑或立刻转发」的真实高质量网页/论文/长文/开源项目/深度播客。\n\n"
+        "### 工作流程（严格控制在 2–4 轮工具调用内完成）\n"
+        "1. 先从下方用户的近 36 小时真实录音、日志、项目笔记、聊天与长期画像里，提炼 2–4 条【互不重叠、且未在冷却期内的】真实兴趣/工作/生活脉络。\n"
+        "   - 主动兼顾【真实业务/技术深度】与【个人生活/非工作兴趣】（如旅行、美食、影视、健康、阅读、消费、兴趣爱好等，若资料中有线索）。\n"
+        "   - 严禁让“调试 MoMo 软件自身”的元对话喧宾夺主。\n"
+        "2. 第 1 轮：并行发出 2–4 个精准 `web_search` 查询（每个查一条不同脉络；技术/前沿议题优先查英文一手源，中文生活/行业议题查优质中文源）。\n"
+        "3. 第 2 轮：对最有潜力的 3–6 个候选 URL 并行调用 `web_extract` 实读正文！**绝不靠搜索摘要脑补内容，绝不编造 URL**。\n"
+        "4. 如果某条候选打开失败、内容水、或已被用户看过/在冷却期内，可补搜 1 轮；如果没有够格的好内容，宁缺毋滥，直接返回空数组 `[]`。\n\n"
+        "### 编辑品味与红线（极重要）\n"
+        "1. **只挑一手好内容**：官方工程博客、创始人/作者长文、顶会论文、真实开源项目、严谨测评/复盘、深度特写或播客；拒绝 SEO 农场、营销通稿、内容水文和泛泛的“入门指南”。\n"
+        "2. **`hook` 是灵魂（封面下方大标题 / 无图海报文案）**：\n"
+        "   - 简洁、诚实、有抓力的编辑钩子：**中文建议 14–28 字（英文 ≤ 60 字符）**。\n"
+        "   - 点出**具体人物/机构背书**，或文章里**最反直觉/最锋利的一个结论、失效模式或真实数字**。\n"
+        "   - **严禁**复述或改写 `title`；**严禁**感叹号（`!`/`！`）；**严禁**标题党套话（如“震惊”、“必看”、“深度解析”、“值得一看”）。\n"
+        "3. **`reason` 是桥梁**：\n"
+        "   - 用一句简短的第二人称中文（约 18–45 字，如“你昨天排查复问误拦和前题摘要漏细节时，正好卡在类似问题上。”）自然点出它和你昨天/近期哪条真实线索有关。\n"
+        "   - 不要总结文章，不要暴露文件名、UUID、时间戳或系统内部术语（禁止出现 `BRIEFING.md`、`recording`、`span` 等词）。\n"
+        "4. **严格防重复**：\n"
+        "   - 绝对禁止推荐 60 天内已推荐过的 URL、用户资料中已出现过的 URL、14 天内冷却的 `topic_slug`、以及 7 天内冷却的独立站点（多作者平台如 GitHub/arXiv/YouTube/Substack/知乎/B站/微信公众号等豁免）。\n"
+        "   - 同一天内的 2–4 张卡片必须覆盖完全不同的 `topic_slug` 与不同角度。\n"
+        "5. **严格输出纯 JSON（不要 Markdown 代码围栏，不要前后解释）**：\n"
+        "{\n"
+        '  "related_reading": [\n'
+        "    {\n"
+        '      "title": "文章原始标题",\n'
+        '      "source": "媒体/作者/机构简称（如 Anthropic Engineering / 晚点 LatePost / arXiv）",\n'
+        '      "url": "必须是本轮 web_search/web_extract 真实返回的直接公开 URL，严禁重定向链接",\n'
+        '      "hook": "14-28字有抓力的编辑钩子（不重复 title、无感叹号）",\n'
+        '      "reason": "一句第二人称中文，点出与用户近期真实脉络的关联",\n'
+        '      "minutes": 7,\n'
+        '      "topic_slug": "2-4-word-english-kebab-case",\n'
+        '      "angle": "这篇具体切入角度（英文或中文短语）",\n'
+        '      "image_url": null,\n'
+        '      "why": "内部审计：注明触发的用户线索 + 从 web_extract 实读核验的一处具体细节（不展示给用户）"\n'
+        "    }\n"
+        "  ],\n"
+        '  "notes": "简短策展说明"\n'
+        "}"
+    )
+
+    user_prompt = (
+        f"今天日期：{day}\n\n"
+        "=== 过去 30 天推荐账本与冷却约束 ===\n"
+        f"{context_pack['ledger_block']}\n\n"
+        "=== 过去 21 天用户阅读卡片反馈 ===\n"
+        f"{context_pack['feedback_block']}\n\n"
+        "=== 用户近期多维上下文（录音 / 日志 / 项目 / 聊天 / 画像） ===\n"
+        f"{pack_json}\n\n"
+        "现在请开始并行搜索、实读验证，最后只输出符合 Schema 的纯 JSON。"
+    )
+    return system_prompt, user_prompt
+
+
+# ── Tool Schema & In-Process Execution ─────────────────────────────────────────
+
+_CURATOR_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the public web for high-signal articles, papers, repos, or essays. Call multiple times in parallel for different user interest threads. Never include user private names/PII in queries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Focused public web search query (no personal PII)."},
+                    "limit": {"type": "integer", "description": "Number of results (1-10, default 6)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_extract",
+            "description": "Fetch and read readable text from 1-4 candidate public web URLs to verify substance, exact claims, reading time, and ensure the link is alive and worth recommending.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of 1-4 candidate URLs returned by web_search.",
+                    },
+                    "char_limit": {"type": "integer", "description": "Max characters per page (default 6000)."},
+                },
+                "required": ["urls"],
+            },
+        },
+    },
+]
+
+
+def _default_web_search(data_dir: Path, query: str, limit: int = 6) -> dict[str, Any]:
+    import momo_cli
+
+    ns = SimpleNamespace(query=str(query or "").strip(), limit=max(1, min(int(limit or 6), 10)))
+    if not ns.query:
+        return {"success": False, "error": "empty query"}
+    return momo_cli._cmd_web_search(data_dir, ns)
+
+
+def _default_web_extract(data_dir: Path, urls: list[str], char_limit: int = 6000) -> dict[str, Any]:
+    import momo_cli
+
+    clean_urls = [str(u).strip() for u in (urls or []) if is_valid_direct_url(str(u).strip())][:4]
+    if not clean_urls:
+        return {"results": [], "error": "no valid public urls"}
+    ns = SimpleNamespace(urls=clean_urls, char_limit=max(1500, min(int(char_limit or 6000), 15_000)))
+    return momo_cli._cmd_web_extract(data_dir, ns)
+
+
+def _parse_json_object(raw_text: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        loaded = json.loads(text)
+        return loaded if isinstance(loaded, dict) else {}
+    except json.JSONDecodeError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            loaded = json.loads(text[start : end + 1])
+            return loaded if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _run_llm_curator_loop(
+    data_dir: Path,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    search_fn: Callable[[str, int], dict[str, Any]],
+    extract_fn: Callable[[list[str], int], dict[str, Any]],
+    discovered_urls: set[str],
+    max_rounds: int = 6,
+    stop: threading.Event | None = None,
+) -> str:
+    """Run a bounded multi-turn tool loop using MoMo's configured LLM provider."""
+    from superagent_runtime import resolve_superagent_llm
+
+    llm = resolve_superagent_llm(data_dir)
+    provider = llm["dsh_provider"]
+    model_id = llm["model_id"]
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    def run_single_tool(name: str, raw_args: Any) -> str:
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except Exception:
+                args = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+
+        clean_name = name[5:] if name.startswith("mcp__") else name
+        try:
+            if clean_name == "web_search":
+                query = str(args.get("query") or "").strip()
+                limit = int(args.get("limit") or 6)
+                res = search_fn(query, limit)
+                # Trim long descriptions and collect verified URLs.
+                web_items = (res.get("data") or {}).get("web") if isinstance(res, dict) else None
+                compact: list[dict[str, Any]] = []
+                if isinstance(web_items, list):
+                    for item in web_items[:limit]:
+                        if not isinstance(item, dict):
+                            continue
+                        u = str(item.get("url") or "").strip()
+                        if is_valid_direct_url(u):
+                            discovered_urls.add(u)
+                            compact.append({
+                                "title": str(item.get("title") or "")[:200],
+                                "url": u,
+                                "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
+                            })
+                return json.dumps({"success": bool(compact), "results": compact}, ensure_ascii=False)
+
+            if clean_name == "web_extract":
+                urls = args.get("urls") or []
+                if isinstance(urls, str):
+                    urls = [urls]
+                char_limit = int(args.get("char_limit") or 6000)
+                res = extract_fn([str(u) for u in urls], char_limit)
+                out_entries: list[dict[str, Any]] = []
+                for entry in (res.get("results") or []) if isinstance(res, dict) else []:
+                    if not isinstance(entry, dict):
+                        continue
+                    u = str(entry.get("url") or "").strip()
+                    if is_valid_direct_url(u):
+                        discovered_urls.add(u)
+                    content = str(entry.get("content") or "")
+                    if len(content) > 4500:
+                        content = content[:4500] + "\n...[truncated]"
+                    out_entries.append({
+                        "url": u,
+                        "title": str(entry.get("title") or "")[:200],
+                        "content": content,
+                        "error": entry.get("error"),
+                    })
+                return json.dumps({"results": out_entries}, ensure_ascii=False)
+
+            return json.dumps({"error": f"Unknown tool: {clean_name}"}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+
+    def run_tools_parallel(calls: list[tuple[str, str, Any]]) -> list[tuple[str, str, str]]:
+        if len(calls) == 1:
+            cid, cname, cargs = calls[0]
+            return [(cid, cname, run_single_tool(cname, cargs))]
+        ordered: list[tuple[str, str, str] | None] = [None] * len(calls)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
+            fmap = {
+                pool.submit(run_single_tool, cname, cargs): (idx, cid, cname)
+                for idx, (cid, cname, cargs) in enumerate(calls)
+            }
+            for fut in concurrent.futures.as_completed(fmap):
+                idx, cid, cname = fmap[fut]
+                ordered[idx] = (cid, cname, fut.result())
+        return [x for x in ordered if x is not None]
+
+    def check_stop() -> None:
+        if stop is not None and stop.is_set():
+            raise RuntimeError("interest reading generation cancelled")
+
+    if provider == "anthropic":
+        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
+        from agent.anthropic_credentials import _is_oauth_token
+
+        token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
+        is_oauth = _is_oauth_token(token)
+        with build_anthropic_client(token, llm["base_url"], timeout=90) as client:
+            for round_idx in range(max_rounds):
+                check_stop()
+                tools_for_turn = _CURATOR_TOOLS if round_idx < max_rounds - 1 else None
+                kwargs = build_anthropic_kwargs(
+                    model=model_id,
+                    messages=messages,
+                    tools=tools_for_turn,
+                    max_tokens=4096,
+                    reasoning_config={"enabled": False},
+                    is_oauth=is_oauth,
+                    base_url=llm["base_url"],
+                )
+                resp = create_anthropic_message(client, kwargs)
+                text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
+                tool_uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
+                if not tool_uses or round_idx == max_rounds - 1:
+                    return "".join(text_blocks).strip()
+                messages.append({
+                    "role": "assistant",
+                    "content": "".join(text_blocks) or None,
+                    "tool_calls": [
+                        {
+                            "id": b.id,
+                            "type": "function",
+                            "function": {
+                                "name": b.name[5:] if b.name.startswith("mcp__") else b.name,
+                                "arguments": json.dumps(getattr(b, "input", {}) or {}, ensure_ascii=False),
+                            },
+                        }
+                        for b in tool_uses
+                    ],
+                })
+                batch = [(b.id, b.name, getattr(b, "input", {}) or {}) for b in tool_uses]
+                for cid, cname, result_str in run_tools_parallel(batch):
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": cname[5:] if cname.startswith("mcp__") else cname,
+                        "content": result_str,
+                    })
+            return ""
+
+    from openai import OpenAI
+
+    if provider == "openai-codex":
+        from agent.codex_headers import apply_required_codex_headers
+        from agent.process_bootstrap import build_keepalive_http_client
+
+        token = llm["env"]["MOMO_LLM_API_KEY"]
+        client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=1)
+        transport = build_keepalive_http_client(base_url=llm["base_url"])
+        if transport is not None:
+            client_kwargs["http_client"] = transport
+        apply_required_codex_headers(client_kwargs, access_token=token, base_url=llm["base_url"])
+        client_ctx = OpenAI(**client_kwargs)
+    else:
+        client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90)
+
+    use_responses_api = (
+        provider == "openai-codex"
+        or (urllib.parse.urlsplit(str(llm.get("base_url") or "")).hostname or "").lower() == "api.openai.com"
+    )
+    with client_ctx as client:
+        if use_responses_api:
+            from agent.auxiliary_client import _CodexCompletionsAdapter
+
+            completions = _CodexCompletionsAdapter(client, model_id)
+        else:
+            completions = client.chat.completions
+
+        for round_idx in range(max_rounds):
+            check_stop()
+            tools_for_turn = _CURATOR_TOOLS if round_idx < max_rounds - 1 else None
+            create_kwargs: dict[str, Any] = dict(model=model_id, messages=messages, timeout=90)
+            if tools_for_turn:
+                create_kwargs["tools"] = tools_for_turn
+            resp = completions.create(**create_kwargs)
+            msg = resp.choices[0].message
+            tool_calls = getattr(msg, "tool_calls", None) or []
+            if not tool_calls or round_idx == max_rounds - 1:
+                return (getattr(msg, "content", None) or "").strip()
+            messages.append({
+                "role": "assistant",
+                "content": getattr(msg, "content", None),
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments or "{}",
+                        },
+                    }
+                    for tc in tool_calls
+                ],
+            })
+            batch = [(tc.id, tc.function.name, tc.function.arguments or "{}") for tc in tool_calls]
+            for cid, cname, result_str in run_tools_parallel(batch):
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": cname,
+                    "content": result_str,
+                })
+        return ""
+
+
+# ── End-to-End Orchestrator ────────────────────────────────────────────────────
+
+
+def generate_interest_reading(
+    data_dir: Path | str,
+    *,
+    day: str | None = None,
+    chat_db: sqlite3.Connection | None = None,
+    now: float | None = None,
+    max_items: int = 4,
+    stop: threading.Event | None = None,
+    llm_runner: Callable[[str, str, set[str]], str] | None = None,
+    search_fn: Callable[[str, int], dict[str, Any]] | None = None,
+    extract_fn: Callable[[list[str], int], dict[str, Any]] | None = None,
+    page_fetcher: Callable[[str], tuple[int | None, str, str]] | None = None,
+    image_downloader: Callable[[str], bytes | None] | None = None,
+) -> dict[str, Any]:
+    """Generate, verify, cache images, and persist today's 'Related to your interests' edition."""
+    base = Path(data_dir)
+    now_ts = time.time() if now is None else float(now)
+    target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
+    store = InterestReadingStore(base)
+
+    ctx = build_interest_context_pack(base, chat_db=chat_db, day=target_day, now=now_ts)
+    if not ctx["has_signal"]:
+        return store.save_edition(target_day, [], status="empty", notes="no_user_context", now=now_ts)
+
+    system_prompt, user_prompt = build_interest_reading_prompt(ctx)
+    discovered_urls: set[str] = set()
+
+    if llm_runner is not None:
+        raw_output = llm_runner(system_prompt, user_prompt, discovered_urls)
+    else:
+        resolved_search = search_fn or (lambda q, lim: _default_web_search(base, q, lim))
+        resolved_extract = extract_fn or (lambda urls, clim: _default_web_extract(base, urls, clim))
+        raw_output = _run_llm_curator_loop(
+            base,
+            system_prompt,
+            user_prompt,
+            search_fn=resolved_search,
+            extract_fn=resolved_extract,
+            discovered_urls=discovered_urls,
+            stop=stop,
+        )
+
+    parsed = _parse_json_object(raw_output)
+    raw_items = parsed.get("related_reading")
+    if not isinstance(raw_items, list):
+        raw_items = []
+    notes = str(parsed.get("notes") or "").strip()[:500]
+
+    filtered = deduplicate_reading_items(
+        raw_items,
+        blocked_urls=ctx["blocked_urls"],
+        cooled_topics=ctx["cooled_topics"],
+        cooled_domains=ctx["cooled_domains"],
+        already_seen_urls=ctx["already_seen_urls"],
+        discovered_urls=discovered_urls if discovered_urls else None,
+        max_items=max_items,
+    )
+
+    verified = verify_and_enrich_items(
+        filtered,
+        store.images_dir,
+        day=target_day,
+        page_fetcher=page_fetcher,
+        image_downloader=image_downloader,
+    )
+
+    return store.save_edition(
+        target_day,
+        verified,
+        status="ready" if verified else "empty",
+        notes=notes,
+        now=now_ts,
+    )

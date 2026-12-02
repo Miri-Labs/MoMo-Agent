@@ -1,0 +1,503 @@
+"""Unit tests for Dayflow-inspired 'Related to your interests' morning briefing pipeline."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+from aiohttp.test_utils import AioHTTPTestCase
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for rel in ("Apps/MacApp/Context", "Apps/MacApp/Runtime", "Apps/MacApp/Access"):
+    p = str(REPO_ROOT / rel)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import interest_reading as ir
+import rtc_transport
+
+
+def _make_jpeg_bytes(width: int, height: int, color=(80, 120, 160)) -> bytes:
+    img = Image.new("RGB", (width, height), color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+class InterestReadingURLAndDedupeTests(unittest.TestCase):
+    def test_valid_direct_url_rejects_redirects_and_private_hosts(self) -> None:
+        self.assertTrue(ir.is_valid_direct_url("https://anthropic.com/engineering/evals"))
+        self.assertTrue(ir.is_valid_direct_url("https://github.com/Miri-Labs/MoMo-Agent"))
+        # Reject Google/Vertex grounding redirects & Bing click redirects
+        self.assertFalse(ir.is_valid_direct_url("https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"))
+        self.assertFalse(ir.is_valid_direct_url("https://www.google.com/url?q=https://example.com"))
+        self.assertFalse(ir.is_valid_direct_url("https://google.com/url?sa=t&url=https://example.com"))
+        self.assertFalse(ir.is_valid_direct_url("https://www.bing.com/ck/a?u=123"))
+        # Reject SSRF / non-http
+        self.assertFalse(ir.is_valid_direct_url("http://127.0.0.1:8765/health"))
+        self.assertFalse(ir.is_valid_direct_url("http://192.168.1.1/admin"))
+        self.assertFalse(ir.is_valid_direct_url("http://198.18.0.58/fake-ip-literal"))
+        self.assertFalse(ir.is_valid_direct_url("http://localhost:8080/foo"))
+        self.assertFalse(ir.is_valid_direct_url("javascript:alert(1)"))
+
+    def test_resolved_host_allows_tun_fake_ip_for_public_domain_but_blocks_lan(self) -> None:
+        from unittest.mock import patch
+
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("198.18.0.58", 0))]):
+            self.assertTrue(ir._is_resolved_public_host("arxiv.org"))
+            self.assertFalse(ir._is_resolved_public_host("198.18.0.58"))
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.168.1.10", 0))]):
+            self.assertFalse(ir._is_resolved_public_host("internal.example.com"))
+
+    def test_canonical_url_strips_tracking_and_normalizes(self) -> None:
+        a = ir.canonical_url("https://www.Example.com/blog/post/?utm_source=twitter&utm_medium=social&id=42&fbclid=xyz#section")
+        b = ir.canonical_url("https://example.com/blog/post?id=42&ref=hn")
+        self.assertEqual(a, b)
+        self.assertEqual(a, "https://example.com/blog/post?id=42")
+
+        yt_a = ir.canonical_url("https://www.youtube.com/watch?v=abc123&si=tracking999")
+        yt_b = ir.canonical_url("https://youtube.com/watch?v=abc123")
+        self.assertEqual(yt_a, yt_b)
+
+    def test_multi_window_cooldowns_and_multi_author_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            now = 1_800_000_000.0
+            day_5_ago = "2027-01-10"
+            day_10_ago = "2027-01-05"
+            day_20_ago = "2026-12-26"
+
+            # 5 days ago: standalone domain + github.com (multi-author)
+            store.save_edition(
+                day_5_ago,
+                [
+                    {
+                        "id": "ir_1",
+                        "title": "Standalone Post",
+                        "source": "Simon Willison",
+                        "url": "https://simonwillison.net/2027/eval-tricks/",
+                        "hook": "Simon Willison 拆解了本地评测缓存的三个陷阱",
+                        "reason": "你最近在优化回归测试速度。",
+                        "topic_slug": "local-eval-caching",
+                        "angle": "sqlite caching",
+                    },
+                    {
+                        "id": "ir_2",
+                        "title": "GitHub Repo",
+                        "source": "GitHub",
+                        "url": "https://github.com/org/repo-a",
+                        "hook": "一个零依赖的多轮对话评测框架",
+                        "reason": "你昨天在整理多轮评测脚本。",
+                        "topic_slug": "multi-turn-harness",
+                        "angle": "open source harness",
+                    },
+                ],
+                now=now - 5 * 86400,
+            )
+            # 10 days ago: topic still in 14d cooldown, standalone domain expired (>7d)
+            store.save_edition(
+                day_10_ago,
+                [
+                    {
+                        "id": "ir_3",
+                        "title": "Older Post",
+                        "source": "Stratechery",
+                        "url": "https://stratechery.com/2027/agent-ux/",
+                        "hook": "Ben Thompson 谈主动式 Agent 的打扰边界",
+                        "reason": "你上周讨论过主动推送的频次设计。",
+                        "topic_slug": "proactive-ux-cadence",
+                        "angle": "push cadence",
+                    }
+                ],
+                now=now - 10 * 86400,
+            )
+            # 20 days ago: URL still blocked (60d), topic expired (>14d), domain expired (>7d)
+            store.save_edition(
+                day_20_ago,
+                [
+                    {
+                        "id": "ir_4",
+                        "title": "Ancient Post",
+                        "source": "Anthropic",
+                        "url": "https://anthropic.com/engineering/evals",
+                        "hook": "Anthropic 总结 Agent 评测的三种打分器",
+                        "reason": "你之前在看评测体系设计。",
+                        "topic_slug": "agent-eval-graders",
+                        "angle": "graders",
+                    }
+                ],
+                now=now - 20 * 86400,
+            )
+
+            blocked_urls, cooled_topics, cooled_domains = store.cooldown_sets(exclude_day="2027-01-15", now=now)
+            # 60d hard dedupe holds all 4 URLs
+            self.assertIn(ir.canonical_url("https://anthropic.com/engineering/evals"), blocked_urls)
+            self.assertIn(ir.canonical_url("https://simonwillison.net/2027/eval-tricks/"), blocked_urls)
+            # 14d topic cooldown holds 5d and 10d topics, NOT 20d topic
+            self.assertIn("local-eval-caching", cooled_topics)
+            self.assertIn("proactive-ux-cadence", cooled_topics)
+            self.assertNotIn("agent-eval-graders", cooled_topics)
+            # 7d domain cooldown holds simonwillison.net (5d), NOT stratechery.com (10d), NOT github.com (multi-author!)
+            self.assertIn("simonwillison.net", cooled_domains)
+            self.assertNotIn("stratechery.com", cooled_domains)
+            self.assertNotIn("github.com", cooled_domains)
+
+            # Deduplication applies all rules + allows a different GitHub repo!
+            candidates = [
+                # Blocked by 60d URL dedupe (with tracking params!)
+                {
+                    "title": "Dup URL",
+                    "source": "Anthropic",
+                    "url": "https://www.anthropic.com/engineering/evals?utm_source=hn",
+                    "hook": "重复链接应被拦截",
+                    "reason": "测试拦截。",
+                    "topic_slug": "brand-new-slug",
+                },
+                # Blocked by 7d standalone domain cooldown
+                {
+                    "title": "Same Domain",
+                    "source": "Simon Willison",
+                    "url": "https://simonwillison.net/2027/another-post/",
+                    "hook": "同独立站点7天冷却应被拦截",
+                    "reason": "测试拦截。",
+                    "topic_slug": "another-fresh-topic",
+                },
+                # Blocked by 14d topic cooldown
+                {
+                    "title": "Same Topic",
+                    "source": "Substack",
+                    "url": "https://writer.substack.com/p/cadence",
+                    "hook": "同话题14天冷却应被拦截",
+                    "reason": "测试拦截。",
+                    "topic_slug": "proactive-ux-cadence",
+                },
+                # Allowed: GitHub is multi-author exempt & fresh topic!
+                {
+                    "title": "Different GitHub Repo",
+                    "source": "GitHub",
+                    "url": "https://github.com/other/repo-b",
+                    "hook": "另一个全新的开源语音降噪库！",
+                    "reason": "你昨天聊到录音背景音乐过滤。",
+                    "topic_slug": "audio-bgm-suppression",
+                    "minutes": 5,
+                },
+                # Same-day duplicate topic_slug -> should be dropped
+                {
+                    "title": "Same Day Dup Topic",
+                    "source": "arXiv",
+                    "url": "https://arxiv.org/abs/2612.00001",
+                    "hook": "同日重复主题应被拦截",
+                    "reason": "测试同日去重。",
+                    "topic_slug": "audio-bgm-suppression",
+                },
+            ]
+            kept = ir.deduplicate_reading_items(
+                candidates,
+                blocked_urls=blocked_urls,
+                cooled_topics=cooled_topics,
+                cooled_domains=cooled_domains,
+                discovered_urls={c["url"] for c in candidates},
+            )
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["url"], "https://github.com/other/repo-b")
+            # Exclamation mark stripped cleanly from hook
+            self.assertFalse(kept[0]["hook"].endswith("！"))
+
+    def test_grounding_drops_hallucinated_urls(self) -> None:
+        candidates = [
+            {
+                "title": "Hallucinated Article",
+                "source": "Blog",
+                "url": "https://example.com/never-returned-by-search",
+                "hook": "模型编造的链接应直接丢弃",
+                "reason": "测试防幻觉。",
+                "topic_slug": "hallucinated-link",
+            },
+            {
+                "title": "Real Search Result",
+                "source": "Anthropic",
+                "url": "https://anthropic.com/engineering/real-post",
+                "hook": "真实搜索返回的链接应当保留",
+                "reason": "测试真实链接保留。",
+                "topic_slug": "real-link",
+            },
+        ]
+        kept = ir.deduplicate_reading_items(
+            candidates,
+            blocked_urls=set(),
+            cooled_topics=set(),
+            cooled_domains=set(),
+            discovered_urls={"https://www.anthropic.com/engineering/real-post/"},
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["topic_slug"], "real-link")
+
+    def test_feedback_hides_dismissed_marks_opened_and_feeds_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ir.InterestReadingStore(Path(tmp))
+            now = 1_800_000_000.0
+            store.save_edition(
+                "2027-01-15",
+                [
+                    {
+                        "id": "ir_a",
+                        "title": "Article A",
+                        "source": "Source A",
+                        "url": "https://a.example.com/1",
+                        "hook": "Hook A",
+                        "reason": "Reason A",
+                        "topic_slug": "topic-a",
+                        "why": "SECRET INTERNAL AUDIT",
+                    },
+                    {
+                        "id": "ir_b",
+                        "title": "Article B",
+                        "source": "Source B",
+                        "url": "https://b.example.com/2",
+                        "hook": "Hook B",
+                        "reason": "Reason B",
+                        "topic_slug": "topic-b",
+                        "why": "SECRET INTERNAL AUDIT B",
+                    },
+                ],
+                now=now,
+            )
+            store.record_feedback(
+                day="2027-01-15",
+                item_id="ir_a",
+                action="opened",
+                title="Article A",
+                url="https://a.example.com/1",
+                topic_slug="topic-a",
+                now=now + 10,
+            )
+            store.record_feedback(
+                day="2027-01-15",
+                item_id="ir_b",
+                action="dismissed",
+                title="Article B",
+                url="https://b.example.com/2",
+                topic_slug="topic-b",
+                now=now + 20,
+            )
+
+            edition = store.load_edition(day="2027-01-15", now=now + 30)
+            self.assertEqual(len(edition["items"]), 1)
+            self.assertEqual(edition["items"][0]["id"], "ir_a")
+            self.assertTrue(edition["items"][0]["opened"])
+            # Internal `why` field must never leak into public payload
+            self.assertNotIn("why", edition["items"][0])
+
+            fb_prompt = store.build_feedback_prompt_block(now=now + 60)
+            self.assertIn("打开阅读 1 次", fb_prompt)
+            self.assertIn("点击 X 关掉 1 次", fb_prompt)
+            self.assertIn("Article B", fb_prompt)
+
+            blocked_urls, cooled_topics, _ = store.cooldown_sets(exclude_day="2027-01-16", now=now + 86400)
+            self.assertIn(ir.canonical_url("https://b.example.com/2"), blocked_urls)
+            self.assertIn("topic-b", cooled_topics)
+
+
+class InterestReadingVerificationAndImageTests(unittest.TestCase):
+    def test_verify_drops_404_keeps_403_and_filters_cover_images(self) -> None:
+        good_jpg = _make_jpeg_bytes(1200, 630)      # 1.90:1 -> VALID
+        tiny_jpg = _make_jpeg_bytes(200, 120)       # too small -> REJECT
+        portrait_jpg = _make_jpeg_bytes(500, 900)   # 0.55 aspect -> REJECT
+
+        pages = {
+            "https://dead.example.com/404": (404, "https://dead.example.com/404", ""),
+            "https://gone.example.com/410": (410, "https://gone.example.com/410", ""),
+            "https://gated.example.com/403": (403, "https://gated.example.com/403", ""),
+            "https://photo.example.com/good": (
+                200,
+                "https://photo.example.com/good",
+                '<html><head><meta property="og:image" content="/assets/cover.jpg"></head></html>',
+            ),
+            "https://gh.example.com/repo": (
+                200,
+                "https://gh.example.com/repo",
+                '<html><head><meta property="og:image" content="https://opengraph.githubassets.com/123/owner/repo"></head></html>',
+            ),
+            "https://badimg.example.com/post": (
+                200,
+                "https://badimg.example.com/post",
+                '<html><head><meta property="og:image" content="https://cdn.example.com/tiny.jpg"><meta name="twitter:image" content="https://cdn.example.com/portrait.jpg"></head></html>',
+            ),
+        }
+        images = {
+            "https://photo.example.com/assets/cover.jpg": good_jpg,
+            "https://opengraph.githubassets.com/123/owner/repo": good_jpg,
+            "https://cdn.example.com/tiny.jpg": tiny_jpg,
+            "https://cdn.example.com/portrait.jpg": portrait_jpg,
+        }
+
+        items = [
+            {"title": "Dead", "source": "Dead", "url": "https://dead.example.com/404", "hook": "H1", "reason": "R1", "topic_slug": "s1"},
+            {"title": "Gone", "source": "Gone", "url": "https://gone.example.com/410", "hook": "H2", "reason": "R2", "topic_slug": "s2"},
+            {"title": "Gated", "source": "Gated", "url": "https://gated.example.com/403", "hook": "H3", "reason": "R3", "topic_slug": "s3"},
+            {"title": "Good Photo", "source": "Photo", "url": "https://photo.example.com/good", "hook": "H4", "reason": "R4", "topic_slug": "s4"},
+            {"title": "Title Card", "source": "GitHub", "url": "https://gh.example.com/repo", "hook": "H5", "reason": "R5", "topic_slug": "s5"},
+            {"title": "Bad Aspect", "source": "Blog", "url": "https://badimg.example.com/post", "hook": "H6", "reason": "R6", "topic_slug": "s6"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_dir = Path(tmp) / "briefing_images"
+            verified = ir.verify_and_enrich_items(
+                items,
+                img_dir,
+                day="2027-01-15",
+                page_fetcher=lambda u: pages[u],
+                image_downloader=lambda u: images.get(u),
+            )
+            by_title = {it["title"]: it for it in verified}
+            self.assertNotIn("Dead", by_title)
+            self.assertNotIn("Gone", by_title)
+            # 403 bot-gated page survives with poster fallback (image_file=None)
+            self.assertIn("Gated", by_title)
+            self.assertIsNone(by_title["Gated"]["image_file"])
+            # Good photo cached as JPEG
+            self.assertIn("Good Photo", by_title)
+            self.assertTrue(ir.is_safe_image_filename(by_title["Good Photo"]["image_file"]))
+            self.assertTrue((img_dir / by_title["Good Photo"]["image_file"]).is_file())
+            # GitHub auto title card skipped -> poster fallback
+            self.assertIsNone(by_title["Title Card"]["image_file"])
+            # Tiny / portrait images rejected -> poster fallback
+            self.assertIsNone(by_title["Bad Aspect"]["image_file"])
+
+
+class InterestReadingRTCRouteTests(unittest.TestCase):
+    def test_rtc_allowlist_permits_valid_routes_and_blocks_traversal(self) -> None:
+        self.assertEqual(rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading"), ("/momo/v1/briefing/reading", False, False))
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading?day=2026-12-02"),
+            ("/momo/v1/briefing/reading?day=2026-12-02", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("POST", "/momo/v1/briefing/reading/refresh"),
+            ("/momo/v1/briefing/reading/refresh", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("POST", "/momo/v1/briefing/reading/feedback"),
+            ("/momo/v1/briefing/reading/feedback", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading/image/abcdef0123456789abcdef01.jpg"),
+            ("/momo/v1/briefing/reading/image/abcdef0123456789abcdef01.jpg", False, False),
+        )
+        # Disallowed methods / bad query / traversal
+        self.assertIsNone(rtc_transport.permitted_route("DELETE", "/momo/v1/briefing/reading"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading?day=bad"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading/image/../../api-key"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading/image/not-hex.png"))
+
+
+class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
+    async def get_application(self):
+        import superagent_gateway
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+        (self.data_dir / "runtime").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "superagent").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "access").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "api-key").write_text("test-secret-key\n", encoding="utf-8")
+        conn = {
+            "port": 18765,
+            "workspace_id": "00000000-0000-0000-0000-000000000001",
+            "assistant_id": "00000000-0000-0000-0000-000000000002",
+            "instance_id": "00000000-0000-0000-0000-000000000003",
+            "base_url": "http://127.0.0.1:18765",
+            "data_url": "http://127.0.0.1:18766",
+        }
+        self.gateway = superagent_gateway.SuperAgentGateway(
+            self.data_dir,
+            conn,
+            python_executable=Path(sys.executable),
+            base_env={},
+            manage_dsh=False,
+        )
+        app = self.gateway.create_app()
+        # Avoid spawning background loops in HTTP route unit test
+        app.on_startup.clear()
+        return app
+
+    async def tearDownAsync(self) -> None:
+        await super().tearDownAsync()
+        self.gateway.bridge.close()
+        self.gateway.store.db.close()
+        self._tmp.cleanup()
+
+    async def test_reading_feed_feedback_and_image_routes(self) -> None:
+        headers = {"Authorization": "Bearer test-secret-key"}
+        store = ir.InterestReadingStore(self.data_dir)
+        store.images_dir.mkdir(parents=True, exist_ok=True)
+        img_name = "abcdef0123456789abcdef01.jpg"
+        (store.images_dir / img_name).write_bytes(_make_jpeg_bytes(800, 420))
+        store.save_edition(
+            "2026-12-02",
+            [
+                {
+                    "id": "ir_http_1",
+                    "title": "Deep Dive",
+                    "source": "Anthropic",
+                    "url": "https://anthropic.com/engineering/deep-dive",
+                    "hook": "多轮评测的隐藏漂移",
+                    "reason": "你昨天正好在查多轮复问的误拦问题。",
+                    "minutes": 6,
+                    "topic_slug": "multi-turn-eval-drift",
+                    "angle": "context drift",
+                    "image_file": img_name,
+                    "why": "internal audit only",
+                }
+            ],
+            now=time.time(),
+        )
+
+        # Unauthenticated rejected
+        unauth = await self.client.get("/momo/v1/briefing/reading")
+        self.assertEqual(unauth.status, 401)
+
+        # Authenticated GET returns card without internal `why`
+        resp = await self.client.get("/momo/v1/briefing/reading", headers=headers)
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        self.assertEqual(body["day"], "2026-12-02")
+        self.assertEqual(len(body["items"]), 1)
+        self.assertEqual(body["items"][0]["image_file"], img_name)
+        self.assertNotIn("why", body["items"][0])
+
+        # Image route serves valid JPEG and blocks invalid filenames
+        img_resp = await self.client.get(f"/momo/v1/briefing/reading/image/{img_name}", headers=headers)
+        self.assertEqual(img_resp.status, 200)
+        self.assertEqual(img_resp.content_type, "image/jpeg")
+        self.assertGreater(len(await img_resp.read()), 500)
+
+        bad_img = await self.client.get("/momo/v1/briefing/reading/image/bad_name.jpg", headers=headers)
+        self.assertEqual(bad_img.status, 400)
+
+        # Feedback dismiss immediately hides card on next GET
+        fb_resp = await self.client.post(
+            "/momo/v1/briefing/reading/feedback",
+            headers=headers,
+            json={
+                "day": "2026-12-02",
+                "item_id": "ir_http_1",
+                "title": "Deep Dive",
+                "url": "https://anthropic.com/engineering/deep-dive",
+                "topic_slug": "multi-turn-eval-drift",
+                "action": "dismissed",
+            },
+        )
+        self.assertEqual(fb_resp.status, 200)
+        after = await (await self.client.get("/momo/v1/briefing/reading", headers=headers)).json()
+        self.assertEqual(after["items"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
