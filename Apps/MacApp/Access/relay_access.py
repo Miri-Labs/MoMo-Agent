@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import random
@@ -24,6 +25,9 @@ class RelayTunnel:
     HANDSHAKE_TIMEOUT_SECONDS = 15.0
     CONTROL_SEND_TIMEOUT_SECONDS = 10.0
     PRUNE_INTERVAL_SECONDS = 5.0
+    MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+    MAX_REQUEST_CHUNK_BYTES = 64 * 1024
+    MAX_PENDING_UPLOADS_PER_ROOM = 8
 
     def __init__(self, directory, port, url, registration_key='', *, _allow_loopback=False):
         if not isinstance(url, str) or not (url.startswith('https://') or _allow_loopback and url.startswith('http://127.0.0.1:')):
@@ -49,6 +53,19 @@ class RelayTunnel:
             reconnect_count=0, connected_since=None, active_rooms=0,
         )
         self.worker = None
+        self._active_socket = None
+        self._wake_event = None
+
+    async def wake(self):
+        """Force immediate reconnect after host sleep/wake or network path change."""
+        if self._wake_event is not None:
+            self._wake_event.set()
+        sock = self._active_socket
+        if sock is not None and not getattr(sock, 'closed', True):
+            try:
+                await asyncio.wait_for(sock.close(), 2.0)
+            except Exception:
+                pass
 
     def _next_retry_delay(self, current_delay: float, connected_duration: float) -> tuple[float, float]:
         """Orca/T3 stability-window backoff: reset delay only after sustained uptime, with jitter."""
@@ -68,36 +85,49 @@ class RelayTunnel:
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
             self.worker = None
+        self._active_socket = None
+        self._wake_event = None
         self.state.update(state='stopped', endpoint=None, error=None, connected_since=None, active_rooms=0)
 
     async def run(self):
         token_hash = hashlib.sha256(routing_token(self.code).encode()).hexdigest()
         delay = self.INITIAL_RETRY_DELAY
+        self._wake_event = asyncio.Event()
         async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10), trust_env=False) as session:
             while True:
+                self._wake_event.clear()
                 connected_mono = None
                 try:
                     async with session.ws_connect(self.url.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1) + '/agent?th=' + token_hash,
                                                   heartbeat=15, max_msg_size=1024 * 1024) as socket:
-                        await asyncio.wait_for(
-                            socket.send_json(dict(t='register', tokenHash=token_hash, name='MoMo Agent', key=self.registration_key)),
-                            self.CONTROL_SEND_TIMEOUT_SECONDS,
-                        )
-                        message = await asyncio.wait_for(socket.receive(), 15)
-                        registration = message.json() if message.type == WSMsgType.TEXT else None
-                        if not isinstance(registration, dict) or registration.get('t') != 'registered':
-                            self.state.update(state='needs_setup', endpoint=None, error='中继拒绝连接，请检查地址与注册密钥。', connected_since=None, active_rooms=0)
-                            return
-                        connected_mono = time.monotonic()
-                        self.state.update(state='connected', endpoint=self.url, error=None, connected_since=time.time(), active_rooms=0)
-                        await self.serve(socket, session)
-                        if socket.close_code in (4000, 4002, 4003, 4401):
-                            self.state.update(state='needs_setup', endpoint=None, error='中继身份被替换或拒绝，请检查配置后重新连接。', connected_since=None, active_rooms=0)
-                            return
+                        self._active_socket = socket
+                        try:
+                            await asyncio.wait_for(
+                                socket.send_json(dict(t='register', tokenHash=token_hash, name='MoMo Agent', key=self.registration_key)),
+                                self.CONTROL_SEND_TIMEOUT_SECONDS,
+                            )
+                            message = await asyncio.wait_for(socket.receive(), 15)
+                            registration = message.json() if message.type == WSMsgType.TEXT else None
+                            if not isinstance(registration, dict) or registration.get('t') != 'registered':
+                                self.state.update(state='needs_setup', endpoint=None, error='中继拒绝连接，请检查地址与注册密钥。', connected_since=None, active_rooms=0)
+                                return
+                            connected_mono = time.monotonic()
+                            self.state.update(state='connected', endpoint=self.url, error=None, connected_since=time.time(), active_rooms=0)
+                            await self.serve(socket, session)
+                            if socket.close_code in (4000, 4002, 4003, 4401):
+                                self.state.update(state='needs_setup', endpoint=None, error='中继身份被替换或拒绝，请检查配置后重新连接。', connected_since=None, active_rooms=0)
+                                return
+                        finally:
+                            if self._active_socket is socket:
+                                self._active_socket = None
                 except (OSError, ClientError, asyncio.TimeoutError, ValueError):
                     pass
                 connected_duration = (time.monotonic() - connected_mono) if connected_mono is not None else 0.0
-                sleep_seconds, delay = self._next_retry_delay(delay, connected_duration)
+                if self._wake_event.is_set():
+                    delay = self.INITIAL_RETRY_DELAY
+                    sleep_seconds = 0.05
+                else:
+                    sleep_seconds, delay = self._next_retry_delay(delay, connected_duration)
                 self.state.update(
                     state='reconnecting',
                     error='中继连接中断，正在重试。',
@@ -105,7 +135,14 @@ class RelayTunnel:
                     active_rooms=0,
                     reconnect_count=self.state.get('reconnect_count', 0) + 1,
                 )
-                await asyncio.sleep(sleep_seconds)
+                if not self._wake_event.is_set():
+                    try:
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_seconds)
+                        delay = self.INITIAL_RETRY_DELAY
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(sleep_seconds)
 
     async def serve(self, socket, session):
         rooms = {}
@@ -117,6 +154,7 @@ class RelayTunnel:
             room = rooms.pop(room_id, None)
             self.state['active_rooms'] = len(rooms)
             if room:
+                room['uploads'].clear()
                 for task in room['tasks'].values(): task.cancel()
                 await asyncio.gather(*room['tasks'].values(), return_exceptions=True)
 
@@ -135,6 +173,7 @@ class RelayTunnel:
                     idle_expired = (
                         room['cipher'].ready
                         and not room['tasks']
+                        and not room['uploads']
                         and (now - room['last_active'] > self.IDLE_ROOM_SECONDS)
                     )
                     if unready_expired or idle_expired:
@@ -160,7 +199,7 @@ class RelayTunnel:
                         await send_control(dict(t='werr', id=room_id, message='E2E required'))
                         continue
                     now = time.monotonic()
-                    rooms[room_id] = dict(cipher=RelayCipher(self.code), tasks={}, created=now, last_active=now, lock=asyncio.Lock())
+                    rooms[room_id] = dict(cipher=RelayCipher(self.code), tasks={}, uploads={}, created=now, last_active=now, lock=asyncio.Lock())
                     self.state['active_rooms'] = len(rooms)
                     await send_control(dict(t='wopened', id=room_id))
                 elif kind == 'wclose':
@@ -181,12 +220,53 @@ class RelayTunnel:
                             inner = room['cipher'].open(base64.b64decode(frame['b'], validate=True))
                             request_id = inner.get('id')
                             if not isinstance(request_id, str) or len(request_id) > 128: raise ValueError('Invalid request ID')
-                            if inner.get('t') == 'hcancel':
+                            frame_type = inner.get('t')
+                            if frame_type == 'hcancel':
+                                room['uploads'].pop(request_id, None)
                                 task = room['tasks'].get(request_id)
                                 if task: task.cancel()
-                            elif inner.get('t') == 'hreq':
-                                if request_id in room['tasks'] or len(room['tasks']) >= 32: raise ValueError('Request limit')
+                            elif frame_type == 'hreq':
+                                if request_id in room['tasks'] or request_id in room['uploads'] or len(room['tasks']) >= 32:
+                                    raise ValueError('Request limit')
                                 task = asyncio.create_task(self.forward(socket, session, room_id, room, inner))
+                                room['tasks'][request_id] = task
+                                def _on_done(_, target_room=room, key=request_id):
+                                    target_room['tasks'].pop(key, None)
+                                    target_room['last_active'] = time.monotonic()
+                                task.add_done_callback(_on_done)
+                            elif frame_type == 'hreq_start':
+                                if (request_id in room['tasks'] or request_id in room['uploads']
+                                        or len(room['uploads']) >= self.MAX_PENDING_UPLOADS_PER_ROOM
+                                        or len(room['tasks']) >= 32):
+                                    raise ValueError('Upload limit')
+                                room['uploads'][request_id] = dict(
+                                    id=request_id,
+                                    method=inner.get('method'),
+                                    path=inner.get('path'),
+                                    headers=inner.get('headers', {}),
+                                    buf=bytearray(),
+                                )
+                            elif frame_type == 'hreq_chunk':
+                                upload = room['uploads'].get(request_id)
+                                if upload is None: raise ValueError('Unknown upload chunk')
+                                raw_chunk = base64.b64decode(inner.get('b', ''), validate=True)
+                                if len(raw_chunk) > self.MAX_REQUEST_CHUNK_BYTES:
+                                    raise ValueError('Request chunk too large')
+                                if len(upload['buf']) + len(raw_chunk) > self.MAX_REQUEST_BODY_BYTES:
+                                    raise ValueError('Request body exceeds relay limit')
+                                upload['buf'].extend(raw_chunk)
+                            elif frame_type == 'hreq_end':
+                                upload = room['uploads'].pop(request_id, None)
+                                if upload is None or request_id in room['tasks'] or len(room['tasks']) >= 32:
+                                    raise ValueError('Invalid upload completion')
+                                assembled = dict(
+                                    id=request_id,
+                                    method=upload['method'],
+                                    path=upload['path'],
+                                    headers=upload['headers'],
+                                    raw_body=bytes(upload['buf']),
+                                )
+                                task = asyncio.create_task(self.forward(socket, session, room_id, room, assembled))
                                 room['tasks'][request_id] = task
                                 def _on_done(_, target_room=room, key=request_id):
                                     target_room['tasks'].pop(key, None)
@@ -218,8 +298,14 @@ class RelayTunnel:
                 raise ValueError('Invalid path')
             if not pair and permitted_route(method, path) is None:
                 raise ValueError('Route not permitted')
-            body = base64.b64decode(request.get('b', ''), validate=True)
-            if len(body) > 512 * 1024: raise ValueError('Request body exceeds relay limit')
+            if 'raw_body' in request:
+                body = request['raw_body']
+                if len(body) > self.MAX_REQUEST_BODY_BYTES:
+                    raise ValueError('Request body exceeds relay limit')
+            else:
+                body = base64.b64decode(request.get('b', ''), validate=True)
+                if len(body) > 512 * 1024:
+                    raise ValueError('Request body exceeds relay limit')
             source = request.get('headers', {})
             if not isinstance(source, dict): raise ValueError('Invalid headers')
             allowed = {
@@ -228,7 +314,7 @@ class RelayTunnel:
             }
             headers = {k: v for k, v in source.items() if k.lower() in allowed}
             headers['Accept-Encoding'] = 'identity'
-            async with session.request(method, f'http://127.0.0.1:{self.port}' + path, data=body or None,
+            async with session.request(method, f'http://127.0.0.1:{self.port}' + path, data=io.BytesIO(body) if body else None,
                                        headers=headers, allow_redirects=False,
                                        timeout=ClientTimeout(total=None, sock_connect=5, sock_read=125)) as response:
                 outgoing = {

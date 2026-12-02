@@ -55,6 +55,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/net/http/httpproxy"
@@ -86,6 +87,62 @@ var appleProxy = struct {
 	policy appleProxyPolicy
 }{}
 
+type autoDirectEntry struct {
+	reachable bool
+	expires   time.Time
+}
+
+var autoDirectCache = struct {
+	sync.Mutex
+	m map[string]autoDirectEntry
+}{m: make(map[string]autoDirectEntry)}
+
+func clearAutoDirectCache() {
+	autoDirectCache.Lock()
+	autoDirectCache.m = make(map[string]autoDirectEntry)
+	autoDirectCache.Unlock()
+}
+
+func defaultProbeDirectHost(target *url.URL) bool {
+	if target == nil {
+		return false
+	}
+	host := target.Hostname()
+	if host == "" {
+		return false
+	}
+	port := target.Port()
+	if port == "" {
+		if target.Scheme == "http" {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+	now := time.Now()
+	autoDirectCache.Lock()
+	if entry, ok := autoDirectCache.m[addr]; ok && now.Before(entry.expires) {
+		autoDirectCache.Unlock()
+		return entry.reachable
+	}
+	autoDirectCache.Unlock()
+
+	conn, err := (&net.Dialer{Timeout: 1200 * time.Millisecond}).Dial("tcp", addr)
+	reachable := err == nil
+	if conn != nil {
+		_ = conn.Close()
+	}
+	ttl := 15 * time.Second
+	if reachable {
+		ttl = 60 * time.Second
+	}
+	autoDirectCache.Lock()
+	autoDirectCache.m[addr] = autoDirectEntry{reachable: reachable, expires: time.Now().Add(ttl)}
+	autoDirectCache.Unlock()
+	return reachable
+}
+
 //export TsnetMoMoSetProxy
 func TsnetMoMoSetProxy(mode, address *C.char) C.int {
 	if mode == nil || address == nil {
@@ -98,11 +155,12 @@ func TsnetMoMoSetProxy(mode, address *C.char) C.int {
 	appleProxy.Lock()
 	appleProxy.policy = policy
 	appleProxy.Unlock()
+	clearAutoDirectCache()
 	return 0
 }
 
 func parseAppleProxy(mode, address string) (appleProxyPolicy, error) {
-	if mode == "system" || mode == "direct" {
+	if mode == "auto" || mode == "system" || mode == "direct" {
 		return appleProxyPolicy{mode: mode}, nil
 	}
 	u, err := url.Parse(address)
@@ -120,6 +178,15 @@ func parseAppleProxy(mode, address string) (appleProxyPolicy, error) {
 }
 
 func resolveAppleProxy(target *url.URL, policy appleProxyPolicy, system func(*url.URL) (*url.URL, error)) (*url.URL, error) {
+	return resolveAppleProxyWithProbe(target, policy, system, defaultProbeDirectHost)
+}
+
+func resolveAppleProxyWithProbe(
+	target *url.URL,
+	policy appleProxyPolicy,
+	system func(*url.URL) (*url.URL, error),
+	probeDirect func(*url.URL) bool,
+) (*url.URL, error) {
 	// Loopback always stays local. System destination bypass rules are applied
 	// by CFNetwork. Shell HTTP(S)_PROXY and NO_PROXY do not override GUI settings.
 	bypass := httpproxy.Config{HTTPProxy: "http://proxy.invalid", HTTPSProxy: "http://proxy.invalid"}
@@ -131,6 +198,18 @@ func resolveAppleProxy(target *url.URL, policy appleProxyPolicy, system func(*ur
 	}
 	if policy.mode == "manual" {
 		return (&httpproxy.Config{HTTPProxy: policy.address, HTTPSProxy: policy.address}).ProxyFunc()(target)
+	}
+	if policy.mode == "auto" {
+		sysProxy, sysErr := system(target)
+		if sysProxy == nil && sysErr == nil {
+			return nil, nil
+		}
+		// Prefer direct control/DERP links whenever directly reachable to avoid Clash/local
+		// proxy reloads dropping long-lived DERP TCP sockets, and gracefully bypass PAC errors.
+		if probeDirect != nil && probeDirect(target) {
+			return nil, nil
+		}
+		return sysProxy, sysErr
 	}
 	return system(target)
 }

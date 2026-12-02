@@ -527,6 +527,7 @@ func TsnetMoMoWake(sd C.int, breakDERP C.int) C.int {
 	momoClientBridges.Lock()
 	bridge := momoClientBridges.m[sd]
 	momoClientBridges.Unlock()
+	clearAutoDirectCache()
 	if bridge != nil {
 		bridge.resetUpstream()
 	}

@@ -142,6 +142,7 @@ func TsnetUp(sd C.int) C.int {
 //export TsnetClose
 func TsnetClose(sd C.int) C.int {
 	TsnetMoMoStopServe(sd)
+	closeMoMoDirectStreams(sd)
 	closeMoMoClientBridge(sd)
 	closeMoMoMedia(sd)
 	servers.mu.Lock()

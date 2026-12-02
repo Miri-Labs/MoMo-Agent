@@ -40,7 +40,7 @@ final class RelayTests: XCTestCase {
         do { _ = try await route.open(request); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .invalidConfiguration) }
         request.url = URL(string: "https://relay.invalid/v1/runs")!
-        request.httpBody = Data(repeating: 0, count: 512 * 1024 + 1)
+        request.httpBody = Data(repeating: 0, count: RelayTransport.maxRequestBodyBytes + 1)
         do { _ = try await route.open(request); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
 
@@ -49,9 +49,31 @@ final class RelayTests: XCTestCase {
         do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .invalidConfiguration) }
         badOriginProbe.url = URL(string: "https://relay.invalid/v1/capabilities")!
-        badOriginProbe.httpBody = Data(repeating: 0, count: 512 * 1024 + 1)
+        badOriginProbe.httpBody = Data(repeating: 0, count: RelayTransport.maxRequestBodyBytes + 1)
         do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
+
+        // Chunked request framing: small bodies stay single-frame `hreq`, large bodies (>256 KiB) stream as hreq_start/hreq_chunk/hreq_end.
+        var smallReq = URLRequest(url: URL(string: "https://relay.invalid/context/v1/audio/chunks")!)
+        smallReq.httpMethod = "POST"
+        smallReq.httpBody = Data(repeating: 0x41, count: 64 * 1024)
+        let smallFrames = RelayTransport.buildRequestFrames(for: smallReq, id: "small-1")
+        XCTAssertEqual(smallFrames.map(\.t), ["hreq"])
+
+        var largeReq = URLRequest(url: URL(string: "https://relay.invalid/context/v1/audio/chunks/batch")!)
+        largeReq.httpMethod = "POST"
+        let largePayload = Data((0..<(1024 * 1024 + 777)).map { UInt8($0 & 0xFF) })
+        largeReq.httpBody = largePayload
+        let largeFrames = RelayTransport.buildRequestFrames(for: largeReq, id: "large-1")
+        XCTAssertEqual(largeFrames.first?.t, "hreq_start")
+        XCTAssertEqual(largeFrames.last?.t, "hreq_end")
+        let chunkFrames = largeFrames.dropFirst().dropLast()
+        XCTAssertGreaterThan(chunkFrames.count, 10)
+        XCTAssertTrue(chunkFrames.allSatisfy { $0.t == "hreq_chunk" })
+        let reassembled = chunkFrames.reduce(into: Data()) { acc, frame in
+            if let b = frame.b, let raw = Data(base64Encoded: b) { acc.append(raw) }
+        }
+        XCTAssertEqual(reassembled, largePayload)
     }
 
     func testRelayPingPolicySkipsDuringActiveTrafficAndRequiresTwoConsecutiveMisses() {
