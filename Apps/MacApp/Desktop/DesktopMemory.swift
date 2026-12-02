@@ -470,7 +470,7 @@ struct DesktopMemory: View {
                                 handwriting: true
                             )
                             .equatable()
-                            .memoryNotebookPage()
+                            .memoryNotebookPage(borderless: true)
 
                             InterestReadingSectionView(
                                 store: model.interestReading,
