@@ -489,7 +489,6 @@ final class EmbeddedTailnet {
     }
 
     private func ensureReadyNode(peer: String?, awaitWarmup: Bool) async throws -> TailscaleNode {
-        if let peer { diagnostics.observePeer(peer) }
         try await start()
         ensureWatchRunning(attempt: generation)
         let attempt = generation
@@ -514,9 +513,14 @@ final class EmbeddedTailnet {
             diagnostics.recordLink("startupWait", "node-unavailable")
             throw URLError(.notConnectedToInternet)
         }
+        let isSelfAddress = peer != nil && peer == address
+        if let peer, !isSelfAddress {
+            diagnostics.observePeer(peer)
+        }
         // Running describes the local node. Its first netmap can still omit the
         // paired Mac. Dialing then can select a route outside the peer tunnel.
-        if let peer, !mappedAddresses.contains(peer) {
+        // Skip peerMap and peer warmup when probing this node's own Tailscale IP (e.g. Mac self-check).
+        if let peer, !isSelfAddress, !mappedAddresses.contains(peer) {
             await refreshStatus()
             guard attempt == generation else { throw CancellationError() }
             if !mappedAddresses.contains(peer) {
@@ -536,7 +540,7 @@ final class EmbeddedTailnet {
                 guard attempt == generation else { throw CancellationError() }
             }
         }
-        if let peer {
+        if let peer, !isSelfAddress {
             diagnostics.recordLink("peerMap", "mapped")
             startPeerWarmupIfNeeded(peer, node: node)
             if awaitWarmup {
