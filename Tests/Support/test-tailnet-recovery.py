@@ -922,6 +922,12 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(freshStream.status == 200)
         freshStream.cancel()
         precondition(Probe.directOpens.last?.lane == "probe", "freshProbe must use unpooled 'probe' lane")
+        // Verify probing the node's own Tailscale IP (100.64.0.1, NOT in mappedPeers) skips peerMap cleanly!
+        var selfReq = URLRequest(url: URL(string: "http://100.64.0.1:8767/pair/identity")!)
+        selfReq.httpMethod = "GET"
+        let selfStream = try await directNet.openDirectByteStream(selfReq, lane: .interactive, freshProbe: true, timeoutMs: 2_000)
+        precondition(selfStream.status == 200)
+        selfStream.cancel()
         // Verify recordProbeFailure escalates with immediate Go lane reset.
         directNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
         try await Task.sleep(for: .milliseconds(40))
