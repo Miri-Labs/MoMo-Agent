@@ -49,25 +49,84 @@ type momoDirectMeta struct {
 }
 
 type momoDirectStream struct {
-	sd      C.int
-	body    io.ReadCloser
-	cancel  context.CancelFunc
-	onClose func()
-	once    sync.Once
+	sd       C.int
+	mu       sync.Mutex
+	canceled bool
+	body     io.ReadCloser
+	cancel   context.CancelFunc
+	onClose  func()
+}
+
+func (st *momoDirectStream) attachCancel(cancel context.CancelFunc, onClose func()) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.canceled {
+		return false
+	}
+	st.cancel = cancel
+	st.onClose = onClose
+	return true
+}
+
+func (st *momoDirectStream) attachBody(body io.ReadCloser) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.canceled {
+		return false
+	}
+	st.body = body
+	return true
+}
+
+func (st *momoDirectStream) currentBody() io.ReadCloser {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.body
 }
 
 func (st *momoDirectStream) close() {
-	st.once.Do(func() {
-		if st.cancel != nil {
-			st.cancel()
+	st.mu.Lock()
+	if st.canceled {
+		st.mu.Unlock()
+		return
+	}
+	st.canceled = true
+	cancel := st.cancel
+	body := st.body
+	onClose := st.onClose
+	st.cancel = nil
+	st.body = nil
+	st.onClose = nil
+	st.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if body != nil {
+		_ = body.Close()
+	}
+	if onClose != nil {
+		onClose()
+	}
+}
+
+func allocDirectHTTPStream(sd C.int) C.int {
+	st := &momoDirectStream{sd: sd}
+	momoDirectStreams.mu.Lock()
+	id := momoDirectStreams.next
+	momoDirectStreams.next++
+	if momoDirectStreams.next <= 0 {
+		momoDirectStreams.next = 1
+	}
+	for momoDirectStreams.m[id] != nil {
+		id++
+		if id <= 0 {
+			id = 1
 		}
-		if st.body != nil {
-			_ = st.body.Close()
-		}
-		if st.onClose != nil {
-			st.onClose()
-		}
-	})
+	}
+	momoDirectStreams.m[id] = st
+	momoDirectStreams.mu.Unlock()
+	return id
 }
 
 var momoDirectStreams = struct {
@@ -124,8 +183,34 @@ func closeMoMoDirectStreams(sd C.int) {
 }
 
 func openDirectHTTPStream(sd C.int, bridge *momoClientBridge, spec momoDirectReq, bodyBytes []byte) (C.int, momoDirectMeta, C.int, error) {
+	return openDirectHTTPStreamWithID(sd, 0, bridge, spec, bodyBytes)
+}
+
+func openDirectHTTPStreamWithID(sd C.int, preallocID C.int, bridge *momoClientBridge, spec momoDirectReq, bodyBytes []byte) (C.int, momoDirectMeta, C.int, error) {
+	var st *momoDirectStream
+	id := preallocID
+	if id > 0 {
+		momoDirectStreams.mu.Lock()
+		st = momoDirectStreams.m[id]
+		momoDirectStreams.mu.Unlock()
+		if st == nil {
+			// Already cancelled/closed before open started.
+			return 0, momoDirectMeta{}, momoDirectErrCanceled, context.Canceled
+		}
+	} else {
+		id = allocDirectHTTPStream(sd)
+		momoDirectStreams.mu.Lock()
+		st = momoDirectStreams.m[id]
+		momoDirectStreams.mu.Unlock()
+	}
+
+	cleanupFailed := func() {
+		closeDirectHTTPStream(id)
+	}
+
 	peer, err := bridge.validatePeer(spec.Peer)
 	if err != nil {
+		cleanupFailed()
 		return 0, momoDirectMeta{}, momoDirectErrInvalid, err
 	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
@@ -135,6 +220,7 @@ func openDirectHTTPStream(sd C.int, bridge *momoClientBridge, spec momoDirectReq
 	path := spec.Path
 	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") ||
 		strings.ContainsAny(path, "#\r\n") {
+		cleanupFailed()
 		return 0, momoDirectMeta{}, momoDirectErrInvalid, errors.New("invalid request path")
 	}
 
@@ -156,16 +242,22 @@ func openDirectHTTPStream(sd C.int, bridge *momoClientBridge, spec momoDirectReq
 	}
 
 	ctx, cancel := context.WithCancel(bridge.baseCtx)
+	if !st.attachCancel(cancel, cleanupOnClose) {
+		cancel()
+		if cleanupOnClose != nil {
+			cleanupOnClose()
+		}
+		cleanupFailed()
+		return 0, momoDirectMeta{}, momoDirectErrCanceled, context.Canceled
+	}
+
 	var bodyReader io.Reader
 	if len(bodyBytes) > 0 {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+peer+path, bodyReader)
 	if err != nil {
-		cancel()
-		if cleanupOnClose != nil {
-			cleanupOnClose()
-		}
+		cleanupFailed()
 		return 0, momoDirectMeta{}, momoDirectErrInvalid, err
 	}
 	req.Host = peer
@@ -197,11 +289,14 @@ func openDirectHTTPStream(sd C.int, bridge *momoClientBridge, spec momoDirectReq
 		headerTimer.Stop()
 	}
 	if err != nil {
-		cancel()
-		if cleanupOnClose != nil {
-			cleanupOnClose()
-		}
+		cleanupFailed()
 		return 0, momoDirectMeta{}, classifyDirectError(err, timedOut.Load()), err
+	}
+
+	if !st.attachBody(resp.Body) {
+		_ = resp.Body.Close()
+		cleanupFailed()
+		return 0, momoDirectMeta{}, momoDirectErrCanceled, context.Canceled
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -214,27 +309,6 @@ func openDirectHTTPStream(sd C.int, bridge *momoClientBridge, spec momoDirectReq
 		RetryAfter:  resp.Header.Get("Retry-After"),
 		Proto:       resp.Proto,
 	}
-
-	st := &momoDirectStream{
-		sd:      sd,
-		body:    resp.Body,
-		cancel:  cancel,
-		onClose: cleanupOnClose,
-	}
-	momoDirectStreams.mu.Lock()
-	id := momoDirectStreams.next
-	momoDirectStreams.next++
-	if momoDirectStreams.next <= 0 {
-		momoDirectStreams.next = 1
-	}
-	for momoDirectStreams.m[id] != nil {
-		id++
-		if id <= 0 {
-			id = 1
-		}
-	}
-	momoDirectStreams.m[id] = st
-	momoDirectStreams.mu.Unlock()
 	return id, meta, 0, nil
 }
 
@@ -245,10 +319,14 @@ func readDirectHTTPStream(streamID C.int, buf []byte) (int, C.int) {
 	if st == nil {
 		return 0, momoDirectErrBadHandle
 	}
+	body := st.currentBody()
+	if body == nil {
+		return 0, momoDirectErrCanceled
+	}
 	if len(buf) == 0 {
 		return 0, 0
 	}
-	n, err := st.body.Read(buf)
+	n, err := body.Read(buf)
 	if n > 0 {
 		return n, 0
 	}
@@ -273,23 +351,43 @@ func closeDirectHTTPStream(streamID C.int) C.int {
 	return 0
 }
 
-//export TsnetMoMoStreamOpen
-func TsnetMoMoStreamOpen(sd C.int, reqJSON *C.char, body *C.uchar, bodyLen C.size_t, metaOut **C.char) C.int {
+//export TsnetMoMoStreamAlloc
+func TsnetMoMoStreamAlloc(sd C.int) C.int {
+	if getServer(sd) == nil {
+		return momoDirectErrBadHandle
+	}
+	return allocDirectHTTPStream(sd)
+}
+
+//export TsnetMoMoStreamOpenWithID
+func TsnetMoMoStreamOpenWithID(sd C.int, preallocID C.int, reqJSON *C.char, body *C.uchar, bodyLen C.size_t, metaOut **C.char) C.int {
 	if reqJSON == nil || metaOut == nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
 		return momoDirectErrInvalid
 	}
 	*metaOut = nil
 	s := getServer(sd)
 	if s == nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
 		return momoDirectErrBadHandle
 	}
 	var spec momoDirectReq
 	if err := json.Unmarshal([]byte(C.GoString(reqJSON)), &spec); err != nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
 		s.recErr(err)
 		return momoDirectErrInvalid
 	}
 	bridge, err := getOrCreateClientBridge(sd, s)
 	if err != nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
 		s.recErr(err)
 		return momoDirectErrGeneric
 	}
@@ -297,7 +395,7 @@ func TsnetMoMoStreamOpen(sd C.int, reqJSON *C.char, body *C.uchar, bodyLen C.siz
 	if bodyLen > 0 && body != nil {
 		bodyBytes = C.GoBytes(unsafe.Pointer(body), C.int(bodyLen))
 	}
-	id, meta, code, openErr := openDirectHTTPStream(sd, bridge, spec, bodyBytes)
+	id, meta, code, openErr := openDirectHTTPStreamWithID(sd, preallocID, bridge, spec, bodyBytes)
 	if openErr != nil {
 		s.recErr(openErr)
 		return code
@@ -310,6 +408,11 @@ func TsnetMoMoStreamOpen(sd C.int, reqJSON *C.char, body *C.uchar, bodyLen C.siz
 	}
 	*metaOut = C.CString(string(encoded))
 	return id
+}
+
+//export TsnetMoMoStreamOpen
+func TsnetMoMoStreamOpen(sd C.int, reqJSON *C.char, body *C.uchar, bodyLen C.size_t, metaOut **C.char) C.int {
+	return TsnetMoMoStreamOpenWithID(sd, 0, reqJSON, body, bodyLen, metaOut)
 }
 
 //export TsnetMoMoStreamRead

@@ -228,6 +228,8 @@ extern int TsnetMoMoEnsureClientProxy(int sd, int forceRebind, char *addr_out, s
 extern int TsnetMoMoWake(int sd, int breakDERP);
 extern int TsnetMoMoPing(int sd, const char *peerIP, const char *kind, int timeoutMs, char **json_out);
 extern int TsnetMoMoLoginInteractive(int sd);
+extern int TsnetMoMoStreamAlloc(int sd);
+extern int TsnetMoMoStreamOpenWithID(int sd, int preallocID, const char *reqJSON, const unsigned char *body, size_t bodyLen, char **meta_out);
 extern int TsnetMoMoStreamOpen(int sd, const char *reqJSON, const unsigned char *body, size_t bodyLen, char **meta_out);
 extern int TsnetMoMoStreamRead(int streamID, unsigned char *buf, size_t bufLen);
 extern int TsnetMoMoStreamClose(int streamID);

@@ -15,6 +15,10 @@ final class EmbeddedTailnet {
     private(set) var node: TailscaleNode?
     private(set) var proxySettings = TailnetProxySettings()
     private(set) var proxySettingsError: String?
+    private(set) var controlPlaneHealthy = true
+    private(set) var controlPlaneWarning: String?
+    @ObservationIgnored private var consecutiveControlPlaneIssues = 0
+    @ObservationIgnored private var lastControlPlaneWakeAt: ContinuousClock.Instant?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let hostname: String
     @ObservationIgnored private let controlURL: String
@@ -332,6 +336,7 @@ final class EmbeddedTailnet {
         let authURL: URL?
         let mappedAddresses: Set<String>
         let pacError: Bool
+        let controlPlaneIssue: Bool
     }
 
     nonisolated private static func parseStatusJSON(_ data: Data) throws -> ParsedTailnetStatus {
@@ -343,6 +348,14 @@ final class EmbeddedTailnet {
         let resolvedAddress = (status["TailscaleIPs"] as? [String] ?? []).first(where: TailnetEndpoint.isAddress)
         let health = status["Health"] as? [String] ?? []
         let hasPacError = health.contains { $0.localizedCaseInsensitiveContains("PAC") }
+        let hasControlPlaneIssue = health.contains { line in
+            let lower = line.lowercased()
+            return lower.contains("coordination server")
+                || lower.contains("cannot connect to any derp")
+                || lower.contains("no derp")
+                || lower.contains("not logged in")
+                || lower.contains("logged out")
+        }
         let resolvedAuthURL: URL?
         if let raw = status["AuthURL"] as? String, let url = URL(string: raw),
            url.scheme == "https", url.host == "login.tailscale.com" {
@@ -355,11 +368,33 @@ final class EmbeddedTailnet {
             address: resolvedAddress,
             authURL: resolvedAuthURL,
             mappedAddresses: mapped,
-            pacError: hasPacError
+            pacError: hasPacError,
+            controlPlaneIssue: hasControlPlaneIssue
         )
     }
 
     @ObservationIgnored private var lastHealthPacError = false
+
+    private func applyControlPlaneHealth(_ parsed: ParsedTailnetStatus, node: TailscaleNode) {
+        if parsed.backendState == "Running", parsed.controlPlaneIssue {
+            consecutiveControlPlaneIssues += 1
+            if consecutiveControlPlaneIssues >= 2 {
+                if controlPlaneHealthy { controlPlaneHealthy = false }
+                let warning = String(localized: "Tailscale 控制面暂时离线，正在自动恢复（若开启了代理请检查代理状态）。")
+                if controlPlaneWarning != warning { controlPlaneWarning = warning }
+                let canWakeNow = lastControlPlaneWakeAt.map { $0.duration(to: .now) >= .seconds(30) } ?? true
+                if canWakeNow {
+                    lastControlPlaneWakeAt = .now
+                    diagnostics.recordLink("controlPlane", "auto-wake-break-derp")
+                    Task { await node.wake(breakDERP: true) }
+                }
+            }
+        } else {
+            consecutiveControlPlaneIssues = 0
+            if !controlPlaneHealthy { controlPlaneHealthy = true }
+            if controlPlaneWarning != nil { controlPlaneWarning = nil }
+        }
+    }
 
     func refreshStatus(ignoreFailedRestartGate: Bool = false) async {
         guard let node, ignoreFailedRestartGate || !(needsRestart && state == "failed") else { return }
@@ -376,6 +411,7 @@ final class EmbeddedTailnet {
             if state != parsed.backendState { state = parsed.backendState }
             if address != parsed.address { address = parsed.address }
             if authURL != parsed.authURL { authURL = parsed.authURL }
+            applyControlPlaneHealth(parsed, node: node)
             if state == "Running", !needsRestart, message != nil { message = nil }
             if state == "NeedsMachineAuth" {
                 let approvalMessage = String(localized: "请在 Tailscale 管理页面允许这台设备加入。")
@@ -796,7 +832,12 @@ final class EmbeddedTailnet {
     func prewarm(peer: String?) {
         guard !signingOut, !signedOut, proxySettingsError == nil else { return }
         Task { [weak self] in
-            _ = try? await self?.connectedSession(peer: peer, lane: .interactive)
+            guard let self else { return }
+            if self.usesDirectInMemoryStream {
+                _ = try? await self.ensureReadyNode(peer: peer, awaitWarmup: false)
+            } else {
+                _ = try? await self.connectedSession(peer: peer, lane: .interactive)
+            }
         }
     }
 
@@ -1175,6 +1216,7 @@ final class EmbeddedTailnet {
                 if self.state != parsed.backendState { self.state = parsed.backendState }
                 if self.address != parsed.address { self.address = parsed.address }
                 if self.authURL != parsed.authURL { self.authURL = parsed.authURL }
+                self.applyControlPlaneHealth(parsed, node: node)
                 if parsed.backendState == "Running" {
                     if self.consecutiveProbeTimeouts < 4 {
                         self.needsRestart = false
@@ -1209,6 +1251,7 @@ final class EmbeddedTailnet {
         needsRestart = false; localProxyDead = false; needsProxyCheck = false
         needsWake = false; wakeBreakDERP = false; clientProxy = nil; interactiveConsecutiveTimeouts = 0
         consecutiveProbeTimeouts = 0; pendingLaneResets.removeAll()
+        consecutiveControlPlaneIssues = 0; lastControlPlaneWakeAt = nil; controlPlaneHealthy = true; controlPlaneWarning = nil
         peerWarmup?.cancel(); peerWarmup = nil; needsPeerWarmup = true; lastPeerWarmupAt = nil
         resumeAllPeerWarmupWaiters()
         invalidateCachedSessions(finishTasks: false)
