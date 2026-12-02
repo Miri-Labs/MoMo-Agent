@@ -3176,6 +3176,81 @@ struct DreamBriefingDocument: Equatable, Sendable {
         )
     }
 
+    /// Structured sections for the Today magazine view: elevates `## 状态与节律` into a warm
+    /// editorial lead card and optionally strips `## 今日焦点与必办` when the standalone Todo component is shown.
+    struct TodaySections: Equatable, Sendable {
+        let rhythmSummary: String?
+        let narrativeMarkdown: String?
+    }
+
+    static func extractTodaySections(from markdown: String, stripTodoSection: Bool) -> TodaySections {
+        let lines = markdown.components(separatedBy: .newlines)
+        var rhythmLines: [String] = []
+        var keptNarrative: [String] = []
+
+        enum SectionTarget {
+            case narrative
+            case rhythm
+            case skip
+        }
+        var target: SectionTarget = .narrative
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if idx == 0 && trimmed.hasPrefix("# ") && lines.count > 1 {
+                continue
+            }
+            if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
+                let heading = trimmed.replacingOccurrences(of: #"^#{2,3}\s*"#, with: "", options: .regularExpression)
+                if heading.hasPrefix("卡片：") || heading.hasPrefix("卡片:")
+                    || heading.hasPrefix("建议：") || heading.hasPrefix("建议:") {
+                    target = .skip
+                    continue
+                }
+                if heading.contains("状态与节律") || heading.contains("精力与节律") || heading == "节律" {
+                    target = .rhythm
+                    continue
+                }
+                if stripTodoSection && (
+                    heading.contains("今日焦点与必办")
+                    || heading.contains("今日必办")
+                    || heading.contains("今日待办")
+                ) {
+                    target = .skip
+                    continue
+                }
+                target = .narrative
+            }
+
+            switch target {
+            case .narrative:
+                keptNarrative.append(rawLine)
+            case .rhythm:
+                if !trimmed.isEmpty && !trimmed.hasPrefix("```") {
+                    rhythmLines.append(trimmed.replacingOccurrences(of: #"^[-*•]\s*"#, with: "", options: .regularExpression))
+                }
+            case .skip:
+                break
+            }
+        }
+
+        let rhythmJoined = rhythmLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhythmClean = rhythmJoined.isEmpty ? nil : MemoryCardDigest.cleanInlineNoise(rhythmJoined)
+
+        let narrativeJoined = keptNarrative.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let narrativeClean: String?
+        if !narrativeJoined.isEmpty {
+            narrativeClean = MemoryCardDigest.cleanNotebookMarkdownForDetail(narrativeJoined)
+        } else if rhythmClean == nil {
+            let fallback = MemoryCardDigest.cleanNotebookMarkdownForDetail(markdown)
+            narrativeClean = fallback.isEmpty ? nil : fallback
+        } else {
+            narrativeClean = nil
+        }
+
+        return TodaySections(rhythmSummary: rhythmClean, narrativeMarkdown: narrativeClean)
+    }
+
     /// Strips `# 晨间简报` H1 and `## 卡片：` action sections so the Today magazine view
     /// renders crisp narrative prose above interactive action cards without duplicating them.
     static func narrativeMarkdownWithoutCards(from markdown: String) -> String {
