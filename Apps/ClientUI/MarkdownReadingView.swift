@@ -10,21 +10,14 @@ struct MarkdownReadingView: View, Equatable {
     var plainTextOnly: Bool = false
 
     var body: some View {
-        #if os(macOS)
-        MacMarkdownReaderHost(
-            markdown: markdown,
-            accessibilityID: accessibilityID,
-            handwriting: handwriting,
-            plainTextOnly: plainTextOnly
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
-        #else
         let document = MarkdownDocument.cached(markdown)
-        LazyVStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if plainTextOnly {
                 Text(markdown)
                     .modifier(MarkdownReadingTypography(style: .body, handwriting: handwriting))
-                    .lineSpacing(handwriting ? 4 : PhoneTextStyle.body.extraLeading)
+                    .lineSpacing(handwriting ? 4.5 : PhoneTextStyle.body.extraLeading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("\(accessibilityID).block.original")
             } else {
                 switch document {
@@ -43,7 +36,9 @@ struct MarkdownReadingView: View, Equatable {
                         .phoneText(.metadata).foregroundStyle(.secondary)
                         .padding(.bottom, 12)
                     Text(markdown).modifier(MarkdownReadingTypography(style: .body, handwriting: handwriting))
-                        .lineSpacing(handwriting ? 4 : PhoneTextStyle.body.extraLeading)
+                        .lineSpacing(handwriting ? 4.5 : PhoneTextStyle.body.extraLeading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("\(accessibilityID).block.original")
                 }
             }
@@ -52,7 +47,6 @@ struct MarkdownReadingView: View, Equatable {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
-        #endif
     }
 }
 
@@ -526,7 +520,8 @@ private struct MacMarkdownTextView: NSViewRepresentable {
         return CGSize(width: width, height: height)
     }
 }
-#else
+#endif
+
 private struct MarkdownBlockView: View {
     let block: MarkdownDocument.Block
     let isFirst: Bool
@@ -619,4 +614,3 @@ private struct MarkdownReadingTypography: ViewModifier {
         }
     }
 }
-#endif

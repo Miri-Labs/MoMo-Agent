@@ -1250,11 +1250,11 @@ struct DesktopChat: View {
                     }
                     Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
+                        VStack(alignment: .leading, spacing: 24) {
                             if let doc = briefingDocument {
                                 MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "desktop.dreamBriefingMarkdown", handwriting: true)
                                     .equatable()
-                                    .memoryNotebookPage()
+                                    .memoryNotebookPage(borderless: true)
                             }
                             InterestReadingSectionView(
                                 store: model.interestReading,
@@ -1262,11 +1262,13 @@ struct DesktopChat: View {
                                 showsTopDivider: briefingDocument != nil
                             )
                         }
-                        .padding(.bottom, 12)
+                        .padding(.top, 4)
+                        .padding(.bottom, 16)
                     }
                 }
-                .padding(24)
-                .frame(minWidth: 640, minHeight: 520)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 22)
+                .frame(minWidth: 720, minHeight: 620)
                 .background(MoMoPalette.paper)
                 .task {
                     await model.interestReading.refresh(minimumInterval: 20)

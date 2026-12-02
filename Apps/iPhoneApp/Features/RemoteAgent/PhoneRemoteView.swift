@@ -271,7 +271,7 @@ private struct RemoteConversationView: View {
                         VStack(alignment: .leading, spacing: 20) {
                             if let doc = briefingDocument {
                                 MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "assistant.dreamBriefingMarkdown", handwriting: true)
-                                    .memoryNotebookPage()
+                                    .memoryNotebookPage(borderless: true)
                             }
                             InterestReadingSectionView(
                                 store: agent.interestReading,

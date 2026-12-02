@@ -229,16 +229,21 @@ struct InterestReadingSectionView: View {
                 } else {
                     #if os(macOS)
                     LazyVGrid(
-                        columns: [GridItem(store.items.count == 1 ? .flexible() : .adaptive(minimum: 265, maximum: 420), spacing: 16, alignment: .top)],
+                        columns: store.items.count == 1
+                            ? [GridItem(.flexible(), alignment: .top)]
+                            : [
+                                GridItem(.flexible(), spacing: 28, alignment: .top),
+                                GridItem(.flexible(), alignment: .top),
+                            ],
                         alignment: .leading,
-                        spacing: 18
+                        spacing: 26
                     ) {
                         ForEach(store.items) { item in
                             InterestReadingCardView(item: item, store: store)
                         }
                     }
                     #else
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 24) {
                         ForEach(store.items) { item in
                             InterestReadingCardView(item: item, store: store)
                         }
@@ -285,127 +290,135 @@ struct InterestReadingCardView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                Button {
+                    openCard()
+                } label: {
+                    cardVisual
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08),
+                                    lineWidth: 1
+                                )
+                        }
+                        .shadow(
+                            color: isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.08),
+                            radius: 4,
+                            x: 0,
+                            y: 2
+                        )
+                        #if os(macOS)
+                        .scaleEffect(isHovered && !reduceMotion ? 1.02 : 1.0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
+                        #endif
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("briefing.interestReading.card.\(item.id)")
+                .accessibilityLabel("\(item.hook)，\(item.source)")
+                .accessibilityHint(item.reason)
+
+                // Subtle top-right dismiss button inside picture corner (appears cleanly on hover on Mac)
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        store.dismiss(item)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(hasCoverPhoto ? Color.white.opacity(0.95) : MoMoPalette.ink.opacity(0.75))
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(hasCoverPhoto ? Color.black.opacity(0.45) : MoMoPalette.paper.opacity(0.85))
+                        )
+                        .overlay {
+                            Circle()
+                                .strokeBorder(Color.white.opacity(hasCoverPhoto ? 0.22 : 0.4), lineWidth: 0.6)
+                        }
+                        #if os(macOS)
+                        .frame(width: 28, height: 28)
+                        .opacity(isHovered ? 0.96 : 0.0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
+                        #else
+                        .frame(width: 36, height: 36)
+                        .opacity(0.88)
+                        #endif
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(8)
+                .help("不感兴趣，以后少推类似内容")
+                .accessibilityLabel("关闭推荐：\(item.title)")
+                .accessibilityIdentifier("briefing.interestReading.dismiss.\(item.id)")
+            }
+            .padding(.bottom, 12)
+
             Button {
                 openCard()
             } label: {
-                VStack(alignment: .leading, spacing: 10) {
-                    cardVisual
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(
-                                    isHovered ? MoMoPalette.borderStrong : MoMoPalette.borderSubtle,
-                                    lineWidth: 0.6
-                                )
-                        }
+                VStack(alignment: .leading, spacing: 0) {
+                    // When showing a cover photo, lead with the editorial `hook`.
+                    // When showing the Serif poster (which already showcases `hook` large), show `title` below so text never repeats.
+                    Text(hasCoverPhoto ? item.hook : item.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .tracking(-0.12)
+                        .lineSpacing(2.5)
+                        .foregroundStyle(MoMoPalette.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        // When showing a cover photo, lead with the editorial `hook`.
-                        // When showing the Serif poster (which already showcases `hook` large), show `title` below so text never repeats.
-                        Text(hasCoverPhoto ? item.hook : item.title)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .tracking(-0.1)
-                            .lineSpacing(2.5)
-                            .foregroundStyle(MoMoPalette.ink)
-                            .lineLimit(2)
+                    if !item.reason.isEmpty {
+                        Text(item.reason)
+                            .font(.system(size: 13, weight: .regular))
+                            .lineSpacing(3)
+                            .foregroundStyle(MoMoPalette.muted)
+                            .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
-
-                        if !item.reason.isEmpty {
-                            Text(item.reason)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .lineSpacing(3)
-                                .foregroundStyle(MoMoPalette.muted)
-                                .lineLimit(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        HStack(spacing: 6) {
-                            if !metadataLine.isEmpty {
-                                Text(metadataLine)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.muted.opacity(0.82))
-                                    .lineLimit(1)
-                            }
-                            if item.opened {
-                                Text("· 已读")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                            }
-                            Spacer(minLength: 4)
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(isHovered ? MoMoPalette.ink : MoMoPalette.muted.opacity(0.5))
-                                .accessibilityHidden(true)
-                        }
-                        .padding(.top, 2)
+                            .padding(.top, 4)
                     }
-                    .padding(.horizontal, 2)
-                    .multilineTextAlignment(.leading)
+
+                    HStack(spacing: 6) {
+                        if !metadataLine.isEmpty {
+                            Text(metadataLine)
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.8))
+                                .lineLimit(1)
+                        }
+                        if item.opened {
+                            Text("· 已读")
+                                .font(.system(size: 11.5, weight: .regular))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.62))
+                        }
+                    }
+                    .padding(.top, 5)
                 }
-                .padding(10)
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(isDark ? MoMoPalette.surface.opacity(0.55) : MoMoPalette.paper)
-                        .shadow(
-                            color: isDark ? .clear : Color.black.opacity(isHovered ? 0.065 : 0.03),
-                            radius: isHovered ? 12 : 6,
-                            x: 0,
-                            y: isHovered ? 4 : 2
-                        )
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(
-                            isHovered ? MoMoPalette.borderStrong : MoMoPalette.borderDefault,
-                            lineWidth: isHovered ? 0.75 : 0.55
-                        )
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("briefing.interestReading.card.\(item.id)")
-            .accessibilityLabel("\(item.hook)，\(item.source)")
-            .accessibilityHint(item.reason)
-
-            // Subtle top-right dismiss button (Dayflow negative feedback loop)
-            Button {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                    store.dismiss(item)
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(hasCoverPhoto ? Color.white.opacity(0.92) : MoMoPalette.ink.opacity(0.75))
-                    .frame(width: 24, height: 24)
-                    .background(
-                        Circle()
-                            .fill(hasCoverPhoto ? Color.black.opacity(0.42) : MoMoPalette.paper.opacity(0.78))
-                    )
-                    .overlay {
-                        Circle()
-                            .strokeBorder(Color.white.opacity(hasCoverPhoto ? 0.2 : 0.35), lineWidth: 0.5)
-                    }
-                    #if os(macOS)
-                    .frame(width: 30, height: 30)
-                    .opacity(isHovered ? 0.98 : 0.42)
-                    #else
-                    .frame(width: 38, height: 38)
-                    .opacity(0.88)
-                    #endif
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(14)
-            .help("不感兴趣，以后少推类似内容")
-            .accessibilityLabel("关闭推荐：\(item.title)")
-            .accessibilityIdentifier("briefing.interestReading.dismiss.\(item.id)")
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         #if os(macOS)
-        .scaleEffect(isHovered && !reduceMotion ? 1.01 : 1.0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovered)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            guard hovering != isHovered else { return }
+            isHovered = hovering
+            if hovering {
+                NSCursor.pointingHand.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.pop()
+            }
+        }
+        .help(item.title)
         #endif
     }
 
@@ -444,49 +457,29 @@ struct InterestReadingCardView: View {
 
     private var editorialPoster: some View {
         let theme = EditorialPosterTheme.theme(for: item.topicSlug.isEmpty ? item.id : item.topicSlug, dark: isDark)
-        return ZStack(alignment: .topLeading) {
+        return ZStack(alignment: .leading) {
             LinearGradient(
                 colors: [theme.top, theme.bottom],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
 
-            // Soft editorial radial glow in the lower-right
             RadialGradient(
-                colors: [theme.accent.opacity(isDark ? 0.18 : 0.15), .clear],
+                colors: [theme.accent.opacity(isDark ? 0.16 : 0.14), .clear],
                 center: .bottomTrailing,
                 startRadius: 8,
-                endRadius: 190
+                endRadius: 210
             )
 
-            VStack(alignment: .leading, spacing: 8) {
-                Capsule()
-                    .fill(theme.accent.opacity(0.65))
-                    .frame(width: 24, height: 2.5)
-
-                Spacer(minLength: 2)
-
-                Text(item.hook)
-                    .font(.system(size: 18, weight: .semibold, design: .serif))
-                    .lineSpacing(4)
-                    .foregroundStyle(theme.ink)
-                    .lineLimit(3)
-                    .minimumScaleFactor(0.84)
-                    .multilineTextAlignment(.leading)
-
-                Spacer(minLength: 2)
-
-                if !item.source.isEmpty {
-                    Text(item.source.uppercased())
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundStyle(theme.ink.opacity(0.55))
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .padding(.trailing, 22)
+            Text(item.hook)
+                .font(.system(size: 22, weight: .semibold, design: .serif))
+                .lineSpacing(5)
+                .foregroundStyle(theme.ink)
+                .lineLimit(4)
+                .minimumScaleFactor(0.72)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
         }
     }
 
