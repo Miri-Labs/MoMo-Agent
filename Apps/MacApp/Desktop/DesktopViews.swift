@@ -1152,7 +1152,6 @@ struct DesktopChat: View {
                     DesktopHomeSuggestionsHost(
                         store: store,
                         briefingDocument: briefingDocument,
-                        interestReading: model.interestReading,
                         compact: !isEmpty,
                         dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
                         onSent: { composeRevision += 1 },
@@ -1484,7 +1483,6 @@ private struct DesktopChatTranscriptStage: View {
 private struct DesktopHomeSuggestionsHost: View {
     let store: RemoteTaskStore
     let briefingDocument: DreamBriefingDocument?
-    let interestReading: InterestReadingStore
     let compact: Bool
     @Binding var dismissedBriefingCardIDs: Set<String>
     let onSent: () -> Void
@@ -1492,46 +1490,27 @@ private struct DesktopHomeSuggestionsHost: View {
     let onOpenNotebook: () -> Void
     let onError: (String) -> Void
 
-    private var hasVisibleDreamCards: Bool {
-        guard let doc = briefingDocument else { return false }
-        return !doc.cards.filter({ !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }).isEmpty
-    }
-
-    private var shouldShowBriefingPill: Bool {
-        !interestReading.items.isEmpty || interestReading.isGenerating || briefingDocument != nil
-    }
-
     var body: some View {
-        if !store.hasDraftContent, !store.hasActiveTask, (hasVisibleDreamCards || shouldShowBriefingPill) {
-            VStack(spacing: 8) {
-                if shouldShowBriefingPill {
-                    MorningBriefingEntryPill(
-                        headline: briefingDocument?.headline,
-                        readingCount: interestReading.items.count,
-                        isGeneratingReading: interestReading.isGenerating,
-                        onOpen: onOpenBriefing
-                    )
-                    .padding(.horizontal, 16)
-                }
-                if let doc = briefingDocument, hasVisibleDreamCards {
-                    DreamHomeCardsSection(
-                        document: doc,
-                        dismissedIDs: $dismissedBriefingCardIDs,
-                        compact: compact,
-                        onSelectCard: { card in
-                            do {
-                                try store.enqueueIndependentMessage(card.prompt)
-                                onSent()
-                                Task { await store.refresh(userInitiated: true) }
-                            } catch {
-                                onError(error.localizedDescription)
-                            }
-                        },
-                        onOpenBriefing: onOpenBriefing,
-                        onOpenNotebook: onOpenNotebook
-                    )
-                }
-            }
+        if !store.hasDraftContent,
+           !store.hasActiveTask,
+           let doc = briefingDocument,
+           !doc.cards.filter({ !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }).isEmpty {
+            DreamHomeCardsSection(
+                document: doc,
+                dismissedIDs: $dismissedBriefingCardIDs,
+                compact: compact,
+                onSelectCard: { card in
+                    do {
+                        try store.enqueueIndependentMessage(card.prompt)
+                        onSent()
+                        Task { await store.refresh(userInitiated: true) }
+                    } catch {
+                        onError(error.localizedDescription)
+                    }
+                },
+                onOpenBriefing: onOpenBriefing,
+                onOpenNotebook: onOpenNotebook
+            )
             .padding(.top, compact ? 6 : 2)
             .padding(.bottom, compact ? 4 : 6)
         }

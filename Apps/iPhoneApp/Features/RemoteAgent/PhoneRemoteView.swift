@@ -185,45 +185,27 @@ private struct RemoteConversationView: View {
                 }
                 .phoneScrollHeader { identityHeader(isEmpty: false) }
             }
-            if draftEmpty, !store.hasActiveTask {
-                let visibleDreamCards = briefingDocument.map { doc in
-                    doc.cards.filter { !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }
-                } ?? []
-                let showBriefingEntry = briefingDocument != nil || !agent.interestReading.items.isEmpty || agent.interestReading.isGenerating
-                if showBriefingEntry || !visibleDreamCards.isEmpty {
-                    VStack(spacing: 8) {
-                        if showBriefingEntry {
-                            MorningBriefingEntryPill(
-                                headline: briefingDocument?.headline,
-                                readingCount: agent.interestReading.items.count,
-                                isGeneratingReading: agent.interestReading.isGenerating,
-                                onOpen: openToday
-                            )
-                            .padding(.horizontal, 16)
+            if draftEmpty, !store.hasActiveTask, let doc = briefingDocument,
+               !doc.cards.filter({ !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }).isEmpty {
+                DreamHomeCardsSection(
+                    document: doc,
+                    dismissedIDs: $dismissedBriefingCardIDs,
+                    compact: !isEmpty,
+                    onSelectCard: { card in
+                        do {
+                            try store.enqueueIndependentMessage(card.prompt)
+                            sendFailure = nil
+                            composeRevision += 1
+                            Task { await store.refresh(userInitiated: true) }
+                        } catch {
+                            sendFailure = error.localizedDescription
                         }
-                        if let doc = briefingDocument, !visibleDreamCards.isEmpty {
-                            DreamHomeCardsSection(
-                                document: doc,
-                                dismissedIDs: $dismissedBriefingCardIDs,
-                                compact: !isEmpty,
-                                onSelectCard: { card in
-                                    do {
-                                        try store.enqueueIndependentMessage(card.prompt)
-                                        sendFailure = nil
-                                        composeRevision += 1
-                                        Task { await store.refresh(userInitiated: true) }
-                                    } catch {
-                                        sendFailure = error.localizedDescription
-                                    }
-                                },
-                                onOpenBriefing: openToday,
-                                onOpenNotebook: { openNotebook(nil) }
-                            )
-                        }
-                    }
-                    .padding(.top, isEmpty ? 0 : 8)
-                    .padding(.bottom, 8)
-                }
+                    },
+                    onOpenBriefing: openToday,
+                    onOpenNotebook: { openNotebook(nil) }
+                )
+                .padding(.top, isEmpty ? 0 : 8)
+                .padding(.bottom, 8)
             }
             RemoteTaskControlsView(store: store, viewport: viewport, onControlVisibility: agent.notifications.controlVisible,
                                    openDesktop: openDesktop)
