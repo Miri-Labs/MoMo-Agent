@@ -6,8 +6,7 @@ import MoMoContracts
 
 struct DesktopRoot: View {
     @Bindable var model: DesktopModel
-    @State private var sidebarVisible = true
-    @State private var sidebarExpandedWidth: CGFloat = 220
+    @State private var sidebarLabelsVisible = true
     @State private var chatDetailOpen = false
     @State private var memoryDetailOpen = false
     @State private var sourcesDetailOpen = false
@@ -51,8 +50,7 @@ struct DesktopRoot: View {
         VStack(spacing: 0) {
             DesktopTopChromeBar(
                 model: model,
-                sidebarVisible: $sidebarVisible,
-                sidebarExpandedWidth: sidebarExpandedWidth,
+                sidebarLabelsVisible: $sidebarLabelsVisible,
                 chatDetailOpen: $chatDetailOpen,
                 activeDetailOpen: activeDetailBinding
             )
@@ -60,9 +58,10 @@ struct DesktopRoot: View {
             HStack(spacing: 0) {
                 DesktopSidebarRail(
                     selection: model.selection,
+                    online: model.status?.agentOnline == true,
                     busy: model.taskStore?.hasActiveTask == true,
                     memoryCount: model.vaultSnapshot.flatVisibleItems.count,
-                    sidebarVisible: sidebarVisible,
+                    showLabels: sidebarLabelsVisible,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
@@ -74,13 +73,7 @@ struct DesktopRoot: View {
                         openWindow(id: MoMoAgentMacApp.settingsID)
                     }
                 )
-                .frame(width: sidebarVisible ? sidebarExpandedWidth : 60)
-                .overlay(alignment: .trailing) {
-                    DesktopSidebarResizeHandle(
-                        sidebarVisible: $sidebarVisible,
-                        expandedWidth: $sidebarExpandedWidth
-                    )
-                }
+                .frame(width: sidebarLabelsVisible ? 74 : 58)
 
                 // Floating white workspace card framed against the outer gray shell (#F2F2F4 / #0D0D0F).
                 VStack(spacing: 0) {
@@ -247,49 +240,11 @@ struct DesktopRoot: View {
     }
 }
 
-/// Draggable resize handle with Grok Bot 10pt collapse hysteresis (collapses < 168pt, expands > 178pt).
-private struct DesktopSidebarResizeHandle: View {
-    @Binding var sidebarVisible: Bool
-    @Binding var expandedWidth: CGFloat
-    @State private var dragStartWidth: CGFloat?
-
-    var body: some View {
-        Color.clear
-            .frame(width: 7)
-            .contentShape(Rectangle())
-            .onHover { inside in
-                if inside { NSCursor.resizeLeftRight.push() }
-                else { NSCursor.pop() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { value in
-                        let base = dragStartWidth ?? (sidebarVisible ? expandedWidth : 76)
-                        if dragStartWidth == nil { dragStartWidth = base }
-                        let proposed = base + value.translation.width
-                        if sidebarVisible && proposed < 168 {
-                            sidebarVisible = false
-                        } else if !sidebarVisible && proposed > 178 {
-                            sidebarVisible = true
-                            expandedWidth = min(284, max(204, proposed))
-                        } else if sidebarVisible {
-                            expandedWidth = min(284, max(204, proposed))
-                        }
-                    }
-                    .onEnded { _ in
-                        dragStartWidth = nil
-                    }
-            )
-            .accessibilityHidden(true)
-    }
-}
-
-/// Unified 44pt top gray chrome bar housing traffic lights space, sidebar toggle aligned to the white card's left edge,
-/// and right-aligned toolbar controls (chat mode capsule, tasks toggle, and right detail sidebar toggle).
+/// Unified 44pt top gray chrome bar housing traffic lights space, sidebar density toggle aligned flush with the
+/// floating workspace card's left edge, and right-aligned toolbar controls.
 private struct DesktopTopChromeBar: View {
     @Bindable var model: DesktopModel
-    @Binding var sidebarVisible: Bool
-    let sidebarExpandedWidth: CGFloat
+    @Binding var sidebarLabelsVisible: Bool
     @Binding var chatDetailOpen: Bool
     @Binding var activeDetailOpen: Bool
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -299,14 +254,14 @@ private struct DesktopTopChromeBar: View {
             DesktopWindowDragRegion()
 
             HStack(spacing: 0) {
-                // Reserve traffic-light space so the sidebar toggle aligns flush with the floating white card's left edge.
+                // Keep clear of native traffic lights (~70pt) and align flush with the sculpted rail edge.
                 Color.clear
-                    .frame(width: sidebarVisible ? max(80, sidebarExpandedWidth - 6) : 76)
+                    .frame(width: sidebarLabelsVisible ? 74 : 72)
                     .allowsHitTesting(false)
 
-                DesktopSidebarToggleButton(sidebarVisible: sidebarVisible) {
-                    withAnimation(reducedMotion ? nil : .spring(duration: 0.3, bounce: 0.1)) {
-                        sidebarVisible.toggle()
+                DesktopSidebarToggleButton(sidebarVisible: sidebarLabelsVisible) {
+                    withAnimation(reducedMotion ? nil : .spring(duration: 0.28, bounce: 0.08)) {
+                        sidebarLabelsVisible.toggle()
                     }
                 }
 
@@ -423,120 +378,133 @@ struct DesktopRightInspectorContainer<Content: View>: View {
     }
 }
 
-/// Outer-shell navigation rail resting directly on the gray window base.
+/// Sculpted narrow monochrome ink rail resting directly on the outer desktop shell.
+/// Defaults to a crisp 74pt icon + micro-caption rail (`showLabels == true`) and toggles to a
+/// 58pt icon-only rail (`showLabels == false`) while preserving all ⌘1–⌘4 / ⌘, affordances.
 private struct DesktopSidebarRail: View {
     let selection: String
+    let online: Bool
     let busy: Bool
     let memoryCount: Int
-    let sidebarVisible: Bool
+    let showLabels: Bool
     let onSelect: (String) -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
     @State private var flagsMonitor: Any?
+    @Namespace private var activePillNamespace
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private var brandHelpText: String {
+        if busy { return "MoMo 正在处理任务…" }
+        return online ? "MoMo 本地在线就绪" : "MoMo 服务未运行"
+    }
+
+    private var memoryHelpText: String {
+        memoryCount > 0 ? "记忆（⌘4 · \(memoryCount) 篇）" : "记忆（⌘4）"
+    }
 
     var body: some View {
-        VStack(alignment: sidebarVisible ? .leading : .center, spacing: 0) {
-            if sidebarVisible {
-                HStack(spacing: 9.5) {
-                    PhoneBrandIcon(size: 26)
-                    PhoneBrandWordmark(size: 17.5)
-                    Spacer(minLength: 0)
+        VStack(alignment: .center, spacing: 0) {
+            DesktopSidebarBrandBadge(
+                size: showLabels ? 32 : 28,
+                online: online,
+                busy: busy,
+                helpText: brandHelpText
+            ) {
+                onSelect("chat")
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 14)
+
+            Capsule()
+                .fill(MoMoPalette.ink.opacity(0.08))
+                .frame(width: 18, height: 1)
+                .padding(.bottom, 14)
+                .accessibilityHidden(true)
+
+            VStack(spacing: showLabels ? 9 : 7) {
+                DesktopSidebarRailItem(
+                    title: "首页",
+                    helpText: "首页（⌘1）",
+                    icon: "bubble.left",
+                    activeIcon: "bubble.left.fill",
+                    isSelected: selection == "chat",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘1" : nil,
+                    showBusyDot: busy && selection != "chat",
+                    accessibilityID: "desktop.destination.chat",
+                    namespace: activePillNamespace
+                ) {
+                    onSelect("chat")
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 16)
+
+                DesktopSidebarRailItem(
+                    title: "转录",
+                    helpText: "转录（⌘2）",
+                    icon: "waveform",
+                    activeIcon: "waveform",
+                    isSelected: selection == "sources",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘2" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.sources",
+                    namespace: activePillNamespace
+                ) {
+                    onSelect("sources")
+                }
+
+                DesktopSidebarRailItem(
+                    title: "今日",
+                    helpText: "今日（⌘3）",
+                    icon: "sun.horizon",
+                    activeIcon: "sun.horizon.fill",
+                    isSelected: selection == "today",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘3" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.today",
+                    namespace: activePillNamespace
+                ) {
+                    onSelect("today")
+                }
+
+                DesktopSidebarRailItem(
+                    title: "记忆",
+                    helpText: memoryHelpText,
+                    icon: "book.closed",
+                    activeIcon: "book.closed.fill",
+                    isSelected: selection == "memory",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘4" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.memory",
+                    namespace: activePillNamespace
+                ) {
+                    onSelect("memory")
+                }
+            }
+            .animation(reducedMotion ? nil : .spring(duration: 0.30, bounce: 0.12), value: selection)
+
+            Spacer(minLength: 16)
                 .background(DesktopWindowDragRegion())
 
-                VStack(spacing: 3) {
-                    DesktopSidebarNavButton(
-                        title: "首页",
-                        icon: "house",
-                        isSelected: selection == "chat",
-                        badgeText: nil,
-                        isWorking: busy,
-                        keycap: commandHeld ? "⌘1" : nil,
-                        accessibilityID: "desktop.destination.chat"
-                    ) {
-                        onSelect("chat")
-                    }
-                    DesktopSidebarNavButton(
-                        title: "转录",
-                        icon: "waveform",
-                        isSelected: selection == "sources",
-                        badgeText: nil,
-                        isWorking: false,
-                        keycap: commandHeld ? "⌘2" : nil,
-                        accessibilityID: "desktop.destination.sources"
-                    ) {
-                        onSelect("sources")
-                    }
-                    DesktopSidebarNavButton(
-                        title: "今日",
-                        icon: "sun.horizon",
-                        isSelected: selection == "today",
-                        badgeText: nil,
-                        isWorking: false,
-                        keycap: commandHeld ? "⌘3" : nil,
-                        accessibilityID: "desktop.destination.today"
-                    ) {
-                        onSelect("today")
-                    }
-                    DesktopSidebarNavButton(
-                        title: "记忆",
-                        icon: "book.closed",
-                        isSelected: selection == "memory",
-                        badgeText: memoryCount > 0 ? "\(memoryCount)" : nil,
-                        isWorking: false,
-                        keycap: commandHeld ? "⌘4" : nil,
-                        accessibilityID: "desktop.destination.memory"
-                    ) {
-                        onSelect("memory")
-                    }
-                }
-                .padding(.horizontal, 10)
+            Capsule()
+                .fill(MoMoPalette.ink.opacity(0.08))
+                .frame(width: 18, height: 1)
+                .padding(.bottom, 10)
+                .accessibilityHidden(true)
 
-                Spacer(minLength: 16)
-                    .background(DesktopWindowDragRegion())
-
-                DesktopSidebarNavButton(
-                    title: "设置",
-                    icon: "gearshape",
-                    isSelected: false,
-                    badgeText: nil,
-                    isWorking: false,
-                    keycap: commandHeld ? "⌘," : nil,
-                    accessibilityID: nil,
-                    action: onOpenSettings
-                )
-                .padding(.horizontal, 10)
-                .padding(.bottom, 14)
-            } else {
-                PhoneBrandIcon(size: 24)
-                    .padding(.top, 4)
-                    .padding(.bottom, 12)
-
-                VStack(spacing: 5) {
-                    DesktopSidebarIconButton(title: "首页", helpText: "首页（⌘1）", icon: "house", isSelected: selection == "chat", accessibilityID: "desktop.destination.chat") {
-                        onSelect("chat")
-                    }
-                    DesktopSidebarIconButton(title: "转录", helpText: "转录（⌘2）", icon: "waveform", isSelected: selection == "sources", accessibilityID: "desktop.destination.sources") {
-                        onSelect("sources")
-                    }
-                    DesktopSidebarIconButton(title: "今日", helpText: "今日（⌘3）", icon: "sun.horizon", isSelected: selection == "today", accessibilityID: "desktop.destination.today") {
-                        onSelect("today")
-                    }
-                    DesktopSidebarIconButton(title: "记忆", helpText: "记忆（⌘4）", icon: "book.closed", isSelected: selection == "memory", accessibilityID: "desktop.destination.memory") {
-                        onSelect("memory")
-                    }
-                }
-
-                Spacer(minLength: 16)
-                    .background(DesktopWindowDragRegion())
-
-                DesktopSidebarIconButton(title: "设置", helpText: "设置（⌘,）", icon: "gearshape", isSelected: false, accessibilityID: nil, action: onOpenSettings)
-                    .padding(.bottom, 14)
-            }
+            DesktopSidebarRailUtilityButton(
+                title: "设置",
+                helpText: "设置（⌘,）",
+                icon: "gearshape",
+                showLabel: showLabels,
+                keycap: commandHeld ? "⌘," : nil,
+                action: onOpenSettings
+            )
+            .padding(.bottom, 14)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             if flagsMonitor == nil {
                 flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
@@ -554,6 +522,81 @@ private struct DesktopSidebarRail: View {
                 flagsMonitor = nil
             }
         }
+    }
+}
+
+/// Top sculpted brand squircle with a quiet cutout status indicator for Mac local-first readiness.
+private struct DesktopSidebarBrandBadge: View {
+    let size: CGFloat
+    let online: Bool
+    let busy: Bool
+    let helpText: String
+    let action: () -> Void
+    @State private var hovered = false
+    @State private var pulsing = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldPulse: Bool {
+        busy && !reducedMotion && scenePhase == .active
+    }
+
+    private func syncPulse() {
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulsing = false
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        if busy { return Color(red: 0.18, green: 0.49, blue: 0.96) }
+        if online { return Color(red: 0.21, green: 0.63, blue: 0.41) }
+        return MoMoPalette.muted.opacity(0.45)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .bottomTrailing) {
+                PhoneBrandIcon(size: size)
+                    .shadow(
+                        color: colorScheme == .dark ? .clear : Color.black.opacity(hovered ? 0.20 : 0.13),
+                        radius: hovered ? 6 : 4,
+                        x: 0,
+                        y: 1.5
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                            .strokeBorder(
+                                Color.white.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                                lineWidth: 0.5
+                            )
+                    }
+
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7.5, height: 7.5)
+                    .opacity(busy && !reducedMotion && pulsing ? 0.42 : 1.0)
+                    .overlay {
+                        Circle().stroke(MoMoPalette.sidebar, lineWidth: 2)
+                    }
+                    .offset(x: 2, y: 2)
+            }
+            .frame(width: 42, height: 38)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.94))
+        .onHover { hovered = $0 }
+        .onAppear { syncPulse() }
+        .onDisappear { pulsing = false }
+        .onChange(of: shouldPulse) { _, _ in syncPulse() }
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 }
 
@@ -763,8 +806,8 @@ private struct DesktopSidebarToggleButton: View {
         }
         .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
         .onHover { hovered = $0 }
-        .help(sidebarVisible ? "收起侧栏（⌃⌘S）" : "展开侧栏（⌃⌘S）")
-        .accessibilityLabel(sidebarVisible ? "收起侧栏" : "显示侧栏")
+        .help(sidebarVisible ? "收起侧栏文字（⌃⌘S）" : "显示侧栏文字（⌃⌘S）")
+        .accessibilityLabel(sidebarVisible ? "收起侧栏文字" : "显示侧栏文字")
         .accessibilityIdentifier("desktop.sidebarToggle")
         .keyboardShortcut("s", modifiers: [.command, .control])
     }
@@ -794,86 +837,102 @@ private struct DesktopRightPanelToggleButton: View {
     }
 }
 
-private struct DesktopSidebarNavButton: View {
-    let title: String
-    let icon: String
-    let isSelected: Bool
-    let badgeText: String?
-    let isWorking: Bool
-    let keycap: String?
-    let accessibilityID: String?
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let btn = Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.muted)
-                    .frame(width: 20)
-                    .accessibilityHidden(true)
-                Text(LocalizedStringKey(title))
-                    .font(.system(size: 14.5, weight: isSelected ? .medium : .regular))
-                    .tracking(-0.06)
-                    .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.84))
-                Spacer(minLength: 4)
-                if let keycap {
-                    SandKeyCapBadge(text: keycap)
-                } else if isWorking {
-                    SandWorkingDots()
-                } else if let badgeText {
-                    Text(badgeText)
-                        .font(.system(size: 11.5, weight: .regular).monospacedDigit())
-                        .foregroundStyle(MoMoPalette.muted)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 1.5)
-                        .background(MoMoPalette.ink.opacity(0.055), in: Capsule())
-                        .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-            .padding(.horizontal, 10)
-            .background(
-                isSelected ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.985))
-        .onHover { hovered = $0 }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-        if let accessibilityID {
-            btn.accessibilityIdentifier(accessibilityID)
-        } else {
-            btn
-        }
-    }
-}
-
-private struct DesktopSidebarIconButton: View {
+/// Sculpted high-contrast monochrome rail destination with gliding ink capsule and crisp micro-label.
+private struct DesktopSidebarRailItem: View {
     let title: String
     let helpText: String
     let icon: String
+    let activeIcon: String
     let isSelected: Bool
+    let showLabel: Bool
+    let keycap: String?
+    let showBusyDot: Bool
     let accessibilityID: String?
+    let namespace: Namespace.ID
     let action: () -> Void
     @State private var hovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var activePillFill: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 234.0 / 255, green: 234.0 / 255, blue: 238.0 / 255, opacity: 1.0)
+            : Color(.sRGB, red: 28.0 / 255, green: 28.0 / 255, blue: 31.0 / 255, opacity: 1.0)
+    }
+
+    private var activeIconForeground: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 20.0 / 255, green: 20.0 / 255, blue: 22.0 / 255, opacity: 1.0)
+            : Color(.sRGB, red: 250.0 / 255, green: 250.0 / 255, blue: 250.0 / 255, opacity: 1.0)
+    }
 
     var body: some View {
+        let tileWidth: CGFloat = showLabel ? 42 : 38
+        let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+
         let btn = Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected || hovered ? MoMoPalette.ink : MoMoPalette.muted)
-                .frame(width: 36, height: 34)
-                .background(
-                    isSelected ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : Color.clear),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            VStack(spacing: 3.5) {
+                ZStack {
+                    if isSelected {
+                        tileShape
+                            .fill(activePillFill)
+                            .shadow(
+                                color: colorScheme == .dark ? .clear : Color.black.opacity(0.14),
+                                radius: 6,
+                                x: 0,
+                                y: 2
+                            )
+                            .overlay {
+                                tileShape.strokeBorder(
+                                    Color.white.opacity(colorScheme == .dark ? 0.30 : 0.14),
+                                    lineWidth: 0.5
+                                )
+                            }
+                            .matchedGeometryEffect(id: "desktop.rail.activePill", in: namespace)
+                    } else if hovered {
+                        tileShape.fill(MoMoPalette.hoverFill)
+                    }
+
+                    Image(systemName: isSelected ? activeIcon : icon)
+                        .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? activeIconForeground : (hovered ? MoMoPalette.ink : MoMoPalette.muted))
+                        .accessibilityHidden(true)
+
+                    if showBusyDot {
+                        Circle()
+                            .fill(Color(red: 0.18, green: 0.49, blue: 0.96))
+                            .frame(width: 6, height: 6)
+                            .overlay {
+                                Circle().stroke(MoMoPalette.sidebar, lineWidth: 1.5)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(5)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(width: tileWidth, height: 34)
+
+                if showLabel {
+                    Group {
+                        if let keycap {
+                            Text(keycap)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.muted)
+                        } else {
+                            Text(LocalizedStringKey(title))
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                                .tracking(-0.08)
+                                .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.9)))
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(height: 13)
+                }
+            }
+            .frame(width: showLabel ? 58 : 44)
+            .padding(.vertical, showLabel ? 2 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.94))
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
         .onHover { hovered = $0 }
         .help(helpText)
         .accessibilityLabel(LocalizedStringKey(title))
@@ -884,6 +943,58 @@ private struct DesktopSidebarIconButton: View {
         } else {
             btn
         }
+    }
+}
+
+/// Quiet bottom rail utility action (Settings) matching the narrow rail's optical proportions.
+private struct DesktopSidebarRailUtilityButton: View {
+    let title: String
+    let helpText: String
+    let icon: String
+    let showLabel: Bool
+    let keycap: String?
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let tileWidth: CGFloat = showLabel ? 42 : 38
+        Button(action: action) {
+            VStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 15.5, weight: .regular))
+                    .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.muted)
+                    .frame(width: tileWidth, height: 34)
+                    .background(
+                        hovered ? MoMoPalette.hoverFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .accessibilityHidden(true)
+
+                if showLabel {
+                    Group {
+                        if let keycap {
+                            Text(keycap)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(MoMoPalette.muted)
+                        } else {
+                            Text(LocalizedStringKey(title))
+                                .font(.system(size: 10.5, weight: .regular))
+                                .tracking(-0.08)
+                                .foregroundStyle(hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.85))
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(height: 13)
+                }
+            }
+            .frame(width: showLabel ? 58 : 44)
+            .padding(.vertical, showLabel ? 2 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
+        .onHover { hovered = $0 }
+        .help(helpText)
+        .accessibilityLabel(LocalizedStringKey(title))
     }
 }
 
