@@ -517,6 +517,9 @@ class SuperAgentGateway:
         self._interest_reading_task: asyncio.Task | None = None
         self._interest_reading_stop: threading.Event | None = None
         self._interest_reading_last_attempt: dict[str, float] = {}
+        self._reading_cover_backfill_task: asyncio.Task | None = None
+        self._reading_cover_backfill_stop: threading.Event | None = None
+        self._reading_cover_backfill_last_attempt: dict[str, float] = {}
         self._today_todos_task: asyncio.Task | None = None
         self._today_todos_last_attempt: dict[str, float] = {}
         self._today_dynamic_refresh_task: asyncio.Task | None = None
@@ -610,10 +613,16 @@ class SuperAgentGateway:
         self._stopping = True
         if self._interest_reading_stop is not None:
             self._interest_reading_stop.set()
+        if self._reading_cover_backfill_stop is not None:
+            self._reading_cover_backfill_stop.set()
         if self._interest_reading_task is not None and not self._interest_reading_task.done():
             self._interest_reading_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await self._interest_reading_task
+        if self._reading_cover_backfill_task is not None and not self._reading_cover_backfill_task.done():
+            self._reading_cover_backfill_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._reading_cover_backfill_task
         if self._today_todos_task is not None and not self._today_todos_task.done():
             self._today_todos_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
@@ -1803,6 +1812,13 @@ class SuperAgentGateway:
             if not self._is_interest_reading_running() and (now_ts - self._interest_reading_last_attempt.get(day, 0.0) >= 1800.0):
                 if not store.has_edition_for_day(day):
                     self._schedule_interest_reading(day, force=False)
+                elif (
+                    (self._reading_cover_backfill_task is None or self._reading_cover_backfill_task.done())
+                    and (now_ts - self._reading_cover_backfill_last_attempt.get(day, 0.0) >= 1800.0)
+                ):
+                    ed = store.load_edition(day=day, fallback_recent_days=0)
+                    if ed.get("status") == "ready" and any(not it.get("image_file") for it in (ed.get("items") or [])):
+                        self._schedule_reading_cover_backfill(day)
             if not self._is_today_todos_running() and (now_ts - self._today_todos_last_attempt.get(day, 0.0) >= 1800.0):
                 if not store.has_todos_for_day(day):
                     self._schedule_today_todos(day, force=False)
@@ -1860,7 +1876,7 @@ class SuperAgentGateway:
                         day=day,
                         stop=stop_evt,
                     ),
-                    timeout=180,
+                    timeout=240,
                 )
             except asyncio.CancelledError:
                 stop_evt.set()
@@ -1872,6 +1888,43 @@ class SuperAgentGateway:
 
         task = asyncio.create_task(_runner(), name=f"interest-reading:{day}")
         self._interest_reading_task = task
+        return task
+
+    def _schedule_reading_cover_backfill(self, day: str) -> asyncio.Task | None:
+        if self._stopping or self._is_interest_reading_running():
+            return None
+        if self._reading_cover_backfill_task is not None and not self._reading_cover_backfill_task.done():
+            return self._reading_cover_backfill_task
+        import interest_reading
+
+        self._reading_cover_backfill_last_attempt[day] = time.time()
+        stop_evt = threading.Event()
+        self._reading_cover_backfill_stop = stop_evt
+
+        async def _runner() -> int:
+            try:
+                filled = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        interest_reading.backfill_missing_reading_covers,
+                        self.data,
+                        day=day,
+                        stop=stop_evt,
+                    ),
+                    timeout=180,
+                )
+                if filled:
+                    log.info("Backfilled %d generated reading cover(s) for %s", filled, day)
+                return filled
+            except asyncio.CancelledError:
+                stop_evt.set()
+                raise
+            except Exception as exc:
+                stop_evt.set()
+                log.warning("Reading cover backfill failed for %s: %s", day, exc)
+                return 0
+
+        task = asyncio.create_task(_runner(), name=f"reading-cover-backfill:{day}")
+        self._reading_cover_backfill_task = task
         return task
 
     async def handle_get_interest_reading(self, request: web.Request) -> web.Response:

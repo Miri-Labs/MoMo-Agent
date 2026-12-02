@@ -156,8 +156,36 @@ struct TodayMagazineView: View {
     var onRefreshRequested: (() async -> Void)? = nil
 
     @Environment(\.openURL) private var systemOpenURL
+    #if os(iOS)
+    @State private var pagedDay: String
+    #endif
+
+    init(
+        store: InterestReadingStore,
+        fallbackBriefing: DreamBriefingDocument?,
+        canDispatchAction: Bool = true,
+        onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil,
+        onDispatchTodo: ((TodayTodoItem) -> Void)? = nil,
+        onOpenMemoryURL: ((URL) -> Void)? = nil,
+        onRefreshRequested: (() async -> Void)? = nil
+    ) {
+        self.store = store
+        self.fallbackBriefing = fallbackBriefing
+        self.canDispatchAction = canDispatchAction
+        self.onSelectActionCard = onSelectActionCard
+        self.onDispatchTodo = onDispatchTodo
+        self.onOpenMemoryURL = onOpenMemoryURL
+        self.onRefreshRequested = onRefreshRequested
+        #if os(iOS)
+        let initialDay = !store.day.isEmpty ? store.day : TodayDateFormatter.todayString()
+        _pagedDay = State(initialValue: initialDay)
+        #endif
+    }
 
     private var activeDay: String {
+        #if os(iOS)
+        if !pagedDay.isEmpty { return pagedDay }
+        #endif
         if !store.day.isEmpty { return store.day }
         return TodayDateFormatter.todayString()
     }
@@ -214,19 +242,15 @@ struct TodayMagazineView: View {
         #else
         let days = chronologicalDays
         let activeIdx = days.firstIndex(of: activeDay) ?? max(0, days.count - 1)
-        TabView(
-            selection: Binding(
-                get: { activeDay },
-                set: { newDay in
-                    guard newDay != activeDay else { return }
-                    Task { await store.selectDay(newDay) }
-                }
-            )
-        ) {
-            ForEach(Array(days.enumerated()), id: \.element) { pageIdx, pageDay in
+        let latestDay = store.availableDays.first
+        let showBackToToday = latestDay != nil && latestDay != activeDay
+
+        TabView(selection: $pagedDay) {
+            ForEach(days, id: \.self) { pageDay in
+                let pageIdx = days.firstIndex(of: pageDay) ?? activeIdx
+                // Keep active page plus 2 neighbors mounted so horizontal swipe settle never mounts/unmounts mid-animation.
                 Group {
-                    // Viewport page windowing: only mount full SwiftUI subtrees for active page and immediate neighbors.
-                    if abs(pageIdx - activeIdx) <= 1 {
+                    if abs(pageIdx - activeIdx) <= 2 {
                         ScrollView {
                             TodayEditionPageView(
                                 day: pageDay,
@@ -258,17 +282,20 @@ struct TodayMagazineView: View {
         .navigationTitle("今日")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !store.isViewingLatestDay, let latest = store.availableDays.first {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        TodayHaptics.tap()
-                        Task { await store.selectDay(latest) }
-                    } label: {
-                        Text("回到今日")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                    }
+            // Keep leading slot stable so UINavigationBar never shifts the centered date picker sideways mid-swipe.
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    guard let latestDay else { return }
+                    TodayHaptics.tap()
+                    navigateToDay(latestDay, animated: true)
+                } label: {
+                    Text("今日")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(MoMoPalette.muted)
                 }
+                .opacity(showBackToToday ? 1 : 0)
+                .allowsHitTesting(showBackToToday)
+                .accessibilityHidden(!showBackToToday)
             }
             ToolbarItem(placement: .principal) {
                 editionSwitcherBar
@@ -277,12 +304,51 @@ struct TodayMagazineView: View {
                 refreshMenu
             }
         }
+        .onChange(of: pagedDay) { _, newDay in
+            guard !newDay.isEmpty, newDay != store.day else { return }
+            Task { await store.selectDay(newDay) }
+        }
+        .onChange(of: store.day) { _, storeDay in
+            guard !storeDay.isEmpty, storeDay != pagedDay else { return }
+            pagedDay = storeDay
+        }
         .environment(\.openURL, OpenURLAction { url in
             handleURL(url)
         })
         .task {
             await store.refresh(minimumInterval: 20)
+            if !store.day.isEmpty && pagedDay != store.day {
+                pagedDay = store.day
+            }
         }
+        #endif
+    }
+
+    private func navigateToDay(_ targetDay: String, animated: Bool = false) {
+        guard !targetDay.isEmpty else { return }
+        #if os(iOS)
+        if animated {
+            withAnimation(.easeInOut(duration: 0.24)) {
+                pagedDay = targetDay
+            }
+        } else {
+            pagedDay = targetDay
+        }
+        #else
+        Task { await store.selectDay(targetDay) }
+        #endif
+    }
+
+    private func stepDayFromControl(older: Bool) {
+        #if os(iOS)
+        let days = chronologicalDays
+        guard let idx = days.firstIndex(of: activeDay) else { return }
+        // chronologicalDays is oldest -> newest, so older = idx - 1, newer = idx + 1
+        let targetIdx = older ? idx - 1 : idx + 1
+        guard days.indices.contains(targetIdx) else { return }
+        navigateToDay(days[targetIdx], animated: true)
+        #else
+        Task { await store.stepDay(older: older) }
         #endif
     }
 
@@ -325,17 +391,29 @@ struct TodayMagazineView: View {
     }
     #endif
 
+    private var canStepOlderDay: Bool {
+        let days = chronologicalDays
+        guard let idx = days.firstIndex(of: activeDay) else { return store.canStepOlder }
+        return idx > 0
+    }
+
+    private var canStepNewerDay: Bool {
+        let days = chronologicalDays
+        guard let idx = days.firstIndex(of: activeDay) else { return store.canStepNewer }
+        return idx + 1 < days.count
+    }
+
     private var editionSwitcherBar: some View {
         HStack(spacing: 2) {
             Button {
                 #if os(iOS)
                 TodayHaptics.tap()
                 #endif
-                Task { await store.stepDay(older: true) }
+                stepDayFromControl(older: true)
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(store.canStepOlder ? MoMoPalette.ink : MoMoPalette.muted.opacity(0.28))
+                    .foregroundStyle(canStepOlderDay ? MoMoPalette.ink : MoMoPalette.muted.opacity(0.28))
                     #if os(iOS)
                     .frame(width: 30, height: 30)
                     #else
@@ -344,7 +422,7 @@ struct TodayMagazineView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!store.canStepOlder || store.isLoadingEdition)
+            .disabled(!canStepOlderDay || store.isLoadingEdition)
             .help("查看前一期")
             .accessibilityLabel("前一期")
 
@@ -360,7 +438,7 @@ struct TodayMagazineView: View {
                         }()
                         let label = TodayDateFormatter.labels(for: day).pickerLabel
                         Button {
-                            Task { await store.selectDay(day) }
+                            navigateToDay(day, animated: true)
                         } label: {
                             if day == activeDay {
                                 Label("\(label)\(badge)", systemImage: "checkmark")
@@ -392,11 +470,11 @@ struct TodayMagazineView: View {
                 #if os(iOS)
                 TodayHaptics.tap()
                 #endif
-                Task { await store.stepDay(older: false) }
+                stepDayFromControl(older: false)
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(store.canStepNewer ? MoMoPalette.ink : MoMoPalette.muted.opacity(0.28))
+                    .foregroundStyle(canStepNewerDay ? MoMoPalette.ink : MoMoPalette.muted.opacity(0.28))
                     #if os(iOS)
                     .frame(width: 30, height: 30)
                     #else
@@ -405,7 +483,7 @@ struct TodayMagazineView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!store.canStepNewer || store.isLoadingEdition)
+            .disabled(!canStepNewerDay || store.isLoadingEdition)
             .help("查看后一期")
             .accessibilityLabel("后一期")
         }
@@ -536,13 +614,17 @@ private struct TodayEditionPageView: View {
         return nil
     }
 
+    private var isLiveStoreDay: Bool {
+        isActivePage && store.currentEdition?.day == day
+    }
+
     private var pageTodos: [TodayTodoItem] {
-        if isActivePage { return store.todos }
+        if isLiveStoreDay { return store.todos }
         return edition?.todos ?? []
     }
 
     private var pageReadingItems: [InterestReadingItem] {
-        if isActivePage { return store.items }
+        if isLiveStoreDay { return store.items }
         return edition?.reading.items ?? []
     }
 
