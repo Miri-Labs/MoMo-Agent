@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from types import SimpleNamespace
