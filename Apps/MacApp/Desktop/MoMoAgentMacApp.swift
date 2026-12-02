@@ -43,13 +43,13 @@ struct MoMoAgentMacApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(after: .sidebar) {
-                Button("首页") { model.selection = "chat" }
+                Button("聊天") { model.selection = "chat" }
                     .keyboardShortcut("1", modifiers: .command)
                     .disabled(model.setupStep != .completed)
-                Button("转录") { model.selection = "sources" }
+                Button("今日") { model.selection = "today" }
                     .keyboardShortcut("2", modifiers: .command)
                     .disabled(model.setupStep != .completed)
-                Button("今日") { model.selection = "today" }
+                Button("转录") { model.selection = "sources" }
                     .keyboardShortcut("3", modifiers: .command)
                     .disabled(model.setupStep != .completed)
                 Button("记忆") { model.selection = "memory" }

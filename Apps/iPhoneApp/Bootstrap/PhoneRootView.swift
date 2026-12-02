@@ -1,7 +1,7 @@
 import SwiftUI
 import MoMoArchive
 
-private enum PhoneTab: Hashable { case chat, transcripts, today, memory }
+private enum PhoneTab: Hashable { case chat, today, transcripts, memory }
 
 struct PhoneRootView: View {
     let runtime: PhoneRuntime
@@ -78,21 +78,6 @@ struct PhoneRootView: View {
                         .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
                 }
             }
-            Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
-                NavigationStack {
-                    LibraryView(model: runtime.library, playback: runtime.playback, searchClient: runtime.remoteAgent.speechDataClient,
-                        uploader: runtime.uploader,
-                        delete: { try await runtime.delete(sessionID: $0) },
-                        refresh: { await runtime.refresh() },
-                        onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
-                        canDiscuss: runtime.remoteAgent.store != nil,
-                        discuss: { discuss([$0]) }, illustrations: runtime.lifeIllustrations, openSettings: { showingSettings = true },
-                        discussSources: { sources, window in discuss(sources, window: window) },
-                        requestWatchStatus: runtime.requestWatchStatus,
-                        onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
-                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) })
-                }
-            }
             Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
                 NavigationStack {
                     if runtime.remoteAgent.connection != nil {
@@ -154,7 +139,22 @@ struct PhoneRootView: View {
                     }
                 }
             }
-            Tab(String(localized: "记忆"), systemImage: "brain", value: .memory) {
+            Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
+                NavigationStack {
+                    LibraryView(model: runtime.library, playback: runtime.playback, searchClient: runtime.remoteAgent.speechDataClient,
+                        uploader: runtime.uploader,
+                        delete: { try await runtime.delete(sessionID: $0) },
+                        refresh: { await runtime.refresh() },
+                        onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
+                        canDiscuss: runtime.remoteAgent.store != nil,
+                        discuss: { discuss([$0]) }, illustrations: runtime.lifeIllustrations, openSettings: { showingSettings = true },
+                        discussSources: { sources, window in discuss(sources, window: window) },
+                        requestWatchStatus: runtime.requestWatchStatus,
+                        onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
+                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) })
+                }
+            }
+            Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
                 NavigationStack {
                     if let sync = runtime.remoteAgent.context {
                         RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, notebookTarget: $notebookTarget) { card in
@@ -167,7 +167,7 @@ struct PhoneRootView: View {
                         .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
                     } else {
                         ContentUnavailableView {
-                            Label("尚未连接 Mac", systemImage: "brain")
+                            Label("尚未连接 Mac", systemImage: "book.closed")
                         } description: {
                             Text("配对并连接 Mac 后，即可在这里查看和管理长期记忆。")
                         } actions: {
