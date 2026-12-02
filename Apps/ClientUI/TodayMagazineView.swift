@@ -282,20 +282,20 @@ struct TodayMagazineView: View {
         .navigationTitle("今日")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // Keep leading slot stable so UINavigationBar never shifts the centered date picker sideways mid-swipe.
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    guard let latestDay else { return }
-                    TodayHaptics.tap()
-                    navigateToDay(latestDay, animated: true)
-                } label: {
-                    Text("今日")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(MoMoPalette.muted)
+            // Only insert the leading item when viewing an earlier edition so iOS 26 Liquid Glass
+            // never renders an empty floating glass platter in the top-left corner on Today.
+            if showBackToToday, let latestDay {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        TodayHaptics.tap()
+                        navigateToDay(latestDay, animated: true)
+                    } label: {
+                        Text("今日")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(MoMoPalette.ink)
+                    }
+                    .accessibilityLabel("回到今日")
                 }
-                .opacity(showBackToToday ? 1 : 0)
-                .allowsHitTesting(showBackToToday)
-                .accessibilityHidden(!showBackToToday)
             }
             ToolbarItem(placement: .principal) {
                 editionSwitcherBar
@@ -548,8 +548,8 @@ struct TodayMagazineView: View {
                         .scaleEffect(0.8)
                 } else {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(MoMoPalette.muted)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
                 }
             }
             .frame(width: 30, height: 30)
