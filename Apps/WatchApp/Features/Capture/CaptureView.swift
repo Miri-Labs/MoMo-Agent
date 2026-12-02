@@ -17,7 +17,8 @@ struct CaptureView: View {
         NavigationStack {
             GeometryReader { geometry in
                 let diameter = min(scaledControlDiameter, max(32, min((geometry.size.width - 28) / 2, geometry.size.height * 0.25)))
-                captureContent(diameter: diameter)
+                let markSize = min(82, max(64, geometry.size.width * 0.42))
+                captureContent(diameter: diameter, markSize: markSize)
                     .padding(.bottom, 4)
                     .frame(width: geometry.size.width, height: geometry.size.height)
             }
@@ -117,7 +118,7 @@ struct CaptureView: View {
         (runtime.diagnostic?.code == .lowSpace || runtime.diagnostic?.code == .capacityUnavailable)
     }
 
-    private func captureContent(diameter: CGFloat) -> some View {
+    private func captureContent(diameter: CGFloat, markSize: CGFloat) -> some View {
         VStack(spacing: 4) {
             HStack(spacing: 5) {
                 Circle().fill(isRecording ? Color.red : MoMoPalette.ink.opacity(0.4)).frame(width: 7, height: 7)
@@ -141,6 +142,14 @@ struct CaptureView: View {
             .accessibilityIdentifier("capture.status")
             .padding(.horizontal, 8)
             ZStack {
+                Image("MoMoWatchMark")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: markSize, height: markSize)
+                    .foregroundStyle(MoMoPalette.ink.opacity(isRecording ? 0.22 : 0.14))
+                    .animation(.easeInOut(duration: 0.35), value: isRecording)
+                    .accessibilityHidden(true)
                 CaptureDots(meter: runtime.captureMeter, isRecording: isRecording)
                     .accessibilityHidden(true)
                 if !hasActiveSession {

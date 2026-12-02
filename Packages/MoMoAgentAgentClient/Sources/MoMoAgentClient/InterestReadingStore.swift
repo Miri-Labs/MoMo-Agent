@@ -43,6 +43,14 @@ public final class InterestReadingStore {
     public var isGenerating: Bool { feed.generating || feed.status == "generating" }
     public var workTodos: [TodayTodoItem] { todos.filter { $0.category == .work } }
     public var lifeTodos: [TodayTodoItem] { todos.filter { $0.category == .life } }
+    public var suggestedTodos: [TodayTodoItem] { todos.filter(\.isSuggested) }
+    public var confirmedTodos: [TodayTodoItem] { todos.filter { !$0.isSuggested } }
+    public var lastUpdatedAt: Date? {
+        if let ts = currentEdition?.updatedAt ?? currentEdition?.briefingGeneratedAt, ts > 0 {
+            return Date(timeIntervalSince1970: ts)
+        }
+        return nil
+    }
     public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
     public var isViewingLatestDay: Bool {
         guard let latest = availableDays.first, !latest.isEmpty else { return true }
@@ -218,7 +226,7 @@ public final class InterestReadingStore {
         error = nil
         defer { if revision == owner { isRegeneratingBriefing = false } }
         do {
-            try await client.regenerateBriefing()
+            try await client.regenerateBriefing(silent: true)
             guard revision == owner else { return }
             selectedDay = ""
             refreshedAt = .distantPast
@@ -283,10 +291,68 @@ public final class InterestReadingStore {
 
     // MARK: - Work & Life Todo Mutations
 
+    public func confirmTodo(_ item: TodayTodoItem) {
+        if let idx = todos.firstIndex(where: { $0.id == item.id }) {
+            todos[idx].status = .confirmed
+            sortTodosInPlace()
+            syncCurrentEditionTodos()
+            persistFeedToDisk()
+        }
+        guard let client else { return }
+        let owner = revision
+        let targetDay = item.day.isEmpty ? day : item.day
+        Task {
+            do {
+                let updated = try await client.confirmTodayTodo(day: targetDay, id: item.id)
+                guard self.revision == owner else { return }
+                if let idx = self.todos.firstIndex(where: { $0.id == updated.id }) {
+                    self.todos[idx] = updated
+                    self.sortTodosInPlace()
+                    self.syncCurrentEditionTodos()
+                    self.persistFeedToDisk()
+                }
+            } catch {
+                guard self.revision == owner else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    public func delegateTodo(_ item: TodayTodoItem) {
+        if let idx = todos.firstIndex(where: { $0.id == item.id }) {
+            todos[idx].status = .confirmed
+            sortTodosInPlace()
+            syncCurrentEditionTodos()
+            persistFeedToDisk()
+        }
+        guard let client else { return }
+        let owner = revision
+        let targetDay = item.day.isEmpty ? day : item.day
+        Task {
+            do {
+                let updated = try await client.delegateTodayTodo(day: targetDay, id: item.id)
+                guard self.revision == owner else { return }
+                if let idx = self.todos.firstIndex(where: { $0.id == updated.id }) {
+                    self.todos[idx] = updated
+                    self.sortTodosInPlace()
+                    self.syncCurrentEditionTodos()
+                    self.persistFeedToDisk()
+                }
+            } catch {
+                guard self.revision == owner else { return }
+                // Fallback gracefully on older servers without /delegate
+                _ = try? await client.confirmTodayTodo(day: targetDay, id: item.id)
+            }
+        }
+    }
+
     public func toggleTodo(_ item: TodayTodoItem) {
         let nextCompleted = !item.completed
         if let idx = todos.firstIndex(where: { $0.id == item.id }) {
             todos[idx].completed = nextCompleted
+            if nextCompleted {
+                todos[idx].status = .confirmed
+            }
             sortTodosInPlace()
             syncCurrentEditionTodos()
             persistFeedToDisk()
@@ -323,6 +389,7 @@ public final class InterestReadingStore {
             detail: detail.trimmingCharacters(in: .whitespacesAndNewlines),
             due: due.trimmingCharacters(in: .whitespacesAndNewlines),
             source: "手动添加",
+            status: .confirmed,
             completed: false,
             origin: "manual"
         )
@@ -398,6 +465,9 @@ public final class InterestReadingStore {
             if lhs.completed != rhs.completed {
                 return !lhs.completed && rhs.completed
             }
+            if lhs.isSuggested != rhs.isSuggested {
+                return lhs.isSuggested && !rhs.isSuggested
+            }
             if lhs.category != rhs.category {
                 return lhs.category == .work
             }
@@ -411,6 +481,8 @@ public final class InterestReadingStore {
             day: cur.day,
             briefingMarkdown: cur.briefingMarkdown,
             briefingGeneratedAt: cur.briefingGeneratedAt,
+            todosUpdatedAt: cur.todosUpdatedAt,
+            updatedAt: cur.updatedAt,
             reading: cur.reading,
             todos: todos,
             todosGenerating: isTodosGenerating,

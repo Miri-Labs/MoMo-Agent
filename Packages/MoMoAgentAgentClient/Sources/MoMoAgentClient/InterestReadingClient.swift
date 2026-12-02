@@ -93,13 +93,39 @@ public extension AgentClient {
         return try JSONDecoder().decode(TodayEdition.self, from: data)
     }
 
-    func regenerateBriefing() async throws {
+    func regenerateBriefing(silent: Bool = false) async throws {
+        struct Payload: Encodable {
+            let silent: Bool
+        }
+        let body = try JSONEncoder().encode(Payload(silent: silent))
         _ = try await request(
             path: ["momo", "v1", "briefing", "regenerate"],
             method: "POST",
-            body: Data("{}".utf8),
+            body: body,
             timeout: 120
         )
+    }
+
+    func confirmTodayTodo(day: String, id: String) async throws -> TodayTodoItem {
+        struct Payload: Encodable {
+            let day: String
+            let id: String
+        }
+        struct Response: Decodable { let item: TodayTodoItem }
+        let body = try JSONEncoder().encode(Payload(day: day, id: id))
+        let data = try await request(path: ["momo", "v1", "briefing", "todos", "confirm"], method: "POST", body: body, timeout: 15)
+        return try JSONDecoder().decode(Response.self, from: data).item
+    }
+
+    func delegateTodayTodo(day: String, id: String) async throws -> TodayTodoItem {
+        struct Payload: Encodable {
+            let day: String
+            let id: String
+        }
+        struct Response: Decodable { let item: TodayTodoItem }
+        let body = try JSONEncoder().encode(Payload(day: day, id: id))
+        let data = try await request(path: ["momo", "v1", "briefing", "todos", "delegate"], method: "POST", body: body, timeout: 15)
+        return try JSONDecoder().decode(Response.self, from: data).item
     }
 
     func toggleTodayTodo(day: String, id: String, completed: Bool) async throws -> TodayTodoItem {

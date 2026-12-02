@@ -519,6 +519,8 @@ class SuperAgentGateway:
         self._interest_reading_last_attempt: dict[str, float] = {}
         self._today_todos_task: asyncio.Task | None = None
         self._today_todos_last_attempt: dict[str, float] = {}
+        self._today_dynamic_refresh_task: asyncio.Task | None = None
+        self._today_dynamic_refresh_last_attempt: dict[str, float] = {}
         self._stopping = False
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
@@ -537,6 +539,8 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
         app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
         app.router.add_get("/momo/v1/briefing/edition", self.handle_get_briefing_edition)
+        app.router.add_post("/momo/v1/briefing/todos/confirm", self.handle_confirm_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/delegate", self.handle_delegate_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/toggle", self.handle_toggle_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/add", self.handle_add_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/dismiss", self.handle_dismiss_today_todo)
@@ -608,12 +612,16 @@ class SuperAgentGateway:
             self._interest_reading_stop.set()
         if self._interest_reading_task is not None and not self._interest_reading_task.done():
             self._interest_reading_task.cancel()
-            with suppress(Exception):
+            with suppress(asyncio.CancelledError, Exception):
                 await self._interest_reading_task
         if self._today_todos_task is not None and not self._today_todos_task.done():
             self._today_todos_task.cancel()
-            with suppress(Exception):
+            with suppress(asyncio.CancelledError, Exception):
                 await self._today_todos_task
+        if self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done():
+            self._today_dynamic_refresh_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._today_dynamic_refresh_task
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -1575,6 +1583,7 @@ class SuperAgentGateway:
                 self._deliver_speaker_proposal()
                 await self._deliver_morning_briefing()
                 self._maybe_ensure_today_interest_reading()
+                self._maybe_dynamic_refresh_today()
             except Exception:
                 log.exception("Morning briefing delivery failed")
             await asyncio.sleep(60)
@@ -1608,13 +1617,19 @@ class SuperAgentGateway:
             except ValueError as error:
                 return {"success": False, "message": str(error)}
 
-    async def _deliver_morning_briefing(self, *, force: bool = False) -> dict | None:
+    async def _deliver_morning_briefing(
+        self,
+        *,
+        force: bool = False,
+        silent: bool = False,
+        daytime_update: bool = False,
+    ) -> dict | None:
         import memory_review
         import morning_briefing
 
         def due_day():
             now = datetime.now()
-            if force:
+            if force or silent:
                 return now.date().isoformat()
             return now.date().isoformat() if now.hour >= read_day_start_hour(self.data) else None
 
@@ -1623,7 +1638,7 @@ class SuperAgentGateway:
             return None
         # Recognise dated bubbles from releases which used a content hash for the key.
         heading = "# 晨间简报 · " + day
-        if not force and self.store.db.execute(
+        if not force and not silent and self.store.db.execute(
             "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
             "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
             ("dream-briefing:" + day, "# %" + day + "%"),
@@ -1632,9 +1647,10 @@ class SuperAgentGateway:
 
         # Kick off 'Related to your interests' discovery and Work/Life Todos in parallel (never blocks BRIEFING.md).
         with suppress(Exception):
-            self._schedule_interest_reading(day, force=force)
+            # During automatic silent daytime updates, keep existing reading calm (only fill if absent).
+            self._schedule_interest_reading(day, force=(force and not silent))
         with suppress(Exception):
-            self._schedule_today_todos(day, force=force)
+            self._schedule_today_todos(day, force=(force or silent))
 
         note = self.data / "memories/BRIEFING.md"
         if not note.is_file():
@@ -1643,9 +1659,10 @@ class SuperAgentGateway:
                 note = alt
         markdown = note.read_text(encoding="utf-8").strip() if note.is_file() else ""
         now_dt = datetime.now()
-        needs_regen = force or morning_briefing.should_regenerate_morning_briefing(
+        needs_regen = force or silent or morning_briefing.should_regenerate_morning_briefing(
             note if note.is_file() else None, markdown, day, self.data, now_dt
         )
+        is_daytime = daytime_update or (silent and now_dt.hour >= 11) or (force and now_dt.hour >= 11)
         if needs_regen:
             bundle = morning_briefing.build_holistic_briefing_pack(self.data, self.store.db, now=now_dt.timestamp())
             fallback = bundle["fallback"]
@@ -1654,7 +1671,12 @@ class SuperAgentGateway:
             generated_ok = False
             markdown = heading + "\n\n" + fallback
             if bundle["evidence_json"]:
-                prompt = morning_briefing.build_morning_briefing_prompt(day, bundle)
+                prompt = morning_briefing.build_morning_briefing_prompt(
+                    day,
+                    bundle,
+                    daytime_update=is_daytime,
+                    local_time=now_dt.strftime("%H:%M"),
+                )
                 try:
                     generated = await asyncio.wait_for(
                         asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
@@ -1666,7 +1688,10 @@ class SuperAgentGateway:
                         generated_ok = True
                 except Exception as exc:
                     log.warning("Morning briefing using recent evidence after %s", type(exc).__name__)
-            if generated_ok and (bundle.get("has_rich_context") or force):
+            if silent and not generated_ok:
+                # Never overwrite a good existing edition with a terse fallback during silent daytime updates.
+                return None
+            if generated_ok and (bundle.get("has_rich_context") or force or silent):
                 with suppress(Exception):
                     from momo_memory import MoMoMemory
                     momo_mem = MoMoMemory(self.data)
@@ -1674,11 +1699,20 @@ class SuperAgentGateway:
                     if note.is_file() and note.resolve() != (momo_mem.memories_dir / "BRIEFING.md").resolve():
                         note.write_text(markdown.rstrip() + "\n", encoding="utf-8")
 
-        if force or due_day() == day:
+        if force or silent or due_day() == day:
             now_ts = time.time()
             with suppress(Exception):
                 import interest_reading
                 interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
+            if silent:
+                log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
+                return {
+                    "day": day,
+                    "message_id": None,
+                    "briefing_markdown": markdown,
+                    "chat_content": None,
+                    "silent": True,
+                }
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)
             message_id = self.store.append_assistant(key, chat_body, now_ts)
@@ -1697,7 +1731,15 @@ class SuperAgentGateway:
     async def handle_regenerate_briefing(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
-        result = await self._deliver_morning_briefing(force=True)
+        silent = False
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                with suppress(Exception):
+                    body = json.loads(raw)
+                    if isinstance(body, dict):
+                        silent = bool(body.get("silent", False))
+        result = await self._deliver_morning_briefing(force=True, silent=silent)
         if result is None:
             return web.json_response({"ok": False, "error": "no_evidence_available"}, status=409)
         return web.json_response({"ok": True, **result})
@@ -1709,6 +1751,42 @@ class SuperAgentGateway:
 
     def _is_today_todos_running(self) -> bool:
         return self._today_todos_task is not None and not self._today_todos_task.done()
+
+    def _is_today_dynamic_refresh_running(self) -> bool:
+        return self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done()
+
+    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 1800.0) -> asyncio.Task | None:
+        """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
+        if self._stopping or self._is_today_dynamic_refresh_running():
+            return None
+        now_dt = datetime.now()
+        if now_dt.hour < read_day_start_hour(self.data):
+            return None
+        day = now_dt.date().isoformat()
+        now_ts = time.time()
+        try:
+            import interest_reading
+
+            store = interest_reading.InterestReadingStore(self.data)
+            briefing_ts = store.get_briefing_generated_at(day)
+            if briefing_ts is None:
+                return None
+            last_baseline = max(briefing_ts, self._today_dynamic_refresh_last_attempt.get(day, 0.0))
+            if now_ts - last_baseline < min_interval_seconds:
+                return None
+            latest_activity = interest_reading.latest_context_activity_ts(self.data, chat_db=self.store.db)
+            if latest_activity <= briefing_ts + 90.0:
+                return None
+            self._today_dynamic_refresh_last_attempt[day] = now_ts
+            task = asyncio.create_task(
+                self._deliver_morning_briefing(force=True, silent=True, daytime_update=True),
+                name=f"today-dynamic-refresh:{day}",
+            )
+            self._today_dynamic_refresh_task = task
+            return task
+        except Exception:
+            log.debug("Skipping daytime Today dynamic refresh check", exc_info=True)
+            return None
 
     def _maybe_ensure_today_interest_reading(self) -> None:
         if self._stopping:
@@ -1841,6 +1919,48 @@ class SuperAgentGateway:
             todos_generating=self._is_today_todos_running(),
         )
         return web.json_response(payload)
+
+    async def handle_confirm_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.confirm_todo, day, item_id)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
+
+    async def handle_delegate_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.delegate_todo, day, item_id)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
 
     async def handle_toggle_today_todo(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):

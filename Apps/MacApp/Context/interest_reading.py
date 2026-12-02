@@ -107,6 +107,8 @@ TITLE_CARD_IMAGE_SUBSTRINGS: tuple[str, ...] = (
 
 VALID_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"opened", "saved", "dismissed"})
 VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
+VALID_TODO_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"confirmed", "completed", "dismissed", "manual_added", "delegated"})
+TODO_FEEDBACK_DAYS = 21
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -382,6 +384,7 @@ class InterestReadingStore:
                         detail TEXT NOT NULL DEFAULT '',
                         due TEXT NOT NULL DEFAULT '',
                         source TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'suggested',
                         completed INTEGER NOT NULL DEFAULT 0,
                         completed_at REAL,
                         dismissed INTEGER NOT NULL DEFAULT 0,
@@ -391,8 +394,25 @@ class InterestReadingStore:
                     );
                     CREATE INDEX IF NOT EXISTS idx_today_todos_day
                         ON today_todos(day, dismissed, sort_order);
+                    CREATE TABLE IF NOT EXISTS todo_feedback (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        day TEXT NOT NULL,
+                        item_id TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT 'work',
+                        title TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT '',
+                        action TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_todo_feedback_created
+                        ON todo_feedback(created_at DESC);
                     """
                 )
+                # Forward-compatible migration for existing DBs created before `status` column.
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(today_todos)").fetchall()}
+                if "status" not in cols:
+                    conn.execute("ALTER TABLE today_todos ADD COLUMN status TEXT NOT NULL DEFAULT 'suggested'")
+                    conn.execute("UPDATE today_todos SET status='confirmed' WHERE origin='manual' OR completed=1")
                 conn.commit()
             _SCHEMA_READY_PATHS.add(key)
 
@@ -554,6 +574,11 @@ class InterestReadingStore:
         briefing_entry = briefings.get(target_day)
         reading = self.load_edition(day=target_day, fallback_recent_days=0, now=ts)
         todos = self.load_todos(target_day)
+        todos_updated_at = self.get_todos_generated_at(target_day)
+        briefing_gen_at = briefing_entry[1] if briefing_entry and briefing_entry[1] > 0 else None
+        reading_gen_at = reading.get("generated_at") if isinstance(reading.get("generated_at"), (int, float)) else None
+        candidates = [v for v in (briefing_gen_at, todos_updated_at, reading_gen_at) if v and v > 0]
+        updated_at = max(candidates) if candidates else None
         is_today = target_day == today_str
         if generating and is_today and reading.get("status") == "idle":
             reading["status"] = "generating"
@@ -562,7 +587,9 @@ class InterestReadingStore:
         return {
             "day": target_day,
             "briefing_markdown": briefing_entry[0] if briefing_entry else None,
-            "briefing_generated_at": briefing_entry[1] if briefing_entry and briefing_entry[1] > 0 else None,
+            "briefing_generated_at": briefing_gen_at,
+            "todos_updated_at": todos_updated_at,
+            "updated_at": updated_at,
             "reading": reading,
             "todos": todos,
             "todos_generating": bool(todos_generating and is_today),
@@ -572,12 +599,24 @@ class InterestReadingStore:
     # ── Daily Work & Life Todos ────────────────────────────────────────────────
 
     def has_todos_for_day(self, day: str) -> bool:
+        return self.get_todos_generated_at(day) is not None
+
+    def get_todos_generated_at(self, day: str) -> float | None:
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT status FROM todo_editions WHERE day=?",
+                "SELECT generated_at FROM todo_editions WHERE day=?",
                 (day,),
             ).fetchone()
-            return row is not None
+            if row is None or not row["generated_at"]:
+                return None
+            return float(row["generated_at"])
+
+    def get_briefing_generated_at(self, day: str) -> float | None:
+        briefings = self._collect_briefing_archive()
+        entry = briefings.get(str(day or "").strip())
+        if entry and entry[1] > 0:
+            return float(entry[1])
+        return None
 
     @staticmethod
     def _normalize_todo_key(title: str) -> str:
@@ -590,14 +629,19 @@ class InterestReadingStore:
         where = "day=?" if include_dismissed else "day=? AND dismissed=0"
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                f"""SELECT id, day, category, title, detail, due, source, completed, completed_at, origin, sort_order, created_at
+                f"""SELECT id, day, category, title, detail, due, source, status, completed, completed_at, dismissed, origin, sort_order, created_at
                     FROM today_todos
                     WHERE {where}
-                    ORDER BY completed ASC, CASE category WHEN 'work' THEN 0 ELSE 1 END, sort_order ASC, created_at ASC""",
+                    ORDER BY completed ASC,
+                             CASE status WHEN 'suggested' THEN 0 ELSE 1 END,
+                             CASE category WHEN 'work' THEN 0 ELSE 1 END,
+                             sort_order ASC,
+                             created_at ASC""",
                 (clean_day,),
             ).fetchall()
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item: dict[str, Any] = {
                 "id": str(r["id"]),
                 "day": str(r["day"]),
                 "category": str(r["category"]),
@@ -605,11 +649,75 @@ class InterestReadingStore:
                 "detail": str(r["detail"] or ""),
                 "due": str(r["due"] or ""),
                 "source": str(r["source"] or ""),
+                "status": str(r["status"] or ("confirmed" if (r["origin"] == "manual" or r["completed"]) else "suggested")),
                 "completed": bool(r["completed"]),
                 "origin": str(r["origin"] or "auto"),
             }
-            for r in rows
+            if include_dismissed:
+                item["dismissed"] = bool(r["dismissed"])
+            out.append(item)
+        return out
+
+    def _record_todo_feedback_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        day: str,
+        item_id: str,
+        category: str,
+        title: str,
+        source: str,
+        action: str,
+        now: float,
+    ) -> None:
+        if action not in VALID_TODO_FEEDBACK_ACTIONS:
+            return
+        conn.execute(
+            """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (day, item_id, category, title[:160], source[:40], action, now),
+        )
+
+    def build_todo_feedback_prompt_block(self, days: int = TODO_FEEDBACK_DAYS, *, now: float | None = None) -> str:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - days * 86400
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT day, category, title, source, action
+                   FROM todo_feedback
+                   WHERE created_at >= ?
+                   ORDER BY created_at DESC LIMIT 36""",
+                (cutoff,),
+            ).fetchall()
+        if not rows:
+            return ""
+
+        counts = {"confirmed": 0, "delegated": 0, "completed": 0, "dismissed": 0, "manual_added": 0}
+        for r in rows:
+            act = r["action"]
+            if act in counts:
+                counts[act] += 1
+
+        lines = [
+            f"=== 过去 {days} 天用户对待办清单的真实偏好反馈（必须学习并调整！） ===",
+            f"交互统计：确认收入 {counts['confirmed']} 条，交给 MoMo 做 {counts['delegated']} 条，手动补录 {counts['manual_added']} 条，已完成 {counts['completed']} 条，右滑删除忽略 {counts['dismissed']} 条。",
+            "学习规则：",
+            "- 用户「确认收入」「交给 MoMo 做」「手动补录」「已完成」的事项代表用户真正认可的待办类型、颗粒度与分类方式；",
+            "- 用户「右滑删除」是强烈负反馈：说明这类事项太琐碎、不归类在这里、或用户不想被提醒，以后务必避开同类事项与相似粒度！",
+            "近期明细（新→旧）：",
         ]
+        labels = {
+            "confirmed": "确认收入",
+            "delegated": "交给MoMo做",
+            "completed": "已完成",
+            "dismissed": "右滑删除",
+            "manual_added": "手动补录",
+        }
+        for r in rows:
+            cat_cn = "工作" if r["category"] == "work" else "生活"
+            src_part = f"（来源：{r['source']}）" if r["source"] else ""
+            lines.append(f"- [{r['day']}] {labels.get(r['action'], r['action'])} · {cat_cn}：{r['title']}{src_part}")
+        return "\n".join(lines) + "\n"
 
     def save_auto_todos(
         self,
@@ -622,20 +730,20 @@ class InterestReadingStore:
         clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
         with closing(self._connect()) as conn:
             existing_rows = conn.execute(
-                "SELECT id, category, title, completed, dismissed, origin FROM today_todos WHERE day=?",
+                "SELECT id, category, title, status, completed, dismissed, origin FROM today_todos WHERE day=?",
                 (clean_day,),
             ).fetchall()
 
             preserved_keys: set[str] = set()
             for r in existing_rows:
-                if r["origin"] == "manual" or r["completed"] or r["dismissed"]:
+                if r["origin"] == "manual" or r["status"] == "confirmed" or r["completed"] or r["dismissed"]:
                     k = self._normalize_todo_key(r["title"])
                     if k:
                         preserved_keys.add(k)
 
-            # Replace only uncompleted, non-dismissed auto items
+            # Replace only unconfirmed, uncompleted, non-dismissed auto suggestions
             conn.execute(
-                "DELETE FROM today_todos WHERE day=? AND origin='auto' AND completed=0 AND dismissed=0",
+                "DELETE FROM today_todos WHERE day=? AND origin='auto' AND status='suggested' AND completed=0 AND dismissed=0",
                 (clean_day,),
             )
 
@@ -659,8 +767,8 @@ class InterestReadingStore:
                 tid = "td_" + hashlib.sha256(f"{clean_day}|{cat}|{key}".encode("utf-8")).hexdigest()[:16]
                 conn.execute(
                     """INSERT OR REPLACE INTO today_todos
-                       (id, day, category, title, detail, due, source, completed, completed_at, dismissed, origin, sort_order, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 'auto', ?, ?)""",
+                       (id, day, category, title, detail, due, source, status, completed, completed_at, dismissed, origin, sort_order, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'suggested', 0, NULL, 0, 'auto', ?, ?)""",
                     (tid, clean_day, cat, title, detail, due, source, idx, ts),
                 )
 
@@ -701,9 +809,19 @@ class InterestReadingStore:
             ).fetchone()[0]
             conn.execute(
                 """INSERT INTO today_todos
-                   (id, day, category, title, detail, due, source, completed, completed_at, dismissed, origin, sort_order, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, '手动添加', 0, NULL, 0, 'manual', ?, ?)""",
+                   (id, day, category, title, detail, due, source, status, completed, completed_at, dismissed, origin, sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '手动添加', 'confirmed', 0, NULL, 0, 'manual', ?, ?)""",
                 (tid, clean_day, cat, clean_title, clean_detail, clean_due, int(max_order) + 1, ts),
+            )
+            self._record_todo_feedback_conn(
+                conn,
+                day=clean_day,
+                item_id=tid,
+                category=cat,
+                title=clean_title,
+                source="手动添加",
+                action="manual_added",
+                now=ts,
             )
             conn.commit()
         return {
@@ -714,26 +832,37 @@ class InterestReadingStore:
             "detail": clean_detail,
             "due": clean_due,
             "source": "手动添加",
+            "status": "confirmed",
             "completed": False,
             "origin": "manual",
         }
 
-    def toggle_todo(self, day: str, item_id: str, completed: bool, *, now: float | None = None) -> dict[str, Any] | None:
+    def confirm_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
-            cur = conn.execute(
-                "UPDATE today_todos SET completed=?, completed_at=? WHERE id=? AND day=?",
-                (1 if completed else 0, ts if completed else None, str(item_id), str(day)),
-            )
-            conn.commit()
-            if cur.rowcount == 0:
-                return None
             row = conn.execute(
-                "SELECT id, day, category, title, detail, due, source, completed, origin FROM today_todos WHERE id=?",
-                (str(item_id),),
+                "SELECT id, day, category, title, detail, due, source, status, completed, origin FROM today_todos WHERE id=? AND day=?",
+                (str(item_id), str(day)),
             ).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            was_suggested = str(row["status"] or "suggested") != "confirmed"
+            conn.execute(
+                "UPDATE today_todos SET status='confirmed', dismissed=0 WHERE id=? AND day=?",
+                (str(item_id), str(day)),
+            )
+            if was_suggested:
+                self._record_todo_feedback_conn(
+                    conn,
+                    day=str(day),
+                    item_id=str(item_id),
+                    category=str(row["category"]),
+                    title=str(row["title"]),
+                    source=str(row["source"] or ""),
+                    action="confirmed",
+                    now=ts,
+                )
+            conn.commit()
         return {
             "id": str(row["id"]),
             "day": str(row["day"]),
@@ -742,18 +871,114 @@ class InterestReadingStore:
             "detail": str(row["detail"] or ""),
             "due": str(row["due"] or ""),
             "source": str(row["source"] or ""),
+            "status": "confirmed",
             "completed": bool(row["completed"]),
             "origin": str(row["origin"] or "auto"),
         }
 
-    def dismiss_todo(self, day: str, item_id: str) -> bool:
+    def delegate_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        """Confirm a todo and record a strong positive 'delegated' learning signal when handed to MoMo."""
+        ts = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
-            cur = conn.execute(
+            row = conn.execute(
+                "SELECT id, day, category, title, detail, due, source, status, completed, origin FROM today_todos WHERE id=? AND day=?",
+                (str(item_id), str(day)),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE today_todos SET status='confirmed', dismissed=0 WHERE id=? AND day=?",
+                (str(item_id), str(day)),
+            )
+            self._record_todo_feedback_conn(
+                conn,
+                day=str(day),
+                item_id=str(item_id),
+                category=str(row["category"]),
+                title=str(row["title"]),
+                source=str(row["source"] or ""),
+                action="delegated",
+                now=ts,
+            )
+            conn.commit()
+        return {
+            "id": str(row["id"]),
+            "day": str(row["day"]),
+            "category": str(row["category"]),
+            "title": str(row["title"]),
+            "detail": str(row["detail"] or ""),
+            "due": str(row["due"] or ""),
+            "source": str(row["source"] or ""),
+            "status": "confirmed",
+            "completed": bool(row["completed"]),
+            "origin": str(row["origin"] or "auto"),
+        }
+
+    def toggle_todo(self, day: str, item_id: str, completed: bool, *, now: float | None = None) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT id, day, category, title, detail, due, source, status, completed, origin FROM today_todos WHERE id=? AND day=?",
+                (str(item_id), str(day)),
+            ).fetchone()
+            if row is None:
+                return None
+            next_status = "confirmed" if completed else str(row["status"] or "confirmed")
+            conn.execute(
+                "UPDATE today_todos SET status=?, completed=?, completed_at=? WHERE id=? AND day=?",
+                (next_status, 1 if completed else 0, ts if completed else None, str(item_id), str(day)),
+            )
+            if completed and not bool(row["completed"]):
+                self._record_todo_feedback_conn(
+                    conn,
+                    day=str(day),
+                    item_id=str(item_id),
+                    category=str(row["category"]),
+                    title=str(row["title"]),
+                    source=str(row["source"] or ""),
+                    action="completed",
+                    now=ts,
+                )
+            conn.commit()
+        return {
+            "id": str(row["id"]),
+            "day": str(row["day"]),
+            "category": str(row["category"]),
+            "title": str(row["title"]),
+            "detail": str(row["detail"] or ""),
+            "due": str(row["due"] or ""),
+            "source": str(row["source"] or ""),
+            "status": next_status,
+            "completed": bool(completed),
+            "origin": str(row["origin"] or "auto"),
+        }
+
+    def dismiss_todo(self, day: str, item_id: str, *, now: float | None = None) -> bool:
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT category, title, source, dismissed FROM today_todos WHERE id=? AND day=?",
+                (str(item_id), str(day)),
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute(
                 "UPDATE today_todos SET dismissed=1 WHERE id=? AND day=?",
                 (str(item_id), str(day)),
             )
+            if not bool(row["dismissed"]):
+                self._record_todo_feedback_conn(
+                    conn,
+                    day=str(day),
+                    item_id=str(item_id),
+                    category=str(row["category"]),
+                    title=str(row["title"]),
+                    source=str(row["source"] or ""),
+                    action="dismissed",
+                    now=ts,
+                )
             conn.commit()
-            return cur.rowcount > 0
+            return True
 
     def save_edition(
         self,
@@ -1980,7 +2205,13 @@ def generate_interest_reading(
 # ── Daily Work & Life Todo Extraction ──────────────────────────────────────────
 
 
-def build_today_todos_prompt(day: str, pack: dict[str, Any], *, dismissed_or_done: list[str] | None = None) -> str:
+def build_today_todos_prompt(
+    day: str,
+    pack: dict[str, Any],
+    *,
+    dismissed_or_done: list[str] | None = None,
+    feedback_block: str = "",
+) -> str:
     """Build a crisp, zero-slop prompt separating actionable Work vs Life todos."""
     trimmed_pack = {
         "user_and_core_memory": pack.get("user_and_core_memory"),
@@ -1998,7 +2229,9 @@ def build_today_todos_prompt(day: str, pack: dict[str, Any], *, dismissed_or_don
     excl_block = ""
     if dismissed_or_done:
         excl_lines = "\n".join(f"- {t}" for t in dismissed_or_done[:20])
-        excl_block = f"\n=== 今日用户已完成或已关闭的事项（不要重复再提）===\n{excl_lines}\n"
+        excl_block = f"\n=== 今日用户已确认、已完成或已删除的事项（不要重复再提）===\n{excl_lines}\n"
+
+    fb_part = f"\n{feedback_block}" if feedback_block else ""
 
     return (
         f"你是用户的私人管家 MoMo，今天是 {day}。请从下方用户的多维上下文（近 36 小时录音、提醒事项/日程、昨日日志、项目笔记、飞书/邮件、聊天与画像）中，"
@@ -2018,7 +2251,8 @@ def build_today_todos_prompt(day: str, pack: dict[str, Any], *, dismissed_or_don
         '  "work": [{"title": "...", "detail": "...", "due": "...", "source": "..."}],\n'
         '  "life": [{"title": "...", "detail": "...", "due": "...", "source": "..."}]\n'
         "}\n"
-        f"{excl_block}\n"
+        f"{excl_block}"
+        f"{fb_part}\n"
         "=== 用户近期多维上下文 ===\n"
         + pack_json
     )
@@ -2135,8 +2369,17 @@ def generate_today_todos(
         return store.save_auto_todos(target_day, [], now=now_ts)
 
     existing_all = store.load_todos(target_day, include_dismissed=True)
-    done_or_dismissed = [it["title"] for it in existing_all if it.get("completed")]
-    prompt = build_today_todos_prompt(target_day, pack, dismissed_or_done=done_or_dismissed)
+    done_or_dismissed = [
+        it["title"] for it in existing_all
+        if it.get("completed") or it.get("dismissed") or it.get("status") == "confirmed"
+    ]
+    feedback_block = store.build_todo_feedback_prompt_block(TODO_FEEDBACK_DAYS, now=now_ts)
+    prompt = build_today_todos_prompt(
+        target_day,
+        pack,
+        dismissed_or_done=done_or_dismissed,
+        feedback_block=feedback_block,
+    )
     raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
     parsed = _parse_json_object(raw)
 
@@ -2157,3 +2400,89 @@ def generate_today_todos(
             })
 
     return store.save_auto_todos(target_day, flattened, now=now_ts)
+
+
+def latest_context_activity_ts(
+    data_dir: Path | str,
+    *,
+    chat_db: sqlite3.Connection | None = None,
+) -> float:
+    """Return the latest timestamp of genuine new daytime user activity.
+
+    Inspects substantive recordings (>= 40 chars), connector items (Feishu/Email),
+    updated journal/project vault notes (excluding BRIEFING.md), and substantive
+    user chat messages (>= 12 chars). Deliberately ignores periodic device/health
+    heartbeats so daytime Today refreshes stay calm and signal-driven.
+    """
+    base = Path(data_dir)
+    latest = 0.0
+
+    # 1. ContextStore recordings & connector items
+    ctx_db = base / "context/context.sqlite"
+    if ctx_db.is_file():
+        with contextlib.suppress(Exception):
+            with closing(sqlite3.connect(str(ctx_db), timeout=3.0)) as conn:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "sources" in tables:
+                    row = conn.execute(
+                        "SELECT MAX(updated) FROM sources WHERE deleted=0 AND length(trim(text)) >= 40"
+                    ).fetchone()
+                    if row and row[0]:
+                        latest = max(latest, float(row[0]))
+                if "connector_items" in tables:
+                    row = conn.execute(
+                        "SELECT MAX(CASE WHEN updated_at > occurred_at THEN updated_at ELSE occurred_at END) FROM connector_items"
+                    ).fetchone()
+                    if row and row[0]:
+                        latest = max(latest, float(row[0]))
+
+    # 2. Vault journal & project notes (never BRIEFING.md itself!)
+    vault_dirs = [base / "memories"]
+    with contextlib.suppress(Exception):
+        from momo_memory import memory_home
+
+        alt = memory_home(base) / "memories"
+        if alt not in vault_dirs:
+            vault_dirs.append(alt)
+    for vault in vault_dirs:
+        if not vault.is_dir():
+            continue
+        for subdir in ("journal", "projects"):
+            target = vault / subdir
+            if not target.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                for md_path in target.rglob("*.md"):
+                    if md_path.is_symlink() or not md_path.is_file():
+                        continue
+                    with contextlib.suppress(OSError):
+                        latest = max(latest, float(md_path.stat().st_mtime))
+        break
+
+    # 3. Substantive user chat messages
+    opened_chat: sqlite3.Connection | None = None
+    db = chat_db
+    if db is None:
+        for candidate in (base / "runtime/conversation.sqlite", base / "conversation.sqlite"):
+            if candidate.is_file():
+                with contextlib.suppress(Exception):
+                    opened_chat = sqlite3.connect(str(candidate), timeout=3.0)
+                    db = opened_chat
+                break
+    if db is not None:
+        try:
+            row = db.execute(
+                "SELECT MAX(created_at) FROM messages WHERE role='user' AND length(trim(content)) >= 12"
+            ).fetchone()
+            if row and row[0]:
+                latest = max(latest, float(row[0]))
+        except Exception:
+            pass
+        finally:
+            if opened_chat is not None:
+                opened_chat.close()
+
+    return latest

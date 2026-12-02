@@ -148,7 +148,7 @@ struct InterestReadingSectionView: View {
 
     var body: some View {
         if shouldRender {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: sectionSpacing) {
                 if showsTopDivider {
                     Rectangle()
                         .fill(MoMoPalette.borderSubtle)
@@ -157,14 +157,23 @@ struct InterestReadingSectionView: View {
                 }
 
                 HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("与你关心有关")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .tracking(-0.1)
+                            #if os(iOS)
+                            .font(.system(size: 19, weight: .bold))
+                            .tracking(-0.3)
+                            #else
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .tracking(-0.15)
+                            #endif
                             .foregroundStyle(MoMoPalette.ink)
                         if !store.items.isEmpty {
                             Text("基于你近期真实关注与对话脉络挑选的延伸阅读")
+                                #if os(iOS)
+                                .font(.system(size: 13))
+                                #else
                                 .font(.system(size: 11.5))
+                                #endif
                                 .foregroundStyle(MoMoPalette.muted)
                         }
                     }
@@ -181,14 +190,27 @@ struct InterestReadingSectionView: View {
                                         .scaleEffect(0.85)
                                 } else {
                                     Image(systemName: "arrow.clockwise")
+                                        #if os(iOS)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        #else
                                         .font(.system(size: 10.5, weight: .medium))
+                                        #endif
                                 }
                                 Text(store.isGenerating ? "策展中…" : (store.items.isEmpty ? "发现阅读" : "换一批"))
+                                    #if os(iOS)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    #else
                                     .font(.system(size: 11.5, weight: .medium))
+                                    #endif
                             }
                             .foregroundStyle(MoMoPalette.muted)
+                            #if os(iOS)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            #else
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
+                            #endif
                             .background(MoMoPalette.hoverFill, in: Capsule())
                         }
                         .buttonStyle(.plain)
@@ -204,27 +226,40 @@ struct InterestReadingSectionView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("正在结合你近期的录音、日志与关心线索检索并实读验证…")
+                                #if os(iOS)
+                                .font(.system(size: 14))
+                                #else
                                 .font(.system(size: 12.5))
+                                #endif
                                 .foregroundStyle(MoMoPalette.muted)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 16)
-                        .background(MoMoPalette.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(MoMoPalette.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     } else if showsRefreshWhenEmpty {
                         HStack(spacing: 10) {
                             Image(systemName: "text.book.closed")
+                                #if os(iOS)
+                                .font(.system(size: 15))
+                                #else
                                 .font(.system(size: 13))
+                                #endif
                                 .foregroundStyle(MoMoPalette.muted.opacity(0.7))
                             Text(store.hasLoaded ? "今天暂时没有足够匹配的精选文章，或已被全部收起。" : "点右上角「发现阅读」，MoMo 会结合你近期的真实脉络联网挑选 2–4 篇精选阅读。")
+                                #if os(iOS)
+                                .font(.system(size: 14))
+                                .lineSpacing(3.5)
+                                #else
                                 .font(.system(size: 12.5))
+                                #endif
                                 .foregroundStyle(MoMoPalette.muted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 14)
-                        .background(MoMoPalette.surface.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(MoMoPalette.surface.opacity(0.5), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                 } else {
                     #if os(macOS)
@@ -243,7 +278,7 @@ struct InterestReadingSectionView: View {
                         }
                     }
                     #else
-                    LazyVStack(alignment: .leading, spacing: 24) {
+                    LazyVStack(alignment: .leading, spacing: 30) {
                         ForEach(store.items) { item in
                             InterestReadingCardView(item: item, store: store)
                         }
@@ -254,6 +289,14 @@ struct InterestReadingSectionView: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.items.map(\.id))
             .accessibilityIdentifier("briefing.interestReading.section")
         }
+    }
+
+    private var sectionSpacing: CGFloat {
+        #if os(iOS)
+        return 18
+        #else
+        return 14
+        #endif
     }
 }
 
@@ -296,19 +339,19 @@ struct InterestReadingCardView: View {
                     openCard()
                 } label: {
                     cardVisual
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: coverCornerRadius, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: coverCornerRadius, style: .continuous)
                                 .strokeBorder(
                                     isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08),
                                     lineWidth: 1
                                 )
                         }
                         .shadow(
-                            color: isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.08),
-                            radius: 4,
+                            color: isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.07),
+                            radius: 6,
                             x: 0,
-                            y: 2
+                            y: 3
                         )
                         #if os(macOS)
                         .scaleEffect(isHovered && !reduceMotion ? 1.02 : 1.0)
@@ -327,12 +370,12 @@ struct InterestReadingCardView: View {
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(hasCoverPhoto ? Color.white.opacity(0.95) : MoMoPalette.ink.opacity(0.75))
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(hasCoverPhoto ? Color.white.opacity(0.95) : MoMoPalette.ink.opacity(0.72))
+                        .frame(width: 26, height: 26)
                         .background(
                             Circle()
-                                .fill(hasCoverPhoto ? Color.black.opacity(0.45) : MoMoPalette.paper.opacity(0.85))
+                                .fill(hasCoverPhoto ? Color.black.opacity(0.45) : MoMoPalette.paper.opacity(0.82))
                         )
                         .overlay {
                             Circle()
@@ -344,7 +387,7 @@ struct InterestReadingCardView: View {
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
                         #else
                         .frame(width: 36, height: 36)
-                        .opacity(0.88)
+                        .opacity(0.86)
                         #endif
                         .contentShape(Rectangle())
                 }
@@ -354,46 +397,74 @@ struct InterestReadingCardView: View {
                 .accessibilityLabel("关闭推荐：\(item.title)")
                 .accessibilityIdentifier("briefing.interestReading.dismiss.\(item.id)")
             }
+            #if os(iOS)
+            .padding(.bottom, 14)
+            #else
             .padding(.bottom, 12)
+            #endif
 
             Button {
                 openCard()
             } label: {
                 VStack(alignment: .leading, spacing: 0) {
                     // When showing a cover photo, lead with the editorial `hook`.
-                    // When showing the Serif poster (which already showcases `hook` large), show `title` below so text never repeats.
+                    // When showing the editorial poster (which already showcases `hook` large), show `title` below so text never repeats.
                     Text(hasCoverPhoto ? item.hook : item.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .tracking(-0.12)
+                        #if os(iOS)
+                        .font(.system(size: 17.5, weight: .semibold))
+                        .tracking(-0.25)
+                        .lineSpacing(3.5)
+                        #else
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .tracking(-0.14)
                         .lineSpacing(2.5)
+                        #endif
                         .foregroundStyle(MoMoPalette.ink)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
 
                     if !item.reason.isEmpty {
                         Text(item.reason)
+                            #if os(iOS)
+                            .font(.system(size: 14.5, weight: .regular))
+                            .lineSpacing(4)
+                            .padding(.top, 6)
+                            #else
                             .font(.system(size: 13, weight: .regular))
                             .lineSpacing(3)
+                            .padding(.top, 4)
+                            #endif
                             .foregroundStyle(MoMoPalette.muted)
                             .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 4)
                     }
 
                     HStack(spacing: 6) {
                         if !metadataLine.isEmpty {
                             Text(metadataLine)
+                                #if os(iOS)
+                                .font(.system(size: 12.5, weight: .medium))
+                                #else
                                 .font(.system(size: 12, weight: .regular))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.8))
+                                #endif
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.78))
                                 .lineLimit(1)
                         }
                         if item.opened {
                             Text("· 已读")
+                                #if os(iOS)
+                                .font(.system(size: 12, weight: .regular))
+                                #else
                                 .font(.system(size: 11.5, weight: .regular))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.62))
+                                #endif
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
                         }
                     }
+                    #if os(iOS)
+                    .padding(.top, 8)
+                    #else
                     .padding(.top, 5)
+                    #endif
                 }
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -455,6 +526,14 @@ struct InterestReadingCardView: View {
             .clipped()
     }
 
+    private var coverCornerRadius: CGFloat {
+        #if os(iOS)
+        return 14
+        #else
+        return 10
+        #endif
+    }
+
     private var editorialPoster: some View {
         let theme = EditorialPosterTheme.theme(for: item.topicSlug.isEmpty ? item.id : item.topicSlug, dark: isDark)
         return ZStack(alignment: .leading) {
@@ -465,21 +544,45 @@ struct InterestReadingCardView: View {
             )
 
             RadialGradient(
-                colors: [theme.accent.opacity(isDark ? 0.16 : 0.14), .clear],
+                colors: [theme.accent.opacity(isDark ? 0.18 : 0.15), .clear],
                 center: .bottomTrailing,
                 startRadius: 8,
-                endRadius: 210
+                endRadius: 220
             )
 
-            Text(item.hook)
-                .font(.system(size: 22, weight: .semibold, design: .serif))
-                .lineSpacing(5)
-                .foregroundStyle(theme.ink)
-                .lineLimit(4)
-                .minimumScaleFactor(0.72)
-                .multilineTextAlignment(.leading)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+            VStack(alignment: .leading, spacing: 0) {
+                Capsule()
+                    .fill(theme.accent.opacity(0.75))
+                    .frame(width: 26, height: 2.5)
+                    .padding(.bottom, 12)
+
+                Text(item.hook)
+                    #if os(iOS)
+                    .font(.system(size: 20.5, weight: .bold))
+                    .tracking(-0.3)
+                    .lineSpacing(5.5)
+                    #else
+                    .font(.system(size: 20, weight: .semibold))
+                    .tracking(-0.2)
+                    .lineSpacing(5)
+                    #endif
+                    .foregroundStyle(theme.ink)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.76)
+                    .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 8)
+
+                if !item.source.isEmpty {
+                    Text(item.source.uppercased())
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(theme.accent.opacity(0.9))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 18)
         }
     }
 

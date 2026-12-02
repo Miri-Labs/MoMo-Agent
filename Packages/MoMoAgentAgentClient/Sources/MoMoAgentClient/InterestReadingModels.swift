@@ -158,6 +158,11 @@ public enum TodayTodoCategory: String, Codable, Equatable, Sendable {
     case life
 }
 
+public enum TodayTodoStatus: String, Codable, Equatable, Sendable {
+    case suggested
+    case confirmed
+}
+
 public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let day: String
@@ -166,8 +171,13 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
     public let detail: String
     public let due: String
     public let source: String
+    public var status: TodayTodoStatus
     public var completed: Bool
     public let origin: String
+
+    public var isSuggested: Bool {
+        status == .suggested && !completed
+    }
 
     public init(
         id: String,
@@ -177,6 +187,7 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         detail: String = "",
         due: String = "",
         source: String = "",
+        status: TodayTodoStatus = .confirmed,
         completed: Bool = false,
         origin: String = "auto"
     ) {
@@ -187,6 +198,7 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         self.detail = detail
         self.due = due
         self.source = source
+        self.status = completed ? .confirmed : status
         self.completed = completed
         self.origin = origin
     }
@@ -203,6 +215,14 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
         completed = try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
         origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? "auto"
+        let rawStatus = try c.decodeIfPresent(String.self, forKey: .status)
+        if completed || origin == "manual" {
+            status = .confirmed
+        } else if let rawStatus, let parsed = TodayTodoStatus(rawValue: rawStatus) {
+            status = parsed
+        } else {
+            status = .confirmed
+        }
     }
 }
 
@@ -210,6 +230,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
     public let day: String
     public let briefingMarkdown: String?
     public let briefingGeneratedAt: Double?
+    public let todosUpdatedAt: Double?
+    public let updatedAt: Double?
     public let reading: InterestReadingFeed
     public let todos: [TodayTodoItem]
     public let todosGenerating: Bool
@@ -219,6 +241,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         day: String,
         briefingMarkdown: String?,
         briefingGeneratedAt: Double?,
+        todosUpdatedAt: Double? = nil,
+        updatedAt: Double? = nil,
         reading: InterestReadingFeed,
         todos: [TodayTodoItem] = [],
         todosGenerating: Bool = false,
@@ -227,6 +251,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         self.day = day
         self.briefingMarkdown = briefingMarkdown
         self.briefingGeneratedAt = briefingGeneratedAt
+        self.todosUpdatedAt = todosUpdatedAt
+        self.updatedAt = updatedAt
         self.reading = reading
         self.todos = todos
         self.todosGenerating = todosGenerating
@@ -237,6 +263,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         case day, reading, todos
         case briefingMarkdown = "briefing_markdown"
         case briefingGeneratedAt = "briefing_generated_at"
+        case todosUpdatedAt = "todos_updated_at"
+        case updatedAt = "updated_at"
         case todosGenerating = "todos_generating"
         case availableDays = "available_days"
     }
@@ -246,6 +274,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         day = try c.decodeIfPresent(String.self, forKey: .day) ?? ""
         briefingMarkdown = try c.decodeIfPresent(String.self, forKey: .briefingMarkdown)
         briefingGeneratedAt = try c.decodeIfPresent(Double.self, forKey: .briefingGeneratedAt)
+        todosUpdatedAt = try c.decodeIfPresent(Double.self, forKey: .todosUpdatedAt)
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
         reading = try c.decodeIfPresent(InterestReadingFeed.self, forKey: .reading) ?? .empty
         todos = try c.decodeIfPresent([TodayTodoItem].self, forKey: .todos) ?? []
         todosGenerating = try c.decodeIfPresent(Bool.self, forKey: .todosGenerating) ?? false

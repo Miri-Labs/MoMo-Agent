@@ -640,6 +640,115 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertIn("晚上去取快递", titles)
         self.assertTrue(next(t for t in after if t["title"] == "交接首批 Benchmark 标注包")["completed"])
 
+    async def test_todo_confirm_delegate_learning_and_dynamic_refresh(self):
+        import morning_briefing
+        import rtc_transport
+
+        headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
+        store = ir.InterestReadingStore(self.data_dir)
+        t0 = 1796190000.0
+        store.save_briefing_edition("2026-12-02", "# 晨间简报 · 2026-12-02\n\n## 状态与节律\n精力平稳。\n", now=t0)
+        saved = store.save_auto_todos(
+            "2026-12-02",
+            [
+                {"category": "work", "title": "确认模型评测口径", "detail": "和算法团队对齐", "source": "昨日录音"},
+                {"category": "work", "title": "帮我起草周会同步纪要", "source": "项目笔记"},
+                {"category": "life", "title": "提醒买猫粮", "source": "提醒事项"},
+            ],
+            now=t0 + 60,
+        )
+        self.assertTrue(all(it["status"] == "suggested" for it in saved))
+
+        # Confirm first item via HTTP route
+        t1 = next(it for it in saved if it["title"] == "确认模型评测口径")
+        t2 = next(it for it in saved if it["title"] == "帮我起草周会同步纪要")
+        t3 = next(it for it in saved if it["title"] == "提醒买猫粮")
+
+        resp_confirm = await self.client.post(
+            "/momo/v1/briefing/todos/confirm",
+            headers=headers,
+            json={"day": "2026-12-02", "id": t1["id"]},
+        )
+        self.assertEqual(resp_confirm.status, 200)
+        self.assertEqual((await resp_confirm.json())["item"]["status"], "confirmed")
+
+        # Delegate second item via HTTP route (confirms + logs delegated feedback)
+        resp_delegate = await self.client.post(
+            "/momo/v1/briefing/todos/delegate",
+            headers=headers,
+            json={"day": "2026-12-02", "id": t2["id"]},
+        )
+        self.assertEqual(resp_delegate.status, 200)
+        self.assertEqual((await resp_delegate.json())["item"]["status"], "confirmed")
+
+        # Dismiss third item -> negative learning signal
+        resp_dismiss = await self.client.post(
+            "/momo/v1/briefing/todos/dismiss",
+            headers=headers,
+            json={"day": "2026-12-02", "id": t3["id"]},
+        )
+        self.assertEqual(resp_dismiss.status, 200)
+
+        # Verify 21-day feedback learning block contains confirmed, delegated, and dismissed signals
+        fb_block = store.build_todo_feedback_prompt_block(21, now=t0 + 120)
+        self.assertIn("确认模型评测口径", fb_block)
+        self.assertIn("确认收入", fb_block)
+        self.assertIn("帮我起草周会同步纪要", fb_block)
+        self.assertIn("交给MoMo做", fb_block)
+        self.assertIn("提醒买猫粮", fb_block)
+        self.assertIn("右滑删除", fb_block)
+
+        # Edition payload exposes updated_at & todos_updated_at
+        ed = await (await self.client.get("/momo/v1/briefing/edition?day=2026-12-02", headers=headers)).json()
+        self.assertEqual(ed["todos_updated_at"], t0 + 60)
+        self.assertEqual(ed["updated_at"], t0 + 60)
+
+        # RTC allowlist permits confirm & delegate via POST only
+        self.assertIsNotNone(rtc_transport.permitted_route("POST", "/momo/v1/briefing/todos/confirm"))
+        self.assertIsNotNone(rtc_transport.permitted_route("POST", "/momo/v1/briefing/todos/delegate"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/todos/confirm"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/todos/delegate"))
+
+        # Dynamic daytime activity detection ignores BRIEFING.md itself, detects new journal & user chat
+        briefing_path = self.data_dir / "memories/BRIEFING.md"
+        briefing_path.parent.mkdir(parents=True, exist_ok=True)
+        briefing_path.write_text("# 晨间简报 · 2026-12-02\n\n测试", encoding="utf-8")
+        before_ts = ir.latest_context_activity_ts(self.data_dir, chat_db=self.gateway.store.db)
+
+        journal_file = self.data_dir / "memories/journal/2026-12-02.md"
+        journal_file.parent.mkdir(parents=True, exist_ok=True)
+        journal_file.write_text("# 2026-12-02\n下午刚开完客户对齐会，确定周五发版。", encoding="utf-8")
+        after_journal_ts = ir.latest_context_activity_ts(self.data_dir, chat_db=self.gateway.store.db)
+        self.assertGreater(after_journal_ts, before_ts)
+
+        # Daytime briefing prompt uses live daytime tone instead of清晨
+        prompt = morning_briefing.build_morning_briefing_prompt(
+            "2026-12-02",
+            {"has_rich_context": True, "pack": {"recent_journals": [{"note": "journal/2026-12-02.md", "excerpt": "下午对齐"}]}},
+            daytime_update=True,
+            local_time="15:20",
+        )
+        self.assertIn("2026-12-02 15:20", prompt)
+        self.assertIn("今日脉络与最新进展", prompt)
+
+        # Silent regeneration updates BRIEFING.md + briefing_editions WITHOUT appending duplicate chat bubbles
+        before_msgs = self.gateway.store.db.execute(
+            "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
+        ).fetchone()[0]
+        self.gateway._call_configured_llm_oneshot = lambda _p: "# 晨间简报 · 2026-12-02\n\n## 状态与节律\n下午专注度不错。\n\n## 今日脉络与最新进展\n- **客户对齐会**：已确认周五发版。\n"
+        self.gateway._schedule_interest_reading = lambda *a, **k: None
+        self.gateway._schedule_today_todos = lambda *a, **k: None
+        regen_resp = await self.client.post("/momo/v1/briefing/regenerate", headers=headers, json={"silent": True})
+        self.assertEqual(regen_resp.status, 200)
+        regen_body = await regen_resp.json()
+        self.assertTrue(regen_body["ok"])
+        self.assertTrue(regen_body["silent"])
+        self.assertIsNone(regen_body["message_id"])
+        after_msgs = self.gateway.store.db.execute(
+            "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
+        ).fetchone()[0]
+        self.assertEqual(before_msgs, after_msgs)
+
 
 if __name__ == "__main__":
     unittest.main()
