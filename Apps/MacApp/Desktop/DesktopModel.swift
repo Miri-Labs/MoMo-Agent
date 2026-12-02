@@ -318,6 +318,11 @@ final class DesktopModel {
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
                     self.tailnet.prepareForSystemWake()
+                    if self.status?.tunnel.mode == "relay" {
+                        if let updated = try? await self.controlRequest("tunnel/wake", body: [:]) {
+                            self.updateStatus(updated)
+                        }
+                    }
                     await self.refresh()
                     await self.taskStore?.retryConnection()
                 }

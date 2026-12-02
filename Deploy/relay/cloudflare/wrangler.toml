@@ -1,0 +1,14 @@
+name = "momo-agent-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "RELAY_ROOMS"
+class_name = "RelayRoom"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["RelayRoom"]
+
+# Optional: restrict which Macs can register with this relay.
+# Run `npx wrangler secret put RELAY_REGISTRATION_KEY` to set it securely.

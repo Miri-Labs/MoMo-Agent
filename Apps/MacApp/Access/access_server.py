@@ -325,6 +325,9 @@ class AccessService:
         elif path == '/tunnel/embedded':
             if not isinstance(self.provider, EmbeddedTailscale) or not self.tunnel.enabled: raise ValueError('Embedded access is not enabled')
             self.provider.report(body, self.tunnel.now())
+        elif path == '/tunnel/wake':
+            if self.tunnel.enabled and isinstance(self.provider, RelayTunnel):
+                await self.provider.wake()
         elif path == '/pair/invite':
             url = self.provider.state['endpoint'] if self.provider.state['state'] == 'connected' else None
             if body.get('loopback') is True:
@@ -369,7 +372,7 @@ async def errors(request, handler):
 def control_application(service):
     local = web.Application(middlewares=[errors], client_max_size=49152)
     local.router.add_get('/status', service.control)
-    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
+    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/tunnel/wake', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
         local.router.add_post(path, service.control)
     return local
 
@@ -415,7 +418,7 @@ def public_application(service):
     async def close_log(app):
         sink.close()
 
-    public = web.Application(middlewares=[record_arrival, errors], client_max_size=8_000_000)
+    public = web.Application(middlewares=[record_arrival, errors], client_max_size=8 * 1024 * 1024 + 65536)
     public.router.add_route('*', '/{tail:.*}', service.public)
     public.on_response_prepare.append(record_headers)
     public.on_cleanup.append(close_log)

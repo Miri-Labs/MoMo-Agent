@@ -10,6 +10,10 @@ import Foundation
 /// - Per-stream `hcancel` without tearing down sibling streams
 /// - Active WebSocket ping liveness & generation fencing (`active -> fenced -> closed`)
 public struct RelayTransport: AgentTransport, Sendable {
+    public static let maxRequestBodyBytes = 8 * 1024 * 1024
+    static let singleFrameBodyLimit = 256 * 1024
+    static let requestChunkSize = 48 * 1024
+
     public var requiresExclusiveRouting: Bool { true }
     private let endpoint: URL
     private let code: String
@@ -57,7 +61,35 @@ public struct RelayTransport: AgentTransport, Sendable {
         guard let url = request.url, url.scheme == endpoint.scheme, url.host == endpoint.host,
               url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,
               request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
-        guard (request.httpBody?.count ?? 0) <= 512 * 1024 else { throw RelayError.requestTooLarge }
+        guard (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes else { throw RelayError.requestTooLarge }
+    }
+
+    static func buildRequestFrames(for request: URLRequest, id: String) -> [RelayFrame] {
+        let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+        let path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
+        let method = request.httpMethod ?? "GET"
+        let headers = request.allHTTPHeaderFields ?? [:]
+        guard let body = request.httpBody, body.count > singleFrameBodyLimit else {
+            return [RelayFrame(
+                t: "hreq",
+                id: id,
+                method: method,
+                path: path,
+                headers: headers,
+                b: request.httpBody?.base64EncodedString()
+            )]
+        }
+        var frames: [RelayFrame] = []
+        frames.reserveCapacity(2 + (body.count + requestChunkSize - 1) / requestChunkSize)
+        frames.append(RelayFrame(t: "hreq_start", id: id, method: method, path: path, headers: headers))
+        var offset = body.startIndex
+        while offset < body.endIndex {
+            let end = body.index(offset, offsetBy: requestChunkSize, limitedBy: body.endIndex) ?? body.endIndex
+            frames.append(RelayFrame(t: "hreq_chunk", id: id, b: body[offset..<end].base64EncodedString()))
+            offset = end
+        }
+        frames.append(RelayFrame(t: "hreq_end", id: id))
+        return frames
     }
 }
 
@@ -338,16 +370,7 @@ private actor RelaySessionPool {
         conn.idleTimer = nil
 
         let id = UUID().uuidString
-        let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-        let path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
-        let frame = RelayFrame(
-            t: "hreq",
-            id: id,
-            method: request.httpMethod ?? "GET",
-            path: path,
-            headers: request.allHTTPHeaderFields ?? [:],
-            b: request.httpBody?.base64EncodedString()
-        )
+        let frames = RelayTransport.buildRequestFrames(for: request, id: id)
         let headerTimeout = min(max(request.timeoutInterval, 15), 120)
         let generation = conn.generation
 
@@ -364,7 +387,10 @@ private actor RelaySessionPool {
                 Task { [weak self] in
                     guard let self else { return }
                     do {
-                        try await self.sendSealed(frame, on: conn)
+                        for frame in frames {
+                            guard await self.isRequestStillPending(id: id, on: conn) else { return }
+                            try await self.sendSealed(frame, on: conn)
+                        }
                     } catch {
                         await self.fenceIfCurrent(generation: generation, error: error)
                     }
@@ -375,6 +401,10 @@ private actor RelaySessionPool {
                 await self?.cancelRequest(id: id, generation: generation)
             }
         }
+    }
+
+    private func isRequestStillPending(id: String, on conn: ActiveSession) -> Bool {
+        !conn.fenced && conn.pending[id] != nil
     }
 
     private func readLoop(conn: ActiveSession, generation: UUID) async {
@@ -652,11 +682,9 @@ private actor DedicatedRelayExchange {
             guard case .string(let hello) = try await receive(timeout: handshakeTimeout), hello.utf8.count <= 2048 else { throw RelayError.authentication }
             let confirmation = try cipher.accept(JSONDecoder().decode(RelayFrame.self, from: Data(hello.utf8)))
             try await socket.send(.string(String(decoding: JSONEncoder().encode(confirmation), as: UTF8.self)))
-            let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-            let path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
-            let frame = RelayFrame(t: "hreq", id: id, method: request.httpMethod ?? "GET", path: path,
-                                   headers: request.allHTTPHeaderFields ?? [:], b: request.httpBody?.base64EncodedString())
-            try await socket.send(.data(cipher.seal(frame)))
+            for frame in RelayTransport.buildRequestFrames(for: request, id: id) {
+                try await socket.send(.data(cipher.seal(frame)))
+            }
             let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 15), 120)
             guard case .data(let data) = try await receive(timeout: resolvedHeaderTimeout) else { throw RelayError.protocolFailure }
             let head = try cipher.open(data)
