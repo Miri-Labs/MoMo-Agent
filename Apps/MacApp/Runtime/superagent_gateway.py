@@ -517,6 +517,8 @@ class SuperAgentGateway:
         self._interest_reading_task: asyncio.Task | None = None
         self._interest_reading_stop: threading.Event | None = None
         self._interest_reading_last_attempt: dict[str, float] = {}
+        self._today_todos_task: asyncio.Task | None = None
+        self._today_todos_last_attempt: dict[str, float] = {}
         self._stopping = False
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
@@ -535,6 +537,10 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
         app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
         app.router.add_get("/momo/v1/briefing/edition", self.handle_get_briefing_edition)
+        app.router.add_post("/momo/v1/briefing/todos/toggle", self.handle_toggle_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/add", self.handle_add_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/dismiss", self.handle_dismiss_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/refresh", self.handle_refresh_today_todos)
         app.router.add_get("/momo/v1/briefing/reading", self.handle_get_interest_reading)
         app.router.add_post("/momo/v1/briefing/reading/refresh", self.handle_refresh_interest_reading)
         app.router.add_post("/momo/v1/briefing/reading/feedback", self.handle_interest_reading_feedback)
@@ -604,6 +610,10 @@ class SuperAgentGateway:
             self._interest_reading_task.cancel()
             with suppress(Exception):
                 await self._interest_reading_task
+        if self._today_todos_task is not None and not self._today_todos_task.done():
+            self._today_todos_task.cancel()
+            with suppress(Exception):
+                await self._today_todos_task
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -1620,9 +1630,11 @@ class SuperAgentGateway:
         ).fetchone():
             return None
 
-        # Kick off 'Related to your interests' discovery in parallel (decoupled so it never blocks BRIEFING.md).
+        # Kick off 'Related to your interests' discovery and Work/Life Todos in parallel (never blocks BRIEFING.md).
         with suppress(Exception):
             self._schedule_interest_reading(day, force=force)
+        with suppress(Exception):
+            self._schedule_today_todos(day, force=force)
 
         note = self.data / "memories/BRIEFING.md"
         if not note.is_file():
@@ -1695,24 +1707,57 @@ class SuperAgentGateway:
     def _is_interest_reading_running(self) -> bool:
         return self._interest_reading_task is not None and not self._interest_reading_task.done()
 
+    def _is_today_todos_running(self) -> bool:
+        return self._today_todos_task is not None and not self._today_todos_task.done()
+
     def _maybe_ensure_today_interest_reading(self) -> None:
-        if self._stopping or self._is_interest_reading_running():
+        if self._stopping:
             return
         now_dt = datetime.now()
         if now_dt.hour < read_day_start_hour(self.data):
             return
         day = now_dt.date().isoformat()
-        last_try = self._interest_reading_last_attempt.get(day, 0.0)
-        if time.time() - last_try < 1800.0:
-            return
+        now_ts = time.time()
         try:
             import interest_reading
 
             store = interest_reading.InterestReadingStore(self.data)
-            if not store.has_edition_for_day(day):
-                self._schedule_interest_reading(day, force=False)
+            if not self._is_interest_reading_running() and (now_ts - self._interest_reading_last_attempt.get(day, 0.0) >= 1800.0):
+                if not store.has_edition_for_day(day):
+                    self._schedule_interest_reading(day, force=False)
+            if not self._is_today_todos_running() and (now_ts - self._today_todos_last_attempt.get(day, 0.0) >= 1800.0):
+                if not store.has_todos_for_day(day):
+                    self._schedule_today_todos(day, force=False)
         except Exception:
-            log.debug("Skipping background interest reading check", exc_info=True)
+            log.debug("Skipping background interest reading / todos check", exc_info=True)
+
+    def _schedule_today_todos(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+        if self._stopping:
+            return None
+        if self._is_today_todos_running():
+            return self._today_todos_task
+        import interest_reading
+
+        if not force and interest_reading.InterestReadingStore(self.data).has_todos_for_day(day):
+            return None
+
+        self._today_todos_last_attempt[day] = time.time()
+
+        async def _runner() -> list | None:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day),
+                    timeout=90,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Today todos extraction failed for %s: %s", day, exc)
+                return None
+
+        task = asyncio.create_task(_runner(), name=f"today-todos:{day}")
+        self._today_todos_task = task
+        return task
 
     def _schedule_interest_reading(self, day: str, *, force: bool = False) -> asyncio.Task | None:
         if self._stopping:
@@ -1793,8 +1838,108 @@ class SuperAgentGateway:
             store.load_today_edition,
             query_day,
             generating=self._is_interest_reading_running(),
+            todos_generating=self._is_today_todos_running(),
         )
         return web.json_response(payload)
+
+    async def handle_toggle_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        completed = bool(payload.get("completed", True))
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.toggle_todo, day, item_id, completed)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
+
+    async def handle_add_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        category = str(payload.get("category") or "").strip().lower()
+        title = str(payload.get("title") or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or category not in interest_reading.VALID_TODO_CATEGORIES or not title:
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid todo payload"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        created = await asyncio.to_thread(
+            store.add_manual_todo,
+            day,
+            category,
+            title,
+            detail=str(payload.get("detail") or ""),
+            due=str(payload.get("due") or ""),
+        )
+        return web.json_response({"ok": True, "item": created})
+
+    async def handle_dismiss_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        ok = await asyncio.to_thread(store.dismiss_todo, day, item_id)
+        return web.json_response({"ok": ok})
+
+    async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        body: dict = {}
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        body = loaded
+                except json.JSONDecodeError:
+                    return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        day = str(body.get("day") or datetime.now().date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        wait_sync = bool(body.get("wait", False))
+        task = self._schedule_today_todos(day, force=True)
+        if wait_sync and task is not None:
+            await task
+        store = interest_reading.InterestReadingStore(self.data)
+        todos = await asyncio.to_thread(store.load_todos, day)
+        return web.json_response({
+            "ok": True,
+            "day": day,
+            "todos": todos,
+            "todos_generating": self._is_today_todos_running(),
+        })
 
     async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
