@@ -506,15 +506,15 @@ struct MorningBriefingEntryPill: View {
 
     private var labelText: String {
         if readingCount > 0 {
-            return "晨间简报 · 与你关心有关 \(readingCount) 篇"
+            return "今日 · 与你关心有关 \(readingCount) 篇"
         }
         if isGeneratingReading {
-            return "晨间简报 · 正在精选今日阅读…"
+            return "今日 · 正在精选延伸阅读…"
         }
         if let headline, !headline.isEmpty {
             return headline
         }
-        return "查看今日晨间简报"
+        return "查看今日刊"
     }
 
     var body: some View {

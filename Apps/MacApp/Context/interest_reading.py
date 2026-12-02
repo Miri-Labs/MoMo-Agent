@@ -323,6 +323,11 @@ class InterestReadingStore:
             with closing(self._connect()) as conn:
                 conn.executescript(
                     """
+                    CREATE TABLE IF NOT EXISTS briefing_editions (
+                        day TEXT PRIMARY KEY,
+                        markdown TEXT NOT NULL DEFAULT '',
+                        generated_at REAL NOT NULL
+                    );
                     CREATE TABLE IF NOT EXISTS reading_editions (
                         day TEXT PRIMARY KEY,
                         status TEXT NOT NULL DEFAULT 'ready',
@@ -375,6 +380,167 @@ class InterestReadingStore:
                 (day,),
             ).fetchone()
             return row is not None and row["status"] in ("ready", "empty")
+
+    def save_briefing_edition(self, day: str, markdown: str, *, now: float | None = None) -> None:
+        clean_day = str(day or "").strip()
+        text = (markdown or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean_day) or not text:
+            return
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """INSERT INTO briefing_editions(day, markdown, generated_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(day) DO UPDATE SET
+                     markdown=excluded.markdown,
+                     generated_at=excluded.generated_at""",
+                (clean_day, text, ts),
+            )
+            conn.commit()
+
+    def _collect_briefing_archive(self) -> dict[str, tuple[str, float]]:
+        """Merge archived briefing_editions, current BRIEFING.md, and historical dream-briefing chat bubbles."""
+        by_day: dict[str, tuple[str, float]] = {}
+
+        # 1. Historical dream-briefing assistant messages in runtime/conversation.sqlite (lowest priority)
+        for conv_path in (self.data_dir / "runtime/conversation.sqlite", self.data_dir / "conversation.sqlite"):
+            if not conv_path.is_file():
+                continue
+            try:
+                with closing(sqlite3.connect(str(conv_path), timeout=3.0)) as cdb:
+                    rows = cdb.execute(
+                        """SELECT source_key, content, created_at FROM messages
+                           WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'
+                           ORDER BY created_at ASC"""
+                    ).fetchall()
+                for skey, content, created_at in rows:
+                    text = str(content or "").strip()
+                    if not text:
+                        continue
+                    m = re.search(r"(\d{4}-\d{2}-\d{2})", str(skey or "")) or re.search(
+                        r"(\d{4}-\d{2}-\d{2})", text.splitlines()[0]
+                    )
+                    if not m:
+                        continue
+                    day_key = m.group(1)
+                    ts = float(created_at or 0.0)
+                    prev = by_day.get(day_key)
+                    if prev is None or ts >= prev[1]:
+                        by_day[day_key] = (text, ts)
+            except Exception:
+                pass
+            break
+
+        # 2. Current BRIEFING.md file (overwrites chat-formatted version for its day since it retains ## 卡片 blocks)
+        note_candidates = [self.data_dir / "memories/BRIEFING.md"]
+        with contextlib.suppress(Exception):
+            from momo_memory import memory_home
+
+            alt = memory_home(self.data_dir) / "memories/BRIEFING.md"
+            if alt not in note_candidates:
+                note_candidates.append(alt)
+        for note in note_candidates:
+            if not note.is_file():
+                continue
+            try:
+                text = note.read_text(encoding="utf-8").strip()
+                if not text:
+                    continue
+                first_line = text.splitlines()[0]
+                m = re.search(r"(\d{4}-\d{2}-\d{2})", first_line)
+                if m:
+                    by_day[m.group(1)] = (text, float(note.stat().st_mtime))
+                    break
+            except OSError:
+                continue
+
+        # 3. Canonical briefing_editions table (highest priority when fresher or equal)
+        with closing(self._connect()) as conn:
+            for r in conn.execute("SELECT day, markdown, generated_at FROM briefing_editions").fetchall():
+                d = str(r["day"])
+                md = str(r["markdown"] or "").strip()
+                ts = float(r["generated_at"] or 0.0)
+                if md:
+                    prev = by_day.get(d)
+                    if prev is None or ts >= prev[1]:
+                        by_day[d] = (md, ts)
+
+        return by_day
+
+    @staticmethod
+    def _briefing_preview(markdown: str) -> str:
+        for raw in (markdown or "").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("```"):
+                continue
+            cleaned = re.sub(r"^[-*•]\s*", "", line)
+            cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
+            cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned).strip()
+            if cleaned:
+                return cleaned[:90]
+        return ""
+
+    def list_today_editions(self, *, limit: int = 30, now: float | None = None) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
+        briefings = self._collect_briefing_archive()
+
+        reading_days: dict[str, tuple[int, float]] = {}
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT day, generated_at FROM reading_editions WHERE status IN ('ready', 'empty') ORDER BY day DESC LIMIT ?",
+                (max(1, min(int(limit), 90)),),
+            ).fetchall()
+        for r in rows:
+            d = str(r["day"])
+            loaded = self.load_edition(day=d, fallback_recent_days=0, now=ts)
+            reading_days[d] = (len(loaded.get("items") or []), float(r["generated_at"] or 0.0))
+
+        all_days = sorted(set(briefings.keys()) | set(reading_days.keys()), reverse=True)[: max(1, min(int(limit), 90))]
+        out: list[dict[str, Any]] = []
+        for d in all_days:
+            b = briefings.get(d)
+            rc = reading_days.get(d)
+            reading_count = rc[0] if rc else 0
+            if b is None and reading_count == 0:
+                continue
+            gen_at = max(b[1] if b else 0.0, rc[1] if rc else 0.0)
+            out.append({
+                "day": d,
+                "has_briefing": b is not None,
+                "reading_count": reading_count,
+                "preview": self._briefing_preview(b[0]) if b else "",
+                "generated_at": gen_at if gen_at > 0 else None,
+            })
+        return out
+
+    def load_today_edition(
+        self,
+        day: str | None = None,
+        *,
+        generating: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        briefings = self._collect_briefing_archive()
+        editions = self.list_today_editions(limit=30, now=ts)
+        available_days = [e["day"] for e in editions]
+
+        today_str = _dt.datetime.fromtimestamp(ts).date().isoformat()
+        target_day = day if day else (available_days[0] if available_days else today_str)
+        briefing_entry = briefings.get(target_day)
+        reading = self.load_edition(day=target_day, fallback_recent_days=0, now=ts)
+        is_today = target_day == today_str
+        if generating and is_today and reading.get("status") == "idle":
+            reading["status"] = "generating"
+        reading["generating"] = bool(generating and is_today)
+
+        return {
+            "day": target_day,
+            "briefing_markdown": briefing_entry[0] if briefing_entry else None,
+            "briefing_generated_at": briefing_entry[1] if briefing_entry and briefing_entry[1] > 0 else None,
+            "reading": reading,
+            "available_days": available_days if available_days else ([target_day] if (briefing_entry or reading["items"]) else []),
+        }
 
     def save_edition(
         self,

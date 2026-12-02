@@ -1163,7 +1163,8 @@ struct MemoryVaultTree: Equatable, Sendable {
     }
 
     nonisolated static func build(from memories: [ContextMemory]) -> MemoryVaultTree {
-        let active = memories.filter { $0.status != "forgotten" }
+        // Morning Briefing lives in its own dedicated "今日" tab instead of cluttering the Memory vault.
+        let active = memories.filter { $0.status != "forgotten" && $0.kind != "briefing" }
         guard !active.isEmpty else { return .empty }
 
         var rootItemsRaw: [ContextMemory] = []
@@ -2571,7 +2572,6 @@ enum DreamMemoryCategory: String, CaseIterable, Identifiable {
         }
         let specs: [(id: String, title: String, subtitle: String?, filter: (ContextMemory) -> Bool)] = [
             ("project", "在研项目", "项目与关联专题、人物", { $0.kind == "project" }),
-            ("briefing", "晨间简报", "今日焦点与未闭环事项", { $0.kind == "briefing" }),
             ("topic", "专题活页", "专项方法论与决策脉络", { $0.kind == "topic" }),
             ("person", "人物档案", "协作伙伴与说话人档案", { $0.kind == "person" }),
             ("journal", "每日日志", "按日归档的时空记录", { $0.kind == "journal" }),
@@ -3174,6 +3174,34 @@ struct DreamBriefingDocument: Equatable, Sendable {
             rawMarkdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(markdown),
             cards: Array(cards.prefix(2))
         )
+    }
+
+    /// Strips `# 晨间简报` H1 and `## 卡片：` action sections so the Today magazine view
+    /// renders crisp narrative prose above interactive action cards without duplicating them.
+    static func narrativeMarkdownWithoutCards(from markdown: String) -> String {
+        let lines = markdown.components(separatedBy: .newlines)
+        var kept: [String] = []
+        var skippingCard = false
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if idx == 0 && trimmed.hasPrefix("# ") && lines.count > 1 {
+                continue
+            }
+            if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
+                let heading = trimmed.replacingOccurrences(of: #"^#{2,3}\s*"#, with: "", options: .regularExpression)
+                if heading.hasPrefix("卡片：") || heading.hasPrefix("卡片:")
+                    || heading.hasPrefix("建议：") || heading.hasPrefix("建议:") {
+                    skippingCard = true
+                    continue
+                }
+                skippingCard = false
+            }
+            if !skippingCard {
+                kept.append(rawLine)
+            }
+        }
+        let joined = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return MemoryCardDigest.cleanNotebookMarkdownForDetail(joined.isEmpty ? markdown : joined)
     }
 
     private final class CachedBriefingBox: NSObject {

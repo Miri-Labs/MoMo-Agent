@@ -68,4 +68,37 @@ public extension AgentClient {
             bypassDataChannel: false
         )
     }
+
+    func todayEditions(limit: Int = 30) async throws -> [TodayEditionSummary] {
+        struct Envelope: Decodable { let editions: [TodayEditionSummary] }
+        let clamped = max(1, min(limit, 90))
+        let data = try await request(
+            path: ["momo", "v1", "briefing", "editions"],
+            query: [URLQueryItem(name: "limit", value: String(clamped))],
+            timeout: 20
+        )
+        return try JSONDecoder().decode(Envelope.self, from: data).editions
+    }
+
+    func todayEdition(day: String? = nil) async throws -> TodayEdition {
+        var query: [URLQueryItem] = []
+        if let day, !day.isEmpty {
+            query.append(URLQueryItem(name: "day", value: day))
+        }
+        let data = try await request(
+            path: ["momo", "v1", "briefing", "edition"],
+            query: query,
+            timeout: 20
+        )
+        return try JSONDecoder().decode(TodayEdition.self, from: data)
+    }
+
+    func regenerateBriefing() async throws {
+        _ = try await request(
+            path: ["momo", "v1", "briefing", "regenerate"],
+            method: "POST",
+            body: Data("{}".utf8),
+            timeout: 120
+        )
+    }
 }

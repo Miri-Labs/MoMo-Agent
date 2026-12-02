@@ -8,6 +8,7 @@ struct PhoneRemoteView: View {
     var watchStatus: WatchStatusObservation?
     var requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
+    var openToday: () -> Void = {}
     var openMemory: (String?) -> Void = { _ in }
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
@@ -27,7 +28,7 @@ struct PhoneRemoteView: View {
         Group {
             if let store = agent.store {
                 RemoteConversationView(store: store, agent: agent, watchStatus: watchStatus,
-                    requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, reconnect: { reconnecting = true },
+                    requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
                     openDesktop: { showingDesktop = true }, openNotebook: openMemory,
                     dictate: dictate, stopPlayback: stopPlayback,
                     chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected)
@@ -148,6 +149,7 @@ private struct RemoteConversationView: View {
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
+    let openToday: () -> Void
     let reconnect: () -> Void
     let openDesktop: () -> Void
     let openNotebook: (String?) -> Void
@@ -162,7 +164,6 @@ private struct RemoteConversationView: View {
     @State private var viewport = CGRect.zero
     @State private var previewAttachment: AgentAttachment?
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
-    @State private var showingBriefingDetail = false
     @State private var previewingMemoryNote: ContextMemory?
 
     private var briefingDocument: DreamBriefingDocument? {
@@ -196,7 +197,7 @@ private struct RemoteConversationView: View {
                                 headline: briefingDocument?.headline,
                                 readingCount: agent.interestReading.items.count,
                                 isGeneratingReading: agent.interestReading.isGenerating,
-                                onOpen: { showingBriefingDetail = true }
+                                onOpen: openToday
                             )
                             .padding(.horizontal, 16)
                         }
@@ -215,7 +216,7 @@ private struct RemoteConversationView: View {
                                         sendFailure = error.localizedDescription
                                     }
                                 },
-                                onOpenBriefing: { showingBriefingDetail = true },
+                                onOpenBriefing: openToday,
                                 onOpenNotebook: { openNotebook(nil) }
                             )
                         }
@@ -264,39 +265,6 @@ private struct RemoteConversationView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showingBriefingDetail) {
-            if briefingDocument != nil || !agent.interestReading.items.isEmpty {
-                NavigationStack {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            if let doc = briefingDocument {
-                                MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "assistant.dreamBriefingMarkdown", handwriting: true)
-                                    .memoryNotebookPage(borderless: true)
-                            }
-                            InterestReadingSectionView(
-                                store: agent.interestReading,
-                                showsRefreshWhenEmpty: true,
-                                showsTopDivider: briefingDocument != nil
-                            )
-                        }
-                        .padding(20)
-                    }
-                    .phonePageSurface()
-                    .navigationTitle(briefingDocument?.headline ?? "晨间简报")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") { showingBriefingDetail = false }
-                        }
-                    }
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .task {
-                    await agent.interestReading.refresh(minimumInterval: 20)
-                }
-            }
-        }
         .environment(\.openURL, OpenURLAction { url in
             guard DreamMemoryLinkResolver.isMemoryURL(url) else {
                 parentOpenURL(url)
@@ -333,7 +301,7 @@ private struct RemoteConversationView: View {
 
     private func transcript(_ snapshot: ChatRenderSnapshot, headerInset: CGFloat) -> some View {
         ChatRendererView(snapshot: snapshot,
-            scrollToBottomRequest: composeRevision, isChatVisible: chatIsVisible && previewAttachment == nil && !showingBriefingDetail && previewingMemoryNote == nil,
+            scrollToBottomRequest: composeRevision, isChatVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
             isChatSelected: chatIsSelected, headerInset: headerInset,
             onReadingPosition: agent.rememberReadingPosition,
             onAttachment: { id in previewAttachment = store.attachment(id: id) },

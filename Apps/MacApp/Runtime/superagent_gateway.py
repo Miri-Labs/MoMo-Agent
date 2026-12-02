@@ -533,6 +533,8 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/proactive", self.handle_post_proactive)
         app.router.add_post("/momo/v1/proactive/ingest", self.handle_proactive_ingest)
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
+        app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
+        app.router.add_get("/momo/v1/briefing/edition", self.handle_get_briefing_edition)
         app.router.add_get("/momo/v1/briefing/reading", self.handle_get_interest_reading)
         app.router.add_post("/momo/v1/briefing/reading/refresh", self.handle_refresh_interest_reading)
         app.router.add_post("/momo/v1/briefing/reading/feedback", self.handle_interest_reading_feedback)
@@ -1662,6 +1664,9 @@ class SuperAgentGateway:
 
         if force or due_day() == day:
             now_ts = time.time()
+            with suppress(Exception):
+                import interest_reading
+                interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)
             message_id = self.store.append_assistant(key, chat_body, now_ts)
@@ -1761,6 +1766,35 @@ class SuperAgentGateway:
             edition["status"] = "generating"
         edition["generating"] = generating
         return web.json_response(edition)
+
+    async def handle_list_briefing_editions(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        raw_limit = request.query.get("limit", "30").strip()
+        if not raw_limit.isdigit():
+            return web.json_response({"error": {"code": "invalid_limit", "message": "Invalid limit"}}, status=400)
+        limit = max(1, min(int(raw_limit), 90))
+        store = interest_reading.InterestReadingStore(self.data)
+        editions = await asyncio.to_thread(store.list_today_editions, limit=limit)
+        return web.json_response({"editions": editions})
+
+    async def handle_get_briefing_edition(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        query_day = request.query.get("day", "").strip() or None
+        if query_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query_day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        payload = await asyncio.to_thread(
+            store.load_today_edition,
+            query_day,
+            generating=self._is_interest_reading_running(),
+        )
+        return web.json_response(payload)
 
     async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):

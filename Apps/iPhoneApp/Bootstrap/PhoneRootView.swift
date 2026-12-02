@@ -1,7 +1,7 @@
 import SwiftUI
 import MoMoArchive
 
-private enum PhoneTab: Hashable { case chat, transcripts, memory }
+private enum PhoneTab: Hashable { case chat, transcripts, today, memory }
 
 struct PhoneRootView: View {
     let runtime: PhoneRuntime
@@ -46,6 +46,7 @@ struct PhoneRootView: View {
             if let initial = ProcessInfo.processInfo.environment["MOMO_UI_TEST_INITIAL_TAB"] {
                 switch initial {
                 case "transcripts", "timeline": selectedTab = .transcripts
+                case "today", "briefing": selectedTab = .today
                 case "memory", "memories": selectedTab = .memory
                 default: selectedTab = .chat
                 }
@@ -64,6 +65,7 @@ struct PhoneRootView: View {
                     PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
                         watchStatus: runtime.library.watchStatus, requestWatchStatus: runtime.requestWatchStatus,
                         openLibrary: { selectedTab = .transcripts },
+                        openToday: { selectedTab = .today },
                         openMemory: { id in notebookTarget = id; selectedTab = .memory },
                         dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
                             guard let agent else { throw ChatVoiceFailure.unavailable }
@@ -89,10 +91,61 @@ struct PhoneRootView: View {
                         resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) })
                 }
             }
+            Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
+                NavigationStack {
+                    if runtime.remoteAgent.connection != nil {
+                        let memories = runtime.remoteAgent.context?.memories ?? []
+                        TodayMagazineView(
+                            store: runtime.remoteAgent.interestReading,
+                            fallbackBriefing: DreamBriefingDocument.resolve(from: memories),
+                            canDispatchAction: runtime.remoteAgent.store != nil,
+                            onSelectActionCard: { card in
+                                selectedTab = .chat
+                                if let store = runtime.remoteAgent.store {
+                                    try? store.enqueueIndependentMessage(card.prompt)
+                                    Task { await store.refresh(userInitiated: true) }
+                                }
+                            },
+                            onOpenMemoryURL: { url in
+                                if let matched = DreamMemoryLinkResolver.resolve(url: url, in: memories) {
+                                    notebookTarget = matched.id
+                                    selectedTab = .memory
+                                } else {
+                                    Task {
+                                        await runtime.remoteAgent.context?.refreshMemories()
+                                        if let matched = DreamMemoryLinkResolver.resolve(url: url, in: runtime.remoteAgent.context?.memories ?? []) {
+                                            notebookTarget = matched.id
+                                        }
+                                        selectedTab = .memory
+                                    }
+                                }
+                            },
+                            onRefreshRequested: {
+                                await runtime.remoteAgent.context?.refreshMemories()
+                            }
+                        )
+                    } else {
+                        ContentUnavailableView {
+                            Label("尚未连接 Mac", systemImage: "sun.horizon")
+                        } description: {
+                            Text("配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。")
+                        } actions: {
+                            Button("连接 Mac") {
+                                runtime.remoteAgent.advanceSetup(.connect)
+                            }
+                            .buttonStyle(ClientPrimaryButton())
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .phonePageSurface()
+                        .navigationTitle("今日")
+                        .navigationBarTitleDisplayMode(.inline)
+                    }
+                }
+            }
             Tab(String(localized: "记忆"), systemImage: "brain", value: .memory) {
                 NavigationStack {
                     if let sync = runtime.remoteAgent.context {
-                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, interestReading: runtime.remoteAgent.interestReading, notebookTarget: $notebookTarget) { card in
+                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, notebookTarget: $notebookTarget) { card in
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)

@@ -21,6 +21,10 @@ struct DesktopRoot: View {
     @Environment(\.openWindow) private var openWindow
 
     private func openNote(_ note: ContextMemory) {
+        if note.kind == "briefing" {
+            model.selection = "today"
+            return
+        }
         if model.selection == "chat" {
             chatNoteID = note.id
             chatDetailOpen = true
@@ -57,7 +61,7 @@ struct DesktopRoot: View {
                 DesktopSidebarRail(
                     selection: model.selection,
                     busy: model.taskStore?.hasActiveTask == true,
-                    memoryCount: model.vaultSnapshot.activeMemories.count,
+                    memoryCount: model.vaultSnapshot.flatVisibleItems.count,
                     sidebarVisible: sidebarVisible,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
@@ -105,6 +109,39 @@ struct DesktopRoot: View {
 
                     Group {
                         switch model.selection {
+                        case "today":
+                            TodayMagazineView(
+                                store: model.interestReading,
+                                fallbackBriefing: model.vaultSnapshot.briefingDocument,
+                                canDispatchAction: model.taskStore != nil,
+                                onSelectActionCard: { card in
+                                    guard let store = model.taskStore else { return }
+                                    do {
+                                        try store.enqueueIndependentMessage(card.prompt)
+                                        model.selection = "chat"
+                                        Task { await store.refresh(userInitiated: true) }
+                                    } catch {
+                                        model.failure = error.localizedDescription
+                                    }
+                                },
+                                onOpenMemoryURL: { url in
+                                    if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
+                                        openNote(matched)
+                                    } else {
+                                        Task {
+                                            await model.loadContext()
+                                            if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
+                                                openNote(matched)
+                                            } else {
+                                                model.selection = "memory"
+                                            }
+                                        }
+                                    }
+                                },
+                                onRefreshRequested: {
+                                    await model.loadContext(silent: true)
+                                }
+                            )
                         case "memory":
                             DesktopMemory(
                                 model: model,
@@ -268,9 +305,11 @@ private struct DesktopTopChromeBar: View {
                         DesktopActiveTasksBadgeButton(store: store, showingActiveTasks: $chatDetailOpen)
                     }
 
-                    DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
-                        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                            activeDetailOpen.toggle()
+                    if model.selection != "today" {
+                        DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
+                            withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                                activeDetailOpen.toggle()
+                            }
                         }
                     }
                 }
@@ -408,26 +447,37 @@ private struct DesktopSidebarRail: View {
                         onSelect("chat")
                     }
                     DesktopSidebarNavButton(
-                        title: "记忆",
-                        icon: "book.closed",
-                        isSelected: selection == "memory",
-                        badgeText: memoryCount > 0 ? "\(memoryCount)" : nil,
-                        isWorking: false,
-                        keycap: commandHeld ? "⌘2" : nil,
-                        accessibilityID: "desktop.destination.memory"
-                    ) {
-                        onSelect("memory")
-                    }
-                    DesktopSidebarNavButton(
                         title: "转录",
                         icon: "waveform",
                         isSelected: selection == "sources",
                         badgeText: nil,
                         isWorking: false,
-                        keycap: commandHeld ? "⌘3" : nil,
+                        keycap: commandHeld ? "⌘2" : nil,
                         accessibilityID: "desktop.destination.sources"
                     ) {
                         onSelect("sources")
+                    }
+                    DesktopSidebarNavButton(
+                        title: "今日",
+                        icon: "sun.horizon",
+                        isSelected: selection == "today",
+                        badgeText: nil,
+                        isWorking: false,
+                        keycap: commandHeld ? "⌘3" : nil,
+                        accessibilityID: "desktop.destination.today"
+                    ) {
+                        onSelect("today")
+                    }
+                    DesktopSidebarNavButton(
+                        title: "记忆",
+                        icon: "book.closed",
+                        isSelected: selection == "memory",
+                        badgeText: memoryCount > 0 ? "\(memoryCount)" : nil,
+                        isWorking: false,
+                        keycap: commandHeld ? "⌘4" : nil,
+                        accessibilityID: "desktop.destination.memory"
+                    ) {
+                        onSelect("memory")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -456,11 +506,14 @@ private struct DesktopSidebarRail: View {
                     DesktopSidebarIconButton(title: "首页", helpText: "首页（⌘1）", icon: "house", isSelected: selection == "chat", accessibilityID: "desktop.destination.chat") {
                         onSelect("chat")
                     }
-                    DesktopSidebarIconButton(title: "记忆", helpText: "记忆（⌘2）", icon: "book.closed", isSelected: selection == "memory", accessibilityID: "desktop.destination.memory") {
-                        onSelect("memory")
-                    }
-                    DesktopSidebarIconButton(title: "转录", helpText: "转录（⌘3）", icon: "waveform", isSelected: selection == "sources", accessibilityID: "desktop.destination.sources") {
+                    DesktopSidebarIconButton(title: "转录", helpText: "转录（⌘2）", icon: "waveform", isSelected: selection == "sources", accessibilityID: "desktop.destination.sources") {
                         onSelect("sources")
+                    }
+                    DesktopSidebarIconButton(title: "今日", helpText: "今日（⌘3）", icon: "sun.horizon", isSelected: selection == "today", accessibilityID: "desktop.destination.today") {
+                        onSelect("today")
+                    }
+                    DesktopSidebarIconButton(title: "记忆", helpText: "记忆（⌘4）", icon: "book.closed", isSelected: selection == "memory", accessibilityID: "desktop.destination.memory") {
+                        onSelect("memory")
                     }
                 }
 
@@ -1034,7 +1087,6 @@ struct DesktopChat: View {
     @State private var composeRevision = 0
     @State private var previewAttachment: AgentAttachment?
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
-    @State private var showingBriefingDetail = false
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     private var briefingDocument: DreamBriefingDocument? {
@@ -1084,7 +1136,7 @@ struct DesktopChat: View {
                             readingPosition: model.readingPosition,
                             composeRevision: composeRevision,
                             headerOverlap: headerOverlap,
-                            isChatVisible: isActive && !showingBriefingDetail && previewAttachment == nil,
+                            isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
                             onPreviewAttachment: { previewAttachment = $0 },
@@ -1104,7 +1156,7 @@ struct DesktopChat: View {
                         compact: !isEmpty,
                         dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
                         onSent: { composeRevision += 1 },
-                        onOpenBriefing: { showingBriefingDetail = true },
+                        onOpenBriefing: { model.selection = "today" },
                         onOpenNotebook: { model.selection = "memory" },
                         onError: { model.failure = $0 }
                     )
@@ -1237,44 +1289,6 @@ struct DesktopChat: View {
             }
         }
         .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
-        .sheet(isPresented: $showingBriefingDetail) {
-            if briefingDocument != nil || !model.interestReading.items.isEmpty {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text(briefingDocument?.headline ?? "晨间简报").phoneText(.heading)
-                        Spacer()
-                        Button("完成") { showingBriefingDetail = false }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                    }
-                    Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
-                            if let doc = briefingDocument {
-                                MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "desktop.dreamBriefingMarkdown", handwriting: true)
-                                    .equatable()
-                                    .memoryNotebookPage(borderless: true)
-                            }
-                            InterestReadingSectionView(
-                                store: model.interestReading,
-                                showsRefreshWhenEmpty: true,
-                                showsTopDivider: briefingDocument != nil
-                            )
-                        }
-                        .padding(.top, 4)
-                        .padding(.bottom, 16)
-                    }
-                }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
-                .frame(minWidth: 720, minHeight: 620)
-                .background(MoMoPalette.paper)
-                .task {
-                    await model.interestReading.refresh(minimumInterval: 20)
-                }
-            }
-        }
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }
