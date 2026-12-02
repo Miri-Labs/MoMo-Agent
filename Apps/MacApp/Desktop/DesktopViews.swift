@@ -1280,6 +1280,10 @@ struct DesktopDevices: View {
                     }
                 }
                 DesktopNetworkProxy(model: model)
+                if model.status?.tunnel.mode != "relay" {
+                    Divider().padding(.vertical, 2)
+                    DesktopBackupRelay(model: model)
+                }
             }.padding(.top, 12).padding(.leading, 5)
         } label: {
             Text("连接详情")
@@ -1322,6 +1326,96 @@ struct DesktopDevices: View {
         case "reconnecting": String(localized: "恢复中")
         case "failed", "needs_setup": String(localized: "需要设置")
         default: String(localized: "已关闭")
+        }
+    }
+}
+
+private struct DesktopBackupRelay: View {
+    let model: DesktopModel
+    @State private var endpoint: String = ""
+    @State private var registrationKey: String = ""
+    @State private var saving = false
+    @State private var localError: String?
+
+    private var backup: AccessStatus.Tunnel? { model.status?.backupRelay }
+
+    private var statusText: String {
+        switch backup?.state {
+        case "connected": return String(localized: "可用")
+        case "starting": return String(localized: "连接中")
+        case "reconnecting": return String(localized: "恢复中")
+        case "needs_setup", "failed": return String(localized: "需要检查")
+        default: return String(localized: "未启用")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("备用加密中继").font(.body)
+                Spacer()
+                Text(statusText).font(.callout).foregroundStyle(backup?.state == "connected" ? .green : .secondary)
+            }
+            Text("与 Tailscale 并行运行，主链路受阻时手机自动无感切换。")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("https://relay.example.com", text: $endpoint)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("settings.backupRelayEndpoint")
+            SecureField("注册密钥（可选）", text: $registrationKey)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("settings.backupRelayKey")
+            HStack(spacing: 8) {
+                Spacer()
+                if backup != nil {
+                    Button("关闭备用") {
+                        Task { await save(enabled: false) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(saving)
+                    .accessibilityIdentifier("settings.disableBackupRelay")
+                }
+                Button(saving ? "正在保存" : "保存并启用") {
+                    Task { await save(enabled: true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving || endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("settings.saveBackupRelay")
+            }
+            if let err = localError ?? backup?.error {
+                Text(err).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure).textSelection(.enabled)
+            }
+        }
+        .onAppear {
+            if endpoint.isEmpty, let existing = backup?.configuredEndpoint ?? backup?.endpoint {
+                endpoint = existing
+            }
+        }
+        .onChange(of: backup?.configuredEndpoint) { _, newValue in
+            if endpoint.isEmpty, let newValue { endpoint = newValue }
+        }
+    }
+
+    @MainActor
+    private func save(enabled: Bool) async {
+        saving = true
+        localError = nil
+        defer { saving = false }
+        let body: [String: Any]
+        if enabled {
+            body = [
+                "enabled": true,
+                "endpoint": endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+                "registration_key": registrationKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+        } else {
+            body = ["enabled": false]
+        }
+        let ok = await model.control("tunnel/backup-relay", body: body)
+        if ok {
+            registrationKey = ""
+            if !enabled { endpoint = "" }
+        } else {
+            localError = model.failure ?? String(localized: "请填写有效的 https:// 中继地址。")
         }
     }
 }

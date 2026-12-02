@@ -340,26 +340,34 @@ public actor TailscaleNode {
             throw URLError(.badURL)
         }
         let bodyCopy = body
-        return try await Task.detached(priority: .userInitiated) {
-            var metaPtr: UnsafeMutablePointer<CChar>?
-            let streamID: Int32
-            if let bodyCopy, !bodyCopy.isEmpty {
-                streamID = bodyCopy.withUnsafeBytes { raw in
-                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return TsnetMoMoStreamOpen(handle, jsonString, ptr, bodyCopy.count, &metaPtr)
+        let preallocID = TsnetMoMoStreamAlloc(handle)
+        guard preallocID > 0 else {
+            throw TailscaleNode.mapDirectError(preallocID)
+        }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                var metaPtr: UnsafeMutablePointer<CChar>?
+                let streamID: Int32
+                if let bodyCopy, !bodyCopy.isEmpty {
+                    streamID = bodyCopy.withUnsafeBytes { raw in
+                        let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                        return TsnetMoMoStreamOpenWithID(handle, preallocID, jsonString, ptr, bodyCopy.count, &metaPtr)
+                    }
+                } else {
+                    streamID = TsnetMoMoStreamOpenWithID(handle, preallocID, jsonString, nil, 0, &metaPtr)
                 }
-            } else {
-                streamID = TsnetMoMoStreamOpen(handle, jsonString, nil, 0, &metaPtr)
-            }
-            guard streamID > 0, let metaPtr else {
-                if let metaPtr { free(metaPtr) }
-                throw TailscaleNode.mapDirectError(streamID)
-            }
-            defer { free(metaPtr) }
-            let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
-            let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
-            return DirectHTTPStream(streamID: streamID, metadata: metadata)
-        }.value
+                guard streamID > 0, let metaPtr else {
+                    if let metaPtr { free(metaPtr) }
+                    throw TailscaleNode.mapDirectError(streamID)
+                }
+                defer { free(metaPtr) }
+                let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
+                let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
+                return DirectHTTPStream(streamID: streamID, metadata: metadata)
+            }.value
+        } onCancel: {
+            _ = TsnetMoMoStreamClose(preallocID)
+        }
     }
 
     /// Immediately resets a single lane's (or all lanes' if nil/"*") Go upstream h2c/h1 transport.

@@ -48,6 +48,8 @@ static int momo_system_proxy(const char *target, char **host, int *port) {
 import "C"
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/url"
@@ -103,6 +105,28 @@ func clearAutoDirectCache() {
 	autoDirectCache.Unlock()
 }
 
+// isDirectPublicIP returns true only for genuine globally routable unicast IPs.
+// Specifically rejects Clash/Surge/Mihomo/Shadowrocket Fake-IP TUN ranges (198.18.0.0/15),
+// CGNAT/Tailscale ranges (100.64.0.0/10), RFC1918 private networks, loopback, and link-local
+// addresses so Fake-IP TUN adapters never trick "auto" mode into bypassing the system proxy.
+func isDirectPublicIP(ip net.IP) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// 198.18.0.0/15 (RFC 2544 benchmark / Fake-IP TUN pool)
+		if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+			return false
+		}
+		// 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return false
+		}
+	}
+	return true
+}
+
 func defaultProbeDirectHost(target *url.URL) bool {
 	if target == nil {
 		return false
@@ -113,7 +137,7 @@ func defaultProbeDirectHost(target *url.URL) bool {
 	}
 	port := target.Port()
 	if port == "" {
-		if target.Scheme == "http" {
+		if target.Scheme == "http" || target.Scheme == "ws" {
 			port = "80"
 		} else {
 			port = "443"
@@ -128,19 +152,69 @@ func defaultProbeDirectHost(target *url.URL) bool {
 	}
 	autoDirectCache.Unlock()
 
-	conn, err := (&net.Dialer{Timeout: 1200 * time.Millisecond}).Dial("tcp", addr)
-	reachable := err == nil
-	if conn != nil {
-		_ = conn.Close()
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer probeCancel()
+
+	var resolvedIP net.IP
+	if parsed := net.ParseIP(host); parsed != nil {
+		if !isDirectPublicIP(parsed) {
+			cacheAutoDirectResult(addr, false, 30*time.Second)
+			return false
+		}
+		resolvedIP = parsed
+	} else {
+		ips, err := net.DefaultResolver.LookupIP(probeCtx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			cacheAutoDirectResult(addr, false, 15*time.Second)
+			return false
+		}
+		// If ANY resolved IP is a Fake-IP (e.g. 198.18.0.x from Clash TUN) or non-public,
+		// direct dialing via tsnet's physical netns will fail; fall back to the system proxy.
+		for _, ip := range ips {
+			if !isDirectPublicIP(ip) {
+				cacheAutoDirectResult(addr, false, 30*time.Second)
+				return false
+			}
+			if resolvedIP == nil {
+				resolvedIP = ip
+			}
+		}
 	}
+
+	dialAddr := net.JoinHostPort(resolvedIP.String(), port)
+	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
+	var reachable bool
+	if target.Scheme == "https" || target.Scheme == "wss" || port == "443" {
+		// Perform a real TLS handshake with SNI so firewalls that allow TCP SYN-ACK
+		// and reset on TLS ClientHello fall back cleanly to the system proxy.
+		conn, err := tls.DialWithDialer(dialer, "tcp", dialAddr, &tls.Config{
+			ServerName: host,
+			MinVersion: tls.VersionTLS12,
+		})
+		reachable = err == nil
+		if conn != nil {
+			_ = conn.Close()
+		}
+	} else {
+		conn, err := dialer.DialContext(probeCtx, "tcp", dialAddr)
+		reachable = err == nil
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+
 	ttl := 15 * time.Second
 	if reachable {
 		ttl = 60 * time.Second
 	}
+	cacheAutoDirectResult(addr, reachable, ttl)
+	return reachable
+}
+
+func cacheAutoDirectResult(addr string, reachable bool, ttl time.Duration) {
 	autoDirectCache.Lock()
 	autoDirectCache.m[addr] = autoDirectEntry{reachable: reachable, expires: time.Now().Add(ttl)}
 	autoDirectCache.Unlock()
-	return reachable
 }
 
 //export TsnetMoMoSetProxy

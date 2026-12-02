@@ -191,4 +191,38 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("closeDirectHTTPStream did not unblock pending Read")
 	}
+
+	// 6. Pre-allocated stream ID allows cancelling an in-flight dial/header wait in <100ms
+	//    even when TimeoutMs is 30s.
+	hangRelease := make(chan struct{})
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hangRelease:
+		case <-r.Context().Done():
+		}
+	}))
+	defer hangSrv.Close()
+	defer close(hangRelease)
+	preID := allocDirectHTTPStream(2)
+	openDone := make(chan int, 1)
+	go func() {
+		_, _, code, _ := openDirectHTTPStreamWithID(2, preID, b2, momoDirectReq{
+			Peer: hangSrv.Listener.Addr().String(), Method: "GET", Path: "/hang", Lane: "probe", TimeoutMs: 30000,
+		}, nil)
+		openDone <- int(code)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	tCancel := time.Now()
+	closeDirectHTTPStream(preID)
+	select {
+	case code := <-openDone:
+		if code != int(momoDirectErrCanceled) {
+			t.Fatalf("expected momoDirectErrCanceled (-3) on mid-dial cancel, got %d", code)
+		}
+		if elapsed := time.Since(tCancel); elapsed > 500*time.Millisecond {
+			t.Fatalf("mid-dial cancel took too long: %v", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("closeDirectHTTPStream(preID) failed to cancel in-flight openDirectHTTPStreamWithID")
+	}
 }

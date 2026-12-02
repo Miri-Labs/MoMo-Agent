@@ -133,6 +133,24 @@ func TestMoMoAppleAutoProxyDirectFirstWithSystemFallback(t *testing.T) {
 	if err != nil || got != nil || probeCalls != 0 {
 		t.Fatalf("expected 0 probe calls without system proxy, got calls=%d proxy=%v err=%v", probeCalls, got, err)
 	}
+
+	// 5. Clash/Surge/Mihomo Fake-IP range (198.18.0.0/15), CGNAT (100.64.0.0/10),
+	//    RFC1918, and loopback must NEVER be treated as directly routable public IPs.
+	for _, fakeOrPrivate := range []string{"198.18.0.37", "198.19.255.254", "100.64.0.1", "100.118.16.18", "127.0.0.1", "10.0.0.1", "192.168.1.1", "::1"} {
+		if isDirectPublicIP(net.ParseIP(fakeOrPrivate)) {
+			t.Fatalf("expected isDirectPublicIP(%s) == false", fakeOrPrivate)
+		}
+	}
+	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "198.20.0.1", "198.17.255.254", "2606:4700:4700::1111"} {
+		if !isDirectPublicIP(net.ParseIP(pub)) {
+			t.Fatalf("expected isDirectPublicIP(%s) == true", pub)
+		}
+	}
+	clearAutoDirectCache()
+	fakeURL, _ := url.Parse("https://198.18.0.37/key")
+	if defaultProbeDirectHost(fakeURL) {
+		t.Fatal("defaultProbeDirectHost must immediately reject Fake-IP 198.18.0.37")
+	}
 }
 
 func TestMoMoAppleProxyRecoversWithoutClientRestart(t *testing.T) {

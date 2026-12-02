@@ -47,10 +47,16 @@ struct AccessStatus: Decodable, Equatable, Sendable {
     struct Invitation: Decodable, Equatable, Sendable { let id: String; let endpoint: String; let expires: Double; let payload: String }
     let agentOnline: Bool
     let tunnel: Tunnel
+    let backupRelay: Tunnel?
     let devices: [Device]
     let invitation: Invitation?
     let pairedDeviceID: String?
-    enum CodingKeys: String, CodingKey { case agentOnline = "agent_online"; case pairedDeviceID = "paired_device_id"; case tunnel, devices, invitation }
+    enum CodingKeys: String, CodingKey {
+        case agentOnline = "agent_online"
+        case backupRelay = "backup_relay"
+        case pairedDeviceID = "paired_device_id"
+        case tunnel, devices, invitation
+    }
 }
 
 struct DesktopProactiveSnapshot: Sendable, Equatable {
@@ -318,7 +324,7 @@ final class DesktopModel {
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
                     self.tailnet.prepareForSystemWake()
-                    if self.status?.tunnel.mode == "relay" {
+                    if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
                         if let updated = try? await self.controlRequest("tunnel/wake", body: [:]) {
                             self.updateStatus(updated)
                         }
@@ -1005,6 +1011,7 @@ final class DesktopModel {
                     && status?.tunnel.endpoint == url.absoluteString
                     && embeddedProbeFailures == 0
                     && tailnetAccessError == nil
+                    && tailnet.controlPlaneHealthy
                 let needsInteractiveCheck = setupStep == .pair || isPairingDevice
                 if !alreadyServing {
                     embeddedHealth = EmbeddedAccessHealth()
@@ -1015,16 +1022,32 @@ final class DesktopModel {
                     var request = URLRequest(url: url.appendingPathComponent("pair/identity")); request.timeoutInterval = 5
                     probe = (url, currentGen)
                     let response: (data: Data, status: Int, contentType: String?, retryAfter: String?)
-                    do {
-                        let session = try await tailnet.connectedSession()
-                        probeSession = session
-                        response = try await TailnetChunkStream.read(request, session: session, network: tailnet, limit: 64 * 1024)
-                    } catch where AgentTransportFailure.isSocketOrLinkFailure(error) || AgentTransportFailure.isConfigurationFailure(error) {
-                        if let probeSession { tailnet.failedRequest(error, session: probeSession) }
-                        try await Task.sleep(for: .milliseconds(250))
-                        let retrySession = try await tailnet.connectedSession()
-                        probeSession = retrySession
-                        response = try await TailnetChunkStream.read(request, session: retrySession, network: tailnet, limit: 64 * 1024)
+                    if tailnet.usesDirectInMemoryStream {
+                        let stream = try await tailnet.openDirectByteStream(
+                            request,
+                            lane: .interactive,
+                            freshProbe: true,
+                            timeoutMs: 5_000
+                        )
+                        defer { stream.cancel() }
+                        var collected = Data()
+                        for try await chunk in stream.chunks {
+                            if collected.count + chunk.count > 64 * 1024 { throw AgentClientError.responseTooLarge }
+                            collected.append(chunk)
+                        }
+                        response = (collected, stream.status, stream.contentType, stream.retryAfter)
+                    } else {
+                        do {
+                            let session = try await tailnet.connectedSession()
+                            probeSession = session
+                            response = try await TailnetChunkStream.read(request, session: session, network: tailnet, limit: 64 * 1024)
+                        } catch where AgentTransportFailure.isSocketOrLinkFailure(error) || AgentTransportFailure.isConfigurationFailure(error) {
+                            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
+                            try await Task.sleep(for: .milliseconds(250))
+                            let retrySession = try await tailnet.connectedSession()
+                            probeSession = retrySession
+                            response = try await TailnetChunkStream.read(request, session: retrySession, network: tailnet, limit: 64 * 1024)
+                        }
                     }
                     let instanceID = try await Task.detached(priority: .utility) {
                         (try? JSONSerialization.jsonObject(with: response.data) as? [String: String])?["instance_id"]
@@ -1039,7 +1062,15 @@ final class DesktopModel {
                 } else if !embeddedHealth.needsReport() {
                     return
                 }
-                body = ["state": "connected", "endpoint": url.absoluteString]
+                if !tailnet.controlPlaneHealthy {
+                    body = [
+                        "state": "reconnecting",
+                        "endpoint": url.absoluteString,
+                        "error": tailnet.controlPlaneWarning ?? String(localized: "Tailscale 控制面暂时离线，正在自动恢复…")
+                    ]
+                } else {
+                    body = ["state": "connected", "endpoint": url.absoluteString]
+                }
             } else {
                 servedEmbeddedNode = nil
                 if tailnetAccessError != nil { tailnetAccessError = nil }
