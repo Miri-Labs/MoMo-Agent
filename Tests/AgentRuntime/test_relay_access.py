@@ -414,5 +414,52 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await tunnel.stop()
 
+    async def test_concurrent_backup_relay_persists_and_advertises_in_connection_metadata(self):
+        from access_server import AccessService
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / 'connection.json').write_text(json.dumps({
+                'workspace_id': '00000000-0000-0000-0000-000000000001',
+                'assistant_id': '00000000-0000-0000-0000-000000000002',
+                'instance_id': '00000000-0000-0000-0000-000000000003',
+                'port': 8765,
+                'base_url': 'http://127.0.0.1:8765',
+                'data_url': 'http://127.0.0.1:8766',
+            }))
+            (data / 'api-key').write_text('secret-api-key')
+            svc = AccessService(data)
+            try:
+                self.assertEqual(svc.tunnel.provider.state['mode'], 'embedded')
+                await svc.tunnel.configure_backup_relay('https://backup-relay.example', 'backup-key')
+                self.assertIsNotNone(svc.tunnel.backup_relay)
+                self.assertTrue(svc.tunnel.backup_relay_enabled)
+                backup_code = svc.tunnel.backup_relay.code
+
+                # Simulate both Embedded Tailscale AND Backup Relay connected concurrently.
+                svc.tunnel.provider.state.update(state='connected', endpoint='http://100.64.0.2:8767')
+                svc.tunnel.backup_relay.state.update(state='connected', endpoint='https://backup-relay.example')
+                meta = svc.connection_metadata()
+                eps = meta.get('direct_endpoints', [])
+                self.assertEqual(len(eps), 2)
+                self.assertEqual(eps[0]['network'], 'tailscale')
+                self.assertEqual(eps[1]['network'], 'relay')
+                self.assertEqual(eps[1]['base_url'], 'https://backup-relay.example')
+                self.assertEqual(eps[1]['relay_code'], backup_code)
+
+                # Restarting AccessService restores backup_relay with identical code & secret.
+                svc2 = AccessService(data)
+                try:
+                    self.assertIsNotNone(svc2.tunnel.backup_relay)
+                    self.assertEqual(svc2.tunnel.backup_relay.code, backup_code)
+                    self.assertEqual(svc2.tunnel.backup_relay.registration_key, 'backup-key')
+                    await svc2.tunnel.configure_backup_relay(None)
+                    self.assertIsNone(svc2.tunnel.backup_relay)
+                    self.assertIsNone(svc2.tunnel.backup_relay_state())
+                finally:
+                    svc2.store.db.close()
+            finally:
+                await svc.tunnel.stop()
+                svc.store.db.close()
+
 
 if __name__ == '__main__': unittest.main()

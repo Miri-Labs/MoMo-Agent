@@ -404,8 +404,29 @@ final class PhoneRemoteAgent {
         if connectionManager.recordRuntimeEpoch(meta.runtimeEpoch) {
             tailnet.diagnostics.recordLink("recovery", "runtime-epoch-changed", details: connectionManager.traceIDs)
         }
-        if let reported = meta.directEndpoints, !reported.isEmpty {
-            routeCatalog?.learn(reported)
+        if let reported = meta.directEndpoints, !reported.isEmpty,
+           routeCatalog?.learn(reported) == true,
+           let current = connection,
+           let catalog = routeCatalog {
+            let alternates = catalog.routes.filter { $0.id != current.primaryRoute.id }
+            let updatedAlternates = alternates.isEmpty ? nil : Array(alternates.prefix(4))
+            if updatedAlternates != current.alternateRoutes {
+                let updated = AgentConnection(
+                    workspaceID: current.workspaceID,
+                    assistantID: current.assistantID,
+                    instanceID: current.instanceID,
+                    baseURL: current.baseURL,
+                    dataURL: current.dataURL,
+                    network: current.network,
+                    relayCode: current.relayCode,
+                    alternateRoutes: updatedAlternates
+                )
+                connection = updated
+                try? JSONEncoder().encode(updated).write(
+                    to: directory.appendingPathComponent("connection.json"),
+                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                )
+            }
         }
     }
 

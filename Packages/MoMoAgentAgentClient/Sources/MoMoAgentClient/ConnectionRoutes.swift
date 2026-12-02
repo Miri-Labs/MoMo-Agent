@@ -104,17 +104,20 @@ public struct ReportedDirectEndpoint: Codable, Sendable, Equatable {
     public let baseURL: URL
     public let dataURL: URL?
     public let network: String?
+    public let relayCode: String?
 
     enum CodingKeys: String, CodingKey {
         case baseURL = "base_url"
         case dataURL = "data_url"
         case network
+        case relayCode = "relay_code"
     }
 
-    public init(baseURL: URL, dataURL: URL? = nil, network: String? = nil) {
+    public init(baseURL: URL, dataURL: URL? = nil, network: String? = nil, relayCode: String? = nil) {
         self.baseURL = baseURL
         self.dataURL = dataURL
         self.network = network
+        self.relayCode = relayCode
     }
 }
 
@@ -159,12 +162,25 @@ public struct ConnectionRouteCatalog: Sendable {
     }
 
     /// Merges server-advertised routes safely. Only accepts encrypted or loopback endpoints
-    /// (`keepsItsHost == true`) so credentials are never routed over cleartext LAN HTTP.
+    /// (`keepsItsHost == true`) and authenticated HTTPS E2EE relays with a valid 43-char relay code.
     @discardableResult
     public mutating func learn(_ reported: [ReportedDirectEndpoint]) -> Bool {
         var changed = false
         for item in reported {
-            let route = ConnectionRoute(baseURL: item.baseURL, dataURL: item.dataURL, network: item.network)
+            if item.network == "relay" {
+                guard item.baseURL.scheme?.lowercased() == "https",
+                      let code = item.relayCode,
+                      code.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
+                      Data(relayBase64URL: code)?.count == 32 else {
+                    continue
+                }
+            }
+            let route = ConnectionRoute(
+                baseURL: item.baseURL,
+                dataURL: item.dataURL,
+                network: item.network,
+                relayCode: item.relayCode
+            )
             guard route.keepsItsHost else { continue }
             let previous = routes
             insert(route, aheadOfSameKind: false)

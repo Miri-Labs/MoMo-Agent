@@ -197,16 +197,16 @@ def main() -> int:
     # 12. Connection robustness overhaul invariants (Direct in-memory FFI, smart auto proxy,
     #     chunked 8 MiB E2EE relay + wake, active multi-route failover, silent-recovery grace UI)
     direct_go = read("Vendor/TailscaleKit/momo_direct_http.go")
-    for sym in ("func TsnetMoMoStreamOpen(", "func TsnetMoMoStreamRead(", "func TsnetMoMoStreamClose(", "func TsnetMoMoResetLane("):
+    for sym in ("func TsnetMoMoStreamAlloc(", "func TsnetMoMoStreamOpenWithID(", "func TsnetMoMoStreamOpen(", "func TsnetMoMoStreamRead(", "func TsnetMoMoStreamClose(", "func TsnetMoMoResetLane("):
         check(sym in direct_go, f"momo_direct_http.go: missing {sym}")
     proxy_go = read("Vendor/TailscaleKit/momo_proxy_apple.go")
-    check('policy.mode == "auto"' in proxy_go and "clearAutoDirectCache" in proxy_go,
-          "momo_proxy_apple.go: must implement direct-first auto proxy mode with cache clearing")
+    check('policy.mode == "auto"' in proxy_go and "clearAutoDirectCache" in proxy_go and "isDirectPublicIP" in proxy_go,
+          "momo_proxy_apple.go: must implement direct-first auto proxy mode with Fake-IP rejection and cache clearing")
     proxy_swift = read("Apps/ClientUI/Network/TailnetProxySettings.swift")
     check("case auto" in proxy_swift and "mode: Mode = .auto" in proxy_swift,
           "TailnetProxySettings.swift: must default to smart direct-first .auto proxy mode")
-    check("openDirectByteStream(" in embedded_tailnet and "usesDirectInMemoryStream" in embedded_tailnet,
-          "EmbeddedTailnet.swift: must support direct in-memory FFI streaming bypassing loopback TCP")
+    check("openDirectByteStream(" in embedded_tailnet and "usesDirectInMemoryStream" in embedded_tailnet and "controlPlaneHealthy" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must support direct in-memory FFI streaming and control-plane health self-healing")
     check("openDirectByteStream(" in transport,
           "EmbeddedTailnetTransport.swift: must route production traffic through direct in-memory FFI")
     check("isSilentRecovering" in conn_mgr,
@@ -215,8 +215,8 @@ def main() -> int:
           "RelayTransport.swift: must support chunked encrypted request streaming (>256 KiB up to 8 MiB)")
     check("hreq_start" in relay_py and "async def wake(" in relay_py,
           "relay_access.py: must reassemble chunked uploads and support immediate wake() reconnect")
-    check("'/tunnel/wake'" in access_py,
-          "access_server.py: must expose /tunnel/wake control route for Mac wake relay reconnect")
+    check("'/tunnel/wake'" in access_py and "'/tunnel/backup-relay'" in access_py,
+          "access_server.py: must expose /tunnel/wake and /tunnel/backup-relay control routes")
     phone_remote = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
     check("func failoverToAlternateRoute(" in phone_remote and "ConnectionRouteRacer.selectRoute(" in phone_remote,
           "PhoneRemoteAgent.swift: must actively race & fail over to alternate routes on transient disconnect")

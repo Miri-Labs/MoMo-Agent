@@ -37,6 +37,22 @@ final class ConnectionArchitectureTests: XCTestCase {
         XCTAssertTrue(changedHTTPS)
         XCTAssertEqual(catalog.routes.map(\.kind), [.lan, .tailnet, .relay])
 
+        // Learning a valid HTTPS backup E2EE relay route is accepted; HTTP or missing relay_code is rejected.
+        let backupCode = Data(repeating: 11, count: 32).relayBase64URL
+        XCTAssertFalse(catalog.learn([
+            ReportedDirectEndpoint(baseURL: URL(string: "http://relay-bad.example")!, network: "relay", relayCode: backupCode),
+            ReportedDirectEndpoint(baseURL: URL(string: "https://relay-nocode.example")!, network: "relay", relayCode: nil),
+        ]))
+        XCTAssertTrue(catalog.learn([
+            ReportedDirectEndpoint(
+                baseURL: URL(string: "https://backup-relay.example")!,
+                dataURL: URL(string: "https://backup-relay.example/context")!,
+                network: "relay",
+                relayCode: backupCode
+            )
+        ]))
+        XCTAssertTrue(catalog.routes.contains { $0.baseURL.host == "backup-relay.example" && $0.relayCode == backupCode })
+
         // Silent backoff and better-route cooldown suppress flaky routes until reset.
         let now = ContinuousClock.now
         XCTAssertEqual(catalog.eligibleBetterRoutes(than: relay.id, now: now).map(\.kind), [.lan, .tailnet])
