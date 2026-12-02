@@ -20,8 +20,8 @@ public final class InterestReadingStore {
     public private(set) var hasLoaded = false
     public private(set) var error: String?
 
-    /// In-memory cache of loaded historical editions by day (`YYYY-MM-DD`).
-    @ObservationIgnored private var editionCache: [String: TodayEdition] = [:]
+    /// Observable in-memory cache of loaded editions by day (`YYYY-MM-DD`) so adjacent pages update smoothly on prefetch.
+    private var editionCache: [String: TodayEdition] = [:]
     /// Cached local file URLs for downloaded cover images (keyed by filename).
     private var localImageURLs: [String: URL] = [:]
     /// On-device Apple Vision OCR verdicts (true = text-heavy title card -> show Serif poster instead).
@@ -35,9 +35,21 @@ public final class InterestReadingStore {
     @ObservationIgnored private var scope: String?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var refreshedAt = Date.distantPast
+    @ObservationIgnored private var editionFetchedAt: [String: Date] = [:]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchDayTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightImages: Set<String> = []
+    @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.momoagent.today.disk", qos: .utility)
+
+    private static let isoDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
 
     public var isConfigured: Bool { client != nil }
     public var isGenerating: Bool { feed.generating || feed.status == "generating" }
@@ -52,6 +64,13 @@ public final class InterestReadingStore {
         return nil
     }
     public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
+
+    public func cachedEdition(for day: String) -> TodayEdition? {
+        if let current = currentEdition, current.day == day {
+            return current
+        }
+        return editionCache[day]
+    }
     public var isViewingLatestDay: Bool {
         guard let latest = availableDays.first, !latest.isEmpty else { return true }
         return selectedDay.isEmpty || selectedDay == latest
@@ -80,13 +99,20 @@ public final class InterestReadingStore {
         revision += 1
         refreshTask?.cancel(); refreshTask = nil
         pollTask?.cancel(); pollTask = nil
+        persistTask?.cancel(); persistTask = nil
+        for task in prefetchDayTasks.values { task.cancel() }
+        prefetchDayTasks.removeAll()
         inFlightImages.removeAll()
+        editionFetchedAt.removeAll()
         self.scope = scope
 
         let scopeHash = SHA256.hash(data: Data(scope.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         let dir = baseDirectory.appendingPathComponent(scopeHash, isDirectory: true)
         self.scopeDirectory = dir
-        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("images", isDirectory: true), withIntermediateDirectories: true)
+        let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
+        diskQueue.async {
+            try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+        }
 
         feed = .empty
         items = []
@@ -114,19 +140,21 @@ public final class InterestReadingStore {
         revision += 1
         refreshTask?.cancel(); refreshTask = nil
         pollTask?.cancel(); pollTask = nil
+        persistTask?.cancel(); persistTask = nil
+        for task in prefetchDayTasks.values { task.cancel() }
+        prefetchDayTasks.removeAll()
         inFlightImages.removeAll()
+        editionFetchedAt.removeAll()
         client = nil
         refreshedAt = .distantPast
     }
 
     /// Returns a verified non-title-card local cover image URL when ready; nil triggers the editorial Serif poster.
+    /// Pure O(1) in-memory lookup (zero FileManager syscalls on MainActor during SwiftUI body evaluation).
     public func coverImageURL(for item: InterestReadingItem) -> URL? {
         guard let filename = item.imageFile, !filename.isEmpty, !item.imageIsTitleCard else { return nil }
         if visionTitleCardFlags[filename] == true { return nil }
-        guard let url = localImageURLs[filename], FileManager.default.fileExists(atPath: url.path) else {
-            return nil
-        }
-        return url
+        return localImageURLs[filename]
     }
 
     public func refresh(minimumInterval: TimeInterval = 0) async {
@@ -191,16 +219,27 @@ public final class InterestReadingStore {
         let trimmed = day.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         selectedDay = trimmed
+        let hadCached = editionCache[trimmed] != nil
         if let cached = editionCache[trimmed] {
-            applyEdition(cached)
+            applyEdition(cached, persist: false)
         }
         guard let client else { return }
+        let isLatest = availableDays.first == nil || availableDays.first == trimmed
+        if hadCached && !isLatest,
+           let fetchedAt = editionFetchedAt[trimmed],
+           Date().timeIntervalSince(fetchedAt) < 120 {
+            prefetchAdjacentDays(around: trimmed)
+            return
+        }
         let owner = revision
-        isLoadingEdition = true
+        if !hadCached {
+            isLoadingEdition = true
+        }
         defer { if revision == owner { isLoadingEdition = false } }
         do {
             let fetched = try await client.todayEdition(day: trimmed)
             guard revision == owner, selectedDay == trimmed else { return }
+            editionFetchedAt[trimmed] = Date()
             applyEdition(fetched)
             error = nil
             if fetched.reading.generating || fetched.todosGenerating {
@@ -208,7 +247,9 @@ public final class InterestReadingStore {
             }
         } catch {
             guard revision == owner else { return }
-            self.error = error.localizedDescription
+            if !hadCached {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -461,12 +502,10 @@ public final class InterestReadingStore {
     }
 
     private func sortTodosInPlace() {
+        // Stable partition: keep active items ahead of completed items without jumping rows on delegation.
         todos.sort { lhs, rhs in
             if lhs.completed != rhs.completed {
                 return !lhs.completed && rhs.completed
-            }
-            if lhs.isSuggested != rhs.isSuggested {
-                return lhs.isSuggested && !rhs.isSuggested
             }
             if lhs.category != rhs.category {
                 return lhs.category == .work
@@ -495,21 +534,19 @@ public final class InterestReadingStore {
     }
 
     private static func todayISOString() -> String {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: Date())
+        isoDayFormatter.string(from: Date())
     }
 
     // MARK: - Private helpers
 
-    private func applyEdition(_ edition: TodayEdition) {
+    private func applyEdition(_ edition: TodayEdition, persist: Bool = true) {
         currentEdition = edition
         todos = edition.todos
+        sortTodosInPlace()
         isTodosGenerating = edition.todosGenerating
         if !edition.day.isEmpty {
             editionCache[edition.day] = edition
+            editionFetchedAt[edition.day] = Date()
             if selectedDay.isEmpty {
                 selectedDay = edition.day
             }
@@ -519,10 +556,13 @@ public final class InterestReadingStore {
         } else if !edition.day.isEmpty, !availableDays.contains(edition.day) {
             availableDays = [edition.day]
         }
-        applyFeed(edition.reading)
+        applyFeed(edition.reading, persist: persist)
+        if !edition.day.isEmpty {
+            prefetchAdjacentDays(around: edition.day)
+        }
     }
 
-    private func applyFeed(_ next: InterestReadingFeed) {
+    private func applyFeed(_ next: InterestReadingFeed, persist: Bool = true) {
         feed = next
         hasLoaded = true
         let visible = next.items
@@ -540,6 +580,8 @@ public final class InterestReadingStore {
                 day: cur.day.isEmpty ? next.day : cur.day,
                 briefingMarkdown: cur.briefingMarkdown,
                 briefingGeneratedAt: cur.briefingGeneratedAt,
+                todosUpdatedAt: cur.todosUpdatedAt,
+                updatedAt: cur.updatedAt,
                 reading: next,
                 todos: cur.todos,
                 todosGenerating: isTodosGenerating,
@@ -550,8 +592,33 @@ public final class InterestReadingStore {
                 editionCache[updatedEdition.day] = updatedEdition
             }
         }
-        persistFeedToDisk()
+        if persist {
+            persistFeedToDisk()
+        }
         prefetchImages(for: visible)
+    }
+
+    /// Quietly warms the immediate neighbor editions (yesterday / next day) so horizontal day swiping is instant.
+    private func prefetchAdjacentDays(around centerDay: String) {
+        guard let client, let idx = availableDays.firstIndex(of: centerDay) else { return }
+        let owner = revision
+        var candidates: [String] = []
+        if idx + 1 < availableDays.count { candidates.append(availableDays[idx + 1]) }
+        if idx - 1 >= 0 { candidates.append(availableDays[idx - 1]) }
+        for targetDay in candidates {
+            if editionCache[targetDay] != nil || prefetchDayTasks[targetDay] != nil {
+                continue
+            }
+            prefetchDayTasks[targetDay] = Task(priority: .utility) { @MainActor [weak self] in
+                defer { self?.prefetchDayTasks.removeValue(forKey: targetDay) }
+                guard let self, self.revision == owner else { return }
+                guard let fetched = try? await client.todayEdition(day: targetDay),
+                      self.revision == owner else { return }
+                self.editionCache[targetDay] = fetched
+                self.editionFetchedAt[targetDay] = Date()
+                self.prefetchImages(for: fetched.reading.items)
+            }
+        }
     }
 
     private func scheduleGenerationPoll(owner: Int) {
@@ -591,23 +658,36 @@ public final class InterestReadingStore {
         let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
         for item in list {
             guard let filename = item.imageFile, !filename.isEmpty, !item.imageIsTitleCard else { continue }
-            let fileURL = imagesDir.appendingPathComponent(filename)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                localImageURLs[filename] = fileURL
+            if let existingURL = localImageURLs[filename] {
                 if visionTitleCardFlags[filename] == nil {
-                    classifyTitleCardAsync(filename: filename, fileURL: fileURL, owner: owner)
+                    classifyTitleCardAsync(filename: filename, fileURL: existingURL, owner: owner)
                 }
                 continue
             }
             guard !inFlightImages.contains(filename) else { continue }
             inFlightImages.insert(filename)
-            Task { @MainActor [weak self] in
+            let fileURL = imagesDir.appendingPathComponent(filename)
+            Task(priority: .utility) { @MainActor [weak self] in
                 defer { self?.inFlightImages.remove(filename) }
+                let existsOnDisk = await Task.detached(priority: .utility) {
+                    FileManager.default.fileExists(atPath: fileURL.path)
+                }.value
+                guard let self, self.revision == owner else { return }
+                if existsOnDisk {
+                    self.localImageURLs[filename] = fileURL
+                    if self.visionTitleCardFlags[filename] == nil {
+                        self.classifyTitleCardAsync(filename: filename, fileURL: fileURL, owner: owner)
+                    }
+                    return
+                }
                 do {
                     let data = try await client.interestReadingImage(filename: filename)
-                    guard let self, self.revision == owner, !data.isEmpty else { return }
-                    try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-                    try data.write(to: fileURL, options: .atomic)
+                    guard self.revision == owner, !data.isEmpty else { return }
+                    try await Task.detached(priority: .utility) {
+                        try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+                        try data.write(to: fileURL, options: .atomic)
+                    }.value
+                    guard self.revision == owner else { return }
                     self.localImageURLs[filename] = fileURL
                     self.classifyTitleCardAsync(filename: filename, fileURL: fileURL, owner: owner)
                 } catch {
@@ -619,13 +699,14 @@ public final class InterestReadingStore {
 
     private func classifyTitleCardAsync(filename: String, fileURL: URL, owner: Int) {
         let flagURL = fileURL.appendingPathExtension("tc")
-        if let saved = try? String(contentsOf: flagURL, encoding: .utf8) {
-            visionTitleCardFlags[filename] = (saved.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
-            return
-        }
         Task.detached(priority: .utility) {
-            let isTitleCard = Self.detectTitleCardWithVision(at: fileURL)
-            try? (isTitleCard ? "1" : "0").write(to: flagURL, atomically: true, encoding: .utf8)
+            let isTitleCard: Bool
+            if let saved = try? String(contentsOf: flagURL, encoding: .utf8) {
+                isTitleCard = (saved.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
+            } else {
+                isTitleCard = Self.detectTitleCardWithVision(at: fileURL)
+                try? (isTitleCard ? "1" : "0").write(to: flagURL, atomically: true, encoding: .utf8)
+            }
             await MainActor.run { [weak self] in
                 guard let self, self.revision == owner else { return }
                 self.visionTitleCardFlags[filename] = isTitleCard
@@ -706,6 +787,7 @@ public final class InterestReadingStore {
 
     private func persistFeedToDisk() {
         guard let dir = scopeDirectory else { return }
+        let owner = revision
         let snapshot = InterestReadingFeed(
             day: feed.day,
             status: items.isEmpty && feed.status == "ready" ? "empty" : feed.status,
@@ -713,23 +795,37 @@ public final class InterestReadingStore {
             items: items,
             generating: false
         )
-        let feedURL = dir.appendingPathComponent("feed.json")
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: feedURL, options: .atomic)
-        }
-        if isViewingLatestDay, let cur = currentEdition {
-            let editionSnap = TodayEdition(
+        let editionSnap: TodayEdition? = {
+            guard isViewingLatestDay, let cur = currentEdition else { return nil }
+            return TodayEdition(
                 day: cur.day,
                 briefingMarkdown: cur.briefingMarkdown,
                 briefingGeneratedAt: cur.briefingGeneratedAt,
+                todosUpdatedAt: cur.todosUpdatedAt,
+                updatedAt: cur.updatedAt,
                 reading: snapshot,
                 todos: todos,
                 todosGenerating: false,
                 availableDays: availableDays.isEmpty ? cur.availableDays : availableDays
             )
-            let editionURL = dir.appendingPathComponent("today-edition.json")
-            if let data = try? JSONEncoder().encode(editionSnap) {
-                try? data.write(to: editionURL, options: .atomic)
+        }()
+        let queue = diskQueue
+        persistTask?.cancel()
+        persistTask = Task(priority: .utility) { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled, self.revision == owner else { return }
+            queue.async {
+                let encoder = JSONEncoder()
+                let feedURL = dir.appendingPathComponent("feed.json")
+                if let data = try? encoder.encode(snapshot) {
+                    try? data.write(to: feedURL, options: .atomic)
+                }
+                if let editionSnap {
+                    let editionURL = dir.appendingPathComponent("today-edition.json")
+                    if let data = try? encoder.encode(editionSnap) {
+                        try? data.write(to: editionURL, options: .atomic)
+                    }
+                }
             }
         }
     }
