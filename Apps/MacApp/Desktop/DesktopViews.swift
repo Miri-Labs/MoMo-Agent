@@ -563,8 +563,8 @@ private struct DesktopSidebarRail: View {
 
             VStack(spacing: 7) {
                 DesktopSidebarRailItem(
-                    title: "首页",
-                    helpText: "首页（⌘1）",
+                    title: "聊天",
+                    helpText: "聊天（⌘1）",
                     icon: "bubble.left",
                     activeIcon: "bubble.left.fill",
                     isSelected: selection == "chat",
@@ -578,33 +578,33 @@ private struct DesktopSidebarRail: View {
                 }
 
                 DesktopSidebarRailItem(
-                    title: "转录",
-                    helpText: "转录（⌘2）",
-                    icon: "waveform",
-                    activeIcon: "waveform",
-                    isSelected: selection == "sources",
-                    showLabel: showLabels,
-                    keycap: commandHeld ? "⌘2" : nil,
-                    showBusyDot: false,
-                    accessibilityID: "desktop.destination.sources",
-                    namespace: activeTileNamespace
-                ) {
-                    onSelect("sources")
-                }
-
-                DesktopSidebarRailItem(
                     title: "今日",
-                    helpText: "今日（⌘3）",
+                    helpText: "今日（⌘2）",
                     icon: "sun.horizon",
                     activeIcon: "sun.horizon.fill",
                     isSelected: selection == "today",
                     showLabel: showLabels,
-                    keycap: commandHeld ? "⌘3" : nil,
+                    keycap: commandHeld ? "⌘2" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.today",
                     namespace: activeTileNamespace
                 ) {
                     onSelect("today")
+                }
+
+                DesktopSidebarRailItem(
+                    title: "转录",
+                    helpText: "转录（⌘3）",
+                    icon: "waveform",
+                    activeIcon: "waveform",
+                    isSelected: selection == "sources",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘3" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.sources",
+                    namespace: activeTileNamespace
+                ) {
+                    onSelect("sources")
                 }
 
                 DesktopSidebarRailItem(
