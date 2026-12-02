@@ -157,7 +157,11 @@ struct TodayMagazineView: View {
 
     @Environment(\.openURL) private var systemOpenURL
     #if os(iOS)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pagedDay: String
+    @State private var scrollPosition: ScrollPosition
+    @State private var pagerPhase: ScrollPhase = .idle
+    @State private var pendingDaysSync = false
     #endif
 
     init(
@@ -179,6 +183,7 @@ struct TodayMagazineView: View {
         #if os(iOS)
         let initialDay = !store.day.isEmpty ? store.day : TodayDateFormatter.todayString()
         _pagedDay = State(initialValue: initialDay)
+        _scrollPosition = State(initialValue: ScrollPosition(id: initialDay))
         #endif
     }
 
@@ -241,17 +246,16 @@ struct TodayMagazineView: View {
         }
         #else
         let days = chronologicalDays
-        let activeIdx = days.firstIndex(of: activeDay) ?? max(0, days.count - 1)
         let latestDay = store.availableDays.first
         let showBackToToday = latestDay != nil && latestDay != activeDay
 
-        TabView(selection: $pagedDay) {
-            ForEach(days, id: \.self) { pageDay in
-                let pageIdx = days.firstIndex(of: pageDay) ?? activeIdx
-                // Keep active page plus 2 neighbors mounted so horizontal swipe settle never mounts/unmounts mid-animation.
-                Group {
-                    if abs(pageIdx - activeIdx) <= 2 {
-                        ScrollView {
+        // Native ScrollView(.horizontal) + LazyHStack + .scrollTargetBehavior(.paging) —
+        // identical to LibraryView, avoiding iOS 26 nested TabView(.page) animation & inset bugs.
+        GeometryReader { geometry in
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: 0) {
+                    ForEach(days, id: \.self) { pageDay in
+                        ScrollView(.vertical) {
                             TodayEditionPageView(
                                 day: pageDay,
                                 isActivePage: pageDay == activeDay,
@@ -270,14 +274,52 @@ struct TodayMagazineView: View {
                             await store.refresh(minimumInterval: 0)
                             await onRefreshRequested?()
                         }
-                    } else {
-                        Color.clear
+                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+                        .id(pageDay)
+                        .accessibilityHidden(pageDay != activeDay)
                     }
                 }
-                .tag(pageDay)
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition($scrollPosition, anchor: .leading)
+            .scrollIndicators(.hidden)
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .onScrollPhaseChange { _, newPhase in
+                pagerPhase = newPhase
+                if newPhase == .idle {
+                    if let settled = scrollPosition.viewID(type: String.self),
+                       !settled.isEmpty,
+                       settled != pagedDay {
+                        pagedDay = settled
+                        Task { await store.selectDay(settled) }
+                    }
+                    if pendingDaysSync {
+                        pendingDaysSync = false
+                        scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+                    }
+                }
+            }
+            .onScrollGeometryChange(for: CGSize.self) { geo in
+                CGSize(width: geo.containerSize.width, height: geo.contentSize.width)
+            } action: { oldSize, newSize in
+                guard oldSize != newSize, newSize.width > 0, newSize.height >= newSize.width else { return }
+                if pagerPhase == .idle {
+                    pendingDaysSync = false
+                    scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+                } else {
+                    pendingDaysSync = true
+                }
+            }
+            .onChange(of: days, initial: true) { _, _ in
+                guard pagerPhase == .idle else {
+                    pendingDaysSync = true
+                    return
+                }
+                pendingDaysSync = false
+                scrollPosition.scrollTo(id: activeDay, anchor: .leading)
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
         .background(MoMoPalette.paper.ignoresSafeArea())
         .navigationTitle("今日")
         .navigationBarTitleDisplayMode(.inline)
@@ -304,21 +346,19 @@ struct TodayMagazineView: View {
                 refreshMenu
             }
         }
-        .onChange(of: pagedDay) { _, newDay in
-            guard !newDay.isEmpty, newDay != store.day else { return }
-            Task { await store.selectDay(newDay) }
-        }
         .onChange(of: store.day) { _, storeDay in
-            guard !storeDay.isEmpty, storeDay != pagedDay else { return }
+            guard !storeDay.isEmpty, storeDay != pagedDay, pagerPhase == .idle else { return }
             pagedDay = storeDay
+            scrollPosition.scrollTo(id: storeDay, anchor: .leading)
         }
         .environment(\.openURL, OpenURLAction { url in
             handleURL(url)
         })
         .task {
             await store.refresh(minimumInterval: 20)
-            if !store.day.isEmpty && pagedDay != store.day {
+            if !store.day.isEmpty && pagedDay != store.day && pagerPhase == .idle {
                 pagedDay = store.day
+                scrollPosition.scrollTo(id: store.day, anchor: .leading)
             }
         }
         #endif
@@ -327,13 +367,15 @@ struct TodayMagazineView: View {
     private func navigateToDay(_ targetDay: String, animated: Bool = false) {
         guard !targetDay.isEmpty else { return }
         #if os(iOS)
-        if animated {
-            withAnimation(.easeInOut(duration: 0.24)) {
-                pagedDay = targetDay
+        pagedDay = targetDay
+        if animated && !reduceMotion {
+            withAnimation(.snappy(duration: 0.28)) {
+                scrollPosition.scrollTo(id: targetDay, anchor: .leading)
             }
         } else {
-            pagedDay = targetDay
+            scrollPosition.scrollTo(id: targetDay, anchor: .leading)
         }
+        Task { await store.selectDay(targetDay) }
         #else
         Task { await store.selectDay(targetDay) }
         #endif
