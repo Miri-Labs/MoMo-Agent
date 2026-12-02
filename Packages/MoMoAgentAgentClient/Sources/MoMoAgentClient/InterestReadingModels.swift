@@ -119,3 +119,74 @@ public struct InterestReadingFeed: Codable, Equatable, Sendable {
         generating = try c.decodeIfPresent(Bool.self, forKey: .generating) ?? (status == "generating")
     }
 }
+
+public struct TodayEditionSummary: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { day }
+    public let day: String
+    public let hasBriefing: Bool
+    public let readingCount: Int
+    public let preview: String
+    public let generatedAt: Double?
+
+    public init(day: String, hasBriefing: Bool, readingCount: Int, preview: String = "", generatedAt: Double? = nil) {
+        self.day = day
+        self.hasBriefing = hasBriefing
+        self.readingCount = readingCount
+        self.preview = preview
+        self.generatedAt = generatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case day, preview
+        case hasBriefing = "has_briefing"
+        case readingCount = "reading_count"
+        case generatedAt = "generated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        day = try c.decode(String.self, forKey: .day)
+        hasBriefing = try c.decodeIfPresent(Bool.self, forKey: .hasBriefing) ?? false
+        readingCount = try c.decodeIfPresent(Int.self, forKey: .readingCount) ?? 0
+        preview = try c.decodeIfPresent(String.self, forKey: .preview) ?? ""
+        generatedAt = try c.decodeIfPresent(Double.self, forKey: .generatedAt)
+    }
+}
+
+public struct TodayEdition: Codable, Equatable, Sendable {
+    public let day: String
+    public let briefingMarkdown: String?
+    public let briefingGeneratedAt: Double?
+    public let reading: InterestReadingFeed
+    public let availableDays: [String]
+
+    public init(
+        day: String,
+        briefingMarkdown: String?,
+        briefingGeneratedAt: Double?,
+        reading: InterestReadingFeed,
+        availableDays: [String]
+    ) {
+        self.day = day
+        self.briefingMarkdown = briefingMarkdown
+        self.briefingGeneratedAt = briefingGeneratedAt
+        self.reading = reading
+        self.availableDays = availableDays
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case day, reading
+        case briefingMarkdown = "briefing_markdown"
+        case briefingGeneratedAt = "briefing_generated_at"
+        case availableDays = "available_days"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        day = try c.decodeIfPresent(String.self, forKey: .day) ?? ""
+        briefingMarkdown = try c.decodeIfPresent(String.self, forKey: .briefingMarkdown)
+        briefingGeneratedAt = try c.decodeIfPresent(Double.self, forKey: .briefingGeneratedAt)
+        reading = try c.decodeIfPresent(InterestReadingFeed.self, forKey: .reading) ?? .empty
+        availableDays = try c.decodeIfPresent([String].self, forKey: .availableDays) ?? []
+    }
+}

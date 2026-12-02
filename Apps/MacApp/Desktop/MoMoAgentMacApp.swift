@@ -46,11 +46,14 @@ struct MoMoAgentMacApp: App {
                 Button("首页") { model.selection = "chat" }
                     .keyboardShortcut("1", modifiers: .command)
                     .disabled(model.setupStep != .completed)
-                Button("记忆") { model.selection = "memory" }
+                Button("转录") { model.selection = "sources" }
                     .keyboardShortcut("2", modifiers: .command)
                     .disabled(model.setupStep != .completed)
-                Button("转录") { model.selection = "sources" }
+                Button("今日") { model.selection = "today" }
                     .keyboardShortcut("3", modifiers: .command)
+                    .disabled(model.setupStep != .completed)
+                Button("记忆") { model.selection = "memory" }
+                    .keyboardShortcut("4", modifiers: .command)
                     .disabled(model.setupStep != .completed)
             }
             CommandGroup(after: .windowArrangement) {

@@ -44,7 +44,6 @@ final class RemoteMemoryProjection {
 struct RemoteMemoryView: View {
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
-    var interestReading: InterestReadingStore? = nil
     @Binding var notebookTarget: String?
     var onSelectBriefingCard: ((DreamBriefingCard) -> Void)? = nil
     @State private var forgetting: ContextMemory?
@@ -255,7 +254,7 @@ struct RemoteMemoryView: View {
             }
         }
         .navigationDestination(item: $notebookTarget) { id in
-            RemoteMemoryDetail(sync: sync, taskStore: taskStore, interestReading: interestReading, memoryID: id)
+            RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: id)
         }
         .alert(forgetting?.kind == "person" ? "删除该人物档案？" : "忘记这条记忆？", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
             if let memory = forgetting {
@@ -474,7 +473,6 @@ private struct VaultFolderHeaderRow: View {
 private struct RemoteMemoryDetail: View {
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
-    var interestReading: InterestReadingStore? = nil
     let memoryID: String
     @State private var pushedLinkedMemoryID: String? = nil
     @State private var showingInstructionBar = false
@@ -547,17 +545,6 @@ private struct RemoteMemoryDetail: View {
                             showsInlineTopBar: false,
                             showsInlineInstructionBar: false
                         )
-                        if memory.kind == "briefing", let interestReading {
-                            InterestReadingSectionView(
-                                store: interestReading,
-                                showsRefreshWhenEmpty: true,
-                                showsTopDivider: true
-                            )
-                            .padding(.top, 6)
-                            .task(id: memory.id) {
-                                await interestReading.refresh(minimumInterval: 30)
-                            }
-                        }
                         if let failure = sync.failure {
                             Text(failure)
                                 .phoneText(.metadata)
@@ -573,7 +560,7 @@ private struct RemoteMemoryDetail: View {
             }
         }
         .navigationDestination(item: $pushedLinkedMemoryID) { targetID in
-            RemoteMemoryDetail(sync: sync, taskStore: taskStore, interestReading: interestReading, memoryID: targetID)
+            RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: targetID)
         }
         .environment(\.openURL, OpenURLAction { url in
             if DreamMemoryLinkResolver.isMemoryURL(url) {

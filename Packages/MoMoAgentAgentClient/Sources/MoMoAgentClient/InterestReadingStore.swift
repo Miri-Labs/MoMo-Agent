@@ -8,10 +8,18 @@ import Vision
 public final class InterestReadingStore {
     public private(set) var feed: InterestReadingFeed = .empty
     public private(set) var items: [InterestReadingItem] = []
+    public private(set) var currentEdition: TodayEdition?
+    public private(set) var availableDays: [String] = []
+    public private(set) var editionSummaries: [TodayEditionSummary] = []
+    public private(set) var selectedDay: String = ""
+    public private(set) var isLoadingEdition = false
+    public private(set) var isRegeneratingBriefing = false
     public private(set) var isRefreshing = false
     public private(set) var hasLoaded = false
     public private(set) var error: String?
 
+    /// In-memory cache of loaded historical editions by day (`YYYY-MM-DD`).
+    @ObservationIgnored private var editionCache: [String: TodayEdition] = [:]
     /// Cached local file URLs for downloaded cover images (keyed by filename).
     private var localImageURLs: [String: URL] = [:]
     /// On-device Apple Vision OCR verdicts (true = text-heavy title card -> show Serif poster instead).
@@ -31,7 +39,24 @@ public final class InterestReadingStore {
 
     public var isConfigured: Bool { client != nil }
     public var isGenerating: Bool { feed.generating || feed.status == "generating" }
-    public var day: String { feed.day }
+    public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
+    public var isViewingLatestDay: Bool {
+        guard let latest = availableDays.first, !latest.isEmpty else { return true }
+        return selectedDay.isEmpty || selectedDay == latest
+    }
+    public var canStepOlder: Bool {
+        guard let idx = currentDayIndex else { return false }
+        return idx + 1 < availableDays.count
+    }
+    public var canStepNewer: Bool {
+        guard let idx = currentDayIndex else { return false }
+        return idx > 0
+    }
+    private var currentDayIndex: Int? {
+        let active = selectedDay.isEmpty ? availableDays.first : selectedDay
+        guard let active else { return nil }
+        return availableDays.firstIndex(of: active)
+    }
 
     public init(directory: URL) {
         self.baseDirectory = directory
@@ -53,6 +78,13 @@ public final class InterestReadingStore {
 
         feed = .empty
         items = []
+        currentEdition = nil
+        availableDays = []
+        editionSummaries = []
+        selectedDay = ""
+        editionCache = [:]
+        isLoadingEdition = false
+        isRegeneratingBriefing = false
         localImageURLs = [:]
         visionTitleCardFlags = [:]
         locallyDismissedIDs = []
@@ -101,18 +133,36 @@ public final class InterestReadingStore {
                 }
             }
             do {
-                let fetched = try await client.interestReadingFeed()
-                guard self.revision == owner else { return }
-                self.applyFeed(fetched)
-                self.refreshedAt = Date()
-                self.error = nil
-                if fetched.generating {
-                    self.scheduleGenerationPoll(owner: owner)
+                let targetDay = self.selectedDay.isEmpty ? nil : self.selectedDay
+                do {
+                    let edition = try await client.todayEdition(day: targetDay)
+                    guard self.revision == owner else { return }
+                    self.applyEdition(edition)
+                    self.refreshedAt = Date()
+                    self.error = nil
+                    if edition.reading.generating {
+                        self.scheduleGenerationPoll(owner: owner)
+                    }
+                    if let summaries = try? await client.todayEditions(limit: 30), self.revision == owner {
+                        self.editionSummaries = summaries
+                        if !summaries.isEmpty {
+                            self.availableDays = summaries.map(\.day)
+                        }
+                    }
+                } catch AgentClientError.http(404, _, _, _) {
+                    // Older gateway build: gracefully fall back to /momo/v1/briefing/reading
+                    let fetched = try await client.interestReadingFeed()
+                    guard self.revision == owner else { return }
+                    self.applyFeed(fetched)
+                    self.refreshedAt = Date()
+                    self.error = nil
+                    if fetched.generating {
+                        self.scheduleGenerationPoll(owner: owner)
+                    }
                 }
             } catch {
                 guard self.revision == owner else { return }
                 if case AgentClientError.http(404, _, _, _) = error {
-                    // Older gateway build without reading endpoint: degrade silently.
                     self.hasLoaded = true
                     return
                 }
@@ -123,6 +173,65 @@ public final class InterestReadingStore {
         await task.value
     }
 
+    public func selectDay(_ day: String) async {
+        let trimmed = day.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        selectedDay = trimmed
+        if let cached = editionCache[trimmed] {
+            applyEdition(cached)
+        }
+        guard let client else { return }
+        let owner = revision
+        isLoadingEdition = true
+        defer { if revision == owner { isLoadingEdition = false } }
+        do {
+            let fetched = try await client.todayEdition(day: trimmed)
+            guard revision == owner, selectedDay == trimmed else { return }
+            applyEdition(fetched)
+            error = nil
+            if fetched.reading.generating {
+                scheduleGenerationPoll(owner: owner)
+            }
+        } catch {
+            guard revision == owner else { return }
+            self.error = error.localizedDescription
+        }
+    }
+
+    public func stepDay(older: Bool) async {
+        guard let idx = currentDayIndex else { return }
+        let nextIdx = older ? idx + 1 : idx - 1
+        guard availableDays.indices.contains(nextIdx) else { return }
+        await selectDay(availableDays[nextIdx])
+    }
+
+    public func regenerateTodayBriefing() async {
+        guard let client, !isRegeneratingBriefing else { return }
+        let owner = revision
+        isRegeneratingBriefing = true
+        error = nil
+        defer { if revision == owner { isRegeneratingBriefing = false } }
+        do {
+            try await client.regenerateBriefing()
+            guard revision == owner else { return }
+            selectedDay = ""
+            refreshedAt = .distantPast
+            let edition = try await client.todayEdition(day: nil)
+            guard revision == owner else { return }
+            applyEdition(edition)
+            if edition.reading.generating {
+                scheduleGenerationPoll(owner: owner)
+            }
+            if let summaries = try? await client.todayEditions(limit: 30), revision == owner {
+                editionSummaries = summaries
+                if !summaries.isEmpty { availableDays = summaries.map(\.day) }
+            }
+        } catch {
+            guard revision == owner else { return }
+            self.error = error.localizedDescription
+        }
+    }
+
     public func triggerServerRefresh() async {
         guard let client else { return }
         let owner = revision
@@ -130,7 +239,8 @@ public final class InterestReadingStore {
         error = nil
         defer { if revision == owner { isRefreshing = false } }
         do {
-            let updated = try await client.refreshInterestReading(wait: false)
+            let targetDay = selectedDay.isEmpty ? nil : selectedDay
+            let updated = try await client.refreshInterestReading(day: targetDay, wait: false)
             guard revision == owner else { return }
             applyFeed(updated)
             refreshedAt = Date()
@@ -167,6 +277,22 @@ public final class InterestReadingStore {
 
     // MARK: - Private helpers
 
+    private func applyEdition(_ edition: TodayEdition) {
+        currentEdition = edition
+        if !edition.day.isEmpty {
+            editionCache[edition.day] = edition
+            if selectedDay.isEmpty {
+                selectedDay = edition.day
+            }
+        }
+        if !edition.availableDays.isEmpty {
+            availableDays = edition.availableDays
+        } else if !edition.day.isEmpty, !availableDays.contains(edition.day) {
+            availableDays = [edition.day]
+        }
+        applyFeed(edition.reading)
+    }
+
     private func applyFeed(_ next: InterestReadingFeed) {
         feed = next
         hasLoaded = true
@@ -180,6 +306,19 @@ public final class InterestReadingStore {
                 return copy
             }
         items = visible
+        if let cur = currentEdition, cur.day == next.day || cur.day.isEmpty {
+            let updatedEdition = TodayEdition(
+                day: cur.day.isEmpty ? next.day : cur.day,
+                briefingMarkdown: cur.briefingMarkdown,
+                briefingGeneratedAt: cur.briefingGeneratedAt,
+                reading: next,
+                availableDays: cur.availableDays
+            )
+            currentEdition = updatedEdition
+            if !updatedEdition.day.isEmpty {
+                editionCache[updatedEdition.day] = updatedEdition
+            }
+        }
         persistFeedToDisk()
         prefetchImages(for: visible)
     }
@@ -191,12 +330,22 @@ public final class InterestReadingStore {
                 try? await Task.sleep(for: .seconds(4))
                 guard let self, !Task.isCancelled, self.revision == owner, let client = self.client else { return }
                 do {
-                    let fetched = try await client.interestReadingFeed()
-                    guard self.revision == owner else { return }
-                    self.applyFeed(fetched)
-                    self.refreshedAt = Date()
-                    if !fetched.generating {
-                        return
+                    let targetDay = self.selectedDay.isEmpty ? nil : self.selectedDay
+                    if let edition = try? await client.todayEdition(day: targetDay) {
+                        guard self.revision == owner else { return }
+                        self.applyEdition(edition)
+                        self.refreshedAt = Date()
+                        if !edition.reading.generating {
+                            return
+                        }
+                    } else {
+                        let fetched = try await client.interestReadingFeed(day: targetDay)
+                        guard self.revision == owner else { return }
+                        self.applyFeed(fetched)
+                        self.refreshedAt = Date()
+                        if !fetched.generating {
+                            return
+                        }
                     }
                 } catch {
                     return
@@ -281,13 +430,35 @@ public final class InterestReadingStore {
     }
 
     private func hydrateFromDisk(dir: URL) {
+        let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
+        let editionURL = dir.appendingPathComponent("today-edition.json")
+        if let rawEd = try? Data(contentsOf: editionURL),
+           let savedEd = try? JSONDecoder().decode(TodayEdition.self, from: rawEd) {
+            hydrateCachedImages(for: savedEd.reading.items, in: imagesDir)
+            currentEdition = savedEd
+            if !savedEd.day.isEmpty {
+                selectedDay = savedEd.day
+                editionCache[savedEd.day] = savedEd
+            }
+            availableDays = savedEd.availableDays
+            feed = savedEd.reading
+            items = savedEd.reading.items
+            hasLoaded = !savedEd.reading.items.isEmpty || (savedEd.briefingMarkdown?.isEmpty == false)
+            return
+        }
         let feedURL = dir.appendingPathComponent("feed.json")
         guard let raw = try? Data(contentsOf: feedURL),
               let saved = try? JSONDecoder().decode(InterestReadingFeed.self, from: raw) else {
             return
         }
-        let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
-        for item in saved.items {
+        hydrateCachedImages(for: saved.items, in: imagesDir)
+        feed = saved
+        items = saved.items
+        hasLoaded = !saved.items.isEmpty
+    }
+
+    private func hydrateCachedImages(for readingItems: [InterestReadingItem], in imagesDir: URL) {
+        for item in readingItems {
             guard let fn = item.imageFile, !fn.isEmpty else { continue }
             let path = imagesDir.appendingPathComponent(fn)
             if FileManager.default.fileExists(atPath: path.path) {
@@ -298,9 +469,6 @@ public final class InterestReadingStore {
                 }
             }
         }
-        feed = saved
-        items = saved.items
-        hasLoaded = !saved.items.isEmpty
     }
 
     private func persistFeedToDisk() {
@@ -315,6 +483,19 @@ public final class InterestReadingStore {
         let feedURL = dir.appendingPathComponent("feed.json")
         if let data = try? JSONEncoder().encode(snapshot) {
             try? data.write(to: feedURL, options: .atomic)
+        }
+        if isViewingLatestDay, let cur = currentEdition {
+            let editionSnap = TodayEdition(
+                day: cur.day,
+                briefingMarkdown: cur.briefingMarkdown,
+                briefingGeneratedAt: cur.briefingGeneratedAt,
+                reading: snapshot,
+                availableDays: availableDays.isEmpty ? cur.availableDays : availableDays
+            )
+            let editionURL = dir.appendingPathComponent("today-edition.json")
+            if let data = try? JSONEncoder().encode(editionSnap) {
+                try? data.write(to: editionURL, options: .atomic)
+            }
         }
     }
 }

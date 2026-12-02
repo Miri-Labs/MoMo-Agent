@@ -63,6 +63,15 @@ def permitted_route(method, path):
         if method in ('GET', 'POST') and (method == 'POST' or parts.path == '/momo/v1/proactive'):
             return parts.path, False, False
         return None
+    if not context and parts.path in ('/momo/v1/briefing/editions', '/momo/v1/briefing/edition'):
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if method == 'GET' and parts.path == '/momo/v1/briefing/editions':
+            if not query or (set(query) == {'limit'} and len(query['limit']) == 1 and query['limit'][0].isdigit() and 1 <= int(query['limit'][0]) <= 90):
+                return path, False, False
+        if method == 'GET' and parts.path == '/momo/v1/briefing/edition':
+            if not query or (set(query) == {'day'} and len(query['day']) == 1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}', query['day'][0])):
+                return path, False, False
+        return None
     if not context and parts.path.startswith('/momo/v1/briefing/reading'):
         suffix = parts.path.removeprefix('/momo/v1/briefing/reading')
         query = parse_qs(parts.query, keep_blank_values=True)

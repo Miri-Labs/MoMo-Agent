@@ -387,6 +387,24 @@ class InterestReadingRTCRouteTests(unittest.TestCase):
             ("/momo/v1/briefing/reading/feedback", False, False),
         )
         self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/briefing/editions"),
+            ("/momo/v1/briefing/editions", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/briefing/editions?limit=30"),
+            ("/momo/v1/briefing/editions?limit=30", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/briefing/edition"),
+            ("/momo/v1/briefing/edition", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/briefing/edition?day=2026-11-30"),
+            ("/momo/v1/briefing/edition?day=2026-11-30", False, False),
+        )
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/edition?day=invalid"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/editions?limit=999"))
+        self.assertEqual(
             rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading/image/abcdef0123456789abcdef01.jpg"),
             ("/momo/v1/briefing/reading/image/abcdef0123456789abcdef01.jpg", False, False),
         )
@@ -497,6 +515,62 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(fb_resp.status, 200)
         after = await (await self.client.get("/momo/v1/briefing/reading", headers=headers)).json()
         self.assertEqual(after["items"], [])
+
+    async def test_today_editions_merges_archive_briefing_md_and_chat_history(self) -> None:
+        headers = {"Authorization": "Bearer test-secret-key"}
+        # 1. Historical chat bubble from conversation.sqlite
+        self.gateway.store.append_assistant(
+            "dream-briefing:2026-11-30",
+            "# 晨间简报 · 2026-11-30\n\n## 状态与节律\n旧期历史简报内容。",
+            1_796_000_000.0,
+        )
+        # 2. Current BRIEFING.md in memories/
+        (self.data_dir / "memories").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "memories/BRIEFING.md").write_text(
+            "# 晨间简报 · 2026-12-02\n\n## 状态与节律\n今日简报正文。\n",
+            encoding="utf-8",
+        )
+        # 3. Reading items for today
+        store = ir.InterestReadingStore(self.data_dir)
+        store.save_edition(
+            "2026-12-02",
+            [
+                {
+                    "id": "ir_ed_1",
+                    "title": "Sample Read",
+                    "source": "Anthropic",
+                    "url": "https://anthropic.com/research/sample",
+                    "hook": "测试钩子",
+                    "reason": "测试理由。",
+                    "topic_slug": "sample-read",
+                }
+            ],
+            now=time.time(),
+        )
+
+        editions_resp = await self.client.get("/momo/v1/briefing/editions?limit=10", headers=headers)
+        self.assertEqual(editions_resp.status, 200)
+        editions = (await editions_resp.json())["editions"]
+        self.assertEqual([e["day"] for e in editions], ["2026-12-02", "2026-11-30"])
+        self.assertEqual(editions[0]["reading_count"], 1)
+        self.assertEqual(editions[1]["reading_count"], 0)
+
+        # Fetch historical edition by day
+        old_resp = await self.client.get("/momo/v1/briefing/edition?day=2026-11-30", headers=headers)
+        self.assertEqual(old_resp.status, 200)
+        old_body = await old_resp.json()
+        self.assertEqual(old_body["day"], "2026-11-30")
+        self.assertIn("旧期历史简报内容", old_body["briefing_markdown"])
+        self.assertEqual(old_body["reading"]["items"], [])
+        self.assertEqual(old_body["available_days"], ["2026-12-02", "2026-11-30"])
+
+        # Fetch default (latest) edition
+        cur_resp = await self.client.get("/momo/v1/briefing/edition", headers=headers)
+        self.assertEqual(cur_resp.status, 200)
+        cur_body = await cur_resp.json()
+        self.assertEqual(cur_body["day"], "2026-12-02")
+        self.assertIn("今日简报正文", cur_body["briefing_markdown"])
+        self.assertEqual(len(cur_body["reading"]["items"]), 1)
 
 
 if __name__ == "__main__":
