@@ -73,7 +73,7 @@ struct DesktopRoot: View {
                         openWindow(id: MoMoAgentMacApp.settingsID)
                     }
                 )
-                .frame(width: sidebarLabelsVisible ? 74 : 58)
+                .frame(width: sidebarLabelsVisible ? 72 : 56)
 
                 // Floating white workspace card framed against the outer gray shell (#F2F2F4 / #0D0D0F).
                 VStack(spacing: 0) {
@@ -254,9 +254,9 @@ private struct DesktopTopChromeBar: View {
             DesktopWindowDragRegion()
 
             HStack(spacing: 0) {
-                // Keep clear of native traffic lights (~70pt) and align flush with the sculpted rail edge.
+                // Keep clear of native traffic lights (~70pt) and align flush with the B3 ink-nib rail edge.
                 Color.clear
-                    .frame(width: sidebarLabelsVisible ? 74 : 72)
+                    .frame(width: 72)
                     .allowsHitTesting(false)
 
                 DesktopSidebarToggleButton(sidebarVisible: sidebarLabelsVisible) {
@@ -378,9 +378,9 @@ struct DesktopRightInspectorContainer<Content: View>: View {
     }
 }
 
-/// Sculpted narrow monochrome ink rail resting directly on the outer desktop shell.
-/// Defaults to a crisp 74pt icon + micro-caption rail (`showLabels == true`) and toggles to a
-/// 58pt icon-only rail (`showLabels == false`) while preserving all ⌘1–⌘4 / ⌘, affordances.
+/// Airy narrow editorial rail resting directly on the outer desktop shell (B3: left ink nib + soft tonal tint).
+/// Defaults to a 72pt icon + micro-caption rail (`showLabels == true`) and toggles to a
+/// 56pt icon-only rail (`showLabels == false`) while preserving all ⌘1–⌘4 / ⌘, affordances.
 private struct DesktopSidebarRail: View {
     let selection: String
     let online: Bool
@@ -391,7 +391,7 @@ private struct DesktopSidebarRail: View {
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
     @State private var flagsMonitor: Any?
-    @Namespace private var activePillNamespace
+    @Namespace private var activeNibNamespace
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private var brandHelpText: String {
@@ -406,7 +406,7 @@ private struct DesktopSidebarRail: View {
     var body: some View {
         VStack(alignment: .center, spacing: 0) {
             DesktopSidebarBrandBadge(
-                size: showLabels ? 32 : 28,
+                size: showLabels ? 30 : 27,
                 online: online,
                 busy: busy,
                 helpText: brandHelpText
@@ -414,15 +414,15 @@ private struct DesktopSidebarRail: View {
                 onSelect("chat")
             }
             .padding(.top, 4)
-            .padding(.bottom, 14)
+            .padding(.bottom, 12)
 
             Capsule()
-                .fill(MoMoPalette.ink.opacity(0.08))
-                .frame(width: 18, height: 1)
+                .fill(MoMoPalette.ink.opacity(0.085))
+                .frame(width: 16, height: 1)
                 .padding(.bottom, 14)
                 .accessibilityHidden(true)
 
-            VStack(spacing: showLabels ? 9 : 7) {
+            VStack(spacing: 7) {
                 DesktopSidebarRailItem(
                     title: "首页",
                     helpText: "首页（⌘1）",
@@ -433,7 +433,7 @@ private struct DesktopSidebarRail: View {
                     keycap: commandHeld ? "⌘1" : nil,
                     showBusyDot: busy && selection != "chat",
                     accessibilityID: "desktop.destination.chat",
-                    namespace: activePillNamespace
+                    namespace: activeNibNamespace
                 ) {
                     onSelect("chat")
                 }
@@ -448,7 +448,7 @@ private struct DesktopSidebarRail: View {
                     keycap: commandHeld ? "⌘2" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.sources",
-                    namespace: activePillNamespace
+                    namespace: activeNibNamespace
                 ) {
                     onSelect("sources")
                 }
@@ -463,7 +463,7 @@ private struct DesktopSidebarRail: View {
                     keycap: commandHeld ? "⌘3" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.today",
-                    namespace: activePillNamespace
+                    namespace: activeNibNamespace
                 ) {
                     onSelect("today")
                 }
@@ -478,19 +478,20 @@ private struct DesktopSidebarRail: View {
                     keycap: commandHeld ? "⌘4" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.memory",
-                    namespace: activePillNamespace
+                    namespace: activeNibNamespace
                 ) {
                     onSelect("memory")
                 }
             }
-            .animation(reducedMotion ? nil : .spring(duration: 0.30, bounce: 0.12), value: selection)
+            .frame(maxWidth: .infinity)
+            .animation(reducedMotion ? nil : .spring(duration: 0.30, bounce: 0.14), value: selection)
 
             Spacer(minLength: 16)
                 .background(DesktopWindowDragRegion())
 
             Capsule()
-                .fill(MoMoPalette.ink.opacity(0.08))
-                .frame(width: 18, height: 1)
+                .fill(MoMoPalette.ink.opacity(0.085))
+                .frame(width: 16, height: 1)
                 .padding(.bottom, 10)
                 .accessibilityHidden(true)
 
@@ -837,7 +838,7 @@ private struct DesktopRightPanelToggleButton: View {
     }
 }
 
-/// Sculpted high-contrast monochrome rail destination with gliding ink capsule and crisp micro-label.
+/// Editorial narrow-rail destination (B3): gliding 3pt left-edge ink bookmark nib + soft tonal icon tint.
 private struct DesktopSidebarRailItem: View {
     let title: String
     let helpText: String
@@ -853,48 +854,35 @@ private struct DesktopSidebarRailItem: View {
     @State private var hovered = false
     @Environment(\.colorScheme) private var colorScheme
 
-    private var activePillFill: Color {
+    private var activeTintFill: Color {
         colorScheme == .dark
-            ? Color(.sRGB, red: 234.0 / 255, green: 234.0 / 255, blue: 238.0 / 255, opacity: 1.0)
-            : Color(.sRGB, red: 28.0 / 255, green: 28.0 / 255, blue: 31.0 / 255, opacity: 1.0)
-    }
-
-    private var activeIconForeground: Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 20.0 / 255, green: 20.0 / 255, blue: 22.0 / 255, opacity: 1.0)
-            : Color(.sRGB, red: 250.0 / 255, green: 250.0 / 255, blue: 250.0 / 255, opacity: 1.0)
+            ? Color.white.opacity(0.075)
+            : MoMoPalette.ink.opacity(0.06)
     }
 
     var body: some View {
         let tileWidth: CGFloat = showLabel ? 42 : 38
-        let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let tileShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let nibShape = UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 2.5,
+            topTrailingRadius: 2.5,
+            style: .continuous
+        )
 
         let btn = Button(action: action) {
             VStack(spacing: 3.5) {
                 ZStack {
                     if isSelected {
-                        tileShape
-                            .fill(activePillFill)
-                            .shadow(
-                                color: colorScheme == .dark ? .clear : Color.black.opacity(0.14),
-                                radius: 6,
-                                x: 0,
-                                y: 2
-                            )
-                            .overlay {
-                                tileShape.strokeBorder(
-                                    Color.white.opacity(colorScheme == .dark ? 0.30 : 0.14),
-                                    lineWidth: 0.5
-                                )
-                            }
-                            .matchedGeometryEffect(id: "desktop.rail.activePill", in: namespace)
+                        tileShape.fill(activeTintFill)
                     } else if hovered {
                         tileShape.fill(MoMoPalette.hoverFill)
                     }
 
                     Image(systemName: isSelected ? activeIcon : icon)
                         .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? activeIconForeground : (hovered ? MoMoPalette.ink : MoMoPalette.muted))
+                        .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink : MoMoPalette.muted))
                         .accessibilityHidden(true)
 
                     if showBusyDot {
@@ -921,19 +909,31 @@ private struct DesktopSidebarRailItem: View {
                             Text(LocalizedStringKey(title))
                                 .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
                                 .tracking(-0.08)
-                                .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.9)))
+                                .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.86)))
                         }
                     }
                     .lineLimit(1)
                     .frame(height: 13)
                 }
             }
-            .frame(width: showLabel ? 58 : 44)
+            .frame(maxWidth: .infinity)
             .padding(.vertical, showLabel ? 2 : 1)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
         .onHover { hovered = $0 }
+        .overlay(alignment: .topLeading) {
+            // Keep the 3pt bookmark nib anchored flush to the window edge while the tile scales on press.
+            if isSelected {
+                nibShape
+                    .fill(MoMoPalette.ink)
+                    .frame(width: 3, height: 20)
+                    .padding(.top, showLabel ? 9 : 8)
+                    .matchedGeometryEffect(id: "desktop.rail.activeNib", in: namespace)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .help(helpText)
         .accessibilityLabel(LocalizedStringKey(title))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -966,7 +966,7 @@ private struct DesktopSidebarRailUtilityButton: View {
                     .frame(width: tileWidth, height: 34)
                     .background(
                         hovered ? MoMoPalette.hoverFill : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                     .accessibilityHidden(true)
 
@@ -987,7 +987,7 @@ private struct DesktopSidebarRailUtilityButton: View {
                     .frame(height: 13)
                 }
             }
-            .frame(width: showLabel ? 58 : 44)
+            .frame(width: showLabel ? 56 : 44)
             .padding(.vertical, showLabel ? 2 : 1)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
