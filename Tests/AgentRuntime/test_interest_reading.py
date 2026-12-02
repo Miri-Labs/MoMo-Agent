@@ -896,6 +896,29 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             self.assertIsNotNone(by_id["ir_missing_img"]["image_file"])
             self.assertTrue((store.images_dir / by_id["ir_missing_img"]["image_file"]).is_file())
 
+    def test_make_subscribed_cover_generator_resolves_codex_generator(self) -> None:
+        from unittest.mock import patch
+
+        gen_bytes = _make_jpeg_bytes(1536, 1024, color=(170, 160, 140))
+
+        class FakeCodexGen:
+            def __init__(self, data_dir):
+                self.data_dir = data_dir
+
+            def availability(self):
+                return {"provider": "openai-codex", "supported": True, "service_status": "ready"}
+
+            def generate_reading_cover(self, **kwargs):
+                self.last_kwargs = kwargs
+                return gen_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("life_illustration_generator.CodexIllustrationGenerator", FakeCodexGen):
+                fn = ir._make_subscribed_cover_generator(Path(tmp))
+                self.assertIsNotNone(fn)
+                out = fn({"id": "ir_123", "title": "Test Title", "hook": "Test Hook", "topic_slug": "test"})
+                self.assertEqual(out, gen_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
