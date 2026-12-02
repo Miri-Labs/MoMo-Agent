@@ -226,6 +226,149 @@ public actor TailscaleNode {
         }
     }
 
+    public struct DirectHTTPMetadata: Decodable, Sendable {
+        public let status: Int
+        public let contentType: String?
+        public let retryAfter: String?
+        public let proto: String?
+
+        enum CodingKeys: String, CodingKey {
+            case status
+            case contentType = "content_type"
+            case retryAfter = "retry_after"
+            case proto
+        }
+
+        public init(status: Int, contentType: String?, retryAfter: String?, proto: String? = nil) {
+            self.status = status
+            self.contentType = contentType
+            self.retryAfter = retryAfter
+            self.proto = proto
+        }
+    }
+
+    /// Native in-memory FFI stream directly over `tsnet.Server.Dial` + Go h2c/h1 lane pools,
+    /// bypassing `URLSession`, `CFNetwork`, and `127.0.0.1` loopback TCP listeners completely.
+    public final class DirectHTTPStream: @unchecked Sendable {
+        public let metadata: DirectHTTPMetadata
+        private let lock = NSLock()
+        private var streamID: Int32?
+
+        public init(streamID: Int32, metadata: DirectHTTPMetadata) {
+            self.streamID = streamID
+            self.metadata = metadata
+        }
+
+        deinit {
+            close()
+        }
+
+        public func close() {
+            let id: Int32? = lock.withLock {
+                defer { streamID = nil }
+                return streamID
+            }
+            if let id {
+                _ = TsnetMoMoStreamClose(id)
+            }
+        }
+
+        public func readChunk(maxBytes: Int = 65536) async throws -> Data? {
+            let id: Int32? = lock.withLock { streamID }
+            guard let id else { return nil }
+            let cap = max(1024, min(maxBytes, 256 * 1024))
+            return try await withTaskCancellationHandler {
+                try await Task.detached(priority: .userInitiated) {
+                    var buffer = Data(count: cap)
+                    let result: Int32 = buffer.withUnsafeMutableBytes { raw in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -5 }
+                        return TsnetMoMoStreamRead(id, ptr, cap)
+                    }
+                    if result > 0 {
+                        buffer.count = Int(result)
+                        return buffer
+                    }
+                    if result == 0 {
+                        return nil
+                    }
+                    throw TailscaleNode.mapDirectError(result)
+                }.value
+            } onCancel: {
+                self.close()
+            }
+        }
+    }
+
+    nonisolated internal static func mapDirectError(_ code: Int32) -> Error {
+        switch code {
+        case -2: return URLError(.timedOut)
+        case -3: return CancellationError()
+        case -4: return URLError(.networkConnectionLost)
+        case -5: return URLError(.badURL)
+        case -6: return URLError(.cannotConnectToHost)
+        default: return URLError(.cannotConnectToHost)
+        }
+    }
+
+    /// Opens an in-memory FFI HTTP stream directly over Go's h2c/h1 lane pools (zero loopback TCP).
+    public func openDirectStream(
+        peer: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data?,
+        lane: String,
+        resetLane: Bool = false,
+        timeoutMs: Int32 = 95_000
+    ) async throws -> DirectHTTPStream {
+        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
+        struct DirectRequestSpec: Encodable {
+            let peer: String
+            let method: String
+            let path: String
+            let headers: [String: String]
+            let lane: String
+            let reset_lane: Bool
+            let timeout_ms: Int32
+        }
+        let spec = DirectRequestSpec(
+            peer: peer, method: method, path: path, headers: headers,
+            lane: lane, reset_lane: resetLane, timeout_ms: timeoutMs
+        )
+        let encoded = try JSONEncoder().encode(spec)
+        guard let jsonString = String(data: encoded, encoding: .utf8) else {
+            throw URLError(.badURL)
+        }
+        let bodyCopy = body
+        return try await Task.detached(priority: .userInitiated) {
+            var metaPtr: UnsafeMutablePointer<CChar>?
+            let streamID: Int32
+            if let bodyCopy, !bodyCopy.isEmpty {
+                streamID = bodyCopy.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                    return TsnetMoMoStreamOpen(handle, jsonString, ptr, bodyCopy.count, &metaPtr)
+                }
+            } else {
+                streamID = TsnetMoMoStreamOpen(handle, jsonString, nil, 0, &metaPtr)
+            }
+            guard streamID > 0, let metaPtr else {
+                if let metaPtr { free(metaPtr) }
+                throw TailscaleNode.mapDirectError(streamID)
+            }
+            defer { free(metaPtr) }
+            let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
+            let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
+            return DirectHTTPStream(streamID: streamID, metadata: metadata)
+        }.value
+    }
+
+    /// Immediately resets a single lane's (or all lanes' if nil/"*") Go upstream h2c/h1 transport.
+    public func resetLane(_ lane: String? = nil) async {
+        guard let handle = tailscale else { return }
+        let target = lane ?? "*"
+        _ = await Task.detached { TsnetMoMoResetLane(handle, target) }.value
+    }
+
     /// Brings up the Tailscale server
     ///
     /// @See tailscale_up in Tailscale.h

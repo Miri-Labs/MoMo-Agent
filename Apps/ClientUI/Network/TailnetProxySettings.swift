@@ -2,17 +2,18 @@ import Foundation
 
 struct TailnetProxySettings: Codable, Equatable, Sendable {
     enum Mode: String, Codable, CaseIterable, Identifiable {
-        case system, manual, direct
+        case auto, system, manual, direct
         var id: String { rawValue }
         var title: String {
             switch self {
+            case .auto: String(localized: "智能直连优先")
             case .system: String(localized: "跟随系统")
             case .manual: String(localized: "手动")
             case .direct: String(localized: "不使用代理")
             }
         }
     }
-    var mode: Mode = .system
+    var mode: Mode = .auto
     var address = ""
 
     func validated() throws -> Self {

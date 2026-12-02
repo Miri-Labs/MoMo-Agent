@@ -420,4 +420,43 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(restorations, 2)
         XCTAssertEqual(manager.state, .ready)
     }
+
+    func testSilentRecoveryGraceWindowHidesRedBannerOnFirstAutoRetry() async throws {
+        var shouldFail = true
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in
+                if shouldFail { throw URLError(.timedOut) }
+            },
+            onFailure: { _ in },
+            onRestored: {}
+        )
+        manager.livenessInterval = nil
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        // 1st automatic failure: calm silent-recovery grace state (no alarming red error flash).
+        await (try XCTUnwrap(manager.request(.foreground))).value
+        XCTAssertEqual(manager.state, .retrying)
+        XCTAssertEqual(manager.retryAttempts, 1)
+        XCTAssertTrue(manager.isSilentRecovering)
+
+        // 2nd consecutive automatic failure: surface full error/diagnosis UI.
+        await (try XCTUnwrap(manager.request(.retry))).value
+        XCTAssertEqual(manager.retryAttempts, 2)
+        XCTAssertFalse(manager.isSilentRecovering)
+
+        // Explicit manual retry failure: always show immediate feedback (never silently hidden).
+        manager.reset(clearHistory: true)
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.manual))).value
+        XCTAssertEqual(manager.retryAttempts, 1)
+        XCTAssertFalse(manager.isSilentRecovering)
+
+        // Recovery clears silent-recovery flag cleanly.
+        shouldFail = false
+        await (try XCTUnwrap(manager.request(.foreground))).value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertFalse(manager.isSilentRecovering)
+    }
 }

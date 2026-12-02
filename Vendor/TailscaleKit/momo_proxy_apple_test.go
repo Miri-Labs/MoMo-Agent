@@ -88,8 +88,50 @@ func TestMoMoAppleProxyValidation(t *testing.T) {
 			t.Fatalf("accepted invalid address %q", value)
 		}
 	}
+	if _, err := parseAppleProxy("auto", ""); err != nil {
+		t.Fatalf("expected auto mode to be accepted, got %v", err)
+	}
 	if _, err := parseAppleProxy("unknown", ""); err == nil {
 		t.Fatal("accepted invalid mode")
+	}
+}
+
+func TestMoMoAppleAutoProxyDirectFirstWithSystemFallback(t *testing.T) {
+	u, _ := url.Parse("https://derp20b.tailscale.com/derp")
+	sysProxy, _ := url.Parse("http://127.0.0.1:7890")
+
+	// 1. Direct reachable -> bypasses system proxy (faster + avoids Clash reloads).
+	got, err := resolveAppleProxyWithProbe(u, appleProxyPolicy{mode: "auto"}, func(*url.URL) (*url.URL, error) {
+		return sysProxy, nil
+	}, func(*url.URL) bool { return true })
+	if err != nil || got != nil {
+		t.Fatalf("expected direct (nil proxy) when direct is reachable, got proxy=%v err=%v", got, err)
+	}
+
+	// 2. Direct unreachable -> seamlessly falls back to system proxy.
+	got, err = resolveAppleProxyWithProbe(u, appleProxyPolicy{mode: "auto"}, func(*url.URL) (*url.URL, error) {
+		return sysProxy, nil
+	}, func(*url.URL) bool { return false })
+	if err != nil || got == nil || got.String() != sysProxy.String() {
+		t.Fatalf("expected fallback to system proxy, got proxy=%v err=%v", got, err)
+	}
+
+	// 3. Unsupported PAC system proxy + direct reachable -> bypasses PAC cleanly!
+	pacErr := errors.New("system proxy uses PAC")
+	got, err = resolveAppleProxyWithProbe(u, appleProxyPolicy{mode: "auto"}, func(*url.URL) (*url.URL, error) {
+		return nil, pacErr
+	}, func(*url.URL) bool { return true })
+	if err != nil || got != nil {
+		t.Fatalf("expected direct bypass when PAC fails but direct works, got proxy=%v err=%v", got, err)
+	}
+
+	// 4. No system proxy configured -> returns direct with zero probe overhead.
+	probeCalls := 0
+	got, err = resolveAppleProxyWithProbe(u, appleProxyPolicy{mode: "auto"}, func(*url.URL) (*url.URL, error) {
+		return nil, nil
+	}, func(*url.URL) bool { probeCalls++; return true })
+	if err != nil || got != nil || probeCalls != 0 {
+		t.Fatalf("expected 0 probe calls without system proxy, got calls=%d proxy=%v err=%v", probeCalls, got, err)
 	}
 }
 

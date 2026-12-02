@@ -219,6 +219,7 @@ private struct RemoteConversationView: View {
                     isRetrying: agent.connectionManager.state == .retrying,
                     isUnavailable: agent.connectionManager.state == .unavailable,
                     isAuthenticationRequired: agent.connectionManager.state == .authenticationRequired,
+                    isSilentRecovering: agent.connectionManager.isSilentRecovering,
                     diagnosis: agent.connectionManager.diagnosis,
                     hostStall: agent.connectionManager.lastHostStall,
                     onDismissHostStall: { agent.connectionManager.dismissHostStall() }

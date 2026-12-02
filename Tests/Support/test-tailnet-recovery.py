@@ -34,6 +34,35 @@ public enum Probe {
     nonisolated(unsafe) private static var upCalls = 0
     nonisolated(unsafe) private static var resumeRunningOnUp = false
     nonisolated(unsafe) private static var mappedPeers: [String] = []
+    nonisolated(unsafe) private static var directStreamOpens: [(peer: String, path: String, lane: String, resetLane: Bool)] = []
+    nonisolated(unsafe) private static var directFailNext = 0
+    nonisolated(unsafe) private static var directFailError: Error = URLError(.timedOut)
+    nonisolated(unsafe) private static var laneResets: [String] = []
+    public static func resetDirectStats(failNext: Int = 0, error: Error = URLError(.timedOut)) {
+        lock.withLock {
+            directStreamOpens.removeAll()
+            directFailNext = failNext
+            directFailError = error
+            laneResets.removeAll()
+        }
+    }
+    public static var directOpens: [(peer: String, path: String, lane: String, resetLane: Bool)] {
+        lock.withLock { directStreamOpens }
+    }
+    public static var recordedLaneResets: [String] { lock.withLock { laneResets } }
+    static func recordDirectOpen(peer: String, path: String, lane: String, resetLane: Bool) -> Error? {
+        lock.withLock {
+            directStreamOpens.append((peer, path, lane, resetLane))
+            if directFailNext > 0 {
+                directFailNext -= 1
+                return directFailError
+            }
+            return nil
+        }
+    }
+    static func recordLaneReset(_ lane: String) {
+        lock.withLock { laneResets.append(lane) }
+    }
     public static func setBridgeOverride(_ address: String?) {
         lock.withLock { bridgeOverride = address }
     }
@@ -131,6 +160,58 @@ public actor TailscaleNode {
     }
     public func startLoginInteractiveInMemory() async throws {
         Probe.requestLogin()
+    }
+    public struct DirectHTTPMetadata: Decodable, Sendable {
+        public let status: Int
+        public let contentType: String?
+        public let retryAfter: String?
+        public let proto: String?
+        public init(status: Int, contentType: String?, retryAfter: String?, proto: String? = nil) {
+            self.status = status
+            self.contentType = contentType
+            self.retryAfter = retryAfter
+            self.proto = proto
+        }
+    }
+    public final class DirectHTTPStream: @unchecked Sendable {
+        public let metadata: DirectHTTPMetadata
+        private let lock = NSLock()
+        private var chunks: [Data]
+        private var closed = false
+        public init(metadata: DirectHTTPMetadata, chunks: [Data]) {
+            self.metadata = metadata
+            self.chunks = chunks
+        }
+        public func close() {
+            lock.withLock { closed = true; chunks.removeAll() }
+        }
+        public func readChunk(maxBytes: Int = 65536) async throws -> Data? {
+            lock.withLock {
+                if closed || chunks.isEmpty { return nil }
+                return chunks.removeFirst()
+            }
+        }
+    }
+    public func openDirectStream(
+        peer: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data?,
+        lane: String,
+        resetLane: Bool = false,
+        timeoutMs: Int32 = 95_000
+    ) async throws -> DirectHTTPStream {
+        if let err = Probe.recordDirectOpen(peer: peer, path: path, lane: lane, resetLane: resetLane) {
+            throw err
+        }
+        return DirectHTTPStream(
+            metadata: DirectHTTPMetadata(status: 200, contentType: "application/json", retryAfter: nil, proto: "HTTP/2.0"),
+            chunks: [Data("{\"ok\":true,\"direct\":true}".utf8)]
+        )
+    }
+    public func resetLane(_ lane: String? = nil) async {
+        Probe.recordLaneReset(lane ?? "*")
     }
 }
 public struct LocalAPIClient {
@@ -389,7 +470,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(network.node === currentNode)
         try await network.updateProxy(TailnetProxySettings())
         try await network.start()
-        precondition(network.proxySettings.mode == .system)
+        precondition(network.proxySettings.mode == .auto)
         await network.close()
         try Data("broken".utf8).write(to: directory.appendingPathComponent("connection-proxy.json"))
         let corrupt = EmbeddedTailnet(directory: directory, device: "fixture")
@@ -805,7 +886,48 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setFailEnsureProxy(false)
 
         await zombieNet.close()
-        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, h2c bridge headers and pre-header retry")
+        try await testDirectInMemoryFFI()
+        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, direct FFI stream & lane reset")
+    }
+
+    @MainActor static func testDirectInMemoryFFI() async throws {
+        // Regression: Direct in-memory FFI transport bypasses loopback 127.0.0.1 completely,
+        // never triggers loopback proxy rebuilds, supports unpooled freshProbe ("probe" lane),
+        // and invokes per-lane Go resetLane on transient failure.
+        let directDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directDir) }
+        Probe.useHealthyProxy(false) // Even with unavailable loopback proxy, direct FFI MUST succeed!
+        Probe.configureState("Running", peers: ["100.118.16.18"])
+        Probe.resetDirectStats(failNext: 1, error: URLError(.networkConnectionLost))
+        let directNet = EmbeddedTailnet(directory: directDir, device: "fixture")
+        precondition(directNet.usesDirectInMemoryStream, "Production mode (no URLProtocol) must use direct in-memory FFI")
+        let directTransport = EmbeddedTailnetTransport(
+            network: directNet,
+            endpoint: URL(string: "http://100.118.16.18:8767")!
+        )
+        var directReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/v1/capabilities")!)
+        directReq.httpMethod = "GET"
+        guard let directStream = try await directTransport.open(directReq) else {
+            preconditionFailure("Expected EmbeddedTailnetTransport to handle tailnet host over direct FFI")
+        }
+        precondition(directStream.status == 200)
+        var directBody = Data()
+        for try await chunk in directStream.chunks { directBody.append(chunk) }
+        precondition(String(decoding: directBody, as: UTF8.self).contains("\"direct\":true"))
+        let opens = Probe.directOpens
+        precondition(opens.count == 2 && opens[0].lane == "interactive" && !opens[0].resetLane && opens[1].resetLane,
+                     "Expected first attempt on interactive lane and automatic retry with resetLane=true; got \(opens)")
+        // Verify freshProbe routes to unpooled "probe" lane.
+        let freshStream = try await directNet.openDirectByteStream(directReq, lane: .interactive, freshProbe: true, timeoutMs: 3_000)
+        precondition(freshStream.status == 200)
+        freshStream.cancel()
+        precondition(Probe.directOpens.last?.lane == "probe", "freshProbe must use unpooled 'probe' lane")
+        // Verify recordProbeFailure escalates with immediate Go lane reset.
+        directNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(Probe.recordedLaneResets.contains("interactive"), "recordProbeFailure must invoke node.resetLane('interactive')")
+        await directNet.close()
+        Probe.useHealthyProxy(true)
     }
 }
 

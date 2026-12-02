@@ -87,6 +87,9 @@ struct EmbeddedTailnetTransport: AgentTransport {
             diagnostics.recordAttempt(tagged, event: "start", lane: lane)
         }
         let request = tagged
+        if await network.usesDirectInMemoryStream {
+            return try await network.openDirectByteStream(request, lane: lane)
+        }
         let session: URLSession
         do {
             session = try await network.connectedSession(peer: endpoint.host, lane: lane)

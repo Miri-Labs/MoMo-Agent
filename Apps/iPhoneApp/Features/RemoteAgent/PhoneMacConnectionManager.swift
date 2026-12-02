@@ -67,6 +67,12 @@ final class PhoneMacConnectionManager {
     private(set) var lastConfirmedAt: Date?
     private(set) var restorationCount: UInt64 = 0
     private(set) var retryAttempts = 0
+    private(set) var lastAttemptWasManual = false
+    /// True during the first automatic background retry so brief Mac restarts or mobile NAT
+    /// hiccups recover quietly without flashing an alarming error banner.
+    var isSilentRecovering: Bool {
+        state == .retrying && retryAttempts <= 1 && !lastAttemptWasManual
+    }
     var traceIDs: [String: String] { ["attempt": attemptID.uuidString, "generation": generation.uuidString] }
 
     @ObservationIgnored var longSuspensionThreshold: Duration = defaultLongSuspensionThreshold
@@ -225,6 +231,7 @@ final class PhoneMacConnectionManager {
         betterRouteTask?.cancel(); betterRouteTask = nil
         failures = 0
         retryAttempts = 0
+        lastAttemptWasManual = false
         consecutiveLivenessMisses = 0
         needsRestoreNotification = true
         lastProof = nil
@@ -368,6 +375,7 @@ final class PhoneMacConnectionManager {
             return nil
         }
         cancelTimer()
+        lastAttemptWasManual = (trigger == .manual)
         if trigger == .manual {
             failures = 0
             retryAttempts = 0
