@@ -24,8 +24,10 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var up: Task<Void, Never>?
     @ObservationIgnored private var sessions: [TailnetLane: URLSession] = [:]
+    @ObservationIgnored private var pendingLaneResets = Set<TailnetLane>()
     @ObservationIgnored private var clientProxy: TailscaleNode.ClientProxyConfig?
     @ObservationIgnored private var interactiveConsecutiveTimeouts = 0
+    @ObservationIgnored private var consecutiveProbeTimeouts = 0
     @ObservationIgnored private var closing: Task<Void, Never>?
     /// Explicit finite recovery intent replacing 7 scattered boolean flags.
     private struct RecoveryState {
@@ -109,6 +111,7 @@ final class EmbeddedTailnet {
     /// a pooled connection is silently half-open (iOS suspended socket kill) while Mac answers fresh probes.
     func rotatePoolsForSilentSocket(peer: String?) {
         diagnostics.recordLink("silentSocket", "rotating-pools")
+        pendingLaneResets = Set(TailnetLane.allCases)
         invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
         if node != nil {
             recovery.requestWake(.rebindAndRestun)
@@ -126,12 +129,13 @@ final class EmbeddedTailnet {
         }
     }
 
-    /// Creates a brand-new ephemeral URLSession + bridged request bypassing cached lane pools so
-    /// `PhoneMacConnectionManager`'s silent-socket detector can test whether Mac answers fresh connections.
+    /// Creates a brand-new ephemeral URLSession + bridged request routed over the bridge's unpooled
+    /// `probe` lane so `PhoneMacConnectionManager`'s silent-socket detector always tests a genuinely
+    /// fresh TCP/h2c dial instead of piling onto a dead pooled `interactive` connection.
     func makeFreshProbeRequest(_ request: URLRequest) async throws -> (URLSession, URLRequest) {
         guard let node, state == "Running" else { throw TailnetError.unavailable }
         let (configuration, bridge) = try await Self.makeTailnetSessionConfiguration(node, protocolClasses: sessionProtocolClasses)
-        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForRequest = 5
         configuration.httpMaximumConnectionsPerHost = 2
         guard let originalURL = request.url, TailnetEndpoint.accepts(originalURL),
               let peerHost = originalURL.host, let peerPort = originalURL.port else {
@@ -148,10 +152,10 @@ final class EmbeddedTailnet {
         guard let bridgedURL = components.url else { throw TailnetError.invalidEndpoint }
         var bridged = request
         bridged.url = bridgedURL
-        bridged.timeoutInterval = 3
+        bridged.timeoutInterval = 5
         bridged.setValue(bridge.token, forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth")
         bridged.setValue("\(peerHost):\(peerPort)", forHTTPHeaderField: "X-MoMo-Tailnet-Peer")
-        bridged.setValue(TailnetLane.interactive.rawValue, forHTTPHeaderField: "X-MoMo-Lane")
+        bridged.setValue("probe", forHTTPHeaderField: "X-MoMo-Lane")
         let session = URLSession(configuration: configuration, delegate: TailnetNoRedirects(diagnostics: diagnostics), delegateQueue: nil)
         return (session, bridged)
     }
@@ -230,7 +234,7 @@ final class EmbeddedTailnet {
                     return try await start()
                 }
                 if state == "Running" {
-                    needsRestart = false
+                    if consecutiveProbeTimeouts < 4 { needsRestart = false }
                 } else if needsRestart {
                     if canRebuildForRecoveryNow {
                         try await rebuildForRecovery()
@@ -496,7 +500,7 @@ final class EmbeddedTailnet {
         if let peer {
             diagnostics.recordLink("peerMap", "mapped")
             startPeerWarmupIfNeeded(peer, node: node)
-            try await awaitPeerWarmupIfRunning(maxWait: .milliseconds(1200))
+            try await awaitPeerWarmupIfRunning(maxWait: .milliseconds(350))
             guard attempt == generation, sessionAttempt == sessionGeneration else { throw CancellationError() }
         }
         if let cached = sessions[lane], clientProxy != nil { return cached }
@@ -733,6 +737,27 @@ final class EmbeddedTailnet {
         }
     }
 
+    /// Called after host system sleep/wake (e.g. macOS `didWakeNotification`) where existing
+    /// DERP TCP sockets through proxies/NAT are frequently half-open even though interfaces stay up.
+    func prepareForSystemWake() {
+        diagnostics.recordLink("activity", "system-wake")
+        pendingLaneResets = Set(TailnetLane.allCases)
+        invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
+        guard let existing = node else { return }
+        recovery.requestWake(.breakDERP)
+        recovery.peerWarmupNeeded = true
+        lastPeerWarmupAt = nil
+        if Self.startupStates.contains(state) {
+            ensureNodeUp(existing, attempt: generation)
+        }
+        ensureWatchRunning(attempt: generation)
+        let attempt = generation
+        Task { @MainActor [weak self] in
+            guard let self, self.generation == attempt else { return }
+            await self.checkProxyIfNeeded()
+        }
+    }
+
     func restartForRecovery() async {
         guard !signingOut, !signedOut else { return }
         try? await rebuildForRecovery()
@@ -745,9 +770,45 @@ final class EmbeddedTailnet {
     }
 
     func recordSessionSuccess(_ pool: URLSession) {
+        consecutiveProbeTimeouts = 0
         if pool === sessions[.interactive] {
             interactiveConsecutiveTimeouts = 0
         }
+    }
+
+    /// Invoked when a supervisor probe (e.g. `probeCapabilities`) times out or hits a link failure,
+    /// since task-group timeout cancellation causes `EmbeddedTailnetTransport` to see `CancellationError`
+    /// and skip `failedRequest`. Escalates deterministically: lane reset -> break DERP -> node rebuild.
+    func recordProbeFailure(_ error: Error, lane: TailnetLane = .interactive) {
+        consecutiveProbeTimeouts += 1
+        pendingLaneResets.insert(lane)
+        if let dead = sessions.removeValue(forKey: lane) {
+            dead.finishTasksAndInvalidate()
+        }
+        if lane == .interactive { interactiveConsecutiveTimeouts = 0 }
+        recovery.requestWake(.rebindAndRestun)
+        recovery.peerWarmupNeeded = true
+        lastPeerWarmupAt = nil
+        let outcome: String
+        if consecutiveProbeTimeouts >= 2 {
+            recovery.requestWake(.breakDERP)
+            pendingLaneResets = Set(TailnetLane.allCases)
+            invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
+            if consecutiveProbeTimeouts >= 4, canRebuildForRecoveryNow {
+                recovery.requestRestart(.recovery)
+                outcome = "escalated-node-rebuild"
+            } else {
+                outcome = "escalated-break-derp"
+            }
+        } else {
+            outcome = "lane-reset"
+        }
+        diagnostics.recordLink(
+            "probeFailure",
+            outcome,
+            details: ["lane": lane.rawValue, "count": String(consecutiveProbeTimeouts)],
+            error: error
+        )
     }
 
     func bridgeRequest(for request: URLRequest, using pool: URLSession) throws -> URLRequest {
@@ -772,6 +833,9 @@ final class EmbeddedTailnet {
         bridged.setValue(bridge.token, forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth")
         bridged.setValue("\(peerHost):\(peerPort)", forHTTPHeaderField: "X-MoMo-Tailnet-Peer")
         bridged.setValue(lane.rawValue, forHTTPHeaderField: "X-MoMo-Lane")
+        if pendingLaneResets.remove(lane) != nil {
+            bridged.setValue("1", forHTTPHeaderField: "X-MoMo-Reset-Lane")
+        }
         return bridged
     }
 
@@ -831,6 +895,7 @@ final class EmbeddedTailnet {
             diagnostics.recordLink("interactivePool", "rotated-after-repeated-timeouts", error: error)
         }
         sessions.removeValue(forKey: lane)
+        pendingLaneResets.insert(lane)
         if lane == .interactive { interactiveConsecutiveTimeouts = 0 }
         failedSession.finishTasksAndInvalidate()
         // A single lane losing its stream does not imply a change to the shared network path.
@@ -980,7 +1045,9 @@ final class EmbeddedTailnet {
                 if self.address != parsed.address { self.address = parsed.address }
                 if self.authURL != parsed.authURL { self.authURL = parsed.authURL }
                 if parsed.backendState == "Running" {
-                    self.needsRestart = false
+                    if self.consecutiveProbeTimeouts < 4 {
+                        self.needsRestart = false
+                    }
                     if self.message != nil { self.message = nil }
                 } else if Self.startupStates.contains(parsed.backendState) {
                     self.ensureNodeUp(node, attempt: attempt)
@@ -1010,6 +1077,7 @@ final class EmbeddedTailnet {
         pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil; lastPrimaryInterface = nil
         needsRestart = false; localProxyDead = false; needsProxyCheck = false
         needsWake = false; wakeBreakDERP = false; clientProxy = nil; interactiveConsecutiveTimeouts = 0
+        consecutiveProbeTimeouts = 0; pendingLaneResets.removeAll()
         peerWarmup?.cancel(); peerWarmup = nil; needsPeerWarmup = true; lastPeerWarmupAt = nil
         resumeAllPeerWarmupWaiters()
         invalidateCachedSessions(finishTasks: false)

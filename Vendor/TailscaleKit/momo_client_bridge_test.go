@@ -427,3 +427,180 @@ func TestIndependentTrafficProgressWithHeldChatAndSticker(t *testing.T) {
 		seen[conn] = path
 	}
 }
+
+type testBlackholeConn struct {
+	net.Conn
+	hole    atomic.Bool
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func (c *testBlackholeConn) Read(p []byte) (int, error) {
+	if c.hole.Load() {
+		<-c.unblock
+		return 0, io.EOF
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *testBlackholeConn) Write(p []byte) (int, error) {
+	if c.hole.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *testBlackholeConn) Close() error {
+	c.once.Do(func() { close(c.unblock) })
+	return c.Conn.Close()
+}
+
+func TestMoMoClientBridgeProbeLaneBypassesBlackholedPoolAndResetEvictsZombieStreams(t *testing.T) {
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-MoMo-Reset-Lane") != "" {
+			t.Errorf("internal reset header leaked upstream: %v", r.Header)
+		}
+		if r.URL.Path == "/sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: ready\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"ok":true,"proto":%q,"remote":%q}`, r.Proto, r.RemoteAddr)
+	})
+	backend := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	defer backend.Close()
+	peer := backend.Listener.Addr().String()
+
+	var dialCount atomic.Int32
+	var mu sync.Mutex
+	var conns []*testBlackholeConn
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		dialCount.Add(1)
+		bc := &testBlackholeConn{Conn: raw, unblock: make(chan struct{})}
+		mu.Lock()
+		conns = append(conns, bc)
+		mu.Unlock()
+		return bc, nil
+	}
+
+	bridge, err := newMoMoClientBridge(dial, func(raw string) (string, error) { return raw, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.close()
+	addr, token, err := bridge.ensureListener(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{Proxy: nil}}
+	doReq := func(lane, path string, reset bool) (*http.Response, error) {
+		req, _ := http.NewRequest("GET", "http://"+addr+path, nil)
+		req.Header.Set(momoLocalProxyAuthHeader, token)
+		req.Header.Set(momoTailnetPeerHeader, peer)
+		req.Header.Set(momoLaneHeader, lane)
+		if reset {
+			req.Header.Set("X-MoMo-Reset-Lane", "1")
+		}
+		return client.Do(req)
+	}
+
+	// 1. Warm up interactive lane and keep an active SSE stream open on conn #1, plus warm up bulk lane on conn #2.
+	sseClient := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	sseReq, _ := http.NewRequest("GET", "http://"+addr+"/sse", nil)
+	sseReq.Header.Set(momoLocalProxyAuthHeader, token)
+	sseReq.Header.Set(momoTailnetPeerHeader, peer)
+	sseReq.Header.Set(momoLaneHeader, "interactive")
+	sseResp, err := sseClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("sse warmup failed: %v", err)
+	}
+	defer sseResp.Body.Close()
+	buf := make([]byte, 16)
+	if _, err := sseResp.Body.Read(buf); err != nil {
+		t.Fatalf("sse first read failed: %v", err)
+	}
+
+	bulkResp1, err := doReq("bulk", "/v1/capabilities", false)
+	if err != nil {
+		t.Fatalf("bulk warmup failed: %v", err)
+	}
+	bulkBody1, _ := io.ReadAll(bulkResp1.Body)
+	bulkResp1.Body.Close()
+
+	// 2. Silently blackhole interactive conn #1 (Mac restarted / NAT dropped without RST).
+	mu.Lock()
+	conns[0].hole.Store(true)
+	mu.Unlock()
+
+	// 3. Dedicated "probe" lane must bypass the blackholed interactive pool and succeed immediately on a fresh dial!
+	probeResp, err := doReq("probe", "/v1/capabilities", false)
+	if err != nil {
+		t.Fatalf("probe lane must bypass blackholed interactive h2c pool: %v", err)
+	}
+	_, _ = io.ReadAll(probeResp.Body)
+	probeResp.Body.Close()
+	if probeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on probe lane, got %d", probeResp.StatusCode)
+	}
+
+	// 4. X-MoMo-Reset-Lane: 1 on interactive must evict the blackholed non-idle h2c conn and succeed immediately
+	// without disturbing the healthy bulk lane!
+	resetResp, err := doReq("interactive", "/v1/capabilities", true)
+	if err != nil {
+		t.Fatalf("X-MoMo-Reset-Lane must evict blackholed non-idle h2c conn: %v", err)
+	}
+	_, _ = io.ReadAll(resetResp.Body)
+	resetResp.Body.Close()
+	if resetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after lane reset, got %d", resetResp.StatusCode)
+	}
+
+	bulkResp2, err := doReq("bulk", "/v1/capabilities", false)
+	if err != nil {
+		t.Fatalf("bulk lane should remain healthy after interactive reset: %v", err)
+	}
+	bulkBody2, _ := io.ReadAll(bulkResp2.Body)
+	bulkResp2.Body.Close()
+	if string(bulkBody1) != string(bulkBody2) {
+		t.Fatalf("interactive lane reset unexpectedly disrupted bulk conn: %s vs %s", bulkBody1, bulkBody2)
+	}
+
+	// 5. Blackhole the new interactive conn too, then verify bridge.resetUpstream() (used by TsnetMoMoWake)
+	// forcibly tears down all lanes even with active hanging streams so recovery succeeds immediately.
+	sseReq2, _ := http.NewRequest("GET", "http://"+addr+"/sse", nil)
+	sseReq2.Header.Set(momoLocalProxyAuthHeader, token)
+	sseReq2.Header.Set(momoTailnetPeerHeader, peer)
+	sseReq2.Header.Set(momoLaneHeader, "interactive")
+	sseResp2, err := sseClient.Do(sseReq2)
+	if err != nil {
+		t.Fatalf("second sse warmup failed: %v", err)
+	}
+	defer sseResp2.Body.Close()
+	if _, err := sseResp2.Body.Read(buf); err != nil {
+		t.Fatalf("second sse read failed: %v", err)
+	}
+	mu.Lock()
+	for _, c := range conns {
+		c.hole.Store(true)
+	}
+	mu.Unlock()
+
+	bridge.resetUpstream()
+	afterWakeResp, err := doReq("interactive", "/v1/capabilities", false)
+	if err != nil {
+		t.Fatalf("request after resetUpstream() must succeed on a fresh dial: %v", err)
+	}
+	_, _ = io.ReadAll(afterWakeResp.Body)
+	afterWakeResp.Body.Close()
+	if afterWakeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after resetUpstream(), got %d", afterWakeResp.StatusCode)
+	}
+}

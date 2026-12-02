@@ -347,7 +347,16 @@ final class PhoneRemoteAgent {
         if active, store.canContactServer { store.foreground(); sync?.foreground() }
         let tailnetCold = connection.network == "tailscale" && tailnet.state != "Running"
         let timeout = connectionManager.probeTimeout(for: trigger, tailnetCold: tailnetCold)
-        let capabilities = try await Self.probeCapabilities(client, timeout: timeout)
+        let capabilities: AgentCapabilities
+        do {
+            capabilities = try await Self.probeCapabilities(client, timeout: timeout)
+        } catch {
+            if connection.network == "tailscale", !Task.isCancelled,
+               AgentTransportFailure.isSocketOrLinkFailure(error) {
+                tailnet.recordProbeFailure(error, lane: .interactive)
+            }
+            throw error
+        }
         try Task.checkCancellation()
         guard self.store === store else { throw CancellationError() }
         applyConnectionMetadata(capabilities.momoConnection)
