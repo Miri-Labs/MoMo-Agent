@@ -391,13 +391,18 @@ def start_email_oauth(data_dir: Path, payload: dict[str, Any], *, on_connected=N
     provider = payload.get("provider")
     if provider not in composio_mail.SCOPES:
         raise ConnectorError("请选择 Gmail 或 Outlook。")
+    client_kind = "ios" if str(payload.get("client") or "").strip().lower() == "ios" else "mac"
     with _connector_lock(data_dir, "mail"):
         cfg = load_connectors_config(data_dir)["email"]
         if cfg.get("account_id"):
-            if cfg.get("authorize_url") and cfg.get("provider") == provider:
+            if (
+                cfg.get("authorize_url")
+                and cfg.get("provider") == provider
+                and cfg.get("authorize_client", "mac") == client_kind
+            ):
                 return {"authorize_url": cfg["authorize_url"]}
             if cfg.get("authorize_url") and not cfg.get("connected"):
-                # Switching providers while a previous authorization was never finished.
+                # Switching providers or client surfaces (Mac <-> iOS) while an authorization is unfinished.
                 _disconnect_email_locked(data_dir, cfg)
                 cfg = load_connectors_config(data_dir)["email"]
             else:
@@ -409,7 +414,8 @@ def start_email_oauth(data_dir: Path, payload: dict[str, Any], *, on_connected=N
         user_id = cfg.get("user_id") or "momo-" + secrets.token_hex(16)
         _update_connector_section(data_dir, "email", {"mode": "composio", "api_key": key,
                                   "configs": configs, "user_id": user_id})
-        callback_url = _EMAIL_OAUTH.prepare(data_dir, on_connected=on_connected) if on_connected is not None else None
+        use_loopback = on_connected is not None and client_kind != "ios"
+        callback_url = _EMAIL_OAUTH.prepare(data_dir, on_connected=on_connected) if use_loopback else None
         try:
             link = (
                 composio_mail.link(key, configs[provider], user_id, callback_url=callback_url)
@@ -422,7 +428,8 @@ def start_email_oauth(data_dir: Path, payload: dict[str, Any], *, on_connected=N
             raise
         _update_connector_section(data_dir, "email", {
             "provider": provider, "config_id": configs[provider], "account_id": link["connected_account_id"],
-            "authorize_url": link["redirect_url"], "connected": False, "enabled": False, "last_error": None,
+            "authorize_url": link["redirect_url"], "authorize_client": client_kind,
+            "connected": False, "enabled": False, "last_error": None,
         })
         return {"authorize_url": link["redirect_url"]}
 
@@ -466,7 +473,7 @@ def refresh_email_oauth(data_dir: Path) -> dict[str, Any]:
         if not address:
             raise ConnectorError("邮箱服务未返回账号地址，请检查授权。")
         _update_connector_section(data_dir, "email", {"connected": True, "enabled": True, "account_label": address,
-                                  "authorize_url": "", "needs_reconnect": False, "last_error": None})
+                                  "authorize_url": "", "authorize_client": "", "needs_reconnect": False, "last_error": None})
         return {"connected": True, "pending": False, "new_connection": True}
 
 
@@ -482,7 +489,7 @@ def _disconnect_email_locked(data_dir: Path, cfg: dict[str, Any]) -> None:
         composio_mail.revoke(cfg)
     _update_connector_section(data_dir, "email", {
         "mode": "composio", "enabled": False, "connected": False, "account_id": "", "account_label": "",
-        "authorize_url": "", "last_synced": None, "last_error": None, "needs_reconnect": False,
+        "authorize_url": "", "authorize_client": "", "last_synced": None, "last_error": None, "needs_reconnect": False,
     })
 
 

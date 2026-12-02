@@ -118,6 +118,18 @@ def permitted_route(method, path):
         if (method == 'GET' and suffix == 'settings') or (method in ('POST', 'PATCH') and suffix in ('settings', 'dictate')):
             return target + ('?' + parts.query if parts.query else ''), True, False
         return None
+    if context and target.startswith('/v1/connectors') and not parts.query:
+        if method == 'GET' and target == '/v1/connectors':
+            return target, True, False
+        if method == 'POST' and target in (
+            '/v1/connectors/email/key',
+            '/v1/connectors/email/oauth/start',
+            '/v1/connectors/email/oauth/check',
+            '/v1/connectors/sync',
+            '/v1/connectors/disconnect',
+        ):
+            return target, True, False
+        return None
     if context and target.startswith('/v1/voiceprints/'):
         suffix = target.removeprefix('/v1/voiceprints/')
         if method == 'GET' and suffix == 'profiles':
