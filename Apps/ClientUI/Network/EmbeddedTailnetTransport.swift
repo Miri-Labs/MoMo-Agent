@@ -1,7 +1,7 @@
 import Foundation
 import MoMoAgentClient
 
-enum TailnetLane: String {
+enum TailnetLane: String, CaseIterable {
     case interactive, events, playback, stickers, bulk, context
     case desktopControl = "desktop-control"
     case desktopMedia = "desktop-media"

@@ -317,7 +317,7 @@ final class DesktopModel {
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
-                    self.tailnet.prepareForForeground()
+                    self.tailnet.prepareForSystemWake()
                     await self.refresh()
                     await self.taskStore?.retryConnection()
                 }

@@ -131,16 +131,22 @@ final class PhoneMacConnectionManager {
     }
 
     /// Suggested probe timeout tailored to trigger + route kind (T3 Code `probeTimeoutFor`).
+    /// Nearby routes fail fast (1.5s–3s); remote Tailscale/DERP and Relay routes allow enough
+    /// budget for magicsock wake + DERP RTT + TCP/h2c handshake instead of false-timing out.
     func probeTimeout(for trigger: Trigger, tailnetCold: Bool = false) -> Duration {
         switch trigger {
-        case .longForeground, .silentSocket:
-            return tailnetCold ? .seconds(8) : .milliseconds(1_500)
+        case .longForeground:
+            if activeRouteKind.isNearby { return .milliseconds(1_500) }
+            return tailnetCold ? .seconds(15) : .seconds(6)
+        case .silentSocket:
+            if activeRouteKind.isNearby { return .milliseconds(1_500) }
+            return tailnetCold ? .seconds(12) : .seconds(6)
         case .manual:
             return activeRouteKind.isNearby ? .seconds(3) : .seconds(10)
         case .betterRoute:
-            return .seconds(3)
+            return activeRouteKind.isNearby ? .seconds(3) : .seconds(5)
         case .liveness:
-            return activeRouteKind.isNearby ? .seconds(3) : .seconds(6)
+            return activeRouteKind.isNearby ? .seconds(3) : .seconds(8)
         case .foreground, .networkPath, .retry, .requestFailure:
             if activeRouteKind.isNearby { return .seconds(3) }
             return tailnetCold ? .seconds(25) : .seconds(12)

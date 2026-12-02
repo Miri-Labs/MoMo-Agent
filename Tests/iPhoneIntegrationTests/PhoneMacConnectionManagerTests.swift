@@ -248,13 +248,20 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         await (try XCTUnwrap(manager.request(.manual))).value
         XCTAssertEqual(triggers, [.foreground])
 
-        // Simulate a long suspension (> threshold) so foreground uses the 1.5s `.longForeground` probe budget.
+        // Simulate a long suspension (> threshold) so foreground uses `.longForeground`:
+        // Tailscale/DERP gets a DERP-safe budget (6s warm / 15s cold), while nearby LAN stays fast (1.5s).
         manager.background()
         try await Task.sleep(for: .milliseconds(60))
         manager.foreground(monitor: nil)
         await (try XCTUnwrap(manager.request(.manual))).value
         XCTAssertEqual(triggers, [.foreground, .longForeground])
+        XCTAssertEqual(manager.probeTimeout(for: .longForeground), .seconds(6))
+        XCTAssertEqual(manager.probeTimeout(for: .longForeground, tailnetCold: true), .seconds(15))
+        XCTAssertEqual(manager.probeTimeout(for: .silentSocket), .seconds(6))
+        manager.activeRouteKind = .lan
         XCTAssertEqual(manager.probeTimeout(for: .longForeground), .milliseconds(1_500))
+        XCTAssertEqual(manager.probeTimeout(for: .silentSocket), .milliseconds(1_500))
+        manager.activeRouteKind = .tailnet
 
         // Reporting an unanswered request triggers the dual-path checkHostFresh -> rotates zombie pool.
         manager.reportUnansweredRequest()

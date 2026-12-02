@@ -734,11 +734,48 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(interactiveAfterTwoTimeouts !== interactiveBeforeSingleTimeout,
                      "Two consecutive interactive timeouts must rotate the interactive session")
 
-        TransientPeerProtocol.reset(failures: 2, code: .cannotConnectToHost)
+        TransientPeerProtocol.reset(failures: 1, code: .cannotConnectToHost)
         let twoRetryStream = try await transport.open(memReq)!
         for try await _ in twoRetryStream.chunks {}
-        precondition(twoRetryStream.status == 200 && TransientPeerProtocol.attempts == 3,
-                     "Cold tunnel wakeup must survive 2 transient pre-response failures via bounded retry")
+        precondition(twoRetryStream.status == 200 && TransientPeerProtocol.attempts == 2,
+                     "Cold tunnel wakeup must survive transient pre-response failure via single-retry-owner policy")
+
+        // Regression 10: Fresh probes use dedicated unpooled `probe` lane, failed lanes emit one-shot
+        // `X-MoMo-Reset-Lane: 1`, repeated probe timeouts escalate to `breakDERP`, and Mac system wake breaks DERP.
+        let freshProbeURLReq = URLRequest(url: endpoint.appendingPathComponent("v1/capabilities"))
+        let (freshSession, freshBridged) = try await zombieNet.makeFreshProbeRequest(freshProbeURLReq)
+        freshSession.invalidateAndCancel()
+        precondition(freshBridged.value(forHTTPHeaderField: "X-MoMo-Lane") == "probe",
+                     "Fresh probe must route on unpooled `probe` lane, never shared `interactive` pool")
+
+        let ctxSession = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .context)
+        zombieNet.failedRequest(URLError(.networkConnectionLost), session: ctxSession)
+        let renewedCtx = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .context)
+        let resetBridged = try zombieNet.bridgeRequest(for: memReq, using: renewedCtx)
+        precondition(resetBridged.value(forHTTPHeaderField: "X-MoMo-Reset-Lane") == "1",
+                     "First request after lane failure must emit X-MoMo-Reset-Lane: 1")
+        let subsequentBridged = try zombieNet.bridgeRequest(for: memReq, using: renewedCtx)
+        precondition(subsequentBridged.value(forHTTPHeaderField: "X-MoMo-Reset-Lane") == nil,
+                     "X-MoMo-Reset-Lane must be one-shot per reset")
+
+        Probe.resetWakes()
+        zombieNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.wakes == [false], "First probe timeout wakes with rebind+restun")
+        zombieNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.wakes == [false, true], "Second consecutive probe timeout must escalate to breakDERP")
+        let recoveredInteractive = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
+        zombieNet.recordSessionSuccess(recoveredInteractive)
+        Probe.resetWakes()
+        zombieNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.wakes == [false], "Successful session response must reset probe failure escalation")
+
+        Probe.resetWakes()
+        zombieNet.prepareForSystemWake()
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(Probe.wakes == [true], "Host system wake must immediately break stale DERP connections")
 
         await zombieNet.restartForRecovery()
         _ = try await zombieNet.connectedSession(peer: "100.118.16.18")
