@@ -256,9 +256,17 @@ class ConnectorsTests(unittest.TestCase):
             call("/email/oauth/start", {"provider": "gmail"})
             self.assertTrue(call()["connectors"]["email"]["pending"])
             self.assertEqual(call()["connectors"]["email"]["provider"], "gmail")
+            self.assertTrue(captured_callbacks[-1] and captured_callbacks[-1].startswith("http://127.0.0.1:"))
+
+            # 3b. iOS client requesting Gmail OAuth omits Mac-only 127.0.0.1 callback_url
+            call("/email/oauth/start", {"provider": "gmail", "client": "ios"})
+            self.assertIsNone(captured_callbacks[-1])
+            self.assertIn(("DELETE", "/connected_accounts/ca_1"), seen_paths)
+
+            # 3c. Switching back to Outlook on Mac recreates loopback callback
             call("/email/oauth/start", {"provider": "outlook"})
             self.assertEqual(call()["connectors"]["email"]["provider"], "outlook")
-            self.assertIn(("DELETE", "/connected_accounts/ca_1"), seen_paths)
+            self.assertIn(("DELETE", "/connected_accounts/ca_2"), seen_paths)
 
             # 4. Hitting loopback callback URL renders completion page & auto-reconciles Outlook!
             cb = captured_callbacks[-1]

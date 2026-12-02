@@ -118,7 +118,9 @@ class AccessService:
             h['Content-Type'] = 'application/json'
         stream_read = 300 if method == 'POST' else 45
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
-        timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=120 if long_speech_op else 60, sock_connect=10)
+        long_connector_op = context and path.startswith('/v1/connectors')
+        total_timeout = 300 if (context and path == '/v1/connectors/sync') else (120 if (long_speech_op or long_connector_op) else 60)
+        timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
         return await self.session.request(method, url, data=body, headers=h, allow_redirects=False, timeout=timeout)
 
     async def status(self):

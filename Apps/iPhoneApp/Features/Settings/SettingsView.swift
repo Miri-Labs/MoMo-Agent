@@ -30,6 +30,9 @@ struct SettingsView: View {
                     PhoneMacConnectionView(agent: remoteAgent, showsDoneButton: false)
                 }
                 if remoteAgent.connection != nil {
+                    settingsLink("连接器", symbol: "link", value: "邮件与飞书", id: "settings.connectors") {
+                        PhoneConnectorsView(remoteAgent: remoteAgent)
+                    }
                     settingsLink("通知", symbol: "bell", value: remoteAgent.notifications.title, id: "settings.notifications") {
                         PhoneNotificationSettings(notifications: remoteAgent.notifications)
                     }

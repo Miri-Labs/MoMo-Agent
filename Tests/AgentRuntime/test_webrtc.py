@@ -36,6 +36,21 @@ class RouteTests(unittest.TestCase):
         self.assertIsNone(permitted_route('POST', '/v1/summaries'))
         self.assertIsNone(permitted_route('DELETE', '/context/v1/summaries'))
 
+    def test_connectors_routes_use_authenticated_context_allowlist(self):
+        self.assertEqual(('/v1/connectors', True, False), permitted_route('GET', '/context/v1/connectors'))
+        for path in (
+            '/context/v1/connectors/email/key',
+            '/context/v1/connectors/email/oauth/start',
+            '/context/v1/connectors/email/oauth/check',
+            '/context/v1/connectors/sync',
+            '/context/v1/connectors/disconnect',
+        ):
+            self.assertEqual((path[len('/context'):], True, False), permitted_route('POST', path))
+            self.assertIsNone(permitted_route('GET', path))
+            self.assertIsNone(permitted_route('POST', path + '?spoof=1'))
+        self.assertIsNone(permitted_route('POST', '/context/v1/connectors/feishu/oauth/start'))
+        self.assertIsNone(permitted_route('GET', '/v1/connectors'))
+
     def test_shared_conversation_and_exact_native_controls_share_the_allowlist(self):
         for method, path in [('GET','/momo/v1/conversation'),('GET','/momo/v1/conversation/runs'),
             ('POST','/momo/v1/conversation/work/process:example/report-retry'),('POST','/momo/v1/conversation/work/work-example/cancel'),
