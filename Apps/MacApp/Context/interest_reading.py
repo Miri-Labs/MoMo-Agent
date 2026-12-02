@@ -106,6 +106,7 @@ TITLE_CARD_IMAGE_SUBSTRINGS: tuple[str, ...] = (
 )
 
 VALID_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"opened", "saved", "dismissed"})
+VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -368,6 +369,28 @@ class InterestReadingStore:
                         ON reading_feedback(created_at DESC);
                     CREATE INDEX IF NOT EXISTS idx_reading_feedback_item
                         ON reading_feedback(item_id, action);
+                    CREATE TABLE IF NOT EXISTS todo_editions (
+                        day TEXT PRIMARY KEY,
+                        generated_at REAL NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'ready'
+                    );
+                    CREATE TABLE IF NOT EXISTS today_todos (
+                        id TEXT PRIMARY KEY,
+                        day TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        detail TEXT NOT NULL DEFAULT '',
+                        due TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT '',
+                        completed INTEGER NOT NULL DEFAULT 0,
+                        completed_at REAL,
+                        dismissed INTEGER NOT NULL DEFAULT 0,
+                        origin TEXT NOT NULL DEFAULT 'auto',
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_today_todos_day
+                        ON today_todos(day, dismissed, sort_order);
                     """
                 )
                 conn.commit()
@@ -518,6 +541,7 @@ class InterestReadingStore:
         day: str | None = None,
         *,
         generating: bool = False,
+        todos_generating: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
@@ -529,6 +553,7 @@ class InterestReadingStore:
         target_day = day if day else (available_days[0] if available_days else today_str)
         briefing_entry = briefings.get(target_day)
         reading = self.load_edition(day=target_day, fallback_recent_days=0, now=ts)
+        todos = self.load_todos(target_day)
         is_today = target_day == today_str
         if generating and is_today and reading.get("status") == "idle":
             reading["status"] = "generating"
@@ -539,8 +564,196 @@ class InterestReadingStore:
             "briefing_markdown": briefing_entry[0] if briefing_entry else None,
             "briefing_generated_at": briefing_entry[1] if briefing_entry and briefing_entry[1] > 0 else None,
             "reading": reading,
-            "available_days": available_days if available_days else ([target_day] if (briefing_entry or reading["items"]) else []),
+            "todos": todos,
+            "todos_generating": bool(todos_generating and is_today),
+            "available_days": available_days if available_days else ([target_day] if (briefing_entry or reading["items"] or todos) else []),
         }
+
+    # ── Daily Work & Life Todos ────────────────────────────────────────────────
+
+    def has_todos_for_day(self, day: str) -> bool:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT status FROM todo_editions WHERE day=?",
+                (day,),
+            ).fetchone()
+            return row is not None
+
+    @staticmethod
+    def _normalize_todo_key(title: str) -> str:
+        return re.sub(r"[\s\-_.,，。、；;：:！？!?'\"`（）()【】\[\]]+", "", (title or "").strip().lower())
+
+    def load_todos(self, day: str, *, include_dismissed: bool = False) -> list[dict[str, Any]]:
+        clean_day = str(day or "").strip()
+        if not clean_day:
+            return []
+        where = "day=?" if include_dismissed else "day=? AND dismissed=0"
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""SELECT id, day, category, title, detail, due, source, completed, completed_at, origin, sort_order, created_at
+                    FROM today_todos
+                    WHERE {where}
+                    ORDER BY completed ASC, CASE category WHEN 'work' THEN 0 ELSE 1 END, sort_order ASC, created_at ASC""",
+                (clean_day,),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "day": str(r["day"]),
+                "category": str(r["category"]),
+                "title": str(r["title"]),
+                "detail": str(r["detail"] or ""),
+                "due": str(r["due"] or ""),
+                "source": str(r["source"] or ""),
+                "completed": bool(r["completed"]),
+                "origin": str(r["origin"] or "auto"),
+            }
+            for r in rows
+        ]
+
+    def save_auto_todos(
+        self,
+        day: str,
+        items: list[dict[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
+        clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
+        with closing(self._connect()) as conn:
+            existing_rows = conn.execute(
+                "SELECT id, category, title, completed, dismissed, origin FROM today_todos WHERE day=?",
+                (clean_day,),
+            ).fetchall()
+
+            preserved_keys: set[str] = set()
+            for r in existing_rows:
+                if r["origin"] == "manual" or r["completed"] or r["dismissed"]:
+                    k = self._normalize_todo_key(r["title"])
+                    if k:
+                        preserved_keys.add(k)
+
+            # Replace only uncompleted, non-dismissed auto items
+            conn.execute(
+                "DELETE FROM today_todos WHERE day=? AND origin='auto' AND completed=0 AND dismissed=0",
+                (clean_day,),
+            )
+
+            seen_new: set[str] = set()
+            for idx, raw in enumerate(items):
+                if not isinstance(raw, dict):
+                    continue
+                cat = str(raw.get("category") or "").strip().lower()
+                if cat not in VALID_TODO_CATEGORIES:
+                    continue
+                title = _clean_single_line(str(raw.get("title") or ""))[:120]
+                if not title:
+                    continue
+                key = self._normalize_todo_key(title)
+                if not key or key in preserved_keys or key in seen_new:
+                    continue
+                seen_new.add(key)
+                detail = _clean_single_line(str(raw.get("detail") or ""))[:180]
+                due = _clean_single_line(str(raw.get("due") or ""))[:40]
+                source = _clean_single_line(str(raw.get("source") or ""))[:32]
+                tid = "td_" + hashlib.sha256(f"{clean_day}|{cat}|{key}".encode("utf-8")).hexdigest()[:16]
+                conn.execute(
+                    """INSERT OR REPLACE INTO today_todos
+                       (id, day, category, title, detail, due, source, completed, completed_at, dismissed, origin, sort_order, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 'auto', ?, ?)""",
+                    (tid, clean_day, cat, title, detail, due, source, idx, ts),
+                )
+
+            conn.execute(
+                """INSERT INTO todo_editions(day, generated_at, status)
+                   VALUES (?, ?, 'ready')
+                   ON CONFLICT(day) DO UPDATE SET generated_at=excluded.generated_at, status='ready'""",
+                (clean_day, ts),
+            )
+            conn.commit()
+        return self.load_todos(clean_day)
+
+    def add_manual_todo(
+        self,
+        day: str,
+        category: str,
+        title: str,
+        *,
+        detail: str = "",
+        due: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        cat = str(category or "").strip().lower()
+        if cat not in VALID_TODO_CATEGORIES:
+            raise ValueError(f"Unsupported todo category: {category!r}")
+        clean_title = _clean_single_line(title)[:120]
+        if not clean_title:
+            raise ValueError("Todo title cannot be empty")
+        ts = time.time() if now is None else float(now)
+        clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
+        clean_detail = _clean_single_line(detail)[:180]
+        clean_due = _clean_single_line(due)[:40]
+        tid = "tdm_" + hashlib.sha256(f"{clean_day}|{cat}|{clean_title}|{ts}".encode("utf-8")).hexdigest()[:16]
+        with closing(self._connect()) as conn:
+            max_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",
+                (clean_day, cat),
+            ).fetchone()[0]
+            conn.execute(
+                """INSERT INTO today_todos
+                   (id, day, category, title, detail, due, source, completed, completed_at, dismissed, origin, sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '手动添加', 0, NULL, 0, 'manual', ?, ?)""",
+                (tid, clean_day, cat, clean_title, clean_detail, clean_due, int(max_order) + 1, ts),
+            )
+            conn.commit()
+        return {
+            "id": tid,
+            "day": clean_day,
+            "category": cat,
+            "title": clean_title,
+            "detail": clean_detail,
+            "due": clean_due,
+            "source": "手动添加",
+            "completed": False,
+            "origin": "manual",
+        }
+
+    def toggle_todo(self, day: str, item_id: str, completed: bool, *, now: float | None = None) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            cur = conn.execute(
+                "UPDATE today_todos SET completed=?, completed_at=? WHERE id=? AND day=?",
+                (1 if completed else 0, ts if completed else None, str(item_id), str(day)),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT id, day, category, title, detail, due, source, completed, origin FROM today_todos WHERE id=?",
+                (str(item_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": str(row["id"]),
+            "day": str(row["day"]),
+            "category": str(row["category"]),
+            "title": str(row["title"]),
+            "detail": str(row["detail"] or ""),
+            "due": str(row["due"] or ""),
+            "source": str(row["source"] or ""),
+            "completed": bool(row["completed"]),
+            "origin": str(row["origin"] or "auto"),
+        }
+
+    def dismiss_todo(self, day: str, item_id: str) -> bool:
+        with closing(self._connect()) as conn:
+            cur = conn.execute(
+                "UPDATE today_todos SET dismissed=1 WHERE id=? AND day=?",
+                (str(item_id), str(day)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
     def save_edition(
         self,
@@ -1762,3 +1975,185 @@ def generate_interest_reading(
         notes=notes,
         now=now_ts,
     )
+
+
+# ── Daily Work & Life Todo Extraction ──────────────────────────────────────────
+
+
+def build_today_todos_prompt(day: str, pack: dict[str, Any], *, dismissed_or_done: list[str] | None = None) -> str:
+    """Build a crisp, zero-slop prompt separating actionable Work vs Life todos."""
+    trimmed_pack = {
+        "user_and_core_memory": pack.get("user_and_core_memory"),
+        "situation_and_schedule": pack.get("situation_and_schedule"),
+        "recent_recordings_36h": pack.get("recent_recordings_36h") or [],
+        "recent_journals": pack.get("recent_journals") or [],
+        "project_and_core_notes": pack.get("project_and_core_notes") or [],
+        "recent_chat_requests": pack.get("recent_chat_requests") or [],
+        "recent_connector_updates": pack.get("recent_connector_updates") or [],
+    }
+    pack_json = json.dumps(trimmed_pack, ensure_ascii=False, indent=2)
+    if len(pack_json) > 22_000:
+        pack_json = pack_json[:22_000] + "\n...[truncated]"
+
+    excl_block = ""
+    if dismissed_or_done:
+        excl_lines = "\n".join(f"- {t}" for t in dismissed_or_done[:20])
+        excl_block = f"\n=== 今日用户已完成或已关闭的事项（不要重复再提）===\n{excl_lines}\n"
+
+    return (
+        f"你是用户的私人管家 MoMo，今天是 {day}。请从下方用户的多维上下文（近 36 小时录音、提醒事项/日程、昨日日志、项目笔记、飞书/邮件、聊天与画像）中，"
+        "为用户梳理今天真正需要推进的待办清单，**严格拆成「工作（work）」和「生活（life）」两类**。\n\n"
+        "### 极重要原则\n"
+        "1. **只抽真实、具体、可执行的待办，宁缺毋滥**：\n"
+        "   - **work（工作）**：真实业务交付、会议约定、对外同步/确认、项目卡点、工作类提醒事项或飞书/邮件待复；**不要**把在聊天框里调试 MoMo 软件本身的元对话塞成工作待办。\n"
+        "   - **life（生活）**：个人生活琐事、租房/办事、宠物/伴侣/家人/朋友约定、体检/运动/采购、生活类提醒事项等。**如果资料里今天确实没有具体的生活待办，直接返回空数组 `[]`！严禁编造“多喝水”“早点休息”“保持好心情”这类空话鸡汤！**\n"
+        "2. **动词开头、一目了然**：\n"
+        "   - `title`：简洁动词短语，建议 8–22 个汉字（如 `交接首批 Benchmark 标注包`、`向 Haoyu 确认 Tapien 上线时间`）。\n"
+        "   - `detail`：可选，1 句具体补充（≤45 字，如关键口径、联系人或前置核对点）；无必要可留空 `\"\"`。\n"
+        "   - `due`：仅在资料中有明确时间锚点时填写（如 `今天`、`今天 15:00`、`本周五`），绝不瞎猜截止时间，无则留空 `\"\"`。\n"
+        "   - `source`：2–4 字自然来源标签（如 `昨日录音`、`提醒事项`、`日程`、`项目笔记`、`飞书`、`近期对话`），严禁暴露 UUID、文件路径或内部术语。\n"
+        "3. **数量克制**：`work` 最多 5 条，`life` 最多 5 条，按优先级排序；已明显办完的不要再列，不确定是否线下办完的可在 `detail` 里轻描一句“先核对是否已完成”。\n"
+        "4. **只输出纯 JSON（不要 Markdown 代码围栏，不要解释）**：\n"
+        "{\n"
+        '  "work": [{"title": "...", "detail": "...", "due": "...", "source": "..."}],\n'
+        '  "life": [{"title": "...", "detail": "...", "due": "...", "source": "..."}]\n'
+        "}\n"
+        f"{excl_block}\n"
+        "=== 用户近期多维上下文 ===\n"
+        + pack_json
+    )
+
+
+def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
+    """Single-turn LLM completion reusing MoMo's configured provider."""
+    from superagent_runtime import resolve_superagent_llm
+
+    llm = resolve_superagent_llm(data_dir)
+    provider = llm["dsh_provider"]
+    model_id = llm["model_id"]
+
+    if provider == "openai-codex":
+        from openai import OpenAI
+        from agent.codex_headers import apply_required_codex_headers
+        from agent.process_bootstrap import build_keepalive_http_client
+
+        token = llm["env"]["MOMO_LLM_API_KEY"]
+        kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=60, max_retries=1)
+        transport = build_keepalive_http_client(base_url=llm["base_url"])
+        if transport is not None:
+            kwargs["http_client"] = transport
+        apply_required_codex_headers(kwargs, access_token=token, base_url=llm["base_url"])
+        with OpenAI(**kwargs) as client:
+            with client.responses.create(
+                model=model_id,
+                instructions="Follow the user prompt accurately and output strict JSON only.",
+                input=[{"role": "user", "content": prompt}],
+                store=False,
+                stream=True,
+            ) as stream:
+                chunks: list[str] = []
+                for event in stream:
+                    if event.type == "response.output_text.delta":
+                        chunks.append(event.delta)
+                return "".join(chunks).strip()
+
+    if provider == "anthropic":
+        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
+        from agent.anthropic_credentials import _is_oauth_token
+
+        token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
+        kwargs = build_anthropic_kwargs(
+            model=model_id,
+            messages=[{"role": "user", "content": prompt}],
+            tools=None,
+            max_tokens=2048,
+            reasoning_config={"enabled": False},
+            is_oauth=_is_oauth_token(token),
+            base_url=llm["base_url"],
+        )
+        with build_anthropic_client(token, llm["base_url"], timeout=60) as client:
+            resp = client.messages.create(**kwargs)
+        return "".join(getattr(block, "text", "") for block in resp.content).strip()
+
+    from openai import OpenAI
+
+    with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60) as client:
+        resp = client.chat.completions.create(
+            model=model_id,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+
+def generate_today_todos(
+    data_dir: Path | str,
+    *,
+    day: str | None = None,
+    chat_db: sqlite3.Connection | None = None,
+    now: float | None = None,
+    llm_fn: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract and persist today's structured Work & Life todos."""
+    import morning_briefing
+
+    base = Path(data_dir)
+    now_ts = time.time() if now is None else float(now)
+    target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
+    store = InterestReadingStore(base)
+
+    opened_chat_db: sqlite3.Connection | None = None
+    db = chat_db
+    if db is None:
+        for candidate in (base / "runtime/conversation.sqlite", base / "conversation.sqlite"):
+            if candidate.is_file():
+                opened_chat_db = sqlite3.connect(str(candidate), timeout=5.0)
+                db = opened_chat_db
+                break
+
+    try:
+        if db is not None:
+            bundle = morning_briefing.build_holistic_briefing_pack(base, db, now=now_ts)
+            pack = bundle.get("pack") or {}
+        else:
+            pack = {}
+    finally:
+        if opened_chat_db is not None:
+            opened_chat_db.close()
+
+    has_signal = any(
+        bool(pack.get(k))
+        for k in (
+            "recent_recordings_36h",
+            "situation_and_schedule",
+            "recent_journals",
+            "project_and_core_notes",
+            "recent_chat_requests",
+            "recent_connector_updates",
+        )
+    )
+    if not has_signal:
+        return store.save_auto_todos(target_day, [], now=now_ts)
+
+    existing_all = store.load_todos(target_day, include_dismissed=True)
+    done_or_dismissed = [it["title"] for it in existing_all if it.get("completed")]
+    prompt = build_today_todos_prompt(target_day, pack, dismissed_or_done=done_or_dismissed)
+    raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
+    parsed = _parse_json_object(raw)
+
+    flattened: list[dict[str, Any]] = []
+    for cat in ("work", "life"):
+        entries = parsed.get(cat)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries[:5]:
+            if not isinstance(entry, dict):
+                continue
+            flattened.append({
+                "category": cat,
+                "title": entry.get("title") or "",
+                "detail": entry.get("detail") or "",
+                "due": entry.get("due") or "",
+                "source": entry.get("source") or "",
+            })
+
+    return store.save_auto_todos(target_day, flattened, now=now_ts)

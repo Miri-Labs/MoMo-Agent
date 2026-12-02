@@ -8,6 +8,8 @@ import Vision
 public final class InterestReadingStore {
     public private(set) var feed: InterestReadingFeed = .empty
     public private(set) var items: [InterestReadingItem] = []
+    public private(set) var todos: [TodayTodoItem] = []
+    public private(set) var isTodosGenerating = false
     public private(set) var currentEdition: TodayEdition?
     public private(set) var availableDays: [String] = []
     public private(set) var editionSummaries: [TodayEditionSummary] = []
@@ -39,6 +41,8 @@ public final class InterestReadingStore {
 
     public var isConfigured: Bool { client != nil }
     public var isGenerating: Bool { feed.generating || feed.status == "generating" }
+    public var workTodos: [TodayTodoItem] { todos.filter { $0.category == .work } }
+    public var lifeTodos: [TodayTodoItem] { todos.filter { $0.category == .life } }
     public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
     public var isViewingLatestDay: Bool {
         guard let latest = availableDays.first, !latest.isEmpty else { return true }
@@ -78,6 +82,8 @@ public final class InterestReadingStore {
 
         feed = .empty
         items = []
+        todos = []
+        isTodosGenerating = false
         currentEdition = nil
         availableDays = []
         editionSummaries = []
@@ -140,7 +146,7 @@ public final class InterestReadingStore {
                     self.applyEdition(edition)
                     self.refreshedAt = Date()
                     self.error = nil
-                    if edition.reading.generating {
+                    if edition.reading.generating || edition.todosGenerating {
                         self.scheduleGenerationPoll(owner: owner)
                     }
                     if let summaries = try? await client.todayEditions(limit: 30), self.revision == owner {
@@ -189,7 +195,7 @@ public final class InterestReadingStore {
             guard revision == owner, selectedDay == trimmed else { return }
             applyEdition(fetched)
             error = nil
-            if fetched.reading.generating {
+            if fetched.reading.generating || fetched.todosGenerating {
                 scheduleGenerationPoll(owner: owner)
             }
         } catch {
@@ -219,7 +225,7 @@ public final class InterestReadingStore {
             let edition = try await client.todayEdition(day: nil)
             guard revision == owner else { return }
             applyEdition(edition)
-            if edition.reading.generating {
+            if edition.reading.generating || edition.todosGenerating {
                 scheduleGenerationPoll(owner: owner)
             }
             if let summaries = try? await client.todayEditions(limit: 30), revision == owner {
@@ -275,10 +281,161 @@ public final class InterestReadingStore {
         }
     }
 
+    // MARK: - Work & Life Todo Mutations
+
+    public func toggleTodo(_ item: TodayTodoItem) {
+        let nextCompleted = !item.completed
+        if let idx = todos.firstIndex(where: { $0.id == item.id }) {
+            todos[idx].completed = nextCompleted
+            sortTodosInPlace()
+            syncCurrentEditionTodos()
+            persistFeedToDisk()
+        }
+        guard let client else { return }
+        let owner = revision
+        Task {
+            do {
+                let updated = try await client.toggleTodayTodo(day: item.day.isEmpty ? self.day : item.day, id: item.id, completed: nextCompleted)
+                guard self.revision == owner else { return }
+                if let idx = self.todos.firstIndex(where: { $0.id == updated.id }) {
+                    self.todos[idx] = updated
+                    self.sortTodosInPlace()
+                    self.syncCurrentEditionTodos()
+                    self.persistFeedToDisk()
+                }
+            } catch {
+                guard self.revision == owner else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    public func addTodo(category: TodayTodoCategory, title: String, detail: String = "", due: String = "") async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let activeDay = day.isEmpty ? Self.todayISOString() : day
+        let tempID = "td_tmp_\(UUID().uuidString.prefix(8))"
+        let optimistic = TodayTodoItem(
+            id: tempID,
+            day: activeDay,
+            category: category,
+            title: trimmed,
+            detail: detail.trimmingCharacters(in: .whitespacesAndNewlines),
+            due: due.trimmingCharacters(in: .whitespacesAndNewlines),
+            source: "手动添加",
+            completed: false,
+            origin: "manual"
+        )
+        todos.append(optimistic)
+        sortTodosInPlace()
+        syncCurrentEditionTodos()
+        persistFeedToDisk()
+
+        guard let client else { return }
+        let owner = revision
+        do {
+            let created = try await client.addTodayTodo(
+                day: activeDay,
+                category: category,
+                title: trimmed,
+                detail: optimistic.detail,
+                due: optimistic.due
+            )
+            guard revision == owner else { return }
+            if let idx = todos.firstIndex(where: { $0.id == tempID }) {
+                todos[idx] = created
+            } else {
+                todos.append(created)
+            }
+            sortTodosInPlace()
+            syncCurrentEditionTodos()
+            persistFeedToDisk()
+        } catch {
+            guard revision == owner else { return }
+            todos.removeAll { $0.id == tempID }
+            syncCurrentEditionTodos()
+            self.error = error.localizedDescription
+        }
+    }
+
+    public func dismissTodo(_ item: TodayTodoItem) {
+        todos.removeAll { $0.id == item.id }
+        syncCurrentEditionTodos()
+        persistFeedToDisk()
+        guard let client else { return }
+        let targetDay = item.day.isEmpty ? day : item.day
+        Task {
+            try? await client.dismissTodayTodo(day: targetDay, id: item.id)
+        }
+    }
+
+    public func refreshTodos() async {
+        guard let client else { return }
+        let owner = revision
+        isTodosGenerating = true
+        error = nil
+        do {
+            let targetDay = selectedDay.isEmpty ? nil : selectedDay
+            let result = try await client.refreshTodayTodos(day: targetDay, wait: false)
+            guard revision == owner else { return }
+            todos = result.todos
+            sortTodosInPlace()
+            isTodosGenerating = result.generating
+            syncCurrentEditionTodos()
+            persistFeedToDisk()
+            if result.generating {
+                scheduleGenerationPoll(owner: owner)
+            }
+        } catch {
+            guard revision == owner else { return }
+            isTodosGenerating = false
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func sortTodosInPlace() {
+        todos.sort { lhs, rhs in
+            if lhs.completed != rhs.completed {
+                return !lhs.completed && rhs.completed
+            }
+            if lhs.category != rhs.category {
+                return lhs.category == .work
+            }
+            return false
+        }
+    }
+
+    private func syncCurrentEditionTodos() {
+        guard let cur = currentEdition else { return }
+        let updated = TodayEdition(
+            day: cur.day,
+            briefingMarkdown: cur.briefingMarkdown,
+            briefingGeneratedAt: cur.briefingGeneratedAt,
+            reading: cur.reading,
+            todos: todos,
+            todosGenerating: isTodosGenerating,
+            availableDays: cur.availableDays
+        )
+        currentEdition = updated
+        if !updated.day.isEmpty {
+            editionCache[updated.day] = updated
+        }
+    }
+
+    private static func todayISOString() -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
     // MARK: - Private helpers
 
     private func applyEdition(_ edition: TodayEdition) {
         currentEdition = edition
+        todos = edition.todos
+        isTodosGenerating = edition.todosGenerating
         if !edition.day.isEmpty {
             editionCache[edition.day] = edition
             if selectedDay.isEmpty {
@@ -312,6 +469,8 @@ public final class InterestReadingStore {
                 briefingMarkdown: cur.briefingMarkdown,
                 briefingGeneratedAt: cur.briefingGeneratedAt,
                 reading: next,
+                todos: cur.todos,
+                todosGenerating: isTodosGenerating,
                 availableDays: cur.availableDays
             )
             currentEdition = updatedEdition
@@ -335,7 +494,7 @@ public final class InterestReadingStore {
                         guard self.revision == owner else { return }
                         self.applyEdition(edition)
                         self.refreshedAt = Date()
-                        if !edition.reading.generating {
+                        if !edition.reading.generating && !edition.todosGenerating {
                             return
                         }
                     } else {
@@ -443,7 +602,9 @@ public final class InterestReadingStore {
             availableDays = savedEd.availableDays
             feed = savedEd.reading
             items = savedEd.reading.items
-            hasLoaded = !savedEd.reading.items.isEmpty || (savedEd.briefingMarkdown?.isEmpty == false)
+            todos = savedEd.todos
+            isTodosGenerating = false
+            hasLoaded = !savedEd.reading.items.isEmpty || !savedEd.todos.isEmpty || (savedEd.briefingMarkdown?.isEmpty == false)
             return
         }
         let feedURL = dir.appendingPathComponent("feed.json")
@@ -490,6 +651,8 @@ public final class InterestReadingStore {
                 briefingMarkdown: cur.briefingMarkdown,
                 briefingGeneratedAt: cur.briefingGeneratedAt,
                 reading: snapshot,
+                todos: todos,
+                todosGenerating: false,
                 availableDays: availableDays.isEmpty ? cur.availableDays : availableDays
             )
             let editionURL = dir.appendingPathComponent("today-edition.json")

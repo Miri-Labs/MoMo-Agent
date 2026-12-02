@@ -404,6 +404,12 @@ class InterestReadingRTCRouteTests(unittest.TestCase):
         )
         self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/edition?day=invalid"))
         self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/editions?limit=999"))
+        for action in ("toggle", "add", "dismiss", "refresh"):
+            self.assertEqual(
+                rtc_transport.permitted_route("POST", f"/momo/v1/briefing/todos/{action}"),
+                (f"/momo/v1/briefing/todos/{action}", False, False),
+            )
+            self.assertIsNone(rtc_transport.permitted_route("GET", f"/momo/v1/briefing/todos/{action}"))
         self.assertEqual(
             rtc_transport.permitted_route("GET", "/momo/v1/briefing/reading/image/abcdef0123456789abcdef01.jpg"),
             ("/momo/v1/briefing/reading/image/abcdef0123456789abcdef01.jpg", False, False),
@@ -571,6 +577,68 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(cur_body["day"], "2026-12-02")
         self.assertIn("今日简报正文", cur_body["briefing_markdown"])
         self.assertEqual(len(cur_body["reading"]["items"]), 1)
+
+    async def test_today_todos_lifecycle_preserves_completed_dismissed_and_manual(self) -> None:
+        headers = {"Authorization": "Bearer test-secret-key"}
+        store = ir.InterestReadingStore(self.data_dir)
+        store.save_auto_todos(
+            "2026-12-02",
+            [
+                {"category": "work", "title": "交接首批 Benchmark 标注包", "detail": "说明盲标口径", "due": "今天", "source": "项目笔记"},
+                {"category": "work", "title": "向 Haoyu 确认上线时间", "detail": "", "due": "今天", "source": "昨日录音"},
+                {"category": "life", "title": "给屁屁补买猫粮", "detail": "", "due": "今晚", "source": "昨日录音"},
+            ],
+            now=time.time(),
+        )
+
+        # Manual add via HTTP
+        add_resp = await self.client.post(
+            "/momo/v1/briefing/todos/add",
+            headers=headers,
+            json={"day": "2026-12-02", "category": "life", "title": "晚上去取快递"},
+        )
+        self.assertEqual(add_resp.status, 200)
+        manual_item = (await add_resp.json())["item"]
+        self.assertEqual(manual_item["origin"], "manual")
+
+        # Load edition & check 4 items present (2 work, 2 life)
+        ed = await (await self.client.get("/momo/v1/briefing/edition?day=2026-12-02", headers=headers)).json()
+        self.assertEqual(len(ed["todos"]), 4)
+        work_first = next(t for t in ed["todos"] if t["title"] == "交接首批 Benchmark 标注包")
+        work_second = next(t for t in ed["todos"] if t["title"] == "向 Haoyu 确认上线时间")
+
+        # Toggle first work item completed & dismiss second work item
+        tog = await self.client.post(
+            "/momo/v1/briefing/todos/toggle",
+            headers=headers,
+            json={"day": "2026-12-02", "id": work_first["id"], "completed": True},
+        )
+        self.assertEqual(tog.status, 200)
+        self.assertTrue((await tog.json())["item"]["completed"])
+
+        dis = await self.client.post(
+            "/momo/v1/briefing/todos/dismiss",
+            headers=headers,
+            json={"day": "2026-12-02", "id": work_second["id"]},
+        )
+        self.assertEqual(dis.status, 200)
+
+        # Re-running auto extraction must NOT resurrect dismissed item or overwrite completed/manual items!
+        after = store.save_auto_todos(
+            "2026-12-02",
+            [
+                {"category": "work", "title": "交接首批 Benchmark 标注包", "source": "项目笔记"},
+                {"category": "work", "title": "向 Haoyu 确认上线时间", "source": "昨日录音"},
+                {"category": "work", "title": "同步概念测试排期", "source": "昨日录音"},
+            ],
+            now=time.time(),
+        )
+        titles = [t["title"] for t in after]
+        self.assertIn("交接首批 Benchmark 标注包", titles)
+        self.assertNotIn("向 Haoyu 确认上线时间", titles)
+        self.assertIn("同步概念测试排期", titles)
+        self.assertIn("晚上去取快递", titles)
+        self.assertTrue(next(t for t in after if t["title"] == "交接首批 Benchmark 标注包")["completed"])
 
 
 if __name__ == "__main__":

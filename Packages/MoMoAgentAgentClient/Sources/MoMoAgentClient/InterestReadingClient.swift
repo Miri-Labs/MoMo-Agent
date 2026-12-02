@@ -101,4 +101,76 @@ public extension AgentClient {
             timeout: 120
         )
     }
+
+    func toggleTodayTodo(day: String, id: String, completed: Bool) async throws -> TodayTodoItem {
+        struct Payload: Encodable {
+            let day: String
+            let id: String
+            let completed: Bool
+        }
+        struct Response: Decodable { let item: TodayTodoItem }
+        let body = try JSONEncoder().encode(Payload(day: day, id: id, completed: completed))
+        let data = try await request(path: ["momo", "v1", "briefing", "todos", "toggle"], method: "POST", body: body, timeout: 15)
+        return try JSONDecoder().decode(Response.self, from: data).item
+    }
+
+    func addTodayTodo(
+        day: String,
+        category: TodayTodoCategory,
+        title: String,
+        detail: String = "",
+        due: String = ""
+    ) async throws -> TodayTodoItem {
+        struct Payload: Encodable {
+            let day: String
+            let category: String
+            let title: String
+            let detail: String
+            let due: String
+        }
+        struct Response: Decodable { let item: TodayTodoItem }
+        let body = try JSONEncoder().encode(Payload(day: day, category: category.rawValue, title: title, detail: detail, due: due))
+        let data = try await request(path: ["momo", "v1", "briefing", "todos", "add"], method: "POST", body: body, timeout: 15)
+        return try JSONDecoder().decode(Response.self, from: data).item
+    }
+
+    func dismissTodayTodo(day: String, id: String) async throws {
+        struct Payload: Encodable {
+            let day: String
+            let id: String
+        }
+        let body = try JSONEncoder().encode(Payload(day: day, id: id))
+        _ = try await request(path: ["momo", "v1", "briefing", "todos", "dismiss"], method: "POST", body: body, timeout: 15)
+    }
+
+    func refreshTodayTodos(day: String? = nil, wait: Bool = false) async throws -> (todos: [TodayTodoItem], generating: Bool) {
+        struct Payload: Encodable {
+            let day: String?
+            let wait: Bool
+        }
+        struct Response: Decodable {
+            let todos: [TodayTodoItem]
+            let todosGenerating: Bool
+
+            private enum CodingKeys: String, CodingKey {
+                case todos
+                case todosGenerating = "todos_generating"
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                todos = try c.decodeIfPresent([TodayTodoItem].self, forKey: .todos) ?? []
+                todosGenerating = try c.decodeIfPresent(Bool.self, forKey: .todosGenerating) ?? false
+            }
+        }
+        let body = try JSONEncoder().encode(Payload(day: day, wait: wait))
+        let data = try await request(
+            path: ["momo", "v1", "briefing", "todos", "refresh"],
+            method: "POST",
+            body: body,
+            timeout: wait ? 95 : 20
+        )
+        let decoded = try JSONDecoder().decode(Response.self, from: data)
+        return (decoded.todos, decoded.todosGenerating)
+    }
 }

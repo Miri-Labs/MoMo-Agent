@@ -95,6 +95,7 @@ struct TodayMagazineView: View {
     let fallbackBriefing: DreamBriefingDocument?
     var canDispatchAction: Bool = true
     var onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil
+    var onDispatchTodo: ((TodayTodoItem) -> Void)? = nil
     var onOpenMemoryURL: ((URL) -> Void)? = nil
     var onRefreshRequested: (() async -> Void)? = nil
 
@@ -144,7 +145,7 @@ struct TodayMagazineView: View {
     }
 
     private var hasAnyContent: Bool {
-        narrativeMarkdown != nil || !store.items.isEmpty || store.isGenerating
+        narrativeMarkdown != nil || !store.todos.isEmpty || store.isTodosGenerating || !store.items.isEmpty || store.isGenerating
     }
 
     private var summaryByDay: [String: TodayEditionSummary] {
@@ -337,6 +338,13 @@ struct TodayMagazineView: View {
     private var refreshMenu: some View {
         Menu {
             Button {
+                Task { await store.refreshTodos() }
+            } label: {
+                Label("重新梳理工作与生活待办", systemImage: "checklist")
+            }
+            .disabled(!store.isConfigured || store.isTodosGenerating)
+
+            Button {
                 Task { await store.triggerServerRefresh() }
             } label: {
                 Label("重新挑选「与你关心有关」", systemImage: "sparkles")
@@ -446,7 +454,22 @@ struct TodayMagazineView: View {
                     .memoryNotebookPage(borderless: true)
                 }
 
-                // 2. Interactive Action Cards (only on latest edition when present)
+                // 2. Work & Life Todo Section
+                let showTodosSection = isTodayEdition || !store.todos.isEmpty || store.isTodosGenerating
+                if showTodosSection {
+                    TodayTodoBoardSection(
+                        store: store,
+                        isEditable: isTodayEdition,
+                        canDispatch: canDispatchAction && onDispatchTodo != nil,
+                        showsTopDivider: narrativeMarkdown != nil,
+                        onDispatch: { item in
+                            onDispatchTodo?(item)
+                        }
+                    )
+                    .padding(.top, 2)
+                }
+
+                // 3. Interactive Action Cards (only on latest edition when present)
                 if !visibleActionCards.isEmpty, let doc = parsedDocument, let onSelectActionCard {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("可以直接交给 MoMo")
@@ -478,14 +501,14 @@ struct TodayMagazineView: View {
                     .padding(.top, 2)
                 }
 
-                // 3. "与你关心有关" Dayflow-grade Magazine Reading Spread
+                // 4. "与你关心有关" Dayflow-grade Magazine Reading Spread
                 // On historical issues that predate interest reading, omit cleanly when empty.
                 let showReadingSection = !store.items.isEmpty || store.isGenerating || isTodayEdition
                 if showReadingSection {
                     InterestReadingSectionView(
                         store: store,
                         showsRefreshWhenEmpty: isTodayEdition,
-                        showsTopDivider: narrativeMarkdown != nil || !visibleActionCards.isEmpty
+                        showsTopDivider: narrativeMarkdown != nil || showTodosSection || !visibleActionCards.isEmpty
                     )
                     .padding(.top, 4)
                 }
@@ -608,6 +631,426 @@ private struct TodayActionCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { isHovered = $0 }
+        #endif
+    }
+}
+
+// MARK: - Work & Life Dual-Column Todo Section
+
+private struct TodayTodoBoardSection: View {
+    let store: InterestReadingStore
+    let isEditable: Bool
+    let canDispatch: Bool
+    let showsTopDivider: Bool
+    let onDispatch: (TodayTodoItem) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var completedCount: Int {
+        store.todos.filter(\.completed).count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if showsTopDivider {
+                Rectangle()
+                    .fill(MoMoPalette.borderSubtle)
+                    .frame(height: 0.6)
+                    .padding(.top, 4)
+            }
+
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("今日待办")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .tracking(-0.1)
+                            .foregroundStyle(MoMoPalette.ink)
+                        if !store.todos.isEmpty {
+                            Text("已完成 \(completedCount) / \(store.todos.count)")
+                                .font(.system(size: 11.5))
+                                .monospacedDigit()
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                    }
+                    Text("自动按工作与生活归类，支持勾选、补充或一键交给 MoMo")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                }
+                Spacer(minLength: 8)
+
+                if isEditable && store.isConfigured {
+                    Button {
+                        Task { await store.refreshTodos() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if store.isTodosGenerating {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.85)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            Text(store.isTodosGenerating ? "梳理中…" : (store.todos.isEmpty ? "自动梳理" : "重新梳理"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(MoMoPalette.muted)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(MoMoPalette.hoverFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isTodosGenerating)
+                    .help("结合最新录音、提醒与日程重新梳理工作和生活待办")
+                    .accessibilityIdentifier("today.todos.refresh")
+                }
+            }
+
+            if store.isTodosGenerating && store.todos.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在从近期的录音、提醒与项目脉络中梳理工作和生活待办…")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+                .background(MoMoPalette.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                #if os(macOS)
+                HStack(alignment: .top, spacing: 28) {
+                    TodayTodoColumnView(
+                        title: "工作",
+                        symbol: "briefcase",
+                        category: .work,
+                        items: store.workTodos,
+                        emptyText: "今日暂无工作待办",
+                        isEditable: isEditable,
+                        canDispatch: canDispatch,
+                        store: store,
+                        onDispatch: onDispatch
+                    )
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                    TodayTodoColumnView(
+                        title: "生活",
+                        symbol: "leaf",
+                        category: .life,
+                        items: store.lifeTodos,
+                        emptyText: "今日暂无生活待办",
+                        isEditable: isEditable,
+                        canDispatch: canDispatch,
+                        store: store,
+                        onDispatch: onDispatch
+                    )
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                #else
+                VStack(alignment: .leading, spacing: 18) {
+                    TodayTodoColumnView(
+                        title: "工作",
+                        symbol: "briefcase",
+                        category: .work,
+                        items: store.workTodos,
+                        emptyText: "今日暂无工作待办",
+                        isEditable: isEditable,
+                        canDispatch: canDispatch,
+                        store: store,
+                        onDispatch: onDispatch
+                    )
+                    TodayTodoColumnView(
+                        title: "生活",
+                        symbol: "leaf",
+                        category: .life,
+                        items: store.lifeTodos,
+                        emptyText: "今日暂无生活待办",
+                        isEditable: isEditable,
+                        canDispatch: canDispatch,
+                        store: store,
+                        onDispatch: onDispatch
+                    )
+                }
+                #endif
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.todos.map { "\($0.id):\($0.completed)" })
+        .accessibilityIdentifier("today.todos.section")
+    }
+}
+
+private struct TodayTodoColumnView: View {
+    let title: String
+    let symbol: String
+    let category: TodayTodoCategory
+    let items: [TodayTodoItem]
+    let emptyText: String
+    let isEditable: Bool
+    let canDispatch: Bool
+    let store: InterestReadingStore
+    let onDispatch: (TodayTodoItem) -> Void
+
+    @State private var adding = false
+    @State private var draft = ""
+    @FocusState private var inputFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var accentColor: Color {
+        switch category {
+        case .work:
+            return colorScheme == .dark
+                ? Color(red: 0.62, green: 0.72, blue: 0.86)
+                : Color(red: 0.25, green: 0.36, blue: 0.50)
+        case .life:
+            return colorScheme == .dark
+                ? Color(red: 0.62, green: 0.80, blue: 0.68)
+                : Color(red: 0.24, green: 0.46, blue: 0.34)
+        }
+    }
+
+    private var openCount: Int {
+        items.filter { !$0.completed }.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
+                if !items.isEmpty {
+                    Text("\(openCount)")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(MoMoPalette.muted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(MoMoPalette.hoverFill, in: Capsule())
+                }
+                Spacer(minLength: 4)
+                if isEditable {
+                    Button {
+                        adding.toggle()
+                        if adding {
+                            inputFocused = true
+                        } else {
+                            draft = ""
+                        }
+                    } label: {
+                        Image(systemName: adding ? "xmark" : "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.muted)
+                            .frame(width: 24, height: 24)
+                            .background(MoMoPalette.hoverFill, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(adding ? "取消添加" : "添加\(title)待办")
+                    .accessibilityLabel("添加\(title)待办")
+                    .accessibilityIdentifier("today.todos.add.\(category.rawValue)")
+                }
+            }
+
+            if adding {
+                HStack(spacing: 6) {
+                    TextField("添加\(title)待办…", text: $draft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .focused($inputFocused)
+                        .onSubmit { submitDraft() }
+                        .accessibilityIdentifier("today.todos.input.\(category.rawValue)")
+
+                    Button {
+                        submitDraft()
+                    } label: {
+                        Text("添加")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(
+                                draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? MoMoPalette.muted
+                                    : MoMoPalette.canvas
+                            )
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? MoMoPalette.hoverFill
+                                    : MoMoPalette.ink,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(MoMoPalette.surface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.6)
+                }
+            }
+
+            if items.isEmpty && !adding {
+                Text(isEditable ? "\(emptyText)，点 + 可随手记一条" : emptyText)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                    .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(items) { item in
+                        TodayTodoRowView(
+                            item: item,
+                            accentColor: accentColor,
+                            canDispatch: canDispatch && !item.completed,
+                            onToggle: { store.toggleTodo(item) },
+                            onDispatch: { onDispatch(item) },
+                            onDismiss: { store.dismissTodo(item) }
+                        )
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(MoMoPalette.surface.opacity(colorScheme == .dark ? 0.36 : 0.48))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.6)
+        }
+    }
+
+    private func submitDraft() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draft = ""
+        adding = false
+        Task {
+            await store.addTodo(category: category, title: text)
+        }
+    }
+}
+
+private struct TodayTodoRowView: View {
+    let item: TodayTodoItem
+    let accentColor: Color
+    let canDispatch: Bool
+    let onToggle: () -> Void
+    let onDispatch: () -> Void
+    let onDismiss: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Button(action: onToggle) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(item.completed ? MoMoPalette.ink : Color.clear)
+                        .frame(width: 17, height: 17)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(
+                                    item.completed ? MoMoPalette.ink : MoMoPalette.borderStrong,
+                                    lineWidth: 1.2
+                                )
+                        }
+                    if item.completed {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(MoMoPalette.canvas)
+                    }
+                }
+                .padding(.top, 1.5)
+                .frame(width: 22, height: 22, alignment: .topLeading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.completed ? "取消完成：\(item.title)" : "标记完成：\(item.title)")
+            .accessibilityIdentifier("today.todos.toggle.\(item.id)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .strikethrough(item.completed, color: MoMoPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !item.detail.isEmpty {
+                    Text(item.detail)
+                        .font(.system(size: 12))
+                        .lineSpacing(2.5)
+                        .foregroundStyle(MoMoPalette.muted)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !item.due.isEmpty || !item.source.isEmpty {
+                    HStack(spacing: 6) {
+                        if !item.due.isEmpty {
+                            Text(item.due)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(accentColor)
+                        }
+                        if !item.due.isEmpty && !item.source.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.55))
+                        }
+                        if !item.source.isEmpty {
+                            Text(item.source)
+                                .font(.system(size: 11))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.78))
+                        }
+                    }
+                    .padding(.top, 1)
+                }
+            }
+            .opacity(item.completed ? 0.48 : 1.0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 2) {
+                if canDispatch {
+                    Button(action: onDispatch) {
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.muted)
+                            .frame(width: 24, height: 24)
+                            .background(MoMoPalette.hoverFill, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("交给 MoMo 推进这项待办")
+                    .accessibilityLabel("交给 MoMo 推进：\(item.title)")
+                }
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("移除这项待办")
+                .accessibilityLabel("移除待办：\(item.title)")
+            }
+            #if os(macOS)
+            .opacity(isHovered ? 0.92 : 0.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+            #else
+            .opacity(0.78)
+            #endif
+        }
+        .padding(.vertical, 3)
         #if os(macOS)
         .onHover { isHovered = $0 }
         #endif

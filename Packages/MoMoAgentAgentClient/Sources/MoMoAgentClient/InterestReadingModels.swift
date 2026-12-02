@@ -153,11 +153,66 @@ public struct TodayEditionSummary: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public enum TodayTodoCategory: String, Codable, Equatable, Sendable {
+    case work
+    case life
+}
+
+public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let day: String
+    public let category: TodayTodoCategory
+    public let title: String
+    public let detail: String
+    public let due: String
+    public let source: String
+    public var completed: Bool
+    public let origin: String
+
+    public init(
+        id: String,
+        day: String,
+        category: TodayTodoCategory,
+        title: String,
+        detail: String = "",
+        due: String = "",
+        source: String = "",
+        completed: Bool = false,
+        origin: String = "auto"
+    ) {
+        self.id = id
+        self.day = day
+        self.category = category
+        self.title = title
+        self.detail = detail
+        self.due = due
+        self.source = source
+        self.completed = completed
+        self.origin = origin
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        day = try c.decodeIfPresent(String.self, forKey: .day) ?? ""
+        let rawCat = try c.decodeIfPresent(String.self, forKey: .category) ?? "work"
+        category = TodayTodoCategory(rawValue: rawCat) ?? .work
+        title = try c.decode(String.self, forKey: .title)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        due = try c.decodeIfPresent(String.self, forKey: .due) ?? ""
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        completed = try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+        origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? "auto"
+    }
+}
+
 public struct TodayEdition: Codable, Equatable, Sendable {
     public let day: String
     public let briefingMarkdown: String?
     public let briefingGeneratedAt: Double?
     public let reading: InterestReadingFeed
+    public let todos: [TodayTodoItem]
+    public let todosGenerating: Bool
     public let availableDays: [String]
 
     public init(
@@ -165,19 +220,24 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         briefingMarkdown: String?,
         briefingGeneratedAt: Double?,
         reading: InterestReadingFeed,
+        todos: [TodayTodoItem] = [],
+        todosGenerating: Bool = false,
         availableDays: [String]
     ) {
         self.day = day
         self.briefingMarkdown = briefingMarkdown
         self.briefingGeneratedAt = briefingGeneratedAt
         self.reading = reading
+        self.todos = todos
+        self.todosGenerating = todosGenerating
         self.availableDays = availableDays
     }
 
     private enum CodingKeys: String, CodingKey {
-        case day, reading
+        case day, reading, todos
         case briefingMarkdown = "briefing_markdown"
         case briefingGeneratedAt = "briefing_generated_at"
+        case todosGenerating = "todos_generating"
         case availableDays = "available_days"
     }
 
@@ -187,6 +247,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         briefingMarkdown = try c.decodeIfPresent(String.self, forKey: .briefingMarkdown)
         briefingGeneratedAt = try c.decodeIfPresent(Double.self, forKey: .briefingGeneratedAt)
         reading = try c.decodeIfPresent(InterestReadingFeed.self, forKey: .reading) ?? .empty
+        todos = try c.decodeIfPresent([TodayTodoItem].self, forKey: .todos) ?? []
+        todosGenerating = try c.decodeIfPresent(Bool.self, forKey: .todosGenerating) ?? false
         availableDays = try c.decodeIfPresent([String].self, forKey: .availableDays) ?? []
     }
 }
