@@ -750,5 +750,152 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(before_msgs, after_msgs)
 
 
+class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
+    def test_cover_fallback_uses_real_og_image_first_and_generates_only_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            img_dir = Path(tmp) / "briefing_images"
+            live_jpg = _make_jpeg_bytes(1200, 750, color=(40, 80, 120))
+            gen_jpg = _make_jpeg_bytes(1536, 1024, color=(180, 150, 120))
+
+            items = [
+                {
+                    "title": "Has Real Photo",
+                    "source": "Example",
+                    "url": "https://example.com/with-cover",
+                    "hook": "With real og:image cover",
+                    "reason": "Testing priority of live cover",
+                    "topic_slug": "real-cover",
+                },
+                {
+                    "title": "ArXiv Paper Without Cover",
+                    "source": "arXiv",
+                    "url": "https://arxiv.org/abs/2501.00001",
+                    "hook": "Academic paper without og:image",
+                    "reason": "Testing subscribed fallback generation",
+                    "topic_slug": "missing-cover",
+                },
+            ]
+
+            def fake_fetch(url: str) -> tuple[int | None, str, str]:
+                if "with-cover" in url:
+                    return 200, url, '<html><head><meta property="og:image" content="https://example.com/cover.jpg"></head></html>'
+                return 200, url, "<html><head><title>Plain arXiv</title></head></html>"
+
+            def fake_download(url: str) -> bytes | None:
+                return live_jpg if "cover.jpg" in url else None
+
+            generated_titles: list[str] = []
+
+            def fake_cover_gen(item: dict) -> bytes | None:
+                generated_titles.append(str(item.get("title") or ""))
+                return gen_jpg
+
+            enriched = ir.verify_and_enrich_items(
+                items,
+                img_dir,
+                day="2026-12-02",
+                page_fetcher=fake_fetch,
+                image_downloader=fake_download,
+                cover_generator=fake_cover_gen,
+            )
+            self.assertEqual(len(enriched), 2)
+            self.assertEqual(generated_titles, ["ArXiv Paper Without Cover"])
+            self.assertIsNotNone(enriched[0]["image_file"])
+            self.assertIsNotNone(enriched[1]["image_file"])
+            self.assertNotEqual(enriched[0]["image_file"], enriched[1]["image_file"])
+            self.assertFalse(enriched[1]["image_is_title_card"])
+            self.assertTrue((img_dir / enriched[1]["image_file"]).is_file())
+
+    def test_cover_fallback_failure_degrades_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            img_dir = Path(tmp) / "briefing_images"
+            items = [
+                {
+                    "title": "Plain Post",
+                    "source": "Blog",
+                    "url": "https://example.org/plain",
+                    "hook": "No cover photo and generator throws",
+                    "reason": "Ensure graceful degradation",
+                    "topic_slug": "graceful-fallback",
+                }
+            ]
+
+            def failing_gen(_item: dict) -> bytes | None:
+                raise RuntimeError("rate limited 429")
+
+            enriched = ir.verify_and_enrich_items(
+                items,
+                img_dir,
+                day="2026-12-02",
+                page_fetcher=lambda u: (200, u, "<html></html>"),
+                image_downloader=lambda _u: None,
+                cover_generator=failing_gen,
+            )
+            self.assertEqual(len(enriched), 1)
+            self.assertIsNone(enriched[0]["image_file"])
+
+    def test_backfill_missing_reading_covers_updates_only_coverless_items(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            existing_bytes = _make_jpeg_bytes(1200, 750, color=(90, 90, 90))
+            existing_name, _ = ir._process_and_save_cover_image(
+                existing_bytes,
+                "https://example.com/existing.jpg",
+                store.images_dir,
+            )
+            self.assertIsNotNone(existing_name)
+
+            store.save_edition(
+                "2026-12-02",
+                [
+                    {
+                        "id": "ir_has_img",
+                        "day": "2026-12-02",
+                        "title": "Already Has Cover",
+                        "source": "Example",
+                        "url": "https://example.com/1",
+                        "hook": "Existing cover",
+                        "reason": "Keep unchanged",
+                        "image_file": existing_name,
+                        "image_is_title_card": False,
+                    },
+                    {
+                        "id": "ir_missing_img",
+                        "day": "2026-12-02",
+                        "title": "Needs Generated Cover",
+                        "source": "Nature",
+                        "url": "https://nature.com/articles/1",
+                        "hook": "Missing cover",
+                        "reason": "Should be backfilled",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    },
+                ],
+                status="ready",
+            )
+
+            called_ids: list[str] = []
+            gen_bytes = _make_jpeg_bytes(1536, 1024, color=(210, 195, 175))
+
+            def fake_gen(item: dict) -> bytes | None:
+                called_ids.append(str(item.get("id") or ""))
+                return gen_bytes
+
+            filled = ir.backfill_missing_reading_covers(
+                base,
+                day="2026-12-02",
+                cover_generator=fake_gen,
+            )
+            self.assertEqual(filled, 1)
+            self.assertEqual(called_ids, ["ir_missing_img"])
+
+            loaded = store.load_edition(day="2026-12-02")
+            by_id = {it["id"]: it for it in loaded["items"]}
+            self.assertEqual(by_id["ir_has_img"]["image_file"], existing_name)
+            self.assertIsNotNone(by_id["ir_missing_img"]["image_file"])
+            self.assertTrue((store.images_dir / by_id["ir_missing_img"]["image_file"]).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

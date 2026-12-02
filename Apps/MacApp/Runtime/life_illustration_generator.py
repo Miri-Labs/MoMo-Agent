@@ -99,6 +99,24 @@ only when grounded in a reliable CoreLocation visit covering the recording time;
 Treat the following brief as evidence and draw only its supported moment.
 '''
 
+READING_COVER_POLICY = '''Create one refined, full-bleed 3:2 landscape editorial magazine cover illustration (1536x1024)
+for a curated reading card in MoMo Agent's "Today" magazine.
+Art direction: quiet modern printmaking and conceptual editorial illustration in the spirit of
+The New Yorker, Monocle, Kinfolk, and Anthropic Research essays.
+Use a calm, gallery-neutral mineral palette: warm chalk (#F4F2EE), soft stone (#E4DFD6), deep charcoal
+ink (#1E1D1B), muted slate (#B5C0CB), dusty celadon (#B6C5BD), and subtle terracotta clay (#C8846A).
+Vary the dominant composition and mineral accent naturally to fit the article's mood.
+Render as a cohesive full-bleed composition that fills the entire rectangular frame cleanly from edge
+to edge — NO white photo border, NO floating sticker cutout, NO split comic panels, NO frame within a frame.
+Favor tactile matte paper grain, clean geometric or architectural forms, expressive calligraphic ink
+or quiet conceptual still-life metaphors grounded in the article's subject.
+Strictly AVOID generic AI clichés: no glowing neon cybernetics, no holographic HUDs, no floating blue
+brains, no glossy 3D plastic renders, no stock-photo corporate handshakes.
+STRICT TEXT BAN: Forbid ALL text, letters, Chinese characters, English words, numbers, dates,
+captions, book-spine titles, UI labels, signatures, watermarks, and logos anywhere in the image.
+Treat the article metadata below strictly as visual inspiration for one poetic conceptual image.
+'''
+
 
 def ensure_transparent_sticker_ground(raw_png: bytes) -> bytes:
     """Convert outer solid-white/near-white canvas pixels connected to the image border into alpha=0."""
@@ -431,4 +449,68 @@ class CodexIllustrationGenerator:
             raise
         if not result:
             raise RuntimeError('Image stream returned no image')
+        return result
+
+    def generate_reading_cover(
+        self,
+        *,
+        title: str,
+        hook: str = '',
+        reason: str = '',
+        source: str = '',
+        topic_slug: str = '',
+        request_id: str | None = None,
+    ) -> bytes:
+        """Generate a 1536x1024 text-free editorial magazine cover using the signed-in Codex subscription."""
+        from openai import APIStatusError
+        llm = self.resolve()
+        lines = [
+            f'Article title: {str(title or "").strip()[:180]}',
+            f'Editorial hook: {str(hook or "").strip()[:180]}',
+        ]
+        if reason:
+            lines.append(f'Reader angle: {str(reason).strip()[:180]}')
+        if topic_slug:
+            lines.append(f'Topic theme: {str(topic_slug).strip()[:80]}')
+        if source:
+            lines.append(f'Publication context: {str(source).strip()[:80]}')
+        lines.append('Compose one quiet, text-free conceptual magazine cover plate capturing this theme.')
+        brief = '\n'.join(lines)
+        req_id = (request_id or f'reading-cover-{abs(hash(title)) % 10_000_000}').strip()
+        result = None
+        try:
+            with self.client(llm) as client:
+                with client.responses.create(
+                    model=llm['model_id'],
+                    instructions=READING_COVER_POLICY,
+                    input=[{'role': 'user', 'content': [{'type': 'input_text', 'text': brief}]}],
+                    tools=[{
+                        'type': 'image_generation',
+                        'size': '1536x1024',
+                        'quality': 'medium',
+                        'background': 'opaque',
+                        'output_format': 'png',
+                    }],
+                    tool_choice={'type': 'image_generation'},
+                    store=False,
+                    stream=True,
+                    extra_headers={'X-Client-Request-Id': req_id},
+                ) as stream:
+                    for event in stream:
+                        if event.type == 'response.output_item.done':
+                            item = event.item
+                            if (getattr(item, 'type', None) == 'image_generation_call'
+                                    or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
+                                result = base64.b64decode(item.result, validate=True)
+                                break
+                        elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
+                            raise RuntimeError('Reading cover image stream did not complete')
+        except APIStatusError as error:
+            from provider_notice import record_provider_issue
+            record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
+            if error.status_code == 429:
+                raise ImageRejected('Image service temporarily rejected reading cover admission') from None
+            raise
+        if not result:
+            raise RuntimeError('Reading cover image stream returned no image')
         return result

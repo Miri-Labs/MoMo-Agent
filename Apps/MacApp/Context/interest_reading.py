@@ -1036,6 +1036,34 @@ class InterestReadingStore:
             conn.commit()
         return self.load_edition(day=day)
 
+    def update_edition_items(self, day: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Update cached items_json (e.g. after backfilling generated cover images) without altering history."""
+        serialized = json.dumps(items, ensure_ascii=False)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE reading_editions SET items_json=? WHERE day=?",
+                (serialized, day),
+            )
+            conn.commit()
+        return self.load_edition(day=day)
+
+    def load_raw_edition_items(self, day: str) -> tuple[str | None, list[dict[str, Any]]]:
+        """Return (status, raw_items) for a specific day without filtering dismissed items."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT status, items_json FROM reading_editions WHERE day=?",
+                (day,),
+            ).fetchone()
+        if row is None:
+            return None, []
+        try:
+            parsed = json.loads(row["items_json"] or "[]")
+            if not isinstance(parsed, list):
+                parsed = []
+        except Exception:
+            parsed = []
+        return str(row["status"]), [entry for entry in parsed if isinstance(entry, dict)]
+
     def load_edition(
         self,
         day: str | None = None,
@@ -1605,6 +1633,106 @@ def prune_old_briefing_images(image_dir: Path, *, max_age_days: int = IMAGE_RETE
     return removed
 
 
+def _make_subscribed_cover_generator(
+    data_dir: Path,
+) -> Callable[[dict[str, Any]], bytes | None] | None:
+    """Build a cover-image generator backed by the user's signed-in Codex subscription, or None if unavailable."""
+    runtime_dir = Path(__file__).resolve().parents[1] / "Runtime"
+    if runtime_dir.is_dir() and str(runtime_dir) not in sys.path:
+        sys.path.insert(0, str(runtime_dir))
+    try:
+        from life_illustration_generator import CodexIllustrationGenerator
+    except Exception:
+        log.debug("CodexIllustrationGenerator unavailable for reading covers", exc_info=True)
+        return None
+
+    gen = CodexIllustrationGenerator(data_dir)
+    try:
+        avail = gen.availability()
+    except Exception:
+        log.debug("Checking Codex subscription availability for reading covers failed", exc_info=True)
+        return None
+    if not avail.get("supported"):
+        return None
+
+    def _generate_one(item: dict[str, Any]) -> bytes | None:
+        item_id = str(item.get("id") or "").strip() or "item"
+        try:
+            return gen.generate_reading_cover(
+                title=str(item.get("title") or ""),
+                hook=str(item.get("hook") or ""),
+                reason=str(item.get("reason") or ""),
+                source=str(item.get("source") or ""),
+                topic_slug=str(item.get("topic_slug") or ""),
+                request_id=f"reading-cover-{item_id}",
+            )
+        except Exception as exc:
+            log.warning("Subscribed cover generation failed for %s: %s", item_id, exc)
+            return None
+
+    return _generate_one
+
+
+def fill_missing_covers(
+    items: list[dict[str, Any]],
+    image_dir: Path,
+    *,
+    cover_generator: Callable[[dict[str, Any]], bytes | None] | None,
+    stop: threading.Event | None = None,
+    on_item_updated: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> int:
+    """Generate and cache editorial cover images for reading items that lacked a usable live cover."""
+    if not items or cover_generator is None:
+        return 0
+
+    missing_indices = [
+        idx
+        for idx, item in enumerate(items)
+        if not is_safe_image_filename(item.get("image_file"))
+        or not (image_dir / str(item.get("image_file"))).is_file()
+    ]
+    if not missing_indices:
+        return 0
+
+    filled = 0
+    update_lock = threading.Lock()
+
+    def _run_one(idx: int) -> tuple[int, str | None]:
+        if stop is not None and stop.is_set():
+            return idx, None
+        item = items[idx]
+        raw_bytes = cover_generator(item)
+        if not raw_bytes:
+            return idx, None
+        item_id = str(item.get("id") or f"item_{idx}")
+        saved_name, _ = _process_and_save_cover_image(
+            raw_bytes,
+            f"generated://{item_id}",
+            image_dir,
+        )
+        return idx, saved_name
+
+    # Bound concurrency to 2 workers to stay gentle on subscription rate limits while cutting wait time in half.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(missing_indices))) as pool:
+        futures = [pool.submit(_run_one, idx) for idx in missing_indices]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                idx, saved_name = fut.result()
+            except Exception as exc:
+                log.warning("Reading cover fallback worker error: %s", exc)
+                continue
+            if not saved_name:
+                continue
+            with update_lock:
+                items[idx]["image_file"] = saved_name
+                items[idx]["image_is_title_card"] = False
+                filled += 1
+                if on_item_updated is not None:
+                    with contextlib.suppress(Exception):
+                        on_item_updated(items)
+    return filled
+
+
 def verify_and_enrich_items(
     items: list[dict[str, Any]],
     image_dir: Path,
@@ -1612,8 +1740,11 @@ def verify_and_enrich_items(
     day: str,
     page_fetcher: Callable[[str], tuple[int | None, str, str]] | None = None,
     image_downloader: Callable[[str], bytes | None] | None = None,
+    cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
+    stop: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
-    """Concurrently verify live URLs (drop 404/410, keep 403/429) and cache clean og:image covers."""
+    """Concurrently verify live URLs (drop 404/410, keep 403/429), cache clean og:image covers,
+    and optionally generate subscribed-account editorial covers when no usable cover was fetched."""
     if not items:
         return []
 
@@ -1639,7 +1770,7 @@ def verify_and_enrich_items(
         if isinstance(hint, str) and is_valid_direct_url(hint) and hint not in candidates:
             candidates.append(hint)
 
-        # Prefer non-title-card candidates first; fall back to None so UI shows the crisp Serif poster.
+        # Prefer non-title-card candidates first; fall back to subscribed cover generator or Serif poster.
         ordered_candidates = [u for u in candidates if not _is_known_title_card_url(u)]
 
         image_file: str | None = None
@@ -1672,10 +1803,14 @@ def verify_and_enrich_items(
                 log.warning("Interest reading item enrichment failed: %s", exc)
                 results[idx] = None
 
+    surviving = [r for r in results if r is not None]
+    if surviving and cover_generator is not None and (stop is None or not stop.is_set()):
+        fill_missing_covers(surviving, image_dir, cover_generator=cover_generator, stop=stop)
+
     with contextlib.suppress(Exception):
         prune_old_briefing_images(image_dir)
 
-    return [r for r in results if r is not None]
+    return surviving
 
 
 # ── Context Assembly & Editorial Prompt ────────────────────────────────────────
@@ -2140,8 +2275,10 @@ def generate_interest_reading(
     extract_fn: Callable[[list[str], int], dict[str, Any]] | None = None,
     page_fetcher: Callable[[str], tuple[int | None, str, str]] | None = None,
     image_downloader: Callable[[str], bytes | None] | None = None,
+    cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
 ) -> dict[str, Any]:
-    """Generate, verify, cache images, and persist today's 'Related to your interests' edition."""
+    """Generate, verify, cache images (falling back to subscribed-account editorial cover generation),
+    and persist today's 'Related to your interests' edition."""
     base = Path(data_dir)
     now_ts = time.time() if now is None else float(now)
     target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
@@ -2191,14 +2328,61 @@ def generate_interest_reading(
         day=target_day,
         page_fetcher=page_fetcher,
         image_downloader=image_downloader,
+        stop=stop,
     )
 
-    return store.save_edition(
+    # Persist text + live og:image cards immediately so clients show the new edition within seconds.
+    saved = store.save_edition(
         target_day,
         verified,
         status="ready" if verified else "empty",
         notes=notes,
         now=now_ts,
+    )
+
+    # Fall back to subscribed-account editorial cover generation for any card that lacked a real cover photo.
+    resolved_cover_gen = cover_generator
+    if resolved_cover_gen is None and llm_runner is None:
+        resolved_cover_gen = _make_subscribed_cover_generator(base)
+
+    if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
+        filled = fill_missing_covers(
+            verified,
+            store.images_dir,
+            cover_generator=resolved_cover_gen,
+            stop=stop,
+            on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
+        )
+        if filled > 0:
+            saved = store.load_edition(day=target_day)
+    return saved
+
+
+def backfill_missing_reading_covers(
+    data_dir: Path | str,
+    *,
+    day: str | None = None,
+    now: float | None = None,
+    cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
+    stop: threading.Event | None = None,
+) -> int:
+    """Backfill generated editorial covers for any existing reading card missing a local cover file."""
+    base = Path(data_dir)
+    now_ts = time.time() if now is None else float(now)
+    target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
+    store = InterestReadingStore(base)
+    status, raw_items = store.load_raw_edition_items(target_day)
+    if status != "ready" or not raw_items:
+        return 0
+    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base)
+    if resolved_cover_gen is None:
+        return 0
+    return fill_missing_covers(
+        raw_items,
+        store.images_dir,
+        cover_generator=resolved_cover_gen,
+        stop=stop,
+        on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
     )
 
 
