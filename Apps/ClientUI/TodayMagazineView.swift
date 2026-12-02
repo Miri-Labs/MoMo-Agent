@@ -1180,80 +1180,42 @@ private struct TodayMacTodoBandView: View {
     let store: InterestReadingStore
     let onDispatch: (TodayTodoItem) -> Void
 
-    @State private var adding = false
-    @State private var draft = ""
-    @FocusState private var inputFocused: Bool
-
     private var openCount: Int {
         items.reduce(into: 0) { if !$1.completed { $0 += 1 } }
+    }
+
+    private var categoryIcon: String {
+        switch category {
+        case .work: return "briefcase"
+        case .life: return "leaf"
+        }
     }
 
     var body: some View {
         HStack(alignment: .top, spacing: 20) {
             // 96pt Left Rail (aligned on the exact same vertical axis as 今日脉络)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                    Text("\(openCount)")
-                        .font(.system(size: 12, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                }
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: categoryIcon)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .frame(width: 14, alignment: .center)
+                    .accessibilityHidden(true)
 
-                if isEditable {
-                    Button {
-                        adding.toggle()
-                        if adding {
-                            inputFocused = true
-                        } else {
-                            draft = ""
-                        }
-                    } label: {
-                        Text(adding ? "取消" : "+ 记一条")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("添加\(title)待办")
-                    .accessibilityIdentifier("today.todos.add.\(category.rawValue)")
-                }
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+
+                Text("\(openCount)")
+                    .font(.system(size: 12, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.65))
             }
             .frame(width: 96, alignment: .leading)
             .padding(.top, 12)
 
             // 564pt Fluid Single-Flow Todo Stream
             VStack(alignment: .leading, spacing: 0) {
-                if adding {
-                    HStack(spacing: 10) {
-                        TextField("记一条\(title)待办…", text: $draft)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13.5))
-                            .focused($inputFocused)
-                            .onSubmit { submitDraft() }
-                            .accessibilityIdentifier("today.todos.input.\(category.rawValue)")
-
-                        Button("添加") {
-                            submitDraft()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(
-                            draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? MoMoPalette.muted.opacity(0.45)
-                                : MoMoPalette.ink
-                        )
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(.vertical, 11)
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(MoMoPalette.borderStrong).frame(height: 0.5)
-                    }
-                }
-
-                if items.isEmpty && !adding {
+                if items.isEmpty {
                     Text(isEditable ? "暂无\(title)待办" : "无\(title)待办")
                         .font(.system(size: 13))
                         .foregroundStyle(MoMoPalette.muted.opacity(0.6))
@@ -1280,16 +1242,6 @@ private struct TodayMacTodoBandView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func submitDraft() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draft = ""
-        adding = false
-        Task {
-            await store.addTodo(category: category, title: text)
         }
     }
 }
@@ -1465,46 +1417,34 @@ private struct TodayMobileTodoBandView: View {
     let store: InterestReadingStore
     let onDispatch: (TodayTodoItem) -> Void
 
-    @State private var adding = false
-    @State private var draft = ""
-    @FocusState private var inputFocused: Bool
-
     private var openCount: Int {
         items.reduce(into: 0) { if !$1.completed { $0 += 1 } }
     }
 
+    private var categoryIcon: String {
+        switch category {
+        case .work: return "briefcase"
+        case .life: return "leaf"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: categoryIcon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .frame(width: 15, alignment: .center)
+                    .accessibilityHidden(true)
+
                 Text(title)
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(MoMoPalette.ink)
+
                 Text("\(openCount)")
                     .font(.system(size: 12, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-
-                Spacer(minLength: 8)
-
-                if isEditable {
-                    Button {
-                        TodayHaptics.tap()
-                        adding.toggle()
-                        if adding {
-                            inputFocused = true
-                        } else {
-                            draft = ""
-                        }
-                    } label: {
-                        Text(adding ? "取消" : "+ 记一条")
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("添加\(title)待办")
-                    .accessibilityIdentifier("today.todos.add.\(category.rawValue)")
-                }
             }
             .padding(.bottom, 8)
 
@@ -1513,34 +1453,7 @@ private struct TodayMobileTodoBandView: View {
                 .frame(height: 0.75)
                 .accessibilityHidden(true)
 
-            if adding {
-                HStack(spacing: 10) {
-                    TextField("记一条\(title)待办…", text: $draft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 15))
-                        .focused($inputFocused)
-                        .onSubmit { submitDraft() }
-                        .accessibilityIdentifier("today.todos.input.\(category.rawValue)")
-
-                    Button("添加") {
-                        submitDraft()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(
-                        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? MoMoPalette.muted.opacity(0.45)
-                            : MoMoPalette.ink
-                    )
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding(.vertical, 12)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                }
-            }
-
-            if items.isEmpty && !adding {
+            if items.isEmpty {
                 Text(isEditable ? "暂无\(title)待办" : "无\(title)待办")
                     .font(.system(size: 13.5))
                     .foregroundStyle(MoMoPalette.muted.opacity(0.6))
@@ -1565,16 +1478,6 @@ private struct TodayMobileTodoBandView: View {
                     }
                 }
             }
-        }
-    }
-
-    private func submitDraft() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draft = ""
-        adding = false
-        Task {
-            await store.addTodo(category: category, title: text)
         }
     }
 }
