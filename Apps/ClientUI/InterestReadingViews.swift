@@ -1,134 +1,105 @@
+import ImageIO
 import SwiftUI
 import MoMoAgentClient
 #if os(macOS)
 import AppKit
+private typealias PlatformImage = NSImage
 #else
 import UIKit
+private typealias PlatformImage = UIImage
 #endif
 
-// MARK: - Lightweight Cross-Platform Image Cache
+// MARK: - Async Downsampling Image Cache (Zero Main-Thread Disk I/O or Decoding)
 
 private final class InterestReadingImageCache: @unchecked Sendable {
     static let shared = InterestReadingImageCache()
-    #if os(macOS)
-    private let cache = NSCache<NSString, NSImage>()
-    #else
-    private let cache = NSCache<NSString, UIImage>()
-    #endif
+    private let cache: NSCache<NSString, PlatformImage> = {
+        let c = NSCache<NSString, PlatformImage>()
+        c.countLimit = 24
+        c.totalCostLimit = 28 * 1024 * 1024
+        return c
+    }()
 
-    init() {
-        cache.countLimit = 32
+    /// Pure O(1) memory lookup safe to call synchronously from SwiftUI `body` / `init`.
+    func cachedImage(for url: URL) -> PlatformImage? {
+        cache.object(forKey: url.path as NSString)
     }
 
-    #if os(macOS)
-    func image(for url: URL) -> NSImage? {
+    /// Loads, downsamples, and pre-decompresses the image strictly off the main thread.
+    func loadImage(for url: URL, maxPixelSize: CGFloat = 1000) async -> PlatformImage? {
         let key = url.path as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        guard let loaded = NSImage(contentsOf: url) else { return nil }
-        cache.setObject(loaded, forKey: key)
-        return loaded
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        let decoded = await Task.detached(priority: .userInitiated) { () -> (PlatformImage, Int)? in
+            Self.decodeDownsampled(at: url, maxPixelSize: maxPixelSize)
+        }.value
+        guard let (image, cost) = decoded else { return nil }
+        cache.setObject(image, forKey: key, cost: cost)
+        return image
     }
-    #else
-    func image(for url: URL) -> UIImage? {
-        let key = url.path as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        guard let data = try? Data(contentsOf: url), let loaded = UIImage(data: data) else { return nil }
-        cache.setObject(loaded, forKey: key)
-        return loaded
+
+    private nonisolated static func decodeDownsampled(at url: URL, maxPixelSize: CGFloat) -> (PlatformImage, Int)? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let byteCost = cgImage.bytesPerRow * cgImage.height
+        #if os(macOS)
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        return (image, byteCost)
+        #else
+        let raw = UIImage(cgImage: cgImage)
+        let prepared = raw.preparingForDisplay() ?? raw
+        return (prepared, byteCost)
+        #endif
     }
-    #endif
 }
 
-// MARK: - Editorial Poster Palette (Light & Dark Mode)
+// MARK: - Subtle Neutral Editorial Poster Surfaces (MoMo Light & Dark)
 
-private struct EditorialPosterTheme {
-    let top: Color
-    let bottom: Color
-    let ink: Color
-    let accent: Color
-
-    static func theme(for seed: String, dark: Bool) -> EditorialPosterTheme {
+private enum EditorialNeutralPlate {
+    static func colors(for seed: String, dark: Bool) -> [Color] {
         var hash: UInt64 = 14695981039346656037
         for byte in seed.utf8 {
             hash ^= UInt64(byte)
             hash &*= 1099511628211
         }
-        let idx = Int(hash % 5)
+        let variant = Int(hash & 1)
         if dark {
-            switch idx {
-            case 0: // Terracotta Ink
-                return EditorialPosterTheme(
-                    top: Color(red: 0.19, green: 0.15, blue: 0.13),
-                    bottom: Color(red: 0.13, green: 0.10, blue: 0.09),
-                    ink: Color(red: 0.95, green: 0.91, blue: 0.86),
-                    accent: Color(red: 0.84, green: 0.62, blue: 0.48)
-                )
-            case 1: // Moss Slate
-                return EditorialPosterTheme(
-                    top: Color(red: 0.13, green: 0.17, blue: 0.14),
-                    bottom: Color(red: 0.09, green: 0.12, blue: 0.10),
-                    ink: Color(red: 0.90, green: 0.94, blue: 0.91),
-                    accent: Color(red: 0.56, green: 0.74, blue: 0.62)
-                )
-            case 2: // Midnight Fog
-                return EditorialPosterTheme(
-                    top: Color(red: 0.12, green: 0.15, blue: 0.20),
-                    bottom: Color(red: 0.09, green: 0.11, blue: 0.15),
-                    ink: Color(red: 0.90, green: 0.93, blue: 0.97),
-                    accent: Color(red: 0.58, green: 0.70, blue: 0.85)
-                )
-            case 3: // Plum Paper
-                return EditorialPosterTheme(
-                    top: Color(red: 0.18, green: 0.13, blue: 0.15),
-                    bottom: Color(red: 0.13, green: 0.09, blue: 0.11),
-                    ink: Color(red: 0.95, green: 0.90, blue: 0.92),
-                    accent: Color(red: 0.80, green: 0.58, blue: 0.65)
-                )
-            default: // Warm Ochre
-                return EditorialPosterTheme(
-                    top: Color(red: 0.18, green: 0.16, blue: 0.11),
-                    bottom: Color(red: 0.12, green: 0.11, blue: 0.08),
-                    ink: Color(red: 0.95, green: 0.92, blue: 0.85),
-                    accent: Color(red: 0.82, green: 0.71, blue: 0.48)
-                )
+            if variant == 0 {
+                return [
+                    Color(.sRGB, red: 0.118, green: 0.118, blue: 0.125, opacity: 1),
+                    Color(.sRGB, red: 0.102, green: 0.102, blue: 0.110, opacity: 1),
+                ]
+            } else {
+                return [
+                    Color(.sRGB, red: 0.133, green: 0.133, blue: 0.145, opacity: 1),
+                    Color(.sRGB, red: 0.110, green: 0.110, blue: 0.122, opacity: 1),
+                ]
             }
         } else {
-            switch idx {
-            case 0: // Warm Terracotta Paper
-                return EditorialPosterTheme(
-                    top: Color(red: 0.97, green: 0.94, blue: 0.90),
-                    bottom: Color(red: 0.92, green: 0.86, blue: 0.79),
-                    ink: Color(red: 0.17, green: 0.13, blue: 0.10),
-                    accent: Color(red: 0.65, green: 0.43, blue: 0.29)
-                )
-            case 1: // Soft Sage Linen
-                return EditorialPosterTheme(
-                    top: Color(red: 0.93, green: 0.96, blue: 0.93),
-                    bottom: Color(red: 0.86, green: 0.90, blue: 0.86),
-                    ink: Color(red: 0.12, green: 0.17, blue: 0.13),
-                    accent: Color(red: 0.34, green: 0.50, blue: 0.39)
-                )
-            case 2: // Morning Slate Fog
-                return EditorialPosterTheme(
-                    top: Color(red: 0.93, green: 0.95, blue: 0.97),
-                    bottom: Color(red: 0.86, green: 0.89, blue: 0.93),
-                    ink: Color(red: 0.12, green: 0.16, blue: 0.21),
-                    accent: Color(red: 0.33, green: 0.44, blue: 0.58)
-                )
-            case 3: // Dusty Rose Cream
-                return EditorialPosterTheme(
-                    top: Color(red: 0.96, green: 0.93, blue: 0.94),
-                    bottom: Color(red: 0.91, green: 0.85, blue: 0.87),
-                    ink: Color(red: 0.20, green: 0.12, blue: 0.15),
-                    accent: Color(red: 0.61, green: 0.38, blue: 0.46)
-                )
-            default: // Pale Amber Paper
-                return EditorialPosterTheme(
-                    top: Color(red: 0.97, green: 0.95, blue: 0.89),
-                    bottom: Color(red: 0.91, green: 0.87, blue: 0.77),
-                    ink: Color(red: 0.18, green: 0.15, blue: 0.09),
-                    accent: Color(red: 0.62, green: 0.50, blue: 0.26)
-                )
+            if variant == 0 {
+                return [
+                    Color(.sRGB, red: 0.965, green: 0.965, blue: 0.961, opacity: 1),
+                    Color(.sRGB, red: 0.937, green: 0.937, blue: 0.929, opacity: 1),
+                ]
+            } else {
+                return [
+                    Color(.sRGB, red: 0.949, green: 0.949, blue: 0.945, opacity: 1),
+                    Color(.sRGB, red: 0.918, green: 0.918, blue: 0.933, opacity: 1),
+                ]
             }
         }
     }
@@ -137,189 +108,190 @@ private struct EditorialPosterTheme {
 // MARK: - Main Section View ("与你关心有关")
 
 struct InterestReadingSectionView: View {
+    let items: [InterestReadingItem]
     let store: InterestReadingStore
+    var showsRefresh: Bool = true
     var showsRefreshWhenEmpty: Bool = true
-    var showsTopDivider: Bool = true
+    var isGenerating: Bool = false
+    var isRefreshing: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    init(
+        store: InterestReadingStore,
+        items: [InterestReadingItem]? = nil,
+        showsRefresh: Bool = true,
+        showsRefreshWhenEmpty: Bool = true,
+        showsTopDivider: Bool = true
+    ) {
+        self.store = store
+        self.items = items ?? store.items
+        self.showsRefresh = showsRefresh
+        self.showsRefreshWhenEmpty = showsRefreshWhenEmpty
+        self.isGenerating = store.isGenerating
+        self.isRefreshing = store.isRefreshing
+        _ = showsTopDivider
+    }
+
     private var shouldRender: Bool {
-        !store.items.isEmpty || store.isGenerating || showsRefreshWhenEmpty
+        !items.isEmpty || isGenerating || showsRefreshWhenEmpty
     }
 
     var body: some View {
         if shouldRender {
             VStack(alignment: .leading, spacing: sectionSpacing) {
-                if showsTopDivider {
-                    Rectangle()
-                        .fill(MoMoPalette.borderSubtle)
-                        .frame(height: 0.6)
-                        .padding(.top, 4)
-                }
-
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("与你关心有关")
                             #if os(iOS)
-                            .font(.system(size: 19, weight: .bold))
-                            .tracking(-0.3)
+                            .font(.system(size: 14, weight: .medium))
                             #else
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .tracking(-0.15)
+                            .font(.system(size: 13.5, weight: .medium))
                             #endif
-                            .foregroundStyle(MoMoPalette.ink)
-                        if !store.items.isEmpty {
-                            Text("基于你近期真实关注与对话脉络挑选的延伸阅读")
-                                #if os(iOS)
-                                .font(.system(size: 13))
-                                #else
-                                .font(.system(size: 11.5))
-                                #endif
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                    }
-                    Spacer(minLength: 8)
-
-                    if store.isConfigured {
-                        Button {
-                            Task { await store.triggerServerRefresh() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if store.isGenerating || store.isRefreshing {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.85)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        #if os(iOS)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        #else
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        #endif
-                                }
-                                Text(store.isGenerating ? "策展中…" : (store.items.isEmpty ? "发现阅读" : "换一批"))
-                                    #if os(iOS)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    #else
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    #endif
-                            }
                             .foregroundStyle(MoMoPalette.muted)
-                            #if os(iOS)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            #else
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            #endif
-                            .background(MoMoPalette.hoverFill, in: Capsule())
+
+                        Spacer(minLength: 8)
+
+                        if showsRefresh && store.isConfigured {
+                            Button {
+                                Task { await store.triggerServerRefresh() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isGenerating || isRefreshing {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.75)
+                                    }
+                                    Text(isGenerating ? "策展中…" : (items.isEmpty ? "发现阅读" : "换一批"))
+                                        .font(.system(size: 12, weight: .regular))
+                                        .foregroundStyle(MoMoPalette.muted)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isGenerating || isRefreshing)
+                            .help("根据最新脉络重新发现延伸阅读")
+                            .accessibilityIdentifier("briefing.interestReading.refresh")
                         }
-                        .buttonStyle(.plain)
-                        .disabled(store.isGenerating || store.isRefreshing)
-                        .help("根据最新脉络重新发现延伸阅读")
-                        .accessibilityIdentifier("briefing.interestReading.refresh")
                     }
+
+                    Rectangle()
+                        .fill(MoMoPalette.borderSubtle)
+                        .frame(height: 0.5)
+                        .accessibilityHidden(true)
                 }
 
-                if store.items.isEmpty {
-                    if store.isGenerating {
+                if items.isEmpty {
+                    if isGenerating {
                         HStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("正在结合你近期的录音、日志与关心线索检索并实读验证…")
+                            Text("正在结合你近期的录音、日志与关心线索挑选延伸阅读…")
                                 #if os(iOS)
                                 .font(.system(size: 14))
-                                #else
-                                .font(.system(size: 12.5))
-                                #endif
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 16)
-                        .background(MoMoPalette.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    } else if showsRefreshWhenEmpty {
-                        HStack(spacing: 10) {
-                            Image(systemName: "text.book.closed")
-                                #if os(iOS)
-                                .font(.system(size: 15))
                                 #else
                                 .font(.system(size: 13))
                                 #endif
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.7))
-                            Text(store.hasLoaded ? "今天暂时没有足够匹配的精选文章，或已被全部收起。" : "点右上角「发现阅读」，MoMo 会结合你近期的真实脉络联网挑选 2–4 篇精选阅读。")
-                                #if os(iOS)
-                                .font(.system(size: 14))
-                                .lineSpacing(3.5)
-                                #else
-                                .font(.system(size: 12.5))
-                                #endif
                                 .foregroundStyle(MoMoPalette.muted)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        .background(MoMoPalette.surface.opacity(0.5), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(.vertical, 8)
+                    } else if showsRefreshWhenEmpty {
+                        Text(store.hasLoaded ? "今天暂时没有足够匹配的精选文章，或已被全部收起。" : "点击右上角「发现阅读」，MoMo 会结合你近期的真实脉络挑选 2–4 篇延伸阅读。")
+                            #if os(iOS)
+                            .font(.system(size: 14))
+                            .lineSpacing(4)
+                            #else
+                            .font(.system(size: 13))
+                            .lineSpacing(3.5)
+                            #endif
+                            .foregroundStyle(MoMoPalette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 6)
                     }
                 } else {
                     #if os(macOS)
                     LazyVGrid(
-                        columns: store.items.count == 1
+                        columns: items.count == 1
                             ? [GridItem(.flexible(), alignment: .top)]
                             : [
-                                GridItem(.flexible(), spacing: 28, alignment: .top),
+                                GridItem(.flexible(), spacing: 36, alignment: .top),
                                 GridItem(.flexible(), alignment: .top),
                             ],
                         alignment: .leading,
-                        spacing: 26
+                        spacing: 32
                     ) {
-                        ForEach(store.items) { item in
-                            InterestReadingCardView(item: item, store: store)
+                        ForEach(items) { item in
+                            InterestReadingCardView(
+                                item: item,
+                                coverURL: store.coverImageURL(for: item),
+                                onOpen: { store.markOpened(item) },
+                                onDismiss: { store.dismiss(item) }
+                            )
+                            .equatable()
                         }
                     }
                     #else
-                    LazyVStack(alignment: .leading, spacing: 30) {
-                        ForEach(store.items) { item in
-                            InterestReadingCardView(item: item, store: store)
+                    LazyVStack(alignment: .leading, spacing: 34) {
+                        ForEach(items) { item in
+                            InterestReadingCardView(
+                                item: item,
+                                coverURL: store.coverImageURL(for: item),
+                                onOpen: { store.markOpened(item) },
+                                onDismiss: { store.dismiss(item) }
+                            )
+                            .equatable()
                         }
                     }
                     #endif
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.items.map(\.id))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: items.map(\.id))
             .accessibilityIdentifier("briefing.interestReading.section")
         }
     }
 
     private var sectionSpacing: CGFloat {
         #if os(iOS)
-        return 18
+        return 22
         #else
-        return 14
+        return 24
         #endif
     }
 }
 
-// MARK: - Editorial Magazine Reading Card
+// MARK: - Editorial Reading Card (Flat 16:10 Plate, Async Downsampled Image, Zero Shadows)
 
-struct InterestReadingCardView: View {
+struct InterestReadingCardView: View, Equatable {
     let item: InterestReadingItem
-    let store: InterestReadingStore
+    let coverURL: URL?
+    let onOpen: () -> Void
+    let onDismiss: () -> Void
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var loadedImage: PlatformImage?
     @State private var isHovered = false
 
+    nonisolated static func == (lhs: InterestReadingCardView, rhs: InterestReadingCardView) -> Bool {
+        lhs.item == rhs.item && lhs.coverURL == rhs.coverURL
+    }
+
+    init(
+        item: InterestReadingItem,
+        coverURL: URL?,
+        onOpen: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.item = item
+        self.coverURL = coverURL
+        self.onOpen = onOpen
+        self.onDismiss = onDismiss
+        let cached = coverURL.flatMap { InterestReadingImageCache.shared.cachedImage(for: $0) }
+        _loadedImage = State(initialValue: cached)
+    }
+
     private var isDark: Bool { colorScheme == .dark }
-
-    private var coverURL: URL? {
-        store.coverImageURL(for: item)
-    }
-
-    private var hasCoverPhoto: Bool {
-        guard let url = coverURL else { return false }
-        return InterestReadingImageCache.shared.image(for: url) != nil
-    }
+    private var hasCoverPhoto: Bool { loadedImage != nil }
 
     private var metadataLine: String {
         var parts: [String] = []
@@ -328,6 +300,9 @@ struct InterestReadingCardView: View {
         }
         if let mins = item.minutes, mins > 0 {
             parts.append("\(mins) 分钟")
+        }
+        if item.opened {
+            parts.append("已读")
         }
         return parts.joined(separator: " · ")
     }
@@ -339,132 +314,87 @@ struct InterestReadingCardView: View {
                     openCard()
                 } label: {
                     cardVisual
-                        .clipShape(RoundedRectangle(cornerRadius: coverCornerRadius, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: coverCornerRadius, style: .continuous)
-                                .strokeBorder(
-                                    isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08),
-                                    lineWidth: 1
-                                )
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.5)
                         }
-                        .shadow(
-                            color: isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.07),
-                            radius: 6,
-                            x: 0,
-                            y: 3
-                        )
-                        #if os(macOS)
-                        .scaleEffect(isHovered && !reduceMotion ? 1.02 : 1.0)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
-                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("briefing.interestReading.card.\(item.id)")
                 .accessibilityLabel("\(item.hook)，\(item.source)")
                 .accessibilityHint(item.reason)
 
-                // Subtle top-right dismiss button inside picture corner (appears cleanly on hover on Mac)
                 Button {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                        store.dismiss(item)
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        onDismiss()
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(hasCoverPhoto ? Color.white.opacity(0.95) : MoMoPalette.ink.opacity(0.72))
-                        .frame(width: 26, height: 26)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(hasCoverPhoto ? Color.white.opacity(0.92) : MoMoPalette.muted)
+                        .frame(width: 24, height: 24)
                         .background(
                             Circle()
-                                .fill(hasCoverPhoto ? Color.black.opacity(0.45) : MoMoPalette.paper.opacity(0.82))
+                                .fill(hasCoverPhoto ? Color.black.opacity(0.38) : MoMoPalette.paper.opacity(0.86))
                         )
-                        .overlay {
-                            Circle()
-                                .strokeBorder(Color.white.opacity(hasCoverPhoto ? 0.22 : 0.4), lineWidth: 0.6)
-                        }
                         #if os(macOS)
                         .frame(width: 28, height: 28)
-                        .opacity(isHovered ? 0.96 : 0.0)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
+                        .opacity(isHovered ? 0.94 : 0.0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
                         #else
                         .frame(width: 36, height: 36)
-                        .opacity(0.86)
+                        .opacity(0.72)
                         #endif
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(8)
+                .padding(6)
                 .help("不感兴趣，以后少推类似内容")
                 .accessibilityLabel("关闭推荐：\(item.title)")
                 .accessibilityIdentifier("briefing.interestReading.dismiss.\(item.id)")
             }
-            #if os(iOS)
             .padding(.bottom, 14)
-            #else
-            .padding(.bottom, 12)
-            #endif
 
             Button {
                 openCard()
             } label: {
                 VStack(alignment: .leading, spacing: 0) {
-                    // When showing a cover photo, lead with the editorial `hook`.
-                    // When showing the editorial poster (which already showcases `hook` large), show `title` below so text never repeats.
                     Text(hasCoverPhoto ? item.hook : item.title)
                         #if os(iOS)
-                        .font(.system(size: 17.5, weight: .semibold))
-                        .tracking(-0.25)
+                        .font(.system(size: 16, weight: .medium))
                         .lineSpacing(3.5)
                         #else
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .tracking(-0.14)
-                        .lineSpacing(2.5)
+                        .font(.system(size: 15, weight: .medium))
+                        .lineSpacing(3)
                         #endif
                         .foregroundStyle(MoMoPalette.ink)
+                        .opacity(isHovered ? 0.78 : 1.0)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
 
                     if !item.reason.isEmpty {
                         Text(item.reason)
                             #if os(iOS)
-                            .font(.system(size: 14.5, weight: .regular))
-                            .lineSpacing(4)
-                            .padding(.top, 6)
+                            .font(.system(size: 13.5, weight: .regular))
+                            .lineSpacing(4.5)
                             #else
                             .font(.system(size: 13, weight: .regular))
-                            .lineSpacing(3)
-                            .padding(.top, 4)
+                            .lineSpacing(4)
                             #endif
                             .foregroundStyle(MoMoPalette.muted)
                             .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 6)
                     }
 
-                    HStack(spacing: 6) {
-                        if !metadataLine.isEmpty {
-                            Text(metadataLine)
-                                #if os(iOS)
-                                .font(.system(size: 12.5, weight: .medium))
-                                #else
-                                .font(.system(size: 12, weight: .regular))
-                                #endif
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.78))
-                                .lineLimit(1)
-                        }
-                        if item.opened {
-                            Text("· 已读")
-                                #if os(iOS)
-                                .font(.system(size: 12, weight: .regular))
-                                #else
-                                .font(.system(size: 11.5, weight: .regular))
-                                #endif
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
-                        }
+                    if !metadataLine.isEmpty {
+                        Text(metadataLine)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(MoMoPalette.muted.opacity(0.68))
+                            .lineLimit(1)
+                            .padding(.top, 8)
                     }
-                    #if os(iOS)
-                    .padding(.top, 8)
-                    #else
-                    .padding(.top, 5)
-                    #endif
                 }
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -473,6 +403,19 @@ struct InterestReadingCardView: View {
             .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: coverURL) {
+            guard let url = coverURL else {
+                loadedImage = nil
+                return
+            }
+            if let hit = InterestReadingImageCache.shared.cachedImage(for: url) {
+                loadedImage = hit
+                return
+            }
+            let decoded = await InterestReadingImageCache.shared.loadImage(for: url, maxPixelSize: 1000)
+            guard !Task.isCancelled else { return }
+            loadedImage = decoded
+        }
         #if os(macOS)
         .onHover { hovering in
             guard hovering != isHovered else { return }
@@ -495,30 +438,20 @@ struct InterestReadingCardView: View {
 
     @ViewBuilder
     private var cardVisual: some View {
-        // Fixed 1.91:1 magazine frame so scaledToFill never overflows horizontal bounds.
+        // Fixed 16:10 editorial plate matching v5 layout.
         Color.clear
-            .aspectRatio(1.91, contentMode: .fit)
+            .aspectRatio(1.6, contentMode: .fit)
             .overlay {
-                if let url = coverURL, let platformImage = InterestReadingImageCache.shared.image(for: url) {
-                    ZStack(alignment: .topTrailing) {
-                        #if os(macOS)
-                        Image(nsImage: platformImage)
-                            .resizable()
-                            .scaledToFill()
-                        #else
-                        Image(uiImage: platformImage)
-                            .resizable()
-                            .scaledToFill()
-                        #endif
-
-                        // Gentle top-right scrim for dismiss button legibility
-                        LinearGradient(
-                            colors: [Color.black.opacity(0.28), Color.clear],
-                            startPoint: .topTrailing,
-                            endPoint: .center
-                        )
-                        .allowsHitTesting(false)
-                    }
+                if let platformImage = loadedImage {
+                    #if os(macOS)
+                    Image(nsImage: platformImage)
+                        .resizable()
+                        .scaledToFill()
+                    #else
+                    Image(uiImage: platformImage)
+                        .resizable()
+                        .scaledToFill()
+                    #endif
                 } else {
                     editorialPoster
                 }
@@ -526,68 +459,36 @@ struct InterestReadingCardView: View {
             .clipped()
     }
 
-    private var coverCornerRadius: CGFloat {
-        #if os(iOS)
-        return 14
-        #else
-        return 10
-        #endif
-    }
-
     private var editorialPoster: some View {
-        let theme = EditorialPosterTheme.theme(for: item.topicSlug.isEmpty ? item.id : item.topicSlug, dark: isDark)
+        let colors = EditorialNeutralPlate.colors(for: item.topicSlug.isEmpty ? item.id : item.topicSlug, dark: isDark)
         return ZStack(alignment: .leading) {
             LinearGradient(
-                colors: [theme.top, theme.bottom],
+                colors: colors,
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
 
-            RadialGradient(
-                colors: [theme.accent.opacity(isDark ? 0.18 : 0.15), .clear],
-                center: .bottomTrailing,
-                startRadius: 8,
-                endRadius: 220
-            )
-
-            VStack(alignment: .leading, spacing: 0) {
-                Capsule()
-                    .fill(theme.accent.opacity(0.75))
-                    .frame(width: 26, height: 2.5)
-                    .padding(.bottom, 12)
-
-                Text(item.hook)
-                    #if os(iOS)
-                    .font(.system(size: 20.5, weight: .bold))
-                    .tracking(-0.3)
-                    .lineSpacing(5.5)
-                    #else
-                    .font(.system(size: 20, weight: .semibold))
-                    .tracking(-0.2)
-                    .lineSpacing(5)
-                    #endif
-                    .foregroundStyle(theme.ink)
-                    .lineLimit(3)
-                    .minimumScaleFactor(0.76)
-                    .multilineTextAlignment(.leading)
-
-                Spacer(minLength: 8)
-
-                if !item.source.isEmpty {
-                    Text(item.source.uppercased())
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundStyle(theme.accent.opacity(0.9))
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 18)
+            Text(item.hook)
+                #if os(iOS)
+                .font(.system(size: 20.5, weight: .regular, design: .serif))
+                .tracking(0.4)
+                .lineSpacing(6)
+                #else
+                .font(.system(size: 19.5, weight: .regular, design: .serif))
+                .tracking(0.4)
+                .lineSpacing(5.5)
+                #endif
+                .foregroundStyle(MoMoPalette.ink)
+                .lineLimit(3)
+                .minimumScaleFactor(0.78)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
         }
     }
 
     private func openCard() {
-        store.markOpened(item)
+        onOpen()
         guard let url = item.directURL else { return }
         #if os(macOS)
         NSWorkspace.shared.open(url)

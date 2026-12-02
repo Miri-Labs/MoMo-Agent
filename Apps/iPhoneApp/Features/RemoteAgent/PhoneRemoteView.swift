@@ -14,6 +14,7 @@ struct PhoneRemoteView: View {
     var stopPlayback: () async -> Void = {}
     var chatIsVisible = true
     var chatIsSelected = true
+    var composerFocusToken: UInt64 = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showingTasks = false
     @State private var tasksSheetDetent: PresentationDetent = .medium
@@ -31,7 +32,8 @@ struct PhoneRemoteView: View {
                     requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
                     openDesktop: { showingDesktop = true }, openNotebook: openMemory,
                     dictate: dictate, stopPlayback: stopPlayback,
-                    chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected)
+                    chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected,
+                    composerFocusToken: composerFocusToken)
             } else {
                 VStack(spacing: 24) {
                     RemoteAvatar(size: 120, active: false, watchStatus: watchStatus,
@@ -157,6 +159,7 @@ private struct RemoteConversationView: View {
     let stopPlayback: () async -> Void
     let chatIsVisible: Bool
     let chatIsSelected: Bool
+    var composerFocusToken: UInt64 = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var parentOpenURL
     @State private var composeRevision = 0
@@ -271,6 +274,7 @@ private struct RemoteConversationView: View {
             ClientComposer(text: Binding(get: { store.draft }, set: { store.setDraft($0) }),
                            store: store,
                            prompt: "发消息给 MoMo",
+                           focusRequestToken: composerFocusToken,
                            onCompose: { composeRevision += 1 },
                            onPreviewAttachment: { previewAttachment = $0 },
                            onError: { sendFailure = $0 }, dictate: dictate, stopPlayback: stopPlayback,

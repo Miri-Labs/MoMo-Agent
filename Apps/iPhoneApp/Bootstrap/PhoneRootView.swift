@@ -10,6 +10,7 @@ struct PhoneRootView: View {
     @State private var showingSettings = false
     @State private var notebookTarget: String?
     @State private var discussionRequest: UUID?
+    @State private var composerFocusToken: UInt64 = 0
 
     var body: some View {
         Group {
@@ -72,7 +73,8 @@ struct PhoneRootView: View {
                             return try await agent.dictateAudio(samples: samples)
                         } : nil,
                         stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
-                        chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat)
+                        chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
+                        composerFocusToken: composerFocusToken)
                         .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
                 }
             }
@@ -107,13 +109,13 @@ struct PhoneRootView: View {
                                 }
                             },
                             onDispatchTodo: { todo in
-                                selectedTab = .chat
                                 if let store = runtime.remoteAgent.store {
-                                    let catLabel = todo.category == .work ? "工作" : "生活"
-                                    let detailPart = todo.detail.isEmpty ? "" : "（补充：\(todo.detail)）"
-                                    let prompt = "帮我推进这项今日\(catLabel)待办：「\(todo.title)」\(detailPart)。先结合相关上下文整理需要我确认或可直接落地的下一步，不要未经确认直接对外发送。"
-                                    try? store.enqueueIndependentMessage(prompt)
-                                    Task { await store.refresh(userInitiated: true) }
+                                    store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
+                                }
+                                selectedTab = .chat
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(80))
+                                    composerFocusToken &+= 1
                                 }
                             },
                             onOpenMemoryURL: { url in
