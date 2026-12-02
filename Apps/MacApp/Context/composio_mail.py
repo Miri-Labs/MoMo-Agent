@@ -18,6 +18,10 @@ class ConnectorError(RuntimeError):
     """Safe to display in the client."""
 
 
+class ComposioKeyRejectedError(ConnectorError):
+    """Raised when Composio directly rejects the project API key (401/403)."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -25,7 +29,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def request(key, path, *, method="GET", body=None, missing_ok=False):
     if not key or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
-        raise ConnectorError("请输入有效的 Composio 项目 API key。")
+        raise ComposioKeyRejectedError("请输入有效的 Composio 项目 API key。")
     req = Request(BASE + path, method=method,
                   headers={"x-api-key": key, "Content-Type": "application/json"},
                   data=json.dumps(body).encode() if body is not None else None)
@@ -38,10 +42,15 @@ def request(key, path, *, method="GET", body=None, missing_ok=False):
         if missing_ok and exc.code == 404:
             return {}
         if exc.code in (401, 403):
-            raise ConnectorError("请在 Composio 检查项目 API key 和访问权限。") from exc
+            raise ComposioKeyRejectedError("请在 Composio 检查项目 API key 和访问权限（需开启 Read All 与 Write All）。") from exc
         raise ConnectorError(f"Composio 请求失败（HTTP {exc.code}），请稍后重试。") from exc
     except (URLError, TimeoutError, ValueError) as exc:
         raise ConnectorError("无法读取 Composio 的响应，请检查网络后重试。") from exc
+
+
+def validate_key(key):
+    """Perform the cheapest authenticated Composio call to validate a project API key."""
+    request(key, "/auth_configs?limit=1")
 
 
 def create_config(key, provider):
@@ -54,9 +63,11 @@ def create_config(key, provider):
     return result["auth_config"]["id"]
 
 
-def link(key, config_id, user_id):
-    result = request(key, "/connected_accounts/link", method="POST",
-                     body={"auth_config_id": config_id, "user_id": user_id})
+def link(key, config_id, user_id, *, callback_url=None):
+    payload = {"auth_config_id": config_id, "user_id": user_id}
+    if callback_url:
+        payload["callback_url"] = callback_url
+    result = request(key, "/connected_accounts/link", method="POST", body=payload)
     url = urlsplit(result["redirect_url"])
     if url.scheme != "https" or not url.hostname or not result["connected_account_id"]:
         raise ConnectorError("Composio 未返回有效的授权链接。")

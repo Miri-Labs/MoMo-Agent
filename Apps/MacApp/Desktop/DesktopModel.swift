@@ -1646,6 +1646,9 @@ final class DesktopModel {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let err = obj["error"] as? [String: Any],
                let msg = err["message"] as? String, !msg.isEmpty {
+                if let code = err["code"] as? String, !code.isEmpty {
+                    throw DesktopError.api(code: code, message: msg)
+                }
                 throw DesktopError.message(msg)
             }
             throw DesktopError.message("请求失败 (HTTP \(http.statusCode))")
@@ -1661,11 +1664,18 @@ final class DesktopModel {
 
 enum DesktopError: LocalizedError {
     case message(String)
+    case api(code: String, message: String)
+
+    var apiCode: String? {
+        if case .api(let code, _) = self { return code }
+        return nil
+    }
+
     var errorDescription: String? {
-        if case .message(let message) = self {
+        switch self {
+        case .message(let message), .api(_, let message):
             return Bundle.main.localizedString(forKey: message, value: message, table: nil)
         }
-        return nil
     }
 }
 
