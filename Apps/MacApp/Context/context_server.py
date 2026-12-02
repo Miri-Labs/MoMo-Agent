@@ -26,7 +26,9 @@ from device_telemetry import read_device_telemetry, sync_device_telemetry
 from health_store import read_health, sync_health
 from phone_sources import read_phone_sources, sync_phone_source
 from connectors import (
+    ComposioKeyRejectedError,
     ConnectorError,
+    _EMAIL_OAUTH,
     start_email_oauth,
     update_email_key,
     refresh_email_oauth,
@@ -466,7 +468,11 @@ class ContextService:
                         elif url.path == "/v1/speakers/ack":
                             result = store.ack_speaker_relabels(body.get("ids") or [])
                         elif url.path == "/v1/connectors/email/oauth/start":
-                            result = start_email_oauth(service.data, body)
+                            result = start_email_oauth(
+                                service.data,
+                                body,
+                                on_connected=lambda: service.trigger_connector_sync("email"),
+                            )
                         elif url.path == "/v1/connectors/email/key":
                             update_email_key(service.data, str(body.get("api_key") or ""))
                             result = {"updated": True}
@@ -563,6 +569,8 @@ class ContextService:
                     self.respond(200, result)
                 except Conflict as error:
                     self.respond(409, {"error": {"code": "revision_conflict", "message": str(error)}})
+                except ComposioKeyRejectedError as error:
+                    self.respond(400, {"error": {"code": "composio_key_rejected", "message": str(error)}})
                 except ConnectorError as error:
                     self.respond(400, {"error": {"code": "connector_error", "message": str(error)}})
                 except urllib.error.HTTPError as error:
@@ -694,6 +702,7 @@ class ContextService:
         threading.Thread(target=_run, daemon=True, name=f"momo-connector-sync-{connector}").start()
 
     def close(self):
+        _EMAIL_OAUTH.stop()
         self.stopped.set()
         self.illustration_wake.set()
         self.audio_wake.set()

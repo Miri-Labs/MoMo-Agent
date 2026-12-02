@@ -37,6 +37,7 @@ class ConnectorsTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         connectors._FEISHU_OAUTH.stop()
+        connectors._EMAIL_OAUTH.stop()
         self.store.close()
         self.tmp.cleanup()
 
@@ -192,6 +193,91 @@ class ConnectorsTests(unittest.TestCase):
                 call("/email/configure", {})
             self.assertEqual(removed.exception.code, 404)
             removed.exception.close()
+
+    def test_linger_style_pre_auth_key_validation_provider_switch_and_loopback_callback(self):
+        (self.data / "api-key").write_text("test-local-key")
+        service = ContextService(self.data, {"data_url": "http://127.0.0.1:0", "workspace_id": "test"})
+        service.threads[0].start()
+        self.addCleanup(service.close)
+        base = f"http://127.0.0.1:{service.server.server_port}/v1/connectors"
+
+        def call(path="", payload=None):
+            req = Request(base + path, data=None if payload is None else json.dumps(payload).encode(),
+                          headers={"Authorization": "Bearer test-local-key", "Content-Type": "application/json"})
+            with urlopen(req) as response:
+                return json.load(response)
+
+        # 1. Invalid key before auth returns structured composio_key_rejected error code
+        with patch.object(composio_mail, "request", side_effect=composio_mail.ComposioKeyRejectedError("bad key")):
+            with self.assertRaises(HTTPError) as rejected:
+                call("/email/key", {"api_key": "bad-key"})
+            self.assertEqual(rejected.exception.code, 400)
+            body = json.loads(rejected.exception.read().decode())
+            rejected.exception.close()
+            self.assertEqual(body["error"]["code"], "composio_key_rejected")
+
+        # 2. Valid key validates via GET /auth_configs?limit=1 and persists before OAuth
+        seen_paths = []
+        captured_callbacks = []
+
+        def fake_request(key, path, *, method="GET", body=None, missing_ok=False):
+            seen_paths.append((method, path))
+            if path == "/auth_configs?limit=1":
+                return {"items": []}
+            if path == "/auth_configs":
+                return {"auth_config": {"id": f"ac_{body['toolkit']['slug']}"}}
+            if path == "/connected_accounts/link":
+                captured_callbacks.append(body.get("callback_url"))
+                return {
+                    "connected_account_id": f"ca_{len(captured_callbacks)}",
+                    "redirect_url": f"https://connect.composio.dev/s/{len(captured_callbacks)}",
+                }
+            if path.startswith("/connected_accounts/ca_"):
+                if method == "DELETE":
+                    return {}
+                return {
+                    "status": "ACTIVE",
+                    "user_id": connectors.load_connectors_config(self.data)["email"]["user_id"],
+                    "toolkit": {"slug": "outlook"},
+                    "auth_config": {"id": "ac_outlook"},
+                }
+            if path == "/tools/execute/proxy":
+                return {"status": 200, "data": {"mail": "owner@outlook.com"}}
+            raise AssertionError(f"Unexpected Composio path: {method} {path}")
+
+        with patch.object(composio_mail, "request", side_effect=fake_request), patch.object(
+            service, "trigger_connector_sync"
+        ) as sync_spy:
+            call("/email/key", {"api_key": "valid-project-key"})
+            self.assertIn(("GET", "/auth_configs?limit=1"), seen_paths)
+            self.assertTrue(call()["connectors"]["email"]["has_api_key"])
+
+            # 3. Start Gmail OAuth (creates loopback callback), then switch directly to Outlook while pending
+            call("/email/oauth/start", {"provider": "gmail"})
+            self.assertTrue(call()["connectors"]["email"]["pending"])
+            self.assertEqual(call()["connectors"]["email"]["provider"], "gmail")
+            call("/email/oauth/start", {"provider": "outlook"})
+            self.assertEqual(call()["connectors"]["email"]["provider"], "outlook")
+            self.assertIn(("DELETE", "/connected_accounts/ca_1"), seen_paths)
+
+            # 4. Hitting loopback callback URL renders completion page & auto-reconciles Outlook!
+            cb = captured_callbacks[-1]
+            self.assertTrue(cb and cb.startswith("http://127.0.0.1:"))
+            with urlopen(cb) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("授权完成", resp.read().decode("utf-8"))
+
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                st = call()["connectors"]["email"]
+                if st["connected"]:
+                    break
+                time.sleep(0.05)
+            st = call()["connectors"]["email"]
+            self.assertTrue(st["connected"])
+            self.assertFalse(st["pending"])
+            self.assertEqual(st["account_label"], "owner@outlook.com")
+            sync_spy.assert_called_with("email")
 
     def test_feishu_oauth_start_token_refresh_and_sync_chats_plus_docs(self):
         started = connectors.start_feishu_oauth(
