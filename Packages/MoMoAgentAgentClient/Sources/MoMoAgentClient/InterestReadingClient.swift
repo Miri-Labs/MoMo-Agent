@@ -80,15 +80,17 @@ public extension AgentClient {
         return try JSONDecoder().decode(Envelope.self, from: data).editions
     }
 
-    func todayEdition(day: String? = nil) async throws -> TodayEdition {
+    func todayEdition(day: String? = nil, prefetch: Bool = false) async throws -> TodayEdition {
         var query: [URLQueryItem] = []
         if let day, !day.isEmpty {
             query.append(URLQueryItem(name: "day", value: day))
         }
+        let extraHeaders = prefetch ? ["X-MoMo-Prefetch": "1"] : [:]
         let data = try await request(
             path: ["momo", "v1", "briefing", "edition"],
             query: query,
-            timeout: 20
+            timeout: 20,
+            extraHeaders: extraHeaders
         )
         return try JSONDecoder().decode(TodayEdition.self, from: data)
     }
