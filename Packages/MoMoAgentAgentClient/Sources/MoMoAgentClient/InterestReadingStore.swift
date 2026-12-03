@@ -89,6 +89,13 @@ public final class InterestReadingStore {
         var reading: [PendingReadingFeedback] = []
     }
 
+    private struct PersistedTodayCache: Codable, Sendable {
+        var version: Int = 1
+        var latestDay: String = ""
+        var editionSummaries: [TodayEditionSummary] = []
+        var editions: [TodayEdition] = []
+    }
+
     /// Observable in-memory cache of loaded editions by day (`YYYY-MM-DD`) so adjacent pages update smoothly on prefetch.
     private var editionCache: [String: TodayEdition] = [:]
     /// Cached local file URLs for downloaded cover images (keyed by filename).
@@ -118,11 +125,14 @@ public final class InterestReadingStore {
     @ObservationIgnored private var pendingTodoMutations: [String: PendingTodoMutation] = [:]
     @ObservationIgnored private var pendingReadingFeedback: [String: PendingReadingFeedback] = [:]
     @ObservationIgnored private var mutationSequence: UInt64 = 1
-    @ObservationIgnored private var prefetchDayTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightDayTasks: [String: Task<TodayEdition?, Never>] = [:]
+    @ObservationIgnored private var deferredPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var summariesFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var inFlightImages: Set<String> = []
     @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.momoagent.today.disk", qos: .utility)
 
     private static let retryBackoffSeconds: [UInt64] = [3, 10, 25]
+    private static let maxPersistedEditions = 4
 
     private static let isoDayFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -191,8 +201,10 @@ public final class InterestReadingStore {
         flushTask?.cancel(); flushTask = nil
         retryFlushTask?.cancel(); retryFlushTask = nil
         flushRetryAttempt = 0
-        for task in prefetchDayTasks.values { task.cancel() }
-        prefetchDayTasks.removeAll()
+        for task in inFlightDayTasks.values { task.cancel() }
+        inFlightDayTasks.removeAll()
+        deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
+        summariesFallbackTask?.cancel(); summariesFallbackTask = nil
         inFlightImages.removeAll()
         if self.scope == scope {
             if hasPendingMutations {
@@ -254,8 +266,10 @@ public final class InterestReadingStore {
         flushTask?.cancel(); flushTask = nil
         retryFlushTask?.cancel(); retryFlushTask = nil
         flushRetryAttempt = 0
-        for task in prefetchDayTasks.values { task.cancel() }
-        prefetchDayTasks.removeAll()
+        for task in inFlightDayTasks.values { task.cancel() }
+        inFlightDayTasks.removeAll()
+        deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
+        summariesFallbackTask?.cancel(); summariesFallbackTask = nil
         inFlightImages.removeAll()
         editionFetchedAt.removeAll()
         client = nil
@@ -307,9 +321,9 @@ public final class InterestReadingStore {
                 }
             }
             do {
-                let targetDay = self.selectedDay.isEmpty ? nil : self.selectedDay
+                let targetDay: String? = (self.selectedDay.isEmpty || self.isViewingLatestDay) ? nil : self.selectedDay
                 do {
-                    let edition = try await client.todayEdition(day: targetDay)
+                    let edition = try await client.todayEdition(day: targetDay, prefetch: false)
                     guard self.revision == owner else { return }
                     self.applyEdition(edition)
                     self.refreshedAt = Date()
@@ -317,11 +331,10 @@ public final class InterestReadingStore {
                     if edition.reading.generating || edition.todosGenerating {
                         self.scheduleGenerationPoll(owner: owner)
                     }
-                    if let summaries = try? await client.todayEditions(limit: 30), self.revision == owner {
-                        self.editionSummaries = summaries
-                        if !summaries.isEmpty {
-                            self.availableDays = summaries.map(\.day)
-                        }
+                    // Single-RTT path: modern servers embed edition_summaries directly in /edition.
+                    // Only fall back to /editions asynchronously on legacy servers without blocking refresh.
+                    if edition.editionSummaries.isEmpty && self.editionSummaries.isEmpty {
+                        self.fetchLegacySummariesInBackground(using: client, owner: owner)
                     }
                 } catch AgentClientError.http(404, _, _, _) {
                     // Older gateway build: gracefully fall back to /momo/v1/briefing/reading
@@ -359,10 +372,15 @@ public final class InterestReadingStore {
         }
         guard let client else { return }
         let isLatest = availableDays.first == nil || availableDays.first == trimmed
-        if hadCached && !isLatest,
+        let freshWindow: TimeInterval = isLatest ? 15 : 120
+        if hadCached && !hasPendingMutations,
            let fetchedAt = editionFetchedAt[trimmed],
-           Date().timeIntervalSince(fetchedAt) < 120 {
+           Date().timeIntervalSince(fetchedAt) < freshWindow {
             prefetchAdjacentDays(around: trimmed)
+            return
+        }
+        if isLatest, let existingRefresh = refreshTask, !hasPendingMutations {
+            await existingRefresh.value
             return
         }
         let owner = revision
@@ -370,19 +388,43 @@ public final class InterestReadingStore {
             isLoadingEdition = true
         }
         defer { if revision == owner { isLoadingEdition = false } }
-        do {
-            let fetched = try await client.todayEdition(day: trimmed)
-            guard revision == owner, selectedDay == trimmed else { return }
-            editionFetchedAt[trimmed] = Date()
+
+        // Coalesce with an already in-flight prefetch or selectDay request for the exact same day.
+        if let existingTask = inFlightDayTasks[trimmed] {
+            if let fetched = await existingTask.value, revision == owner, selectedDay == trimmed {
+                applyEdition(fetched)
+                error = nil
+                if fetched.reading.generating || fetched.todosGenerating {
+                    scheduleGenerationPoll(owner: owner)
+                }
+            }
+            return
+        }
+
+        let fetchTask = Task<TodayEdition?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            defer { self.inFlightDayTasks.removeValue(forKey: trimmed) }
+            do {
+                let fetched = try await client.todayEdition(day: trimmed, prefetch: false)
+                guard self.revision == owner else { return nil }
+                let resolved = self.overlayPendingEdition(fetched)
+                self.editionCache[trimmed] = resolved
+                self.editionFetchedAt[trimmed] = Date()
+                return fetched
+            } catch {
+                guard self.revision == owner else { return nil }
+                if !hadCached && self.selectedDay == trimmed {
+                    self.error = error.localizedDescription
+                }
+                return nil
+            }
+        }
+        inFlightDayTasks[trimmed] = fetchTask
+        if let fetched = await fetchTask.value, revision == owner, selectedDay == trimmed {
             applyEdition(fetched)
             error = nil
             if fetched.reading.generating || fetched.todosGenerating {
                 scheduleGenerationPoll(owner: owner)
-            }
-        } catch {
-            guard revision == owner else { return }
-            if !hadCached {
-                self.error = error.localizedDescription
             }
         }
     }
@@ -405,15 +447,14 @@ public final class InterestReadingStore {
             guard revision == owner else { return }
             selectedDay = ""
             refreshedAt = .distantPast
-            let edition = try await client.todayEdition(day: nil)
+            let edition = try await client.todayEdition(day: nil, prefetch: false)
             guard revision == owner else { return }
             applyEdition(edition)
             if edition.reading.generating || edition.todosGenerating {
                 scheduleGenerationPoll(owner: owner)
             }
-            if let summaries = try? await client.todayEditions(limit: 30), revision == owner {
-                editionSummaries = summaries
-                if !summaries.isEmpty { availableDays = summaries.map(\.day) }
+            if edition.editionSummaries.isEmpty {
+                fetchLegacySummariesInBackground(using: client, owner: owner)
             }
         } catch {
             guard revision == owner else { return }
@@ -997,7 +1038,8 @@ public final class InterestReadingStore {
             reading: overlaidFeed,
             todos: overlaidTodos,
             todosGenerating: edition.todosGenerating,
-            availableDays: edition.availableDays
+            availableDays: edition.availableDays,
+            editionSummaries: edition.editionSummaries
         )
     }
 
@@ -1090,7 +1132,8 @@ public final class InterestReadingStore {
             reading: cur.reading,
             todos: todos,
             todosGenerating: isTodosGenerating,
-            availableDays: cur.availableDays
+            availableDays: cur.availableDays,
+            editionSummaries: cur.editionSummaries
         )
         currentEdition = updated
         if !updated.day.isEmpty {
@@ -1116,7 +1159,8 @@ public final class InterestReadingStore {
             reading: updatedFeed,
             todos: cur.todos,
             todosGenerating: cur.todosGenerating,
-            availableDays: cur.availableDays
+            availableDays: cur.availableDays,
+            editionSummaries: cur.editionSummaries
         )
         currentEdition = updated
         if !updated.day.isEmpty {
@@ -1131,26 +1175,53 @@ public final class InterestReadingStore {
     // MARK: - Private helpers
 
     private func applyEdition(_ edition: TodayEdition, persist: Bool = true) {
+        let wasViewingLatest = isViewingLatestDay
         let resolved = overlayPendingEdition(edition)
         currentEdition = resolved
         todos = resolved.todos
         sortTodosInPlace()
         isTodosGenerating = resolved.todosGenerating
-        if !resolved.day.isEmpty {
-            editionCache[resolved.day] = resolved
-            editionFetchedAt[resolved.day] = Date()
-            if selectedDay.isEmpty {
-                selectedDay = resolved.day
-            }
+        if !resolved.editionSummaries.isEmpty {
+            editionSummaries = resolved.editionSummaries
         }
         if !resolved.availableDays.isEmpty {
             availableDays = resolved.availableDays
+        } else if !resolved.editionSummaries.isEmpty {
+            availableDays = resolved.editionSummaries.map(\.day)
         } else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) {
             availableDays = [resolved.day]
+        }
+        if !resolved.day.isEmpty {
+            editionCache[resolved.day] = resolved
+            if persist {
+                editionFetchedAt[resolved.day] = Date()
+            }
+            if selectedDay.isEmpty || (wasViewingLatest && resolved.day >= selectedDay) {
+                selectedDay = resolved.day
+            }
         }
         applyFeed(resolved.reading, persist: persist)
         if !resolved.day.isEmpty {
             prefetchAdjacentDays(around: resolved.day)
+        }
+    }
+
+    private func fetchLegacySummariesInBackground(using client: AgentClient, owner: Int) {
+        summariesFallbackTask?.cancel()
+        summariesFallbackTask = Task(priority: .utility) { @MainActor [weak self] in
+            guard let self, self.revision == owner else { return }
+            defer {
+                if self.revision == owner {
+                    self.summariesFallbackTask = nil
+                }
+            }
+            guard let summaries = try? await client.todayEditions(limit: 30),
+                  !Task.isCancelled,
+                  self.revision == owner,
+                  !summaries.isEmpty else { return }
+            self.editionSummaries = summaries
+            self.availableDays = summaries.map(\.day)
+            self.persistFeedToDisk()
         }
     }
 
@@ -1176,7 +1247,8 @@ public final class InterestReadingStore {
                 reading: updatedFeed,
                 todos: cur.todos,
                 todosGenerating: isTodosGenerating,
-                availableDays: cur.availableDays
+                availableDays: cur.availableDays,
+                editionSummaries: cur.editionSummaries
             )
             currentEdition = updatedEdition
             if !updatedEdition.day.isEmpty {
@@ -1189,26 +1261,39 @@ public final class InterestReadingStore {
         prefetchImages(for: visible)
     }
 
-    /// Quietly warms the immediate neighbor editions (yesterday / next day) so horizontal day swiping is instant.
+    /// Quietly warms immediate neighbor editions after a brief settle delay on the low-priority
+    /// background lane so horizontal day swiping is instant without contending with active fetches.
     private func prefetchAdjacentDays(around centerDay: String) {
         guard let client, let idx = availableDays.firstIndex(of: centerDay) else { return }
-        let owner = revision
         var candidates: [String] = []
         if idx + 1 < availableDays.count { candidates.append(availableDays[idx + 1]) }
         if idx - 1 >= 0 { candidates.append(availableDays[idx - 1]) }
-        for targetDay in candidates {
-            if editionCache[targetDay] != nil || prefetchDayTasks[targetDay] != nil {
-                continue
-            }
-            prefetchDayTasks[targetDay] = Task(priority: .utility) { @MainActor [weak self] in
-                defer { self?.prefetchDayTasks.removeValue(forKey: targetDay) }
-                guard let self, self.revision == owner else { return }
-                guard let fetched = try? await client.todayEdition(day: targetDay),
-                      self.revision == owner else { return }
-                let resolved = self.overlayPendingEdition(fetched)
-                self.editionCache[targetDay] = resolved
-                self.editionFetchedAt[targetDay] = Date()
-                self.prefetchImages(for: resolved.reading.items)
+        let missing = candidates.filter { editionCache[$0] == nil && inFlightDayTasks[$0] == nil }
+        guard !missing.isEmpty else { return }
+
+        let owner = revision
+        deferredPrefetchTask?.cancel()
+        deferredPrefetchTask = Task(priority: .utility) { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled, self.revision == owner, self.client != nil else { return }
+            self.deferredPrefetchTask = nil
+            for targetDay in missing {
+                if self.editionCache[targetDay] != nil || self.inFlightDayTasks[targetDay] != nil {
+                    continue
+                }
+                let task = Task<TodayEdition?, Never>(priority: .utility) { @MainActor [weak self] in
+                    defer { self?.inFlightDayTasks.removeValue(forKey: targetDay) }
+                    guard let self, self.revision == owner else { return nil }
+                    guard let fetched = try? await client.todayEdition(day: targetDay, prefetch: true),
+                          self.revision == owner else { return nil }
+                    let resolved = self.overlayPendingEdition(fetched)
+                    self.editionCache[targetDay] = resolved
+                    self.editionFetchedAt[targetDay] = Date()
+                    self.prefetchImages(for: resolved.reading.items)
+                    self.persistFeedToDisk()
+                    return fetched
+                }
+                self.inFlightDayTasks[targetDay] = task
             }
         }
     }
@@ -1336,6 +1421,35 @@ public final class InterestReadingStore {
     private func hydrateFromDisk(dir: URL) {
         hydratePendingMutations(from: dir)
         let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
+        let multiCacheURL = dir.appendingPathComponent("today-cache.json")
+        if let rawCache = try? Data(contentsOf: multiCacheURL),
+           let savedCache = try? JSONDecoder().decode(PersistedTodayCache.self, from: rawCache),
+           !savedCache.editions.isEmpty {
+            if !savedCache.editionSummaries.isEmpty {
+                editionSummaries = savedCache.editionSummaries
+            }
+            for rawEd in savedCache.editions where !rawEd.day.isEmpty {
+                let resolved = overlayPendingEdition(rawEd)
+                editionCache[resolved.day] = resolved
+                hydrateCachedImages(for: resolved.reading.items, in: imagesDir)
+            }
+            let primaryDay = !savedCache.latestDay.isEmpty ? savedCache.latestDay : (savedCache.editions.first?.day ?? "")
+            if let primary = editionCache[primaryDay] ?? savedCache.editions.first.map(overlayPendingEdition) {
+                currentEdition = primary
+                selectedDay = primary.day
+                if !primary.availableDays.isEmpty {
+                    availableDays = primary.availableDays
+                } else if !editionSummaries.isEmpty {
+                    availableDays = editionSummaries.map(\.day)
+                }
+                feed = primary.reading
+                items = primary.reading.items
+                todos = primary.todos
+                isTodosGenerating = false
+                hasLoaded = !primary.reading.items.isEmpty || !primary.todos.isEmpty || (primary.briefingMarkdown?.isEmpty == false)
+                return
+            }
+        }
         let editionURL = dir.appendingPathComponent("today-edition.json")
         if let rawEd = try? Data(contentsOf: editionURL),
            let savedEd = try? JSONDecoder().decode(TodayEdition.self, from: rawEd) {
@@ -1345,6 +1459,9 @@ public final class InterestReadingStore {
             if !resolvedEd.day.isEmpty {
                 selectedDay = resolvedEd.day
                 editionCache[resolvedEd.day] = resolvedEd
+            }
+            if !resolvedEd.editionSummaries.isEmpty {
+                editionSummaries = resolvedEd.editionSummaries
             }
             availableDays = resolvedEd.availableDays
             feed = resolvedEd.reading
@@ -1455,6 +1572,7 @@ public final class InterestReadingStore {
             items: items,
             generating: false
         )
+        let resolvedAvailableDays = availableDays.isEmpty ? (currentEdition?.availableDays ?? []) : availableDays
         let editionSnap: TodayEdition? = {
             guard isViewingLatestDay, let cur = currentEdition else { return nil }
             return TodayEdition(
@@ -1466,7 +1584,45 @@ public final class InterestReadingStore {
                 reading: snapshot,
                 todos: todos,
                 todosGenerating: false,
-                availableDays: availableDays.isEmpty ? cur.availableDays : availableDays
+                availableDays: resolvedAvailableDays,
+                editionSummaries: editionSummaries
+            )
+        }()
+        let multiCacheSnap: PersistedTodayCache? = {
+            var merged = editionCache
+            if let editionSnap, !editionSnap.day.isEmpty {
+                merged[editionSnap.day] = editionSnap
+            }
+            let recentEditions = merged.values
+                .filter { !$0.day.isEmpty }
+                .sorted { $0.day > $1.day }
+                .prefix(Self.maxPersistedEditions)
+                .map { ed in
+                    TodayEdition(
+                        day: ed.day,
+                        briefingMarkdown: ed.briefingMarkdown,
+                        briefingGeneratedAt: ed.briefingGeneratedAt,
+                        todosUpdatedAt: ed.todosUpdatedAt,
+                        updatedAt: ed.updatedAt,
+                        reading: InterestReadingFeed(
+                            day: ed.reading.day,
+                            status: ed.reading.status,
+                            generatedAt: ed.reading.generatedAt,
+                            items: ed.reading.items,
+                            generating: false
+                        ),
+                        todos: ed.todos,
+                        todosGenerating: false,
+                        availableDays: resolvedAvailableDays.isEmpty ? ed.availableDays : resolvedAvailableDays
+                    )
+                }
+            guard !recentEditions.isEmpty else { return nil }
+            let latestDay = resolvedAvailableDays.first ?? editionSnap?.day ?? recentEditions.first?.day ?? ""
+            return PersistedTodayCache(
+                version: 1,
+                latestDay: latestDay,
+                editionSummaries: editionSummaries,
+                editions: recentEditions
             )
         }()
         let queue = diskQueue
@@ -1486,6 +1642,12 @@ public final class InterestReadingStore {
                 let editionURL = dir.appendingPathComponent("today-edition.json")
                 if let data = try? encoder.encode(editionSnap) {
                     try? data.write(to: editionURL, options: writeOptions)
+                }
+            }
+            if let multiCacheSnap {
+                let cacheURL = dir.appendingPathComponent("today-cache.json")
+                if let data = try? encoder.encode(multiCacheSnap) {
+                    try? data.write(to: cacheURL, options: writeOptions)
                 }
             }
         }

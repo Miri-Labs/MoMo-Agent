@@ -235,6 +235,27 @@ def main() -> int:
     check("a.backupRelay == b.backupRelay" in desktop_model,
           "DesktopModel.swift: isStatusEquivalentIgnoringMinorHeartbeat must compare backupRelay changes")
 
+    # 14. High-RTT Today API budget, SQLite single-connection archive caching, prefetch lane isolation,
+    #     and iOS horizontal pager anti-freeze invariants
+    ir_py = read("Apps/MacApp/Context/interest_reading.py")
+    check("_CONV_BRIEFING_CACHE" in ir_py
+          and '"edition_summaries": editions' in ir_py
+          and "def _load_feedback_sets_conn(" in ir_py,
+          "interest_reading.py: load_today_edition must cache conversation.sqlite scan, avoid N+1 queries, and embed edition_summaries for single-RTT refresh")
+    ir_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")
+    check("today-cache.json" in ir_store
+          and "inFlightDayTasks" in ir_store
+          and "edition.editionSummaries.isEmpty" in ir_store,
+          "InterestReadingStore.swift: must use single-RTT embedded summaries, coalesce in-flight day fetches, and persist multi-day cache")
+    check('X-MoMo-Prefetch' in transport,
+          "EmbeddedTailnetTransport.swift: must isolate X-MoMo-Prefetch background prefetches off the .interactive lane")
+    today_ui = read("Apps/ClientUI/TodayMagazineView.swift")
+    check("struct TodayPagerSnapshot" in today_ui
+          and "class TodayPagerController" in today_ui
+          and "func snapMisalignedPager(" in today_ui
+          and "@State private var pagerPhase" not in today_ui,
+          "TodayMagazineView.swift: horizontal day pager must keep phase in non-Observable controller and auto-snap idle misalignment")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

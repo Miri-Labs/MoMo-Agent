@@ -110,9 +110,12 @@ public struct AgentClient: Sendable {
 
     func request(
         path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
-        query: [URLQueryItem] = [], timeout: TimeInterval? = nil
+        query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:]
     ) async throws -> Data {
         var request = try makeRequest(path: path, method: method, body: body, operationID: operationID, query: query)
+        for (key, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         if let timeout { request.timeoutInterval = timeout }
         let data: Data
         let status: Int

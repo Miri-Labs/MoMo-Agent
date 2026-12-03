@@ -985,6 +985,80 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             self.assertEqual(rolled[0]["origin_day"], "2026-12-01")
             self.assertEqual(rolled[0]["carried_days"], 2)
 
+    def test_load_today_edition_single_rtt_embeds_summaries_and_caches_conv_scan(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            conv_path = base / "runtime/conversation.sqlite"
+            conv_path.parent.mkdir(parents=True, exist_ok=True)
+            cdb = sqlite3.connect(str(conv_path))
+            cdb.execute(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, source_key TEXT, content TEXT, created_at REAL)"
+            )
+            cdb.execute(
+                "INSERT INTO messages(role, source_key, content, created_at) VALUES ('assistant', 'dream-briefing:2026-11-30', '# 晨间简报 · 2026-11-30\n\n历史摘要', 1796000000.0)"
+            )
+            cdb.commit()
+            cdb.close()
+
+            store = ir.InterestReadingStore(base)
+            store.save_briefing_edition("2026-12-03", "# 晨间简报 · 2026-12-03\n\n今日简报正文", now=1796250000.0)
+            for d in ("2026-12-03", "2026-12-02", "2026-12-01"):
+                store.save_edition(
+                    d,
+                    [
+                        {
+                            "id": f"ir_{d}",
+                            "title": f"Read {d}",
+                            "source": "Example",
+                            "url": f"https://example.com/{d}",
+                            "hook": "Hook",
+                            "reason": "Reason",
+                            "topic_slug": f"topic-{d}",
+                        }
+                    ],
+                    now=1796250000.0,
+                )
+
+            # Warm call populates conversation.sqlite stat cache
+            first = store.load_today_edition(now=1796250100.0)
+            self.assertEqual(first["day"], "2026-12-03")
+            summary_days = [s["day"] for s in first["edition_summaries"]]
+            self.assertEqual(summary_days, ["2026-12-03", "2026-12-02", "2026-12-01", "2026-11-30"])
+            self.assertEqual(first["available_days"], summary_days)
+
+            # Second call MUST open exactly 1 interest_reading.sqlite connection and 0 conversation.sqlite connections!
+            orig_connect = sqlite3.connect
+            counts = {"ir": 0, "conv": 0}
+
+            def counting_connect(path, *args, **kwargs):
+                if "conversation.sqlite" in str(path):
+                    counts["conv"] += 1
+                elif "interest_reading.sqlite" in str(path):
+                    counts["ir"] += 1
+                return orig_connect(path, *args, **kwargs)
+
+            sqlite3.connect = counting_connect
+            try:
+                second = store.load_today_edition(now=1796250101.0)
+            finally:
+                sqlite3.connect = orig_connect
+
+            self.assertEqual(counts["ir"], 1)
+            self.assertEqual(counts["conv"], 0)
+            self.assertEqual(len(second["edition_summaries"]), 4)
+
+            # Updating conversation.sqlite must invalidate stat cache automatically
+            cdb2 = sqlite3.connect(str(conv_path))
+            cdb2.execute(
+                "INSERT INTO messages(role, source_key, content, created_at) VALUES ('assistant', 'dream-briefing:2026-11-29', '# 晨间简报 · 2026-11-29\n\n新增历史', 1795900000.0)"
+            )
+            cdb2.commit()
+            cdb2.close()
+            third = store.load_today_edition(now=1796250102.0)
+            self.assertIn("2026-11-29", [s["day"] for s in third["edition_summaries"]])
+
 
 class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
     def test_cover_fallback_uses_real_og_image_first_and_generates_only_when_missing(self) -> None:

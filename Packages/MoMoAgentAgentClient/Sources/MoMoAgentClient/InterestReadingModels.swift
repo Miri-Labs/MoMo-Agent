@@ -274,6 +274,7 @@ public struct TodayEdition: Codable, Equatable, Sendable {
     public let todos: [TodayTodoItem]
     public let todosGenerating: Bool
     public let availableDays: [String]
+    public let editionSummaries: [TodayEditionSummary]
 
     public init(
         day: String,
@@ -284,7 +285,8 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         reading: InterestReadingFeed,
         todos: [TodayTodoItem] = [],
         todosGenerating: Bool = false,
-        availableDays: [String]
+        availableDays: [String],
+        editionSummaries: [TodayEditionSummary] = []
     ) {
         self.day = day
         self.briefingMarkdown = briefingMarkdown
@@ -295,6 +297,7 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         self.todos = todos
         self.todosGenerating = todosGenerating
         self.availableDays = availableDays
+        self.editionSummaries = editionSummaries
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -305,6 +308,7 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         case updatedAt = "updated_at"
         case todosGenerating = "todos_generating"
         case availableDays = "available_days"
+        case editionSummaries = "edition_summaries"
     }
 
     public init(from decoder: Decoder) throws {
@@ -318,5 +322,6 @@ public struct TodayEdition: Codable, Equatable, Sendable {
         todos = try c.decodeIfPresent([TodayTodoItem].self, forKey: .todos) ?? []
         todosGenerating = try c.decodeIfPresent(Bool.self, forKey: .todosGenerating) ?? false
         availableDays = try c.decodeIfPresent([String].self, forKey: .availableDays) ?? []
+        editionSummaries = try c.decodeIfPresent([TodayEditionSummary].self, forKey: .editionSummaries) ?? []
     }
 }

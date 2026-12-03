@@ -12,7 +12,9 @@ enum TailnetLane: String, CaseIterable {
             self = ["frame", "frames"].contains(url.lastPathComponent) ? .desktopMedia : .desktopControl
         } else if path == "/momo/v1/conversation/subscribe" || (path.hasPrefix("/v1/runs/") && path.hasSuffix("/events")) {
             self = .events
-        } else if path.hasPrefix("/context/v1/life-illustrations/") || path.hasPrefix("/momo/v1/briefing/reading/image/") {
+        } else if path.hasPrefix("/context/v1/life-illustrations/")
+                    || path.hasPrefix("/momo/v1/briefing/reading/image/")
+                    || request.value(forHTTPHeaderField: "X-MoMo-Prefetch") == "1" {
             self = .stickers
         } else if path == "/context/v1/audio/clip" || path == "/context/v1/audio/stream"
                     || (path.hasPrefix("/context/v1/voiceprints/profiles/") && path.hasSuffix("/audio")) {

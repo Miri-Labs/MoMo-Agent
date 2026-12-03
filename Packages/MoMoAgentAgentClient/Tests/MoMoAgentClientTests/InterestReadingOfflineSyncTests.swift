@@ -338,6 +338,64 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(serverRoll.completed)
     }
 
+    @MainActor
+    func testSingleRTTRefreshSkipsEditionsCallCoalescesSelectDayAndPersistsMultiDayCache() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let transport = TodaySyncMockTransport(
+            initialTodos: [
+                TodayTodoItem(id: "t1", day: "2026-12-03", category: .work, title: "推进今日重点", status: .confirmed, completed: false),
+            ],
+            embedSummariesInEdition: true,
+            availableDays: ["2026-12-03", "2026-12-02"]
+        )
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "workspace-perf-test")
+
+        // Single-RTT refresh: must fetch /edition ONCE and NEVER hit /editions when edition_summaries are embedded.
+        await store.refresh(minimumInterval: 0)
+        XCTAssertEqual(store.day, "2026-12-03")
+        XCTAssertEqual(store.editionSummaries.map(\.day), ["2026-12-03", "2026-12-02"])
+        let requestsAfterRefresh = await transport.recordedRequests()
+        XCTAssertEqual(requestsAfterRefresh.filter { $0.path == "/momo/v1/briefing/edition" }.count, 1)
+        XCTAssertEqual(requestsAfterRefresh.filter { $0.path == "/momo/v1/briefing/editions" }.count, 0)
+
+        // Immediate selectDay for the already-fresh latest day must NOT issue a duplicate /edition request.
+        await store.selectDay("2026-12-03")
+        let requestsAfterFreshSelect = await transport.recordedRequests()
+        XCTAssertEqual(requestsAfterFreshSelect.filter { $0.path == "/momo/v1/briefing/edition" }.count, 1)
+
+        // Concurrent selectDay calls for an uncached past day must coalesce into a single HTTP request.
+        await transport.setEditionDelayMilliseconds(80)
+        async let s1: Void = store.selectDay("2026-12-02")
+        async let s2: Void = store.selectDay("2026-12-02")
+        _ = await (s1, s2)
+        await transport.setEditionDelayMilliseconds(0)
+
+        let dec02Requests = await transport.recordedRequests().filter { $0.path == "/momo/v1/briefing/edition" && $0.dayQuery == "2026-12-02" }
+        XCTAssertEqual(dec02Requests.count, 1, "Concurrent selectDay requests for the same day must coalesce")
+        await store.waitForPendingDiskWrites()
+
+        // Cold relaunch while completely offline must hydrate BOTH today and yesterday + editionSummaries at 0ms.
+        await transport.setOffline(true)
+        let relaunched = InterestReadingStore(directory: dir)
+        relaunched.configure(client: client, scope: "workspace-perf-test")
+        XCTAssertEqual(relaunched.day, "2026-12-03")
+        XCTAssertEqual(relaunched.editionSummaries.map(\.day), ["2026-12-03", "2026-12-02"])
+        XCTAssertNotNil(relaunched.cachedEdition(for: "2026-12-03"))
+        XCTAssertNotNil(relaunched.cachedEdition(for: "2026-12-02"))
+
+        // Verify background adjacent-day prefetch sends X-MoMo-Prefetch=1 header so transport isolates it off `.interactive`.
+        await transport.setOffline(false)
+        await transport.setAvailableDays(["2026-12-03", "2026-12-02", "2026-12-01"])
+        await relaunched.selectDay("2026-12-02")
+        try? await Task.sleep(for: .milliseconds(750))
+        let prefetchRequests = await transport.recordedRequests().filter { $0.prefetchHeader == "1" }
+        XCTAssertFalse(prefetchRequests.isEmpty, "Background adjacent-day prefetch must tag X-MoMo-Prefetch=1")
+    }
+
     // MARK: - Helpers
 
     private func temporaryDirectory() -> URL {
@@ -358,6 +416,12 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
 }
 
 private actor TodaySyncMockTransport: AgentTransport {
+    struct RecordedRequest: Sendable {
+        let path: String
+        let dayQuery: String?
+        let prefetchHeader: String?
+    }
+
     nonisolated var requiresExclusiveRouting: Bool { true }
 
     private var offline = false
@@ -366,9 +430,19 @@ private actor TodaySyncMockTransport: AgentTransport {
     private var toggleValues: [Bool] = []
     private var firstToggleBarrier: (stream: AsyncStream<Void>, started: @Sendable () -> Void)?
     private var toggleCount = 0
+    private let embedSummariesInEdition: Bool
+    private var availableDays: [String]
+    private var editionDelayMs: UInt64 = 0
+    private var requestsLog: [RecordedRequest] = []
 
-    init(initialTodos: [TodayTodoItem]) {
+    init(
+        initialTodos: [TodayTodoItem],
+        embedSummariesInEdition: Bool = false,
+        availableDays: [String] = ["2026-12-03"]
+    ) {
         self.todos = initialTodos
+        self.embedSummariesInEdition = embedSummariesInEdition
+        self.availableDays = availableDays
     }
 
     func setOffline(_ value: Bool) {
@@ -377,6 +451,18 @@ private actor TodaySyncMockTransport: AgentTransport {
 
     func setMutationsOffline(_ value: Bool) {
         mutationsOffline = value
+    }
+
+    func setAvailableDays(_ days: [String]) {
+        availableDays = days
+    }
+
+    func setEditionDelayMilliseconds(_ ms: UInt64) {
+        editionDelayMs = ms
+    }
+
+    func recordedRequests() -> [RecordedRequest] {
+        requestsLog
     }
 
     func removeServerTodo(id: String) {
@@ -410,6 +496,15 @@ private actor TodaySyncMockTransport: AgentTransport {
             return jsonStream(status: 400, object: ["error": "missing url"])
         }
         let path = url.path
+        let dayQuery = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "day" })?.value
+        requestsLog.append(
+            RecordedRequest(
+                path: path,
+                dayQuery: dayQuery,
+                prefetchHeader: request.value(forHTTPHeaderField: "X-MoMo-Prefetch")
+            )
+        )
         if mutationsOffline && path.contains("/todos/") {
             throw URLError(.timedOut)
         }
@@ -417,16 +512,26 @@ private actor TodaySyncMockTransport: AgentTransport {
 
         switch path {
         case "/momo/v1/briefing/edition":
+            if editionDelayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(editionDelayMs))
+            }
+            let targetDay = dayQuery ?? (availableDays.first ?? "2026-12-03")
+            let summaries: [TodayEditionSummary] = embedSummariesInEdition
+                ? availableDays.map { d in
+                    TodayEditionSummary(day: d, hasBriefing: true, readingCount: 0, preview: "摘要 \(d)", generatedAt: 1_764_720_000)
+                }
+                : []
             let edition = TodayEdition(
-                day: "2026-12-03",
-                briefingMarkdown: "## 今日脉络\n- 正常推进",
+                day: targetDay,
+                briefingMarkdown: "## 今日脉络\n- 正常推进 (\(targetDay))",
                 briefingGeneratedAt: 1_764_720_000,
                 todosUpdatedAt: 1_764_720_000,
                 updatedAt: 1_764_720_000,
-                reading: InterestReadingFeed(day: "2026-12-03", status: "empty", generatedAt: 1_764_720_000, items: [], generating: false),
-                todos: todos,
+                reading: InterestReadingFeed(day: targetDay, status: "empty", generatedAt: 1_764_720_000, items: [], generating: false),
+                todos: targetDay == (availableDays.first ?? "2026-12-03") ? todos : [],
                 todosGenerating: false,
-                availableDays: ["2026-12-03"]
+                availableDays: availableDays,
+                editionSummaries: summaries
             )
             return try encodableStream(status: 200, value: edition)
 
