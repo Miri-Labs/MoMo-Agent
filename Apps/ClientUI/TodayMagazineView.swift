@@ -1066,6 +1066,13 @@ private struct TodayTodoBoardSection: View {
                         .foregroundStyle(MoMoPalette.muted.opacity(0.65))
                 }
 
+                if store.hasDeferredTodoSync {
+                    Text("待同步")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.65))
+                        .accessibilityIdentifier("today.todos.pendingSync")
+                }
+
                 Spacer(minLength: 8)
 
                 if isEditable && store.isConfigured {
