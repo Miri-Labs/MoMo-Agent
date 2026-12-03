@@ -1826,3 +1826,53 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
+
+it('exposes terminal orchestrator turn/end errors on GET state across idle transitions and clears them on recovery or disposal', async () => {
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  const master = agents.get(runtime.masterId)! as unknown as { session: unknown }
+  const t0 = Date.parse('2026-12-03T10:00:00.000Z')
+  const emit = (type: string, seq: number, data: unknown) => {
+    ctx.emit('session/event', master.session as never, { type, seq, time: t0 + seq * 1000, data } as never)
+  }
+  expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: null })
+
+  emit('turn/start', 1, { turn: 1 })
+  emit('user/message', 2, {
+    id: 'dsh-superagent:cand-1', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:user-42' }) }],
+  })
+  emit('request/context', 3, { provider: 'google', model: 'gemini-bad' })
+  emit('turn/end', 4, {
+    turn: 1,
+    reason: { kind: 'error', error: { code: 'INVALID_REQUEST', status: 400, message: '400 INVALID_ARGUMENT' } },
+  })
+  // Agent immediately transitions to idle after turn/end; orchestratorError must stay exposed.
+  ctx.emit('agent/status', { agent: master as never, status: 'idle' } as never)
+  const failedState = (await api('GET', 'state')).body
+  expect(failedState).toMatchObject({
+    health: { models: { state: 'ready' } },
+    orchestratorError: {
+      sessionId: runtime.masterId,
+      turn: 1,
+      seq: 4,
+      at: '2026-12-03T10:00:04.000Z',
+      code: 'INVALID_REQUEST',
+      status: 400,
+      provider: 'google',
+      triggerIds: ['momo:user-42'],
+      message: '400 INVALID_ARGUMENT',
+    },
+  })
+
+  // A subsequent completed turn clears orchestratorError.
+  emit('turn/start', 5, { turn: 2 })
+  emit('turn/end', 6, { turn: 2, reason: { kind: 'completed' } })
+  expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: null })
+
+  // Disposing the master agent also clears any recorded terminal error.
+  emit('turn/start', 7, { turn: 3 })
+  emit('turn/end', 8, { turn: 3, reason: { kind: 'error', error: { code: 'AUTH', status: 401, message: '401 Unauthorized' } } })
+  expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: { turn: 3, code: 'AUTH', status: 401 } })
+  ctx.emit('agent/disposed', { agent: master as never } as never)
+  expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: null })
+})

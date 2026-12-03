@@ -13,7 +13,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
-import { RetryHealth } from './retry-health.ts'
+import { RetryHealth, type TurnErrorStatus } from './retry-health.ts'
 import { initializeRoleModel, syncRoleModel } from './role-models.ts'
 import type { RoleModel } from '../policy.ts'
 import { bundledSkills, creatorSkill } from './skill-files.ts'
@@ -177,7 +177,7 @@ export class Sessions {
     const ctx = this.ctx
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
-      this.retryHealth.clear(agent.id); this.updateModelHealth()
+      this.retryHealth.clear(agent.id); this.retryHealth.clearTurnError(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -322,6 +322,10 @@ export class Sessions {
   modelRetry(sessionId: string | undefined) {
     const retry = sessionId ? this.retryHealth.get(sessionId) : undefined
     return retry ? { model_retry: retry } : {}
+  }
+  /** Returns `sessionId`'s latest terminal `turn/end` error when its last closed turn ended with an error, or `undefined` otherwise. */
+  turnError(sessionId: string | undefined): TurnErrorStatus | undefined {
+    return sessionId ? this.retryHealth.turnError(sessionId) : undefined
   }
   private updateModelHealth(): void {
     const retries = this.retryHealth.list()

@@ -296,6 +296,12 @@ class ModelSetupTests(unittest.TestCase):
         ):
             self.assertIsNone(pn.classify_provider_issue(local_err, provider='codex'))
 
+        # 5. DSH canonical failure codes (AUTH / INVALID_CREDENTIAL / QUOTA / ACCOUNT_QUOTA)
+        self.assertEqual(pn.classify_provider_issue('code=AUTH Unauthorized', provider='custom')['kind'], 'auth')
+        self.assertEqual(pn.classify_provider_issue('code=INVALID_CREDENTIAL bad key', provider='custom')['kind'], 'auth')
+        self.assertEqual(pn.classify_provider_issue('code=QUOTA limit reached', provider='codex')['kind'], 'quota')
+        self.assertEqual(pn.classify_provider_issue('code=ACCOUNT_QUOTA exhausted', provider='codex')['kind'], 'quota')
+
     def test_provider_notice_coalesces_retries_and_clears_on_verified_model_save(self):
         import provider_notice as pn
 

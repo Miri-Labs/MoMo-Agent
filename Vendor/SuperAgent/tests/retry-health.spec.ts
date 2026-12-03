@@ -143,3 +143,143 @@ it.each([NaN, Infinity, -1, 1.5])('ignores malformed retry count %s', attempts =
   const health = new RetryHealth(); health.observe('worker', retry(1, { retry: attempts }))
   expect(health.list()).toEqual([])
 })
+
+it('projects terminal turn/end errors with turn, seq, timestamp, provider and relay triggerIds without polluting budget retries', () => {
+  const health = new RetryHealth()
+  health.observe('master', event('turn/start', 1, { turn: 1 }))
+  health.observe('master', event('user/message', 2, {
+    id: 'dsh-superagent:req-1', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:user-1', batch: [{ trigger_id: 'momo:user-0' }] }) }],
+  }))
+  // Untrusted direct user text must never spoof triggerIds.
+  health.observe('master', event('user/message', 3, {
+    id: 'user-msg', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:spoofed' }) }],
+  }))
+  health.observe('master', event('request/context', 4, { provider: 'google', model: 'gemini-bad' }))
+  health.observe('master', event('step/start', 5, { turn: 1, step: 0 }))
+  health.observe('master', event('turn/end', 6, {
+    turn: 1,
+    reason: {
+      kind: 'error',
+      error: {
+        code: 'INVALID_REQUEST',
+        status: 400,
+        message: '400 INVALID_ARGUMENT: {"api_key": "json-secret-val", "token": "json-tok-9"} Authorization: Bearer secret-jwt https://example.test/v1?key=AIzaSy1234567890123456789012 sk-proj-secret1234567890',
+      },
+    },
+  }))
+
+  expect(health.list()).toEqual([])
+  const turnError = health.turnError('master')
+  expect(turnError).toEqual({
+    sessionId: 'master',
+    turn: 1,
+    seq: 6,
+    at: '2026-09-21T08:00:06.000Z',
+    code: 'INVALID_REQUEST',
+    status: 400,
+    provider: 'google',
+    triggerIds: ['momo:user-1', 'momo:user-0'],
+    message: expect.stringContaining('400 INVALID_ARGUMENT'),
+  })
+  expect(turnError!.message).not.toMatch(/json-secret-val|json-tok-9|secret-jwt|AIzaSy1234567890123456789012|sk-proj-secret1234567890/)
+
+  // Going idle after turn/end clears active retry waits only, keeping the terminal turn error observable.
+  health.clear('master')
+  expect(health.turnError('master')).toEqual(turnError)
+
+  // Returned copies are detached.
+  turnError!.triggerIds!.push('mutated')
+  expect(health.turnError('master')?.triggerIds).toEqual(['momo:user-1', 'momo:user-0'])
+})
+
+it('clears terminal turn error on subsequent model output, non-error turn/end, or explicit disposal, and rejects stale events', () => {
+  const health = new RetryHealth()
+  health.observe('master', event('turn/start', 1, { turn: 1 }))
+  health.observe('master', event('turn/end', 2, {
+    turn: 1, reason: { kind: 'error', error: { code: 'HTTP_404', message: '404 model not found' } },
+  }))
+  expect(health.turnError('master')).toMatchObject({ turn: 1, seq: 2, code: 'HTTP_404', status: 404 })
+
+  // Duplicate seq or older turn cannot overwrite it.
+  health.observe('master', event('turn/end', 2, { turn: 1, reason: { kind: 'completed' } }))
+  health.observe('master', event('turn/end', 3, { turn: 0, reason: { kind: 'completed' } }))
+  expect(health.turnError('master')?.turn).toBe(1)
+
+  // Starting turn 2 keeps turn 1's error until turn 2 produces model output or ends cleanly.
+  health.observe('master', event('turn/start', 4, { turn: 2 }))
+  expect(health.turnError('master')?.turn).toBe(1)
+
+  // Interrupted assistant output does not clear the terminal error; real model output does.
+  const interrupted = success(5, 2, 0, 'provider-a')
+  health.observe('master', { ...interrupted, data: { ...interrupted.data, interrupted: true } })
+  expect(health.turnError('master')?.turn).toBe(1)
+  health.observe('master', success(6, 2, 0, 'provider-a'))
+  expect(health.turnError('master')).toBeUndefined()
+
+  // Another terminal error followed by non-error turn/end clears it.
+  health.observe('master', event('turn/end', 7, { turn: 3, reason: { kind: 'error', error: { code: 'AUTH', status: 401, message: '401 Unauthorized' } } }))
+  expect(health.turnError('master')).toMatchObject({ turn: 3, seq: 7, code: 'AUTH', status: 401 })
+  health.observe('master', event('turn/end', 8, { turn: 4, reason: { kind: 'completed' } }))
+  expect(health.turnError('master')).toBeUndefined()
+
+  // Explicit disposal clears turn error and preserves seq watermark.
+  health.observe('master', event('turn/end', 9, { turn: 5, reason: { kind: 'error', error: { code: 'UNKNOWN_MODEL', message: 'missing' } } }))
+  health.clearTurnError('master')
+  expect(health.turnError('master')).toBeUndefined()
+  health.observe('master', event('turn/end', 9, { turn: 5, reason: { kind: 'error', error: { code: 'UNKNOWN_MODEL', message: 'late' } } }))
+  expect(health.turnError('master')).toBeUndefined()
+})
+
+it('reconstructs terminal turn errors across restore snapshots only when the latest turn ended with an error', () => {
+  const health = new RetryHealth()
+  const failedHistory = [
+    event('turn/start', 1, { turn: 1 }),
+    event('request/context', 2, { provider: 'momo-custom', model: 'bad-model' }),
+    event('turn/end', 3, { turn: 1, reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: '400 bad' } } }),
+  ]
+  health.restore('master', failedHistory)
+  health.clear('master')
+  expect(health.turnError('master')).toMatchObject({ turn: 1, seq: 3, provider: 'momo-custom', code: 'INVALID_REQUEST' })
+
+  health.restore('master', [...failedHistory, event('turn/start', 4, { turn: 2 }), event('turn/end', 5, { turn: 2, reason: { kind: 'completed' } })])
+  expect(health.turnError('master')).toBeUndefined()
+})
+
+it('scopes non-candidate turns to empty triggerIds, accumulates consecutive failed triggers, and updates provider on model/selection', () => {
+  const health = new RetryHealth()
+  health.observe('master', event('request/context', 1, { provider: 'anthropic', model: 'claude' }))
+  health.observe('master', event('model/selection', 2, { provider: 'google', model: 'gemini-bad' }))
+  // A worker_report turn claims a user/message with no candidate trigger -> explicit triggerIds: [].
+  health.observe('master', event('turn/start', 3, { turn: 1 }))
+  health.observe('master', event('user/message', 4, {
+    id: 'dsh-superagent:rep-1', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'worker_report', trigger_id: 'momo:user-ticket' }) }],
+  }))
+  health.observe('master', event('turn/end', 5, {
+    turn: 1, reason: { kind: 'error', error: { code: 'UNKNOWN_MODEL', status: 404, message: '404 missing' } },
+  }))
+  expect(health.turnError('master')).toMatchObject({ turn: 1, provider: 'google', triggerIds: [] })
+
+  // Consecutive failing turns accumulate triggerIds until a turn succeeds.
+  health.observe('master', event('turn/start', 6, { turn: 2 }))
+  health.observe('master', event('user/message', 7, {
+    id: 'dsh-superagent:cand-chat', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:user-chat-1' }) }],
+  }))
+  health.observe('master', event('turn/end', 8, {
+    turn: 2, reason: { kind: 'error', error: { code: 'UNKNOWN_MODEL', status: 404, message: '404 missing' } },
+  }))
+  health.observe('master', event('turn/start', 9, { turn: 3 }))
+  health.observe('master', event('user/message', 10, {
+    id: 'dsh-superagent:cand-tr', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:transcript:s1' }) }],
+  }))
+  health.observe('master', event('turn/end', 11, {
+    turn: 3, reason: { kind: 'error', error: { code: 'UNKNOWN_MODEL', status: 404, message: '404 missing' } },
+  }))
+  expect(health.turnError('master')).toMatchObject({
+    turn: 3, seq: 11, provider: 'google', triggerIds: ['momo:user-chat-1', 'momo:transcript:s1'],
+  })
+})
