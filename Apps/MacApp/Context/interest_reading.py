@@ -145,6 +145,8 @@ _IMAGE_FILENAME_RE = re.compile(r"^[a-f0-9]{16,64}\.jpg$")
 
 _SCHEMA_READY_PATHS: set[str] = set()
 _SCHEMA_LOCK = threading.Lock()
+_CONV_BRIEFING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, tuple[str, float]]]] = {}
+_CONV_BRIEFING_LOCK = threading.Lock()
 
 
 # ── URL hygiene, SSRF guard & canonicalization ─────────────────────────────────
@@ -479,37 +481,68 @@ class InterestReadingStore:
             )
             conn.commit()
 
-    def _collect_briefing_archive(self) -> dict[str, tuple[str, float]]:
+    @staticmethod
+    def _conv_briefing_archive(conv_path: Path) -> dict[str, tuple[str, float]]:
+        """Read historical dream-briefing chat rows with mtime+WAL caching to avoid repeated 12MB+ table scans."""
+        try:
+            st = conv_path.stat()
+            wal = Path(str(conv_path) + "-wal")
+            try:
+                wst = wal.stat()
+                sig = (st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size)
+            except OSError:
+                sig = (st.st_mtime_ns, st.st_size, 0, 0)
+        except OSError:
+            return {}
+
+        cache_key = str(conv_path.resolve())
+        with _CONV_BRIEFING_LOCK:
+            cached = _CONV_BRIEFING_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return dict(cached[1])
+
+        found: dict[str, tuple[str, float]] = {}
+        try:
+            with closing(sqlite3.connect(str(conv_path), timeout=3.0)) as cdb:
+                cdb.execute("PRAGMA query_only=ON")
+                cdb.execute("PRAGMA busy_timeout=1000")
+                rows = cdb.execute(
+                    """SELECT source_key, content, created_at FROM messages
+                       WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'
+                       ORDER BY created_at ASC"""
+                ).fetchall()
+            for skey, content, created_at in rows:
+                text = str(content or "").strip()
+                if not text:
+                    continue
+                m = re.search(r"(\d{4}-\d{2}-\d{2})", str(skey or "")) or re.search(
+                    r"(\d{4}-\d{2}-\d{2})", text.splitlines()[0]
+                )
+                if not m:
+                    continue
+                day_key = m.group(1)
+                ts = float(created_at or 0.0)
+                prev = found.get(day_key)
+                if prev is None or ts >= prev[1]:
+                    found[day_key] = (text, ts)
+        except Exception:
+            return {}
+
+        with _CONV_BRIEFING_LOCK:
+            if len(_CONV_BRIEFING_CACHE) >= 8 and cache_key not in _CONV_BRIEFING_CACHE:
+                _CONV_BRIEFING_CACHE.pop(next(iter(_CONV_BRIEFING_CACHE)))
+            _CONV_BRIEFING_CACHE[cache_key] = (sig, found)
+        return dict(found)
+
+    def _collect_briefing_archive(self, *, conn: sqlite3.Connection | None = None) -> dict[str, tuple[str, float]]:
         """Merge archived briefing_editions, current BRIEFING.md, and historical dream-briefing chat bubbles."""
         by_day: dict[str, tuple[str, float]] = {}
 
-        # 1. Historical dream-briefing assistant messages in runtime/conversation.sqlite (lowest priority)
+        # 1. Historical dream-briefing assistant messages in runtime/conversation.sqlite (stat-cached)
         for conv_path in (self.data_dir / "runtime/conversation.sqlite", self.data_dir / "conversation.sqlite"):
             if not conv_path.is_file():
                 continue
-            try:
-                with closing(sqlite3.connect(str(conv_path), timeout=3.0)) as cdb:
-                    rows = cdb.execute(
-                        """SELECT source_key, content, created_at FROM messages
-                           WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'
-                           ORDER BY created_at ASC"""
-                    ).fetchall()
-                for skey, content, created_at in rows:
-                    text = str(content or "").strip()
-                    if not text:
-                        continue
-                    m = re.search(r"(\d{4}-\d{2}-\d{2})", str(skey or "")) or re.search(
-                        r"(\d{4}-\d{2}-\d{2})", text.splitlines()[0]
-                    )
-                    if not m:
-                        continue
-                    day_key = m.group(1)
-                    ts = float(created_at or 0.0)
-                    prev = by_day.get(day_key)
-                    if prev is None or ts >= prev[1]:
-                        by_day[day_key] = (text, ts)
-            except Exception:
-                pass
+            by_day.update(self._conv_briefing_archive(conv_path))
             break
 
         # 2. Current BRIEFING.md file (overwrites chat-formatted version for its day since it retains ## 卡片 blocks)
@@ -536,8 +569,9 @@ class InterestReadingStore:
                 continue
 
         # 3. Canonical briefing_editions table (highest priority when fresher or equal)
-        with closing(self._connect()) as conn:
-            for r in conn.execute("SELECT day, markdown, generated_at FROM briefing_editions").fetchall():
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            for r in active_conn.execute("SELECT day, markdown, generated_at FROM briefing_editions").fetchall():
                 d = str(r["day"])
                 md = str(r["markdown"] or "").strip()
                 ts = float(r["generated_at"] or 0.0)
@@ -561,25 +595,144 @@ class InterestReadingStore:
                 return cleaned[:90]
         return ""
 
-    def list_today_editions(self, *, limit: int = 30, now: float | None = None) -> list[dict[str, Any]]:
+    @staticmethod
+    def _load_feedback_sets_conn(
+        conn: sqlite3.Connection,
+        ts: float,
+    ) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
+        feedback_rows = conn.execute(
+            """SELECT item_id, canonical_url, action FROM reading_feedback
+               WHERE created_at >= ?""",
+            (ts - READING_HARD_DEDUPE_DAYS * 86400,),
+        ).fetchall()
+        dismissed_ids: set[str] = set()
+        dismissed_urls: set[str] = set()
+        opened_ids: set[str] = set()
+        opened_urls: set[str] = set()
+        saved_ids: set[str] = set()
+        for fb in feedback_rows:
+            act = fb["action"]
+            iid = fb["item_id"] or ""
+            curl = fb["canonical_url"] or ""
+            if act == "dismissed":
+                if iid:
+                    dismissed_ids.add(iid)
+                if curl:
+                    dismissed_urls.add(curl)
+            elif act == "opened":
+                if iid:
+                    opened_ids.add(iid)
+                if curl:
+                    opened_urls.add(curl)
+            elif act == "saved":
+                if iid:
+                    saved_ids.add(iid)
+        return dismissed_ids, dismissed_urls, opened_ids, opened_urls, saved_ids
+
+    def _format_reading_edition_row(
+        self,
+        row: sqlite3.Row,
+        feedback_sets: tuple[set[str], set[str], set[str], set[str], set[str]],
+        *,
+        include_dismissed: bool = False,
+        include_audit_why: bool = False,
+    ) -> dict[str, Any]:
+        dismissed_ids, dismissed_urls, opened_ids, opened_urls, saved_ids = feedback_sets
+        try:
+            raw_items = json.loads(row["items_json"] or "[]")
+            if not isinstance(raw_items, list):
+                raw_items = []
+        except Exception:
+            raw_items = []
+
+        public_items: list[dict[str, Any]] = []
+        edition_day = str(row["day"])
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get("id") or make_item_id(edition_day, str(entry.get("url") or "")))
+            canon = canonical_url(str(entry.get("url") or ""))
+            if not include_dismissed and (item_id in dismissed_ids or (canon and canon in dismissed_urls)):
+                continue
+            image_file = entry.get("image_file")
+            if not is_safe_image_filename(image_file) or not (self.images_dir / str(image_file)).is_file():
+                image_file = None
+            pub: dict[str, Any] = {
+                "id": item_id,
+                "day": edition_day,
+                "title": str(entry.get("title") or "").strip(),
+                "source": str(entry.get("source") or "").strip(),
+                "url": str(entry.get("url") or "").strip(),
+                "hook": str(entry.get("hook") or "").strip(),
+                "reason": str(entry.get("reason") or "").strip(),
+                "minutes": int(entry["minutes"]) if isinstance(entry.get("minutes"), (int, float)) and int(entry["minutes"]) > 0 else None,
+                "topic_slug": str(entry.get("topic_slug") or "").strip(),
+                "angle": str(entry.get("angle") or "").strip(),
+                "image_file": image_file,
+                "image_is_title_card": bool(entry.get("image_is_title_card", False)),
+                "opened": (item_id in opened_ids) or bool(canon and canon in opened_urls),
+                "saved": item_id in saved_ids,
+            }
+            if include_audit_why and entry.get("why"):
+                pub["why"] = str(entry["why"])
+            public_items.append(pub)
+
+        status = str(row["status"])
+        if status == "ready" and not public_items:
+            status = "empty"
+        return {
+            "day": edition_day,
+            "status": status,
+            "generated_at": float(row["generated_at"]),
+            "items": public_items,
+        }
+
+    def list_today_editions(
+        self,
+        *,
+        limit: int = 30,
+        now: float | None = None,
+        briefings: dict[str, tuple[str, float]] | None = None,
+        conn: sqlite3.Connection | None = None,
+        feedback_sets: tuple[set[str], set[str], set[str], set[str], set[str]] | None = None,
+    ) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)
-        briefings = self._collect_briefing_archive()
+        clamped_limit = max(1, min(int(limit), 90))
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            resolved_briefings = briefings if briefings is not None else self._collect_briefing_archive(conn=active_conn)
+            fb_sets = feedback_sets if feedback_sets is not None else self._load_feedback_sets_conn(active_conn, ts)
+            dismissed_ids, dismissed_urls, _, _, _ = fb_sets
+            rows = active_conn.execute(
+                "SELECT day, status, generated_at, items_json FROM reading_editions WHERE status IN ('ready', 'empty') ORDER BY day DESC LIMIT ?",
+                (clamped_limit,),
+            ).fetchall()
 
         reading_days: dict[str, tuple[int, float]] = {}
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT day, generated_at FROM reading_editions WHERE status IN ('ready', 'empty') ORDER BY day DESC LIMIT ?",
-                (max(1, min(int(limit), 90)),),
-            ).fetchall()
         for r in rows:
             d = str(r["day"])
-            loaded = self.load_edition(day=d, fallback_recent_days=0, now=ts)
-            reading_days[d] = (len(loaded.get("items") or []), float(r["generated_at"] or 0.0))
+            try:
+                raw_items = json.loads(r["items_json"] or "[]")
+                if not isinstance(raw_items, list):
+                    raw_items = []
+            except Exception:
+                raw_items = []
+            visible_count = 0
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                url_str = str(entry.get("url") or "")
+                item_id = str(entry.get("id") or make_item_id(d, url_str))
+                canon = canonical_url(url_str)
+                if item_id in dismissed_ids or (canon and canon in dismissed_urls):
+                    continue
+                visible_count += 1
+            reading_days[d] = (visible_count, float(r["generated_at"] or 0.0))
 
-        all_days = sorted(set(briefings.keys()) | set(reading_days.keys()), reverse=True)[: max(1, min(int(limit), 90))]
+        all_days = sorted(set(resolved_briefings.keys()) | set(reading_days.keys()), reverse=True)[:clamped_limit]
         out: list[dict[str, Any]] = []
         for d in all_days:
-            b = briefings.get(d)
+            b = resolved_briefings.get(d)
             rc = reading_days.get(d)
             reading_count = rc[0] if rc else 0
             if b is None and reading_count == 0:
@@ -603,19 +756,34 @@ class InterestReadingStore:
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
-        briefings = self._collect_briefing_archive()
-        editions = self.list_today_editions(limit=30, now=ts)
-        available_days = [e["day"] for e in editions]
-
         active_today = logical_today_day(self.data_dir, now=ts)
         calendar_today = _dt.datetime.fromtimestamp(ts).date().isoformat()
-        target_day = day if day else (available_days[0] if available_days else active_today)
-        briefing_entry = briefings.get(target_day)
-        reading = self.load_edition(day=target_day, fallback_recent_days=0, now=ts)
-        if target_day >= active_today:
-            self.rollover_pending_todos(target_day)
-        todos = self.load_todos(target_day)
-        todos_updated_at = self.get_todos_generated_at(target_day)
+        with closing(self._connect()) as conn:
+            briefings = self._collect_briefing_archive(conn=conn)
+            feedback_sets = self._load_feedback_sets_conn(conn, ts)
+            editions = self.list_today_editions(
+                limit=30,
+                now=ts,
+                briefings=briefings,
+                conn=conn,
+                feedback_sets=feedback_sets,
+            )
+            available_days = [e["day"] for e in editions]
+
+            target_day = day if day else (available_days[0] if available_days else active_today)
+            briefing_entry = briefings.get(target_day)
+            reading = self.load_edition(
+                day=target_day,
+                fallback_recent_days=0,
+                now=ts,
+                conn=conn,
+                feedback_sets=feedback_sets,
+            )
+            if target_day >= active_today:
+                self.rollover_pending_todos(target_day, conn=conn)
+            todos = self.load_todos(target_day, conn=conn)
+            todos_updated_at = self.get_todos_generated_at(target_day, conn=conn)
+
         briefing_gen_at = briefing_entry[1] if briefing_entry and briefing_entry[1] > 0 else None
         reading_gen_at = reading.get("generated_at") if isinstance(reading.get("generated_at"), (int, float)) else None
         candidates = [v for v in (briefing_gen_at, todos_updated_at, reading_gen_at) if v and v > 0]
@@ -635,6 +803,7 @@ class InterestReadingStore:
             "todos": todos,
             "todos_generating": bool(todos_generating and is_today),
             "available_days": available_days if available_days else ([target_day] if (briefing_entry or reading["items"] or todos) else []),
+            "edition_summaries": editions,
         }
 
     # ── Daily Work & Life Todos ────────────────────────────────────────────────
@@ -642,9 +811,10 @@ class InterestReadingStore:
     def has_todos_for_day(self, day: str) -> bool:
         return self.get_todos_generated_at(day) is not None
 
-    def get_todos_generated_at(self, day: str) -> float | None:
-        with closing(self._connect()) as conn:
-            row = conn.execute(
+    def get_todos_generated_at(self, day: str, *, conn: sqlite3.Connection | None = None) -> float | None:
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            row = active_conn.execute(
                 "SELECT generated_at FROM todo_editions WHERE day=?",
                 (day,),
             ).fetchone()
@@ -710,7 +880,7 @@ class InterestReadingStore:
             item["dismissed"] = bool(r["dismissed"])
         return item
 
-    def rollover_pending_todos(self, target_day: str) -> int:
+    def rollover_pending_todos(self, target_day: str, *, conn: sqlite3.Connection | None = None) -> int:
         """Idempotently move prior incomplete manual/confirmed todos in-place to target_day.
 
         - Single-entity movement: preserves `id` and `origin_day`, advances `day = target_day`,
@@ -723,8 +893,9 @@ class InterestReadingStore:
         if self._parse_iso_day(clean_day) is None:
             return 0
         moved = 0
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            rows = active_conn.execute(
                 """SELECT id, day, due, origin_day
                    FROM today_todos
                    WHERE day < ?
@@ -740,7 +911,7 @@ class InterestReadingStore:
                 origin_day = str(r["origin_day"] or "").strip() or old_day
                 raw_due = str(r["due"] or "").strip()
                 next_due = "" if (raw_due and _EPHEMERAL_DUE_RE.match(raw_due)) else raw_due
-                conn.execute(
+                active_conn.execute(
                     """UPDATE today_todos
                        SET day = ?,
                            origin_day = ?,
@@ -751,7 +922,7 @@ class InterestReadingStore:
                     (clean_day, origin_day, old_day, next_due, str(r["id"])),
                 )
                 moved += 1
-            conn.commit()
+            active_conn.commit()
         return moved
 
     def load_prior_auto_candidates(
@@ -870,13 +1041,20 @@ class InterestReadingStore:
             conn.commit()
         return updated
 
-    def load_todos(self, day: str, *, include_dismissed: bool = False) -> list[dict[str, Any]]:
+    def load_todos(
+        self,
+        day: str,
+        *,
+        include_dismissed: bool = False,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
         clean_day = str(day or "").strip()
         if not clean_day:
             return []
         where = "day=?" if include_dismissed else "day=? AND dismissed=0"
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            rows = active_conn.execute(
                 f"""SELECT id, day, category, title, detail, due, source, status, completed, completed_at,
                            dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint,
                            sort_order, created_at
@@ -1351,18 +1529,21 @@ class InterestReadingStore:
         include_audit_why: bool = False,
         fallback_recent_days: int = 3,
         now: float | None = None,
+        conn: sqlite3.Connection | None = None,
+        feedback_sets: tuple[set[str], set[str], set[str], set[str], set[str]] | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
-        with closing(self._connect()) as conn:
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
             row = None
             if day:
-                row = conn.execute(
+                row = active_conn.execute(
                     "SELECT day, status, generated_at, items_json, notes, error FROM reading_editions WHERE day=?",
                     (day,),
                 ).fetchone()
             if row is None and fallback_recent_days > 0:
                 cutoff_day = (_dt.datetime.fromtimestamp(ts) - _dt.timedelta(days=fallback_recent_days)).date().isoformat()
-                row = conn.execute(
+                row = active_conn.execute(
                     """SELECT day, status, generated_at, items_json, notes, error
                        FROM reading_editions
                        WHERE day >= ? AND status IN ('ready', 'empty')
@@ -1376,84 +1557,14 @@ class InterestReadingStore:
                     "generated_at": None,
                     "items": [],
                 }
+            fb_sets = feedback_sets if feedback_sets is not None else self._load_feedback_sets_conn(active_conn, ts)
 
-            try:
-                raw_items = json.loads(row["items_json"] or "[]")
-                if not isinstance(raw_items, list):
-                    raw_items = []
-            except Exception:
-                raw_items = []
-
-            feedback_rows = conn.execute(
-                """SELECT item_id, canonical_url, action FROM reading_feedback
-                   WHERE created_at >= ?""",
-                (ts - READING_HARD_DEDUPE_DAYS * 86400,),
-            ).fetchall()
-
-        dismissed_ids: set[str] = set()
-        dismissed_urls: set[str] = set()
-        opened_ids: set[str] = set()
-        opened_urls: set[str] = set()
-        saved_ids: set[str] = set()
-        for fb in feedback_rows:
-            act = fb["action"]
-            iid = fb["item_id"] or ""
-            curl = fb["canonical_url"] or ""
-            if act == "dismissed":
-                if iid:
-                    dismissed_ids.add(iid)
-                if curl:
-                    dismissed_urls.add(curl)
-            elif act == "opened":
-                if iid:
-                    opened_ids.add(iid)
-                if curl:
-                    opened_urls.add(curl)
-            elif act == "saved":
-                if iid:
-                    saved_ids.add(iid)
-
-        public_items: list[dict[str, Any]] = []
-        edition_day = str(row["day"])
-        for entry in raw_items:
-            if not isinstance(entry, dict):
-                continue
-            item_id = str(entry.get("id") or make_item_id(edition_day, str(entry.get("url") or "")))
-            canon = canonical_url(str(entry.get("url") or ""))
-            if not include_dismissed and (item_id in dismissed_ids or (canon and canon in dismissed_urls)):
-                continue
-            image_file = entry.get("image_file")
-            if not is_safe_image_filename(image_file) or not (self.images_dir / str(image_file)).is_file():
-                image_file = None
-            pub: dict[str, Any] = {
-                "id": item_id,
-                "day": edition_day,
-                "title": str(entry.get("title") or "").strip(),
-                "source": str(entry.get("source") or "").strip(),
-                "url": str(entry.get("url") or "").strip(),
-                "hook": str(entry.get("hook") or "").strip(),
-                "reason": str(entry.get("reason") or "").strip(),
-                "minutes": int(entry["minutes"]) if isinstance(entry.get("minutes"), (int, float)) and int(entry["minutes"]) > 0 else None,
-                "topic_slug": str(entry.get("topic_slug") or "").strip(),
-                "angle": str(entry.get("angle") or "").strip(),
-                "image_file": image_file,
-                "image_is_title_card": bool(entry.get("image_is_title_card", False)),
-                "opened": (item_id in opened_ids) or bool(canon and canon in opened_urls),
-                "saved": item_id in saved_ids,
-            }
-            if include_audit_why and entry.get("why"):
-                pub["why"] = str(entry["why"])
-            public_items.append(pub)
-
-        status = str(row["status"])
-        if status == "ready" and not public_items:
-            status = "empty"
-        return {
-            "day": edition_day,
-            "status": status,
-            "generated_at": float(row["generated_at"]),
-            "items": public_items,
-        }
+        return self._format_reading_edition_row(
+            row,
+            fb_sets,
+            include_dismissed=include_dismissed,
+            include_audit_why=include_audit_why,
+        )
 
     def record_feedback(
         self,
