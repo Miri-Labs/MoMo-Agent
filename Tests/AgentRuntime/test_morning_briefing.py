@@ -284,6 +284,51 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    def test_holistic_briefing_pack_and_prompt_include_awaiting_reply_connectors(self) -> None:
+        import connectors
+
+        self._seed_rich_context()
+        store = ContextStore(self.data / "context")
+        try:
+            connectors._upsert_connector_item(
+                store,
+                item_id="feishu:msg:om_overnight_dm",
+                connector="feishu",
+                item_type="feishu_message",
+                thread_id="oc_dm_zhouming",
+                title="飞书私聊 (周明) · 发布口径",
+                sender="周明",
+                channel="飞书私聊 (周明)",
+                content="[飞书私聊 (周明)] [周明] 麻烦今天确认一下客户端离线识别的发布口径。",
+                occurred_at=self.now_ts - 6 * 3600,
+                metadata={
+                    "chat_id": "oc_dm_zhouming",
+                    "chat_mode": "p2p",
+                    "sender_id": "ou_zhouming",
+                    "sender_name": "周明",
+                    "sender_type": "user",
+                    "msg_type": "text",
+                    "is_self": False,
+                    "policy_action": "allow",
+                },
+            )
+        finally:
+            store.close()
+
+        chat_db = ProductStore(self.data / "runtime/conversation.sqlite", {"assistant_id": "test"})
+        try:
+            bundle = morning_briefing.build_holistic_briefing_pack(self.data, chat_db.db, now=self.now_ts)
+        finally:
+            chat_db.db.close()
+
+        conn_updates = bundle["pack"].get("recent_connector_updates") or []
+        self.assertEqual(len(conn_updates), 1)
+        self.assertTrue(conn_updates[0]["awaiting_reply"])
+        prompt = morning_briefing.build_morning_briefing_prompt("2026-11-17", bundle)
+        self.assertIn("recent_connector_updates", prompt)
+        self.assertIn("awaiting_reply", prompt)
+        self.assertIn("客户端离线识别的发布口径", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

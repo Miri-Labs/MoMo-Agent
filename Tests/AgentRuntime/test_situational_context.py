@@ -986,6 +986,90 @@ class LifePulseAndGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("明天下午见投资人前记得看一眼最新评测数据", t2)
                 self.assertIn("[关联记忆活页与历史脉络]", t2)
                 self.assertIn("projects/investor-coffee-chat.md", t2)
+
+                # Add a 13-hour-old unanswered 1v1 DM (>12h old!) + an already-replied DM + 12 newer group chats
+                import connectors
+
+                pulse_now = BASE_TS + 10800
+                q_part1 = "请问下周方案里离线模式的数据安全性是怎么保障的，需要同步给客户法务审阅。"
+                q_part2 = "另外还需要确认一下交付时间节点与私有化部署报价范围，方便的话今天回复我。"
+                connectors._upsert_connector_item(
+                    store,
+                    item_id="feishu:msg:om_pulse_dm_1",
+                    connector="feishu",
+                    item_type="feishu_message",
+                    thread_id="oc_dm_zhouming",
+                    title="飞书私聊 (周明) · 数据安全",
+                    sender="周明",
+                    channel="飞书私聊 (周明)",
+                    content=f"[飞书私聊 (周明)] [周明] {q_part1}",
+                    occurred_at=pulse_now - 13.1 * 3600,
+                    metadata={"chat_id": "oc_dm_zhouming", "chat_mode": "p2p", "sender_id": "ou_zhouming", "sender_name": "周明", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+                )
+                connectors._upsert_connector_item(
+                    store,
+                    item_id="feishu:msg:om_pulse_dm_2",
+                    connector="feishu",
+                    item_type="feishu_message",
+                    thread_id="oc_dm_zhouming",
+                    title="飞书私聊 (周明) · 报价范围",
+                    sender="周明",
+                    channel="飞书私聊 (周明)",
+                    content=f"[飞书私聊 (周明)] [周明] {q_part2}",
+                    occurred_at=pulse_now - 13.0 * 3600,
+                    metadata={"chat_id": "oc_dm_zhouming", "chat_mode": "p2p", "sender_id": "ou_zhouming", "sender_name": "周明", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+                )
+                connectors._upsert_connector_item(
+                    store,
+                    item_id="feishu:msg:om_pulse_replied_1",
+                    connector="feishu",
+                    item_type="feishu_message",
+                    thread_id="oc_dm_replied",
+                    title="飞书私聊 (林浩) · 对齐",
+                    sender="林浩",
+                    channel="飞书私聊 (林浩)",
+                    content="[飞书私聊 (林浩)] [林浩] 下午有空过一下原型吗？",
+                    occurred_at=pulse_now - 2.0 * 3600,
+                    metadata={"chat_id": "oc_dm_replied", "chat_mode": "p2p", "sender_id": "ou_linhao", "sender_name": "林浩", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+                )
+                connectors._upsert_connector_item(
+                    store,
+                    item_id="feishu:msg:om_pulse_replied_2",
+                    connector="feishu",
+                    item_type="feishu_message",
+                    thread_id="oc_dm_replied",
+                    title="飞书私聊 (林浩) · 可以",
+                    sender="我（主人）",
+                    channel="飞书私聊 (林浩)",
+                    content="[飞书私聊 (林浩)] [我（主人）] 可以，三点会议室见。",
+                    occurred_at=pulse_now - 1.9 * 3600,
+                    metadata={"chat_id": "oc_dm_replied", "chat_mode": "p2p", "sender_id": "ou_owner", "sender_type": "user", "msg_type": "text", "is_self": True, "policy_action": "allow"},
+                )
+                for g in range(12):
+                    connectors._upsert_connector_item(
+                        store,
+                        item_id=f"feishu:msg:om_pulse_grp_{g}",
+                        connector="feishu",
+                        item_type="feishu_message",
+                        thread_id=f"oc_pulse_grp_{g}",
+                        title=f"日常项目群{g} · 同步",
+                        sender=f"同事{g}",
+                        channel=f"日常项目群{g}",
+                        content=f"[日常项目群{g}] [同事{g}] 已同步今日进度 {g}",
+                        occurred_at=pulse_now - (g + 1) * 60.0,
+                        metadata={"chat_id": f"oc_pulse_grp_{g}", "chat_mode": "group", "sender_id": f"ou_g_{g}", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+                    )
+
+                sync_device_telemetry(store, make_telemetry_payload(dev, revision=3, observed_at=pulse_now - 30))
+                with patch("situational_context.probe_mac_telemetry", return_value=fixed_mac):
+                    p3 = life_pulse.maybe_emit_pulse(store, emitted.append, data_dir=data, now=pulse_now)
+                self.assertIsNotNone(p3)
+                t3 = p3["payload"]["text"]
+                self.assertIn("[近期外部连接器动态", t3)
+                self.assertIn("[待回复 · 已等待13.0h]", t3)
+                self.assertIn("私有化部署报价范围", t3)
+                self.assertNotIn("飞书私聊 (林浩)][待回复", t3)
+                self.assertNotIn("飞书私聊 (林浩)] [待回复", t3)
             finally:
                 store.close()
 
