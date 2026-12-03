@@ -1,4 +1,6 @@
-"""Private background scene extraction and subscription image generation (Codex)."""
+"""Private background scene extraction and subscription/Responses image generation."""
+from __future__ import annotations
+
 from collections import deque
 import base64
 import io
@@ -181,8 +183,80 @@ class ImageRejected(Exception):
     safe_to_retry = True
 
 
+class _UnsupportedCustomProviderError(ValueError):
+    pass
+
+
+_UNSUPPORTED_CUSTOM_IMAGE_HOSTS = frozenset({
+    'api.deepseek.com',
+    'api.anthropic.com',
+    'dashscope.aliyuncs.com',
+    'api.moonshot.cn',
+    'api.moonshot.ai',
+    'open.bigmodel.cn',
+    'api.minimax.chat',
+    'api.minimaxi.com',
+    'api.minimax.io',
+    'openrouter.ai',
+    'api.siliconflow.cn',
+    'ark.cn-beijing.volces.com',
+    'generativelanguage.googleapis.com',
+    'api.x.ai',
+})
+
+_UNSUPPORTED_CUSTOM_MODEL_PREFIXES = (
+    'claude',
+    'deepseek',
+    'gemini',
+    'qwen',
+    'glm',
+    'kimi',
+    'moonshot',
+    'minimax',
+    'doubao',
+    'grok',
+    'llama',
+    'mistral',
+    'yi-',
+    'gpt-image-',
+    'dall-e-',
+)
+
+
+def _supports_custom_responses_image_gen(base_url: str, model_id: str, api_key: str) -> bool:
+    from urllib.parse import urlsplit
+
+    key = str(api_key or '').strip()
+    if not key or key == 'momo-local-key':
+        return False
+    parsed = urlsplit(str(base_url or '').strip())
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme not in ('http', 'https') or not host or host in _UNSUPPORTED_CUSTOM_IMAGE_HOSTS:
+        return False
+    raw_model = str(model_id or '').strip().lower()
+    if not raw_model or 'codex-spark' in raw_model:
+        return False
+    leaf_model = raw_model.rsplit('/', 1)[-1]
+    return not leaf_model.startswith(_UNSUPPORTED_CUSTOM_MODEL_PREFIXES)
+
+
+def _extract_image_bytes_from_event(event) -> bytes | None:
+    if event.type == 'response.output_item.done':
+        item = getattr(event, 'item', None)
+        if (getattr(item, 'type', None) == 'image_generation_call'
+                or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
+            return base64.b64decode(item.result, validate=True)
+    elif event.type == 'response.completed':
+        for item in getattr(getattr(event, 'response', None), 'output', None) or ():
+            if (getattr(item, 'type', None) == 'image_generation_call'
+                    or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
+                return base64.b64decode(item.result, validate=True)
+    return None
+
+
 class CodexIllustrationGenerator:
-    SUPPORTED_PROVIDERS = ('openai-codex',)
+    SUPPORTED_PROVIDERS = ('openai-codex', 'custom')
+    SUPPORTED_DSH_PROVIDERS = ('openai-codex', 'momo-custom')
 
     def __init__(self, data):
         self.data = Path(data)
@@ -195,6 +269,8 @@ class CodexIllustrationGenerator:
             return 'openai-codex'
         if raw in ('claude', 'anthropic'):
             return 'anthropic'
+        if raw in ('custom', 'openai', 'api', 'momo-custom'):
+            return 'custom'
         if raw:
             return raw
         auth_file = profile_directory(self.data) / 'auth.json'
@@ -219,6 +295,8 @@ class CodexIllustrationGenerator:
                         service_status='unsupported_provider' if provider else 'not_signed_in')
         try:
             self.resolve()
+        except _UnsupportedCustomProviderError:
+            return dict(provider=provider, supported=False, service_status='unsupported_provider')
         except (ModelSetupError, ValueError):
             return dict(provider=provider, supported=False, service_status='not_signed_in')
         except Exception:
@@ -228,9 +306,19 @@ class CodexIllustrationGenerator:
     def resolve(self):
         try:
             llm = resolve_superagent_llm(self.data)
-            if llm['dsh_provider'] not in self.SUPPORTED_PROVIDERS:
-                raise ValueError('Life illustrations require a signed-in Codex subscription')
+            if llm['dsh_provider'] not in self.SUPPORTED_DSH_PROVIDERS:
+                if llm['dsh_provider'] == 'google' or self._configured_provider() == 'custom':
+                    raise _UnsupportedCustomProviderError('Custom API endpoint does not support Responses image generation')
+                raise ValueError('Life illustrations require a signed-in Codex subscription or compatible Responses API')
+            if llm['dsh_provider'] == 'momo-custom':
+                api_key = str((llm.get('env') or {}).get('MOMO_LLM_API_KEY') or '').strip()
+                if not api_key or api_key == 'momo-local-key':
+                    raise ValueError('Missing custom API key')
+                if not _supports_custom_responses_image_gen(llm.get('base_url', ''), llm.get('model_id', ''), api_key):
+                    raise _UnsupportedCustomProviderError('Custom API endpoint or model does not support Responses image generation')
             return llm
+        except _UnsupportedCustomProviderError:
+            raise
         except ValueError:
             provider = self._configured_provider()
             if provider != 'openai-codex':
@@ -433,17 +521,17 @@ class CodexIllustrationGenerator:
                     for event in stream:
                         if event.type == 'response.created':
                             remember_response(event.response.id)
-                        elif event.type == 'response.output_item.done':
-                            item = event.item
-                            if (getattr(item, 'type', None) == 'image_generation_call'
-                                    or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
-                                result = base64.b64decode(item.result, validate=True)
-                                break  # output_item.done already contains the complete generated PNG.
+                        elif event.type in ('response.output_item.done', 'response.completed'):
+                            extracted = _extract_image_bytes_from_event(event)
+                            if extracted:
+                                result = extracted
+                                break
                         elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
                             raise RuntimeError('Image stream did not complete')
         except APIStatusError as error:
-            from provider_notice import record_provider_issue
-            record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
+            if not (llm['dsh_provider'] == 'momo-custom' and error.status_code == 403):
+                from provider_notice import record_provider_issue
+                record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
             if error.status_code == 429:
                 raise ImageRejected('Image service temporarily rejected admission') from None
             raise
@@ -461,7 +549,7 @@ class CodexIllustrationGenerator:
         topic_slug: str = '',
         request_id: str | None = None,
     ) -> bytes:
-        """Generate a 1536x1024 text-free editorial magazine cover using the signed-in Codex subscription."""
+        """Generate a 1536x1024 text-free editorial magazine cover using Codex or a compatible Responses API."""
         from openai import APIStatusError
         llm = self.resolve()
         lines = [
@@ -489,7 +577,8 @@ class CodexIllustrationGenerator:
                         'size': '1536x1024',
                         'quality': 'medium',
                         'background': 'opaque',
-                        'output_format': 'png',
+                        'output_format': 'jpeg',
+                        'output_compression': 90,
                     }],
                     tool_choice={'type': 'image_generation'},
                     store=False,
@@ -497,17 +586,17 @@ class CodexIllustrationGenerator:
                     extra_headers={'X-Client-Request-Id': req_id},
                 ) as stream:
                     for event in stream:
-                        if event.type == 'response.output_item.done':
-                            item = event.item
-                            if (getattr(item, 'type', None) == 'image_generation_call'
-                                    or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
-                                result = base64.b64decode(item.result, validate=True)
+                        if event.type in ('response.output_item.done', 'response.completed'):
+                            extracted = _extract_image_bytes_from_event(event)
+                            if extracted:
+                                result = extracted
                                 break
                         elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
                             raise RuntimeError('Reading cover image stream did not complete')
         except APIStatusError as error:
-            from provider_notice import record_provider_issue
-            record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
+            if not (llm['dsh_provider'] == 'momo-custom' and error.status_code == 403):
+                from provider_notice import record_provider_issue
+                record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
             if error.status_code == 429:
                 raise ImageRejected('Image service temporarily rejected reading cover admission') from None
             raise
