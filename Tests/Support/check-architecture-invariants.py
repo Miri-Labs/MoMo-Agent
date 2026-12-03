@@ -256,6 +256,38 @@ def main() -> int:
           and "@State private var pagerPhase" not in today_ui,
           "TodayMagazineView.swift: horizontal day pager must keep phase in non-Observable controller and auto-snap idle misalignment")
 
+    # 15. Source-revision/job consistency, non-blocking local-first tab appear, and idle foreground polling budgets
+    ctx_store = read("Apps/MacApp/Context/context_store.py")
+    m_speaker_refresh = re.search(r"def refresh_mac_source_speakers\([\s\S]{0,6000}?return updated_count", ctx_store)
+    check(bool(m_speaker_refresh
+               and "UPDATE jobs SET state='superseded'" in m_speaker_refresh.group(0)
+               and "INSERT OR IGNORE INTO jobs" in m_speaker_refresh.group(0)),
+          "context_store.py: refresh_mac_source_speakers must supersede old unadmitted jobs and enqueue the new revision")
+    daily_py = read("Apps/MacApp/Context/daily_review.py")
+    check("def _reconcile_pending_source_jobs_in_transaction(" in daily_py
+          and "_reconcile_pending_source_jobs_in_transaction(store)" in daily_py,
+          "daily_review.py: enqueue must reconcile stale/deleted unadmitted pending jobs to prevent Conflict loops")
+    phone_runtime = read("Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift")
+    m_lib_appear = re.search(r"func refreshLibraryOnAppear\(\) async \{[\s\S]{0,1200}?\n    \}", phone_runtime)
+    check(bool(m_lib_appear
+               and m_lib_appear.group(0).find("await library.timeline.refresh()") != -1
+               and m_lib_appear.group(0).find("await library.timeline.refresh()")
+               < m_lib_appear.group(0).find("syncRemoteTranscriptsFromMac")),
+          "PhoneRuntime.swift: refreshLibraryOnAppear must refresh local timeline before launching remote DERP sync")
+    phone_remote_view = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteView.swift")
+    check("async let memories:" in phone_remote_view and "async let reading:" in phone_remote_view,
+          "PhoneRemoteView.swift: chat tab .task must refresh memories and Today concurrently with async let")
+    phone_ctx_sync = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
+    check("var foregroundPollInterval: Duration" in phone_ctx_sync
+          and "func refreshMemories(minimumInterval:" in phone_ctx_sync
+          and "lastReviewStatusAt" in phone_ctx_sync,
+          "PhoneContextSync.swift: must use adaptive idle foreground polling, minimumInterval throttling, and throttled /v1/status")
+    life_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/LifeIllustrationStore.swift")
+    check("private var pollingInterval: Duration" in life_store and ".seconds(60)" in life_store,
+          "LifeIllustrationStore.swift: must relax idle foreground polling to 60s when no illustrations are pending")
+    check("hasUnsettledRemote" in uploader and "syncInterval: TimeInterval = (busyUploading || hasUnsettledRemote) ? 10 : 45" in uploader,
+          "AudioUploadCoordinator.swift: idle foreground transcript polling must back off to 45s when no uploads or unsettled chunks exist")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

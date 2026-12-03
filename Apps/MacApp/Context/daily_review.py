@@ -139,6 +139,49 @@ def _acoustic_timeline_summary(store, now):
     }
 
 
+def _reconcile_pending_source_jobs_in_transaction(store):
+    """Supersede unadmitted pending jobs whose source was deleted or revised,
+    and ensure the current live revision has a pending job when non-excluded."""
+    pending = store.db.execute(
+        "SELECT * FROM jobs WHERE state='pending' AND first_attempt IS NULL ORDER BY rowid"
+    ).fetchall()
+    if not pending:
+        return []
+    repaired = False
+    for source_job in pending:
+        source_id = source_job["source_id"]
+        src = store.db.execute(
+            "SELECT revision, deleted, text FROM sources WHERE id=?",
+            (source_id,),
+        ).fetchone()
+        if not src or src["deleted"]:
+            store.db.execute("UPDATE jobs SET state='superseded' WHERE id=?", (source_job["id"],))
+            repaired = True
+            continue
+        if src["revision"] != source_job["source_revision"]:
+            store.db.execute("UPDATE jobs SET state='superseded' WHERE id=?", (source_job["id"],))
+            repaired = True
+            excluded = store.db.execute(
+                "SELECT 1 FROM memory_exclusions WHERE source_id=?", (source_id,)
+            ).fetchone()
+            already_tracked = store.db.execute(
+                """SELECT 1 FROM jobs WHERE source_id=? AND source_revision=?
+                   AND state IN ('pending','running','done','needs_review') LIMIT 1""",
+                (source_id, src["revision"]),
+            ).fetchone()
+            if src["text"].strip() and not excluded and not already_tracked:
+                fresh_id = str(uuid.uuid5(uuid.NAMESPACE_URL, source_id + ":" + src["revision"]))
+                store.db.execute(
+                    "INSERT OR IGNORE INTO jobs(id,source_id,source_revision,state) VALUES(?,?,?,'pending')",
+                    (fresh_id, source_id, src["revision"]),
+                )
+    if not repaired:
+        return pending
+    return store.db.execute(
+        "SELECT * FROM jobs WHERE state='pending' AND first_attempt IS NULL ORDER BY rowid"
+    ).fetchall()
+
+
 def enqueue(store, data, now, manual=False):
     with store.write():
         active = store.db.execute("""
@@ -165,7 +208,7 @@ def enqueue(store, data, now, manual=False):
         # The old chat job never advanced its cursor on failure. Include those
         # messages in the new combined review before any subsequent messages.
         chat = review.chat_batch(store, data, cursor, through)
-        jobs = store.db.execute("SELECT * FROM jobs WHERE state='pending' AND first_attempt IS NULL ORDER BY rowid").fetchall()
+        jobs = _reconcile_pending_source_jobs_in_transaction(store)
         stamp = review.signature(memory_home(Path(data)), cursor, store.revision)
         last = review.state(store, "dream", {})
         if not manual and not chat and not jobs:

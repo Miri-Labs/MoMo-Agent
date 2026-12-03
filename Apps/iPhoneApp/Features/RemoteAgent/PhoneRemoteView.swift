@@ -235,8 +235,10 @@ private struct RemoteConversationView: View {
             if agent.notifications.focusedTarget?.messageID == nil { composeRevision += 1 }
         }
         .task {
-            await agent.context?.refreshMemories()
-            await agent.interestReading.refresh(minimumInterval: 60)
+            async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
+            async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
+            await memories
+            await reading
         }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)

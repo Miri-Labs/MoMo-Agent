@@ -266,7 +266,7 @@ struct RemoteMemoryView: View {
                  ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
                  : "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。")
         }
-        .task { await sync.refreshMemories() }
+        .task { await sync.refreshMemories(minimumInterval: 10) }
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery)) {
             await projection.update(.init(memories: sync.memories, query: trimmedQuery))
         }
