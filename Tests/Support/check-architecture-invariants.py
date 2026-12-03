@@ -394,6 +394,31 @@ def main() -> int:
     check('"awaiting_reply"' in conn_py and "int(limit) * 6" not in conn_py,
           "connectors.py: recent_connector_digest must scan the full window per thread and reserve awaiting_reply DMs instead of limit * 6 truncation")
 
+    # 19. Master orchestrator terminal turn/end error projection, bundle sync, and unified CI runner
+    sa_retry = read("Vendor/SuperAgent/src/app/retry-health.ts")
+    sa_sessions = read("Vendor/SuperAgent/src/app/sessions.ts")
+    sa_http = read("Vendor/SuperAgent/src/app/http.ts")
+    sa_bundle = read("Vendor/SuperAgent/lib/index.js")
+    gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    check("export interface TurnErrorStatus" in sa_retry and "turnError(" in sa_retry and "clearTurnError(" in sa_retry,
+          "Vendor/SuperAgent/src/app/retry-health.ts: must project terminal turn/end errors via TurnErrorStatus")
+    check("turnError(" in sa_sessions and "clearTurnError(" in sa_sessions,
+          "Vendor/SuperAgent/src/app/sessions.ts: must expose turnError() and clear it on agent/disposed")
+    check("orchestratorError" in sa_http and "sessions.turnError(" in sa_http,
+          "Vendor/SuperAgent/src/app/http.ts: /orchestrator/api/state must expose orchestratorError from sessions.turnError()")
+    check("orchestratorError" in sa_bundle and "clearTurnError" in sa_bundle,
+          "Vendor/SuperAgent/lib/index.js: compiled bundle must include orchestratorError projection (rebuild with pnpm --dir Vendor/SuperAgent build)")
+    check("def _parse_orchestrator_error(" in gateway_py
+          and "def _is_non_retryable_orchestrator_error(" in gateway_py
+          and "_orchestrator_error_matches_run(" in gateway_py,
+          "superagent_gateway.py: must fast-fail active chat_runs on matching non-retryable orchestratorError instead of 240s idle retry")
+    ci_yml = read(".github/workflows/ci.yml")
+    runner_py = read("Tests/Support/run-agent-runtime-tests.py")
+    check("Tests/Support/run-agent-runtime-tests.py" in ci_yml
+          and "test_superagent_runtime.py" in runner_py
+          and "pnpm --dir Vendor/SuperAgent test" in ci_yml,
+          "ci.yml & run-agent-runtime-tests.py: CI must run unified AgentRuntime tests (including superagent_runtime) and Vendor/SuperAgent checks")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

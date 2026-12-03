@@ -72,6 +72,11 @@
       "file": "src/app/retry-health.ts, src/app/sessions.ts, src/app/http.ts, lib/",
       "reason": "Project the master orchestrator session's latest terminal turn/end error (keyed by sessionId, turn, seq, timestamp, provider, sanitized message, status, and claimed relay triggerIds) onto GET /orchestrator/api/state as orchestratorError so MoMo Gateway fails stuck chat runs fast on non-budget 4xx/config/auth LLM errors instead of waiting for 4-minute idle timeouts.",
       "validation": "Vendor/SuperAgent LC_ALL=C pnpm check (retry-health.spec.ts, http.spec.ts, runtime.spec.ts, full suite + typecheck + tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py."
+    },
+    {
+      "file": "tests/environment.spec.ts",
+      "reason": "Pin LC_ALL='C' in the two isolated git subprocess env fixtures that assert English git stderr strings so pnpm check passes deterministically on non-English macOS locales.",
+      "validation": "pnpm --dir Vendor/SuperAgent check (62/62 test files pass on zh_CN macOS)."
     }
   ]
 }

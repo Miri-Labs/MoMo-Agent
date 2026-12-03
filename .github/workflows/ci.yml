@@ -24,28 +24,48 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Run static architecture invariants
         run: python3 Tests/Support/check-architecture-invariants.py
 
       - name: Install minimal runtime test dependencies
-        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich
+        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich pyyaml ruamel.yaml
 
       - name: Run core AgentRuntime & tooling unit tests
+        run: python3 -B Tests/Support/run-agent-runtime-tests.py
+
+  superagent-checks:
+    name: SuperAgent TypeScript, Vitest & Bundle Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: Vendor/SuperAgent/pnpm-lock.yaml
+
+      - name: Install SuperAgent dependencies
+        run: pnpm --dir Vendor/SuperAgent install --frozen-lockfile
+
+      - name: Typecheck SuperAgent
+        run: pnpm --dir Vendor/SuperAgent typecheck
+
+      - name: Run SuperAgent unit & invariant tests
+        run: pnpm --dir Vendor/SuperAgent test
+
+      - name: Verify compiled SuperAgent runtime bundles are up to date
         run: |
-          python3 -m unittest \
-            Tests/AgentRuntime/test_momo_doctor.py \
-            Tests/AgentRuntime/test_context.py \
-            Tests/AgentRuntime/test_memory_review.py \
-            Tests/AgentRuntime/test_interest_reading.py \
-            Tests/AgentRuntime/test_transcript_ingestion.py \
-            Tests/AgentRuntime/test_dream_evidence.py \
-            Tests/AgentRuntime/test_acoustic_context.py \
-            Tests/AgentRuntime/test_webrtc.py \
-            Tests/AgentRuntime/test_relay_access.py \
-            Tests/AgentRuntime/test_momo_memory.py \
-            Tests/AgentRuntime/test_morning_briefing.py \
-            Tests/AgentRuntime/test_recording_summary.py \
-            Tests/AgentRuntime/test_proactive_feedback.py \
-            Tests/AgentRuntime/test_conversation_events.py
+          pnpm --dir Vendor/SuperAgent build
+          git diff --exit-code -- 'Vendor/SuperAgent/lib/*.js'
+          test -z "$(git status --porcelain -- 'Vendor/SuperAgent/lib/*.js')"
