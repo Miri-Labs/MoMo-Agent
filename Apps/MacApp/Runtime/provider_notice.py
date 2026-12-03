@@ -26,6 +26,8 @@ _PROVIDER_CANONICAL = {
     "claude": "anthropic",
     "anthropic": "anthropic",
     "custom": "custom",
+    "momo-custom": "custom",
+    "google": "custom",
     "openai": "custom",
     "api": "custom",
 }
