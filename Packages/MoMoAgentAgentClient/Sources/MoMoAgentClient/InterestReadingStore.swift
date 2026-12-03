@@ -95,14 +95,18 @@ public final class InterestReadingStore {
 
     public func configure(client: AgentClient, scope: String) {
         self.client = client
-        guard self.scope != scope else { return }
         revision += 1
         refreshTask?.cancel(); refreshTask = nil
+        isRefreshing = false
+        isTodosGenerating = false
+        isLoadingEdition = false
+        isRegeneratingBriefing = false
         pollTask?.cancel(); pollTask = nil
-        persistTask?.cancel(); persistTask = nil
         for task in prefetchDayTasks.values { task.cancel() }
         prefetchDayTasks.removeAll()
         inFlightImages.removeAll()
+        guard self.scope != scope else { return }
+        persistTask?.cancel(); persistTask = nil
         editionFetchedAt.removeAll()
         self.scope = scope
 
@@ -139,6 +143,10 @@ public final class InterestReadingStore {
     public func invalidate() {
         revision += 1
         refreshTask?.cancel(); refreshTask = nil
+        isRefreshing = false
+        isTodosGenerating = false
+        isLoadingEdition = false
+        isRegeneratingBriefing = false
         pollTask?.cancel(); pollTask = nil
         persistTask?.cancel(); persistTask = nil
         for task in prefetchDayTasks.values { task.cancel() }

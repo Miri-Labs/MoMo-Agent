@@ -22,12 +22,17 @@ struct RemoteTaskRecoveryView: View {
         }
     }
 
+    private struct PresentedDiagnosis: Identifiable {
+        let id = UUID()
+        let diagnosis: ConnectionDiagnosis
+    }
+
     let store: RemoteTaskStore
     var connectionStatus: ConnectionStatus? = nil
     var reconnect: (() -> Void)? = nil
     var retry: (() async -> Void)? = nil
     @State private var retrying = false
-    @State private var showingDiagnosis = false
+    @State private var presentedDiagnosis: PresentedDiagnosis?
 
     private var isAuthRequired: Bool {
         store.connectionState == .authenticationRequired || connectionStatus?.isAuthenticationRequired == true
@@ -87,8 +92,8 @@ struct RemoteTaskRecoveryView: View {
                         Text("暂时无法同步")
                     }
                     Spacer(minLength: 8)
-                    if !calmRetry, connectionStatus?.diagnosis != nil {
-                        Button("诊断") { showingDiagnosis = true }
+                    if !calmRetry, let diag = connectionStatus?.diagnosis {
+                        Button("诊断") { presentedDiagnosis = PresentedDiagnosis(diagnosis: diag) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("remote.connectionDiagnosis")
                     }
@@ -116,10 +121,8 @@ struct RemoteTaskRecoveryView: View {
                     .accessibilityIdentifier("remote.connectionRecovery")
             }
         }
-        .sheet(isPresented: $showingDiagnosis) {
-            if let diagnosis = connectionStatus?.diagnosis {
-                ConnectionDiagnosisSheet(diagnosis: diagnosis)
-            }
+        .sheet(item: $presentedDiagnosis) { item in
+            ConnectionDiagnosisSheet(diagnosis: item.diagnosis)
         }
     }
 }

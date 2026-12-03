@@ -86,6 +86,8 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private var uploadTask: Task<Error?, Never>?
     @ObservationIgnored private var uploadTaskToken = UUID()
     @ObservationIgnored private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var syncTaskToken = UUID()
+    @ObservationIgnored private var drainingSyncTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var retryScheduled = false
     @ObservationIgnored private var knownSourceRevisions: [String: String] = [:]
@@ -274,6 +276,22 @@ final class AudioUploadCoordinator {
         uploadTask?.cancel()
     }
 
+    /// Cancels both upload and transcript-sync tasks immediately on route/store replacement so
+    /// stale requests on the old client cannot leak errors or block immediate restarts on the new route.
+    func cancelActiveNetworkWork() {
+        retryScheduled = false
+        uploadTaskToken = UUID()
+        uploadTask?.cancel()
+        uploadTask = nil
+        syncTaskToken = UUID()
+        if let existingSync = syncTask {
+            existingSync.cancel()
+            drainingSyncTask = existingSync
+            syncTask = nil
+        }
+        isUploading = false
+    }
+
     func requestUpload() {
         guard uploadTask == nil else {
             retryScheduled = true
@@ -292,7 +310,7 @@ final class AudioUploadCoordinator {
                     }
                 }
             }
-            return await self.runSerializedUploadLoop(ownsBackgroundGrant: true, requestTimeout: 45, syncAfterUpload: true)
+            return await self.runSerializedUploadLoop(token: token, ownsBackgroundGrant: true, requestTimeout: 45, syncAfterUpload: true)
         }
     }
 
@@ -347,6 +365,7 @@ final class AudioUploadCoordinator {
             repeat {
                 self.retryScheduled = false
                 if let err = await self.runSerializedUploadLoop(
+                    token: token,
                     ownsBackgroundGrant: false,
                     requestTimeout: 20,
                     syncAfterUpload: false,
@@ -383,12 +402,14 @@ final class AudioUploadCoordinator {
     }
 
     private func runSerializedUploadLoop(
+        token: UUID,
         ownsBackgroundGrant: Bool,
         requestTimeout: TimeInterval,
         syncAfterUpload: Bool,
         backgroundUploadCutoff: ContinuousClock.Instant? = nil
     ) async -> Error? {
         await refreshCounts()
+        guard uploadTaskToken == token, !Task.isCancelled else { return nil }
         guard let client = speechStatusProvider()?.client else {
             if pendingCount > 0 || failedCount > 0 {
                 lastError = String(localized: "正在等待连接 Mac…")
@@ -451,7 +472,11 @@ final class AudioUploadCoordinator {
         }
 
         isUploading = true
-        defer { isUploading = false }
+        defer {
+            if self.uploadTaskToken == token {
+                self.isUploading = false
+            }
+        }
 
         var uploadedAny = false
         var supportsVerifiedReceipts = true
@@ -952,12 +977,14 @@ final class AudioUploadCoordinator {
             }
         }
 
-        await refreshCounts()
-        if pendingCount == 0 && failedCount == 0 && firstBlockingError == nil {
-            lastError = nil
-        }
-        if syncAfterUpload && uploadedAny && !Task.isCancelled {
-            await syncRemoteTranscriptsFromMac()
+        if uploadTaskToken == token && !Task.isCancelled {
+            await refreshCounts()
+            if pendingCount == 0 && failedCount == 0 && firstBlockingError == nil {
+                lastError = nil
+            }
+            if syncAfterUpload && uploadedAny && !Task.isCancelled {
+                await syncRemoteTranscriptsFromMac()
+            }
         }
         return firstBlockingError
     }
@@ -1501,6 +1528,12 @@ final class AudioUploadCoordinator {
         cancelOnTimeout: Bool = false,
         quickBackground: Bool = false
     ) async {
+        if let draining = drainingSyncTask {
+            // Wait briefly for a cancelled previous sync to finish unwinding before touching SQLite.
+            await Self.awaitTaskWithBudget(draining, maxWait: .seconds(2), cancelOnTimeout: false)
+            if drainingSyncTask == draining { drainingSyncTask = nil }
+            if Task.isCancelled { return }
+        }
         if let existing = syncTask {
             await Self.awaitTaskWithBudget(existing, maxWait: maxWait, cancelOnTimeout: false)
             if (!force && prioritySourceID == nil) || Task.isCancelled { return }
@@ -1509,9 +1542,15 @@ final class AudioUploadCoordinator {
                 if syncTask != nil || Task.isCancelled { return }
             }
         }
+        let syncToken = UUID()
+        syncTaskToken = syncToken
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.syncTask = nil }
+            defer {
+                if self.syncTaskToken == syncToken {
+                    self.syncTask = nil
+                }
+            }
             await self.runSerializedTranscriptSync(
                 force: force,
                 prioritySourceID: prioritySourceID,

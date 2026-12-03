@@ -133,6 +133,13 @@ extension AgentClient {
         return AgentTransportFailure.isSocketOrLinkFailure(error)
     }
 
-    func stop() { worker?.cancel(); worker = nil; isRunning = false }
-    deinit { worker?.cancel() }
+    func stop() {
+        backoffSleep?.cancel(); backoffSleep = nil
+        worker?.cancel(); worker = nil
+        isRunning = false
+    }
+    deinit {
+        backoffSleep?.cancel()
+        worker?.cancel()
+    }
 }

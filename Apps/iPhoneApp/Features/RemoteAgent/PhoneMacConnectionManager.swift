@@ -68,10 +68,18 @@ final class PhoneMacConnectionManager {
     private(set) var restorationCount: UInt64 = 0
     private(set) var retryAttempts = 0
     private(set) var lastAttemptWasManual = false
-    /// True during the first automatic background retry so brief Mac restarts or mobile NAT
-    /// hiccups recover quietly without flashing an alarming error banner.
+    private(set) var lastTrigger: Trigger?
+    /// True during the first automatic background retry (including its `.checking` probe) so brief
+    /// Mac restarts or mobile NAT hiccups recover quietly without flashing an alarming error banner.
     var isSilentRecovering: Bool {
-        state == .retrying && retryAttempts <= 1 && !lastAttemptWasManual
+        guard !lastAttemptWasManual else { return false }
+        if state == .retrying {
+            return retryAttempts <= 1
+        }
+        if state == .checking {
+            return lastTrigger == .retry && retryAttempts <= 1
+        }
+        return false
     }
     var traceIDs: [String: String] { ["attempt": attemptID.uuidString, "generation": generation.uuidString] }
 
@@ -86,7 +94,8 @@ final class PhoneMacConnectionManager {
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var lastProof: ContinuousClock.Instant?
     @ObservationIgnored private var backgroundedAt: ContinuousClock.Instant?
-    @ObservationIgnored private var confirmations: UInt64 = 0
+    @ObservationIgnored private(set) var confirmations: UInt64 = 0
+    @ObservationIgnored private var pendingImmediateBetterRouteCheck = false
     @ObservationIgnored private var attempt: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var stabilityTimer: Task<Void, Never>?
@@ -112,7 +121,7 @@ final class PhoneMacConnectionManager {
     private let checkHostFresh: (() async -> Bool)?
     private let onSilentSocketDetected: (() async -> Void)?
     private let checkBetterRoute: (() async -> Bool)?
-    private let diagnosticContext: (() -> (tailnetState: String?, pacError: Bool))?
+    private let diagnosticContext: (() -> (tailnetState: String?, pacError: Bool, controlPlaneWarning: String?))?
 
     init(
         canProbe: @escaping (Bool) -> Bool,
@@ -123,7 +132,7 @@ final class PhoneMacConnectionManager {
         checkHostFresh: (() async -> Bool)? = nil,
         onSilentSocketDetected: (() async -> Void)? = nil,
         checkBetterRoute: (() async -> Bool)? = nil,
-        diagnosticContext: (() -> (tailnetState: String?, pacError: Bool))? = nil
+        diagnosticContext: (() -> (tailnetState: String?, pacError: Bool, controlPlaneWarning: String?))? = nil
     ) {
         self.canProbe = canProbe
         self.probe = probe
@@ -150,7 +159,8 @@ final class PhoneMacConnectionManager {
         case .manual:
             return activeRouteKind.isNearby ? .seconds(3) : .seconds(10)
         case .betterRoute:
-            return activeRouteKind.isNearby ? .seconds(3) : .seconds(5)
+            if activeRouteKind.isNearby { return .seconds(3) }
+            return tailnetCold ? .seconds(12) : .seconds(5)
         case .liveness:
             return activeRouteKind.isNearby ? .seconds(3) : .seconds(8)
         case .foreground, .networkPath, .retry, .requestFailure:
@@ -232,6 +242,8 @@ final class PhoneMacConnectionManager {
         failures = 0
         retryAttempts = 0
         lastAttemptWasManual = false
+        lastTrigger = nil
+        pendingImmediateBetterRouteCheck = false
         consecutiveLivenessMisses = 0
         needsRestoreNotification = true
         lastProof = nil
@@ -301,8 +313,10 @@ final class PhoneMacConnectionManager {
             // immediately on the new primary interface instead of waiting for a 12-25s timeout.
             cancelInFlightAttempt()
             needsRestoreNotification = true
+            if activeRouteKind > .lan {
+                pendingImmediateBetterRouteCheck = true
+            }
             request(.networkPath)
-            triggerBetterRouteCheckNow()
         }
     }
 
@@ -375,6 +389,8 @@ final class PhoneMacConnectionManager {
             return nil
         }
         cancelTimer()
+        let wasAuthRequired = (state == .authenticationRequired)
+        lastTrigger = trigger
         lastAttemptWasManual = (trigger == .manual)
         if trigger == .manual {
             failures = 0
@@ -420,22 +436,29 @@ final class PhoneMacConnectionManager {
                 self.attempt = nil
                 self.isProbingLiveSession = false
                 if AgentTransportFailure.isTransient(error), self.confirmations != seen { return }
+                // Since `!Task.isCancelled` and generation/attemptID still match, a CancellationError
+                // or URLError(.cancelled) came from internal transport/pool churn, never from the
+                // supervisor cancelling this probe. Treat it as a transient link interruption instead
+                // of stranding the supervisor in `.idle` with no retry timer.
+                let effectiveError: Error
                 if AgentTransportFailure.isCancelled(error) {
-                    self.state = self.confirmations != seen || preserveLiveReady ? .ready : .idle
-                    return
+                    if self.confirmations != seen { return }
+                    effectiveError = URLError(.networkConnectionLost)
+                } else {
+                    effectiveError = error
                 }
-                if case AgentClientError.http(401, _, _, _) = error {
-                    self.lastError = error
+                if case AgentClientError.http(401, _, _, _) = effectiveError {
+                    self.lastError = effectiveError
                     self.reset(authenticationRequired: true)
-                    self.onFailure(error)
+                    self.onFailure(effectiveError)
                     return
                 }
-                let transient = AgentTransportFailure.isTransient(error)
+                let transient = AgentTransportFailure.isTransient(effectiveError)
                 // Orca 2-strike heartbeat tolerance: absorb a single transient liveness timeout
                 // while `.ready` and schedule a quick confirmation probe before declaring link loss.
                 if trigger == .liveness, transient, self.state == .ready, self.consecutiveLivenessMisses < 1 {
                     self.consecutiveLivenessMisses += 1
-                    if (error as? URLError)?.code == .timedOut {
+                    if (effectiveError as? URLError)?.code == .timedOut {
                         self.scheduleSilentSocketCheck()
                     }
                     self.scheduleLivenessConfirmation(generation: generation)
@@ -443,14 +466,21 @@ final class PhoneMacConnectionManager {
                 }
                 self.consecutiveLivenessMisses = 0
                 self.cancelLivenessTasks()
-                self.lastError = error
+                self.lastError = effectiveError
                 self.cancelStabilityTimer()
                 self.needsRestoreNotification = true
+                let canAutoRetry = self.generation == generation && transient && self.active && self.canProbe(false)
+                if wasAuthRequired && !canAutoRetry {
+                    self.state = .authenticationRequired
+                    self.updateDiagnosis()
+                    self.onFailure(effectiveError)
+                    return
+                }
                 self.state = transient ? .retrying : .unavailable
                 self.updateDiagnosis()
-                self.onFailure(error)
-                guard self.generation == generation, transient, self.active, self.canProbe(false) else { return }
-                self.scheduleRetry(error, generation: generation)
+                self.onFailure(effectiveError)
+                guard canAutoRetry else { return }
+                self.scheduleRetry(effectiveError, generation: generation)
             }
         }
         attempt = task
@@ -485,6 +515,7 @@ final class PhoneMacConnectionManager {
         livenessRetryTask?.cancel(); livenessRetryTask = nil
         consecutiveLivenessMisses = 0
         isProbingLiveSession = false
+        lastTrigger = nil
         lastError = nil
         state = .ready
         diagnosis = nil
@@ -493,6 +524,10 @@ final class PhoneMacConnectionManager {
         armStabilityBackoffReset()
         startBetterRouteLoopIfNeeded()
         startLivenessLoopIfNeeded()
+        if pendingImmediateBetterRouteCheck {
+            pendingImmediateBetterRouteCheck = false
+            triggerBetterRouteCheckNow()
+        }
         if active, needsRestoreNotification {
             needsRestoreNotification = false
             restorationCount &+= 1
@@ -581,6 +616,10 @@ final class PhoneMacConnectionManager {
                 guard let self, self.generation == gen, self.active else { return }
                 guard self.state == .ready, self.activeRouteKind > .lan else { continue }
                 if let promoted = await self.checkBetterRoute?(), promoted {
+                    if let inFlight = self.attempt {
+                        await inFlight.value
+                        guard !Task.isCancelled, self.generation == gen, self.active, self.state == .ready else { continue }
+                    }
                     self.request(.betterRoute)
                 }
             }
@@ -594,6 +633,10 @@ final class PhoneMacConnectionManager {
             guard let self, self.generation == gen, self.active else { return }
             if await checkBetterRoute() {
                 guard self.generation == gen, self.active else { return }
+                if let inFlight = self.attempt {
+                    await inFlight.value
+                    guard !Task.isCancelled, self.generation == gen, self.active, self.state == .ready else { return }
+                }
                 self.request(.betterRoute)
             }
         }
@@ -638,7 +681,8 @@ final class PhoneMacConnectionManager {
             error: lastError,
             attempts: retryAttempts,
             tailnetState: ctx?.tailnetState,
-            pacError: ctx?.pacError ?? false
+            pacError: ctx?.pacError ?? false,
+            controlPlaneWarning: ctx?.controlPlaneWarning
         )
     }
 }

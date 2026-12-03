@@ -13,6 +13,14 @@ SDK = r'''
 import Foundation
 import Network
 public let kDefaultControlURL = "https://fixture.invalid"
+public enum TailscaleError: Error {
+    case badInterfaceHandle, listenerClosed, invalidTimeout, connectionClosed
+    case readFailed, shortWrite, invalidProxyAddress, invalidControlURL
+    case cannotFetchIps(String? = nil)
+    case posixError(POSIXError, String? = nil)
+    case unknownPosixError(Int32, String? = nil)
+    case internalError(String? = nil)
+}
 public struct Configuration: Sendable {
     public init(hostName: String, path: String, authKey: String?, controlURL: String, ephemeral: Bool) {}
 }
@@ -27,6 +35,8 @@ public enum Probe {
     nonisolated(unsafe) private static var bridgeVersion = 1
     nonisolated(unsafe) private static var bridgeOverride: String?
     nonisolated(unsafe) private static var wakeHistory: [Bool] = []
+    nonisolated(unsafe) private static var wakeDelay: Duration?
+    nonisolated(unsafe) private static var failStatusJSON = false
     nonisolated(unsafe) private static var loginState = "Running"
     nonisolated(unsafe) private static var loginDelay: Duration?
     nonisolated(unsafe) private static var loginStarted: ContinuousClock.Instant?
@@ -74,6 +84,10 @@ public enum Probe {
     }
     public static var wakes: [Bool] { lock.withLock { wakeHistory } }
     public static func resetWakes() { lock.withLock { wakeHistory.removeAll() } }
+    public static func setWakeDelay(_ delay: Duration?) { lock.withLock { wakeDelay = delay } }
+    public static var currentWakeDelay: Duration? { lock.withLock { wakeDelay } }
+    public static func setFailStatusJSON(_ value: Bool) { lock.withLock { failStatusJSON = value } }
+    public static var shouldFailStatusJSON: Bool { lock.withLock { failStatusJSON } }
     static func recordWake(_ breakDERP: Bool) { lock.withLock { wakeHistory.append(breakDERP) } }
     public static func configureLogin(state: String = "NeedsLogin", delay: Duration? = nil) {
         lock.withLock { loginState = state; loginDelay = delay; loginStarted = nil; loginRequests = 0 }
@@ -137,7 +151,12 @@ public actor TailscaleNode {
         try await Task.sleep(for: .milliseconds(30)); Probe.closed()
     }
     public func logout() async throws {}
-    public func statusJSON() throws -> Data { Probe.status }
+    public func statusJSON() throws -> Data {
+        if Probe.shouldFailStatusJSON {
+            throw TailscaleError.internalError("transient status read")
+        }
+        return Probe.status
+    }
     public func ensureClientProxy(forceRebind: Bool = false) async throws -> ClientProxyConfig {
         try await Task.sleep(for: .milliseconds(10))
         if closed || Probe.shouldFailEnsureProxy {
@@ -147,6 +166,9 @@ public actor TailscaleNode {
         return ClientProxyConfig(address: Probe.proxyAddress, token: "0123456789abcdef0123456789abcdef")
     }
     public func wake(breakDERP: Bool = false) async {
+        if let delay = Probe.currentWakeDelay {
+            try? await Task.sleep(for: delay)
+        }
         Probe.recordWake(breakDERP)
     }
     public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
@@ -200,7 +222,8 @@ public actor TailscaleNode {
         body: Data?,
         lane: String,
         resetLane: Bool = false,
-        timeoutMs: Int32 = 95_000
+        timeoutMs: Int32 = 95_000,
+        bodyIdleTimeoutMs: Int32 = 0
     ) async throws -> DirectHTTPStream {
         if let err = Probe.recordDirectOpen(peer: peer, path: path, lane: lane, resetLane: resetLane) {
             throw err
@@ -917,6 +940,38 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let opens = Probe.directOpens
         precondition(opens.count == 2 && opens[0].lane == "interactive" && !opens[0].resetLane && opens[1].resetLane,
                      "Expected first attempt on interactive lane and automatic retry with resetLane=true; got \(opens)")
+        precondition(Probe.recordedLaneResets.isEmpty,
+                     "failedDirectRequest must rely on one-shot resetLane instead of launching a racing async resetLane")
+        // Verify transient TailscaleError maps to transient TailnetError.unavailable (CONN-03).
+        Probe.resetDirectStats(failNext: 3, error: TailscaleError.badInterfaceHandle)
+        do {
+            _ = try await directTransport.open(directReq)
+            preconditionFailure("Expected TailscaleError.badInterfaceHandle to fail")
+        } catch let error as TailnetError {
+            precondition(error == .unavailable && AgentTransportFailure.isTransient(error),
+                         "Transient TailscaleError must map to transient TailnetError.unavailable")
+        }
+        Probe.resetDirectStats(failNext: 0)
+        // Verify statusJSON failure inside checkProxyIfNeeded does NOT mark localProxyDead and bypass cooldown (P1-4).
+        await directNet.restartForRecovery()
+        try await directNet.start()
+        let nodesBeforeStatusFail = Probe.counts.0
+        Probe.setFailStatusJSON(true)
+        await directNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.counts.0 == nodesBeforeStatusFail,
+                     "statusJSON failure must NOT bypass recovery cooldown via localProxyDead")
+        Probe.setFailStatusJSON(false)
+        // Verify checkProxyIfNeeded drains escalated breakDERP wake arriving while a soft wake is in flight (CONN-06).
+        Probe.resetWakes()
+        Probe.setWakeDelay(.milliseconds(60))
+        let softWake = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        try await Task.sleep(for: .milliseconds(15))
+        directNet.prepareForSystemWake()
+        await softWake.value
+        try await Task.sleep(for: .milliseconds(120))
+        Probe.setWakeDelay(nil)
+        precondition(Probe.wakes.contains(true),
+                     "Escalated breakDERP wake arriving during an in-flight soft wake must not be dropped; got \(Probe.wakes)")
         // Verify freshProbe routes to unpooled "probe" lane.
         let freshStream = try await directNet.openDirectByteStream(directReq, lane: .interactive, freshProbe: true, timeoutMs: 3_000)
         precondition(freshStream.status == 200)
@@ -928,10 +983,28 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let selfStream = try await directNet.openDirectByteStream(selfReq, lane: .interactive, freshProbe: true, timeoutMs: 2_000)
         precondition(selfStream.status == 200)
         selfStream.cancel()
-        // Verify recordProbeFailure escalates with immediate Go lane reset.
+        // Verify recordProbeFailure queues one-shot resetLane (zero racing async reset), and
+        // async rotatePoolsForSilentSocket awaits resetLane("*") before returning (REM-P1-2).
+        Probe.resetDirectStats(failNext: 0)
         directNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
-        try await Task.sleep(for: .milliseconds(40))
-        precondition(Probe.recordedLaneResets.contains("interactive"), "recordProbeFailure must invoke node.resetLane('interactive')")
+        precondition(Probe.recordedLaneResets.isEmpty, "recordProbeFailure must not fire an unawaited racing resetLane")
+        let afterProbeFailStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        afterProbeFailStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == true, "Next dial after recordProbeFailure must carry resetLane=true")
+        await directNet.rotatePoolsForSilentSocket(peer: "100.118.16.18")
+        precondition(Probe.recordedLaneResets.contains("*"), "rotatePoolsForSilentSocket must await node.resetLane(nil) before returning")
+        // Verify REM-P1-3: cancelled caller waiting on checkProxyIfNeeded returns promptly without blocking on slow wake().
+        Probe.setWakeDelay(.milliseconds(400))
+        directNet.prepareForSystemWake()
+        try await Task.sleep(for: .milliseconds(20))
+        let cancelStart = ContinuousClock.now
+        let cancelledCaller = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledCaller.cancel()
+        await cancelledCaller.value
+        let cancelElapsed = cancelStart.duration(to: .now)
+        precondition(cancelElapsed < .milliseconds(200), "Cancelled caller must return promptly from checkProxyIfNeeded; took \(cancelElapsed)")
+        Probe.setWakeDelay(nil)
         await directNet.close()
         Probe.useHealthyProxy(true)
     }

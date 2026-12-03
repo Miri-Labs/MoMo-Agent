@@ -252,11 +252,13 @@ public final class RemoteTaskStore {
         private let lock = NSLock()
         private var latestGeneration: UInt64 = 0
         private var staged: (doc: Document, generation: UInt64)?
+        private var invalidated = false
 
         init(file: URL) { self.file = file }
 
         func stage(_ doc: Document, generation: UInt64) {
             lock.withLock {
+                guard !invalidated else { return }
                 if generation > latestGeneration, (staged?.generation ?? 0) < generation {
                     staged = (doc, generation)
                 }
@@ -265,7 +267,7 @@ public final class RemoteTaskStore {
 
         func flushStagedIfNeeded() throws {
             let pending: (doc: Document, generation: UInt64)? = lock.withLock {
-                guard let s = staged, s.generation > latestGeneration else {
+                guard !invalidated, let s = staged, s.generation > latestGeneration else {
                     staged = nil
                     return nil
                 }
@@ -276,9 +278,16 @@ public final class RemoteTaskStore {
             try writeData(data, generation: pending.generation)
         }
 
+        func invalidate() {
+            lock.withLock {
+                invalidated = true
+                staged = nil
+            }
+        }
+
         func writeData(_ data: Data, generation: UInt64) throws {
             try lock.withLock {
-                guard generation >= latestGeneration else { return }
+                guard !invalidated, generation > latestGeneration else { return }
                 try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 latestGeneration = generation
                 if let s = staged, s.generation <= generation {
@@ -613,6 +622,13 @@ public final class RemoteTaskStore {
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
         // No remote stop: an interrupted HTTP response is reconciled with the same identity.
+    }
+
+    /// Permanently flushes and retires this store before replacing it on the same journal file,
+    /// ensuring no detached `.utility` write from this instance can ever overwrite the new store.
+    public func retire() {
+        background()
+        journalWriter.invalidate()
     }
 
     /// Only the paired client's successful authenticated probe may reopen this gate.

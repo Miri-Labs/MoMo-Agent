@@ -32,10 +32,19 @@ public final class LifeIllustrationStore {
 
     public func configure(client: AgentClient, scope: String) {
         self.client = client
-        guard self.scope != scope else { return }
         revision += 1
+        refreshTask?.cancel(); refreshTask = nil; isRefreshing = false
+        guard self.scope != scope else {
+            if hydrateTask != nil, let existingCache = cache {
+                hydrateTask?.cancel()
+                let currentRevision = revision
+                hydrateTask = Task { [weak self] in
+                    await self?.hydrateCachedIllustrations(cache: existingCache, revision: currentRevision)
+                }
+            }
+            return
+        }
         hydrateTask?.cancel(); hydrateTask = nil
-        refreshTask?.cancel(); refreshTask = nil
         self.scope = scope
         let cache = LifeIllustrationCache(directory: directory.appendingPathComponent(LifeIllustrationCache.digest(Data(scope.utf8))))
         self.cache = cache

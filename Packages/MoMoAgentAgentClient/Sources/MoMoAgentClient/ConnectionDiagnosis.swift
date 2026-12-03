@@ -125,6 +125,7 @@ public enum ConnectionDiagnosisEngine {
         attempts: Int,
         tailnetState: String? = nil,
         pacError: Bool = false,
+        controlPlaneWarning: String? = nil,
         hostName: String = "Mac"
     ) -> ConnectionDiagnosis? {
         guard isOffline || isAuthRequired || error != nil else { return nil }
@@ -184,6 +185,14 @@ public enum ConnectionDiagnosisEngine {
             steps = state == "NeedsLogin"
                 ? ["在连接设置中重新登录 Tailscale 账号。"]
                 : ["等待 Tailscale 节点连接完成，或检查当前网络/代理是否阻断了控制面。"]
+            guessed = false
+        } else if routeKind == .tailnet, let warning = controlPlaneWarning, !warning.isEmpty {
+            failedHop = .transport
+            headline = warning
+            steps = [
+                "检查当前代理/VPN 是否阻断了 Tailscale 控制面或 DERP 节点，可在连接设置切换代理模式。",
+                "系统正在自动恢复；若长时间无法连通，可切换或启用「加密中继」备用通道。"
+            ]
             guessed = false
         } else if let urlError = error as? URLError {
             switch urlError.code {
@@ -264,6 +273,9 @@ public enum ConnectionDiagnosisEngine {
         var facts: [(String, String)] = [("路由", routeKind.displayName)]
         if attempts > 0 { facts.append(("重试次数", "\(attempts)")) }
         if let tailnetState, routeKind == .tailnet { facts.append(("Tailscale 状态", tailnetState)) }
+        if routeKind == .tailnet, let warning = controlPlaneWarning, !warning.isEmpty {
+            facts.append(("控制面状态", "离线恢复中"))
+        }
         if let code = httpStatusCode(from: error) { facts.append(("HTTP 状态", "\(code)")) }
         else if let error {
             let ns = error as NSError

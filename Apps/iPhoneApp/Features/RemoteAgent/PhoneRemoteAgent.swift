@@ -70,6 +70,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var backgroundInboxReads = 0
     @ObservationIgnored private var ancillaryStarted = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
+    @ObservationIgnored private var requiresForceStreamResync = false
     @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
         canProbe: { [weak self] manual in
             guard let self, let store = self.store, self.desktopClient != nil, !self.pairingInProgress else { return false }
@@ -98,8 +99,8 @@ final class PhoneRemoteAgent {
             return await self.preflightBetterRoute()
         },
         diagnosticContext: { [weak self] in
-            guard let self else { return (nil, false) }
-            return (self.tailnet.state, self.tailnet.hasPacHealthError)
+            guard let self else { return (nil, false, nil) }
+            return (self.tailnet.state, self.tailnet.hasPacHealthError, self.tailnet.controlPlaneWarning)
         }
     )
     @ObservationIgnored lazy var contextDelivery = PhoneContextDelivery(
@@ -252,27 +253,68 @@ final class PhoneRemoteAgent {
             let status = try await contextClient.contextStatus()
             guard status.workspaceId == proposed.workspaceID, status.sourceSync,
                   status.memoryWriter == "SuperAgent" else { throw ConnectionError.identityChanged }
-            let restored = try makeStore(proposed, key: key, configuration: requestConfiguration)
-            if connection?.network != proposed.network || connection?.baseURL != proposed.baseURL {
-                try restored.sync.allowSourceDeliveryRetry()
-            }
+            if let probeRelay = route as? RelayTransport { await probeRelay.suspend() }
+            // Commit Keychain + connection.json BEFORE replacing in-memory stores so a storage
+            // error never leaves `lifeIllustrations` / `interestReading` / `connectionManager` wedged.
             let previousKey = try? Self.readKey(proposed.instanceID)
+            let connectionFile = directory.appendingPathComponent("connection.json")
+            let previousConnectionData = try? Data(contentsOf: connectionFile)
             try Self.writeKey(key, id: proposed.instanceID)
             do {
                 try JSONEncoder().encode(proposed).write(
-                    to: directory.appendingPathComponent("connection.json"),
+                    to: connectionFile,
                     options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
                 )
-            }
-            catch {
-                if let previousKey { try Self.writeKey(previousKey, id: proposed.instanceID) }
+            } catch {
+                if let previousKey { try? Self.writeKey(previousKey, id: proposed.instanceID) }
+                else { Self.deleteKey(id: proposed.instanceID) }
                 throw error
             }
+            // Stop and synchronously flush the previous journal BEFORE opening the replacement store
+            // so pending drafts/tasks are never lost or raced across an `await`.
+            let previousStore = store
+            let previousConnection = connection
             contentRefresh?.cancel()
+            onAudioRelayCancel?()
             connectionManager.reset(clearHistory: true)
             ancillaryStarted = false
             contextDelivery.expire()
-            store?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
+            lifeIllustrations.stopPolling()
+            lifeIllustrations.cancelSynchronization()
+            previousStore?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
+            let restored: (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?)
+            do {
+                restored = try makeStore(proposed, key: key, configuration: requestConfiguration)
+                if previousConnection?.network != proposed.network || previousConnection?.baseURL != proposed.baseURL {
+                    try restored.sync.allowSourceDeliveryRetry()
+                }
+            } catch {
+                if let previousKey { try? Self.writeKey(previousKey, id: proposed.instanceID) }
+                else { Self.deleteKey(id: proposed.instanceID) }
+                if let previousConnectionData {
+                    try? previousConnectionData.write(to: connectionFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } else {
+                    try? FileManager.default.removeItem(at: connectionFile)
+                }
+                if let previousConnection {
+                    if let desktopClient {
+                        interestReading.configure(client: desktopClient, scope: previousConnection.workspaceID.uuidString)
+                    }
+                    if let dataClient = speechStatus?.client {
+                        lifeIllustrations.configure(client: dataClient, scope: previousConnection.workspaceID.uuidString)
+                    }
+                } else {
+                    interestReading.invalidate()
+                    lifeIllustrations.invalidateSupport()
+                }
+                if active, previousStore?.canContactServer == true {
+                    previousStore?.foreground(); context?.foreground()
+                    pairingInProgress = false
+                    connectionManager.request(.foreground)
+                }
+                throw error
+            }
+            previousStore?.retire()
             let previousRelay = relayTransport
             Task { await previousRelay?.suspend() }
             connection = proposed; store = restored.tasks; context = restored.sync; deviceTelemetry = restored.telemetry; health = restored.health; sources = restored.sources; network = restored.network; relayTransport = restored.relay; desktopClient = restored.desktop; speechStatus = restored.speechStatus; failure = nil
@@ -371,10 +413,16 @@ final class PhoneRemoteAgent {
         if active, store.canContactServer { store.foreground(); sync?.foreground() }
         let tailnetCold = connection.network == "tailscale" && tailnet.state != "Running"
         let timeout = connectionManager.probeTimeout(for: trigger, tailnetCold: tailnetCold)
+        let confirmationsBeforeProbe = connectionManager.confirmations
         let capabilities: AgentCapabilities
         do {
             capabilities = try await Self.probeCapabilities(client, timeout: timeout)
         } catch {
+            // If parallel live traffic already confirmed the connection `.ready` while this probe
+            // was in flight, do not penalize the healthy tunnel or fail over to an alternate route.
+            if connectionManager.confirmations != confirmationsBeforeProbe && connectionManager.state == .ready {
+                throw error
+            }
             if connection.network == "tailscale", !Task.isCancelled,
                AgentTransportFailure.isSocketOrLinkFailure(error) {
                 tailnet.recordProbeFailure(error, lane: .interactive)
@@ -383,7 +431,7 @@ final class PhoneRemoteAgent {
                trigger != .liveness,
                AgentTransportFailure.isTransient(error),
                (routeCatalog?.routes.count ?? 0) > 1,
-               await failoverToAlternateRoute(from: connection) {
+               await failoverToAlternateRoute(from: connection, trigger: trigger) {
                 return
             }
             throw error
@@ -402,11 +450,18 @@ final class PhoneRemoteAgent {
         guard let meta else { return }
         connectionManager.recordHostStall(meta.lastStall)
         if connectionManager.recordRuntimeEpoch(meta.runtimeEpoch) {
+            requiresForceStreamResync = true
             tailnet.diagnostics.recordLink("recovery", "runtime-epoch-changed", details: connectionManager.traceIDs)
         }
-        if let reported = meta.directEndpoints, !reported.isEmpty,
-           routeCatalog?.learn(reported) == true,
+        let reported = meta.directEndpoints ?? []
+        if (!reported.isEmpty || meta.backupRelayEnabled != nil),
            let current = connection,
+           routeCatalog?.learn(
+               reported,
+               reconcile: true,
+               backupRelayEnabled: meta.backupRelayEnabled,
+               preserving: current.primaryRoute.id
+           ) == true,
            let catalog = routeCatalog {
             let alternates = catalog.routes.filter { $0.id != current.primaryRoute.id }
             let updatedAlternates = alternates.isEmpty ? nil : Array(alternates.prefix(4))
@@ -468,9 +523,10 @@ final class PhoneRemoteAgent {
     }
 
     private func handleSilentSocketDetected() async {
+        requiresForceStreamResync = true
         tailnet.diagnostics.recordLink("recovery", "silent-socket-detected", details: connectionManager.traceIDs)
         if connection?.network == "tailscale" {
-            tailnet.rotatePoolsForSilentSocket(peer: connection?.baseURL.host)
+            await tailnet.rotatePoolsForSilentSocket(peer: connection?.baseURL.host)
         } else if let relayTransport {
             await relayTransport.resetConnection()
         } else {
@@ -484,22 +540,47 @@ final class PhoneRemoteAgent {
         req.timeoutInterval = 3.0
         req.cachePolicy = .reloadIgnoringLocalCacheData
         if candidate.network == "tailscale" {
+            // Wake or start the embedded Tailscale node before probing so Relay -> Tailscale
+            // promotion works even after a cold launch or background suspension on Relay.
+            await tailnet.ensureForegroundReady(peer: candidate.baseURL.host)
             if tailnet.usesDirectInMemoryStream {
-                guard let stream = try? await tailnet.openDirectByteStream(
-                    req,
-                    lane: .interactive,
-                    freshProbe: true,
-                    timeoutMs: 3_000
-                ) else { return false }
-                defer { stream.cancel() }
-                guard stream.status == 200 else { return false }
-                let body = await Self.collectStreamData(stream, limit: 16 * 1024)
-                return Self.matchesPairedIdentityData(body, expected: expectedInstanceID)
+                do {
+                    let stream = try await tailnet.openDirectByteStream(
+                        req,
+                        lane: .interactive,
+                        freshProbe: true,
+                        timeoutMs: 4_000
+                    )
+                    defer { stream.cancel() }
+                    guard stream.status == 200 else { return false }
+                    let body = await Self.collectStreamData(stream, limit: 16 * 1024)
+                    let matched = Self.matchesPairedIdentityData(body, expected: expectedInstanceID)
+                    if matched { tailnet.recordDirectProbeSuccess() }
+                    return matched
+                } catch {
+                    // Record probe failure so a half-open Tailscale DERP socket while active on
+                    // Backup Relay escalates cleanly to `wake(breakDERP: true)` on the next preflight.
+                    if !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
+                       AgentTransportFailure.isSocketOrLinkFailure(error) {
+                        tailnet.recordProbeFailure(error, lane: .interactive)
+                    }
+                    return false
+                }
             }
-            guard let (session, bridged) = try? await tailnet.makeFreshProbeRequest(req) else { return false }
-            defer { session.invalidateAndCancel() }
-            guard let (data, response) = try? await session.data(for: bridged) else { return false }
-            return Self.matchesPairedIdentity(data: data, response: response, expected: expectedInstanceID)
+            do {
+                let (session, bridged) = try await tailnet.makeFreshProbeRequest(req)
+                defer { session.invalidateAndCancel() }
+                let (data, response) = try await session.data(for: bridged)
+                let matched = Self.matchesPairedIdentity(data: data, response: response, expected: expectedInstanceID)
+                if matched { tailnet.recordDirectProbeSuccess() }
+                return matched
+            } catch {
+                if !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
+                   AgentTransportFailure.isSocketOrLinkFailure(error) {
+                    tailnet.recordProbeFailure(error, lane: .interactive)
+                }
+                return false
+            }
         } else if candidate.network == "relay" {
             guard let code = candidate.relayCode,
                   let tempRelay = try? RelayTransport(endpoint: candidate.baseURL, code: code),
@@ -557,10 +638,21 @@ final class PhoneRemoteAgent {
 
     /// Actively races alternate routes (e.g. E2EE WSS Relay or HTTPS LAN) when the primary route
     /// fails during recovery so the phone fails over seamlessly instead of sitting on a dead path.
-    private func failoverToAlternateRoute(from currentConnection: AgentConnection) async -> Bool {
+    private func failoverToAlternateRoute(
+        from currentConnection: AgentConnection,
+        trigger: PhoneMacConnectionManager.Trigger
+    ) async -> Bool {
         guard !pairingInProgress else { return false }
-        let alternates = (routeCatalog?.routes ?? currentConnection.allRoutes).filter { route in
-            route.id != currentConnection.primaryRoute.id && (route.keepsItsHost || route.network == "relay")
+        let alternates: [ConnectionRoute]
+        if let catalog = routeCatalog {
+            alternates = catalog.eligibleFailoverRoutes(
+                excluding: currentConnection.primaryRoute.id,
+                includeSilent: trigger == .manual
+            )
+        } else {
+            alternates = currentConnection.allRoutes.filter { route in
+                route.id != currentConnection.primaryRoute.id && (route.keepsItsHost || route.network == "relay")
+            }
         }
         guard !alternates.isEmpty else { return false }
 
@@ -672,20 +764,46 @@ final class PhoneRemoteAgent {
             let capabilities = try await Self.probeCapabilities(probeClient, timeout: timeout)
             try Task.checkCancellation()
             guard capabilities.features.runSubmission == true else { throw ConnectionError.unsupported }
-            guard !pairingInProgress, self.store === originalStore else {
-                if let relay = routeTransport as? RelayTransport { await relay.suspend() }
+            // Finish all awaits (closing the temporary probe transport) BEFORE flushing the old
+            // store and constructing the replacement store synchronously on MainActor.
+            if let relay = routeTransport as? RelayTransport {
+                await relay.suspend()
+                candidateTransport = nil
+            }
+            guard !Task.isCancelled, !pairingInProgress, self.store === originalStore else {
                 return false
             }
-            let restored = try makeStore(promoted, key: key)
-            if let relay = routeTransport as? RelayTransport { await relay.suspend() }
+            let previousStore = store
+            contentRefresh?.cancel()
+            onAudioRelayCancel?()
+            contextDelivery.expire()
+            lifeIllustrations.stopPolling()
+            lifeIllustrations.cancelSynchronization()
+            ancillaryStarted = false
+            previousStore?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
+            let restored: (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?)
+            do {
+                restored = try makeStore(promoted, key: key)
+            } catch {
+                if let desktopClient {
+                    interestReading.configure(client: desktopClient, scope: currentConnection.workspaceID.uuidString)
+                }
+                if let dataClient = speechStatus?.client {
+                    lifeIllustrations.configure(client: dataClient, scope: currentConnection.workspaceID.uuidString)
+                }
+                if active, previousStore?.canContactServer == true {
+                    previousStore?.foreground(); context?.foreground()
+                }
+                throw error
+            }
+            previousStore?.retire()
+            if currentConnection.network == "relay" && promoted.network != "relay" {
+                try? restored.sync.allowSourceDeliveryRetry()
+            }
             try? JSONEncoder().encode(promoted).write(
                 to: directory.appendingPathComponent("connection.json"),
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )
-            contentRefresh?.cancel()
-            onAudioRelayCancel?()
-            ancillaryStarted = false
-            store?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
             let previousRelay = relayTransport
             Task { await previousRelay?.suspend() }
             connection = promoted
@@ -699,7 +817,8 @@ final class PhoneRemoteAgent {
             desktopClient = restored.desktop
             speechStatus = restored.speechStatus
             failure = nil
-            routeCatalog = ConnectionRouteCatalog(primary: promoted.primaryRoute, alternates: promoted.alternateRoutes ?? [])
+            let baseCatalog = routeCatalog ?? ConnectionRouteCatalog(primary: promoted.primaryRoute, alternates: promoted.alternateRoutes ?? [])
+            routeCatalog = baseCatalog.promoting(promoted.primaryRoute)
             connectionManager.activeRouteKind = promoted.primaryRoute.kind
             desktopClientID = UUID()
             applyConnectionMetadata(capabilities.momoConnection)
@@ -815,9 +934,11 @@ final class PhoneRemoteAgent {
 
     private func refreshConnectedContent() {
         contentRefresh?.cancel()
+        let forceResync = requiresForceStreamResync
+        requiresForceStreamResync = false
         contentRefresh = Task { [weak store, weak sync = context, weak reading = interestReading] in
             guard let store, !Task.isCancelled else { return }
-            async let chat: Void = store.retryConnection(ifNeeded: true)
+            async let chat: Void = store.retryConnection(ifNeeded: !forceResync)
             async let memories: Void = sync?.refreshMemories() ?? ()
             async let interest: Void = reading?.refresh(minimumInterval: 60) ?? ()
             await chat; await memories; await interest
@@ -1227,6 +1348,10 @@ final class PhoneRemoteAgent {
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw ConnectionError.credentialUnavailable }
         } else if status != errSecSuccess { throw ConnectionError.credentialUnavailable }
+    }
+
+    private static func deleteKey(id: UUID) {
+        SecItemDelete(query(id) as CFDictionary)
     }
 
     enum ConnectionError: Error, LocalizedError {
