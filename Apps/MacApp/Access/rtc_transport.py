@@ -72,7 +72,7 @@ def permitted_route(method, path):
             if not query or (set(query) == {'day'} and len(query['day']) == 1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}', query['day'][0])):
                 return path, False, False
         return None
-    if not context and parts.path in ('/momo/v1/briefing/todos/confirm', '/momo/v1/briefing/todos/delegate', '/momo/v1/briefing/todos/toggle', '/momo/v1/briefing/todos/add', '/momo/v1/briefing/todos/dismiss', '/momo/v1/briefing/todos/refresh') and not parts.query:
+    if not context and parts.path in ('/momo/v1/briefing/todos/confirm', '/momo/v1/briefing/todos/delegate', '/momo/v1/briefing/todos/toggle', '/momo/v1/briefing/todos/renew', '/momo/v1/briefing/todos/add', '/momo/v1/briefing/todos/dismiss', '/momo/v1/briefing/todos/refresh') and not parts.query:
         if method == 'POST':
             return parts.path, False, False
         return None
