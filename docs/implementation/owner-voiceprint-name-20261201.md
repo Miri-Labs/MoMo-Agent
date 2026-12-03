@@ -1,6 +1,6 @@
 # 本人声纹名称与身份同步
 
-本记录对应 PR #165；实现以 `3e7d6a0a` 的 main 为基线，整合代码提交为 `27011423`。本轮交付源码与测试，不安装真机、不调整应用版本。
+本记录对应 PR #165；12 月 1 日验证以 `3e7d6a0a` 的 main 为基线，整合代码提交为 `27011423`。12 月 3 日已同步最新 main 并重新验证，结果见下方。本轮交付源码与测试，不安装真机、不调整应用版本。
 
 ## 行为
 
@@ -16,7 +16,7 @@
 
 当前 Xcode 26.6 编译 `RecordingStore.boundReceiver()` 时无法将匿名元组数组的 `.first` 推断为具名返回元组。本轮只补齐 `deviceID` / `libraryInstanceID` 标签，返回值与持久化行为不变。
 
-## 验证
+## 12 月 1 日验证
 
 均使用隔离的测试资料；未读取或改写用户声纹、录音或应用容器。
 
@@ -49,4 +49,17 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
   -only-testing:MoMoAgentIntegrationTests/RemoteContextSyncTests CODE_SIGNING_ALLOWED=NO
 ```
 
-测试缓存、临时 Package 和模拟器在本轮收尾时清理；原始历史安装记录保持不变。
+## 12 月 3 日同步与验证
+
+同步 main `b26fd7e5ea0ff8d68a140370fe875402d2c97495`，合并代码提交为 `b774d5a981b8f7ca66f568ed83a6c75c11138e4e`。合并无冲突，保留 main 新增的连接稳定性与传输实现；没有改写 PR 原有提交历史。
+
+在该代码提交上重新执行上述针对性检查：Python 80 项、Archive 32 项、iPhone 集成 25 项通过；1 项真实 Mac 服务与真人音频验收仍按既有条件跳过，共 137 项通过、1 项跳过。架构不变量与 diff 检查通过。完整测试套件及真机验收边界沿用前述说明。
+
+首次 iPhone 构建发现本地旧 `TailscaleKit.xcframework` 缺少 main 新使用的 `resetLane` / `openDirectStream` / `DirectHTTPStream`。使用本机已有 Go 1.27.1 和当前源码运行项目构建脚本后，依赖构建与 iPhone 集成测试均通过；没有变更系统工具链设置或依赖版本。
+
+```sh
+GOTOOLCHAIN=go1.27.1 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  bash Scripts/build-tailscale-kit.sh
+```
+
+收尾已删除本轮 iPhone DerivedData、临时 Archive Package、Tailscale 中间编译目录与静态库，保留最新必需的 `TailscaleKit.xcframework` 和小型验证摘要；没有运行中的模拟器。12 月 1 日遗留的本任务缓存也已清理。未清理共享工具链缓存、模型、实际用户数据或其他工作区。清理后实测磁盘可用空间 59.52 GiB；此数值是当前可用空间，不代表本轮释放量。
