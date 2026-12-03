@@ -192,8 +192,18 @@ def main() -> int:
     check("captureStartTask = Task" in vid_host and "performFastInput(" in vid_host,
           "DesktopVideoHost.swift: must start SCStream asynchronously after offer answer and use in-process fast input")
     desktop_rtc = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentRTC/DesktopRTC.swift")
-    check("momo-desktop-fast-v1" in desktop_rtc and "iceCheckMinInterval" in desktop_rtc,
-          "DesktopRTC.swift: must configure 20ms ICE pacing and fast unordered pointer DataChannel")
+    check("momo-desktop-fast-v1" in desktop_rtc
+          and "iceCheckMinInterval" in desktop_rtc
+          and "maintainResolution" in desktop_rtc
+          and "maintainFramerate.rawValue" not in desktop_rtc
+          and "setBweMinBitrateBps(" in desktop_rtc,
+          "DesktopRTC.swift: must configure 20ms ICE pacing, fast DataChannel, maintainResolution (never maintainFramerate), and explicit BWE floor")
+    desktop_view = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneDesktopView.swift")
+    desktop_canvas = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneDesktopCanvas.swift")
+    check(".ignoresSafeArea(.keyboard" in desktop_view
+          and "keyboardWillChangeFrameNotification" in desktop_canvas
+          and "enum DesktopInputMode" in desktop_canvas,
+          "PhoneDesktopView/Canvas: must ignore keyboard safe area (adjusting scroll inset instead of shrinking screen) and support direct+trackpad interaction")
 
     # 12. Connection robustness overhaul invariants (Direct in-memory FFI, smart auto proxy,
     #     chunked 8 MiB E2EE relay + wake, active multi-route failover, silent-recovery grace UI)
