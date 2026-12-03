@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -248,7 +248,8 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
             return_value="## 状态与节律\n状态平稳。\n\n## 今日焦点与必办\n- **收口白名单**：上午拍板。"
         )
         client = TestClient(TestServer(gateway.create_app()))
-        await client.start_server()
+        with patch.object(SuperAgentGateway, "_morning_briefings", new=AsyncMock()):
+            await client.start_server()
         try:
             resp = await client.post(
                 "/momo/v1/briefing/regenerate",
