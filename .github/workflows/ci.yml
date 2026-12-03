@@ -30,7 +30,7 @@ jobs:
         run: python3 Tests/Support/check-architecture-invariants.py
 
       - name: Install minimal runtime test dependencies
-        run: python3 -m pip install --quiet aiohttp cryptography pillow openai rich
+        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich
 
       - name: Run core AgentRuntime & tooling unit tests
         run: |
@@ -46,5 +46,6 @@ jobs:
             Tests/AgentRuntime/test_relay_access.py \
             Tests/AgentRuntime/test_momo_memory.py \
             Tests/AgentRuntime/test_morning_briefing.py \
+            Tests/AgentRuntime/test_recording_summary.py \
             Tests/AgentRuntime/test_proactive_feedback.py \
             Tests/AgentRuntime/test_conversation_events.py
