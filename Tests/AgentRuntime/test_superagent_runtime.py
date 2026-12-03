@@ -1789,6 +1789,367 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
+    async def test_orchestrator_terminal_turn_error_fails_fast_without_stale_misattribution(self) -> None:
+        from datetime import datetime, timezone
+        import time
+
+        def iso_at(ts: float) -> str:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19836)
+            cfg = json.loads((data / "profile/config.yaml").read_text(encoding="utf-8"))
+            cfg["model"] = {"provider": "custom", "default": "gemini-bad", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"}
+            momo_agent.atomic_private(data / "profile/config.yaml", json.dumps(cfg) + "\n")
+            gateway = SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env=momo_agent.child_environment(data),
+                manage_dsh=False,
+            )
+            gateway.dsh_provider = "google"
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                idle = {"state": "ready", "detail": "Nothing waiting"}
+                base_health = {"runtime": {"state": "ready"}, "assessment": idle, "relay": idle}
+
+                def run_row(run_id: str):
+                    return gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                def trig_row(run_id: str):
+                    return gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=? ORDER BY seq DESC LIMIT 1", (run_id,)).fetchone()
+
+                # 1. Non-retryable 400 INVALID_ARGUMENT fails fast on first projection (no 120s wait, no -r1 retry).
+                turn1 = await (await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "你是什么模型"},
+                )).json()
+                run1 = turn1["run_id"]
+                polled1 = await (await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)).json()
+                self.assertEqual(len(polled1["events"]), 1)
+                t1 = trig_row(run1)
+                self.assertIsNotNone(t1["polled_at"])
+                err1_ts = float(t1["polled_at"]) + 0.5
+                state1 = {
+                    "masterId": "orchestrator-test",
+                    "paused": False,
+                    "health": base_health,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 1,
+                        "seq": 5,
+                        "at": iso_at(err1_ts),
+                        "code": "INVALID_REQUEST",
+                        "message": '400 INVALID_ARGUMENT: {"api_key": "json-secret-xyz"} Invalid value at contents https://generativelanguage.googleapis.com/v1beta?key=AIzaSySecret123456789012345',
+                        "provider": "google",
+                        "triggerIds": [t1["id"]],
+                    },
+                }
+                gateway._apply_dsh_projections(state1, [], [])
+                r1 = run_row(run1)
+                self.assertEqual(r1["status"], "failed")
+                self.assertEqual(r1["execution_generation"], 1)
+                self.assertEqual(r1["trigger_id"], t1["id"])
+                self.assertIn("400 INVALID_ARGUMENT", r1["error"])
+                self.assertNotIn("json-secret-xyz", r1["error"])
+                self.assertNotIn("AIzaSySecret", r1["error"])
+                self.assertNotIn("https://", r1["error"])
+
+                # 2. Stale Turn 1 error must NOT fail a later Run 2 (neither when queued nor after polled).
+                turn2 = await (await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "第二次提问"},
+                )).json()
+                run2 = turn2["run_id"]
+                # Even while queued (unpolled) with a timestamp-only error, it must stay queued.
+                gateway._apply_dsh_projections(state1, [], [])
+                self.assertEqual(run_row(run2)["status"], "queued")
+
+                polled2 = await (await client.get(f"/momo/internal/superagent/triggers?after={polled1['next_cursor']}", headers=bridge)).json()
+                self.assertEqual(len(polled2["events"]), 1)
+                t2 = trig_row(run2)
+                # Ensure polled_at is strictly after Turn 1 error.
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE id=?", (err1_ts + 5.0, t2["id"]))
+                    gateway.bridge.db.execute("UPDATE chat_runs SET created_at=?, updated_at=? WHERE run_id=?", (err1_ts + 4.5, err1_ts + 5.0, run2))
+                gateway._apply_dsh_projections(state1, [], [])
+                self.assertEqual(run_row(run2)["status"], "started")
+
+                # An unrelated trigger error (e.g. transcript turn failed) with newer timestamp also must NOT fail Run 2.
+                unrelated_state = {
+                    **state1,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 2,
+                        "seq": 9,
+                        "at": iso_at(err1_ts + 6.0),
+                        "code": "INVALID_REQUEST",
+                        "status": 400,
+                        "message": "400 bad transcript",
+                        "provider": "google",
+                        "triggerIds": ["momo:transcript:other"],
+                    },
+                }
+                gateway._apply_dsh_projections(unrelated_state, [], [])
+                self.assertEqual(run_row(run2)["status"], "started")
+
+                # Explicit empty triggerIds (e.g. failed worker_report turn) must NOT fall back to timestamp matching.
+                worker_report_err_state = {
+                    **state1,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 2,
+                        "seq": 10,
+                        "at": iso_at(err1_ts + 6.5),
+                        "code": "INVALID_REQUEST",
+                        "status": 400,
+                        "message": "400 worker report turn failed",
+                        "provider": "google",
+                        "triggerIds": [],
+                    },
+                }
+                gateway._apply_dsh_projections(worker_report_err_state, [], [])
+                self.assertEqual(run_row(run2)["status"], "started")
+
+                # 3. 401 AUTH terminal error on Run 2 records provider notice and fails fast without retry.
+                auth_state = {
+                    **state1,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 3,
+                        "seq": 12,
+                        "at": iso_at(err1_ts + 7.0),
+                        "code": "AUTH",
+                        "status": 401,
+                        "message": "401 Unauthorized: invalid api key",
+                        "provider": "google",
+                        "triggerIds": [t2["id"]],
+                    },
+                }
+                gateway._apply_dsh_projections(auth_state, [], [])
+                r2 = run_row(run2)
+                self.assertEqual(r2["status"], "failed")
+                self.assertEqual(r2["execution_generation"], 1)
+                notice = gateway.current_provider_notice()
+                self.assertIsNotNone(notice)
+                self.assertEqual(notice["kind"], "auth")
+                self.assertEqual(r2["error"], notice["short_error"])
+
+                # 4. 404 model-not-found (without triggerIds fallback) respects orch_idle and fails fast.
+                turn3 = await (await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "第三次提问"},
+                )).json()
+                run3 = turn3["run_id"]
+                polled3 = await (await client.get(f"/momo/internal/superagent/triggers?after={polled2['next_cursor']}", headers=bridge)).json()
+                t3 = trig_row(run3)
+                err3_ts = float(t3["polled_at"]) + 0.5
+                busy_state = {
+                    "masterId": "orchestrator-test",
+                    "paused": False,
+                    "health": {**base_health, "assessment": {"state": "ready", "detail": "1 waiting"}},
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 4,
+                        "seq": 16,
+                        "at": iso_at(err3_ts),
+                        "code": "UNKNOWN_MODEL",
+                        "status": 404,
+                        "message": "404 model not found: gemini-bad",
+                        "provider": "google",
+                    },
+                }
+                # While assessment still has waiting work and no triggerIds match, hold off.
+                gateway._apply_dsh_projections(busy_state, [], [])
+                self.assertEqual(run_row(run3)["status"], "started")
+                # Once orch_idle is true, fallback timestamp match fails fast without retry.
+                gateway._apply_dsh_projections({**busy_state, "health": base_health}, [], [])
+                r3 = run_row(run3)
+                self.assertEqual(r3["status"], "failed")
+                self.assertEqual(r3["execution_generation"], 1)
+                self.assertIn("模型不可用或不存在", r3["error"])
+
+                # 5. Transient 503 SERVER terminal error retries once promptly (-r1) and fails fast on 2nd failure.
+                turn4 = await (await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "第四次提问"},
+                )).json()
+                run4 = turn4["run_id"]
+                polled4 = await (await client.get(f"/momo/internal/superagent/triggers?after={polled3['next_cursor']}", headers=bridge)).json()
+                t4 = trig_row(run4)
+                err4_ts = float(t4["polled_at"]) + 0.5
+                transient_state = {
+                    "masterId": "orchestrator-test",
+                    "paused": False,
+                    "health": base_health,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 5,
+                        "seq": 20,
+                        "at": iso_at(err4_ts),
+                        "code": "SERVER",
+                        "status": 503,
+                        "message": "503 Service Unavailable",
+                        "provider": "google",
+                        "triggerIds": [t4["id"]],
+                    },
+                }
+                gateway._apply_dsh_projections(transient_state, [], [])
+                r4_retry = run_row(run4)
+                self.assertEqual(r4_retry["status"], "queued")
+                self.assertEqual(r4_retry["execution_generation"], 2)
+                self.assertEqual(r4_retry["trigger_id"], f"{t4['id']}-r1")
+                # Same Turn 5 error must NOT fail the retried trigger.
+                gateway._apply_dsh_projections(transient_state, [], [])
+                self.assertEqual(run_row(run4)["status"], "queued")
+                polled4_r1 = await (await client.get(f"/momo/internal/superagent/triggers?after={polled4['next_cursor']}", headers=bridge)).json()
+                self.assertEqual(len(polled4_r1["events"]), 1)
+                t4_r1 = trig_row(run4)
+                transient_state_2 = {
+                    **transient_state,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 6,
+                        "seq": 24,
+                        "at": iso_at(float(t4_r1["polled_at"]) + 0.5),
+                        "code": "SERVER",
+                        "status": 503,
+                        "message": "503 Service Unavailable",
+                        "provider": "google",
+                        "triggerIds": [t4_r1["id"]],
+                    },
+                }
+                gateway._apply_dsh_projections(transient_state_2, [], [])
+                r4_final = run_row(run4)
+                self.assertEqual(r4_final["status"], "failed")
+                self.assertEqual(r4_final["execution_generation"], 2)
+                self.assertIn("503", r4_final["error"])
+
+                # 6. Sibling: ignore decision without reply + matching terminal error also fails fast.
+                turn5 = await (await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "第五次提问"},
+                )).json()
+                run5 = turn5["run_id"]
+                await client.get(f"/momo/internal/superagent/triggers?after={polled4_r1['next_cursor']}", headers=bridge)
+                t5 = trig_row(run5)
+                ignore_dec = {"id": "dec-ign-5", "kind": "ignore", "triggerIds": [t5["id"]]}
+                ignore_err_state = {
+                    "masterId": "orchestrator-test",
+                    "paused": False,
+                    "health": base_health,
+                    "orchestratorError": {
+                        "sessionId": "orchestrator-test",
+                        "turn": 7,
+                        "seq": 28,
+                        "at": iso_at(float(t5["polled_at"]) + 0.5),
+                        "code": "INVALID_REQUEST",
+                        "status": 400,
+                        "message": "400 Bad Request",
+                        "provider": "google",
+                        "triggerIds": [t5["id"]],
+                    },
+                }
+                gateway._apply_dsh_projections(ignore_err_state, [], [ignore_dec])
+                self.assertEqual(run_row(run5)["status"], "failed")
+                self.assertIn("400 Bad Request", run_row(run5)["error"])
+
+                # 7. Active SSE stream receives run.failed immediately on terminal orchestrator error.
+                sse_op = str(uuid.uuid4())
+                sse_resp = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**auth, "Accept": "text/event-stream"},
+                    json={"operation_id": sse_op, "content": "流式等待测试"},
+                )
+                self.assertEqual(sse_resp.status, 200)
+                first_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
+                accepted_ev = json.loads(first_frame.split(b"\ndata: ", 1)[1])
+                self.assertEqual(accepted_ev["event"], "run.accepted")
+                run6 = accepted_ev["run_id"]
+                polled6 = await (await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)).json()
+                t6 = trig_row(run6)
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orchestrator-test",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orchestrator-test",
+                            "turn": 8,
+                            "seq": 31,
+                            "at": iso_at(float(t6["polled_at"]) + 0.5),
+                            "code": "INVALID_REQUEST",
+                            "status": 429,
+                            "message": "429 insufficient_quota: You exceeded your current quota",
+                            "provider": "google",
+                            "triggerIds": [t6["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                fail_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
+                fail_ev = json.loads(fail_frame.split(b"\ndata: ", 1)[1])
+                sse_resp.close()
+                self.assertEqual(fail_ev["event"], "run.failed")
+                self.assertEqual(run_row(run6)["status"], "failed")
+                self.assertEqual(run_row(run6)["execution_generation"], 1)  # 429 quota is non-retryable
+                self.assertEqual(gateway.current_provider_notice()["kind"], "quota")
+
+                # 8. Runs that already have a ticket or assistant reply are NOT failed by master orchestratorError,
+                # and active budget retry waits on health.models still work without interference.
+                turn7 = await (await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "已有工单的任务"},
+                )).json()
+                run7 = turn7["run_id"]
+                await client.get(f"/momo/internal/superagent/triggers?after={polled6['next_cursor']}", headers=bridge)
+                t7 = trig_row(run7)
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE chat_runs SET ticket_id=? WHERE run_id=?", ("tkt-live-7", run7))
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orchestrator-test",
+                        "paused": False,
+                        "health": {
+                            **base_health,
+                            "models": {"state": "error", "detail": "worker: custom is over its model budget; retried 2 times"},
+                        },
+                        "orchestratorError": {
+                            "sessionId": "orchestrator-test",
+                            "turn": 9,
+                            "seq": 35,
+                            "at": iso_at(float(t7["polled_at"]) + 0.5),
+                            "code": "INVALID_REQUEST",
+                            "status": 400,
+                            "message": "400 master turn failed",
+                            "provider": "google",
+                            "triggerIds": [t7["id"]],
+                        },
+                    },
+                    [{"id": "tkt-live-7", "state": "open", "action": "running"}],
+                    [],
+                )
+                self.assertEqual(run_row(run7)["status"], "started")
+                self.assertEqual(gateway.current_provider_notice()["kind"], "quota")
+
+                # 9. Non-retryable DSH code takes precedence even when status is 500.
+                self.assertTrue(
+                    gateway._is_non_retryable_orchestrator_error(
+                        {"code": "INVALID_CONFIG", "status": 500, "message": "500 bad config"},
+                        None,
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

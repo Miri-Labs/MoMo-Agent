@@ -67,6 +67,11 @@
       "file": "package.json, pnpm-lock.yaml, src/app/http.ts, src/app/resources.ts, src/client/deployment.tsx, lib/",
       "reason": "Upgrade host DeepSeek Harness runtime from @deepseek-ai/dsh 0.2.1-rc.5 to 0.2.2-rc.5 (with @deepseek-ai/cordis 4.1.0 and @deepseek-ai/schemastery 3.19.0), adapt to webServer.port optional typing, SessionController.events() pagination, ConfigFormSnapshot writable semantics, and rebuild compiled lib/ bundle.",
       "validation": "Vendor/SuperAgent LC_ALL=C pnpm check (tsc + vitest + tsdown) and Tests/AgentRuntime/test_superagent_runtime.py."
+    },
+    {
+      "file": "src/app/retry-health.ts, src/app/sessions.ts, src/app/http.ts, lib/",
+      "reason": "Project the master orchestrator session's latest terminal turn/end error (keyed by sessionId, turn, seq, timestamp, provider, sanitized message, status, and claimed relay triggerIds) onto GET /orchestrator/api/state as orchestratorError so MoMo Gateway fails stuck chat runs fast on non-budget 4xx/config/auth LLM errors instead of waiting for 4-minute idle timeouts.",
+      "validation": "Vendor/SuperAgent LC_ALL=C pnpm check (retry-health.spec.ts, http.spec.ts, runtime.spec.ts, full suite + typecheck + tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py."
     }
   ]
 }

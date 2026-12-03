@@ -47,6 +47,7 @@ from provider_notice import (
     canonical_provider,
     classify_provider_issue,
     clear_provider_notice,
+    provider_display_label,
     read_provider_notice,
     record_provider_issue,
 )
@@ -510,8 +511,10 @@ class SuperAgentGateway:
         self._unsubscribed_legacy_threads: set[str] = set()
         self._dsh_log_offset: int = 0
         self._dsh_seeded_failure_baseline: bool = False
+        self._started_at: float = time.time()
         self._last_dsh_model_health: dict = {}
-        self._seen_dsh_failure_keys: set[str] = set()
+        self._seen_dsh_failure_keys: dict[str, None] = {}
+        self._retried_orch_error_keys: dict[tuple[str, str], None] = {}
         self._source_meta_cache: dict[str, tuple[str | None, float | None]] = {}
         self._active_api_runs: set[str] = set()
         self._interest_reading_task: asyncio.Task | None = None
@@ -1079,11 +1082,11 @@ class SuperAgentGateway:
                 thread_keys = self._thread_keys(detail.get("threads"))
                 target_thread = next((k.removeprefix("momo:") for k in thread_keys if k.startswith("momo:")), None)
                 if target_thread:
-                    self._seen_dsh_failure_keys.add(nudge_key)
+                    self._seen_dsh_failure_keys[nudge_key] = None
                     thread_bucket_key = f"swallowed-thread:{target_thread}:{int(time.time() // 60)}"
                     if thread_bucket_key in self._seen_dsh_failure_keys:
                         continue
-                    self._seen_dsh_failure_keys.add(thread_bucket_key)
+                    self._seen_dsh_failure_keys[thread_bucket_key] = None
                     is_tr = target_thread.startswith("transcript:")
                     rec_id = f"momo:recovery-{tid[:12]}-{int(time.time() * 1000)}"
                     self.bridge.enqueue_trigger(
@@ -1274,7 +1277,234 @@ class SuperAgentGateway:
             if self._record_provider_issue(stripped):
                 break
 
-    def _inspect_dsh_provider_health(self, state: dict, tickets: list[dict], decisions: list[dict]) -> None:
+    _NON_RETRYABLE_ORCHESTRATOR_CODES = frozenset({
+        "AUTH",
+        "ACCOUNT_QUOTA",
+        "ACCOUNT_SIGN_IN_REQUIRED",
+        "ACCOUNT_TOKEN_INVALID",
+        "BUDGET_EXCEEDED",
+        "CLIENT_UPGRADE_REQUIRED",
+        "CONTENT_REFUSED",
+        "CONTEXT_WINDOW_EXCEEDED",
+        "INVALID_ADAPTER",
+        "INVALID_CATALOG",
+        "INVALID_CONFIG",
+        "INVALID_CREDENTIAL",
+        "INVALID_MODEL_CONTEXT",
+        "INVALID_MODEL_INFO",
+        "INVALID_MODEL_MAX_TOKENS",
+        "INVALID_MODEL_REASONING",
+        "INVALID_PREPARED_CALL",
+        "INVALID_REPLAY_STATE",
+        "INVALID_REQUEST",
+        "MISSING_CREDENTIAL",
+        "MODEL_UNSUPPORTED",
+        "NO_ADAPTER",
+        "NO_CREDENTIAL_STORE",
+        "QUOTA",
+        "REQUEST_EXTENSION",
+        "REQUEST_HEADERS",
+        "UNKNOWN_MODEL",
+        "UNSUPPORTED_CONTENT",
+        "UNSUPPORTED_OPTION",
+        "UNSUPPORTED_REASONING_EFFORT",
+    })
+
+    _NON_RETRYABLE_ORCHESTRATOR_MSG_RE = re.compile(
+        r"\b(?:"
+        r"invalid[_\s-]*argument|invalid[_\s-]*request(?:[_\s-]*error)?|"
+        r"model[_\s-]*not[_\s-]*found|not[_\s-]*found[_\s-]*error|"
+        r"does\s+not\s+exist|unknown\s+model|unsupported[_\s-]*(?:model|value|parameter|option)|"
+        r"unknown\s+parameter|permission[_\s-]*denied|unauthenticated|"
+        r"authentication[_\s-]*(?:error|failed)|invalid[_\s-]*api[_\s-]*key|"
+        r"insufficient[_\s-]*quota|quota[_\s-]*exceeded|budget[_\s-]*exceeded|"
+        r"billing[_\s-]*hard[_\s-]*limit|context[_\s-]*(?:length|window)[_\s-]*exceeded"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    _ORCH_HTTP_STATUS_RE = re.compile(
+        r"(?:^\s*\[?|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bError\s+code:\s*|\bAPI\s+error\s*\()([45]\d\d)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _extract_http_status(cls, explicit_status: object, code: str, message: str) -> int | None:
+        if isinstance(explicit_status, int) and not isinstance(explicit_status, bool) and 100 <= explicit_status <= 599:
+            return explicit_status
+        code_match = re.fullmatch(r"HTTP_([1-5]\d\d)", code, re.IGNORECASE)
+        if code_match:
+            return int(code_match.group(1))
+        if message:
+            msg_match = cls._ORCH_HTTP_STATUS_RE.search(message)
+            if msg_match:
+                return int(msg_match.group(1))
+        return None
+
+    @classmethod
+    def _parse_orchestrator_error(cls, state: dict) -> dict | None:
+        if not isinstance(state, dict):
+            return None
+        raw = state.get("orchestratorError")
+        if not isinstance(raw, dict):
+            return None
+        turn = raw.get("turn")
+        seq = raw.get("seq")
+        at = cls._iso_to_epoch(raw.get("at"))
+        if (
+            not isinstance(turn, int) or isinstance(turn, bool) or turn < 0
+            or not isinstance(seq, int) or isinstance(seq, bool) or seq < 0
+            or at is None
+        ):
+            return None
+        session_id = str(raw.get("sessionId") or state.get("masterId") or "").strip()[:128]
+        code = str(raw.get("code") or "UNKNOWN").strip()[:80] or "UNKNOWN"
+        message = str(raw.get("message") or "").strip()[:500]
+        status = cls._extract_http_status(raw.get("status"), code, message)
+        provider = str(raw.get("provider") or "").strip()[:80]
+        raw_triggers = raw.get("triggerIds")
+        has_trigger_scope = isinstance(raw_triggers, list)
+        trigger_ids = tuple(
+            t.strip() for t in raw_triggers if isinstance(t, str) and t.strip()
+        )[:32] if has_trigger_scope else ()
+        raw_for_notice = f"code={code} {message}".strip() if code and code != "UNKNOWN" else message
+        return {
+            "key": f"orch-turn-error:{session_id}:{turn}:{seq}",
+            "session_id": session_id,
+            "turn": turn,
+            "seq": seq,
+            "at": at,
+            "code": code,
+            "status": status,
+            "message": message,
+            "provider": provider,
+            "has_trigger_scope": has_trigger_scope,
+            "trigger_ids": trigger_ids,
+            "raw_for_notice": raw_for_notice,
+        }
+
+    @classmethod
+    def _is_non_retryable_orchestrator_error(cls, orch_error: dict, notice: dict | None = None) -> bool:
+        if notice and notice.get("kind") in ("auth", "quota"):
+            return True
+        code = str(orch_error.get("code") or "").strip().upper()
+        if code in cls._NON_RETRYABLE_ORCHESTRATOR_CODES:
+            return True
+        status = orch_error.get("status")
+        if isinstance(status, int):
+            if 400 <= status < 500 and status not in (408, 429):
+                return True
+            if status in (408, 429) or status >= 500:
+                return False
+        if notice and notice.get("kind") == "rate_limit":
+            return False
+        message = str(orch_error.get("message") or "")
+        return bool(message and cls._NON_RETRYABLE_ORCHESTRATOR_MSG_RE.search(message))
+
+    @staticmethod
+    def _orchestrator_error_matches_run(
+        orch_error: dict | None,
+        row: sqlite3.Row,
+        trig_row: sqlite3.Row | None,
+        *,
+        orch_idle: bool,
+    ) -> bool:
+        if not orch_error or trig_row is None:
+            return False
+        polled_at = float(trig_row["polled_at"]) if trig_row["polled_at"] is not None else None
+        if polled_at is None:
+            return False
+        trig_id = str(row["trigger_id"] or "")
+        trigger_ids = orch_error.get("trigger_ids") or ()
+        err_at = float(orch_error["at"])
+        if orch_error.get("has_trigger_scope"):
+            return bool(trig_id) and trig_id in trigger_ids and err_at >= polled_at - 5.0
+        if not orch_idle:
+            return False
+        created_at = float(row["created_at"] or 0.0)
+        return err_at >= polled_at - 0.005 and err_at >= created_at - 0.005
+
+    @staticmethod
+    def _sanitize_ui_error_detail(raw: str, max_len: int = 160) -> str:
+        text = str(raw or "")
+        if not text:
+            return ""
+        text = re.sub(r"https?://\S+", "", text)
+        text = re.sub(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]", text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"((?:authorization|x-api-key|api[_-]?key|secret|token)[\"']?\s*[:=]\s*[\"']?)[^\s,;}\"']+",
+            r"\1[REDACTED]",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED]", text)
+        text = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[REDACTED]", text)
+        text = re.sub(r"\s+at\s+\S+\s*\([^)]*\)", "", text)
+        text = re.sub(r"\s+", " ", text).strip(" :-,;.")
+        if len(text) > max_len:
+            text = text[: max_len - 1].rstrip() + "…"
+        return text
+
+    def _format_orchestrator_turn_error(self, orch_error: dict, notice: dict | None) -> str:
+        if notice and notice.get("short_error"):
+            return str(notice["short_error"])
+        provider = orch_error.get("provider") or self._active_provider_hint()
+        label = provider_display_label(provider)
+        status = orch_error.get("status")
+        code = str(orch_error.get("code") or "").strip().upper()
+        detail = self._sanitize_ui_error_detail(str(orch_error.get("message") or ""))
+        if not detail and status is not None:
+            detail = f"HTTP {status}"
+        elif not detail and code and code != "UNKNOWN":
+            detail = code
+        suffix = f"（{detail}）" if detail else ""
+        if code == "CONTEXT_WINDOW_EXCEEDED" or re.search(r"context[_\s-]*(?:length|window)", detail, re.IGNORECASE):
+            return f"当前上下文超出模型长度限制，请新开对话或精简内容后重试{suffix}。"
+        if (
+            status == 404
+            or code in ("UNKNOWN_MODEL", "MODEL_UNSUPPORTED", "NO_ADAPTER")
+            or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", detail, re.IGNORECASE)
+        ):
+            return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务{suffix}。"
+        if (
+            (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+            or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
+        ):
+            return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置{suffix}。"
+        return f"{label} 调用失败，请稍后重试或在「设置 → 模型」检查配置{suffix}。"
+
+    def _requeue_chat_run_retry(self, row: sqlite3.Row, trig_row: sqlite3.Row, now: float) -> None:
+        gen = int(row["execution_generation"] or 1)
+        base_trig = str(row["trigger_id"]).split("-r")[0]
+        retry_trig_id = f"{base_trig}-r{gen}"
+        with self.bridge.db:
+            self.bridge.db.execute(
+                """UPDATE chat_runs
+                   SET trigger_id=?, status='queued', execution_generation=?, error=NULL, updated_at=?
+                   WHERE run_id=?""",
+                (retry_trig_id, gen + 1, now, row["run_id"]),
+            )
+        self.bridge.enqueue_trigger(
+            trigger_id=retry_trig_id,
+            kind=trig_row["kind"],
+            thread_id=trig_row["thread_id"],
+            message_id=f"{trig_row['message_id']}-r{gen}",
+            actor_id=trig_row["actor_id"],
+            actor_name=trig_row["actor_name"] or "User",
+            addressed=bool(trig_row["addressed"]),
+            human=bool(trig_row["human"]),
+            observed=bool(trig_row["observed"]),
+            text=trig_row["text"],
+            source_id=trig_row["source_id"],
+            title=trig_row["title"],
+            run_id=row["run_id"],
+        )
+        self._trigger_wakeup.set()
+        log.info("Auto-retrying interrupted chat run %s with %s", row["run_id"], retry_trig_id)
+
+    def _inspect_dsh_provider_health(
+        self, state: dict, tickets: list[dict], decisions: list[dict],
+    ) -> tuple[dict | None, dict | None, bool]:
         self._scan_dsh_log_for_provider_issues()
         health = state.get("health") if isinstance(state, dict) and isinstance(state.get("health"), dict) else {}
         models_h = health.get("models") if isinstance(health.get("models"), dict) else {}
@@ -1283,6 +1513,18 @@ class SuperAgentGateway:
         self._last_dsh_model_health = models_h
 
         first_pass = not self._dsh_seeded_failure_baseline
+        orch_error = self._parse_orchestrator_error(state)
+        orch_notice: dict | None = None
+        orch_checked = False
+        if orch_error and orch_error["key"] not in self._seen_dsh_failure_keys:
+            self._seen_dsh_failure_keys[orch_error["key"]] = None
+            if not first_pass or orch_error["at"] >= self._started_at - 5.0:
+                orch_notice = self._record_provider_issue(
+                    orch_error["raw_for_notice"],
+                    provider=orch_error["provider"],
+                    status_code=orch_error["status"],
+                )
+                orch_checked = True
         for t in tickets:
             if not isinstance(t, dict) or not t.get("id"):
                 continue
@@ -1294,7 +1536,7 @@ class SuperAgentGateway:
                 key = f"ticket:{t['id']}:{t.get('updatedAt') or ended_outcome}"
                 if key in self._seen_dsh_failure_keys:
                     continue
-                self._seen_dsh_failure_keys.add(key)
+                self._seen_dsh_failure_keys[key] = None
                 if not first_pass:
                     failure_text = self._extract_ticket_failure_text(t)
                     if failure_text:
@@ -1306,21 +1548,22 @@ class SuperAgentGateway:
             dec_id = str(dec.get("id") or "")
             if not dec_id or dec_id in self._seen_dsh_failure_keys:
                 continue
-            self._seen_dsh_failure_keys.add(dec_id)
+            self._seen_dsh_failure_keys[dec_id] = None
             if not first_pass:
                 reason_text = self._format_dsh_reason(dec.get("reason")) or json.dumps(dec.get("reason") or "", ensure_ascii=False)
                 if reason_text:
                     self._record_provider_issue(reason_text)
 
-        if len(self._seen_dsh_failure_keys) > 400:
-            self._seen_dsh_failure_keys = set(list(self._seen_dsh_failure_keys)[-200:])
+        while len(self._seen_dsh_failure_keys) > 400:
+            self._seen_dsh_failure_keys.pop(next(iter(self._seen_dsh_failure_keys)))
         self._dsh_seeded_failure_baseline = True
+        return orch_error, orch_notice, orch_checked
 
     def _apply_dsh_projections(self, state: dict, tickets: list[dict], decisions: list[dict]) -> None:
         self._cached_state = state
         self._cached_tickets = tickets
         self._cached_decisions = decisions
-        self._inspect_dsh_provider_health(state, tickets, decisions)
+        orch_error, orch_notice, orch_checked = self._inspect_dsh_provider_health(state, tickets, decisions)
 
         decisions_by_trigger: dict[str, dict] = {}
         for dec in reversed(decisions):
@@ -1336,6 +1579,17 @@ class SuperAgentGateway:
         tickets_by_id = {t["id"]: t for t in tickets if isinstance(t, dict) and t.get("id")}
 
         now = time.time()
+
+        def _ensure_orch_notice(error_info: dict) -> dict | None:
+            nonlocal orch_notice, orch_checked
+            if not orch_checked:
+                orch_notice = self._record_provider_issue(
+                    error_info["raw_for_notice"],
+                    provider=error_info["provider"],
+                    status_code=error_info["status"],
+                )
+                orch_checked = True
+            return orch_notice
         health = state.get("health") if isinstance(state, dict) and isinstance(state.get("health"), dict) else {}
         assess_h = health.get("assessment") if isinstance(health.get("assessment"), dict) else {}
         relay_h = health.get("relay") if isinstance(health.get("relay"), dict) else {}
@@ -1408,10 +1662,21 @@ class SuperAgentGateway:
                 if has_reply:
                     new_status = "completed"
                     wait_reason = None
-                elif orch_idle and now - float(row["updated_at"]) >= 120.0:
-                    new_status = "failed"
-                    wait_reason = None
-                    err = "这条消息的回复未送达，请重试。"
+                else:
+                    trig_row = (
+                        self.bridge.db.execute("SELECT * FROM triggers WHERE id=?", (trig_id,)).fetchone()
+                        if trig_id and orch_error
+                        else None
+                    )
+                    if orch_error and self._orchestrator_error_matches_run(orch_error, row, trig_row, orch_idle=orch_idle):
+                        notice = _ensure_orch_notice(orch_error)
+                        new_status = "failed"
+                        wait_reason = None
+                        err = self._format_orchestrator_turn_error(orch_error, notice)
+                    elif orch_idle and now - float(row["updated_at"]) >= 120.0:
+                        new_status = "failed"
+                        wait_reason = None
+                        err = "这条消息的回复未送达，请重试。"
             elif ticket:
                 ended_info = ticket.get("ended")
                 ended_outcome = (
@@ -1455,41 +1720,38 @@ class SuperAgentGateway:
                 ).fetchone()
                 is_unavailable = bool(dec and dec.get("kind") == "unavailable")
                 polled_at = float(trig_row["polled_at"]) if (trig_row and trig_row["polled_at"] is not None) else None
+                matched_orch_error = (
+                    orch_error
+                    if (
+                        not has_reply
+                        and orch_error
+                        and (row["run_id"], orch_error["key"]) not in self._retried_orch_error_keys
+                        and self._orchestrator_error_matches_run(orch_error, row, trig_row, orch_idle=orch_idle)
+                    )
+                    else None
+                )
                 if has_reply and orch_idle and polled_at is not None and (now - polled_at) >= 10.0:
                     new_status = "completed"
                     wait_reason = None
+                elif matched_orch_error is not None and trig_row is not None:
+                    notice = _ensure_orch_notice(matched_orch_error)
+                    gen = int(row["execution_generation"] or 1)
+                    if not self._is_non_retryable_orchestrator_error(matched_orch_error, notice) and gen < 2:
+                        self._retried_orch_error_keys[(row["run_id"], matched_orch_error["key"])] = None
+                        while len(self._retried_orch_error_keys) > 400:
+                            self._retried_orch_error_keys.pop(next(iter(self._retried_orch_error_keys)))
+                        self._requeue_chat_run_retry(row, trig_row, now)
+                        continue
+                    new_status = "failed"
+                    wait_reason = None
+                    err = self._format_orchestrator_turn_error(matched_orch_error, notice)
                 elif trig_row is not None and polled_at is not None and orch_idle and (
                     (is_unavailable and (now - polled_at) >= 45.0)
                     or ((now - polled_at) >= 120.0 and (now - float(row["updated_at"])) >= 120.0)
                 ):
                     gen = int(row["execution_generation"] or 1)
                     if gen < 2:
-                        base_trig = str(trig_id).split("-r")[0]
-                        retry_trig_id = f"{base_trig}-r{gen}"
-                        with self.bridge.db:
-                            self.bridge.db.execute(
-                                """UPDATE chat_runs
-                                   SET trigger_id=?, status='queued', execution_generation=?, error=NULL, updated_at=?
-                                   WHERE run_id=?""",
-                                (retry_trig_id, gen + 1, now, row["run_id"]),
-                            )
-                        self.bridge.enqueue_trigger(
-                            trigger_id=retry_trig_id,
-                            kind=trig_row["kind"],
-                            thread_id=trig_row["thread_id"],
-                            message_id=f"{trig_row['message_id']}-r{gen}",
-                            actor_id=trig_row["actor_id"],
-                            actor_name=trig_row["actor_name"] or "User",
-                            addressed=bool(trig_row["addressed"]),
-                            human=bool(trig_row["human"]),
-                            observed=bool(trig_row["observed"]),
-                            text=trig_row["text"],
-                            source_id=trig_row["source_id"],
-                            title=trig_row["title"],
-                            run_id=row["run_id"],
-                        )
-                        self._trigger_wakeup.set()
-                        log.info("Auto-retrying interrupted chat run %s with %s", row["run_id"], retry_trig_id)
+                        self._requeue_chat_run_retry(row, trig_row, now)
                         continue
                     new_status = "failed"
                     wait_reason = None

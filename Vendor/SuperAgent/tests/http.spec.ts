@@ -96,3 +96,22 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
 })
+
+it('exposes the master session terminal turn error on GET state and returns null when none exists', async () => {
+  let latestError: Record<string, unknown> | undefined = {
+    sessionId: 'master-1', turn: 2, seq: 11, at: '2026-12-03T10:00:00.000Z',
+    code: 'INVALID_REQUEST', status: 400, message: '400 INVALID_ARGUMENT', triggerIds: ['momo:user-1'],
+  }
+  const call = serve({
+    masterId: 'master-1',
+    configured: () => false,
+    machine: { stateDir: '/tmp/state', promptMaxChars: { get: () => 10_000 }, admissionContextMaxPages: { get: () => 5 }, admissionContextTimeoutMs: { get: () => 5000 } },
+    store: { settings: () => SettingsSchema.parse({}), tickets: { open: () => [] } },
+    executor: { activeCount: () => 0 },
+    health: { runtime: { state: 'ready', detail: 'ok' } },
+    sessions: { turnError: (id: string) => id === 'master-1' ? latestError : undefined },
+  })
+  expect(await call('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', orchestratorError: latestError } })
+  latestError = undefined
+  expect(await call('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', orchestratorError: null } })
+})

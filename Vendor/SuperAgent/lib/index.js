@@ -8666,6 +8666,7 @@ function setupView(runtime) {
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 function stateView(runtime) {
 	const settings = runtime.store.settings();
+	const orchestratorError = runtime.sessions.turnError(runtime.masterId) ?? null;
 	return {
 		setup: setupView(runtime),
 		load: {
@@ -8674,7 +8675,8 @@ function stateView(runtime) {
 		},
 		masterId: runtime.masterId,
 		paused: settings.paused,
-		health: runtime.health
+		health: runtime.health,
+		orchestratorError
 	};
 }
 const views = (runtime) => ({
@@ -9198,8 +9200,68 @@ var AgentDelivery = class {
 };
 //#endregion
 //#region src/app/retry-health.ts
+const PROVIDER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const MAX_TURN_TRIGGERS = 32;
+const MAX_RELAY_PARSE_CHARS = 65536;
+const MAX_ERROR_MESSAGE_CHARS = 500;
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 const ordinal = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const safeProvider = (value) => typeof value === "string" && PROVIDER_NAME.test(value) ? value : void 0;
+function safeCode(value) {
+	if (typeof value !== "string") return "UNKNOWN";
+	return value.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim().slice(0, 80) || "UNKNOWN";
+}
+function httpStatus(value, code) {
+	if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) return value;
+	const fromCode = /^HTTP_([1-5]\d\d)$/.exec(code);
+	return fromCode ? Number(fromCode[1]) : void 0;
+}
+function sanitizeErrorMessage(value) {
+	if (typeof value !== "string") return "";
+	return value.slice(0, 4096).replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]").replace(/([?&](?:api[_-]?key|key|token|access_token)=)[^&\s"'<>]+/gi, "$1[REDACTED]").replace(/((?:authorization|x-api-key|api[_-]?key|secret|token)["']?\s*[:=]\s*["']?)[^\s,;}"']+/gi, "$1[REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_MESSAGE_CHARS);
+}
+function extractTurnError(raw) {
+	if (typeof raw === "string") return {
+		code: "UNKNOWN",
+		message: sanitizeErrorMessage(raw)
+	};
+	const failure = record(raw);
+	if (!failure) return {
+		code: "UNKNOWN",
+		message: ""
+	};
+	const code = safeCode(failure.code ?? failure.type);
+	const status = httpStatus(failure.status, code);
+	return {
+		code,
+		message: sanitizeErrorMessage(failure.message),
+		...status !== void 0 ? { status } : {}
+	};
+}
+function pushTriggerId(target, value) {
+	if (typeof value !== "string") return;
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 256 || target.includes(trimmed)) return;
+	target.push(trimmed);
+	if (target.length > MAX_TURN_TRIGGERS) target.splice(0, target.length - MAX_TURN_TRIGGERS);
+}
+/** Collect trigger IDs from trusted `dsh-superagent` relay messages claimed in the current open turn. */
+function extractRelayTriggerIds(data, target) {
+	const source = record(data.source);
+	if (source?.kind !== "dsh-superagent" || source.form !== "relay") return;
+	if (!Array.isArray(data.content)) return;
+	for (const item of data.content) {
+		const block = record(item);
+		if (block?.type !== "text" || typeof block.text !== "string") continue;
+		if (block.text.length === 0 || block.text.length > MAX_RELAY_PARSE_CHARS || block.text[0] !== "{") continue;
+		try {
+			const parsed = record(JSON.parse(block.text));
+			if (!parsed || parsed.kind !== "candidate" && parsed.kind !== "follow_up") continue;
+			pushTriggerId(target, parsed.trigger_id);
+			if (Array.isArray(parsed.batch)) for (const entry of parsed.batch) pushTriggerId(target, record(entry)?.trigger_id);
+		} catch {}
+	}
+}
 /** Identify model budget exhaustion from structured failure metadata without inspecting assistant message content. */
 function budgetFailure(value) {
 	const failure = record(value);
@@ -9220,8 +9282,8 @@ function budgetFailure(value) {
 	return /\bBudget has been exceeded(?:!|[.:]|$)/i.test(message);
 }
 /**
-* Tracks which managed sessions are currently blocked on model budget retries by observing session lifecycle and retry events.
-* `Sessions` feeds session events into it and mirrors the aggregated retry state into the `models` health entry, while `resources` and views attach per-session retry status to ticket cards.
+* Tracks which managed sessions are currently blocked on model budget retries and records the latest terminal `turn/end` error per session.
+* `Sessions` feeds session events into it and mirrors the aggregated retry state into the `models` health entry, while `http` exposes the master session's terminal turn error on `/orchestrator/api/state` and `resources` attaches per-session retry status to ticket cards.
 */
 var RetryHealth = class {
 	sessions = /* @__PURE__ */ new Map();
@@ -9230,7 +9292,7 @@ var RetryHealth = class {
 		this.sessions.delete(sessionId);
 		for (const event of events) this.observe(sessionId, event);
 	}
-	/** Clear active retry status while preserving the sequence watermark against out-of-order events. */
+	/** Clear active retry status while preserving the sequence watermark and any terminal turn error. */
 	clear(sessionId) {
 		const state = this.sessions.get(sessionId);
 		if (state) {
@@ -9238,9 +9300,26 @@ var RetryHealth = class {
 			state.settled = true;
 		}
 	}
+	/** Clear any recorded terminal turn error (such as when a session is disposed) while preserving the sequence watermark. */
+	clearTurnError(sessionId) {
+		const state = this.sessions.get(sessionId);
+		if (state) {
+			state.turnError = void 0;
+			state.turnClaimedMessage = false;
+			state.turnTriggers = [];
+		}
+	}
 	get(sessionId) {
 		const status = this.sessions.get(sessionId)?.active?.status;
 		return status ? { ...status } : void 0;
+	}
+	/** Returns a detached copy of `sessionId`'s latest terminal turn error when its last closed turn ended with an error. */
+	turnError(sessionId) {
+		const error = this.sessions.get(sessionId)?.turnError;
+		return error ? {
+			...error,
+			...error.triggerIds !== void 0 ? { triggerIds: [...error.triggerIds] } : {}
+		} : void 0;
 	}
 	list() {
 		return [...this.sessions.values()].flatMap((state) => state.active ? [{ ...state.active.status }] : []);
@@ -9254,7 +9333,9 @@ var RetryHealth = class {
 				turn: -1,
 				step: -1,
 				ended: false,
-				settled: false
+				settled: false,
+				turnClaimedMessage: false,
+				turnTriggers: []
 			};
 			this.sessions.set(sessionId, state);
 		}
@@ -9262,18 +9343,58 @@ var RetryHealth = class {
 		state.seq = event.seq;
 		const data = record(event.data);
 		if (!data) return;
+		if (event.type === "request/context" || event.type === "model/selection") {
+			state.provider = safeProvider(data.provider) ?? state.provider;
+			return;
+		}
+		if (event.type === "request/header") {
+			const cfg = record(record(data.header)?.config);
+			state.provider = safeProvider(cfg?.provider) ?? state.provider;
+			return;
+		}
+		if (event.type === "user/message") {
+			if (state.turn >= 0 && !state.ended) {
+				state.turnClaimedMessage = true;
+				extractRelayTriggerIds(data, state.turnTriggers);
+			}
+			return;
+		}
 		if (event.type === "turn/start" || event.type === "turn/end") {
 			if (!ordinal(data.turn) || data.turn < state.turn) return;
+			if (data.turn === state.turn && (event.type === "turn/start" || state.ended)) return;
 			if (data.turn > state.turn) Object.assign(state, {
 				turn: data.turn,
 				step: -1,
 				ended: false,
 				settled: false,
-				active: void 0
+				active: void 0,
+				turnClaimedMessage: false,
+				turnTriggers: []
 			});
 			if (event.type === "turn/end") {
 				state.active = void 0;
 				state.ended = true;
+				const reason = record(data.reason);
+				if (reason?.kind === "error") {
+					const parsed = extractTurnError(reason.error);
+					const priorTriggers = state.turnError?.triggerIds;
+					let triggerIds;
+					if (state.turnClaimedMessage || priorTriggers !== void 0) {
+						triggerIds = priorTriggers ? [...priorTriggers] : [];
+						for (const id of state.turnTriggers) pushTriggerId(triggerIds, id);
+					}
+					state.turnError = {
+						sessionId,
+						turn: data.turn,
+						seq: event.seq,
+						at: new Date(event.time).toISOString(),
+						...parsed,
+						...state.provider ? { provider: state.provider } : {},
+						...triggerIds !== void 0 ? { triggerIds } : {}
+					};
+				} else state.turnError = void 0;
+				state.turnClaimedMessage = false;
+				state.turnTriggers = [];
 			}
 			return;
 		}
@@ -9287,9 +9408,13 @@ var RetryHealth = class {
 		if (data.turn < state.turn || data.turn === state.turn && (state.ended || data.step < state.step)) return;
 		if (event.type === "assistant/message") {
 			const source = record(record(data.message)?.source);
-			if (state.active && data.turn === state.turn && data.step === state.step && data.interrupted !== true && source?.kind === "model" && source.provider === state.active.provider) {
-				state.active = void 0;
-				state.settled = true;
+			if (data.interrupted !== true && source?.kind === "model") {
+				state.provider = safeProvider(source.provider) ?? state.provider;
+				state.turnError = void 0;
+				if (state.active && data.turn === state.turn && data.step === state.step && source.provider === state.active.provider) {
+					state.active = void 0;
+					state.settled = true;
+				}
 			}
 			return;
 		}
@@ -9302,6 +9427,7 @@ var RetryHealth = class {
 		});
 		if (event.type === "step/start" || state.settled) return;
 		if (typeof data.retryId !== "string" || !data.retryId || typeof data.provider !== "string" || typeof data.retry !== "number" || !Number.isInteger(data.retry) || data.retry < 1) return;
+		state.provider = safeProvider(data.provider) ?? state.provider;
 		if (!budgetFailure(data.failure)) {
 			state.active = void 0;
 			return;
@@ -9315,7 +9441,7 @@ var RetryHealth = class {
 			provider: data.provider,
 			status: {
 				sessionId,
-				provider: /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(data.provider) ? data.provider : "unknown",
+				provider: safeProvider(data.provider) ?? "unknown",
 				attempts,
 				since: previous?.since ?? at,
 				lastAt: at
@@ -9463,6 +9589,7 @@ var Sessions = class {
 		ctx.on("agent/disposed", ({ agent }) => {
 			this.release(agent);
 			this.retryHealth.clear(agent.id);
+			this.retryHealth.clearTurnError(agent.id);
 			this.updateModelHealth();
 		});
 		ctx.on("session/event", (session, event) => {
@@ -9643,6 +9770,10 @@ var Sessions = class {
 	modelRetry(sessionId) {
 		const retry = sessionId ? this.retryHealth.get(sessionId) : void 0;
 		return retry ? { model_retry: retry } : {};
+	}
+	/** Returns `sessionId`'s latest terminal `turn/end` error when its last closed turn ended with an error, or `undefined` otherwise. */
+	turnError(sessionId) {
+		return sessionId ? this.retryHealth.turnError(sessionId) : void 0;
 	}
 	updateModelHealth() {
 		const retries = this.retryHealth.list();
