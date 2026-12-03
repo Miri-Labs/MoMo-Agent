@@ -24,13 +24,13 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Run static architecture invariants
         run: python3 Tests/Support/check-architecture-invariants.py
 
       - name: Install minimal runtime test dependencies
-        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich pyyaml
+        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich pyyaml ruamel.yaml
 
       - name: Run core AgentRuntime & tooling unit tests
         run: python3 -B Tests/Support/run-agent-runtime-tests.py
