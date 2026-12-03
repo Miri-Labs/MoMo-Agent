@@ -875,6 +875,20 @@ class ContextStore:
                        updated=MAX(updated+0.000001, ?) WHERE id=?""",
                     (new_version, new_revision, new_hash, new_text, canonical(payload), now, source_id),
                 )
+                # Keep unadmitted pending ingestion jobs aligned with the bumped revision so
+                # daily_review.enqueue() never stalls on a stale-revision Conflict and speaker
+                # relabels surface for retrospective Dream attribution correction.
+                self.db.execute(
+                    "UPDATE jobs SET state='superseded' WHERE source_id=? AND state NOT IN ('done','superseded','running') AND first_attempt IS NULL",
+                    (source_id,),
+                )
+                excluded = self.db.execute("SELECT 1 FROM memory_exclusions WHERE source_id=?", (source_id,)).fetchone()
+                if new_text.strip() and not excluded:
+                    job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, source_id + ":" + new_revision))
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO jobs(id,source_id,source_revision,state) VALUES(?,?,?,'pending')",
+                        (job_id, source_id, new_revision),
+                    )
                 updated_count += 1
             if updated_count:
                 self.advance()

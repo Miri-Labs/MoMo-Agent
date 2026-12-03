@@ -303,6 +303,82 @@ class MemoryReviewTests(unittest.TestCase):
         self.assertEqual(3, self.store.db.execute("SELECT count(*) FROM jobs WHERE state='pending'").fetchone()[0])
         self.assertEqual(2, self.store.db.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0])
 
+    def test_refresh_mac_source_speakers_supersedes_old_job_and_enqueues_current_revision(self):
+        import daily_review
+        span_id = str(uuid.uuid4())
+        text = "Mac speaker relabel test transcript"
+        src = self.store.sync_source(dict(
+            library_id=str(uuid.uuid4()),
+            session_id=str(uuid.uuid4()),
+            device_id=str(uuid.uuid4()),
+            generation=1,
+            version=1,
+            deleted=False,
+            recorded_at=100,
+            transcribed_on_mac=True,
+            spans=[dict(id=span_id, text=text, recorded_at=100, speaker="说话人 A")],
+            text_sha256=digest(text),
+        ))
+        old_rev = src["source_revision"]
+        # Apply a speaker override and materialize via refresh_mac_source_speakers (which bumps version/revision).
+        with self.store.write():
+            self.store.db.execute(
+                """INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
+                   VALUES(?,?,?,?,?,?)""",
+                (src["source_id"], span_id, "Alice", 0, "user bind", 200.0),
+            )
+        bumped = self.store.refresh_mac_source_speakers([src["source_id"]])
+        self.assertEqual(1, bumped)
+        current_rev = self.store.source(src["source_id"])["revision"]
+        self.assertNotEqual(old_rev, current_rev)
+        old_job = self.store.db.execute(
+            "SELECT state FROM jobs WHERE source_id=? AND source_revision=?", (src["source_id"], old_rev)
+        ).fetchone()
+        new_job = self.store.db.execute(
+            "SELECT state FROM jobs WHERE source_id=? AND source_revision=?", (src["source_id"], current_rev)
+        ).fetchone()
+        self.assertEqual("superseded", old_job["state"])
+        self.assertEqual("pending", new_job["state"])
+        # daily_review.enqueue must succeed without raising Conflict.
+        job, created = daily_review.enqueue(self.store, self.data, 300)
+        self.assertTrue(created)
+        self.assertIsNotNone(job)
+        page = self.store.db.execute(
+            "SELECT evidence FROM daily_review_pages WHERE review_id=?", (job["id"],)
+        ).fetchone()
+        self.assertEqual(current_rev, json.loads(page["evidence"])["source_revision"])
+
+    def test_daily_review_enqueue_heals_stale_and_deleted_pending_jobs_without_conflict(self):
+        import daily_review
+        live = self.source("updated source content")
+        deleted_src = self.source("deleted source content")
+        # Simulate pre-fix database drift: sources.revision bumped or deleted while unadmitted pending jobs remain stale.
+        stale_rev = live["source_revision"]
+        bumped_rev = "0:9:" + digest("updated source content") + ":0"
+        with self.store.write():
+            self.store.db.execute("UPDATE sources SET version=9, revision=? WHERE id=?", (bumped_rev, live["source_id"]))
+            self.store.db.execute("UPDATE sources SET deleted=1 WHERE id=?", (deleted_src["source_id"],))
+        job, created = daily_review.enqueue(self.store, self.data, 300)
+        self.assertTrue(created)
+        self.assertIsNotNone(job)
+        stale_row = self.store.db.execute(
+            "SELECT state FROM jobs WHERE source_id=? AND source_revision=?", (live["source_id"], stale_rev)
+        ).fetchone()
+        del_row = self.store.db.execute(
+            "SELECT state FROM jobs WHERE source_id=?", (deleted_src["source_id"],)
+        ).fetchone()
+        healed_row = self.store.db.execute(
+            "SELECT state FROM jobs WHERE source_id=? AND source_revision=?", (live["source_id"], bumped_rev)
+        ).fetchone()
+        self.assertEqual("superseded", stale_row["state"])
+        self.assertEqual("superseded", del_row["state"])
+        self.assertEqual("pending", healed_row["state"])
+        pages = self.store.db.execute(
+            "SELECT evidence FROM daily_review_pages WHERE review_id=?", (job["id"],)
+        ).fetchall()
+        self.assertEqual(1, len(pages))
+        self.assertEqual(bumped_rev, json.loads(pages[0]["evidence"])["source_revision"])
+
     def test_skip_receipt_count_belongs_to_one_batch_and_all_stale_tail_still_runs_final(self):
         import daily_review
         recordings = [self.source(f"recording {i}") for i in range(7)]
