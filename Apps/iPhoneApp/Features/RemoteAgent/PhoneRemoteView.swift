@@ -145,6 +145,11 @@ struct PhoneRemoteView: View {
     }
 }
 
+@MainActor @Observable
+private final class ConversationViewportState {
+    var frame: CGRect = .zero
+}
+
 private struct RemoteConversationView: View {
     let store: RemoteTaskStore
     let agent: PhoneRemoteAgent
@@ -164,54 +169,55 @@ private struct RemoteConversationView: View {
     @Environment(\.openURL) private var parentOpenURL
     @State private var composeRevision = 0
     @State private var sendFailure: String?
-    @State private var viewport = CGRect.zero
+    @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
 
-    private var briefingDocument: DreamBriefingDocument? {
-        guard let sync = agent.context else { return nil }
-        return DreamBriefingDocument.resolve(from: sync.memories)
-    }
-
     var body: some View {
-        let snapshot = ChatRenderSnapshot(store: store, readingPosition: agent.readingPosition,
-            notificationTarget: agent.notifications.focusedTarget)
-        let isEmpty = store.isEmpty || snapshot.messages.isEmpty
-        let draftEmpty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.draftAttachments.isEmpty
+        let isEmpty = store.isEmpty
         VStack(spacing: 0) {
             if isEmpty {
                 identityHeader(isEmpty: true)
             } else {
                 PhoneHeaderViewport { inset in
-                    transcript(snapshot, headerInset: inset)
+                    PhoneTranscriptHost(
+                        store: store,
+                        agent: agent,
+                        composeRevision: composeRevision,
+                        chatIsVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
+                        chatIsSelected: chatIsSelected,
+                        headerInset: inset,
+                        openLibrary: openLibrary,
+                        onPreviewAttachment: { previewAttachment = $0 },
+                        onSentQuickReply: {
+                            composeRevision += 1
+                            sendFailure = nil
+                        },
+                        onError: { sendFailure = $0 }
+                    )
                 }
                 .phoneScrollHeader { identityHeader(isEmpty: false) }
             }
-            if draftEmpty, !store.hasActiveTask, let doc = briefingDocument,
-               !doc.cards.filter({ !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }).isEmpty {
-                DreamHomeCardsSection(
-                    document: doc,
-                    dismissedIDs: $dismissedBriefingCardIDs,
-                    compact: !isEmpty,
-                    onSelectCard: { card in
-                        do {
-                            try store.enqueueIndependentMessage(card.prompt)
-                            sendFailure = nil
-                            composeRevision += 1
-                            Task { await store.refresh(userInitiated: true) }
-                        } catch {
-                            sendFailure = error.localizedDescription
-                        }
-                    },
-                    onOpenBriefing: openToday,
-                    onOpenNotebook: { openNotebook(nil) }
-                )
-                .padding(.top, isEmpty ? 0 : 8)
-                .padding(.bottom, 8)
-            }
-            RemoteTaskControlsView(store: store, viewport: viewport, onControlVisibility: agent.notifications.controlVisible,
-                                   openDesktop: openDesktop)
+            PhoneHomeSuggestionsHost(
+                store: store,
+                agent: agent,
+                compact: !isEmpty,
+                dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
+                onSent: {
+                    sendFailure = nil
+                    composeRevision += 1
+                },
+                onOpenToday: openToday,
+                onOpenNotebook: { openNotebook(nil) },
+                onError: { sendFailure = $0 }
+            )
+            PhoneTaskControlsHost(
+                store: store,
+                viewportState: viewportState,
+                onControlVisibility: agent.notifications.controlVisible,
+                openDesktop: openDesktop
+            )
             RemoteTaskRecoveryView(
                 store: store,
                 connectionStatus: .init(
@@ -240,7 +246,7 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewportState.frame = $0 }
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
         .scrollDismissesKeyboard(.interactively)
         .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
@@ -274,41 +280,23 @@ private struct RemoteConversationView: View {
             return .handled
         })
         .safeAreaInset(edge: .bottom) {
-            ClientComposer(text: Binding(get: { store.draft }, set: { store.setDraft($0) }),
-                           store: store,
-                           prompt: "发消息给 MoMo",
-                           focusRequestToken: composerFocusToken,
-                           onCompose: { composeRevision += 1 },
-                           onPreviewAttachment: { previewAttachment = $0 },
-                           onError: { sendFailure = $0 }, dictate: dictate, stopPlayback: stopPlayback,
-                           voiceInputEnabled: chatIsVisible && previewAttachment == nil) {
-                do { try store.enqueue(); sendFailure = nil; Task { await store.refresh(userInitiated: true) } }
-                catch { sendFailure = error.localizedDescription }
-            }.padding(.horizontal, 16).padding(.vertical, 8)
-        }
-    }
-
-    private func transcript(_ snapshot: ChatRenderSnapshot, headerInset: CGFloat) -> some View {
-        ChatRendererView(snapshot: snapshot,
-            scrollToBottomRequest: composeRevision, isChatVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
-            isChatSelected: chatIsSelected, headerInset: headerInset,
-            onReadingPosition: agent.rememberReadingPosition,
-            onAttachment: { id in previewAttachment = store.attachment(id: id) },
-            onRetryMessage: { id in
-                do {
-                    if try store.reselectRecording(id: id) {
-                        sendFailure = nil
-                        openLibrary()
-                    } else { Task { await store.checkAgain(id: id) } }
-                } catch { sendFailure = error.localizedDescription }
-            },
-            onQuickReply: { text in
-                do {
-                    try store.enqueueIndependentMessage(text)
-                    composeRevision += 1
+            PhoneComposerHost(
+                store: store,
+                focusRequestToken: composerFocusToken,
+                voiceInputEnabled: chatIsVisible && previewAttachment == nil,
+                dictate: dictate,
+                stopPlayback: stopPlayback,
+                onCompose: { composeRevision += 1 },
+                onSent: {
                     sendFailure = nil
-                } catch { sendFailure = error.localizedDescription }
-            })
+                    composeRevision += 1
+                },
+                onPreviewAttachment: { previewAttachment = $0 },
+                onError: { sendFailure = $0 }
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
     }
 
     private func identityHeader(isEmpty: Bool) -> some View {
@@ -321,6 +309,160 @@ private struct RemoteConversationView: View {
         .frame(maxWidth: .infinity)
         .frame(maxHeight: isEmpty ? .infinity : nil)
         .padding(.bottom, isEmpty ? 0 : 8)
+    }
+}
+
+private struct PhoneTranscriptHost: View {
+    let store: RemoteTaskStore
+    let agent: PhoneRemoteAgent
+    let composeRevision: Int
+    let chatIsVisible: Bool
+    let chatIsSelected: Bool
+    let headerInset: CGFloat
+    let openLibrary: () -> Void
+    let onPreviewAttachment: (AgentAttachment?) -> Void
+    let onSentQuickReply: () -> Void
+    let onError: (String?) -> Void
+
+    var body: some View {
+        let snapshot = ChatRenderSnapshot(
+            store: store,
+            readingPosition: agent.readingPosition,
+            notificationTarget: agent.notifications.focusedTarget
+        )
+        ChatRendererView(
+            snapshot: snapshot,
+            scrollToBottomRequest: composeRevision,
+            isChatVisible: chatIsVisible,
+            isChatSelected: chatIsSelected,
+            headerInset: headerInset,
+            onReadingPosition: agent.rememberReadingPosition,
+            onAttachment: { id in onPreviewAttachment(store.attachment(id: id)) },
+            onRetryMessage: { id in
+                do {
+                    if try store.reselectRecording(id: id) {
+                        onError(nil)
+                        openLibrary()
+                    } else {
+                        Task { await store.checkAgain(id: id) }
+                    }
+                } catch {
+                    onError(error.localizedDescription)
+                }
+            },
+            onQuickReply: { text in
+                do {
+                    try store.enqueueIndependentMessage(text)
+                    onSentQuickReply()
+                } catch {
+                    onError(error.localizedDescription)
+                }
+            }
+        )
+    }
+}
+
+private struct PhoneHomeSuggestionsHost: View {
+    let store: RemoteTaskStore
+    let agent: PhoneRemoteAgent
+    let compact: Bool
+    @Binding var dismissedBriefingCardIDs: Set<String>
+    let onSent: () -> Void
+    let onOpenToday: () -> Void
+    let onOpenNotebook: () -> Void
+    let onError: (String) -> Void
+
+    private var briefingDocument: DreamBriefingDocument? {
+        guard let sync = agent.context else { return nil }
+        return DreamBriefingDocument.resolve(from: sync.memories)
+    }
+
+    var body: some View {
+        if !store.hasDraftContent,
+           !store.hasActiveTask,
+           let doc = briefingDocument,
+           !doc.cards.filter({ !$0.isDismissed(in: dismissedBriefingCardIDs, headline: doc.headline) }).isEmpty {
+            DreamHomeCardsSection(
+                document: doc,
+                dismissedIDs: $dismissedBriefingCardIDs,
+                compact: compact,
+                onSelectCard: { card in
+                    do {
+                        try store.enqueueIndependentMessage(card.prompt)
+                        onSent()
+                        Task { await store.refresh(userInitiated: true) }
+                    } catch {
+                        onError(error.localizedDescription)
+                    }
+                },
+                onOpenBriefing: onOpenToday,
+                onOpenNotebook: onOpenNotebook
+            )
+            .padding(.top, compact ? 8 : 0)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
+private struct PhoneTaskControlsHost: View {
+    let store: RemoteTaskStore
+    let viewportState: ConversationViewportState
+    let onControlVisibility: (AgentRun, AgentControl, Bool) -> Void
+    let openDesktop: () -> Void
+
+    private var hasPendingControls: Bool {
+        store.sharedRuns.contains {
+            !$0.isTerminal && ($0.pendingControls?.isEmpty == false ||
+                ["computer", "computer_human"].contains($0.waitReason ?? ""))
+        } || store.backgroundWork.contains(where: \.isPending)
+          || store.tasks.contains { $0.deliveryFailed && $0.needsReview && $0.targetRunID != nil }
+          || !store.rejectedSharedSupplements.isEmpty
+    }
+
+    var body: some View {
+        if hasPendingControls {
+            RemoteTaskControlsView(
+                store: store,
+                viewport: viewportState.frame,
+                onControlVisibility: onControlVisibility,
+                openDesktop: openDesktop
+            )
+        }
+    }
+}
+
+private struct PhoneComposerHost: View {
+    let store: RemoteTaskStore
+    var focusRequestToken: UInt64 = 0
+    let voiceInputEnabled: Bool
+    let dictate: (@Sendable ([Float]) async throws -> String)?
+    let stopPlayback: () async -> Void
+    let onCompose: () -> Void
+    let onSent: () -> Void
+    let onPreviewAttachment: (AgentAttachment) -> Void
+    let onError: (String) -> Void
+
+    var body: some View {
+        ClientComposer(
+            text: Binding(get: { store.draft }, set: { store.setDraft($0) }),
+            store: store,
+            prompt: "发消息给 MoMo",
+            focusRequestToken: focusRequestToken,
+            onCompose: onCompose,
+            onPreviewAttachment: onPreviewAttachment,
+            onError: onError,
+            dictate: dictate,
+            stopPlayback: stopPlayback,
+            voiceInputEnabled: voiceInputEnabled
+        ) {
+            do {
+                try store.enqueue()
+                onSent()
+                Task { await store.refresh(userInitiated: true) }
+            } catch {
+                onError(error.localizedDescription)
+            }
+        }
     }
 }
 

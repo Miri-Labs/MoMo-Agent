@@ -58,6 +58,7 @@ struct ClientComposer: View {
     @FocusState private var focused: Bool
     @State private var showingFiles = false
     @State private var importingAttachments = false
+    @State private var focusComposeTask: Task<Void, Never>?
     #if os(macOS)
     @State private var attachHovered = false
     @State private var sendHovered = false
@@ -100,8 +101,9 @@ struct ClientComposer: View {
         #endif
     }
     private var canSend: Bool {
-        (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
-            && !importingAttachments && !voiceIsActive
+        let hasContent = store?.hasDraftContent
+            ?? (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        return hasContent && !importingAttachments && !voiceIsActive
     }
     var body: some View {
         composerBody
@@ -110,6 +112,22 @@ struct ClientComposer: View {
                     focused = true
                 }
             }
+            .onChange(of: focused) { wasFocused, nowFocused in
+                focusComposeTask?.cancel()
+                focusComposeTask = nil
+                guard !wasFocused, nowFocused else { return }
+                #if os(macOS)
+                onCompose()
+                #else
+                // Let UIKit finish becomeFirstResponder() and start keyboard presentation before WKWebView scrolls.
+                focusComposeTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled, focused else { return }
+                    onCompose()
+                }
+                #endif
+            }
+            .onDisappear { focusComposeTask?.cancel(); focusComposeTask = nil }
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
@@ -270,7 +288,13 @@ struct ClientComposer: View {
             } else {
                 HStack(alignment: .bottom, spacing: 6) {
                     if store != nil { attachmentButton }
-                    inputField.padding(.leading, store == nil ? 16 : 2).padding(.vertical, 12)
+                    ComposerTextFieldSlot(
+                        prompt: prompt,
+                        text: $text,
+                        inputID: inputID,
+                        leadingPadding: store == nil ? 16 : 4,
+                        focused: $focused
+                    )
                     voiceButton
                     sendControl
                 }
@@ -400,8 +424,6 @@ struct ClientComposer: View {
             .phoneText(.body)
             .lineLimit(1...5).textFieldStyle(.plain).accessibilityIdentifier(inputID)
             .focused($focused)
-            .onChange(of: focused) { if focused { onCompose() } }
-            .onChange(of: text) { if focused { onCompose() } }
     }
     @ViewBuilder private var sendControl: some View {
         #if os(macOS)
@@ -443,6 +465,39 @@ struct ClientComposer: View {
         #endif
     }
 }
+
+#if !os(macOS)
+/// Isolates per-keystroke `text` binding reads from the outer `ClientComposer` (avoiding re-diffing
+/// `.photosPicker`/`.fileImporter`/`Menu` on every character) and ensures the entire 44pt+ pill
+/// padding region focuses the text field reliably on tap.
+private struct ComposerTextFieldSlot: View {
+    let prompt: LocalizedStringKey
+    @Binding var text: String
+    let inputID: String
+    let leadingPadding: CGFloat
+    var focused: FocusState<Bool>.Binding
+
+    var body: some View {
+        TextField(prompt, text: $text, axis: .vertical)
+            .phoneText(.body)
+            .lineLimit(1...5)
+            .textFieldStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier(inputID)
+            .focused(focused)
+            .padding(.leading, leadingPadding)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !focused.wrappedValue { focused.wrappedValue = true }
+                    }
+            }
+    }
+}
+#endif
 
 @MainActor @Observable
 final class MoMoHandwritingFont {

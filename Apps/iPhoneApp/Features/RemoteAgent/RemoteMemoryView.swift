@@ -662,12 +662,23 @@ private struct RemoteMemoryDetail: View {
                     TextField("告诉 MoMo 怎么改（如：这段是 shengli 说的）…", text: $instructionDraft, axis: .vertical)
                         .lineLimit(1...3)
                         .font(.system(size: 14.5))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .focused($instructionFieldFocused)
                         .disabled(submittingInstruction)
                         .onSubmit {
                             submitInstruction()
                         }
                         .accessibilityIdentifier("remote.memoryInstructInput")
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .background {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if !instructionFieldFocused && !submittingInstruction {
+                                        instructionFieldFocused = true
+                                    }
+                                }
+                        }
 
                     if submittingInstruction {
                         ProgressView()
