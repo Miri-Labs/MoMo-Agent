@@ -53,6 +53,10 @@ public final class RemoteTaskStore {
     public private(set) var draft: String { didSet { syncHasDraftContent() } }
     public private(set) var draftAttachments: [AgentAttachment] = [] { didSet { syncHasDraftContent() } }
     public private(set) var hasDraftContent = false
+    /// Incremented only when `draft` changes from an external source (send clear, todo prefill,
+    /// supplement restore, voice append, or disk load) so iOS `NativeComposerTextView` never
+    /// triggers SwiftUI `updateUIView` loops while the user is typing.
+    public private(set) var draftExternalRevision: UInt64 = 0
     private enum FailureSource { case storage, control, delivery, adoption, discovery, synchronization }
     private var failures: [FailureSource: String] = [:]
     public var failure: String? {
@@ -150,7 +154,7 @@ public final class RemoteTaskStore {
         }
         do {
             try persist(tasks: updated, draft: current.input, draftAttachments: attachments)
-            tasks = updated; draft = current.input; draftAttachments = attachments
+            tasks = updated; draft = current.input; draftAttachments = attachments; draftExternalRevision &+= 1
             return true
         }
         catch { steeringTarget = oldTarget; failures[.storage] = error.localizedDescription; return false }
@@ -172,7 +176,7 @@ public final class RemoteTaskStore {
         steeringTarget = nil; recoveredSupplements.insert(current.id)
         var updated = tasks
         if let index = updated.firstIndex(where: { $0.id == current.operationID }) { updated[index].steeringRecovered = true; updated[index].needsReview = false }
-        do { try persist(tasks: updated, draft: current.content); tasks = updated; draft = current.content; return true }
+        do { try persist(tasks: updated, draft: current.content); tasks = updated; draft = current.content; draftExternalRevision &+= 1; return true }
         catch { recoveredSupplements.remove(current.id); steeringTarget = oldTarget; return false }
     }
     public var isEmpty: Bool { tasks.isEmpty && messages.isEmpty }
@@ -249,15 +253,21 @@ public final class RemoteTaskStore {
 
     private final class JournalWriter: @unchecked Sendable {
         private let file: URL
-        private let lock = NSLock()
+        /// Protects only tiny in-memory staging fields (<1us); NEVER held across JSON encoding or disk I/O
+        /// so `@MainActor` `stage()` can never priority-invert behind `.utility` flash fsyncs.
+        private let stateLock = NSLock()
+        /// Serializes disk writes off the main actor.
+        private let ioLock = NSLock()
+        private let ioQueue = DispatchQueue(label: "app.momoagent.journal-writer", qos: .utility)
         private var latestGeneration: UInt64 = 0
         private var staged: (doc: Document, generation: UInt64)?
+        private var drainScheduled = false
         private var invalidated = false
 
         init(file: URL) { self.file = file }
 
         func stage(_ doc: Document, generation: UInt64) {
-            lock.withLock {
+            stateLock.withLock {
                 guard !invalidated else { return }
                 if generation > latestGeneration, (staged?.generation ?? 0) < generation {
                     staged = (doc, generation)
@@ -265,8 +275,46 @@ public final class RemoteTaskStore {
             }
         }
 
+        func scheduleBackgroundDrain(onResult: @escaping @Sendable (Error?) -> Void) {
+            let shouldStart = stateLock.withLock { () -> Bool in
+                guard !invalidated, !drainScheduled else { return false }
+                drainScheduled = true
+                return true
+            }
+            guard shouldStart else { return }
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.drainLoop(onResult: onResult)
+            }
+        }
+
+        private func drainLoop(onResult: @escaping @Sendable (Error?) -> Void) {
+            while true {
+                let next: (doc: Document, generation: UInt64)? = stateLock.withLock {
+                    guard !invalidated, let s = staged, s.generation > latestGeneration else {
+                        staged = nil
+                        drainScheduled = false
+                        return nil
+                    }
+                    // Keep `staged` intact until `writeData` commits `latestGeneration` so a synchronous
+                    // `flushStagedIfNeeded()` during app backgrounding never returns before disk write completes.
+                    return s
+                }
+                guard let next else { return }
+                do {
+                    let data = try JSONEncoder().encode(next.doc)
+                    try writeData(data, generation: next.generation)
+                    onResult(nil)
+                } catch {
+                    stateLock.withLock { drainScheduled = false }
+                    onResult(error)
+                    return
+                }
+            }
+        }
+
         func flushStagedIfNeeded() throws {
-            let pending: (doc: Document, generation: UInt64)? = lock.withLock {
+            let pending: (doc: Document, generation: UInt64)? = stateLock.withLock {
                 guard !invalidated, let s = staged, s.generation > latestGeneration else {
                     staged = nil
                     return nil
@@ -279,19 +327,25 @@ public final class RemoteTaskStore {
         }
 
         func invalidate() {
-            lock.withLock {
+            stateLock.withLock {
                 invalidated = true
                 staged = nil
+                drainScheduled = false
             }
         }
 
         func writeData(_ data: Data, generation: UInt64) throws {
-            try lock.withLock {
-                guard !invalidated, generation > latestGeneration else { return }
+            try ioLock.withLock {
+                let shouldWrite = stateLock.withLock { !invalidated && generation > latestGeneration }
+                guard shouldWrite else { return }
                 try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                latestGeneration = generation
-                if let s = staged, s.generation <= generation {
-                    staged = nil
+                stateLock.withLock {
+                    if generation > latestGeneration {
+                        latestGeneration = generation
+                    }
+                    if let s = staged, s.generation <= generation {
+                        staged = nil
+                    }
                 }
             }
         }
@@ -435,9 +489,12 @@ public final class RemoteTaskStore {
         do { try persist(tasks: tasks, draft: draft) } catch { failures[.storage] = error.localizedDescription }
     }
 
-    public func setDraft(_ text: String) {
+    public func setDraft(_ text: String, fromUserTyping: Bool = false) {
         guard draft != text || draftDirty else { return }
         draft = text
+        if !fromUserTyping {
+            draftExternalRevision &+= 1
+        }
         draftDirty = true
         draftSaveTask?.cancel()
         draftSaveTask = Task { @MainActor [weak self] in
@@ -502,6 +559,7 @@ public final class RemoteTaskStore {
         try AgentAttachment.validate(updated)
         try persist(tasks: tasks, draft: text, draftAttachments: updated)
         draft = text
+        draftExternalRevision &+= 1
         draftAttachments = updated
     }
 
@@ -549,7 +607,7 @@ public final class RemoteTaskStore {
         try persist(tasks: updated, draft: consumingDraft ? "" : draft, draftAttachments: consumingDraft ? [] : draftAttachments)
         tasks = updated
         if consumingDraft {
-            draft = ""; draftAttachments = []; steeringTarget = nil
+            draft = ""; draftAttachments = []; steeringTarget = nil; draftExternalRevision &+= 1
         }
         return task.id
     }
@@ -1565,17 +1623,12 @@ public final class RemoteTaskStore {
         journalWriter.stage(doc, generation: gen)
         draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
         checkpointSaveTask?.cancel(); checkpointSaveTask = nil; journalDirty = false
-        let writer = journalWriter
-        Task.detached(priority: .utility) { [weak self] in
-            do {
-                let data = try JSONEncoder().encode(doc)
-                try writer.writeData(data, generation: gen)
-                await MainActor.run { [weak self] in
-                    self?.failures[.storage] = nil
-                }
-            } catch {
-                await MainActor.run { [weak self] in
+        journalWriter.scheduleBackgroundDrain { [weak self] error in
+            Task { @MainActor [weak self] in
+                if let error {
                     self?.failures[.storage] = error.localizedDescription
+                } else {
+                    self?.failures[.storage] = nil
                 }
             }
         }

@@ -34,7 +34,7 @@ import UIKit
                 XCTAssertLessThan(elapsed, 5, "Tab interaction must not wait for a full notebook rebuild")
                 let content: XCUIElement
                 switch name {
-                case "聊天": content = app.textFields["remote.input"]
+                case "聊天": content = app.textViews["remote.input"]
                 case "记忆": content = row
                 default: content = app.navigationBars["转录"]
                 }
@@ -71,7 +71,7 @@ import UIKit
         XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 10))
         let remove = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "移除录音"))
         XCTAssertEqual(remove.count, 1)
-        let input = app.textFields["remote.input"]
+        let input = app.textViews["remote.input"]
         XCTAssertTrue(input.exists)
         XCTAssertFalse((input.value as? String ?? "").contains("momoagent://source/"))
         remove.firstMatch.tap()
@@ -111,7 +111,7 @@ import UIKit
         if app.buttons["welcome.skip"].waitForExistence(timeout: 5) { app.buttons["welcome.skip"].tap() }
         if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 5) { app.buttons["onboarding.finish"].tap() }
-        let input = app.textFields["remote.input"]
+        let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 30), app.debugDescription)
         input.tap(); input.typeText("Keep this draft")
         let start = app.buttons["assistant.voice.start"]
@@ -179,7 +179,7 @@ import UIKit
             XCTAssertTrue(app.buttons["welcome.start"].waitForExistence(timeout: 10)); app.buttons["welcome.start"].tap()
         }
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 15) { app.buttons["onboarding.finish"].tap() }
-        let input = app.textFields["remote.input"]
+        let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 30), app.debugDescription)
         let avatar = app.buttons["personalAgent.avatar"]
         XCTAssertEqual(app.buttons.matching(identifier: "personalAgent.avatar").count, 1)
@@ -261,7 +261,7 @@ import UIKit
             if app.buttons["welcome.start"].waitForExistence(timeout: 8) { app.buttons["welcome.start"].tap() }
         }
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 8) { app.buttons["onboarding.finish"].tap() }
-        let input = app.textFields["remote.input"]
+        let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20), app.debugDescription)
         input.tap()
         input.typeText("测试原生气泡长按与局部文字选择体验")

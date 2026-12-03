@@ -359,12 +359,23 @@ def main() -> int:
                     f"{rel}: method updating sources.revision near offset {match.start()} must atomically supersede stale unadmitted jobs",
                 )
 
-    # 17. iOS chat composer keystroke isolation, full-pill tap target, and keyboard-safe layout
+    # 17. iOS native UIKit UITextView chat composer, non-blocking JournalWriter, and keyboard-safe layout
     client_controls = read("Apps/ClientUI/ClientControls.swift")
+    composer_surface = read("Apps/ClientUI/ComposerSurface.swift")
     check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
-          and "struct ComposerTextFieldSlot" in client_controls
+          and "NativeComposerTextView(" in client_controls
           and "store?.hasDraftContent" in client_controls,
-          "ClientControls.swift: must isolate iOS TextField in ComposerTextFieldSlot, check store?.hasDraftContent instead of text in outer body, and never fire onCompose() on every keystroke")
+          "ClientControls.swift: must use NativeComposerTextView on iOS, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
+    check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
+          and "final class ComposerUITextView: UITextView" in composer_surface
+          and "markedTextRange == nil" in composer_surface
+          and "recalculateHeightIfNeeded" in composer_surface,
+          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard and height-delta gating")
+    check("draftExternalRevision" in remote_store
+          and "private let stateLock = NSLock()" in remote_store
+          and "private let ioLock = NSLock()" in remote_store
+          and "func scheduleBackgroundDrain(" in remote_store,
+          "RemoteTaskStore.swift: must track draftExternalRevision separately from user typing and separate JournalWriter stateLock from disk ioLock to avoid MainActor priority inversion")
     check("struct PhoneComposerHost" in phone_remote_view
           and "struct PhoneTranscriptHost" in phone_remote_view
           and "struct PhoneHomeSuggestionsHost" in phone_remote_view

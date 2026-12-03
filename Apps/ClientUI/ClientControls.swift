@@ -44,7 +44,7 @@ struct ClientComposer: View {
     var store: RemoteTaskStore? = nil
     var inputID = "remote.input"
     var sendID = "remote.send"
-    var prompt: LocalizedStringKey = "发消息给 MoMo"
+    var prompt: String = String(localized: "发消息给 MoMo")
     var focusRequestToken: UInt64 = 0
     var onCompose: () -> Void = {}
     var onPreviewAttachment: ((AgentAttachment) -> Void)? = nil
@@ -55,11 +55,11 @@ struct ClientComposer: View {
     var voiceInputEnabled = true
     #endif
     let send: () -> Void
-    @FocusState private var focused: Bool
     @State private var showingFiles = false
     @State private var importingAttachments = false
     @State private var focusComposeTask: Task<Void, Never>?
     #if os(macOS)
+    @FocusState private var focused: Bool
     @State private var attachHovered = false
     @State private var sendHovered = false
     @State private var isDragOver = false
@@ -68,6 +68,11 @@ struct ClientComposer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #else
     @Environment(\.scenePhase) private var scenePhase
+    @State private var nativeController = NativeComposerController()
+    @State private var nativeFocused = false
+    @State private var nativeHasText = false
+    @State private var nativeInputHeight: CGFloat = 44
+    @State private var fallbackExternalRevision: UInt64 = 0
     @State private var voice = ChatVoiceInput()
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     @State private var showingPhotos = false
@@ -101,32 +106,35 @@ struct ClientComposer: View {
         #endif
     }
     private var canSend: Bool {
+        #if os(macOS)
         let hasContent = store?.hasDraftContent
             ?? (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        #else
+        let hasContent = nativeHasText
+            || (store?.hasDraftContent ?? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || !attachments.isEmpty
+        #endif
         return hasContent && !importingAttachments && !voiceIsActive
     }
     var body: some View {
         composerBody
             .onChange(of: focusRequestToken) { _, token in
                 if token > 0 {
+                    #if os(macOS)
                     focused = true
+                    #else
+                    nativeController.focus(moveCaretToEnd: true)
+                    #endif
                 }
             }
+            #if os(macOS)
             .onChange(of: focused) { wasFocused, nowFocused in
                 focusComposeTask?.cancel()
                 focusComposeTask = nil
                 guard !wasFocused, nowFocused else { return }
-                #if os(macOS)
                 onCompose()
-                #else
-                // Let UIKit finish becomeFirstResponder() and start keyboard presentation before WKWebView scrolls.
-                focusComposeTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(120))
-                    guard !Task.isCancelled, focused else { return }
-                    onCompose()
-                }
-                #endif
             }
+            #endif
             .onDisappear { focusComposeTask?.cancel(); focusComposeTask = nil }
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
@@ -288,13 +296,43 @@ struct ClientComposer: View {
             } else {
                 HStack(alignment: .bottom, spacing: 6) {
                     if store != nil { attachmentButton }
-                    ComposerTextFieldSlot(
-                        prompt: prompt,
-                        text: $text,
+                    NativeComposerTextView(
+                        placeholder: prompt,
                         inputID: inputID,
                         leadingPadding: store == nil ? 16 : 4,
-                        focused: $focused
+                        controller: nativeController,
+                        externalRevision: store?.draftExternalRevision ?? fallbackExternalRevision,
+                        readExternalText: { store?.draft ?? text },
+                        onCommitText: { committed in
+                            if let store {
+                                store.setDraft(committed, fromUserTyping: true)
+                            } else {
+                                text = committed
+                            }
+                        },
+                        onHasTextChange: { hasText in
+                            if nativeHasText != hasText { nativeHasText = hasText }
+                        },
+                        onFocusChange: { isFocused in
+                            nativeFocused = isFocused
+                            focusComposeTask?.cancel()
+                            focusComposeTask = nil
+                            guard isFocused else { return }
+                            // Wait until the iOS keyboard animation completes (~250ms) before WKWebView scrolls.
+                            focusComposeTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(280))
+                                guard !Task.isCancelled, nativeFocused else { return }
+                                onCompose()
+                            }
+                        },
+                        onHeightChange: { height in
+                            if abs(nativeInputHeight - height) > 0.5 {
+                                nativeInputHeight = height
+                            }
+                        }
                     )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: nativeInputHeight)
                     voiceButton
                     sendControl
                 }
@@ -350,8 +388,8 @@ struct ClientComposer: View {
         Menu {
             Button("拍照", systemImage: "camera") { openCamera() }
                 .accessibilityIdentifier("assistant.attachments.camera")
-            Button("照片图库", systemImage: "photo.on.rectangle") { focused = false; showingPhotos = true }
-            Button("选择文件", systemImage: "doc") { focused = false; showingFiles = true }
+            Button("照片图库", systemImage: "photo.on.rectangle") { nativeController.blur(); showingPhotos = true }
+            Button("选择文件", systemImage: "doc") { nativeController.blur(); showingFiles = true }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 18, weight: .medium))
@@ -374,12 +412,27 @@ struct ClientComposer: View {
                 voice.failure = ChatVoiceFailure.unavailable.localizedDescription
                 return
             }
-            focused = false
+            let committedBeforeVoice = nativeController.commitPendingText()
+            if let store {
+                if store.draft != committedBeforeVoice {
+                    store.setDraft(committedBeforeVoice, fromUserTyping: true)
+                }
+            } else if text != committedBeforeVoice {
+                text = committedBeforeVoice
+            }
+            nativeController.blur()
             onCompose()
             voice.start(recognize: dictate,
                         stopPlayback: stopPlayback) { result in
-                text = text.isEmpty ? result : text + "\n" + result
-                focused = true
+                let current = store?.draft ?? text
+                let merged = current.isEmpty ? result : current + "\n" + result
+                if let store {
+                    store.setDraft(merged)
+                } else {
+                    text = merged
+                    fallbackExternalRevision &+= 1
+                }
+                nativeController.focus(moveCaretToEnd: true)
             }
         } label: {
             Image(systemName: "mic").font(.system(size: 20, weight: .regular))
@@ -393,7 +446,7 @@ struct ClientComposer: View {
 
     private func openCamera() {
         guard cameraRequest == nil, !importingAttachments, attachments.count < 4 else { return }
-        focused = false
+        nativeController.blur()
         cameraRequest = Task {
             defer { cameraRequest = nil }
             let failure = await ChatCameraPicker.authorizationFailure()
@@ -419,12 +472,14 @@ struct ClientComposer: View {
     }
     #endif
 
+    #if os(macOS)
     private var inputField: some View {
         TextField(prompt, text: $text, axis: .vertical)
             .phoneText(.body)
             .lineLimit(1...5).textFieldStyle(.plain).accessibilityIdentifier(inputID)
             .focused($focused)
     }
+    #endif
     @ViewBuilder private var sendControl: some View {
         #if os(macOS)
         Button {
@@ -455,7 +510,22 @@ struct ClientComposer: View {
         .accessibilityIdentifier(sendID)
         .keyboardShortcut(.return, modifiers: .command)
         #else
-        Button(action: send) {
+        Button {
+            let finalText = nativeController.commitPendingText()
+            if let store {
+                if store.draft != finalText {
+                    store.setDraft(finalText, fromUserTyping: true)
+                }
+            } else if text != finalText {
+                text = finalText
+            }
+            send()
+            let remaining = store?.draft ?? text
+            nativeHasText = !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if store == nil, remaining != finalText {
+                fallbackExternalRevision &+= 1
+            }
+        } label: {
             Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
                 .frame(width: 32, height: 32).background(MoMoPalette.ink.opacity(canSend ? 1 : 0.12), in: Circle())
                 .foregroundStyle(canSend ? MoMoPalette.canvas : MoMoPalette.muted)
@@ -465,39 +535,6 @@ struct ClientComposer: View {
         #endif
     }
 }
-
-#if !os(macOS)
-/// Isolates per-keystroke `text` binding reads from the outer `ClientComposer` (avoiding re-diffing
-/// `.photosPicker`/`.fileImporter`/`Menu` on every character) and ensures the entire 44pt+ pill
-/// padding region focuses the text field reliably on tap.
-private struct ComposerTextFieldSlot: View {
-    let prompt: LocalizedStringKey
-    @Binding var text: String
-    let inputID: String
-    let leadingPadding: CGFloat
-    var focused: FocusState<Bool>.Binding
-
-    var body: some View {
-        TextField(prompt, text: $text, axis: .vertical)
-            .phoneText(.body)
-            .lineLimit(1...5)
-            .textFieldStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier(inputID)
-            .focused(focused)
-            .padding(.leading, leadingPadding)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if !focused.wrappedValue { focused.wrappedValue = true }
-                    }
-            }
-    }
-}
-#endif
 
 @MainActor @Observable
 final class MoMoHandwritingFont {

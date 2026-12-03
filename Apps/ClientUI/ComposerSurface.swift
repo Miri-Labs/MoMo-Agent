@@ -176,6 +176,325 @@ struct MacComposerAdaptiveLayout: Layout {
         }
     }
 }
+#else
+import UIKit
+
+/// Direct UIKit responder handle for the iOS chat composer so tap-to-focus, blur, and IME commit
+/// never stall behind SwiftUI `@FocusState` attribute-graph propagation.
+@MainActor
+final class NativeComposerController {
+    weak var textView: ComposerUITextView?
+    private var pendingFocus: (active: Bool, moveCaretToEnd: Bool) = (false, false)
+
+    func attach(_ view: ComposerUITextView) {
+        textView = view
+        view.onWindowAttached = { [weak self, weak view] in
+            guard let self, let view, self.pendingFocus.active else { return }
+            let moveEnd = self.pendingFocus.moveCaretToEnd
+            self.pendingFocus = (false, false)
+            self.applyFocus(to: view, moveCaretToEnd: moveEnd)
+        }
+        if pendingFocus.active, view.window != nil {
+            let moveEnd = pendingFocus.moveCaretToEnd
+            pendingFocus = (false, false)
+            applyFocus(to: view, moveCaretToEnd: moveEnd)
+        }
+    }
+
+    func focus(moveCaretToEnd: Bool = false) {
+        guard let textView else {
+            pendingFocus = (true, moveCaretToEnd)
+            return
+        }
+        if textView.window == nil {
+            pendingFocus = (true, moveCaretToEnd)
+            return
+        }
+        pendingFocus = (false, false)
+        applyFocus(to: textView, moveCaretToEnd: moveCaretToEnd)
+    }
+
+    func blur() {
+        pendingFocus = (false, false)
+        guard let textView, textView.isFirstResponder else { return }
+        textView.resignFirstResponder()
+    }
+
+    /// Commits any in-flight IME marked text (e.g. Chinese Pinyin) right before sending so the
+    /// final uncommitted syllable is never dropped when tapping Send.
+    func commitPendingText() -> String {
+        guard let textView else { return "" }
+        if textView.markedTextRange != nil {
+            textView.unmarkText()
+        }
+        textView.updatePlaceholderVisibility()
+        textView.recalculateHeightIfNeeded(asyncDispatch: true)
+        return textView.text ?? ""
+    }
+
+    private func applyFocus(to textView: ComposerUITextView, moveCaretToEnd: Bool) {
+        if !textView.isFirstResponder {
+            textView.becomeFirstResponder()
+        }
+        if moveCaretToEnd {
+            let end = ((textView.text ?? "") as NSString).length
+            textView.selectedRange = NSRange(location: end, length: 0)
+        }
+    }
+}
+
+/// Native UIKit `UITextView` engineered for 120Hz chat typing and Chinese Pinyin IME composition:
+/// - Owns full 44pt+ tap region directly (no SwiftUI padding dead zones);
+/// - Gates SwiftUI height notifications strictly on line-wrap deltas (`> 0.5pt`) so same-line
+///   keystrokes trigger zero `.safeAreaInset` / `TabView` / `WKWebView` relayouts.
+final class ComposerUITextView: UITextView {
+    let placeholderLabel = UILabel()
+    var onHeightChange: ((CGFloat) -> Void)?
+    var onWindowAttached: (() -> Void)?
+    var maxVisibleLines: Int = 5
+    var minBoxHeight: CGFloat = 44
+    var leadingInset: CGFloat = 4 {
+        didSet {
+            if abs(oldValue - leadingInset) > 0.5 {
+                applyInsets()
+                setNeedsLayout()
+            }
+        }
+    }
+    private(set) var lastReportedHeight: CGFloat = 44
+    private var lastMeasuredWidth: CGFloat = 0
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        backgroundColor = .clear
+        let baseFont = UIFont.systemFont(ofSize: PhoneTextStyle.body.size, weight: .regular)
+        let scaledFont = UIFontMetrics(forTextStyle: .body).scaledFont(for: baseFont)
+        font = scaledFont
+        adjustsFontForContentSizeCategory = true
+        let ink = UIColor(named: "PhoneInk") ?? .label
+        textColor = ink
+        tintColor = ink
+        allowsEditingTextAttributes = false
+        isScrollEnabled = false
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = true
+        alwaysBounceVertical = false
+        contentInsetAdjustmentBehavior = .never
+        self.textContainer.lineFragmentPadding = 0
+        applyInsets()
+
+        placeholderLabel.font = scaledFont
+        placeholderLabel.adjustsFontForContentSizeCategory = true
+        placeholderLabel.textColor = (UIColor(named: "PhoneMuted") ?? .secondaryLabel).withAlphaComponent(0.75)
+        placeholderLabel.numberOfLines = 1
+        placeholderLabel.lineBreakMode = .byTruncatingTail
+        placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.isAccessibilityElement = false
+        addSubview(placeholderLabel)
+    }
+
+    private func applyInsets() {
+        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
+        let verticalInset = max(10, floor((minBoxHeight - lineHeight) / 2))
+        textContainerInset = UIEdgeInsets(top: verticalInset, left: leadingInset, bottom: verticalInset, right: 4)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onWindowAttached?()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let inset = textContainerInset
+        let labelWidth = max(0, bounds.width - inset.left - inset.right)
+        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
+        placeholderLabel.frame = CGRect(x: inset.left, y: inset.top, width: labelWidth, height: lineHeight)
+        if bounds.width > 1, abs(bounds.width - lastMeasuredWidth) > 0.5 {
+            lastMeasuredWidth = bounds.width
+            recalculateHeightIfNeeded(asyncDispatch: true)
+        }
+    }
+
+    func updatePlaceholderVisibility() {
+        let shouldHide = !(text ?? "").isEmpty
+        if placeholderLabel.isHidden != shouldHide {
+            placeholderLabel.isHidden = shouldHide
+        }
+    }
+
+    func recalculateHeightIfNeeded(asyncDispatch: Bool = false) {
+        let width = bounds.width > 1 ? bounds.width : lastMeasuredWidth
+        guard width > 1 else { return }
+        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
+        let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
+        let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let clamped = min(maxHeight, max(minBoxHeight, ceil(fitting)))
+        let shouldScroll = fitting > maxHeight + 1.0
+        if isScrollEnabled != shouldScroll {
+            isScrollEnabled = shouldScroll
+        }
+        guard abs(clamped - lastReportedHeight) > 0.5 else { return }
+        lastReportedHeight = clamped
+        if asyncDispatch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onHeightChange?(clamped)
+            }
+        } else {
+            onHeightChange?(clamped)
+        }
+    }
+}
+
+/// Zero-SwiftUI-round-trip `UITextView` wrapper for iOS chat composition.
+/// Only reads `externalRevision` during SwiftUI updates so normal user typing and Chinese Pinyin
+/// `markedTextRange` composition trigger zero `updateUIView` loops.
+struct NativeComposerTextView: UIViewRepresentable {
+    let placeholder: String
+    let inputID: String
+    let leadingPadding: CGFloat
+    let controller: NativeComposerController
+    let externalRevision: UInt64
+    let readExternalText: () -> String
+    let onCommitText: (String) -> Void
+    let onHasTextChange: (Bool) -> Void
+    let onFocusChange: (Bool) -> Void
+    let onHeightChange: (CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onCommitText: onCommitText,
+            onHasTextChange: onHasTextChange,
+            onFocusChange: onFocusChange
+        )
+    }
+
+    func makeUIView(context: Context) -> ComposerUITextView {
+        let view = ComposerUITextView()
+        view.leadingInset = leadingPadding
+        view.accessibilityIdentifier = inputID
+        view.accessibilityLabel = placeholder
+        view.placeholderLabel.text = placeholder
+        view.onHeightChange = onHeightChange
+        view.delegate = context.coordinator
+
+        let initial = readExternalText()
+        view.text = initial
+        context.coordinator.lastSyncedText = initial
+        context.coordinator.lastExternalRevision = externalRevision
+        let initialHasText = !initial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        context.coordinator.lastHasText = initialHasText
+        view.updatePlaceholderVisibility()
+        controller.attach(view)
+        if initialHasText {
+            DispatchQueue.main.async { [onHasTextChange] in
+                onHasTextChange(true)
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ view: ComposerUITextView, context: Context) {
+        context.coordinator.onCommitText = onCommitText
+        context.coordinator.onHasTextChange = onHasTextChange
+        context.coordinator.onFocusChange = onFocusChange
+        view.onHeightChange = onHeightChange
+        if view.leadingInset != leadingPadding {
+            view.leadingInset = leadingPadding
+        }
+        if view.accessibilityIdentifier != inputID {
+            view.accessibilityIdentifier = inputID
+        }
+        if view.placeholderLabel.text != placeholder {
+            view.placeholderLabel.text = placeholder
+            view.accessibilityLabel = placeholder
+        }
+        controller.attach(view)
+
+        guard externalRevision != context.coordinator.lastExternalRevision else { return }
+        context.coordinator.lastExternalRevision = externalRevision
+        let external = readExternalText()
+        if view.text != external {
+            if view.markedTextRange != nil, external.isEmpty {
+                view.unmarkText()
+            }
+            view.text = external
+            context.coordinator.lastSyncedText = external
+            view.updatePlaceholderVisibility()
+            view.recalculateHeightIfNeeded(asyncDispatch: true)
+            let hasText = !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasText != context.coordinator.lastHasText {
+                context.coordinator.lastHasText = hasText
+                DispatchQueue.main.async { [onHasTextChange] in
+                    onHasTextChange(hasText)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var onCommitText: (String) -> Void
+        var onHasTextChange: (Bool) -> Void
+        var onFocusChange: (Bool) -> Void
+        var lastSyncedText: String = ""
+        var lastExternalRevision: UInt64 = 0
+        var lastHasText: Bool = false
+
+        init(
+            onCommitText: @escaping (String) -> Void,
+            onHasTextChange: @escaping (Bool) -> Void,
+            onFocusChange: @escaping (Bool) -> Void
+        ) {
+            self.onCommitText = onCommitText
+            self.onHasTextChange = onHasTextChange
+            self.onFocusChange = onFocusChange
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            onFocusChange(true)
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            let current = textView.text ?? ""
+            if current != lastSyncedText {
+                lastSyncedText = current
+                onCommitText(current)
+            }
+            onFocusChange(false)
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            guard let composer = textView as? ComposerUITextView else { return }
+            let current = composer.text ?? ""
+            composer.updatePlaceholderVisibility()
+            composer.recalculateHeightIfNeeded(asyncDispatch: false)
+            let hasText = !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasText != lastHasText {
+                lastHasText = hasText
+                onHasTextChange(hasText)
+            }
+            // Never push intermediate marked text (e.g. Chinese Pinyin syllables) into SwiftUI or store.
+            guard composer.markedTextRange == nil else { return }
+            if current != lastSyncedText {
+                lastSyncedText = current
+                onCommitText(current)
+            }
+        }
+    }
+}
 #endif
 
 extension View {
