@@ -445,7 +445,7 @@ public final class RemoteTaskStore {
             guard let self else { return }
             self.draftSaveTask = nil
             guard self.draftDirty else { return }
-            self.persistInBackground()
+            self.persistInBackground(tasksChanged: false)
         }
     }
 
@@ -1529,9 +1529,9 @@ public final class RemoteTaskStore {
         tasks = updated
     }
 
-    private func makeSnapshotDocument(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil) -> (Document, [RemoteTask], UInt64) {
+    private func makeSnapshotDocument(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil, tasksChanged: Bool = true) -> (Document, [RemoteTask], UInt64) {
         let currentAttachments = draftAttachments ?? self.draftAttachments
-        let sanitizedTasks = stripConfirmedAttachmentPayloads(tasks)
+        let sanitizedTasks = tasksChanged ? stripConfirmedAttachmentPayloads(tasks) : tasks
         persistGeneration &+= 1
         let gen = persistGeneration
         let doc = Document(
@@ -1557,9 +1557,9 @@ public final class RemoteTaskStore {
         return (doc, sanitizedTasks, gen)
     }
 
-    private func persistInBackground() {
-        let (doc, sanitizedTasks, gen) = makeSnapshotDocument(tasks: tasks, draft: draft)
-        if sanitizedTasks != self.tasks {
+    private func persistInBackground(tasksChanged: Bool = true) {
+        let (doc, sanitizedTasks, gen) = makeSnapshotDocument(tasks: tasks, draft: draft, tasksChanged: tasksChanged)
+        if tasksChanged && sanitizedTasks != self.tasks {
             self.tasks = sanitizedTasks
         }
         journalWriter.stage(doc, generation: gen)

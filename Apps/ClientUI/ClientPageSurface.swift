@@ -56,17 +56,27 @@ extension View {
 
 #if os(iOS)
 /// Extend drawing under the custom bar and report the inset needed for the first chat message.
+/// Tracks only top-edge `minY` deltas via `onGeometryChange` so keyboard open/close height changes
+/// never re-evaluate the chat transcript on every animation frame.
 struct PhoneHeaderViewport<Content: View>: View {
     @ViewBuilder var content: (CGFloat) -> Content
+    @State private var visibleMinY: CGFloat = 0
+    @State private var drawingMinY: CGFloat = 0
 
     var body: some View {
         if #available(iOS 26, *) {
-            GeometryReader { visible in
-                GeometryReader { drawing in
-                    content(max(0, visible.frame(in: .global).minY - drawing.frame(in: .global).minY))
+            Color.clear
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
+                    if abs(visibleMinY - value) > 0.5 { visibleMinY = value }
                 }
-                .ignoresSafeArea(.container, edges: .top)
-            }
+                .overlay {
+                    content(max(0, visibleMinY - drawingMinY))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(.container, edges: .top)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
+                            if abs(drawingMinY - value) > 0.5 { drawingMinY = value }
+                        }
+                }
         } else {
             content(0)
         }

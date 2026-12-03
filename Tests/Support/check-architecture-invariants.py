@@ -359,6 +359,22 @@ def main() -> int:
                     f"{rel}: method updating sources.revision near offset {match.start()} must atomically supersede stale unadmitted jobs",
                 )
 
+    # 17. iOS chat composer keystroke isolation, full-pill tap target, and keyboard-safe layout
+    client_controls = read("Apps/ClientUI/ClientControls.swift")
+    check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
+          and "struct ComposerTextFieldSlot" in client_controls
+          and "store?.hasDraftContent" in client_controls,
+          "ClientControls.swift: must isolate iOS TextField in ComposerTextFieldSlot, check store?.hasDraftContent instead of text in outer body, and never fire onCompose() on every keystroke")
+    check("struct PhoneComposerHost" in phone_remote_view
+          and "struct PhoneTranscriptHost" in phone_remote_view
+          and "struct PhoneHomeSuggestionsHost" in phone_remote_view
+          and "final class ConversationViewportState" in phone_remote_view
+          and "@State private var viewport = CGRect.zero" not in phone_remote_view,
+          "PhoneRemoteView.swift: must isolate draft/transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
+    page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
+    check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
+          "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
