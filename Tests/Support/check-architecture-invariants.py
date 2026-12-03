@@ -287,6 +287,17 @@ def main() -> int:
           "LifeIllustrationStore.swift: must relax idle foreground polling to 60s when no illustrations are pending")
     check("hasUnsettledRemote" in uploader and "syncInterval: TimeInterval = (busyUploading || hasUnsettledRemote) ? 10 : 45" in uploader,
           "AudioUploadCoordinator.swift: idle foreground transcript polling must back off to 45s when no uploads or unsettled chunks exist")
+    timeline_model = read("Apps/iPhoneApp/Features/Library/TimelineModel.swift")
+    check("timeline-cache-v1.json" in timeline_model
+          and "func preloadAdjacentDays(" in timeline_model
+          and "loaded.archive == currentRevision" in timeline_model
+          and "queueSummaries(filtered, reload: false)" in timeline_model,
+          "TimelineModel.swift: must persist local timeline-cache-v1.json, preload adjacent days, reuse unchanged day in loadWindow, and avoid full-day reload storm on summary completion")
+    check("awaitRemoteSync: Bool = false" in phone_runtime,
+          "PhoneRuntime.swift: refresh() must default awaitRemoteSync=false so cold start and foreground resume never block local transcripts on DERP")
+    timeline_archive = read("Packages/MoMoAgentKit/Sources/MoMoArchive/Timeline.swift")
+    check("cachedLatestTimelineDay" in timeline_archive,
+          "Timeline.swift: latestTimelineDay() must cache by (dataVersion, timelineRevision) alongside earliestTimelineDay()")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

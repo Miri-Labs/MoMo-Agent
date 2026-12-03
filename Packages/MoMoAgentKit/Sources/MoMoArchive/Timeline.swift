@@ -661,13 +661,26 @@ extension ArchiveStore {
     }
 
     public func latestTimelineDay() throws -> TimelineDay? {
+        try Task.checkCancellation()
+        let externalVersion = try database.rows("PRAGMA data_version").first?.requireInt(0) ?? 0
+        let localRevision = database.timelineRevision
+        if !database.isInTransaction,
+           let cached = cachedLatestTimelineDay,
+           cached.dataVersion == externalVersion,
+           cached.timelineRevision == localRevision {
+            return cached.value
+        }
         let row = try database.rows("""
             SELECT MAX(e.wall_clock_anchor + COALESCE(e.timezone_offset, 0)
                 + MAX(0, e.max_received_end_frame / e.timebase - 0.000001))
             FROM epochs e JOIN sessions s ON s.id=e.session_id
             WHERE s.deleted=0 AND e.wall_clock_anchor IS NOT NULL
             """).first
-        return row?.double(0).map { TimelineDay(Date(timeIntervalSince1970: $0), calendar: TimelineDay.calendar) }
+        let computed = row?.double(0).map { TimelineDay(Date(timeIntervalSince1970: $0), calendar: TimelineDay.calendar) }
+        if !database.isInTransaction {
+            cachedLatestTimelineDay = (externalVersion, localRevision, computed)
+        }
+        return computed
     }
 
     public func earliestTimelineDay() throws -> TimelineDay? {

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import MoMoArchive
+@testable import MoMoArchive
 import MoMoContracts
 import MoMoAgentClient
 @testable import MoMoAgent
@@ -120,5 +120,47 @@ final class DailyTranscriptProjectionTests: XCTestCase {
         XCTAssertEqual(model.listWindows[day], rows)
         await model.refresh()
         XCTAssertEqual(model.selectedDay, day)
+    }
+
+    func testDiskCacheHydratesColdStartAndLoadWindowReusesUnchangedDaySnapshot() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("daily-cache-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: UUID())
+        let today = TimelineDay(Date())
+        let yesterday = today.adding(days: -1)
+        try await add(archive, root: root, at: yesterday.date(calendar: TimelineDay.calendar).addingTimeInterval(10 * 3600))
+        try await add(archive, root: root, at: today.date(calendar: TimelineDay.calendar).addingTimeInterval(10 * 3600))
+
+        let first = TimelineModel(archive: archive, configurationFingerprint: nil)
+        await first.load(today)
+        let windowID = try XCTUnwrap(first.listWindows[today]?.first?.id)
+
+        // loadWindow must reuse the already-loaded day snapshot when archive revision is unchanged.
+        let buildsBeforeDetail = await archive.timelineDayBuildCount
+        let detail = try await first.loadWindow(windowID)
+        XCTAssertEqual(detail?.window.id, windowID)
+        let buildsAfterDetail = await archive.timelineDayBuildCount
+        XCTAssertEqual(buildsAfterDetail, buildsBeforeDetail, "Opening detail on an unchanged day must not rebuild the full day.")
+
+        // Preload adjacent yesterday and wait briefly for debounced disk cache persistence.
+        first.preloadAdjacentDays(around: today)
+        let deadline = ContinuousClock.now + .seconds(2)
+        let cacheURL = root.appendingPathComponent("Library/Caches/MoMoAgent/timeline-cache-v1.json")
+        while (first.snapshots[yesterday] == nil || !FileManager.default.fileExists(atPath: cacheURL.path)),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(first.listWindows[yesterday]?.count, 1)
+
+        // Wait one extra settle window after yesterday's load so disk cache includes both days.
+        try await Task.sleep(for: .milliseconds(320))
+
+        // A brand-new cold-started TimelineModel must hydrate both days synchronously at 0ms.
+        let cold = TimelineModel(archive: archive, configurationFingerprint: nil)
+        XCTAssertTrue(cold.hasLoadedDateRange)
+        XCTAssertEqual(cold.listWindows[today]?.count, 1)
+        XCTAssertEqual(cold.listWindows[yesterday]?.count, 1)
+        XCTAssertEqual(cold.earliestDay, yesterday)
+        XCTAssertEqual(cold.latestDay, today)
     }
 }

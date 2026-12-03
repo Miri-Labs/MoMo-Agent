@@ -144,7 +144,7 @@ struct PhoneRootView: View {
                     LibraryView(model: runtime.library, playback: runtime.playback, searchClient: runtime.remoteAgent.speechDataClient,
                         uploader: runtime.uploader,
                         delete: { try await runtime.delete(sessionID: $0) },
-                        refresh: { await runtime.refresh() },
+                        refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
                         onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
                         canDiscuss: runtime.remoteAgent.store != nil,
                         discuss: { discuss([$0]) }, illustrations: runtime.lifeIllustrations, openSettings: { showingSettings = true },

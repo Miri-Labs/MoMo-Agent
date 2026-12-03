@@ -80,6 +80,7 @@ public actor ArchiveStore {
     var speakerObservationSessionOrder: [UUID] = []
     var lastSyncDiagnosticAt: Date?
     var cachedEarliestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
+    var cachedLatestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var insightCatalogCache: InsightCatalogCache?
     var hasPendingFileDeletions = false
     var compactedBytesPendingVacuum: Int64 = 0

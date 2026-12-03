@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import OSLog
 import MoMoArchive
+import MoMoContracts
 
 @MainActor @Observable
 final class TimelineModel {
@@ -37,7 +38,32 @@ final class TimelineModel {
     private(set) var processingProgress: [TimelineDay: TimelineDayProgress] = [:]
     @ObservationIgnored private var dayLoads: [TimelineDay: DayRead] = [:]
     @ObservationIgnored private var summaryFingerprints: [TimelineWindowID: (revision: String, summary: String)] = [:]
+    @ObservationIgnored private var adjacentPreloadTask: Task<Void, Never>?
+    @ObservationIgnored private var diskSaveTask: Task<Void, Never>?
     private var replacements: [TimelineWindowID: TimelineWindowID] = [:]
+
+    private nonisolated struct DiskCacheDay: Codable, Sendable {
+        let day: TimelineDay
+        let snapshot: TimelineDaySnapshot
+    }
+
+    private nonisolated struct DiskCachePayload: Codable, Sendable {
+        let schemaVersion: Int
+        let libraryID: UUID
+        let configurationFingerprint: String?
+        let earlyHour: Int
+        let earliestDay: TimelineDay?
+        let latestDay: TimelineDay?
+        let days: [DiskCacheDay]
+    }
+
+    private nonisolated static let diskCacheSchemaVersion = 1
+    private nonisolated static let diskCacheMaxDays = 5
+    private nonisolated static let diskCacheMaxBytes = 6 * 1024 * 1024
+
+    private var diskCacheURL: URL {
+        archive.rootURL.appendingPathComponent("Library/Caches/MoMoAgent/timeline-cache-v1.json")
+    }
 
     struct Summary { let revision: String; let text: String }
 
@@ -80,7 +106,17 @@ final class TimelineModel {
         let lookupID = previous?.id ?? id
         detailRequests[id] = request
         detailRequests[lookupID] = request
-        let candidates = try await readDay(id.day).snapshot.windows
+        let candidates: [TimelineWindow]
+        if dayLoads[id.day] == nil,
+           let loaded = loadedRevisions[id.day],
+           loaded.reads == readRevision,
+           let cachedWindows = snapshots[id.day],
+           let currentRevision = try? await archive.timelineReadRevision(),
+           loaded.archive == currentRevision {
+            candidates = cachedWindows
+        } else {
+            candidates = try await readDay(id.day).snapshot.windows
+        }
         var value = candidates.first { $0.id == lookupID }
         if value == nil {
             let paragraphIDs = Set(previous?.paragraphs.map(\.id) ?? [])
@@ -232,6 +268,119 @@ final class TimelineModel {
         self.archive = archive; self.configurationFingerprint = configurationFingerprint
         self.cachedSummaries = cachedSummaries
         self.summarize = summarize
+        hydrateDiskCache()
+    }
+
+    private func hydrateDiskCache() {
+        let url = diskCacheURL
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              data.count <= Self.diskCacheMaxBytes,
+              let payload = try? JSONDecoder().decode(DiskCachePayload.self, from: data),
+              payload.schemaVersion == Self.diskCacheSchemaVersion,
+              payload.libraryID == archive.libraryInstanceID,
+              payload.configurationFingerprint == configurationFingerprint,
+              payload.earlyHour == TranscriptReadingBoundary.resolvedHour(),
+              !payload.days.isEmpty else {
+            return
+        }
+        earliestDay = payload.earliestDay
+        latestDay = payload.latestDay
+        hasLoadedDateRange = true
+        let today = TimelineDay(Date())
+        let last = max(today, payload.latestDay ?? today)
+        var dates: [TimelineDay] = []
+        var cursor = min(payload.earliestDay ?? today, selectedDay)
+        while cursor <= last {
+            dates.append(cursor)
+            cursor = cursor.adding(days: 1)
+        }
+        if !dates.isEmpty { days = dates }
+        for entry in payload.days {
+            let windows = entry.snapshot.windows
+            snapshots[entry.day] = windows
+            processingProgress[entry.day] = entry.snapshot.progress
+            updateListPresentation(entry.day)
+            hydrateCachedSummaries(for: windows, pruneDay: entry.day)
+        }
+    }
+
+    private func scheduleDiskCacheSave() {
+        diskSaveTask?.cancel()
+        let today = TimelineDay(Date())
+        var orderedDays: [TimelineDay] = []
+        for preferred in [today, selectedDay] where snapshots[preferred] != nil && !orderedDays.contains(preferred) {
+            orderedDays.append(preferred)
+        }
+        for candidate in snapshots.keys.sorted(by: >) where !orderedDays.contains(candidate) {
+            orderedDays.append(candidate)
+        }
+        let cachedDays: [DiskCacheDay] = orderedDays.prefix(Self.diskCacheMaxDays).compactMap { day in
+            guard let windows = snapshots[day] else { return nil }
+            let progress = processingProgress[day] ?? TimelineDayProgress(received: 0, processed: nil, unavailable: 0, awaitingSync: 0)
+            return DiskCacheDay(day: day, snapshot: TimelineDaySnapshot(windows: windows, progress: progress))
+        }
+        let rootPath = archive.rootURL.path
+        let cacheURL = diskCacheURL
+        let payload = DiskCachePayload(
+            schemaVersion: Self.diskCacheSchemaVersion,
+            libraryID: archive.libraryInstanceID,
+            configurationFingerprint: configurationFingerprint,
+            earlyHour: TranscriptReadingBoundary.resolvedHour(),
+            earliestDay: earliestDay,
+            latestDay: latestDay,
+            days: cachedDays
+        )
+        diskSaveTask = Task.detached(priority: .utility) {
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard !Task.isCancelled, FileManager.default.fileExists(atPath: rootPath) else { return }
+            var current = payload
+            let encoder = JSONEncoder()
+            var encoded = try? encoder.encode(current)
+            while let data = encoded, data.count > Self.diskCacheMaxBytes, current.days.count > 1 {
+                current = DiskCachePayload(
+                    schemaVersion: current.schemaVersion,
+                    libraryID: current.libraryID,
+                    configurationFingerprint: current.configurationFingerprint,
+                    earlyHour: current.earlyHour,
+                    earliestDay: current.earliestDay,
+                    latestDay: current.latestDay,
+                    days: Array(current.days.dropLast())
+                )
+                encoded = try? encoder.encode(current)
+            }
+            guard let data = encoded, data.count <= Self.diskCacheMaxBytes, !Task.isCancelled,
+                  FileManager.default.fileExists(atPath: rootPath) else { return }
+            let directory = cacheURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            #if os(iOS)
+            let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            #else
+            let options: Data.WritingOptions = [.atomic]
+            #endif
+            try? data.write(to: cacheURL, options: options)
+        }
+    }
+
+    func preloadAdjacentDays(around day: TimelineDay) {
+        adjacentPreloadTask?.cancel()
+        let today = TimelineDay(Date())
+        let upper = max(today, latestDay ?? today)
+        let lower = earliestDay
+        let candidates = [day.adding(days: -1), day.adding(days: 1)].filter { neighbor in
+            guard neighbor <= upper else { return false }
+            if let lower, neighbor < lower { return false }
+            return snapshots[neighbor] == nil && dayLoads[neighbor] == nil
+        }
+        guard !candidates.isEmpty else { return }
+        adjacentPreloadTask = Task(priority: .utility) { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            for neighbor in candidates {
+                guard !Task.isCancelled, let self else { return }
+                guard self.snapshots[neighbor] == nil else { continue }
+                await self.load(neighbor)
+            }
+        }
     }
 
     func select(_ day: TimelineDay) {
@@ -250,6 +399,11 @@ final class TimelineModel {
 
     func handleDayBoundaryChanged() {
         invalidationRevision &+= 1
+        adjacentPreloadTask?.cancel()
+        adjacentPreloadTask = nil
+        diskSaveTask?.cancel()
+        diskSaveTask = nil
+        try? FileManager.default.removeItem(at: diskCacheURL)
         discardPendingReads()
         loadedRevisions.removeAll()
         // Keep the mounted projection and reading anchors until the replacement is ready.
@@ -395,6 +549,7 @@ final class TimelineModel {
                     }
                 }
                 if day == selectedDay { queueSummaries(windows); requestSummaries?(day) }
+                scheduleDiskCacheSave()
                 return
             } catch is CancellationError {
                 if !Task.isCancelled, expected != readRevision { continue }
@@ -445,13 +600,14 @@ final class TimelineModel {
             if !invalid.isEmpty { updateListPresentation(day) }
         }
         summaryQueue.removeAll { $0.sources.contains { $0.sessionID == sessionID } }
+        scheduleDiskCacheSave()
     }
 
     func refreshCachedSummaries(day: TimelineDay? = nil) {
         let windows = snapshots.values.flatMap { $0 } + readingLayouts.values.map(\.window)
         let filtered = windows.filter { day == nil || $0.id.day == day }
         hydrateCachedSummaries(for: filtered)
-        queueSummaries(filtered, reload: true)
+        queueSummaries(filtered, reload: false)
     }
 
     private func queueSummaries(_ windows: [TimelineWindow], reload: Bool = false) {

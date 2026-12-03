@@ -185,17 +185,29 @@ public struct TimelineRetryRequest: Sendable {
     }
 }
 
-public struct TimelineDayProgress: Equatable, Sendable {
+public struct TimelineDayProgress: Codable, Equatable, Sendable {
     public let received: TimeInterval
     public let processed: TimeInterval?
     public let unavailable: TimeInterval
     public let awaitingSync: TimeInterval
     public var remaining: TimeInterval? { processed.map { max(0, received - $0) } }
+
+    public init(received: TimeInterval, processed: TimeInterval?, unavailable: TimeInterval, awaitingSync: TimeInterval) {
+        self.received = received
+        self.processed = processed
+        self.unavailable = unavailable
+        self.awaitingSync = awaitingSync
+    }
 }
 
-public struct TimelineDaySnapshot: Sendable {
+public struct TimelineDaySnapshot: Codable, Equatable, Sendable {
     public let windows: [TimelineWindow]
     public let progress: TimelineDayProgress
+
+    public init(windows: [TimelineWindow], progress: TimelineDayProgress) {
+        self.windows = windows
+        self.progress = progress
+    }
 }
 
 public struct TimelineWindow: Codable, Equatable, Sendable, Identifiable {
