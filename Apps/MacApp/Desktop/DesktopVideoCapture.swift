@@ -51,7 +51,8 @@ import ScreenCaptureKit
         // Native NV12 full-range YCbCr goes directly into VideoToolbox hardware HEVC/H.264 encoder
         // without an extra BGRA -> NV12 color-space conversion pass.
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        // 30fps desktop pacing gives 2x bits-per-frame vs 60fps for crisp text and prevents UDP bufferbloat over Wi-Fi/5G.
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         configuration.queueDepth = 2
         configuration.showsCursor = true
         configuration.capturesAudio = false
@@ -79,9 +80,9 @@ import ScreenCaptureKit
         let pixels = CGSize(width: CGDisplayPixelsWide(displayID), height: CGDisplayPixelsHigh(displayID))
         keepAlive = Task {
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                // Content-adaptive still-frame keepalive (~3 fps when desktop is unchanged):
-                // preserves fresh RTP/keyframes while keeping idle bitrate minimal (~200 Kbps).
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                // Content-adaptive still-frame keepalive (~2 fps when desktop is unchanged):
+                // preserves fresh RTP/keyframes while keeping idle bitrate minimal.
                 guard output.repeatIdle(),
                       displayID == CGMainDisplayID(),
                       pixels == CGSize(width: CGDisplayPixelsWide(displayID), height: CGDisplayPixelsHigh(displayID)) else {
@@ -125,7 +126,7 @@ private final class DesktopVideoOutput: NSObject, SCStreamOutput, SCStreamDelega
     func repeatIdle() -> Bool {
         lock.withLock {
             guard !stopped, !failed else { return false }
-            if let latest, DispatchTime.now().uptimeNanoseconds - lastSent > 320_000_000 { emit(latest) }
+            if let latest, DispatchTime.now().uptimeNanoseconds - lastSent > 460_000_000 { emit(latest) }
             return true
         }
     }
