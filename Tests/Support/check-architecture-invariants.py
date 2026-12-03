@@ -309,6 +309,56 @@ def main() -> int:
     check("cachedLatestTimelineDay" in timeline_archive,
           "Timeline.swift: latestTimelineDay() must cache by (dataVersion, timelineRevision) alongside earliestTimelineDay()")
 
+    # 16. Repo-wide structural pattern sweeps (prevent fix-one-site, miss-siblings regressions)
+    swift_roots = [ROOT / "Apps", ROOT / "Packages"]
+    pager_state_re = re.compile(r"@State\s+(?:private\s+)?var\s+\w*pagerPhase\b")
+    for base_dir in swift_roots:
+        if not base_dir.exists():
+            continue
+        for swift_file in sorted(base_dir.rglob("*.swift")):
+            rel = swift_file.relative_to(ROOT).as_posix()
+            text = swift_file.read_text(encoding="utf-8", errors="replace")
+            if pager_state_re.search(text):
+                FAILURES.append(
+                    f"{rel}: horizontal pager must keep pagerPhase in a non-@Observable controller, never @State"
+                )
+            # Strip single-line comments before scanning for active .maintainFramerate usage
+            code_only = "\n".join(ln.split("//", 1)[0] for ln in text.splitlines())
+            if ".maintainFramerate" in code_only:
+                FAILURES.append(
+                    f"{rel}: must not use .maintainFramerate degradation preference (crushes crisp desktop text to 360p under RTT jitter)"
+                )
+
+    # Every SQL producer under Apps/MacApp/Context/ that mutates sources.revision must reconcile unadmitted jobs
+    context_dir = ROOT / "Apps/MacApp/Context"
+    update_sources_rev_re = re.compile(
+        r"(?:UPDATE\s+sources\s+SET[\s\S]{0,180}\brevision\s*=|ON\s+CONFLICT[\s\S]{0,120}DO\s+UPDATE[\s\S]{0,160}\brevision\s*=)",
+        re.IGNORECASE,
+    )
+    for py_file in sorted(context_dir.glob("*.py")):
+        rel = py_file.relative_to(ROOT).as_posix()
+        text = py_file.read_text(encoding="utf-8", errors="replace")
+        for match in update_sources_rev_re.finditer(text):
+            # Ignore non-sources tables (e.g. facts/documents/metadata ON CONFLICT)
+            snippet_before = text[max(0, match.start() - 120) : match.end()]
+            if "sources" not in snippet_before.lower():
+                continue
+            if rel != "Apps/MacApp/Context/context_store.py":
+                FAILURES.append(
+                    f"{rel}: must not mutate sources.revision outside context_store.py atomic job reconciliation"
+                )
+            else:
+                # Inspect the enclosing method body to verify jobs are reconciled alongside sources.revision
+                method_start = text.rfind("\n    def ", 0, match.start())
+                method_end = text.find("\n    def ", match.end())
+                method_body = text[
+                    (method_start if method_start != -1 else 0) : (method_end if method_end != -1 else len(text))
+                ]
+                check(
+                    "UPDATE jobs SET state='superseded'" in method_body,
+                    f"{rel}: method updating sources.revision near offset {match.start()} must atomically supersede stale unadmitted jobs",
+                )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
