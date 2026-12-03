@@ -63,7 +63,7 @@ struct CaptureWidgetEntry: TimelineEntry {
         guard fresh, let snapshot else { return (String(localized: "打开录音"), "arrow.up.forward", WatchWidgetRequest()) }
         switch snapshot.activity {
         case .recording:
-            return (String(localized: "暂停录音"), "pause.fill", snapshot.request(.pause))
+            return (String(localized: "查看录音"), "arrow.up.forward", WatchWidgetRequest())
         case .paused, .interrupted:
             return (String(localized: "继续录音"), "play.fill", snapshot.request(.resume))
         case .idle, .stopped:

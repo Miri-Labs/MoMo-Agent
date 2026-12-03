@@ -11,7 +11,6 @@ struct CaptureView: View {
     @State private var diagnosticSessionID: UUID?
     @State private var busy = false
     @State private var actionFailure: String?
-    @State private var markConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -59,12 +58,6 @@ struct CaptureView: View {
                 guard scenePhase == .active else { return }
                 await runtime.bootstrap()
             }
-            .task(id: markConfirmation) {
-                guard markConfirmation else { return }
-                do { try await Task.sleep(for: .seconds(2)); markConfirmation = false }
-                catch is CancellationError {}
-                catch { actionFailure = error.localizedDescription }
-            }
             .containerBackground(MoMoPalette.canvas, for: .navigation)
         }
         .foregroundStyle(MoMoPalette.ink)
@@ -76,19 +69,17 @@ struct CaptureView: View {
         (runtime.sessionID != nil && runtime.captureIntent != .stopped) ||
         showsCapacityStop || isRecording || runtime.captureActivity == .starting || runtime.isFinalizingCapture
     }
-    private var primaryPresentation: (title: String, icon: String, hint: String) {
-        if showsCapacityStop { return (String(localized: "重试录音"), "arrow.clockwise", String(localized: "空间恢复后重新尝试录音，已录下的内容会保留")) }
+    private var showsRecoveryControl: Bool {
+        hasActiveSession && !isRecording && runtime.captureActivity != .starting && !runtime.isFinalizingCapture
+    }
+    private var recoveryPresentation: (title: String, icon: String, hint: String) {
+        if showsCapacityStop {
+            return (String(localized: "重试录音"), "arrow.clockwise", String(localized: "空间恢复后重新尝试录音，已录下的内容会保留"))
+        }
         switch runtime.captureActivity {
-        case .starting:
-            return (String(localized: "正在启动"), "mic", String(localized: "正在准备声音采集，请稍候"))
-        case .recording:
-            return (String(localized: "静音"), "mic", String(localized: "暂停声音采集，已录下的内容会保留"))
         case .failed:
             return (String(localized: "重试录音"), "arrow.clockwise", String(localized: "重新尝试声音采集，已录下的内容会保留"))
-        case .idle, .interrupted, .stopped:
-            if runtime.captureIntent == .paused {
-                return (String(localized: "解除静音"), "mic.slash", String(localized: "恢复本次录音的声音采集"))
-            }
+        case .idle, .starting, .recording, .interrupted, .stopped:
             return (String(localized: "继续录音"), "mic", String(localized: "恢复被中断的声音采集，已录下的内容会保留"))
         }
     }
@@ -97,11 +88,11 @@ struct CaptureView: View {
         if runtime.isFinalizingCapture { return String(localized: "正在保存录音") }
         if showsCapacityStop { return runtime.diagnostic?.code == .lowSpace ? String(localized: "空间不足，已停止") : String(localized: "无法检查可用空间") }
         switch runtime.captureActivity {
-        case .idle: return runtime.captureIntent == .paused ? String(localized: "已静音") : String(localized: "准备录音")
+        case .idle: return String(localized: "准备录音")
         case .starting: return String(localized: "正在启动")
         case .recording: return String(localized: "持续录音中")
         case .interrupted: return runtime.requiresStartTap ? String(localized: "准备录音") : String(localized: "录音暂时中断")
-        case .stopped: return runtime.captureIntent == .paused ? String(localized: "已静音") : String(localized: "录音已结束")
+        case .stopped: return runtime.captureIntent == .paused ? String(localized: "录音已暂停") : String(localized: "录音已结束")
         case .failed: return String(localized: "录音已停止")
         }
     }
@@ -154,7 +145,6 @@ struct CaptureView: View {
                     .accessibilityHidden(true)
                 if !hasActiveSession {
                     Button {
-                        markConfirmation = false
                         perform {
                             if !runtime.captureReady { await runtime.bootstrap() }
                             guard runtime.captureReady else { return }
@@ -175,25 +165,18 @@ struct CaptureView: View {
                 }
             }
             .frame(maxHeight: .infinity)
-            if hasActiveSession {
-                HStack(alignment: .top, spacing: 12) { controls(diameter: diameter) }
+            if showsRecoveryControl {
+                HStack(alignment: .top, spacing: 12) { recoveryControl(diameter: diameter) }
                     .padding(.horizontal, 8)
             }
         }
     }
 
-    @ViewBuilder private func controls(diameter: CGFloat) -> some View {
-        control(title: primaryPresentation.title, icon: primaryPresentation.icon, id: "capture.primary", diameter: diameter) {
-            if isRecording { try await runtime.pause() }
-            else { try await runtime.resume() }
+    private func recoveryControl(diameter: CGFloat) -> some View {
+        control(title: recoveryPresentation.title, icon: recoveryPresentation.icon, id: "capture.primary", diameter: diameter) {
+            try await runtime.resume()
         }
-        .accessibilityHint(primaryPresentation.hint)
-        .frame(maxWidth: .infinity)
-        control(title: markConfirmation ? String(localized: "已标记") : String(localized: "标记"), icon: "flag", id: "capture.mark", diameter: diameter) {
-            try await runtime.mark()
-            markConfirmation = true
-        }
-        .disabled(!isRecording)
+        .accessibilityHint(recoveryPresentation.hint)
         .frame(maxWidth: .infinity)
     }
 
@@ -276,7 +259,6 @@ struct CaptureView: View {
                     }
                     if runtime.sessionID != nil && runtime.captureIntent != .stopped {
                         Button("结束录音", role: .destructive) {
-                            markConfirmation = false
                             perform {
                                 try await runtime.stop()
                                 presentedSheet = nil

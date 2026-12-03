@@ -35,7 +35,7 @@ Watch 采用固定的暖深色。画布为 `#161512`、控件表面 `#302C26`、
 
 ## 三端界面
 
-- **Apple Watch · 抬腕确认录音。** 顶部保留系统时间，主屏显示采集状态、随真实输入变化的点阵和常用操作。录音中可以静音、标记，从「更多」进入「录音信息」查看时长、同步详情或结束录音。圆钮和下方文字合为至少 44 × 44 pt 的点击区域。[采集界面](Apps/WatchApp/Features/Capture/CaptureView.swift)
+- **Apple Watch · 抬腕确认录音。** 顶部保留系统时间，主屏显示采集状态、实时心率与随真实输入变化的点阵波形；录音中主屏底部不放操作按钮以防误触，仅在中断或异常时展示恢复入口，从「更多」进入「录音信息」查看时长、同步详情或结束录音。[采集界面](Apps/WatchApp/Features/Capture/CaptureView.swift)
 - **iPhone · 对话、原始记录与记忆各有入口。** 底部依次为「聊天」「转录」「记忆」。聊天页把录音设备小标放在头像右下角，点开先就地看状态。转录按日期回看，手账贴纸可回到对应来源，原音波形可点按或横拖定位，纵向拖动留给阅读。整理好的内容进入记忆笔记本。[底部导航](Apps/iPhoneApp/Bootstrap/PhoneRootView.swift) · [时间线](Apps/iPhoneApp/Features/Library/LibraryView.swift) · [播放器交互](docs/implementation/player-interactions-20261109.md)
 - **Mac · 给阅读和工作留出空间。** 可收起的侧栏承载「首页」「记忆」「转录」，底部放运行状态与设置。保留原生窗口按钮和拖动区域，侧栏与正文各自的底色延伸到窗口顶部。设置采用左侧标签和说明、右侧当前值或控件的开放行。[桌面主界面与设置](Apps/MacApp/Desktop/DesktopViews.swift) · [窗口外观](Apps/MacApp/Desktop/DesktopWindowChrome.swift)
 

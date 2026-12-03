@@ -859,16 +859,16 @@ final class WatchNativeCaptureTests: XCTestCase {
         try await waitForFrames(frames + 8_000, in: runtime, timeout: .seconds(5))
         XCTAssertTrue(invalidations.values.isEmpty, "Frame progress must not invalidate phase-only recording controls.")
         XCTAssertEqual(publications, 1, "Repeated progress must coalesce while publication is suspended.")
-        try await runtime.pause()
+        try await runtime.stop()
         XCTAssertEqual(invalidations.values.count, 1, "A real phase change must still update the recording controls.")
-        XCTAssertEqual(runtime.captureState.intent, .paused)
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
         XCTAssertNil(runtime.epochID)
-        XCTAssertEqual(publications, 1, "Saving the pause must not wait for status delivery.")
+        XCTAssertEqual(publications, 1, "Saving the stop must not wait for status delivery.")
         await gate.releaseNext()
         let deadline = ContinuousClock.now + .seconds(5)
         while publications < 2, ContinuousClock.now < deadline { await Task.yield() }
-        XCTAssertEqual(publications, 2, "One deferred publication must include the latest paused state.")
-        XCTAssertEqual(lastActivity, .paused)
+        XCTAssertEqual(publications, 2, "One deferred publication must include the latest stopped state.")
+        XCTAssertEqual(lastActivity, .stopped)
     }
 
     func testLiveMeterPublishesBeforeAnyEncoderConsumerRuns() async throws {
@@ -1119,7 +1119,7 @@ final class WatchNativeCaptureTests: XCTestCase {
         }
     }
 
-    func testNativeMicrophoneRotatesAACPausesMarksResumesStopsAndReopens() async throws {
+    func testNativeMicrophoneRotatesAACStopsAndReopens() async throws {
         continueAfterFailure = false
         let fixture = try WatchComposition.makeSimulatorTest(runID: UUID())
         let runtime = fixture.runtime
@@ -1131,48 +1131,27 @@ final class WatchNativeCaptureTests: XCTestCase {
         try await waitForFrames(65 * 16_000, in: runtime, timeout: .seconds(95))
         let session = try XCTUnwrap(runtime.sessionID)
         let firstEpoch = try XCTUnwrap(runtime.epochID)
-        try await runtime.mark()
-        try await runtime.pause()
-        XCTAssertEqual(runtime.captureState.intent, .paused)
-        XCTAssertNil(runtime.epochID)
-
-        let store = try RecordingStore(rootURL: fixture.rootURL)
-        let firstChunks = try await store.pendingChunks()
-        XCTAssertGreaterThanOrEqual(firstChunks.count, 2, "The default 60-second boundary must be crossed by actual samples.")
-        XCTAssertTrue(firstChunks.contains { $0.envelope.manifest.frames.count == 60 * 16_000 })
-        let pausedSeconds = runtime.elapsedSeconds
-        XCTAssertGreaterThanOrEqual(pausedSeconds, 65)
-        try await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(runtime.elapsedSeconds, pausedSeconds, "Paused capture must not add wall-clock time.")
-
-        try await runtime.resume()
-        try await waitForFrames(3 * 16_000, in: runtime, timeout: .seconds(15))
-        let secondEpoch = try XCTUnwrap(runtime.epochID)
-        XCTAssertNotEqual(firstEpoch, secondEpoch)
         try await runtime.stop()
         XCTAssertEqual(runtime.captureState.intent, .stopped)
         XCTAssertNil(runtime.epochID)
 
+        let store = try RecordingStore(rootURL: fixture.rootURL)
         let chunks = try await store.pendingChunks()
+        XCTAssertGreaterThanOrEqual(chunks.count, 2, "The default 60-second boundary must be crossed by actual samples.")
+        XCTAssertTrue(chunks.contains { $0.envelope.manifest.frames.count == 60 * 16_000 })
+        let stoppedSeconds = runtime.elapsedSeconds
+        XCTAssertGreaterThanOrEqual(stoppedSeconds, 65)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(runtime.elapsedSeconds, stoppedSeconds, "Stopped capture must not add wall-clock time.")
+
         let events = try await store.pendingCaptureEvents()
-        let marks = events.compactMap { message -> CaptureMark? in
-            if case .captureMark(let mark) = message { return mark }
-            return nil
-        }
         let endings = events.compactMap { message -> CaptureEpochEnded? in
             if case .epochEnded(let end) = message { return end }
             return nil
         }
-        XCTAssertEqual(marks.count, 1)
-        XCTAssertEqual(marks.first?.epochID, firstEpoch)
-        XCTAssertEqual(Set(endings.map(\.epochID)), [firstEpoch, secondEpoch])
-        XCTAssertTrue(endings.contains { $0.epochID == firstEpoch && $0.reason == .paused })
-        XCTAssertTrue(endings.contains { $0.epochID == secondEpoch && $0.reason == .stopped })
+        XCTAssertEqual(Set(endings.map(\.epochID)), [firstEpoch])
+        XCTAssertTrue(endings.contains { $0.epochID == firstEpoch && $0.reason == .stopped })
         try validateAudio(chunks, endings: endings)
-        let firstEnd = try XCTUnwrap(endings.first { $0.epochID == firstEpoch })
-        let mark = try XCTUnwrap(marks.first)
-        XCTAssertGreaterThan(mark.sourceFrame, 0)
-        XCTAssertLessThanOrEqual(mark.sourceFrame, firstEnd.endFrame)
         let recordedFrames = chunks.reduce(Int64(0)) { $0 + $1.envelope.manifest.frames.count }
         XCTAssertEqual(runtime.elapsedSeconds, Double(recordedFrames) / 16_000, accuracy: 1.0 / 16_000)
         XCTAssertEqual(runtime.pendingChunkCount, chunks.count)
@@ -1199,7 +1178,6 @@ final class WatchNativeCaptureTests: XCTestCase {
             "sampleRate": 16_000,
             "wallClockElapsed": elapsed.description,
             "epochCount": endings.count,
-            "markCount": marks.count,
             "unacknowledgedOriginalCount": restoredChunks.count,
             "chunks": chunks.map { chunk in
                 let manifest = chunk.envelope.manifest
@@ -1259,8 +1237,7 @@ final class WatchNativeCaptureTests: XCTestCase {
         }
         audioDiagnostics.record("original_runtime_started")
         try await waitForFrames(3 * 16_000, in: first, timeout: .seconds(15))
-        try await first.mark()
-        try await first.pause()
+        try await first.stop()
         let sessionID = try XCTUnwrap(first.sessionID)
         let duration = first.elapsedSeconds
         let restored = try WatchComposition.makeSimulatorTest(runID: runID).runtime
@@ -1278,8 +1255,6 @@ final class WatchNativeCaptureTests: XCTestCase {
         let store = try RecordingStore(rootURL: fixture.rootURL)
         let retainedDuration = try await store.sealedDuration(sessionID: sessionID)
         XCTAssertEqual(retainedDuration, duration)
-        let events = try await store.pendingCaptureEvents()
-        XCTAssertEqual(events.filter { if case .captureMark = $0 { return true }; return false }.count, 1)
     }
 
     func testForegroundRecoversInterruptedRecordingWithoutEndNotificationAndWidgetResumeIsIdempotent() async throws {
