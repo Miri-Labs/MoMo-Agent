@@ -121,7 +121,11 @@ struct LibraryView: View {
             Button("好", role: .cancel) { navigationFailure = nil }
         } message: { Text(navigationFailure ?? "") }
         .task { page.scrollTo(id: timeline.selectedDay, anchor: .leading); await (onAppearRefresh ?? refresh)() }
-        .task(id: timeline.selectedDay) { await timeline.load(timeline.selectedDay) }
+        .task(id: timeline.selectedDay) {
+            await timeline.load(timeline.selectedDay)
+            guard !Task.isCancelled else { return }
+            timeline.preloadAdjacentDays(around: timeline.selectedDay)
+        }
         .task(id: "\(dayKey(timeline.selectedDay))|\(illustrations(for: timeline.selectedDay).map(\.id).joined(separator: ","))") {
             let dayItems = illustrations(for: timeline.selectedDay)
             guard dayItems.contains(where: { $0.coordinate != nil }) else { return }

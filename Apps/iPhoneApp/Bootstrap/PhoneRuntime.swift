@@ -398,12 +398,21 @@ final class PhoneRuntime {
         await refresh(reconcileFiles: false)
     }
 
-    func refresh(reconcileFiles: Bool = true, deferBurstProjection: Bool = false) async {
+    func refresh(reconcileFiles: Bool = true, awaitRemoteSync: Bool = false, deferBurstProjection: Bool = false) async {
         if reconcileFiles {
             remoteAgent.sourcesChanged()
-            lifeIllustrations.requestRefresh()
-            await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
-            uploader.requestUpload()
+            if awaitRemoteSync {
+                lifeIllustrations.requestRefresh()
+                await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                uploader.requestUpload()
+            } else {
+                lifeIllustrations.requestRefresh(minimumInterval: 30)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                    self.uploader.requestUpload()
+                }
+            }
         }
         let nowUptime = Double(DispatchTime.now().uptimeNanoseconds) * 1e-9
         if deferBurstProjection, !reconcileFiles, nowUptime - lastDocumentProjectionUptime < 10.0 {
