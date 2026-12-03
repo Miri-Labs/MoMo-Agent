@@ -63,7 +63,7 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertFalse(app.buttons["capture.primary"].exists)
     }
 
-    func testRecordMarkMuteRelaunchStartsFreshAndKeepsPendingAudio() throws {
+    func testRecordStopRelaunchStartsFreshAndKeepsPendingAudio() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["MOMO_WATCH_TEST_RUN_ID"] = UUID().uuidString
@@ -82,22 +82,19 @@ final class WatchCaptureJourneyTests: XCTestCase {
         start.tap()
         wait(start, matches: "exists == false")
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
-        wait(primary, matches: "label == %@", "静音")
+        // Pure waveform screen during active recording: no mute or mark controls.
+        XCTAssertFalse(primary.exists)
+        XCTAssertFalse(app.buttons["capture.mark"].exists)
         let elapsed = openDetails(in: app)
         let initial = try XCTUnwrap(elapsed.value as? String)
         wait(elapsed, matches: "value != %@", initial, timeout: 10)
-        closeDetails(in: app)
-        attach(app, name: "watch-recording-native-capture")
-        let mark = app.buttons["capture.mark"]
-        mark.tap()
-        wait(mark, matches: "label == %@", "已标记")
-        primary.tap()
-        wait(primary, matches: "label == %@ AND enabled == true", "解除静音")
-        XCTAssertFalse(start.exists)
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音")
-        let pausedDuration = try XCTUnwrap(openDetails(in: app).value as? String)
-        closeDetails(in: app)
-        attach(app, name: "watch-paused-after-native-capture")
+        let recordedDuration = try XCTUnwrap(elapsed.value as? String)
+        XCTAssertTrue(app.buttons["capture.stop"].exists)
+        app.buttons["capture.stop"].tap()
+        wait(start, matches: "hittable == true AND enabled == true")
+        XCTAssertFalse(primary.exists)
+        XCTAssertFalse(app.buttons["capture.mark"].exists)
+        attach(app, name: "watch-stopped-after-native-capture")
 
         app.terminate()
         app.launch()
@@ -105,17 +102,15 @@ final class WatchCaptureJourneyTests: XCTestCase {
         wait(start, matches: "label == %@ AND enabled == true", "轻触以开始")
         XCTAssertFalse(primary.exists)
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "准备录音")
-        XCTAssertNotEqual(pausedDuration, emptyDuration)
+        XCTAssertNotEqual(recordedDuration, emptyDuration)
         XCTAssertEqual(openDetails(in: app).value as? String, emptyDuration)
         closeDetails(in: app)
         start.tap()
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
-        wait(primary, matches: "label == %@", "静音")
+        XCTAssertFalse(primary.exists)
+        XCTAssertFalse(app.buttons["capture.mark"].exists)
         wait(openDetails(in: app), matches: "value != %@", emptyDuration, timeout: 10)
         closeDetails(in: app)
-        primary.tap()
-        wait(primary, matches: "label == %@ AND enabled == true", "解除静音")
-        XCTAssertFalse(start.exists)
         toolbarButton("capture.more", in: app).tap()
         XCTAssertTrue(app.buttons["capture.info"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["capture.stop"].exists)
@@ -124,6 +119,9 @@ final class WatchCaptureJourneyTests: XCTestCase {
         toolbarButton("capture.more.close", in: app).tap()
         _ = openDetails(in: app)
         XCTAssertTrue(app.buttons["capture.stop"].exists)
+        app.buttons["capture.stop"].tap()
+        wait(start, matches: "hittable == true AND enabled == true")
+        _ = openDetails(in: app)
         let pending = app.staticTexts["capture.pendingChunks"]
         wait(pending, matches: "label == %@", "2 个片段等待接收确认")
         wait(pending, matches: "hittable == true")

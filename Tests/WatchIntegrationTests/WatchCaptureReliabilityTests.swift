@@ -29,13 +29,13 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         try await waitForSamples(runtime, store: fixture.store)
         XCTAssertEqual(runtime.sessionID, session)
         XCTAssertNotEqual(runtime.epochID, firstEpoch)
-        try await runtime.pause()
+        try await runtime.stop()
         let chunks = try await fixture.store.pendingChunks()
         XCTAssertTrue(chunks.contains { $0.envelope.manifest.epochID == firstEpoch })
         XCTAssertEqual(Set(chunks.map { $0.envelope.manifest.epochID }).count, 2)
-        let paused = runtime.captureState
+        let stopped = runtime.captureState
         await runtime.handleAudioEvent(.interruptionEnded(shouldResume: false))
-        XCTAssertEqual(runtime.captureState, paused)
+        XCTAssertEqual(runtime.captureState, stopped)
         XCTAssertNil(runtime.epochID)
     }
 
@@ -269,10 +269,10 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let recordingIntent = try await fixture.store.intent(sessionID: sessionID)
         XCTAssertEqual(recordingIntent, .recording)
 
-        try await runtime.pause()
-        let pausedState = runtime.captureState
-        let pausedDuration = runtime.elapsedSeconds
-        XCTAssertEqual(pausedState.intent, .paused)
+        try await runtime.stop()
+        let stoppedState = runtime.captureState
+        let stoppedDuration = runtime.elapsedSeconds
+        XCTAssertEqual(stoppedState.intent, .stopped)
         XCTAssertNil(runtime.epochID)
         XCTAssertEqual(runtime.inputLevel, 0)
         let chunks = try await fixture.store.pendingChunks()
@@ -281,17 +281,17 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let endings = epochEndings(events)
         XCTAssertEqual(endings.count, 2)
         XCTAssertTrue(endings.contains { $0.epochID == firstEpoch && $0.reason == .interrupted })
-        XCTAssertTrue(endings.contains { $0.epochID == secondEpoch && $0.reason == .paused })
+        XCTAssertTrue(endings.contains { $0.epochID == secondEpoch && $0.reason == .stopped })
         try validateAudio(chunks, endings: endings)
 
         await runtime.handleAudioEvent(.interruptionEnded(shouldResume: true))
         await runtime.handleAudioEvent(.mediaServicesReset)
         let observationEnds = ContinuousClock.now + .milliseconds(500)
         repeat {
-            XCTAssertEqual(runtime.captureState, pausedState)
+            XCTAssertEqual(runtime.captureState, stoppedState)
             XCTAssertNil(runtime.epochID)
             XCTAssertEqual(runtime.inputLevel, 0)
-            XCTAssertEqual(runtime.elapsedSeconds, pausedDuration)
+            XCTAssertEqual(runtime.elapsedSeconds, stoppedDuration)
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < observationEnds
 
