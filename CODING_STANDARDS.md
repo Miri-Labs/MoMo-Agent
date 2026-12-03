@@ -57,3 +57,13 @@ Assume every iPhone ↔ Mac round trip may traverse Tailscale DERP (`0.8s–2.5s
 - **Remote Desktop Crisp Text, BWE Floor & Mobile Viewport Hygiene**:
   - `DesktopRTC` MUST use `RTCDegradationPreference.maintainResolution` (never `maintainFramerate`), lock `scaleResolutionDownBy = 1.0`, cap desktop pacing at `30 fps` (`DesktopVideoCapture.minimumFrameInterval = 1/30`), prefer HEVC / H.264 High Profile (`64xx`), and apply sender encodings + `peer.setBweMinBitrateBps(1_200_000, current: 3_500_000, max: 12_000_000)` AFTER `setLocalDescription(answer)` and on ICE connect so transient jitter can never trap libwebrtc in a low-bitrate 360p downscale loop.
   - `PhoneDesktopView` & `PhoneDesktopCanvas` MUST apply `.ignoresSafeArea(.keyboard, edges: .bottom)` and pan via `scrollView.contentInset.bottom` so opening the iOS keyboard never shrinks the desktop viewport, and MUST keep `scrollView.panGestureRecognizer` enabled in direct mode whenever zoomed in (`zoomScale > 1.02`) or keyboard is open so users are never trapped while zoomed.
+
+## 6. Automated Guardrails, Sibling Sweeps & Live Health Audits
+
+- **Automated Enforcement (Local + CI)**:
+  - Enable the tracked Git hook once per clone: `git config core.hooksPath .githooks`. Every `git push` automatically runs `python3 Tests/Support/check-architecture-invariants.py` (`~0.2s`).
+  - GitHub Actions (`.github/workflows/ci.yml`) runs both the static architecture invariants (including repo-wide Swift/Python pattern sweeps) and the core `Tests/AgentRuntime/` Python unit suite on every PR and push to `main`.
+- **Live Production Health Audit (`momo-doctor.py`)**:
+  - Before diagnosing latency/lag/quality regressions and after installing a local Mac/iPhone build, run `python3 Tests/Support/momo-doctor.py`. It audits read-only `context.sqlite` job/source consistency, current-session `desktop-momo_agent.log` error loops, `phone-link.log` polling storms & Mac handler p95 latency, `network-timing.json` Remote Desktop WebRTC quality, and live `/momo/v1/briefing/edition` single-RTT latency in `<300ms` without printing secrets, IPs, or user content.
+- **Sibling-Sweep Rule (Fix the Class, Not One File)**:
+  - Whenever fixing a structural defect (e.g. horizontal pager freeze, missing disk cache, `sources.revision` mutation without job reconciliation, blocking tab `.task`, idle polling storm, or WebRTC degradation preference), grep and audit **all sibling views/endpoints/producers** in the same PR and add a repo-wide static check in `Tests/Support/check-architecture-invariants.py` when the defect has a recognizable code signature.

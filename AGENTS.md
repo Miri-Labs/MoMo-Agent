@@ -2,7 +2,8 @@
 
 按任务分支按需查阅：
 - **真机安装 / Apple Watch 联调 / DDI 与隧道恢复**：先读 [install.md](install.md)，严格串行操作手表并独立读回版本。
-- **网络传输 / SQLite / 音频中继 / 评审**：先读 [CODING_STANDARDS.md](CODING_STANDARDS.md)，提交前跑 `python3 Tests/Support/check-architecture-invariants.py`。
+- **网络传输 / SQLite / 远端桌面 / 移动端页面与轮询 / 评审**：先读 [CODING_STANDARDS.md](CODING_STANDARDS.md)，修结构性问题必须做同类全仓排查（sibling sweep），提交前跑 `python3 Tests/Support/check-architecture-invariants.py`（建议启用 `git config core.hooksPath .githooks`）。
+- **卡顿 / 延迟 / 画质 / 后台任务诊断与验收**：先跑 `python3 Tests/Support/momo-doctor.py` 核对实机 SQLite 一致性、运行日志、轮询频次与 WebRTC 遥测，禁止仅凭本机 localhost 表现下结论。
 - **界面与品牌**：三端界面、品牌组件与宣发原图见 [design.md](design.md)。
 
 ## Agent skills
@@ -130,7 +131,7 @@ MoMo Agent 要成为持续了解用户、围绕用户目标提供帮助的个人
 
 - 对用户展示、交付说明与新产物名称统一使用 `主版本.次版本.修订号`，例如 `1.0.1`，不追加括号构建号。手机设置与手表“更多”读取各自包内的 `CFBundleShortVersionString`。
 - `Config/App.xcconfig` 是两端版本的唯一编辑入口。`MARKETING_VERSION` 使用三个非负整数；`CURRENT_PROJECT_VERSION` 是独立、持续递增的正整数，只用于系统安装与诊断。手机与内嵌手表的两项值必须分别一致。
-- 交付修复递增修订号；交付新增功能递增次版本并将修订号归零；不兼容的重大改版递增主版本并将后两位归零。针对同一交付版本的开发迭代无需逐提交改版；再次交付新产物时递增内部构建号。
+- 日常功能开发、问题修复与本机/真机覆盖安装只正常提交代码，**不自动递增版本号或创建 GitHub Release**；仅在用户明确要求发布正式 Release 时，按需递增版本号（修复递增修订号、新功能递增次版本并将修订号归零、重大不兼容改版递增主版本并将后两位归零，同时递增内部构建号）。
 - 版本改动随代码提交。不得通过命令行、Local.xcconfig、Info.plist 或 target 设置临时覆盖版本；`project.yml` 只引用共享值，生成工程用 XcodeGen 2.46.0 同步。
 - 交付前用 `Tests/Support/verify-release-bundle.py` 核对实际手机和内嵌手表包的版本格式及其与配置的一致性。记录 Git 提交和产物版本；已安装设备的版本单独验证。
 
