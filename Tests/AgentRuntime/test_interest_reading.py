@@ -1059,6 +1059,65 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             third = store.load_today_edition(now=1796250102.0)
             self.assertIn("2026-11-29", [s["day"] for s in third["edition_summaries"]])
 
+    def test_per_section_budgeting_preserves_connectors_and_schedule_under_large_vault(self) -> None:
+        huge_pack = {
+            "user_and_core_memory": {
+                "user_profile": "用户长期背景信息。" * 600,
+                "core_memory": "核心记忆锚点条目。" * 600,
+            },
+            "situation_and_schedule": {
+                "clock": {"iso_local": "2026-12-03T09:00:00+08:00"},
+                "schedule": {
+                    "upcoming_events": [{"title": "下午三点产品方案评审", "start_local": "15:00"}],
+                    "due_reminders": [{"title": "确认季度预算表", "due_local": "今天"}],
+                },
+            },
+            "recent_recordings_36h": [
+                {"source_id": "rec-1", "title": "项目同步会", "transcript_excerpt": "重点对齐了离线转写与多端同步排期。" * 80},
+            ],
+            "recent_journals": [
+                {"note": "journal/2026-12/2026-12-02.md", "excerpt": "昨日复盘长文内容。" * 400},
+            ],
+            "project_and_core_notes": [
+                {"note": f"projects/proj-{i}.md", "excerpt": f"项目活页长文细节 {i}。" * 250}
+                for i in range(4)
+            ],
+            "recent_chat_requests": [
+                {"at": "2026-12-03 08:30", "request_excerpt": "今天帮我重点盯一下周明的飞书私聊。"},
+            ],
+            "recent_connector_updates": [
+                {
+                    "id": "feishu:msg:om_dm_1",
+                    "connector": "feishu",
+                    "type": "feishu_message",
+                    "channel": "飞书私聊 (周明)",
+                    "sender": "周明",
+                    "awaiting_reply": True,
+                    "pending_hours": 12.5,
+                    "preview": "[周明] 请确认发布会案例页里的离线转写优势口径与自动摘要模块支持情况。",
+                }
+            ],
+        }
+
+        todos_prompt = ir.build_today_todos_prompt("2026-12-03", huge_pack)
+        self.assertIn("awaiting_reply", todos_prompt)
+        self.assertIn("飞书/邮件未回复来信优先抽取", todos_prompt)
+        self.assertNotIn("\n...[truncated]", todos_prompt)
+
+        json_part = todos_prompt.split("=== 用户近期多维上下文 ===\n", 1)[1]
+        parsed = json.loads(json_part)
+        self.assertEqual(parsed["recent_connector_updates"][0]["sender"], "周明")
+        self.assertIn("自动摘要模块支持情况", parsed["recent_connector_updates"][0]["preview"])
+        self.assertEqual(parsed["situation_and_schedule"]["schedule"]["upcoming_events"][0]["title"], "下午三点产品方案评审")
+        self.assertEqual(parsed["recent_chat_requests"][0]["request_excerpt"], "今天帮我重点盯一下周明的飞书私聊。")
+
+        # Sibling check: build_interest_reading_prompt also preserves recent_connector_updates without slicing raw JSON!
+        _, reading_user_prompt = ir.build_interest_reading_prompt(
+            {"day": "2026-12-03", "interest_pack": huge_pack, "ledger_block": "", "feedback_block": ""}
+        )
+        self.assertNotIn("\n...[truncated]", reading_user_prompt)
+        self.assertIn("自动摘要模块支持情况", reading_user_prompt)
+
 
 class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
     def test_cover_fallback_uses_real_og_image_first_and_generates_only_when_missing(self) -> None:

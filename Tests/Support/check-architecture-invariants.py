@@ -375,6 +375,14 @@ def main() -> int:
     check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
           "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
 
+    # 18. Context-pack per-section budgeting & full-window connector retention
+    ir_py = read("Apps/MacApp/Context/interest_reading.py")
+    check("pack_json[:" not in ir_py and "_serialize_budgeted_context_pack(" in ir_py,
+          "interest_reading.py: must use per-section budgeting (_serialize_budgeted_context_pack) instead of global pack_json[:N] truncation")
+    conn_py = read("Apps/MacApp/Context/connectors.py")
+    check('"awaiting_reply"' in conn_py and "int(limit) * 6" not in conn_py,
+          "connectors.py: recent_connector_digest must scan the full window per thread and reserve awaiting_reply DMs instead of limit * 6 truncation")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

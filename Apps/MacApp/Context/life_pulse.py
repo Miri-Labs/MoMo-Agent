@@ -1160,13 +1160,25 @@ def format_pulse_brief(
         if conn_items:
             lines.append("")
             lines.append("[近期外部连接器动态（飞书与邮件 · 只读，可用 connectors / search_memory 精读）]")
-            for ci in conn_items[:8]:
+            for ci in conn_items[:10]:
                 ci_title = str(ci.get("title") or "").strip()
                 if ci_title:
                     recall_seeds.append(ci_title)
                 ci_ch = str(ci.get("channel") or ci.get("connector") or "")
-                ci_prev = " ".join(str(ci.get("preview") or "").split())[:140]
-                lines.append(f"- [{ci.get('connector')}/{ci_ch}] {ci_title} | id=`{ci.get('id')}` | {ci_prev}")
+                is_awaiting = bool(ci.get("awaiting_reply"))
+                prev_cap = 380 if is_awaiting else 160
+                ci_prev = " ".join(str(ci.get("preview") or "").split())[:prev_cap]
+                pending_tag = ""
+                if is_awaiting:
+                    hrs = ci.get("pending_hours")
+                    pending_tag = (
+                        f" [待回复 · 已等待{hrs}h]"
+                        if isinstance(hrs, (int, float)) and hrs >= 0.5
+                        else " [待回复]"
+                    )
+                lines.append(
+                    f"- [{ci.get('connector')}/{ci_ch}]{pending_tag} {ci_title} | id=`{ci.get('id')}` | {ci_prev}"
+                )
         recall_seeds.extend(rec_digest["query_seeds"])
         recall_seeds.extend(chat_seeds)
 
@@ -1217,7 +1229,7 @@ def maybe_emit_pulse(
     situation = read_situational_context(store, data_dir=data_dir, now=now_ts)
     try:
         from connectors import recent_connector_digest
-        situation["recent_connectors"] = recent_connector_digest(store, hours=12.0, limit=8)
+        situation["recent_connectors"] = recent_connector_digest(store, hours=24.0, limit=10, now=now_ts)
     except Exception:
         situation["recent_connectors"] = []
     cfg = read_pulse_config(data_dir)

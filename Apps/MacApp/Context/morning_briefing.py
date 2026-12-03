@@ -318,6 +318,7 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
     recordings: list[dict] = []
     physiology: dict | None = None
     situation_digest: dict | None = None
+    connector_digest: list[dict] = []
     ctx_db = base / "context/context.sqlite"
     if ctx_db.is_file():
         try:
@@ -343,10 +344,16 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
                         },
                         "mobility": sit["mobility_and_place"],
                     }
+                try:
+                    from connectors import recent_connector_digest
+
+                    connector_digest = recent_connector_digest(store, hours=24.0, limit=12, now=now_ts)
+                except Exception:
+                    connector_digest = []
         except Exception:
             pass
 
-    has_rich = bool(recordings or physiology or situation_digest or journal_notes)
+    has_rich = bool(recordings or physiology or situation_digest or journal_notes or connector_digest)
 
     # Build backward-compatible evidence list for morning_briefing_evidence callers.
     evidence_list: list[dict] = list(chat_items)
@@ -358,17 +365,6 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
         evidence_list.append({"physiology_and_recovery": physiology})
     if situation_digest:
         evidence_list.append({"situation_and_schedule": situation_digest})
-    connector_digest: list[dict] = []
-    try:
-        from connectors import recent_connector_digest
-
-        cstore = ContextStore(base / "context")
-        try:
-            connector_digest = recent_connector_digest(cstore, hours=24.0, limit=12)
-        finally:
-            cstore.close()
-    except Exception:
-        connector_digest = []
 
     if proactive_prefs:
         evidence_list.append({"proactive_preferences": proactive_prefs})
@@ -475,7 +471,7 @@ def build_morning_briefing_prompt(
     return (
         opening
         + "### 核心取舍与分寸原则（极其重要）\n"
-        "1. **拒绝只看聊天框、严禁让“调试 MoMo 自身”喧宾夺主**：资料包同时包含【近36小时真实录音（`recent_recordings_36h`）与昨日日志（`recent_journals`）】、【睡眠与生理恢复（`physiology_and_recovery`）】、【今日日程待办与设备状态（`situation_and_schedule`）】以及【聊天记录（`recent_chat_requests`）】。用户在聊天框里测试/调试 MoMo 软件本身的元对话权重最低；**务必优先提炼会议/对话录音里的真实业务推进、外部合作/投资人会面与个人安排**！\n"
+        "1. **拒绝只看聊天框、严禁让“调试 MoMo 自身”喧宾夺主**：资料包同时包含【近36小时真实录音（`recent_recordings_36h`）与昨日日志（`recent_journals`）】、【睡眠与生理恢复（`physiology_and_recovery`）】、【今日日程待办与设备状态（`situation_and_schedule`）】、【近期飞书与邮件动态（`recent_connector_updates`）】以及【聊天记录（`recent_chat_requests`）】。用户在聊天框里测试/调试 MoMo 软件本身的元对话权重最低；**务必优先提炼会议/对话录音里的真实业务推进、外部合作/投资人会面、隔夜或近期标注 `awaiting_reply: true` 且尚未回复的重要飞书私聊/邮件咨询，以及个人安排**！\n"
         "2. **自然融入生理恢复与精力节律**：结合最近一次睡眠时长与深睡/REM、最新 HRV 与静息心率相对 7 日基线的变化、昨日步数/运动消耗，给出 1–2 句温暖克制的精力与今日节奏建议（注意核对睡眠记录的 `end_local` 日期：若是前一晚而非昨晚的睡眠，如实说明“昨晚尚未同步新睡眠记录，参考目前静息心率/HRV……”而绝不张冠李戴；不作医疗诊断）。若手表或手机电量偏低且有外出/会议安排，可顺带轻声提醒一句。\n"
         "3. **事实边界与视野谦逊**：未勾选待办不代表用户线下没办完；录音中未确认身份的他人发言不强安到用户头上；不暴露 UUID、API 名或内部路径。\n"
         "4. **精炼好读（拒绝冗长水文）**：除底部 `## 卡片：` 区域外，简报可见正文控制在 **200–300 字左右**，结构固定如下：\n\n"

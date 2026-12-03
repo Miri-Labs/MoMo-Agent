@@ -32,7 +32,7 @@ CONNECTOR_KINDS = ("feishu", "email")
 MAX_ITEM_CONTENT_CHARS = 16_000
 DEFAULT_SYNC_DAYS = 7
 DEFAULT_MAX_EMAILS = 80
-DEFAULT_MAX_FEISHU_CHATS = 20
+DEFAULT_MAX_FEISHU_CHATS = 50
 DEFAULT_MAX_FEISHU_MESSAGES_PER_CHAT = 20
 DEFAULT_MAX_FEISHU_DOCS = 20
 
@@ -1038,6 +1038,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
         # 1. Sync recent group chats + discovered P2P (private) chats & messages (read-only)
         start_sec = int(time.time() - DEFAULT_SYNC_DAYS * 86400)
         chat_entries: list[tuple[str, str]] = []
+        chat_modes: dict[str, str] = {}
         seen_chat_ids: set[str] = set()
 
         def _is_muted(cid: str, cname: str) -> bool:
@@ -1055,8 +1056,10 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
             for chat in ((chats_res.get("data") or {}).get("items") or [])[:DEFAULT_MAX_FEISHU_CHATS]:
                 cid = str(chat.get("chat_id") or "").strip()
                 cname = str(chat.get("name") or chat.get("description") or "飞书群聊").strip()
+                cmode = str(chat.get("chat_mode") or "group").strip().lower()
                 if cid and cid not in seen_chat_ids:
                     seen_chat_ids.add(cid)
+                    chat_modes[cid] = cmode
                     if not _is_muted(cid, cname):
                         chat_entries.append((cid, cname))
         except ConnectorError:
@@ -1120,8 +1123,14 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
             if members:
                 member_names.update(members)
                 peers = [name for mid, name in members.items() if mid != owner_open_id]
-                cname = f"飞书私聊 ({peers[0]})" if peers else f"飞书私聊 ({cid[-6:]})"
+                if len(members) > 2 or (owner_open_id and len(peers) > 1):
+                    chat_modes[cid] = "group"
+                    cname = f"飞书群聊 ({peers[0]}等{len(members)}人)" if peers else f"飞书群聊 ({cid[-6:]})"
+                else:
+                    chat_modes[cid] = "p2p"
+                    cname = f"飞书私聊 ({peers[0]})" if peers else f"飞书私聊 ({cid[-6:]})"
             else:
+                chat_modes[cid] = "p2p"
                 cname = f"飞书私聊 ({cid[-6:]})"
             p2p_chat_names[cid] = cname
             chat_entries.append((cid, cname))
@@ -1150,6 +1159,18 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
             except ConnectorError:
                 continue
             items = (msg_res.get("data") or {}).get("items") or []
+            non_self_sids = {
+                str(((m.get("sender") or {}).get("id")) or "").strip()
+                for m in items
+                if not m.get("deleted")
+                and not (ignore_bots and _is_feishu_bot_message(m))
+                and str(((m.get("sender") or {}).get("id")) or "").strip() not in ("", owner_open_id)
+            }
+            if len(non_self_sids) >= 2 and chat_modes.get(chat_id) == "p2p":
+                chat_modes[chat_id] = "group"
+                if chat_name.startswith("飞书私聊 ("):
+                    chat_name = chat_name.replace("飞书私聊 (", "飞书群聊 (", 1)
+                    p2p_chat_names[chat_id] = chat_name
             for m in items:
                 if m.get("deleted"):
                     continue
@@ -1204,6 +1225,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                     occurred_at=occurred_at,
                     metadata={
                         "chat_id": chat_id,
+                        "chat_mode": chat_modes.get(chat_id, ""),
                         "message_id": mid,
                         "msg_type": mtype,
                         "sender_type": sender_type,
@@ -1420,24 +1442,90 @@ def read_connector_item(store, item_id: str) -> dict[str, Any] | None:
     return out
 
 
-def recent_connector_digest(store, *, hours: float = 24.0, limit: int = 12) -> list[dict[str, Any]]:
+_P2P_CHANNEL_RE = re.compile(r"^飞书私聊(?:\s*\(([^)]+)\))?")
+_SENDER_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
+_TRIVIAL_ACK_RE = re.compile(
+    r"^(?:好|好的|好滴|好哒|行|行吧|收到|嗯|嗯嗯|哦|哦哦|明白|了解|知道了|没问题|"
+    r"谢谢|多谢|感谢|辛苦|辛苦了|可以|ok|okay|k|thx|thanks|thank you|got it|roger|sure|"
+    r"(?:\[[^\]]{1,8}\]\s*)+)[！!。.~～,，\s]*$",
+    re.IGNORECASE,
+)
+_AUTOMATED_EMAIL_RE = re.compile(
+    r"(?:noreply|no-reply|donotreply|mailer-daemon|notification|newsletter|"
+    r"digest@|updates@|alert@|unsubscribe|退订)",
+    re.IGNORECASE,
+)
+
+
+def _extract_feishu_clean_line(raw_preview: str, channel: str) -> str:
+    clean = str(raw_preview or "").strip()
+    prefix = f"[{channel}] "
+    if channel and clean.startswith(prefix):
+        clean = clean[len(prefix):].strip()
+    return clean
+
+
+def _is_trivial_closing_ack(clean_line: str) -> bool:
+    body = _SENDER_PREFIX_RE.sub("", clean_line).strip()
+    if not body:
+        return True
+    if "?" in body or "？" in body:
+        return False
+    return bool(_TRIVIAL_ACK_RE.fullmatch(body))
+
+
+def _infer_feishu_chat_mode(msgs: list[dict[str, Any]], tid: str, non_self_sids: set[str]) -> str:
+    for m in reversed(msgs):
+        cmode = str(m["_meta"].get("chat_mode") or "").strip().lower()
+        if cmode in ("group", "topic"):
+            return "group"
+        if cmode == "p2p":
+            return "group" if len(non_self_sids) >= 2 else "p2p"
+
+    channel = str(msgs[-1].get("channel") or "").strip()
+    match = _P2P_CHANNEL_RE.match(channel)
+    if not match:
+        return "group"
+    if len(non_self_sids) >= 2:
+        return "group"
+
+    ch_peer = (match.group(1) or "").strip()
+    if ch_peer and tid and ch_peer != tid[-6:]:
+        for m in msgs:
+            if m["_meta"].get("is_self"):
+                continue
+            disp = str(m["_meta"].get("sender_name") or m.get("sender") or "").strip()
+            if disp and not disp.startswith(("ou_", "on_")) and disp != ch_peer:
+                return "group"
+    return "p2p"
+
+
+def recent_connector_digest(
+    store,
+    *,
+    hours: float = 24.0,
+    limit: int = 12,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
     """Compact, thread-grouped recent Feishu & Email items for Life Pulse, Morning Briefing, and Dream.
 
-    Bot/app alert messages are excluded, and fragmented Feishu messages in the same chat thread
-    are grouped into a single readable conversation entry so chatty threads don't crowd out other items.
+    Scans the full lookback window across threads, detects 1v1 DMs / direct inquiries awaiting
+    an owner reply (`awaiting_reply: True`), reserves slots so overnight or daytime unanswered DMs
+    are never evicted by chatty group threads or cloud docs, and preserves full multi-message questions.
     """
     ensure_connector_tables(store.db)
-    since = time.time() - max(1.0, hours) * 3600.0
-    raw_limit = max(24, min(200, int(limit) * 6))
+    now_ts = time.time() if now is None else float(now)
+    since = now_ts - max(1.0, hours) * 3600.0
+    cap = max(1, int(limit))
     rows = store.db.execute(
-        "SELECT id, connector, item_type, thread_id, title, sender, channel, substr(content, 1, 320) AS preview, occurred_at, metadata "
-        "FROM connector_items WHERE occurred_at>=? ORDER BY occurred_at DESC LIMIT ?",
-        (since, raw_limit),
+        "SELECT id, connector, item_type, thread_id, title, sender, channel, "
+        "substr(content, 1, 800) AS preview, occurred_at, metadata "
+        "FROM connector_items WHERE occurred_at>=? AND occurred_at<=? "
+        "ORDER BY occurred_at DESC LIMIT 2000",
+        (since, now_ts + 300.0),
     ).fetchall()
 
-    digest: list[dict[str, Any]] = []
-    feishu_threads: dict[str, dict[str, Any]] = {}
-
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for r in rows:
         it = dict(r)
         try:
@@ -1447,79 +1535,177 @@ def recent_connector_digest(store, *, hours: float = 24.0, limit: int = 12) -> l
         policy_action = str(meta.get("policy_action") or "allow").strip().lower()
         if policy_action in ("drop", "archive_only"):
             continue
-        is_highlight = policy_action == "highlight"
         if it["connector"] == "feishu" and it["item_type"] == "feishu_message":
             sid = str(meta.get("sender_id") or it.get("sender") or "").strip().lower()
             mtype = str(meta.get("msg_type") or "").strip().lower()
             stype = str(meta.get("sender_type") or "").strip().lower()
             if sid.startswith("cli_") or mtype in ("interactive", "system") or (stype and stype != "user"):
                 continue
-            tid = str(it.get("thread_id") or "").strip()
-            if tid and tid in feishu_threads:
-                entry = feishu_threads[tid]
-                entry["message_count"] += 1
-                if is_highlight:
-                    entry["highlighted"] = True
-                if len(entry["_snippets"]) < 4:
-                    clean_line = str(it["preview"] or "").strip()
-                    prefix = f"[{it['channel']}] "
-                    if clean_line.startswith(prefix):
-                        clean_line = clean_line[len(prefix):].strip()
-                    if clean_line:
-                        entry["_snippets"].append(clean_line[:110])
-                continue
-            if len(digest) >= limit and not is_highlight:
-                continue
-            first_line = str(it["preview"] or "").strip()
-            prefix = f"[{it['channel']}] "
-            if first_line.startswith(prefix):
-                first_line = first_line[len(prefix):].strip()
-            entry = {
-                "id": it["id"],
-                "connector": it["connector"],
-                "type": it["item_type"],
-                "thread_id": tid,
-                "channel": it["channel"],
-                "sender": it["sender"],
-                "is_self": bool(meta.get("is_self")),
-                "highlighted": is_highlight,
-                "title": it["title"],
-                "preview": first_line[:220],
-                "occurred_at": it["occurred_at"],
-                "message_count": 1,
-                "_snippets": [first_line[:110]] if first_line else [],
-            }
-            if tid:
-                feishu_threads[tid] = entry
-            digest.append(entry)
-        else:
-            if len(digest) >= limit and not is_highlight:
-                continue
-            digest.append(
-                {
-                    "id": it["id"],
-                    "connector": it["connector"],
-                    "type": it["item_type"],
-                    "thread_id": it.get("thread_id") or "",
-                    "channel": it["channel"],
-                    "sender": it["sender"],
-                    "is_self": bool(meta.get("is_self")),
-                    "highlighted": is_highlight,
-                    "title": it["title"],
-                    "preview": str(it["preview"] or "")[:240],
-                    "occurred_at": it["occurred_at"],
-                }
-            )
+        it["_meta"] = meta
+        it["_highlighted"] = policy_action == "highlight"
+        tid = str(it.get("thread_id") or "").strip()
+        gkey = (str(it["connector"]), str(it["item_type"]), tid or str(it["id"]))
+        grouped.setdefault(gkey, []).append(it)
 
-    for entry in digest:
-        snippets = entry.pop("_snippets", None)
-        if snippets and entry.get("message_count", 1) > 1:
-            # Show chronological order (oldest -> newest) for multi-message thread context.
-            ordered = list(reversed(snippets))
-            entry["preview"] = " / ".join(ordered)[:260]
-    # Boost highlighted VIP/priority items to the top while keeping recency order within each tier.
-    digest.sort(key=lambda e: (0 if e.get("highlighted") else 1, -float(e.get("occurred_at") or 0.0)))
-    return digest[:limit]
+    entries: list[dict[str, Any]] = []
+    for gkey, msgs in grouped.items():
+        msgs.sort(key=lambda m: float(m.get("occurred_at") or 0.0))
+        latest = msgs[-1]
+        latest_meta = latest["_meta"]
+        latest_is_self = bool(latest_meta.get("is_self"))
+        any_self = any(bool(m["_meta"].get("is_self")) for m in msgs)
+        highlighted = any(m["_highlighted"] for m in msgs)
+        tid = str(latest.get("thread_id") or "").strip()
+        item_type = str(latest["item_type"])
+        chat_mode = ""
+        is_dm = False
+        awaiting_reply = False
+
+        if latest["connector"] == "feishu" and item_type == "feishu_message":
+            non_self_sids = {
+                str(m["_meta"].get("sender_id") or m.get("sender") or "").strip()
+                for m in msgs
+                if not m["_meta"].get("is_self") and str(m["_meta"].get("sender_id") or m.get("sender") or "").strip()
+            }
+            chat_mode = _infer_feishu_chat_mode(msgs, tid, non_self_sids)
+            is_dm = chat_mode == "p2p"
+
+            last_self_idx = -1
+            for idx, m in enumerate(msgs):
+                if m["_meta"].get("is_self"):
+                    last_self_idx = idx
+
+            if is_dm and not latest_is_self:
+                trailing_msgs = msgs[last_self_idx + 1 :]
+                trailing_clean = [
+                    _extract_feishu_clean_line(str(m.get("preview") or ""), str(m.get("channel") or ""))
+                    for m in trailing_msgs
+                ]
+                trailing_bodies = [_SENDER_PREFIX_RE.sub("", ln).strip() for ln in trailing_clean if ln]
+                combined_trailing = " ".join(b for b in trailing_bodies if b).strip()
+                if combined_trailing:
+                    if not any_self:
+                        awaiting_reply = not (
+                            len(trailing_msgs) == 1
+                            and len(combined_trailing) <= 4
+                            and _is_trivial_closing_ack(combined_trailing)
+                        )
+                    else:
+                        awaiting_reply = not _is_trivial_closing_ack(combined_trailing)
+
+            clean_lines = [
+                _extract_feishu_clean_line(str(m.get("preview") or ""), str(m.get("channel") or ""))
+                for m in msgs
+            ]
+            clean_lines = [ln for ln in clean_lines if ln]
+            if not clean_lines:
+                preview = ""
+            elif len(clean_lines) == 1:
+                preview = clean_lines[0][: (450 if awaiting_reply else 240)]
+            elif awaiting_reply:
+                tail_lines = clean_lines[-6:]
+                per_msg_cap = max(180, 660 // len(tail_lines))
+                preview = " / ".join(ln[:per_msg_cap] for ln in tail_lines)[:680]
+            else:
+                tail_lines = clean_lines[-4:]
+                preview = " / ".join(ln[:140] for ln in tail_lines)[:320]
+
+            entry = {
+                "_key": gkey,
+                "_is_dm": is_dm,
+                "_any_self": any_self,
+                "id": latest["id"],
+                "connector": latest["connector"],
+                "type": item_type,
+                "thread_id": tid,
+                "channel": latest["channel"],
+                "sender": latest["sender"],
+                "is_self": latest_is_self,
+                "highlighted": highlighted,
+                "awaiting_reply": awaiting_reply,
+                **(
+                    {"pending_hours": round(max(0.0, now_ts - float(latest["occurred_at"])) / 3600.0, 1)}
+                    if awaiting_reply
+                    else {}
+                ),
+                "chat_mode": chat_mode,
+                "title": latest["title"],
+                "preview": preview,
+                "occurred_at": latest["occurred_at"],
+                "message_count": len(msgs),
+            }
+        else:
+            if item_type == "email" and not latest_is_self and not any_self:
+                probe = f"{latest.get('sender') or ''} {latest.get('title') or ''} {str(latest.get('preview') or '')[:300]}"
+                awaiting_reply = not bool(_AUTOMATED_EMAIL_RE.search(probe))
+            preview = str(latest.get("preview") or "")[: (400 if awaiting_reply else 240)]
+            entry = {
+                "_key": gkey,
+                "_is_dm": False,
+                "_any_self": any_self,
+                "id": latest["id"],
+                "connector": latest["connector"],
+                "type": item_type,
+                "thread_id": tid,
+                "channel": latest["channel"],
+                "sender": latest["sender"],
+                "is_self": latest_is_self,
+                "highlighted": highlighted,
+                "awaiting_reply": awaiting_reply,
+                **(
+                    {"pending_hours": round(max(0.0, now_ts - float(latest["occurred_at"])) / 3600.0, 1)}
+                    if awaiting_reply
+                    else {}
+                ),
+                "title": latest["title"],
+                "preview": preview,
+                "occurred_at": latest["occurred_at"],
+            }
+        entries.append(entry)
+
+    # 1. Always preserve highlighted VIP/priority items first.
+    highlighted_items = sorted(
+        (e for e in entries if e["highlighted"]),
+        key=lambda e: -float(e.get("occurred_at") or 0.0),
+    )
+    selected: list[dict[str, Any]] = highlighted_items[:cap]
+    selected_keys = {e["_key"] for e in selected}
+
+    # 2. Reserve guaranteed slots for awaiting_reply 1v1 DMs & personal emails so busy daytime chats
+    #    or cloud docs cannot evict unanswered overnight/daytime inquiries.
+    if len(selected) < cap:
+        awaiting_cap = min(max(2, cap // 2), cap - len(selected))
+        awaiting_candidates = sorted(
+            (e for e in entries if e["_key"] not in selected_keys and e["awaiting_reply"]),
+            key=lambda e: (
+                0 if (e["_is_dm"] and not e["_any_self"]) else (1 if e["_is_dm"] else 2),
+                -float(e.get("occurred_at") or 0.0),
+            ),
+        )
+        for e in awaiting_candidates[:awaiting_cap]:
+            selected.append(e)
+            selected_keys.add(e["_key"])
+
+    # 3. Fill remaining slots by recency across all remaining threads/docs.
+    if len(selected) < cap:
+        remaining = sorted(
+            (e for e in entries if e["_key"] not in selected_keys),
+            key=lambda e: -float(e.get("occurred_at") or 0.0),
+        )
+        selected.extend(remaining[: cap - len(selected)])
+
+    selected.sort(
+        key=lambda e: (
+            0 if e["highlighted"] else (1 if e["awaiting_reply"] else 2),
+            0 if (e["awaiting_reply"] and not e["_any_self"]) else 1,
+            -float(e.get("occurred_at") or 0.0),
+        )
+    )
+    for e in selected:
+        e.pop("_key", None)
+        e.pop("_is_dm", None)
+        e.pop("_any_self", None)
+    return selected[:cap]
 
 
 # ── Live Read-Only Agent Tools & Channel Muting ──────────────────────────────

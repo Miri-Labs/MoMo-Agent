@@ -670,6 +670,257 @@ class ConnectorsTests(unittest.TestCase):
         deleted = connectors.delete_connector_policy_rule(self.data, self.store, "archive-billing")
         self.assertTrue(deleted["deleted"])
 
+    def test_recent_connector_digest_retains_unanswered_dm_beyond_72_msgs_and_distinguishes_groups_and_replied(self):
+        now = time.time()
+
+        # 1. Seed a 12.5-hour-old 1v1 P2P Feishu DM with 2 consecutive detailed questions (>260 chars total, no reply from owner)
+        q1 = "周明凌晨咨询一下，下周春季发布会的客户案例页里，离线转写准确率相对通用模型到底怎么测出来的，优势具体体现在哪里？"
+        q2 = "另外第二块产品能力表格里，我们需要确认一下是否支持实时会议纪要、多语种摘要以及自动提取行动项这几个核心能力模块。"
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_dm_q1",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_zhouming",
+            title="飞书私聊 (周明) · 春季发布会",
+            sender="周明",
+            channel="飞书私聊 (周明)",
+            content=f"[飞书私聊 (周明)] [周明] {q1}",
+            occurred_at=now - 12.6 * 3600,
+            metadata={
+                "chat_id": "oc_dm_zhouming",
+                "chat_mode": "p2p",
+                "sender_id": "ou_zhouming",
+                "sender_name": "周明",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "policy_action": "allow",
+            },
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_dm_q2",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_zhouming",
+            title="飞书私聊 (周明) · 产品能力",
+            sender="周明",
+            channel="飞书私聊 (周明)",
+            content=f"[飞书私聊 (周明)] [周明] {q2}",
+            occurred_at=now - 12.5 * 3600,
+            metadata={
+                "chat_id": "oc_dm_zhouming",
+                "chat_mode": "p2p",
+                "sender_id": "ou_zhouming",
+                "sender_name": "周明",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "policy_action": "allow",
+            },
+        )
+
+        # 2. Seed an already-replied 1v1 DM (owner sent the latest message) -> MUST NOT be awaiting_reply
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_replied_1",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_replied",
+            title="飞书私聊 (林浩) · 报价确认",
+            sender="林浩",
+            channel="飞书私聊 (林浩)",
+            content="[飞书私聊 (林浩)] [林浩] 明天的报价表能先发我看一眼吗？",
+            occurred_at=now - 10.0 * 3600,
+            metadata={"chat_id": "oc_dm_replied", "sender_id": "ou_linhao", "sender_name": "林浩", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_replied_2",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_replied",
+            title="飞书私聊 (林浩) · 已发",
+            sender="我（主人）",
+            channel="飞书私聊 (林浩)",
+            content="[飞书私聊 (林浩)] [我（主人）] 已经发到你邮箱了，查收一下。",
+            occurred_at=now - 9.5 * 3600,
+            metadata={"chat_id": "oc_dm_replied", "sender_id": "ou_owner", "sender_type": "user", "msg_type": "text", "is_self": True, "policy_action": "allow"},
+        )
+
+        # 3. Seed a back-and-forth DM ending with a trivial closing ack ("好的") -> MUST NOT be awaiting_reply
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_ack_1",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_ack",
+            title="飞书私聊 (陈雪) · 会议改期",
+            sender="我（主人）",
+            channel="飞书私聊 (陈雪)",
+            content="[飞书私聊 (陈雪)] [我（主人）] 下午改到三点可以吗？",
+            occurred_at=now - 4.0 * 3600,
+            metadata={"chat_id": "oc_dm_ack", "sender_id": "ou_owner", "sender_type": "user", "msg_type": "text", "is_self": True, "policy_action": "allow"},
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_ack_2",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_ack",
+            title="飞书私聊 (陈雪) · 好的",
+            sender="陈雪",
+            channel="飞书私聊 (陈雪)",
+            content="[飞书私聊 (陈雪)] [陈雪] 好的",
+            occurred_at=now - 3.9 * 3600,
+            metadata={"chat_id": "oc_dm_ack", "sender_id": "ou_chenxue", "sender_name": "陈雪", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+        )
+
+        # 4. Seed 27 active group threads + 80 newer messages (even some mislabeled "飞书私聊 (...)" with 2+ speakers) + 5 cloud docs
+        for g in range(27):
+            tid = f"oc_group_{g:02d}"
+            ch_label = f"飞书私聊 (某群成员{g})" if g < 10 else f"研发项目群{g}"
+            for m in range(3):
+                sender_id = f"ou_grp_{g}_{m}"
+                connectors._upsert_connector_item(
+                    self.store,
+                    item_id=f"feishu:msg:om_grp_{g}_{m}",
+                    connector="feishu",
+                    item_type="feishu_message",
+                    thread_id=tid,
+                    title=f"{ch_label} · 讨论{m}",
+                    sender=f"同事{g}_{m}",
+                    channel=ch_label,
+                    content=f"[{ch_label}] [同事{g}_{m}] 日常同步消息 {g}-{m}",
+                    occurred_at=now - (g * 3 + m) * 120.0,
+                    metadata={
+                        "chat_id": tid,
+                        "sender_id": sender_id,
+                        "sender_type": "user",
+                        "msg_type": "text",
+                        "is_self": False,
+                        "policy_action": "allow",
+                    },
+                )
+        for d in range(5):
+            connectors._upsert_connector_item(
+                self.store,
+                item_id=f"feishu:doc:dox_{d}",
+                connector="feishu",
+                item_type="feishu_doc",
+                thread_id=f"dox_{d}",
+                title=f"周会文档_{d}",
+                sender="主人",
+                channel="飞书云文档",
+                content=f"# 周会文档_{d}\n内容",
+                occurred_at=now - (d + 1) * 60.0,
+                metadata={"token": f"dox_{d}", "type": "docx"},
+            )
+
+        # Both limit=12 (Today Todo / Briefing) and limit=8 (Life Pulse) retain 周明's 12.5h unanswered DM!
+        for lim in (12, 8):
+            digest = connectors.recent_connector_digest(self.store, hours=24.0, limit=lim, now=now)
+            self.assertEqual(len(digest), lim)
+            by_tid = {d["thread_id"]: d for d in digest}
+            self.assertIn("oc_dm_zhouming", by_tid)
+            dm_entry = by_tid["oc_dm_zhouming"]
+            self.assertTrue(dm_entry["awaiting_reply"])
+            self.assertGreaterEqual(dm_entry["pending_hours"], 12.4)
+            # Both questions must remain intact without getting clipped at 260 chars
+            self.assertIn("离线转写准确率", dm_entry["preview"])
+            self.assertIn("自动提取行动项这几个核心能力模块", dm_entry["preview"])
+            # Mislabeled multi-speaker group chats must NOT be promoted as awaiting_reply DMs
+            for g in range(10):
+                tid = f"oc_group_{g:02d}"
+                if tid in by_tid:
+                    self.assertFalse(by_tid[tid]["awaiting_reply"])
+            # Replied & trivial-ack threads must NOT be awaiting_reply
+            self.assertFalse(by_tid.get("oc_dm_replied", {}).get("awaiting_reply", False))
+            self.assertFalse(by_tid.get("oc_dm_ack", {}).get("awaiting_reply", False))
+
+    def test_feishu_sync_marks_multi_member_discovered_chats_as_group_and_sets_chat_mode(self):
+        now = time.time()
+        connectors.save_connectors_config(
+            self.data,
+            {
+                "email": {},
+                "feishu": {
+                    "domain": "feishu",
+                    "app_id": "cli_test",
+                    "app_secret": "sec_test",
+                    "access_token": "tok_live",
+                    "refresh_token": "ref_live",
+                    "expires_at": now + 3600,
+                    "open_id": "ou_owner",
+                    "user_name": "主人",
+                    "enabled": True,
+                    "connected": True,
+                },
+            },
+        )
+
+        def fake_http(url, *, method="GET", headers=None, body=None, timeout=20.0):
+            if "/open-apis/im/v1/chats/" in url and url.endswith("/members?member_id_type=open_id&page_size=100"):
+                if "oc_p2p_real" in url:
+                    return {
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"member_id": "ou_owner", "name": "主人"},
+                                {"member_id": "ou_peer1", "name": "赵敏"},
+                            ]
+                        },
+                    }
+                if "oc_group_overflow" in url:
+                    return {
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"member_id": "ou_owner", "name": "主人"},
+                                {"member_id": "ou_a", "name": "张三"},
+                                {"member_id": "ou_b", "name": "李四"},
+                            ]
+                        },
+                    }
+                return {"code": 0, "data": {"items": []}}
+            if "/open-apis/im/v1/chats" in url:
+                return {"code": 0, "data": {"items": []}}
+            if "/open-apis/search/v2/message" in url:
+                return {"code": 0, "data": {"items": ["om_p2p", "om_grp"]}}
+            if url.endswith("/open-apis/im/v1/messages/om_p2p"):
+                return {"code": 0, "data": {"items": [{"message_id": "om_p2p", "chat_id": "oc_p2p_real"}]}}
+            if url.endswith("/open-apis/im/v1/messages/om_grp"):
+                return {"code": 0, "data": {"items": [{"message_id": "om_grp", "chat_id": "oc_group_overflow"}]}}
+            if "/open-apis/im/v1/messages" in url:
+                cid = "oc_p2p_real" if "container_id=oc_p2p_real" in url else "oc_group_overflow"
+                sender = "ou_peer1" if cid == "oc_p2p_real" else "ou_a"
+                return {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": f"om_{cid}",
+                                "msg_type": "text",
+                                "create_time": str(int(now * 1000)),
+                                "sender": {"id": sender, "sender_type": "user"},
+                                "body": {"content": json.dumps({"text": f"消息来自 {cid}"})},
+                            }
+                        ]
+                    },
+                }
+            if "/open-apis/drive/v1/files" in url:
+                return {"code": 0, "data": {"files": []}}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        connectors.sync_feishu_connector(self.data, self.store, http_fn=fake_http)
+        p2p_item = connectors.read_connector_item(self.store, "feishu:msg:om_oc_p2p_real")
+        grp_item = connectors.read_connector_item(self.store, "feishu:msg:om_oc_group_overflow")
+        self.assertEqual(p2p_item["metadata"]["chat_mode"], "p2p")
+        self.assertEqual(p2p_item["channel"], "飞书私聊 (赵敏)")
+        self.assertEqual(grp_item["metadata"]["chat_mode"], "group")
+        self.assertTrue(grp_item["channel"].startswith("飞书群聊"))
+
 
 if __name__ == "__main__":
     unittest.main()

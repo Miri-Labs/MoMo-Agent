@@ -1297,7 +1297,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
 
                 # 12. Natural 15-min session-gap segmentation (replaces 5-min hard bucket) + anti-duplicate context + .html/.md deliverables.
                 from conversation_store import collect_deliverable_attachments
-                from superagent_runtime import DEFAULT_PROACTIVE_RULES, LEGACY_PROACTIVE_RULE_IDS
+                from superagent_runtime import DEFAULT_PROACTIVE_RULES, LEGACY_PROACTIVE_RULE_IDS, MOMO_PROMPT_CONFIG
 
                 self.assertIn(["focused_local_change", "grounded_artifact_and_audit"], LEGACY_PROACTIVE_RULE_IDS)
                 self.assertIn(["research_and_synthesis", "focused_local_change"], LEGACY_PROACTIVE_RULE_IDS)
@@ -1307,6 +1307,11 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     ["recording_followup", "situational_stewardship"],
                 )
                 self.assertTrue(all(rule["exploratory"] for rule in DEFAULT_PROACTIVE_RULES))
+                steward_rule = next(r for r in DEFAULT_PROACTIVE_RULES if r["id"] == "situational_stewardship")
+                self.assertIn("1v1 飞书私聊", steward_rule["instruction"])
+                self.assertIn("[待回复]", steward_rule["instruction"])
+                self.assertIn("momo-choices", steward_rule["instruction"])
+                self.assertIn("1v1 飞书私聊", MOMO_PROMPT_CONFIG["scope"])
 
                 cursor_before_seg = (
                     await (await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge_headers)).json()

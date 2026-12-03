@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 from contextlib import closing
+import copy
 import datetime as _dt
 import hashlib
 import html
@@ -2281,13 +2282,161 @@ def build_interest_context_pack(
     }
 
 
+def _shrink_largest_string(obj: Any, *, ratio: float = 0.65) -> tuple[Any, bool]:
+    """Return a copy with its single longest string (>80 chars) shortened, or (obj, False)."""
+    best_path: tuple[Any, ...] | None = None
+    best_len = 80
+
+    def _walk(cur: Any, path: tuple[Any, ...]) -> None:
+        nonlocal best_path, best_len
+        if isinstance(cur, str):
+            if len(cur) > best_len:
+                best_len = len(cur)
+                best_path = path
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                _walk(v, (*path, k))
+        elif isinstance(cur, list):
+            for idx, v in enumerate(cur):
+                _walk(v, (*path, idx))
+
+    _walk(obj, ())
+    if best_path is None:
+        return obj, False
+
+    copied = copy.deepcopy(obj)
+    parent = copied
+    for step in best_path[:-1]:
+        parent = parent[step]
+    leaf_key = best_path[-1]
+    old_val = parent[leaf_key]
+    target_len = max(40, min(best_len - 20, int(best_len * ratio)))
+    parent[leaf_key] = old_val[:target_len] + "…"
+    return copied, True
+
+
+def _fit_json_value(value: Any, budget: int) -> Any:
+    """Trim a JSON-serializable section cleanly so it fits inside `budget` characters as valid JSON."""
+    if budget <= 0:
+        return [] if isinstance(value, list) else ({} if isinstance(value, dict) else "")
+    if len(json.dumps(value, ensure_ascii=False, indent=2)) <= budget:
+        return value
+
+    if isinstance(value, str):
+        keep = max(0, budget - 16)
+        return (value[:keep] + "…") if keep > 0 else ""
+
+    if isinstance(value, list):
+        kept: list[Any] = []
+        for item in value:
+            candidate = kept + [item]
+            if len(json.dumps(candidate, ensure_ascii=False, indent=2)) <= budget:
+                kept.append(item)
+                continue
+            cur = copy.deepcopy(item)
+            fitted = False
+            for _ in range(12):
+                cur, changed = _shrink_largest_string(cur)
+                if not changed:
+                    break
+                if len(json.dumps(kept + [cur], ensure_ascii=False, indent=2)) <= budget:
+                    kept.append(cur)
+                    fitted = True
+                    break
+            if not kept and not fitted and budget >= 120:
+                # Even a trimmed item0 missed; keep compact summary strings if dict
+                if isinstance(cur, dict):
+                    compact = {
+                        k: (v[:80] + "…" if isinstance(v, str) and len(v) > 80 else v)
+                        for k, v in cur.items()
+                        if isinstance(v, (str, int, float, bool)) or v is None
+                    }
+                    if len(json.dumps([compact], ensure_ascii=False, indent=2)) <= budget:
+                        kept.append(compact)
+            break
+        return kept
+
+    if isinstance(value, dict):
+        cur = copy.deepcopy(value)
+        for _ in range(28):
+            if len(json.dumps(cur, ensure_ascii=False, indent=2)) <= budget:
+                break
+            cur, changed = _shrink_largest_string(cur)
+            if changed:
+                continue
+            list_key = max(
+                (k for k, v in cur.items() if isinstance(v, list) and len(v) > 1),
+                key=lambda k: len(cur[k]),
+                default=None,
+            )
+            if list_key is not None:
+                cur[list_key].pop()
+                continue
+            drop_key = max(
+                (k for k in cur.keys()),
+                key=lambda k: len(json.dumps(cur[k], ensure_ascii=False)),
+                default=None,
+            )
+            if drop_key is not None and len(cur) > 1:
+                del cur[drop_key]
+            else:
+                break
+        return cur
+
+    return value
+
+
+def _serialize_budgeted_context_pack(
+    sections: list[tuple[str, Any, int, int]],
+    *,
+    total_budget: int = 28_000,
+) -> str:
+    """Serialize context sections with per-section guaranteed floors and slack redistribution.
+
+    High-actionability sections appear first and never lose their floor budget to large
+    background memories or project notes.
+    """
+    raw_lens = {
+        key: len(json.dumps(val, ensure_ascii=False, indent=2))
+        for key, val, _, _ in sections
+    }
+    alloc = {
+        key: min(raw_lens[key], floor)
+        for key, _, floor, _ in sections
+    }
+    remaining = max(0, total_budget - sum(alloc.values()))
+    for key, _, _, ceiling in sections:
+        if remaining <= 0:
+            break
+        need = min(raw_lens[key], ceiling) - alloc[key]
+        if need > 0:
+            grant = min(need, remaining)
+            alloc[key] += grant
+            remaining -= grant
+
+    budgeted = {
+        key: _fit_json_value(val, alloc[key])
+        for key, val, _, _ in sections
+    }
+    return json.dumps(budgeted, ensure_ascii=False, indent=2)
+
+
 def build_interest_reading_prompt(context_pack: dict[str, Any]) -> tuple[str, str]:
     """Return (system_prompt, user_prompt) capturing Dayflow's editorial taste for MoMo."""
     day = context_pack["day"]
-    pack_json = json.dumps(context_pack["interest_pack"], ensure_ascii=False, indent=2)
-    # Cap huge vaults cleanly so tool calls stay fast & focused.
-    if len(pack_json) > 22_000:
-        pack_json = pack_json[:22_000] + "\n...[truncated]"
+    ipack = context_pack["interest_pack"]
+    pack_json = _serialize_budgeted_context_pack(
+        [
+            ("recent_recordings_36h", ipack.get("recent_recordings_36h") or [], 6_000, 9_000),
+            ("recent_connector_updates", ipack.get("recent_connector_updates") or [], 5_000, 7_500),
+            ("recent_chat_requests", ipack.get("recent_chat_requests") or [], 2_000, 3_000),
+            ("recent_journals", ipack.get("recent_journals") or [], 3_500, 5_000),
+            ("project_and_core_notes", ipack.get("project_and_core_notes") or [], 3_500, 6_000),
+            ("user_and_core_memory", ipack.get("user_and_core_memory"), 2_500, 4_500),
+            ("proactive_preferences", ipack.get("proactive_preferences"), 800, 1_500),
+        ],
+        total_budget=26_000,
+    )
 
     system_prompt = (
         "你是 MoMo 的晨间精选主编，负责为用户的晨间简报策划「与你关心有关」（Related to your interests）阅读卡片。\n"
@@ -2794,18 +2943,18 @@ def build_today_todos_prompt(
     feedback_block: str = "",
 ) -> str:
     """Build a crisp, zero-slop prompt separating actionable Work vs Life todos with semantic dedup & rollover hygiene."""
-    trimmed_pack = {
-        "user_and_core_memory": pack.get("user_and_core_memory"),
-        "situation_and_schedule": pack.get("situation_and_schedule"),
-        "recent_recordings_36h": pack.get("recent_recordings_36h") or [],
-        "recent_journals": pack.get("recent_journals") or [],
-        "project_and_core_notes": pack.get("project_and_core_notes") or [],
-        "recent_chat_requests": pack.get("recent_chat_requests") or [],
-        "recent_connector_updates": pack.get("recent_connector_updates") or [],
-    }
-    pack_json = json.dumps(trimmed_pack, ensure_ascii=False, indent=2)
-    if len(pack_json) > 22_000:
-        pack_json = pack_json[:22_000] + "\n...[truncated]"
+    pack_json = _serialize_budgeted_context_pack(
+        [
+            ("situation_and_schedule", pack.get("situation_and_schedule"), 3_500, 5_000),
+            ("recent_connector_updates", pack.get("recent_connector_updates") or [], 7_000, 10_000),
+            ("recent_recordings_36h", pack.get("recent_recordings_36h") or [], 6_000, 9_000),
+            ("recent_chat_requests", pack.get("recent_chat_requests") or [], 2_000, 3_000),
+            ("recent_journals", pack.get("recent_journals") or [], 3_500, 5_000),
+            ("project_and_core_notes", pack.get("project_and_core_notes") or [], 3_500, 6_000),
+            ("user_and_core_memory", pack.get("user_and_core_memory"), 2_500, 4_500),
+        ],
+        total_budget=28_000,
+    )
 
     active_block = ""
     if active_carried_todos:
@@ -2865,6 +3014,7 @@ def build_today_todos_prompt(
         "### 极重要原则\n"
         "1. **只抽真实、具体、可执行的待办，宁缺毋滥**：\n"
         "   - **work（工作）**：真实业务交付、会议约定、对外同步/确认、项目卡点、工作类提醒事项或飞书/邮件待复；**不要**把在聊天框里调试 MoMo 软件本身的元对话塞成工作待办。\n"
+        "     * **飞书/邮件未回复来信优先抽取**：认真核查 `recent_connector_updates` 中标注 `\"awaiting_reply\": true` 或他人直接发给主人（咨询、求助、交办、确认）且主人尚未回复的飞书私聊/邮件（留意 `preview` 中的多条连续追问细节与 `pending_hours`）。只要涉及具体工作或生活事务而非纯寒暄，务必优先抽成具体可执行的待办（`source` 写 `飞书` 或 `邮件`），`title` 点明对方与核心事项，`detail` 概括全部待回应的关键点。\n"
         "   - **life（生活）**：个人生活琐事、租房/办事、宠物/伴侣/家人/朋友约定、体检/运动/采购、生活类提醒事项等。**如果资料里今天确实没有具体的生活待办，直接返回空数组 `[]`！严禁编造“多喝水”“早点休息”“保持好心情”这类空话鸡汤！**\n"
         "2. **动词开头、一目了然**：\n"
         "   - `title`：简洁动词短语，建议 8–22 个汉字（如 `交接首批 Benchmark 标注包`、`向 Haoyu 确认 Tapien 上线时间`）。\n"

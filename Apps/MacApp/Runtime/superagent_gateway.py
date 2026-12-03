@@ -2861,9 +2861,10 @@ class SuperAgentGateway:
                     from connectors import recent_connector_digest
                     for citem in recent_connector_digest(store, hours=72.0, limit=12):
                         c_dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(citem["occurred_at"])))
-                        c_prev = " ".join(str(citem.get("preview") or "").split())[:100]
+                        c_prev = " ".join(str(citem.get("preview") or "").split())[: (240 if citem.get("awaiting_reply") else 100)]
+                        c_tag = " [待回复]" if citem.get("awaiting_reply") else ""
                         recent_conn_lines.append(
-                            f"- [{citem['connector']}/{citem['channel']}] `{citem['id']}` time=`{c_dt}` {citem['title']} — {c_prev}"
+                            f"- [{citem['connector']}/{citem['channel']}]{c_tag} `{citem['id']}` time=`{c_dt}` {citem['title']} — {c_prev}"
                         )
             except Exception:
                 pass
