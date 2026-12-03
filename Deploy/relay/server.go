@@ -62,8 +62,11 @@ type relayFrame struct {
 }
 
 type clientMsg struct {
-	msgType websocket.MessageType
-	payload []byte
+	msgType     websocket.MessageType
+	payload     []byte
+	isClose     bool
+	closeCode   websocket.StatusCode
+	closeReason string
 }
 
 type clientRoom struct {
@@ -91,12 +94,37 @@ func (r *clientRoom) markOpened(err error) {
 	})
 }
 
+// closeGraceful enqueues a close sentinel onto r.out so previously queued wmsg frames
+// (such as final hres/hend/herr frames) flush cleanly to the client before closing.
+func (r *clientRoom) closeGraceful(code websocket.StatusCode, reason string) {
+	r.markOpened(errors.New(reason))
+	select {
+	case r.out <- clientMsg{isClose: true, closeCode: code, closeReason: reason}:
+	default:
+		r.close(code, reason)
+	}
+}
+
 func (r *clientRoom) close(code websocket.StatusCode, reason string) {
 	r.closeOnce.Do(func() {
 		r.markOpened(errors.New(reason))
 		go func() {
 			_ = r.conn.Close(code, reason)
 		}()
+	})
+}
+
+func (r *clientRoom) closeSync(code websocket.StatusCode, reason string) {
+	r.closeOnce.Do(func() {
+		r.markOpened(errors.New(reason))
+		_ = r.conn.Close(code, reason)
+	})
+}
+
+func (r *clientRoom) closeNow(reason string) {
+	r.closeOnce.Do(func() {
+		r.markOpened(errors.New(reason))
+		_ = r.conn.CloseNow()
 	})
 }
 
@@ -284,7 +312,7 @@ func (s *RelayServer) handleAgent(w http.ResponseWriter, r *http.Request) {
 				err := conn.Ping(pctx)
 				pcancel()
 				if err != nil {
-					_ = conn.Close(websocket.StatusGoingAway, "ping timeout")
+					_ = conn.CloseNow()
 					return
 				}
 			}
@@ -319,7 +347,7 @@ func (s *RelayServer) handleAgent(w http.ResponseWriter, r *http.Request) {
 		case "wclose":
 			if room := agent.removeRoom(frame.ID); room != nil {
 				code := sanitizeCloseCode(frame.Code)
-				room.close(code, "closed by agent")
+				room.closeGraceful(code, "closed by agent")
 			}
 		case "wmsg":
 			room := agent.getRoom(frame.ID)
@@ -344,11 +372,17 @@ func (s *RelayServer) handleAgent(w http.ResponseWriter, r *http.Request) {
 			select {
 			case room.out <- out:
 			default:
-				// Slow client backpressure: drop only this client room, never wedge the agent.
+				// Slow client backpressure: drop only this client room and notify agent asynchronously
+				// so a slow phone never blocks handleAgent's read loop or stalls sibling rooms.
 				if r := agent.removeRoom(frame.ID); r != nil {
-					r.close(websocket.StatusPolicyViolation, "client backpressure")
+					r.closeNow("client backpressure")
 				}
-				_ = agent.sendJSON(r.Context(), relayFrame{T: "wclose", ID: frame.ID, Code: int(websocket.StatusPolicyViolation)})
+				roomID := frame.ID
+				go func() {
+					bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer bcancel()
+					_ = agent.sendJSON(bctx, relayFrame{T: "wclose", ID: roomID, Code: int(websocket.StatusPolicyViolation)})
+				}()
 			}
 		}
 	}
@@ -440,12 +474,19 @@ func (s *RelayServer) handleClient(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case msg := <-room.out:
+				if msg.isClose {
+					// Send the WebSocket Close frame BEFORE cancelling ctx so coder/websocket
+					// does not immediately abort TCP with 1006 Abnormal Closure.
+					room.closeSync(msg.closeCode, msg.closeReason)
+					cancel()
+					return
+				}
 				wctx, wcancel := context.WithTimeout(ctx, writeTimeout)
 				err := conn.Write(wctx, msg.msgType, msg.payload)
 				wcancel()
 				if err != nil {
 					cancel()
-					room.close(websocket.StatusGoingAway, "client write failed")
+					room.closeNow("client write failed")
 					return
 				}
 			}

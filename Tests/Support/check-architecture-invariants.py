@@ -81,10 +81,11 @@ def main() -> int:
     #     submitMessage Idempotency-Key + scaled timeout, live-SSE isolation, and 10s/45s SSE headroom
     momo_proxy = read("Vendor/TailscaleKit/momo_proxy.go")
     check("h2c.NewHandler(" in momo_proxy
-          and "ResponseHeaderTimeout: 95 * time.Second" in momo_proxy
+          and bool(re.search(r"ResponseHeaderTimeout:\s*310 \* time\.Second", momo_proxy))
+          and bool(re.search(r"DisableCompression:\s*true", momo_proxy))
           and "momoTrackingListener" in momo_proxy
           and "CloseAll()" in momo_proxy,
-          "momo_proxy.go: must serve h2c via h2c.NewHandler with ResponseHeaderTimeout >= 95s and track hijacked conns for CloseAll()")
+          "momo_proxy.go: must serve h2c via h2c.NewHandler with ResponseHeaderTimeout >= 310s, DisableCompression, and CloseAll()")
     momo_bridge = read("Vendor/TailscaleKit/momo_client_bridge.go")
     for sym in ("func TsnetMoMoEnsureClientProxy(", "func TsnetMoMoWake(", "func TsnetMoMoPing(", "func TsnetMoMoLoginInteractive("):
         check(sym in momo_bridge, f"momo_client_bridge.go: missing {sym}")
@@ -220,6 +221,19 @@ def main() -> int:
     phone_remote = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
     check("func failoverToAlternateRoute(" in phone_remote and "ConnectionRouteRacer.selectRoute(" in phone_remote,
           "PhoneRemoteAgent.swift: must actively race & fail over to alternate routes on transient disconnect")
+
+    # 13. Red-team hardening invariants (no ping deadlock, physical-bound direct probe,
+    #     route catalog reconciliation/failover backoff, backupRelay UI diff, control-plane diagnosis)
+    check("PingRaceState" in relay_transport,
+          "RelayTransport.swift: ping timeout must use one-shot PingRaceState instead of blocking TaskGroup")
+    check("makePhysicalBoundDialer" in proxy_go and "autoDirectInFlight" in proxy_go,
+          "momo_proxy_apple.go: auto direct probe must bind to physical default interface and singleflight-dedupe")
+    routes_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/ConnectionRoutes.swift")
+    check("func eligibleFailoverRoutes(" in routes_swift and "func promoting(" in routes_swift,
+          "ConnectionRoutes.swift: must provide backoff-aware eligibleFailoverRoutes and history-preserving promoting")
+    desktop_model = read("Apps/MacApp/Desktop/DesktopModel.swift")
+    check("a.backupRelay == b.backupRelay" in desktop_model,
+          "DesktopModel.swift: isStatusEquivalentIgnoringMinorHeartbeat must compare backupRelay changes")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

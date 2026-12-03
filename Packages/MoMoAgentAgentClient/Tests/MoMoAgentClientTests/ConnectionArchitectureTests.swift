@@ -154,4 +154,86 @@ final class ConnectionArchitectureTests: XCTestCase {
         let legacy = try JSONDecoder().decode(AgentCapabilities.self, from: Data(legacyPayload.utf8))
         XCTAssertNil(legacy.momoConnection?.runtimeEpoch)
     }
+
+    func testRelayProtocolFailureIsTransientAndRouteCatalogReconcilesAndPreservesBackoffOnPromote() {
+        // CONN-03: transient relay protocol drops must retry automatically instead of stranding `.unavailable`.
+        XCTAssertTrue(AgentTransportFailure.isTransient(RelayError.protocolFailure))
+        XCTAssertTrue(AgentTransportFailure.isTransient(RelayError.unavailable))
+        XCTAssertFalse(AgentTransportFailure.isTransient(RelayError.authentication))
+        XCTAssertFalse(AgentTransportFailure.isTransient(RelayError.invalidConfiguration))
+
+        // CONN-07: authoritative reconcile removes disabled backup relay while preserving active primary,
+        // eligibleFailoverRoutes respects silent backoff, and promoting preserves backoff history.
+        let tailnet = ConnectionRoute(
+            baseURL: URL(string: "http://100.64.0.2:8767")!,
+            dataURL: URL(string: "http://100.64.0.2:8767/context")!,
+            network: "tailscale"
+        )
+        let backupCode = Data(repeating: 17, count: 32).relayBase64URL
+        let backupRelay = ConnectionRoute(
+            baseURL: URL(string: "https://backup-relay.example")!,
+            dataURL: URL(string: "https://backup-relay.example/context")!,
+            network: "relay",
+            relayCode: backupCode
+        )
+        let lanHTTPS = ConnectionRoute(
+            baseURL: URL(string: "https://192.168.1.50:8443")!,
+            dataURL: URL(string: "https://192.168.1.50:8443/context")!
+        )
+
+        var catalog = ConnectionRouteCatalog(primary: tailnet, alternates: [backupRelay, lanHTTPS])
+        let now = ContinuousClock.now
+        catalog.markRouteSilent(lanHTTPS.id, now: now)
+        // Automatic failover skips silent routes; manual failover includes them.
+        XCTAssertEqual(catalog.eligibleFailoverRoutes(excluding: tailnet.id, includeSilent: false, now: now).map(\.id), [backupRelay.id])
+        XCTAssertEqual(catalog.eligibleFailoverRoutes(excluding: tailnet.id, includeSilent: true, now: now).count, 2)
+
+        // Promoting backupRelay preserves lanHTTPS's silent backoff instead of wiping history.
+        let promoted = catalog.promoting(backupRelay)
+        XCTAssertEqual(promoted.eligibleBetterRoutes(than: backupRelay.id, now: now).map(\.id), [tailnet.id])
+
+        // REG-02: Reconciling while Mac Tailscale is transiently starting (only backupRelay reported)
+        // MUST preserve existing tailnet route so Relay -> Tailscale promotion stays intact!
+        var preservedTailnet = ConnectionRouteCatalog(primary: backupRelay, alternates: [tailnet])
+        let wipedTailnet = preservedTailnet.learn([
+            ReportedDirectEndpoint(baseURL: backupRelay.baseURL, dataURL: backupRelay.dataURL, network: "relay", relayCode: backupCode)
+        ], reconcile: true, backupRelayEnabled: true, preserving: backupRelay.id)
+        XCTAssertFalse(wipedTailnet)
+        XCTAssertEqual(Set(preservedTailnet.routes.map(\.id)), Set([tailnet.id, backupRelay.id]))
+
+        // Reconciling when Mac explicitly disables backupRelay prunes backupRelay while preserving primary tailnet.
+        var reconciled = ConnectionRouteCatalog(primary: tailnet, alternates: [backupRelay])
+        let changed = reconciled.learn([
+            ReportedDirectEndpoint(baseURL: tailnet.baseURL, dataURL: tailnet.dataURL, network: "tailscale")
+        ], reconcile: true, backupRelayEnabled: false, preserving: tailnet.id)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(reconciled.routes.map(\.id), [tailnet.id])
+
+        // Reconciling when Mac reports a replacement Tailscale IP swaps out the stale IP while keeping backupRelay.
+        let newTailnet = ConnectionRoute(
+            baseURL: URL(string: "http://100.64.0.99:8767")!,
+            dataURL: URL(string: "http://100.64.0.99:8767/context")!,
+            network: "tailscale"
+        )
+        let rotatedIP = preservedTailnet.learn([
+            ReportedDirectEndpoint(baseURL: newTailnet.baseURL, dataURL: newTailnet.dataURL, network: "tailscale")
+        ], reconcile: true, backupRelayEnabled: true, preserving: backupRelay.id)
+        XCTAssertTrue(rotatedIP)
+        XCTAssertEqual(Set(preservedTailnet.routes.map(\.id)), Set([newTailnet.id, backupRelay.id]))
+
+        // CONN-12: control-plane warning while BackendState == Running pins diagnosis to `.transport`.
+        let cpDiag = ConnectionDiagnosisEngine.diagnose(
+            isOffline: false,
+            isAuthRequired: false,
+            routeKind: .tailnet,
+            error: URLError(.timedOut),
+            attempts: 1,
+            tailnetState: "Running",
+            pacError: false,
+            controlPlaneWarning: "Tailscale 控制面暂时离线，正在自动恢复"
+        )
+        XCTAssertEqual(cpDiag?.failedHop, .transport)
+        XCTAssertTrue(cpDiag?.headline.contains("控制面") == true)
+        XCTAssertTrue(cpDiag?.plainTextReport.contains("控制面状态: 离线恢复中") == true)
+    }
 }

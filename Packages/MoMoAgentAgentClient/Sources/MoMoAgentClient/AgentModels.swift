@@ -5,21 +5,25 @@ public struct AgentCapabilities: Codable, Sendable {
         public let directEndpoints: [ReportedDirectEndpoint]?
         public let lastStall: HostEventLoopStall?
         public let runtimeEpoch: String?
+        public let backupRelayEnabled: Bool?
 
         enum CodingKeys: String, CodingKey {
             case directEndpoints = "direct_endpoints"
             case lastStall = "last_stall"
             case runtimeEpoch = "runtime_epoch"
+            case backupRelayEnabled = "backup_relay_enabled"
         }
 
         public init(
             directEndpoints: [ReportedDirectEndpoint]? = nil,
             lastStall: HostEventLoopStall? = nil,
-            runtimeEpoch: String? = nil
+            runtimeEpoch: String? = nil,
+            backupRelayEnabled: Bool? = nil
         ) {
             self.directEndpoints = directEndpoints
             self.lastStall = lastStall
             self.runtimeEpoch = runtimeEpoch
+            self.backupRelayEnabled = backupRelayEnabled
         }
     }
 

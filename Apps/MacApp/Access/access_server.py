@@ -69,15 +69,17 @@ class AccessService:
 
     def connection_metadata(self):
         endpoints = []
-        ep = self.provider.state.get('endpoint')
-        if self.provider.state.get('state') == 'connected' and ep:
+        ep = self.provider.state.get('endpoint') or self.provider.state.get('configured_endpoint')
+        if self.provider.state.get('state') != 'stopped' and ep:
             if isinstance(self.provider, EmbeddedTailscale) and is_tailnet_endpoint(ep):
                 endpoints.append({'base_url': ep, 'data_url': ep + '/context', 'network': 'tailscale'})
-            elif ep.startswith('https://') and not isinstance(self.provider, RelayTunnel):
+            elif self.provider.state.get('state') in ('connected', 'reconnecting') and ep.startswith('https://') and not isinstance(self.provider, RelayTunnel):
                 endpoints.append({'base_url': ep, 'data_url': ep + '/context'})
         backup = self.tunnel.backup_relay
-        if (backup and self.tunnel.backup_relay_enabled
-                and backup.state.get('state') == 'connected'
+        backup_enabled = bool(backup and self.tunnel.backup_relay_enabled)
+        if (backup_enabled
+                and backup.url
+                and backup.code
                 and backup.url != ep):
             endpoints.append({
                 'base_url': backup.url,
@@ -89,7 +91,7 @@ class AccessService:
         if stall and time.time() - stall.get('recorded_at', 0) > 300:
             stall = None
             self.last_stall = None
-        meta = {'runtime_epoch': self.runtime_epoch}
+        meta = {'runtime_epoch': self.runtime_epoch, 'backup_relay_enabled': backup_enabled}
         if endpoints:
             meta['direct_endpoints'] = endpoints
         if stall:
@@ -470,7 +472,7 @@ async def serve(data):
                 if bg:
                     bg.cancel()
                     await asyncio.gather(bg, return_exceptions=True)
-            await service.provider.stop()
+            await service.tunnel.shutdown()
             await service.rtc.close()
             for runner in runners: await runner.cleanup()
             service.store.db.close(); lock.close()

@@ -855,6 +855,7 @@ final class DesktopModel {
         case let (a?, b?):
             guard a.agentOnline == b.agentOnline,
                   a.tunnel == b.tunnel,
+                  a.backupRelay == b.backupRelay,
                   a.invitation == b.invitation,
                   a.pairedDeviceID == b.pairedDeviceID,
                   a.devices.count == b.devices.count else { return false }
@@ -1074,11 +1075,14 @@ final class DesktopModel {
             } else {
                 servedEmbeddedNode = nil
                 if tailnetAccessError != nil { tailnetAccessError = nil }
+                let startupStates: Set<String> = ["starting", "Starting", "NoState", "Stopped", "stopped"]
                 if let knownEndpoint, !["NeedsLogin", "NeedsMachineAuth"].contains(tailnet.state) {
                     body = ["state": "reconnecting", "endpoint": knownEndpoint,
                             "error": tailnet.state == "Running" ? String(localized: "正在连接…") : String(localized: "正在恢复连接…")]
+                } else if startupStates.contains(tailnet.state) || tailnet.state == "Running" {
+                    body = ["state": "starting", "error": String(localized: "正在连接…")]
                 } else {
-                    body["error"] = tailnet.state == "Running" ? String(localized: "正在连接…") : tailnet.message ?? String(localized: "请登录 Tailscale。")
+                    body["error"] = tailnet.message ?? String(localized: "请登录 Tailscale。")
                 }
             }
         } catch let error where probe != nil && AgentTransportFailure.isConfigurationFailure(error) {

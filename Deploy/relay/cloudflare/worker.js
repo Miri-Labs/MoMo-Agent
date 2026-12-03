@@ -8,6 +8,17 @@
 
 const TOKEN_HASH_RE = /^[0-9a-f]{64}$/;
 const ROUTING_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+const MAX_QUEUED_FRAMES = 32;
+const ROOM_OPEN_TIMEOUT_MS = 10_000;
+
+function sanitizeCloseCode(code) {
+  const n = Number(code);
+  if ([1000, 1001, 1002, 1003, 1007, 1008, 1009, 1011].includes(n) || (n >= 3000 && n <= 4999)) {
+    return n;
+  }
+  return 1000;
+}
 
 async function sha256Hex(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -94,16 +105,33 @@ export class RelayRoom {
     return new Response("not found", { status: 404 });
   }
 
+  dropRoom(roomId, closeCode, reason, notifyAgent) {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+    this.rooms.delete(roomId);
+    if (room.openTimer) {
+      clearTimeout(room.openTimer);
+      room.openTimer = null;
+    }
+    try {
+      room.ws.close(sanitizeCloseCode(closeCode), reason || "");
+    } catch {}
+    if (notifyAgent && this.agent && this.agentRegistered) {
+      try {
+        this.agent.send(JSON.stringify({ t: "wclose", id: roomId, code: sanitizeCloseCode(closeCode) }));
+      } catch {}
+    }
+  }
+
   handleAgent(tokenHash) {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
 
     const registrationKey = this.env.RELAY_REGISTRATION_KEY || "";
-    const previous = this.agent;
 
     server.addEventListener("message", (event) => {
-      if (typeof event.data !== "string") return;
+      if (typeof event.data !== "string" || event.data.length > MAX_MESSAGE_BYTES) return;
       let frame;
       try {
         frame = JSON.parse(event.data);
@@ -120,6 +148,8 @@ export class RelayRoom {
           server.close(4003, "invalid registration key");
           return;
         }
+        // Read current this.agent at registration time (not WS accept time) to avoid stale preemption.
+        const previous = this.agent;
         if (previous && previous !== server) {
           this.closeAllRooms(1001, "agent replaced");
           try {
@@ -136,20 +166,18 @@ export class RelayRoom {
       const room = this.rooms.get(frame.id);
       if (frame.t === "wopened" && room) {
         room.opened = true;
+        if (room.openTimer) {
+          clearTimeout(room.openTimer);
+          room.openTimer = null;
+        }
         for (const pending of room.queue) {
           server.send(JSON.stringify(pending));
         }
         room.queue.length = 0;
       } else if (frame.t === "werr" && room) {
-        this.rooms.delete(frame.id);
-        try {
-          room.ws.close(1008, frame.message || "room rejected");
-        } catch {}
+        this.dropRoom(frame.id, 1008, frame.message || "room rejected", false);
       } else if (frame.t === "wclose" && room) {
-        this.rooms.delete(frame.id);
-        try {
-          room.ws.close(frame.code || 1000, "closed by agent");
-        } catch {}
+        this.dropRoom(frame.id, frame.code || 1000, "closed by agent", false);
       } else if (frame.t === "wmsg" && room) {
         try {
           if (typeof frame.s === "string" && frame.s.length > 0) {
@@ -158,7 +186,8 @@ export class RelayRoom {
             room.ws.send(base64ToBytes(frame.b));
           }
         } catch {
-          this.rooms.delete(frame.id);
+          // Always notify Mac with wclose on client write failure so SSE tasks never leak.
+          this.dropRoom(frame.id, 1001, "client write failed", true);
         }
       }
     });
@@ -189,43 +218,55 @@ export class RelayRoom {
     server.accept();
 
     const roomId = crypto.randomUUID().replace(/-/g, "");
-    const room = { ws: server, opened: false, queue: [] };
+    const room = { ws: server, opened: false, queue: [], openTimer: null };
+    room.openTimer = setTimeout(() => {
+      if (!room.opened) {
+        this.dropRoom(roomId, 1001, "agent open timeout", true);
+      }
+    }, ROOM_OPEN_TIMEOUT_MS);
     this.rooms.set(roomId, room);
 
     try {
       this.agent.send(JSON.stringify({ t: "wopen", id: roomId, path: "/__alma_e2e__" }));
     } catch {
-      this.rooms.delete(roomId);
-      server.close(1001, "agent unavailable");
+      this.dropRoom(roomId, 1001, "agent unavailable", false);
       return new Response(null, { status: 101, webSocket: client });
     }
 
     server.addEventListener("message", (event) => {
       let frame;
       if (typeof event.data === "string") {
+        if (event.data.length > MAX_MESSAGE_BYTES) {
+          this.dropRoom(roomId, 1009, "message too large", true);
+          return;
+        }
         frame = { t: "wmsg", id: roomId, s: event.data };
       } else if (event.data instanceof ArrayBuffer) {
+        if (event.data.byteLength > MAX_MESSAGE_BYTES) {
+          this.dropRoom(roomId, 1009, "message too large", true);
+          return;
+        }
         frame = { t: "wmsg", id: roomId, b: bytesToBase64(new Uint8Array(event.data)) };
       } else {
         return;
       }
       if (!room.opened) {
+        if (room.queue.length >= MAX_QUEUED_FRAMES) {
+          this.dropRoom(roomId, 1008, "pre-open queue overflow", true);
+          return;
+        }
         room.queue.push(frame);
         return;
       }
       try {
         this.agent?.send(JSON.stringify(frame));
       } catch {
-        server.close(1001, "agent unavailable");
+        this.dropRoom(roomId, 1001, "agent unavailable", false);
       }
     });
 
     const cleanup = () => {
-      if (this.rooms.delete(roomId) && this.agent && this.agentRegistered) {
-        try {
-          this.agent.send(JSON.stringify({ t: "wclose", id: roomId, code: 1000 }));
-        } catch {}
-      }
+      this.dropRoom(roomId, 1000, "client closed", true);
     };
     server.addEventListener("close", cleanup);
     server.addEventListener("error", cleanup);
@@ -234,11 +275,15 @@ export class RelayRoom {
   }
 
   closeAllRooms(code, reason) {
-    for (const [, room] of this.rooms) {
+    for (const [roomId, room] of this.rooms) {
+      if (room.openTimer) {
+        clearTimeout(room.openTimer);
+        room.openTimer = null;
+      }
       try {
-        room.ws.close(code, reason);
+        room.ws.close(sanitizeCloseCode(code), reason);
       } catch {}
+      this.rooms.delete(roomId);
     }
-    this.rooms.clear();
   }
 }

@@ -146,22 +146,26 @@ public final class InterestReadingStore {
 
     public func configure(client: AgentClient, scope: String) {
         self.client = client
-        if self.scope == scope {
-            if hasPendingMutations {
-                scheduleFlush()
-            }
-            return
-        }
         revision += 1
         refreshTask?.cancel(); refreshTask = nil
+        isRefreshing = false
+        isTodosGenerating = false
+        isLoadingEdition = false
+        isRegeneratingBriefing = false
         pollTask?.cancel(); pollTask = nil
-        persistTask?.cancel(); persistTask = nil
         flushTask?.cancel(); flushTask = nil
         retryFlushTask?.cancel(); retryFlushTask = nil
         flushRetryAttempt = 0
         for task in prefetchDayTasks.values { task.cancel() }
         prefetchDayTasks.removeAll()
         inFlightImages.removeAll()
+        if self.scope == scope {
+            if hasPendingMutations {
+                scheduleFlush()
+            }
+            return
+        }
+        persistTask?.cancel(); persistTask = nil
         editionFetchedAt.removeAll()
         self.scope = scope
 
@@ -206,6 +210,10 @@ public final class InterestReadingStore {
     public func invalidate() {
         revision += 1
         refreshTask?.cancel(); refreshTask = nil
+        isRefreshing = false
+        isTodosGenerating = false
+        isLoadingEdition = false
+        isRegeneratingBriefing = false
         pollTask?.cancel(); pollTask = nil
         persistTask?.cancel(); persistTask = nil
         flushTask?.cancel(); flushTask = nil

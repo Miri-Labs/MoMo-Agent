@@ -452,6 +452,10 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(svc2.tunnel.backup_relay)
                     self.assertEqual(svc2.tunnel.backup_relay.code, backup_code)
                     self.assertEqual(svc2.tunnel.backup_relay.registration_key, 'backup-key')
+                    # P1-9 regression: trailing slash on re-save preserves registration_key.
+                    await svc2.tunnel.configure_backup_relay('https://backup-relay.example/', '')
+                    self.assertEqual(svc2.tunnel.backup_relay.registration_key, 'backup-key')
+                    await svc2.tunnel.shutdown()
                     await svc2.tunnel.configure_backup_relay(None)
                     self.assertIsNone(svc2.tunnel.backup_relay)
                     self.assertIsNone(svc2.tunnel.backup_relay_state())
@@ -460,6 +464,45 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await svc.tunnel.stop()
                 svc.store.db.close()
+
+    async def test_transient_close_during_registration_retries_instead_of_needs_setup(self):
+        from aiohttp import web
+        attempts = 0
+
+        async def ws_agent(request):
+            nonlocal attempts
+            attempts += 1
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            _ = await ws.receive_json()
+            if attempts == 1:
+                await ws.close(code=1001, message=b'edge restart')
+                return ws
+            await ws.send_json({'t': 'registered'})
+            async for _ in ws:
+                pass
+            return ws
+
+        app = web.Application()
+        app.router.add_get('/agent', ws_agent)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        with tempfile.TemporaryDirectory() as directory:
+            tunnel = RelayTunnel(Path(directory), 8767, f'http://127.0.0.1:{port}', _allow_loopback=True)
+            tunnel.INITIAL_RETRY_DELAY = 0.05
+            await tunnel.start()
+            try:
+                async with asyncio.timeout(5):
+                    while tunnel.state['state'] != 'connected':
+                        await asyncio.sleep(0.02)
+                self.assertGreaterEqual(attempts, 2)
+                self.assertEqual(tunnel.state['state'], 'connected')
+            finally:
+                await tunnel.stop()
+                await runner.cleanup()
 
 
 if __name__ == '__main__': unittest.main()

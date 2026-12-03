@@ -3,12 +3,14 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -175,18 +177,22 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = readDirectHTTPStream(sid, buf[:2])
-	doneCh := make(chan struct{})
+	doneCh := make(chan int, 1)
 	go func() {
-		_, _ = readDirectHTTPStream(sid, buf)
+		_, rcode := readDirectHTTPStream(sid, buf)
 		readDone.Store(true)
-		close(doneCh)
+		doneCh <- int(rcode)
 	}()
 	time.Sleep(40 * time.Millisecond)
 	closeDirectHTTPStream(sid)
 	select {
-	case <-doneCh:
+	case rcode := <-doneCh:
 		if !readDone.Load() {
 			t.Fatal("expected read to exit")
+		}
+		// P0-3 regression: local cancellation must return momoDirectErrCanceled (-3), NEVER momoDirectErrLink (-4)!
+		if rcode != int(momoDirectErrCanceled) {
+			t.Fatalf("expected momoDirectErrCanceled (-3) after local close, got %d", rcode)
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("closeDirectHTTPStream did not unblock pending Read")
@@ -224,5 +230,164 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("closeDirectHTTPStream(preID) failed to cancel in-flight openDirectHTTPStreamWithID")
+	}
+
+	// 7. P1-6 regression: transparent gzip negotiation & decompression over Direct FFI.
+	gzSrv := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			t.Errorf("expected Direct FFI to negotiate Accept-Encoding: gzip, got %q", r.Header.Get("Accept-Encoding"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write([]byte(`{"gzipped":true,"msg":"hello-direct-ffi"}`))
+		_ = gz.Close()
+	}), &http2.Server{}))
+	defer gzSrv.Close()
+	gzID, gzMeta, gzCode, gzErr := openDirectHTTPStream(2, b2, momoDirectReq{
+		Peer: gzSrv.Listener.Addr().String(), Method: "GET", Path: "/gz", Lane: "interactive", TimeoutMs: 2000,
+	}, nil)
+	if gzErr != nil || gzCode != 0 || gzMeta.Status != 200 {
+		t.Fatalf("gzip direct open failed: code=%d err=%v", gzCode, gzErr)
+	}
+	var gzOut bytes.Buffer
+	for {
+		n, rc := readDirectHTTPStream(gzID, buf)
+		if rc != 0 {
+			t.Fatalf("gzip direct read error: %d", rc)
+		}
+		if n == 0 {
+			break
+		}
+		gzOut.Write(buf[:n])
+	}
+	closeDirectHTTPStream(gzID)
+	if gzOut.String() != `{"gzipped":true,"msg":"hello-direct-ffi"}` {
+		t.Fatalf("unexpected gunzipped body: %q", gzOut.String())
+	}
+
+	// 8. P1-5 regression: body_idle_timeout_ms unblocks stalled HTTP/1.1 body read with -2 (timeout).
+	stallRelease := make(chan struct{})
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("0123456789"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-stallRelease:
+		case <-r.Context().Done():
+		}
+	}))
+	defer stallSrv.Close()
+	defer close(stallRelease)
+	stID, _, stCode, stErr := openDirectHTTPStream(2, b2, momoDirectReq{
+		Peer: stallSrv.Listener.Addr().String(), Method: "GET", Path: "/stall", Lane: "bulk", TimeoutMs: 2000, BodyIdleTimeoutMs: 150,
+	}, nil)
+	if stErr != nil || stCode != 0 {
+		t.Fatalf("stall open failed: code=%d err=%v", stCode, stErr)
+	}
+	n1, rc1 := readDirectHTTPStream(stID, buf)
+	if rc1 != 0 || n1 != 10 {
+		t.Fatalf("expected initial 10 bytes, got n=%d rc=%d", n1, rc1)
+	}
+	_, rc2 := readDirectHTTPStream(stID, buf)
+	closeDirectHTTPStream(stID)
+	if rc2 != momoDirectErrTimeout {
+		t.Fatalf("expected momoDirectErrTimeout (-2) on stalled body read, got %d", rc2)
+	}
+
+	// 9. P0-5 regression: concurrent server.recErr & getLastErr must be race-free under -race.
+	srvObj := &server{}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				srvObj.recErr(fmt.Errorf("err-%d-%d", idx, j))
+				_ = srvObj.getLastErr()
+				srvObj.markStarted()
+				_ = srvObj.isStarted()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 10. NEW-P0-2 regression: lazy momoGzipReadCloser must handle empty 204 gzip responses cleanly,
+	//     enforce BodyIdleTimeoutMs on stalled gzip headers, and be race-free on concurrent Read+Close.
+	gzEdgeRelease := make(chan struct{})
+	gzEdgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gz-empty":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusNoContent)
+		case "/gz-stall":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			select {
+			case <-gzEdgeRelease:
+			case <-r.Context().Done():
+			}
+		case "/gz-race":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte("partial-gzip-chunk"))
+			_ = gz.Flush()
+			w.(http.Flusher).Flush()
+			select {
+			case <-gzEdgeRelease:
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer gzEdgeSrv.Close()
+	defer close(gzEdgeRelease)
+
+	emptyGzID, emptyMeta, emptyCode, emptyErr := openDirectHTTPStream(2, b2, momoDirectReq{
+		Peer: gzEdgeSrv.Listener.Addr().String(), Method: "GET", Path: "/gz-empty", Lane: "interactive", TimeoutMs: 1000,
+	}, nil)
+	if emptyErr != nil || emptyCode != 0 || emptyMeta.Status != 204 {
+		t.Fatalf("empty gzip open failed: status=%d code=%d err=%v", emptyMeta.Status, emptyCode, emptyErr)
+	}
+	en, erc := readDirectHTTPStream(emptyGzID, buf)
+	closeDirectHTTPStream(emptyGzID)
+	if en != 0 || erc != 0 {
+		t.Fatalf("expected clean EOF (0,0) on empty gzip 204, got n=%d rc=%d", en, erc)
+	}
+
+	stallGzID, _, stallGzCode, stallGzErr := openDirectHTTPStream(2, b2, momoDirectReq{
+		Peer: gzEdgeSrv.Listener.Addr().String(), Method: "GET", Path: "/gz-stall", Lane: "interactive", TimeoutMs: 1000, BodyIdleTimeoutMs: 120,
+	}, nil)
+	if stallGzErr != nil || stallGzCode != 0 {
+		t.Fatalf("stalled gzip open must return headers without hanging: code=%d err=%v", stallGzCode, stallGzErr)
+	}
+	_, stallGzRC := readDirectHTTPStream(stallGzID, buf)
+	closeDirectHTTPStream(stallGzID)
+	if stallGzRC != momoDirectErrTimeout {
+		t.Fatalf("expected momoDirectErrTimeout (-2) on stalled gzip header read, got %d", stallGzRC)
+	}
+
+	raceGzID, _, raceGzCode, raceGzErr := openDirectHTTPStream(2, b2, momoDirectReq{
+		Peer: gzEdgeSrv.Listener.Addr().String(), Method: "GET", Path: "/gz-race", Lane: "interactive", TimeoutMs: 1000,
+	}, nil)
+	if raceGzErr != nil || raceGzCode != 0 {
+		t.Fatalf("race gzip open failed: code=%d err=%v", raceGzCode, raceGzErr)
+	}
+	nPart, rcPart := readDirectHTTPStream(raceGzID, buf)
+	if rcPart != 0 || nPart == 0 {
+		t.Fatalf("expected first gunzipped chunk, got n=%d rc=%d", nPart, rcPart)
+	}
+	raceDone := make(chan int, 1)
+	go func() {
+		_, rc := readDirectHTTPStream(raceGzID, buf)
+		raceDone <- int(rc)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	closeDirectHTTPStream(raceGzID)
+	if rc := <-raceDone; rc != int(momoDirectErrCanceled) {
+		t.Fatalf("expected momoDirectErrCanceled (-3) on concurrent gzip close, got %d", rc)
 	}
 }

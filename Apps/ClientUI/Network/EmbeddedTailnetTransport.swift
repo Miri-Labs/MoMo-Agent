@@ -52,10 +52,13 @@ struct EmbeddedTailnetTransport: AgentTransport {
         let retryBackoffs: [Duration] = [.milliseconds(200)]
         var attempt = 0
         while true {
+            let attemptStarted = ContinuousClock.now
             do {
                 return try await openOnce(request, url: url, lane: lane)
             } catch {
-                guard attempt < retryBackoffs.count, Self.canRetryBeforeResponse(request, after: error) else {
+                let elapsed = attemptStarted.duration(to: .now)
+                guard attempt < retryBackoffs.count,
+                      Self.canRetryBeforeResponse(request, after: error, elapsed: elapsed) else {
                     throw Self.remapResidualPolicyBypass(error)
                 }
                 let delay = retryBackoffs[attempt]
@@ -120,7 +123,7 @@ struct EmbeddedTailnetTransport: AgentTransport {
         }
     }
 
-    private static func canRetryBeforeResponse(_ request: URLRequest, after error: Error) -> Bool {
+    private static func canRetryBeforeResponse(_ request: URLRequest, after error: Error, elapsed: Duration = .zero) -> Bool {
         guard !AgentTransportFailure.isCancelled(error), !(error is AgentClientError), request.httpBodyStream == nil else { return false }
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain,
@@ -135,6 +138,10 @@ struct EmbeddedTailnetTransport: AgentTransport {
             let code = URLError.Code(rawValue: nsError.code)
             if (code == .timedOut || code == .networkConnectionLost), (request.httpBody?.count ?? 0) > 32 * 1024 {
                 // The peer may already have received the body. Let the upload queue own the next attempt.
+                return false
+            }
+            if code == .timedOut, elapsed >= .seconds(2) {
+                // Avoid doubling genuine multi-second timeouts locally; let PhoneMacConnectionManager own sustained retries.
                 return false
             }
             return [.badURL, .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(code)

@@ -134,14 +134,18 @@ func TestMoMoAppleAutoProxyDirectFirstWithSystemFallback(t *testing.T) {
 		t.Fatalf("expected 0 probe calls without system proxy, got calls=%d proxy=%v err=%v", probeCalls, got, err)
 	}
 
-	// 5. Clash/Surge/Mihomo Fake-IP range (198.18.0.0/15), CGNAT (100.64.0.0/10),
-	//    RFC1918, and loopback must NEVER be treated as directly routable public IPs.
-	for _, fakeOrPrivate := range []string{"198.18.0.37", "198.19.255.254", "100.64.0.1", "100.118.16.18", "127.0.0.1", "10.0.0.1", "192.168.1.1", "::1"} {
+	// 5. Clash/Surge/Mihomo Fake-IP range (198.18.0.0/15, NAT64 64:ff9b::/96 wrapping Fake-IP,
+	//    IPv6 benchmark 2001:2::/48), CGNAT (100.64.0.0/10), RFC1918, and loopback must NEVER
+	//    be treated as directly routable public IPs.
+	for _, fakeOrPrivate := range []string{
+		"198.18.0.37", "198.19.255.254", "64:ff9b::c612:0025", "64:ff9b::10.0.0.1", "2001:2::1",
+		"100.64.0.1", "100.118.16.18", "127.0.0.1", "10.0.0.1", "192.168.1.1", "::1",
+	} {
 		if isDirectPublicIP(net.ParseIP(fakeOrPrivate)) {
 			t.Fatalf("expected isDirectPublicIP(%s) == false", fakeOrPrivate)
 		}
 	}
-	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "198.20.0.1", "198.17.255.254", "2606:4700:4700::1111"} {
+	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "64:ff9b::1.1.1.1", "198.20.0.1", "198.17.255.254", "2606:4700:4700::1111"} {
 		if !isDirectPublicIP(net.ParseIP(pub)) {
 			t.Fatalf("expected isDirectPublicIP(%s) == true", pub)
 		}
@@ -150,6 +154,21 @@ func TestMoMoAppleAutoProxyDirectFirstWithSystemFallback(t *testing.T) {
 	fakeURL, _ := url.Parse("https://198.18.0.37/key")
 	if defaultProbeDirectHost(fakeURL) {
 		t.Fatal("defaultProbeDirectHost must immediately reject Fake-IP 198.18.0.37")
+	}
+
+	// 6. NEW-P1-1 regression: alternating per-target system proxy signatures (e.g. macOS bypass
+	//    rule or HTTPS-only proxy) must NOT thrash/wipe unrelated cached targets.
+	clearAutoDirectCache()
+	cacheAutoDirectResult("derp20b.tailscale.com:443", true, 60*time.Second, "http://127.0.0.1:7890")
+	otherURL, _ := url.Parse("http://controlplane.tailscale.com/ts2021")
+	_, _ = resolveAppleProxyWithSigProbe(otherURL, appleProxyPolicy{mode: "auto"}, func(*url.URL) (*url.URL, error) {
+		return nil, nil
+	}, defaultProbeDirectHostWithSig)
+	autoDirectCache.Lock()
+	_, stillCached := autoDirectCache.m["derp20b.tailscale.com:443"]
+	autoDirectCache.Unlock()
+	if !stillCached {
+		t.Fatal("alternating target with different system proxy signature must not wipe unrelated cache entries")
 	}
 }
 
