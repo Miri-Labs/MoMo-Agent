@@ -142,6 +142,60 @@ private enum TodayHaptics {
         light.impactOccurred()
     }
 }
+
+private struct TodayPagerSnapshot: Equatable {
+    var viewportWidth: CGFloat = 0
+    var contentWidth: CGFloat = 0
+    var nearestIndex: Int = 0
+    var isAligned = true
+
+    init() {}
+
+    init(_ geometry: ScrollGeometry) {
+        let width = geometry.containerSize.width
+        let content = geometry.contentSize.width
+        self.viewportWidth = width
+        self.contentWidth = content
+        guard width > 1, content >= width else {
+            self.nearestIndex = 0
+            self.isAligned = true
+            return
+        }
+        let offset = geometry.contentOffset.x + geometry.contentInsets.leading
+        let maxOffset = max(0, content - width)
+        let clampedIndex = max(0, Int((min(max(offset, 0), maxOffset) / width).rounded()))
+        let alignedOffset = CGFloat(clampedIndex) * width
+        self.nearestIndex = clampedIndex
+        self.isAligned = offset >= -1.5 && offset <= maxOffset + 1.5 && abs(offset - alignedOffset) <= 1.5
+    }
+}
+
+/// Non-Observable horizontal pager state so ScrollPhase / ScrollGeometry transitions never trigger
+/// SwiftUI body re-evaluations while the user is actively dragging between days.
+@MainActor
+private final class TodayPagerController {
+    var pagerPhase: ScrollPhase = .idle
+    var pagerInteracted = false
+    var pendingDaysSync = false
+    var snapshot = TodayPagerSnapshot()
+
+    var isPagerSettled: Bool {
+        pagerPhase == .idle && !pagerInteracted
+    }
+
+    var isMisalignedWhileIdle: Bool {
+        pagerPhase == .idle
+            && snapshot.viewportWidth > 1
+            && snapshot.contentWidth >= snapshot.viewportWidth
+            && !snapshot.isAligned
+    }
+
+    func nearestDay(in days: [String]) -> String? {
+        guard !days.isEmpty, snapshot.viewportWidth > 1 else { return nil }
+        let index = min(max(snapshot.nearestIndex, 0), days.count - 1)
+        return days[index]
+    }
+}
 #endif
 
 // MARK: - Unified "今日" Editorial Magazine View (Mac & iPhone, 120Hz Optimized)
@@ -160,8 +214,8 @@ struct TodayMagazineView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pagedDay: String
     @State private var scrollPosition: ScrollPosition
-    @State private var pagerPhase: ScrollPhase = .idle
-    @State private var pendingDaysSync = false
+    @State private var pager = TodayPagerController()
+    @State private var isPagerStuck = false
     #endif
 
     init(
@@ -271,8 +325,16 @@ struct TodayMagazineView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .refreshable {
+                            let needsMemoryFallback = store.currentEdition?.briefingMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+                            let backgroundRefresh = onRefreshRequested.map { action in
+                                Task(priority: .utility) { @MainActor in
+                                    await action()
+                                }
+                            }
                             await store.refresh(minimumInterval: 0)
-                            await onRefreshRequested?()
+                            if needsMemoryFallback {
+                                await backgroundRefresh?.value
+                            }
                         }
                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
                         .id(pageDay)
@@ -286,38 +348,49 @@ struct TodayMagazineView: View {
             .scrollIndicators(.hidden)
             .frame(width: geometry.size.width, height: geometry.size.height)
             .onScrollPhaseChange { _, newPhase in
-                pagerPhase = newPhase
-                if newPhase == .idle {
-                    if let settled = scrollPosition.viewID(type: String.self),
-                       !settled.isEmpty,
-                       settled != pagedDay {
-                        pagedDay = settled
-                        Task { await store.selectDay(settled) }
-                    }
-                    if pendingDaysSync {
-                        pendingDaysSync = false
-                        scrollPosition.scrollTo(id: activeDay, anchor: .leading)
-                    }
-                }
-            }
-            .onScrollGeometryChange(for: CGSize.self) { geo in
-                CGSize(width: geo.containerSize.width, height: geo.contentSize.width)
-            } action: { oldSize, newSize in
-                guard oldSize != newSize, newSize.width > 0, newSize.height >= newSize.width else { return }
-                if pagerPhase == .idle {
-                    pendingDaysSync = false
-                    scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+                if newPhase == .tracking || newPhase == .interacting {
+                    pager.pagerPhase = newPhase
+                    pager.pagerInteracted = true
+                } else if newPhase == .idle {
+                    commitSettledDay(in: days)
+                    pager.pagerPhase = .idle
                 } else {
-                    pendingDaysSync = true
+                    pager.pagerPhase = newPhase
                 }
+                updatePagerStuckState()
+            }
+            .onScrollGeometryChange(for: TodayPagerSnapshot.self) { geo in
+                TodayPagerSnapshot(geo)
+            } action: { oldSnap, newSnap in
+                pager.snapshot = newSnap
+                let layoutChanged = oldSnap.viewportWidth != newSnap.viewportWidth
+                    || oldSnap.contentWidth != newSnap.contentWidth
+                if layoutChanged, newSnap.viewportWidth > 0, newSnap.contentWidth >= newSnap.viewportWidth {
+                    if pager.isPagerSettled {
+                        pager.pendingDaysSync = false
+                        scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+                    } else {
+                        pager.pendingDaysSync = true
+                    }
+                }
+                updatePagerStuckState()
             }
             .onChange(of: days, initial: true) { _, _ in
-                guard pagerPhase == .idle else {
-                    pendingDaysSync = true
+                guard pager.isPagerSettled else {
+                    pager.pendingDaysSync = true
                     return
                 }
-                pendingDaysSync = false
+                pager.pendingDaysSync = false
                 scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+            }
+            .task(id: isPagerStuck) {
+                guard isPagerStuck else { return }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                guard pager.isMisalignedWhileIdle else {
+                    isPagerStuck = false
+                    return
+                }
+                snapMisalignedPager(in: chronologicalDays)
             }
         }
         .background(MoMoPalette.paper.ignoresSafeArea())
@@ -347,7 +420,7 @@ struct TodayMagazineView: View {
             }
         }
         .onChange(of: store.day) { _, storeDay in
-            guard !storeDay.isEmpty, storeDay != pagedDay, pagerPhase == .idle else { return }
+            guard !storeDay.isEmpty, storeDay != pagedDay, pager.isPagerSettled else { return }
             pagedDay = storeDay
             scrollPosition.scrollTo(id: storeDay, anchor: .leading)
         }
@@ -355,8 +428,8 @@ struct TodayMagazineView: View {
             handleURL(url)
         })
         .task {
-            await store.refresh(minimumInterval: 20)
-            if !store.day.isEmpty && pagedDay != store.day && pagerPhase == .idle {
+            await store.refresh(minimumInterval: 30)
+            if !store.day.isEmpty && pagedDay != store.day && pager.isPagerSettled {
                 pagedDay = store.day
                 scrollPosition.scrollTo(id: store.day, anchor: .leading)
             }
@@ -364,9 +437,66 @@ struct TodayMagazineView: View {
         #endif
     }
 
+    #if os(iOS)
+    private func updatePagerStuckState() {
+        let stuck = pager.isMisalignedWhileIdle
+        if isPagerStuck != stuck {
+            isPagerStuck = stuck
+        }
+    }
+
+    private func resolvedSwipedDay(in days: [String]) -> String {
+        if let nearest = pager.nearestDay(in: days) {
+            return nearest
+        }
+        if let settled = scrollPosition.viewID(type: String.self), !settled.isEmpty, days.contains(settled) {
+            return settled
+        }
+        return activeDay
+    }
+
+    private func commitSettledDay(in days: [String]) {
+        let wasUserSwipe = pager.pagerInteracted
+        pager.pagerInteracted = false
+        if wasUserSwipe {
+            let target = resolvedSwipedDay(in: days)
+            if target != pagedDay {
+                pagedDay = target
+                Task { await store.selectDay(target) }
+            }
+        }
+        if pager.pendingDaysSync {
+            pager.pendingDaysSync = false
+            scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+        }
+    }
+
+    private func snapMisalignedPager(in days: [String]) {
+        let target: String
+        if pager.pagerInteracted || scrollPosition.isPositionedByUser {
+            pager.pagerInteracted = false
+            target = resolvedSwipedDay(in: days)
+            if target != pagedDay {
+                pagedDay = target
+                Task { await store.selectDay(target) }
+            }
+        } else {
+            target = activeDay
+        }
+        pager.pendingDaysSync = false
+        isPagerStuck = false
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+            scrollPosition.scrollTo(id: target, anchor: .leading)
+        }
+    }
+    #endif
+
     private func navigateToDay(_ targetDay: String, animated: Bool = false) {
         guard !targetDay.isEmpty else { return }
         #if os(iOS)
+        pager.pagerInteracted = false
+        pager.pendingDaysSync = false
+        isPagerStuck = false
         pagedDay = targetDay
         if animated && !reduceMotion {
             withAnimation(.snappy(duration: 0.28)) {
@@ -561,8 +691,12 @@ struct TodayMagazineView: View {
 
             Button {
                 Task {
+                    if let onRefreshRequested {
+                        Task(priority: .utility) { @MainActor in
+                            await onRefreshRequested()
+                        }
+                    }
                     await store.refresh(minimumInterval: 0)
-                    await onRefreshRequested?()
                 }
             } label: {
                 Label("同步最新状态", systemImage: "arrow.clockwise")

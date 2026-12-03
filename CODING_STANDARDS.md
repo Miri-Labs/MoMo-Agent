@@ -37,3 +37,16 @@ Engineering invariants enforced across Swift (`Apps/`, `Packages/`) and Python (
   - `Apps/ClientUI/Network/TailnetDiagnostics.swift` (`category(_:)`)
   - `Apps/MacApp/Access/access_server.py` (`phone-link.log` `routes`)
 - Logs record only static route category, status code, latency, error domain/code, and random `X-MoMo-Connection-Attempt` UUID — never transcript text, audio bytes, IP addresses, or credentials.
+
+## 5. High-RTT Mobile API Budget & Horizontal Pager Hygiene
+
+Assume every iPhone ↔ Mac round trip may traverse Tailscale DERP (`0.8s–2.5s` RTT; `5s+` under concurrent bulk uploads) instead of localhost (`5ms`).
+
+- **Single-RTT Page Refresh (Aggregate Payload)**: Opening or pull-to-refreshing a primary mobile tab (e.g. Today) must complete in **1 main HTTP RTT**. When the Mac handler already computes auxiliary metadata (e.g. `edition_summaries` inside `load_today_edition`), embed it directly in the main response rather than forcing a sequential second RPC (`/editions`). Never serially `await` legacy fallback refreshes (e.g. `refreshMemories`) behind the main page fetch.
+- **Single SQLite Connection & Zero N+1 per Read Handler**: Read endpoints like `load_today_edition` must share **1 SQLite connection** across sub-queries (no N+1 per-day loops) and must never repeatedly full-table-scan growing databases (`conversation.sqlite`) when file/WAL `stat` signatures have not changed. Enforce this with connection-counting regression tests.
+- **Prefetch Lane Isolation & In-Flight Coalescing**: Background prefetches (e.g. adjacent Today editions) must tag `X-MoMo-Prefetch: 1` so `EmbeddedTailnetTransport` routes them off `.interactive` (to `.stickers`), defer slightly after the active view settles, and coalesce with foreground `selectDay` requests for the same key.
+- **Multi-Page Cold-Start Cache**: Horizontally swipeable day views must persist recent neighbor pages and summaries to disk (`today-cache.json`) so cold launch and adjacent-day swipes render at 0ms without mid-swipe layout shifts.
+- **iOS Horizontal Pager Anti-Freeze Contract**: Any `ScrollView(.horizontal)` + `LazyHStack` + `.scrollTargetBehavior(.paging)` pager (`LibraryView`, `TodayMagazineView`) MUST:
+  - Keep `pagerPhase`, `pagerInteracted`, `pendingDaysSync`, and `ScrollGeometry` snapshots in a **non-`@Observable` reference controller** (never `@State private var pagerPhase`) so SwiftUI does not rebuild the view tree during drag gestures;
+  - Resolve the settled page from geometry offset (`nearestDay`) before falling back to `scrollPosition.viewID`;
+  - Detect idle misalignment (`isMisalignedWhileIdle`, tolerance `1.5pt`) and auto-snap after an `80ms` debounce (`snapMisalignedPager`) so iOS 18/26 paging can never remain frozen half-way between two days.
