@@ -55,6 +55,8 @@ final class PhoneContextSync {
     @ObservationIgnored private var consecutiveTransientMemoryFailures = 0
     @ObservationIgnored private var stateNeedsPersistence = false
     @ObservationIgnored private var polling: Task<Void, Never>?
+    @ObservationIgnored private var lastLiveMemorySyncAt = Date.distantPast
+    @ObservationIgnored private var lastReviewStatusAt = Date.distantPast
 
     private struct Source: Codable {
         var envelope: SourceEnvelope
@@ -132,13 +134,27 @@ final class PhoneContextSync {
             }
         }
     }
+    private var isMemoryReviewActive: Bool {
+        memoryPending > 0
+            || memoryReview?.running == true
+            || (memoryReview?.pending ?? 0) > 0
+    }
+
+    private var foregroundPollInterval: Duration {
+        if memories.isEmpty || consecutiveTransientMemoryFailures > 0 || isMemoryReviewActive {
+            return .seconds(10)
+        }
+        return .seconds(45)
+    }
+
     func foreground() {
         guard polling == nil, !authenticationRequired else { return }
         recordingSummaries?.foreground()
         polling = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshMemories()
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                await self?.refreshMemories(minimumInterval: 10)
+                let interval = self?.foregroundPollInterval ?? .seconds(45)
+                do { try await Task.sleep(for: interval) } catch { return }
             }
         }
     }
@@ -179,18 +195,23 @@ final class PhoneContextSync {
         reviewGeneration = UUID(); reviewTask?.cancel(); reviewTask = nil
     }
 
-    func refreshMemories() async {
-        do { try await synchronizeMemories() } catch { }
+    func refreshMemories(minimumInterval: TimeInterval = 0) async {
+        do { try await synchronizeMemories(minimumInterval: minimumInterval) } catch { }
     }
 
     func resumeAfterCredentialVerification() { authenticationRequired = false }
 
-    private func synchronizeMemories() async throws {
+    private func synchronizeMemories(minimumInterval: TimeInterval = 0) async throws {
         try Task.checkCancellation()
         guard !authenticationRequired else { throw CancellationError() }
         if let memoryTask, !memoryTask.isCancelled { return try await memoryTask.value }
         if let memoryRetry, memoryRetry.until > Date() { throw memoryRetry.error }
-        startMemoryReview()
+        if minimumInterval > 0,
+           !memories.isEmpty,
+           Date().timeIntervalSince(lastLiveMemorySyncAt) < minimumInterval {
+            return
+        }
+        startMemoryReview(force: minimumInterval == 0)
         let owner = UUID(); memoryGeneration = owner; isSyncing = true
         let task = Task {
             try await downloadMemories(owner: owner)
@@ -210,8 +231,8 @@ final class PhoneContextSync {
                 failure = String(localized: "记忆正在后台更新，稍后自动刷新。")
             } else if AgentTransportFailure.isTransient(error) {
                 consecutiveTransientMemoryFailures += 1
-                // Keep cached memories quiet during a single transient network blip; the 10s
-                // foreground poller recovers automatically without flashing a disconnect banner.
+                // Keep cached memories quiet during a single transient network blip; the foreground
+                // poller drops to 10s recovery automatically without flashing a disconnect banner.
                 if memories.isEmpty || consecutiveTransientMemoryFailures >= 2 {
                     failure = String(localized: "笔记暂未刷新，稍后自动重试。")
                 }
@@ -223,9 +244,12 @@ final class PhoneContextSync {
         }
     }
 
-    private func startMemoryReview() {
+    private func startMemoryReview(force: Bool = true) {
         guard reviewTask == nil else { return }
         if let reviewRetry, reviewRetry.until > Date() { return }
+        if !force, !isMemoryReviewActive, Date().timeIntervalSince(lastReviewStatusAt) < 45 {
+            return
+        }
         let owner = UUID(); reviewGeneration = owner
         reviewTask = Task { [weak self] in
             guard let self else { return }
@@ -243,6 +267,7 @@ final class PhoneContextSync {
             onConnectionConfirmed?()
             memoryPending = status.memoryPending ?? 0; memoryNeedsReview = status.memoryNeedsReview ?? 0
             memoryReview = status.memoryReview
+            lastReviewStatusAt = Date()
             reviewRetry = nil
         } catch {
             if reviewGeneration == owner, !AgentTransportFailure.isCancelled(error) {
@@ -687,14 +712,20 @@ final class PhoneContextSync {
             workspace: state.connection.workspaceID, cached: memories, since: notebookRevision, pageSize: 25)
         try Task.checkCancellation()
         guard memoryGeneration == owner else { throw CancellationError() }
-        guard let items = snapshot else { lastSynced = Date(); return }
+        let syncedAt = Date()
+        guard let items = snapshot else {
+            lastSynced = syncedAt
+            lastLiveMemorySyncAt = syncedAt
+            return
+        }
         let cached = MemoryCache(libraryID: state.libraryID, instanceID: state.connection.instanceID,
                                  workspaceID: state.connection.workspaceID,
-                                 memories: items, revision: revision, lastSynced: Date())
+                                 memories: items, revision: revision, lastSynced: syncedAt)
         try JSONEncoder().encode(cached).write(to: memoryFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         if memories != items { memories = items }
         notebookRevision = revision
         lastSynced = cached.lastSynced
+        lastLiveMemorySyncAt = syncedAt
     }
     private func commit(_ updated: State, persist: Bool = true) throws {
         try Task.checkCancellation()

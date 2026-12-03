@@ -206,17 +206,24 @@ final class AudioUploadCoordinator {
             }
         }
         pollTask = Task { [weak self] in
+            // Let the startup Task above complete its initial transcript pull first so foreground
+            // entry never double-fires `/context/v1/sources`.
+            try? await Task.sleep(for: .seconds(8))
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshCounts()
                 let busyUploading = self.isUploading || self.pendingCount > 0 || self.failedCount > 0
-                let shouldSyncTranscripts: Bool
+                let hasUnsettledRemote: Bool
                 if busyUploading {
-                    let last = self.lastSyncedTranscriptsAt ?? .distantPast
-                    shouldSyncTranscripts = Date().timeIntervalSince(last) >= 8
+                    hasUnsettledRemote = true
+                } else if let unsettled = try? await self.archive.uploadedUnsettledMacAudioChunks(limit: 1) {
+                    hasUnsettledRemote = !unsettled.isEmpty
                 } else {
-                    shouldSyncTranscripts = true
+                    hasUnsettledRemote = false
                 }
+                let syncInterval: TimeInterval = (busyUploading || hasUnsettledRemote) ? 10 : 45
+                let last = self.lastSyncedTranscriptsAt ?? .distantPast
+                let shouldSyncTranscripts = Date().timeIntervalSince(last) >= syncInterval
                 if shouldSyncTranscripts && self.syncTask == nil {
                     Task { [weak self] in
                         await self?.syncRemoteTranscriptsFromMac()
@@ -231,7 +238,14 @@ final class AudioUploadCoordinator {
                    !due.isEmpty {
                     self.requestUpload()
                 }
-                let sleepSeconds: Double = (!self.isUploading && (self.pendingCount > 0 || self.failedCount > 0)) ? 3 : 8
+                let sleepSeconds: Double
+                if !self.isUploading && (self.pendingCount > 0 || self.failedCount > 0) {
+                    sleepSeconds = 3
+                } else if busyUploading || hasUnsettledRemote {
+                    sleepSeconds = 8
+                } else {
+                    sleepSeconds = 15
+                }
                 try? await Task.sleep(for: .seconds(sleepSeconds))
             }
         }

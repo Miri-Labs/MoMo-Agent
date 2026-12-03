@@ -91,12 +91,20 @@ public final class LifeIllustrationStore {
         readyItemsByDay[dayKey] ?? []
     }
 
+    private var pollingInterval: Duration {
+        if !hasLoadedSettings || (settings.enabled && settings.pendingCount > 0) {
+            return .seconds(15)
+        }
+        return .seconds(60)
+    }
+
     public func startPolling() {
         guard polling == nil else { return }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                let interval = self?.pollingInterval ?? .seconds(60)
+                do { try await Task.sleep(for: interval) } catch { return }
             }
         }
     }

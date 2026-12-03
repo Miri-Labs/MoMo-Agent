@@ -380,12 +380,17 @@ final class PhoneRuntime {
     }
 
     func refreshLibraryOnAppear() async {
-        lifeIllustrations.requestRefresh(minimumInterval: 5)
-        await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(6))
-        uploader.requestUpload()
+        // Render local SQLite timeline immediately; never block Transcripts tab appearance
+        // behind a multi-second DERP sync. Remote transcript arrival triggers `onTranscriptsUpdated`.
         await library.timeline.refresh()
         if !library.hasLoadedOnce {
             await library.refresh(inspectFiles: false)
+        }
+        lifeIllustrations.requestRefresh(minimumInterval: 30)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(6))
+            self.uploader.requestUpload()
         }
         if let last = lastFullFileReconciliationAt, Date().timeIntervalSince(last) < 30 {
             return
