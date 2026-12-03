@@ -24,19 +24,51 @@ public final class InterestReadingStore {
     /// True when todo edits are cached offline / waiting for Mac reconnection (avoids flicker on normal online taps).
     public private(set) var hasDeferredTodoSync = false
 
-    private struct PendingTodoKey: Hashable, Codable, Sendable {
-        let day: String
-        let todoId: String
-    }
-
     private struct PendingTodoMutation: Codable, Equatable, Sendable {
-        let day: String
+        var day: String
         let todoId: String
         var confirm: Bool
         var delegate: Bool
+        var renew: Bool
         var completed: Bool?
         var dismiss: Bool
         var sequence: UInt64
+
+        init(
+            day: String,
+            todoId: String,
+            confirm: Bool,
+            delegate: Bool,
+            renew: Bool = false,
+            completed: Bool?,
+            dismiss: Bool,
+            sequence: UInt64
+        ) {
+            self.day = day
+            self.todoId = todoId
+            self.confirm = confirm
+            self.delegate = delegate
+            self.renew = renew
+            self.completed = completed
+            self.dismiss = dismiss
+            self.sequence = sequence
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case day, todoId, confirm, delegate, renew, completed, dismiss, sequence
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            day = try c.decode(String.self, forKey: .day)
+            todoId = try c.decode(String.self, forKey: .todoId)
+            confirm = try c.decodeIfPresent(Bool.self, forKey: .confirm) ?? false
+            delegate = try c.decodeIfPresent(Bool.self, forKey: .delegate) ?? false
+            renew = try c.decodeIfPresent(Bool.self, forKey: .renew) ?? false
+            completed = try c.decodeIfPresent(Bool.self, forKey: .completed)
+            dismiss = try c.decodeIfPresent(Bool.self, forKey: .dismiss) ?? false
+            sequence = try c.decodeIfPresent(UInt64.self, forKey: .sequence) ?? 0
+        }
     }
 
     private struct PendingReadingFeedback: Codable, Equatable, Sendable {
@@ -83,7 +115,7 @@ public final class InterestReadingStore {
     @ObservationIgnored private var flushTask: Task<Void, Error>?
     @ObservationIgnored private var retryFlushTask: Task<Void, Never>?
     @ObservationIgnored private var flushRetryAttempt = 0
-    @ObservationIgnored private var pendingTodoMutations: [PendingTodoKey: PendingTodoMutation] = [:]
+    @ObservationIgnored private var pendingTodoMutations: [String: PendingTodoMutation] = [:]
     @ObservationIgnored private var pendingReadingFeedback: [String: PendingReadingFeedback] = [:]
     @ObservationIgnored private var mutationSequence: UInt64 = 1
     @ObservationIgnored private var prefetchDayTasks: [String: Task<Void, Never>] = [:]
@@ -106,6 +138,9 @@ public final class InterestReadingStore {
     public var isGenerating: Bool { feed.generating || feed.status == "generating" }
     public var workTodos: [TodayTodoItem] { todos.filter { $0.category == .work } }
     public var lifeTodos: [TodayTodoItem] { todos.filter { $0.category == .life } }
+    public var activeWorkTodos: [TodayTodoItem] { todos.filter { $0.category == .work && !$0.isAgingBacklog } }
+    public var activeLifeTodos: [TodayTodoItem] { todos.filter { $0.category == .life && !$0.isAgingBacklog } }
+    public var agingBacklogTodos: [TodayTodoItem] { todos.filter(\.isAgingBacklog) }
     public var suggestedTodos: [TodayTodoItem] { todos.filter(\.isSuggested) }
     public var confirmedTodos: [TodayTodoItem] { todos.filter { !$0.isSuggested } }
     public var lastUpdatedAt: Date? {
@@ -471,6 +506,7 @@ public final class InterestReadingStore {
                 list[idx].completed = nextCompleted
                 if nextCompleted {
                     list[idx].status = .confirmed
+                    list[idx].completionHint = ""
                 }
             }
         }
@@ -479,6 +515,26 @@ public final class InterestReadingStore {
             if nextCompleted {
                 entry.confirm = true
             }
+            entry.dismiss = false
+        }
+        persistOutboxToDisk()
+        scheduleFlush()
+    }
+
+    /// Bring an aging carried-over todo back into today's active focus (resets carry-over clock).
+    public func renewTodo(_ item: TodayTodoItem) {
+        let activeDay = day.isEmpty ? resolvedTodoDay(for: item) : day
+        applyOptimisticTodoChange(day: activeDay, id: item.id) { list in
+            if let idx = list.firstIndex(where: { $0.id == item.id }) {
+                list[idx].day = activeDay
+                list[idx].carriedDays = 0
+                list[idx].completionHint = ""
+                list[idx].status = .confirmed
+            }
+        }
+        enqueueTodoMutation(day: activeDay, id: item.id) { entry in
+            entry.renew = true
+            entry.confirm = true
             entry.dismiss = false
         }
         persistOutboxToDisk()
@@ -543,6 +599,7 @@ public final class InterestReadingStore {
             entry.dismiss = true
             entry.confirm = false
             entry.delegate = false
+            entry.renew = false
             entry.completed = nil
         }
         persistOutboxToDisk()
@@ -649,7 +706,7 @@ public final class InterestReadingStore {
     }
 
     private func liveTodo(day targetDay: String, id: String) -> TodayTodoItem? {
-        if let found = todos.first(where: { $0.id == id && ($0.day.isEmpty || $0.day == targetDay) }) {
+        if let found = todos.first(where: { $0.id == id }) {
             return found
         }
         return editionCache[targetDay]?.todos.first(where: { $0.id == id })
@@ -688,19 +745,20 @@ public final class InterestReadingStore {
     }
 
     private func enqueueTodoMutation(day targetDay: String, id: String, update: (inout PendingTodoMutation) -> Void) {
-        let key = PendingTodoKey(day: targetDay, todoId: id)
-        var entry = pendingTodoMutations[key] ?? PendingTodoMutation(
+        var entry = pendingTodoMutations[id] ?? PendingTodoMutation(
             day: targetDay,
             todoId: id,
             confirm: false,
             delegate: false,
+            renew: false,
             completed: nil,
             dismiss: false,
             sequence: 0
         )
+        entry.day = targetDay
         update(&entry)
         entry.sequence = nextMutationSequence()
-        pendingTodoMutations[key] = entry
+        pendingTodoMutations[id] = entry
         flushRetryAttempt = 0
         if client == nil {
             hasDeferredTodoSync = true
@@ -770,13 +828,13 @@ public final class InterestReadingStore {
             guard revision == owner else { throw CancellationError() }
 
             if let nextTodo = pendingTodoMutations.values.min(by: { $0.sequence < $1.sequence }) {
-                let key = PendingTodoKey(day: nextTodo.day, todoId: nextTodo.todoId)
+                let todoId = nextTodo.todoId
                 do {
                     let serverItem = try await sendTodoMutation(nextTodo, via: client)
                     guard revision == owner else { throw CancellationError() }
                     flushRetryAttempt = 0
-                    if pendingTodoMutations[key]?.sequence == nextTodo.sequence {
-                        pendingTodoMutations.removeValue(forKey: key)
+                    if pendingTodoMutations[todoId]?.sequence == nextTodo.sequence {
+                        pendingTodoMutations.removeValue(forKey: todoId)
                         updatePendingSyncMetrics()
                         persistOutboxToDisk()
                         if let serverItem {
@@ -787,8 +845,8 @@ public final class InterestReadingStore {
                 } catch {
                     guard revision == owner else { throw CancellationError() }
                     if Self.isPermanentMutationRejection(error) {
-                        if pendingTodoMutations[key]?.sequence == nextTodo.sequence {
-                            pendingTodoMutations.removeValue(forKey: key)
+                        if pendingTodoMutations[todoId]?.sequence == nextTodo.sequence {
+                            pendingTodoMutations.removeValue(forKey: todoId)
                             updatePendingSyncMetrics()
                             persistOutboxToDisk()
                         }
@@ -849,6 +907,14 @@ public final class InterestReadingStore {
             return nil
         }
         var latestItem: TodayTodoItem?
+        if mutation.renew {
+            do {
+                latestItem = try await client.renewTodayTodo(day: mutation.day, id: mutation.todoId)
+            } catch let AgentClientError.http(status, _, _, _) where status == 404 || status == 405 {
+                // Fallback gracefully on older servers without /renew.
+                latestItem = try await client.confirmTodayTodo(day: mutation.day, id: mutation.todoId)
+            }
+        }
         if mutation.delegate {
             do {
                 latestItem = try await client.delegateTodayTodo(day: mutation.day, id: mutation.todoId)
@@ -856,7 +922,7 @@ public final class InterestReadingStore {
                 // Fallback gracefully on older servers without /delegate; if confirm also 404s, item is gone.
                 latestItem = try await client.confirmTodayTodo(day: mutation.day, id: mutation.todoId)
             }
-        } else if mutation.confirm && mutation.completed != true {
+        } else if mutation.confirm && !mutation.renew && mutation.completed != true {
             latestItem = try await client.confirmTodayTodo(day: mutation.day, id: mutation.todoId)
         }
         if let completed = mutation.completed {
@@ -887,8 +953,7 @@ public final class InterestReadingStore {
 
     private func reconcileServerTodo(_ updated: TodayTodoItem) {
         let targetDay = updated.day.isEmpty ? day : updated.day
-        let key = PendingTodoKey(day: targetDay, todoId: updated.id)
-        guard pendingTodoMutations[key] == nil else { return }
+        guard pendingTodoMutations[updated.id] == nil else { return }
         if let idx = todos.firstIndex(where: { $0.id == updated.id }) {
             todos[idx] = updated
             sortTodosInPlace()
@@ -938,16 +1003,23 @@ public final class InterestReadingStore {
 
     private func overlayPendingTodos(_ source: [TodayTodoItem], day targetDay: String) -> [TodayTodoItem] {
         guard !pendingTodoMutations.isEmpty else { return Self.sortedTodos(source) }
-        let resolvedDay = targetDay.isEmpty ? day : targetDay
         var result: [TodayTodoItem] = []
         result.reserveCapacity(source.count)
         for var item in source {
-            let itemDay = item.day.isEmpty ? resolvedDay : item.day
-            let key = PendingTodoKey(day: itemDay, todoId: item.id)
-            if let pending = pendingTodoMutations[key] {
+            // Match by globally unique todoId so offline mutations queued under an earlier day
+            // still overlay cleanly after the Mac rolls the item forward into today.
+            if let pending = pendingTodoMutations[item.id] {
                 if pending.dismiss { continue }
+                if pending.renew {
+                    item.carriedDays = 0
+                    item.completionHint = ""
+                    item.status = .confirmed
+                }
                 if let completed = pending.completed {
                     item.completed = completed
+                    if completed {
+                        item.completionHint = ""
+                    }
                 }
                 if pending.confirm || pending.delegate || pending.completed == true {
                     item.status = .confirmed
@@ -1308,8 +1380,10 @@ public final class InterestReadingStore {
         }
         var maxSeq = max(UInt64(1), envelope.nextSequence)
         for todo in envelope.todos {
-            let key = PendingTodoKey(day: todo.day, todoId: todo.todoId)
-            pendingTodoMutations[key] = todo
+            if let existing = pendingTodoMutations[todo.todoId], existing.sequence > todo.sequence {
+                continue
+            }
+            pendingTodoMutations[todo.todoId] = todo
             maxSeq = max(maxSeq, todo.sequence &+ 1)
         }
         for reading in envelope.reading {

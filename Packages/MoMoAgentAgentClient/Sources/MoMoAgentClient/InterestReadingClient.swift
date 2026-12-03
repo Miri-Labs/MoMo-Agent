@@ -140,6 +140,17 @@ public extension AgentClient {
         return try JSONDecoder().decode(Response.self, from: data).item
     }
 
+    func renewTodayTodo(day: String, id: String) async throws -> TodayTodoItem {
+        struct Payload: Encodable {
+            let day: String
+            let id: String
+        }
+        struct Response: Decodable { let item: TodayTodoItem }
+        let body = try JSONEncoder().encode(Payload(day: day, id: id))
+        let data = try await request(path: ["momo", "v1", "briefing", "todos", "renew"], method: "POST", body: body, timeout: 15)
+        return try JSONDecoder().decode(Response.self, from: data).item
+    }
+
     func addTodayTodo(
         day: String,
         category: TodayTodoCategory,
