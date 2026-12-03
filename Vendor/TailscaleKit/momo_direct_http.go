@@ -8,6 +8,7 @@ package main
 import "C"
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,13 +33,14 @@ const (
 )
 
 type momoDirectReq struct {
-	Peer      string            `json:"peer"`
-	Method    string            `json:"method"`
-	Path      string            `json:"path"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Lane      string            `json:"lane,omitempty"`
-	ResetLane bool              `json:"reset_lane,omitempty"`
-	TimeoutMs int               `json:"timeout_ms,omitempty"`
+	Peer              string            `json:"peer"`
+	Method            string            `json:"method"`
+	Path              string            `json:"path"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	Lane              string            `json:"lane,omitempty"`
+	ResetLane         bool              `json:"reset_lane,omitempty"`
+	TimeoutMs         int               `json:"timeout_ms,omitempty"`
+	BodyIdleTimeoutMs int               `json:"body_idle_timeout_ms,omitempty"`
 }
 
 type momoDirectMeta struct {
@@ -48,16 +50,56 @@ type momoDirectMeta struct {
 	Proto       string `json:"proto,omitempty"`
 }
 
-type momoDirectStream struct {
-	sd       C.int
-	mu       sync.Mutex
-	canceled bool
-	body     io.ReadCloser
-	cancel   context.CancelFunc
-	onClose  func()
+type momoGzipReadCloser struct {
+	base io.ReadCloser
+	gz   *gzip.Reader
+	eof  bool
 }
 
-func (st *momoDirectStream) attachCancel(cancel context.CancelFunc, onClose func()) bool {
+func (g *momoGzipReadCloser) Read(p []byte) (int, error) {
+	if g.eof {
+		return 0, io.EOF
+	}
+	if g.gz == nil {
+		gz, err := gzip.NewReader(g.base)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				g.eof = true
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		g.gz = gz
+	}
+	return g.gz.Read(p)
+}
+
+func (g *momoGzipReadCloser) Close() error {
+	// Close only the underlying response body; never touch g.gz concurrently with Read()
+	// since compress/gzip.Reader is not goroutine-safe. Closing base immediately unblocks
+	// any in-flight gz.Read without data races.
+	return g.base.Close()
+}
+
+type momoDirectStream struct {
+	sd                C.int
+	mu                sync.Mutex
+	canceled          bool
+	idleTimedOut      atomic.Bool
+	body              io.ReadCloser
+	cancel            context.CancelFunc
+	onClose           func()
+	bodyIdleTimeoutMs int
+}
+
+func (st *momoDirectStream) isCanceled() bool {
+	st.mu.Lock()
+	c := st.canceled
+	st.mu.Unlock()
+	return c
+}
+
+func (st *momoDirectStream) attachCancel(cancel context.CancelFunc, onClose func(), bodyIdleTimeoutMs int) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.canceled {
@@ -65,6 +107,7 @@ func (st *momoDirectStream) attachCancel(cancel context.CancelFunc, onClose func
 	}
 	st.cancel = cancel
 	st.onClose = onClose
+	st.bodyIdleTimeoutMs = bodyIdleTimeoutMs
 	return true
 }
 
@@ -78,10 +121,10 @@ func (st *momoDirectStream) attachBody(body io.ReadCloser) bool {
 	return true
 }
 
-func (st *momoDirectStream) currentBody() io.ReadCloser {
+func (st *momoDirectStream) currentBody() (io.ReadCloser, context.CancelFunc, int) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.body
+	return st.body, st.cancel, st.bodyIdleTimeoutMs
 }
 
 func (st *momoDirectStream) close() {
@@ -99,20 +142,28 @@ func (st *momoDirectStream) close() {
 	st.onClose = nil
 	st.mu.Unlock()
 
+	// Context cancellation is non-blocking and immediately aborts in-flight dials/reads.
 	if cancel != nil {
 		cancel()
 	}
-	if body != nil {
-		_ = body.Close()
-	}
-	if onClose != nil {
-		onClose()
+	// Run probe socket teardown and http2.transportResponseBody.Close() asynchronously so
+	// TsnetMoMoStreamClose never blocks Swift @MainActor / cooperative threads on cc.wmu.
+	if onClose != nil || body != nil {
+		go func() {
+			if onClose != nil {
+				onClose()
+			}
+			if body != nil {
+				_ = body.Close()
+			}
+		}()
 	}
 }
 
 func allocDirectHTTPStream(sd C.int) C.int {
 	st := &momoDirectStream{sd: sd}
 	momoDirectStreams.mu.Lock()
+	defer momoDirectStreams.mu.Unlock()
 	id := momoDirectStreams.next
 	momoDirectStreams.next++
 	if momoDirectStreams.next <= 0 {
@@ -125,7 +176,6 @@ func allocDirectHTTPStream(sd C.int) C.int {
 		}
 	}
 	momoDirectStreams.m[id] = st
-	momoDirectStreams.mu.Unlock()
 	return id
 }
 
@@ -242,7 +292,7 @@ func openDirectHTTPStreamWithID(sd C.int, preallocID C.int, bridge *momoClientBr
 	}
 
 	ctx, cancel := context.WithCancel(bridge.baseCtx)
-	if !st.attachCancel(cancel, cleanupOnClose) {
+	if !st.attachCancel(cancel, cleanupOnClose, spec.BodyIdleTimeoutMs) {
 		cancel()
 		if cleanupOnClose != nil {
 			cleanupOnClose()
@@ -264,6 +314,8 @@ func openDirectHTTPStreamWithID(sd C.int, preallocID C.int, bridge *momoClientBr
 	if len(bodyBytes) > 0 {
 		req.ContentLength = int64(len(bodyBytes))
 	}
+	hasAcceptEncoding := false
+	hasRange := false
 	for k, v := range spec.Headers {
 		lower := strings.ToLower(strings.TrimSpace(k))
 		if lower == "" || lower == "host" || lower == "content-length" ||
@@ -273,28 +325,57 @@ func openDirectHTTPStreamWithID(sd C.int, preallocID C.int, bridge *momoClientBr
 			lower == strings.ToLower(momoResetLaneHeader) {
 			continue
 		}
+		if lower == "accept-encoding" {
+			hasAcceptEncoding = true
+		} else if lower == "range" {
+			hasRange = true
+		}
 		req.Header.Set(k, v)
+	}
+	// Negotiate gzip automatically over Tailscale/DERP (matching URLSession) except for HEAD/Range/SSE,
+	// and transparently gunzip below whenever Content-Encoding: gzip is returned.
+	if !hasAcceptEncoding && !hasRange && method != http.MethodHead && laneName != "events" {
+		req.Header.Set("Accept-Encoding", "gzip")
 	}
 
 	var headerTimer *time.Timer
+	var headerDone atomic.Bool
 	var timedOut atomic.Bool
 	if spec.TimeoutMs > 0 {
 		headerTimer = time.AfterFunc(time.Duration(spec.TimeoutMs)*time.Millisecond, func() {
-			timedOut.Store(true)
-			cancel()
+			if headerDone.CompareAndSwap(false, true) {
+				timedOut.Store(true)
+				cancel()
+			}
 		})
 	}
 	resp, err := lane.RoundTrip(req)
+	roundTripWon := headerDone.CompareAndSwap(false, true)
 	if headerTimer != nil {
 		headerTimer.Stop()
 	}
 	if err != nil {
 		cleanupFailed()
+		if st.isCanceled() && !timedOut.Load() {
+			return 0, momoDirectMeta{}, momoDirectErrCanceled, context.Canceled
+		}
 		return 0, momoDirectMeta{}, classifyDirectError(err, timedOut.Load()), err
 	}
-
-	if !st.attachBody(resp.Body) {
+	if !roundTripWon {
 		_ = resp.Body.Close()
+		cleanupFailed()
+		return 0, momoDirectMeta{}, momoDirectErrTimeout, context.DeadlineExceeded
+	}
+
+	var responseBody io.ReadCloser = resp.Body
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") && !resp.Uncompressed {
+		// Defer gzip.NewReader to the first Read() so stalled/empty bodies remain bounded
+		// by bodyIdleTimeoutMs and 204/0-byte responses return clean EOF.
+		responseBody = &momoGzipReadCloser{base: resp.Body}
+	}
+
+	if !st.attachBody(responseBody) {
+		_ = responseBody.Close()
 		cleanupFailed()
 		return 0, momoDirectMeta{}, momoDirectErrCanceled, context.Canceled
 	}
@@ -319,14 +400,31 @@ func readDirectHTTPStream(streamID C.int, buf []byte) (int, C.int) {
 	if st == nil {
 		return 0, momoDirectErrBadHandle
 	}
-	body := st.currentBody()
+	body, cancel, idleTimeoutMs := st.currentBody()
 	if body == nil {
-		return 0, momoDirectErrCanceled
+		if st.isCanceled() {
+			return 0, momoDirectErrCanceled
+		}
+		return 0, momoDirectErrBadHandle
 	}
 	if len(buf) == 0 {
 		return 0, 0
 	}
+	var idleTimer *time.Timer
+	var readDone atomic.Bool
+	if idleTimeoutMs > 0 && cancel != nil {
+		idleTimer = time.AfterFunc(time.Duration(idleTimeoutMs)*time.Millisecond, func() {
+			if readDone.CompareAndSwap(false, true) {
+				st.idleTimedOut.Store(true)
+				cancel()
+			}
+		})
+	}
 	n, err := body.Read(buf)
+	_ = readDone.CompareAndSwap(false, true)
+	if idleTimer != nil {
+		idleTimer.Stop()
+	}
 	if n > 0 {
 		return n, 0
 	}
@@ -334,6 +432,12 @@ func readDirectHTTPStream(streamID C.int, buf []byte) (int, C.int) {
 		return 0, 0
 	}
 	if err != nil {
+		if st.idleTimedOut.Load() {
+			return 0, momoDirectErrTimeout
+		}
+		if st.isCanceled() {
+			return 0, momoDirectErrCanceled
+		}
 		return 0, classifyDirectError(err, false)
 	}
 	return 0, 0
@@ -353,10 +457,26 @@ func closeDirectHTTPStream(streamID C.int) C.int {
 
 //export TsnetMoMoStreamAlloc
 func TsnetMoMoStreamAlloc(sd C.int) C.int {
+	momoDirectStreams.mu.Lock()
 	if getServer(sd) == nil {
+		momoDirectStreams.mu.Unlock()
 		return momoDirectErrBadHandle
 	}
-	return allocDirectHTTPStream(sd)
+	st := &momoDirectStream{sd: sd}
+	id := momoDirectStreams.next
+	momoDirectStreams.next++
+	if momoDirectStreams.next <= 0 {
+		momoDirectStreams.next = 1
+	}
+	for momoDirectStreams.m[id] != nil {
+		id++
+		if id <= 0 {
+			id = 1
+		}
+	}
+	momoDirectStreams.m[id] = st
+	momoDirectStreams.mu.Unlock()
+	return id
 }
 
 //export TsnetMoMoStreamOpenWithID
@@ -412,7 +532,14 @@ func TsnetMoMoStreamOpenWithID(sd C.int, preallocID C.int, reqJSON *C.char, body
 
 //export TsnetMoMoStreamOpen
 func TsnetMoMoStreamOpen(sd C.int, reqJSON *C.char, body *C.uchar, bodyLen C.size_t, metaOut **C.char) C.int {
-	return TsnetMoMoStreamOpenWithID(sd, 0, reqJSON, body, bodyLen, metaOut)
+	preallocID := TsnetMoMoStreamAlloc(sd)
+	if preallocID <= 0 {
+		if metaOut != nil {
+			*metaOut = nil
+		}
+		return preallocID
+	}
+	return TsnetMoMoStreamOpenWithID(sd, preallocID, reqJSON, body, bodyLen, metaOut)
 }
 
 //export TsnetMoMoStreamRead

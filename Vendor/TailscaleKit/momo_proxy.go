@@ -137,10 +137,11 @@ func newMoMoServedProxy(localPort int) *momoServedProxy {
 	proxy.FlushInterval = -1
 	transport := &http.Transport{
 		Proxy:                 nil,
+		DisableCompression:    true,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       120 * time.Second,
-		ResponseHeaderTimeout: 95 * time.Second,
+		ResponseHeaderTimeout: 310 * time.Second,
 	}
 	proxy.Transport = transport
 	// Support both HTTP/1.1 (legacy clients) and unencrypted HTTP/2 (h2c) inside the

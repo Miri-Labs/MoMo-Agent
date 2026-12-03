@@ -110,19 +110,22 @@ public actor TailscaleNode {
     ///
     /// @Throws TailscaleError on failure
     public func close() async throws {
-        guard let tailscale else {
+        guard let handle = tailscale else {
             throw TailscaleError.badInterfaceHandle
         }
-
-        logger?.log("Closing Tailscale: \(tailscale)")
-        let res = tailscale_close(tailscale)
-
-        guard res == 0 else {
-            throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
-        }
+        // Clear handle BEFORE awaiting CGo teardown so deinit never double-closes
+        // and concurrent calls fail fast with badInterfaceHandle.
         self.tailscale = nil
         loopbackConfig = nil
-        logger?.log("Closed Tailscale:\(tailscale)")
+        logger?.log("Closing Tailscale: \(handle)")
+        let (res, errMsg): (Int32, String) = await Task.detached {
+            let code = tailscale_close(handle)
+            return (code, code == 0 ? "" : "tailscale_close failed (\(code))")
+        }.value
+        guard res == 0 else {
+            throw TailscaleError.fromPosixErrCode(res, errMsg)
+        }
+        logger?.log("Closed Tailscale:\(handle)")
     }
 
     public func serveLoopbackHTTP(port: Int32) throws {
@@ -161,10 +164,13 @@ public actor TailscaleNode {
         if let tailscale { _ = TsnetMoMoMediaClose(tailscale, route.id) }
     }
 
-    public func logout() throws {
-        guard let tailscale else { throw TailscaleError.badInterfaceHandle }
-        let result = TsnetMoMoLogout(tailscale)
-        guard result == 0 else { throw TailscaleError.fromPosixErrCode(result, tailscale.getErrorMessage()) }
+    public func logout() async throws {
+        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
+        let (result, errMsg): (Int32, String) = await Task.detached {
+            let code = TsnetMoMoLogout(handle)
+            return (code, code == 0 ? "" : handle.getErrorMessage())
+        }.value
+        guard result == 0 else { throw TailscaleError.fromPosixErrCode(result, errMsg) }
     }
 
     public struct ClientProxyConfig: Sendable, Equatable {
@@ -291,6 +297,9 @@ public actor TailscaleNode {
                     if result == 0 {
                         return nil
                     }
+                    if result == -6, (Task.isCancelled || self.lock.withLock { self.streamID == nil }) {
+                        throw CancellationError()
+                    }
                     throw TailscaleNode.mapDirectError(result)
                 }.value
             } onCancel: {
@@ -319,7 +328,8 @@ public actor TailscaleNode {
         body: Data?,
         lane: String,
         resetLane: Bool = false,
-        timeoutMs: Int32 = 95_000
+        timeoutMs: Int32 = 95_000,
+        bodyIdleTimeoutMs: Int32 = 0
     ) async throws -> DirectHTTPStream {
         guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
         struct DirectRequestSpec: Encodable {
@@ -330,10 +340,12 @@ public actor TailscaleNode {
             let lane: String
             let reset_lane: Bool
             let timeout_ms: Int32
+            let body_idle_timeout_ms: Int32
         }
         let spec = DirectRequestSpec(
             peer: peer, method: method, path: path, headers: headers,
-            lane: lane, reset_lane: resetLane, timeout_ms: timeoutMs
+            lane: lane, reset_lane: resetLane, timeout_ms: timeoutMs,
+            body_idle_timeout_ms: bodyIdleTimeoutMs
         )
         let encoded = try JSONEncoder().encode(spec)
         guard let jsonString = String(data: encoded, encoding: .utf8) else {
@@ -344,7 +356,7 @@ public actor TailscaleNode {
         guard preallocID > 0 else {
             throw TailscaleNode.mapDirectError(preallocID)
         }
-        return try await withTaskCancellationHandler {
+        let stream = try await withTaskCancellationHandler {
             try await Task.detached(priority: .userInitiated) {
                 var metaPtr: UnsafeMutablePointer<CChar>?
                 let streamID: Int32
@@ -361,13 +373,23 @@ public actor TailscaleNode {
                     throw TailscaleNode.mapDirectError(streamID)
                 }
                 defer { free(metaPtr) }
-                let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
-                let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
-                return DirectHTTPStream(streamID: streamID, metadata: metadata)
+                do {
+                    let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
+                    let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
+                    return DirectHTTPStream(streamID: streamID, metadata: metadata)
+                } catch {
+                    _ = TsnetMoMoStreamClose(streamID)
+                    throw error
+                }
             }.value
         } onCancel: {
             _ = TsnetMoMoStreamClose(preallocID)
         }
+        if Task.isCancelled {
+            stream.close()
+            throw CancellationError()
+        }
+        return stream
     }
 
     /// Immediately resets a single lane's (or all lanes' if nil/"*") Go upstream h2c/h1 transport.
@@ -410,18 +432,18 @@ public actor TailscaleNode {
     ///
     /// @throws TailscaleError on failure
     public func statusJSON() async throws -> Data {
-        guard let tailscale else {
+        guard let handle = tailscale else {
             throw TailscaleError.badInterfaceHandle
         }
-
-        var out: UnsafeMutablePointer<CChar>?
-        let res = tailscale_status_json(tailscale, &out)
-
-        guard res == 0, let out else {
-            throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
-        }
-        defer { free(out) }
-        return Data(bytes: out, count: strlen(out))
+        return try await Task.detached(priority: .utility) {
+            var out: UnsafeMutablePointer<CChar>?
+            let res = tailscale_status_json(handle, &out)
+            guard res == 0, let out else {
+                throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
+            }
+            defer { free(out) }
+            return Data(bytes: out, count: strlen(out))
+        }.value
     }
 
     /// Tears down the Tailscale server.

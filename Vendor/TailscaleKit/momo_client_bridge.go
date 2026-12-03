@@ -208,15 +208,25 @@ func (t *momoLaneTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		t.fallbackPeers.Store(peer, time.Now().Add(10*time.Minute))
 	}
 	// Some HTTP/1-only peers close on the h2 preface before returning a parseable header.
-	// A safe read can try HTTP/1 once. A transient reset alone cannot pin the peer to HTTP/1.
-	// x/net/http2 can discard the preface read error when its connection closes during setup.
+	// A transient h2c reset/EOF on a warm socket must first retry h2c once on a fresh dial
+	// before falling back to HTTP/1.1, and ONLY true protocol rejection pins fallbackPeers.
 	closed := err.Error() == "http2: client conn could not be established" || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 	safeRead := (req.Method == http.MethodGet || req.Method == http.MethodHead) && (req.Body == nil || req.Body == http.NoBody)
+	if safeRead && closed && !rejected {
+		if retryResp, retryErr := st.h2.RoundTrip(req); retryErr == nil {
+			return retryResp, nil
+		} else if req.Context().Err() != nil {
+			return nil, retryErr
+		} else if isH2CProtocolRejection(retryErr) {
+			rejected = true
+			t.fallbackPeers.Store(peer, time.Now().Add(10*time.Minute))
+		}
+	}
 	if safeRead && (rejected || closed) {
 		resp, fallbackErr := st.h1.RoundTrip(req)
-		if fallbackErr == nil && !rejected {
-			t.fallbackPeers.Store(peer, time.Now().Add(time.Minute))
+		if fallbackErr == nil && rejected {
+			t.fallbackPeers.Store(peer, time.Now().Add(10*time.Minute))
 		}
 		return resp, fallbackErr
 	}
@@ -462,6 +472,9 @@ func (b *momoClientBridge) close() {
 func getOrCreateClientBridge(sd C.int, s *server) (*momoClientBridge, error) {
 	momoClientBridges.Lock()
 	defer momoClientBridges.Unlock()
+	if getServer(sd) == nil {
+		return nil, net.ErrClosed
+	}
 	if existing := momoClientBridges.m[sd]; existing != nil {
 		return existing, nil
 	}
@@ -528,15 +541,13 @@ func TsnetMoMoWake(sd C.int, breakDERP C.int) C.int {
 	bridge := momoClientBridges.m[sd]
 	momoClientBridges.Unlock()
 	clearAutoDirectCache()
-	if bridge != nil {
-		bridge.resetUpstream()
-	}
 	lc, err := s.s.LocalClient()
 	if err != nil {
 		return s.recErr(err)
 	}
-	// Run Tailscale's official mobile foreground resume sequence over in-memory LocalClient:
-	// rebind local UDP sockets -> trigger fresh STUN -> optionally recycle stale DERP sockets.
+	// Run Tailscale's official mobile foreground resume sequence over in-memory LocalClient FIRST
+	// (rebind local UDP sockets -> trigger fresh STUN -> optionally recycle stale DERP sockets),
+	// then flush/reset upstream client lanes AFTER so fresh retries never dial over a dying DERP socket.
 	actions := []string{"rebind", "restun"}
 	if breakDERP != 0 {
 		actions = append(actions, "break-derp-conns")
@@ -548,6 +559,13 @@ func TsnetMoMoWake(sd C.int, breakDERP C.int) C.int {
 		cancel()
 		if err != nil && firstErr == nil {
 			firstErr = err
+		}
+	}
+	if bridge != nil {
+		if breakDERP != 0 {
+			bridge.resetUpstream()
+		} else {
+			bridge.closeIdleUpstream()
 		}
 	}
 	return s.recErr(firstErr)
