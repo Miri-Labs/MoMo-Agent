@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import composio_mail
-from composio_mail import ConnectorError
+from composio_mail import ComposioKeyRejectedError, ConnectorError
 
 CONNECTOR_KINDS = ("feishu", "email")
 MAX_ITEM_CONTENT_CHARS = 16_000
@@ -263,16 +263,150 @@ def _upsert_connector_item(
     return True
 
 
-def start_email_oauth(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+class _EmailOAuthCallbackCoordinator:
+    """One-time localhost loopback OAuth return listener for Composio email authorization.
+
+    Mirrors Linger's ConnectorOAuth flow: Composio redirects the browser to a single-use
+    loopback URL after Gmail/Outlook approval, which renders a clean confirmation page and
+    immediately reconciles the connection instead of waiting on UI polling alone.
+    """
+
+    _CALLBACK_PREFIX = "/oauth/connector/"
+    _CALLBACK_TTL = 15 * 60.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._server: HTTPServer | None = None
+        self._token_path: str = ""
+        self._expires_at: float = 0.0
+
+    def stop(self) -> None:
+        with self._lock:
+            srv = self._server
+            self._server = None
+            self._token_path = ""
+            self._expires_at = 0.0
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+
+    def prepare(self, data_dir: Path, *, on_connected=None) -> str:
+        self.stop()
+        token_path = self._CALLBACK_PREFIX + secrets.token_hex(24)
+        expires_at = time.time() + self._CALLBACK_TTL
+        coordinator = self
+
+        class _CallbackHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                with coordinator._lock:
+                    expected = coordinator._token_path
+                    expired = time.time() > coordinator._expires_at
+                if not expected or parsed.path != expected or expired:
+                    self._respond_html(404, "授权链接已失效", "请返回 MoMo Agent 重新发起邮箱连接。")
+                    return
+
+                with coordinator._lock:
+                    coordinator._token_path = ""
+
+                self._respond_html(
+                    200,
+                    "授权完成",
+                    "MoMo Agent 已收到邮箱授权结果，正在同步连接状态。你可以关闭此标签页并返回应用。",
+                )
+
+                def _reconcile():
+                    try:
+                        # Composio occasionally takes a moment to flip INITIATED -> ACTIVE after redirect.
+                        for attempt in range(4):
+                            try:
+                                res = refresh_email_oauth(data_dir)
+                                if res.get("connected"):
+                                    if res.get("new_connection") and on_connected is not None:
+                                        on_connected()
+                                    break
+                            except Exception:
+                                break
+                            if attempt < 3:
+                                time.sleep(1.2)
+                    finally:
+                        coordinator.stop()
+
+                threading.Thread(target=_reconcile, daemon=True, name="momo-email-oauth-reconcile").start()
+
+            def _respond_html(self, status: int, title: str, message: str):
+                body = (
+                    "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+                    f"<title>MoMo Agent · {title}</title>"
+                    "<body style='font-family:-apple-system,BlinkMacSystemFont,sans-serif;"
+                    "margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+                    "background:#f5f5f7;color:#1d1d1f;'>"
+                    "<main style='max-width:420px;padding:32px 28px;border-radius:16px;background:#ffffff;"
+                    "box-shadow:0 4px 20px rgba(0,0,0,0.06);text-align:center;'>"
+                    f"<h1 style='margin:0 0 10px;font-size:20px;font-weight:600;'>{title}</h1>"
+                    f"<p style='margin:0;font-size:14px;line-height:1.6;color:#6e6e73;'>{message}</p>"
+                    "</main></body></html>"
+                ).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+        port = server.server_port
+        with self._lock:
+            self._server = server
+            self._token_path = token_path
+            self._expires_at = expires_at
+        threading.Thread(target=server.serve_forever, daemon=True, name="momo-email-oauth-callback").start()
+
+        def _timeout_guard():
+            time.sleep(self._CALLBACK_TTL)
+            with self._lock:
+                if self._server is server:
+                    should_stop = True
+                else:
+                    should_stop = False
+            if should_stop:
+                self.stop()
+
+        threading.Thread(target=_timeout_guard, daemon=True, name="momo-email-oauth-ttl").start()
+        return f"http://127.0.0.1:{port}{token_path}"
+
+
+_EMAIL_OAUTH = _EmailOAuthCallbackCoordinator()
+
+
+def start_email_oauth(data_dir: Path, payload: dict[str, Any], *, on_connected=None) -> dict[str, Any]:
     provider = payload.get("provider")
     if provider not in composio_mail.SCOPES:
         raise ConnectorError("请选择 Gmail 或 Outlook。")
+    client_kind = "ios" if str(payload.get("client") or "").strip().lower() == "ios" else "mac"
     with _connector_lock(data_dir, "mail"):
         cfg = load_connectors_config(data_dir)["email"]
         if cfg.get("account_id"):
-            if cfg.get("authorize_url") and cfg.get("provider") == provider:
+            if (
+                cfg.get("authorize_url")
+                and cfg.get("provider") == provider
+                and cfg.get("authorize_client", "mac") == client_kind
+            ):
                 return {"authorize_url": cfg["authorize_url"]}
-            raise ConnectorError("请先断开当前邮箱连接。")
+            if cfg.get("authorize_url") and not cfg.get("connected"):
+                # Switching providers or client surfaces (Mac <-> iOS) while an authorization is unfinished.
+                _disconnect_email_locked(data_dir, cfg)
+                cfg = load_connectors_config(data_dir)["email"]
+            else:
+                raise ConnectorError("请先断开当前邮箱连接。")
         key = str(payload.get("api_key") or cfg.get("api_key") or os.environ.get("COMPOSIO_API_KEY") or "").strip()
         configs = dict(cfg.get("configs", {})) if key == cfg.get("api_key") else {}
         if provider not in configs:
@@ -280,23 +414,46 @@ def start_email_oauth(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]
         user_id = cfg.get("user_id") or "momo-" + secrets.token_hex(16)
         _update_connector_section(data_dir, "email", {"mode": "composio", "api_key": key,
                                   "configs": configs, "user_id": user_id})
-        link = composio_mail.link(key, configs[provider], user_id)
+        use_loopback = on_connected is not None and client_kind != "ios"
+        callback_url = _EMAIL_OAUTH.prepare(data_dir, on_connected=on_connected) if use_loopback else None
+        try:
+            link = (
+                composio_mail.link(key, configs[provider], user_id, callback_url=callback_url)
+                if callback_url
+                else composio_mail.link(key, configs[provider], user_id)
+            )
+        except Exception:
+            if callback_url:
+                _EMAIL_OAUTH.stop()
+            raise
         _update_connector_section(data_dir, "email", {
             "provider": provider, "config_id": configs[provider], "account_id": link["connected_account_id"],
-            "authorize_url": link["redirect_url"], "connected": False, "enabled": False, "last_error": None,
+            "authorize_url": link["redirect_url"], "authorize_client": client_kind,
+            "connected": False, "enabled": False, "last_error": None,
         })
         return {"authorize_url": link["redirect_url"]}
 
 
 def update_email_key(data_dir: Path, key: str) -> None:
+    cleaned = key.strip()
+    if not cleaned:
+        raise ComposioKeyRejectedError("请输入有效的 Composio 项目 API key。")
     with _connector_lock(data_dir, "mail"):
         cfg = load_connectors_config(data_dir)["email"]
-        if not cfg.get("account_id"):
-            raise ConnectorError("请在连接邮箱时填写新的项目 API key。")
-        candidate = {**cfg, "api_key": key.strip()}
-        # A different project cannot see this connected account.
-        composio_mail.status(candidate, missing_ok=False)
-        _update_connector_section(data_dir, "email", {"api_key": candidate["api_key"], "last_error": None})
+        if cfg.get("account_id"):
+            candidate = {**cfg, "api_key": cleaned}
+            # A different project cannot see this connected account.
+            composio_mail.status(candidate, missing_ok=False)
+            _update_connector_section(data_dir, "email", {"api_key": cleaned, "last_error": None})
+        else:
+            composio_mail.validate_key(cleaned)
+            configs = dict(cfg.get("configs", {})) if cleaned == cfg.get("api_key") else {}
+            _update_connector_section(data_dir, "email", {
+                "mode": "composio",
+                "api_key": cleaned,
+                "configs": configs,
+                "last_error": None,
+            })
 
 
 def refresh_email_oauth(data_dir: Path) -> dict[str, Any]:
@@ -316,7 +473,7 @@ def refresh_email_oauth(data_dir: Path) -> dict[str, Any]:
         if not address:
             raise ConnectorError("邮箱服务未返回账号地址，请检查授权。")
         _update_connector_section(data_dir, "email", {"connected": True, "enabled": True, "account_label": address,
-                                  "authorize_url": "", "needs_reconnect": False, "last_error": None})
+                                  "authorize_url": "", "authorize_client": "", "needs_reconnect": False, "last_error": None})
         return {"connected": True, "pending": False, "new_connection": True}
 
 
@@ -327,11 +484,12 @@ def disconnect_email(data_dir: Path) -> None:
 
 
 def _disconnect_email_locked(data_dir: Path, cfg: dict[str, Any]) -> None:
+    _EMAIL_OAUTH.stop()
     if cfg.get("account_id"):
         composio_mail.revoke(cfg)
     _update_connector_section(data_dir, "email", {
         "mode": "composio", "enabled": False, "connected": False, "account_id": "", "account_label": "",
-        "authorize_url": "", "last_synced": None, "last_error": None, "needs_reconnect": False,
+        "authorize_url": "", "authorize_client": "", "last_synced": None, "last_error": None, "needs_reconnect": False,
     })
 
 

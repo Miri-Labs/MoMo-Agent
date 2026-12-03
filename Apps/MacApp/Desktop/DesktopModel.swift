@@ -47,10 +47,16 @@ struct AccessStatus: Decodable, Equatable, Sendable {
     struct Invitation: Decodable, Equatable, Sendable { let id: String; let endpoint: String; let expires: Double; let payload: String }
     let agentOnline: Bool
     let tunnel: Tunnel
+    let backupRelay: Tunnel?
     let devices: [Device]
     let invitation: Invitation?
     let pairedDeviceID: String?
-    enum CodingKeys: String, CodingKey { case agentOnline = "agent_online"; case pairedDeviceID = "paired_device_id"; case tunnel, devices, invitation }
+    enum CodingKeys: String, CodingKey {
+        case agentOnline = "agent_online"
+        case backupRelay = "backup_relay"
+        case pairedDeviceID = "paired_device_id"
+        case tunnel, devices, invitation
+    }
 }
 
 struct DesktopProactiveSnapshot: Sendable, Equatable {
@@ -140,6 +146,7 @@ final class DesktopModel {
     var transcriptMemoryNeedsReview = 0
     var contextLoading = false
     let lifeIllustrations: LifeIllustrationStore
+    let interestReading: InterestReadingStore
     @ObservationIgnored private var fetchingContext = false
     @ObservationIgnored private var contextRefreshRequested = false
     @ObservationIgnored private var contextRefreshNonSilent = false
@@ -207,6 +214,7 @@ final class DesktopModel {
         }
         dataDirectory = resolvedDataDir
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
+        interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
         if isLivePreviewClient {
             setupStep = .completed
@@ -315,7 +323,12 @@ final class DesktopModel {
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
-                    self.tailnet.prepareForForeground()
+                    self.tailnet.prepareForSystemWake()
+                    if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
+                        if let updated = try? await self.controlRequest("tunnel/wake", body: [:]) {
+                            self.updateStatus(updated)
+                        }
+                    }
                     await self.refresh()
                     await self.taskStore?.retryConnection()
                 }
@@ -506,6 +519,9 @@ final class DesktopModel {
         key = try String(contentsOf: credentialDirectory.appendingPathComponent("api-key"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         if let connection, let url = connection.dataURL {
             lifeIllustrations.configure(client: try dataClient(for: connection, url: url), scope: connection.workspaceID.uuidString)
+        }
+        if let connection {
+            interestReading.configure(client: try baseClient(for: connection), scope: connection.workspaceID.uuidString)
         }
         if !isLivePreviewClient {
             prepareDesktop()
@@ -839,6 +855,7 @@ final class DesktopModel {
         case let (a?, b?):
             guard a.agentOnline == b.agentOnline,
                   a.tunnel == b.tunnel,
+                  a.backupRelay == b.backupRelay,
                   a.invitation == b.invitation,
                   a.pairedDeviceID == b.pairedDeviceID,
                   a.devices.count == b.devices.count else { return false }
@@ -912,6 +929,7 @@ final class DesktopModel {
             }
             if status?.agentOnline == true {
                 Task { [weak self] in await self?.lifeIllustrations.refresh(minimumInterval: bgInterval) }
+                Task { [weak self] in await self?.interestReading.refresh(minimumInterval: 60) }
             } else if proactiveSnapshot != nil {
                 proactiveSnapshot = nil
             }
@@ -994,6 +1012,7 @@ final class DesktopModel {
                     && status?.tunnel.endpoint == url.absoluteString
                     && embeddedProbeFailures == 0
                     && tailnetAccessError == nil
+                    && tailnet.controlPlaneHealthy
                 let needsInteractiveCheck = setupStep == .pair || isPairingDevice
                 if !alreadyServing {
                     embeddedHealth = EmbeddedAccessHealth()
@@ -1004,16 +1023,32 @@ final class DesktopModel {
                     var request = URLRequest(url: url.appendingPathComponent("pair/identity")); request.timeoutInterval = 5
                     probe = (url, currentGen)
                     let response: (data: Data, status: Int, contentType: String?, retryAfter: String?)
-                    do {
-                        let session = try await tailnet.connectedSession()
-                        probeSession = session
-                        response = try await TailnetChunkStream.read(request, session: session, network: tailnet, limit: 64 * 1024)
-                    } catch where AgentTransportFailure.isSocketOrLinkFailure(error) || AgentTransportFailure.isConfigurationFailure(error) {
-                        if let probeSession { tailnet.failedRequest(error, session: probeSession) }
-                        try await Task.sleep(for: .milliseconds(250))
-                        let retrySession = try await tailnet.connectedSession()
-                        probeSession = retrySession
-                        response = try await TailnetChunkStream.read(request, session: retrySession, network: tailnet, limit: 64 * 1024)
+                    if tailnet.usesDirectInMemoryStream {
+                        let stream = try await tailnet.openDirectByteStream(
+                            request,
+                            lane: .interactive,
+                            freshProbe: true,
+                            timeoutMs: 5_000
+                        )
+                        defer { stream.cancel() }
+                        var collected = Data()
+                        for try await chunk in stream.chunks {
+                            if collected.count + chunk.count > 64 * 1024 { throw AgentClientError.responseTooLarge }
+                            collected.append(chunk)
+                        }
+                        response = (collected, stream.status, stream.contentType, stream.retryAfter)
+                    } else {
+                        do {
+                            let session = try await tailnet.connectedSession()
+                            probeSession = session
+                            response = try await TailnetChunkStream.read(request, session: session, network: tailnet, limit: 64 * 1024)
+                        } catch where AgentTransportFailure.isSocketOrLinkFailure(error) || AgentTransportFailure.isConfigurationFailure(error) {
+                            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
+                            try await Task.sleep(for: .milliseconds(250))
+                            let retrySession = try await tailnet.connectedSession()
+                            probeSession = retrySession
+                            response = try await TailnetChunkStream.read(request, session: retrySession, network: tailnet, limit: 64 * 1024)
+                        }
                     }
                     let instanceID = try await Task.detached(priority: .utility) {
                         (try? JSONSerialization.jsonObject(with: response.data) as? [String: String])?["instance_id"]
@@ -1028,15 +1063,26 @@ final class DesktopModel {
                 } else if !embeddedHealth.needsReport() {
                     return
                 }
-                body = ["state": "connected", "endpoint": url.absoluteString]
+                if !tailnet.controlPlaneHealthy {
+                    body = [
+                        "state": "reconnecting",
+                        "endpoint": url.absoluteString,
+                        "error": tailnet.controlPlaneWarning ?? String(localized: "Tailscale 控制面暂时离线，正在自动恢复…")
+                    ]
+                } else {
+                    body = ["state": "connected", "endpoint": url.absoluteString]
+                }
             } else {
                 servedEmbeddedNode = nil
                 if tailnetAccessError != nil { tailnetAccessError = nil }
+                let startupStates: Set<String> = ["starting", "Starting", "NoState", "Stopped", "stopped"]
                 if let knownEndpoint, !["NeedsLogin", "NeedsMachineAuth"].contains(tailnet.state) {
                     body = ["state": "reconnecting", "endpoint": knownEndpoint,
                             "error": tailnet.state == "Running" ? String(localized: "正在连接…") : String(localized: "正在恢复连接…")]
+                } else if startupStates.contains(tailnet.state) || tailnet.state == "Running" {
+                    body = ["state": "starting", "error": String(localized: "正在连接…")]
                 } else {
-                    body["error"] = tailnet.state == "Running" ? String(localized: "正在连接…") : tailnet.message ?? String(localized: "请登录 Tailscale。")
+                    body["error"] = tailnet.message ?? String(localized: "请登录 Tailscale。")
                 }
             }
         } catch let error where probe != nil && AgentTransportFailure.isConfigurationFailure(error) {
@@ -1640,6 +1686,9 @@ final class DesktopModel {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let err = obj["error"] as? [String: Any],
                let msg = err["message"] as? String, !msg.isEmpty {
+                if let code = err["code"] as? String, !code.isEmpty {
+                    throw DesktopError.api(code: code, message: msg)
+                }
                 throw DesktopError.message(msg)
             }
             throw DesktopError.message("请求失败 (HTTP \(http.statusCode))")
@@ -1655,11 +1704,18 @@ final class DesktopModel {
 
 enum DesktopError: LocalizedError {
     case message(String)
+    case api(code: String, message: String)
+
+    var apiCode: String? {
+        if case .api(let code, _) = self { return code }
+        return nil
+    }
+
     var errorDescription: String? {
-        if case .message(let message) = self {
+        switch self {
+        case .message(let message), .api(_, let message):
             return Bundle.main.localizedString(forKey: message, value: message, table: nil)
         }
-        return nil
     }
 }
 

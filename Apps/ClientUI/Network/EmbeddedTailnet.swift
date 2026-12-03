@@ -15,6 +15,10 @@ final class EmbeddedTailnet {
     private(set) var node: TailscaleNode?
     private(set) var proxySettings = TailnetProxySettings()
     private(set) var proxySettingsError: String?
+    private(set) var controlPlaneHealthy = true
+    private(set) var controlPlaneWarning: String?
+    @ObservationIgnored private var consecutiveControlPlaneIssues = 0
+    @ObservationIgnored private var lastControlPlaneWakeAt: ContinuousClock.Instant?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let hostname: String
     @ObservationIgnored private let controlURL: String
@@ -24,8 +28,10 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var up: Task<Void, Never>?
     @ObservationIgnored private var sessions: [TailnetLane: URLSession] = [:]
+    @ObservationIgnored private var pendingLaneResets = Set<TailnetLane>()
     @ObservationIgnored private var clientProxy: TailscaleNode.ClientProxyConfig?
     @ObservationIgnored private var interactiveConsecutiveTimeouts = 0
+    @ObservationIgnored private var consecutiveProbeTimeouts = 0
     @ObservationIgnored private var closing: Task<Void, Never>?
     /// Explicit finite recovery intent replacing 7 scattered boolean flags.
     private struct RecoveryState {
@@ -100,38 +106,48 @@ final class EmbeddedTailnet {
         set { recovery.peerWarmupNeeded = newValue }
     }
     @ObservationIgnored private var proxyCheck: Task<Void, Never>?
+    @ObservationIgnored private var proxyCheckID: UUID?
+    @ObservationIgnored private var proxyCheckWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var sessionGeneration = UUID()
     @ObservationIgnored private var lastRecoveryRestart: ContinuousClock.Instant?
     @ObservationIgnored private var lastLocalProxyRebuild: ContinuousClock.Instant?
     var hasPacHealthError: Bool { lastHealthPacError }
 
+    var usesDirectInMemoryStream: Bool { sessionProtocolClasses == nil }
+
     /// Immediately rotates stale pooled sessions and wakes magicsock when the supervisor proves
     /// a pooled connection is silently half-open (iOS suspended socket kill) while Mac answers fresh probes.
-    func rotatePoolsForSilentSocket(peer: String?) {
+    func rotatePoolsForSilentSocket(peer: String?) async {
         diagnostics.recordLink("silentSocket", "rotating-pools")
+        if !usesDirectInMemoryStream {
+            pendingLaneResets = Set(TailnetLane.allCases)
+        } else {
+            pendingLaneResets.removeAll()
+        }
         invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
-        if node != nil {
-            recovery.requestWake(.rebindAndRestun)
-            recovery.peerWarmupNeeded = true
-            lastPeerWarmupAt = nil
-            let attempt = generation
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == attempt else { return }
-                await self.checkProxyIfNeeded()
-                if let peer, TailnetEndpoint.isAddress(peer), self.state == "Running",
-                   let currentNode = self.node, self.mappedAddresses.contains(peer) {
-                    self.startPeerWarmupIfNeeded(peer, node: currentNode)
-                }
-            }
+        guard let currentNode = node else { return }
+        recovery.requestWake(.rebindAndRestun)
+        recovery.peerWarmupNeeded = true
+        lastPeerWarmupAt = nil
+        let attempt = generation
+        // Await the Go lane reset BEFORE returning so the immediately-following `.silentSocket`
+        // recovery probe never races with a late `resetLane(nil)` wiping its newly-opened h2c pool.
+        await currentNode.resetLane(nil)
+        guard !Task.isCancelled, self.generation == attempt else { return }
+        await self.checkProxyIfNeeded()
+        if let peer, TailnetEndpoint.isAddress(peer), self.state == "Running",
+           let liveNode = self.node, self.mappedAddresses.contains(peer) {
+            self.startPeerWarmupIfNeeded(peer, node: liveNode)
         }
     }
 
-    /// Creates a brand-new ephemeral URLSession + bridged request bypassing cached lane pools so
-    /// `PhoneMacConnectionManager`'s silent-socket detector can test whether Mac answers fresh connections.
+    /// Creates a brand-new ephemeral URLSession + bridged request routed over the bridge's unpooled
+    /// `probe` lane so `PhoneMacConnectionManager`'s silent-socket detector always tests a genuinely
+    /// fresh TCP/h2c dial instead of piling onto a dead pooled `interactive` connection.
     func makeFreshProbeRequest(_ request: URLRequest) async throws -> (URLSession, URLRequest) {
         guard let node, state == "Running" else { throw TailnetError.unavailable }
         let (configuration, bridge) = try await Self.makeTailnetSessionConfiguration(node, protocolClasses: sessionProtocolClasses)
-        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForRequest = 5
         configuration.httpMaximumConnectionsPerHost = 2
         guard let originalURL = request.url, TailnetEndpoint.accepts(originalURL),
               let peerHost = originalURL.host, let peerPort = originalURL.port else {
@@ -148,15 +164,16 @@ final class EmbeddedTailnet {
         guard let bridgedURL = components.url else { throw TailnetError.invalidEndpoint }
         var bridged = request
         bridged.url = bridgedURL
-        bridged.timeoutInterval = 3
+        bridged.timeoutInterval = 5
         bridged.setValue(bridge.token, forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth")
         bridged.setValue("\(peerHost):\(peerPort)", forHTTPHeaderField: "X-MoMo-Tailnet-Peer")
-        bridged.setValue(TailnetLane.interactive.rawValue, forHTTPHeaderField: "X-MoMo-Lane")
+        bridged.setValue("probe", forHTTPHeaderField: "X-MoMo-Lane")
         let session = URLSession(configuration: configuration, delegate: TailnetNoRedirects(diagnostics: diagnostics), delegateQueue: nil)
         return (session, bridged)
     }
     @ObservationIgnored private var lastPeerWarmupAt: ContinuousClock.Instant?
     @ObservationIgnored private var peerWarmup: Task<Void, Never>?
+    @ObservationIgnored private var peerWarmupID: UUID?
     @ObservationIgnored private var peerWarmupWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var signingOut = false
     @ObservationIgnored private var signedOut = false
@@ -230,7 +247,7 @@ final class EmbeddedTailnet {
                     return try await start()
                 }
                 if state == "Running" {
-                    needsRestart = false
+                    if consecutiveProbeTimeouts < 4 { needsRestart = false }
                 } else if needsRestart {
                     if canRebuildForRecoveryNow {
                         try await rebuildForRecovery()
@@ -287,7 +304,20 @@ final class EmbeddedTailnet {
                 diagnostics.recordLink("node", "creation-failed", error: error)
                 startup = nil; state = "failed"; message = String(localized: "无法启动 Tailscale，请重试。")
             }
-            throw error
+            throw Self.mapTailscaleError(error)
+        }
+    }
+
+    private nonisolated static func mapTailscaleError(_ error: Error) -> Error {
+        guard let tsError = error as? TailscaleError else { return error }
+        switch tsError {
+        case .invalidProxyAddress, .invalidControlURL, .invalidTimeout:
+            return error
+        case .badInterfaceHandle, .listenerClosed, .connectionClosed, .readFailed,
+             .shortWrite, .cannotFetchIps, .posixError, .unknownPosixError, .internalError:
+            return TailnetError.unavailable
+        @unknown default:
+            return TailnetError.unavailable
         }
     }
 
@@ -325,6 +355,7 @@ final class EmbeddedTailnet {
         let authURL: URL?
         let mappedAddresses: Set<String>
         let pacError: Bool
+        let controlPlaneIssue: Bool
     }
 
     nonisolated private static func parseStatusJSON(_ data: Data) throws -> ParsedTailnetStatus {
@@ -336,6 +367,14 @@ final class EmbeddedTailnet {
         let resolvedAddress = (status["TailscaleIPs"] as? [String] ?? []).first(where: TailnetEndpoint.isAddress)
         let health = status["Health"] as? [String] ?? []
         let hasPacError = health.contains { $0.localizedCaseInsensitiveContains("PAC") }
+        let hasControlPlaneIssue = health.contains { line in
+            let lower = line.lowercased()
+            return lower.contains("coordination server")
+                || lower.contains("cannot connect to any derp")
+                || lower.contains("no derp")
+                || lower.contains("not logged in")
+                || lower.contains("logged out")
+        }
         let resolvedAuthURL: URL?
         if let raw = status["AuthURL"] as? String, let url = URL(string: raw),
            url.scheme == "https", url.host == "login.tailscale.com" {
@@ -348,11 +387,33 @@ final class EmbeddedTailnet {
             address: resolvedAddress,
             authURL: resolvedAuthURL,
             mappedAddresses: mapped,
-            pacError: hasPacError
+            pacError: hasPacError,
+            controlPlaneIssue: hasControlPlaneIssue
         )
     }
 
     @ObservationIgnored private var lastHealthPacError = false
+
+    private func applyControlPlaneHealth(_ parsed: ParsedTailnetStatus, node: TailscaleNode) {
+        if parsed.backendState == "Running", parsed.controlPlaneIssue {
+            consecutiveControlPlaneIssues += 1
+            if consecutiveControlPlaneIssues >= 2 {
+                if controlPlaneHealthy { controlPlaneHealthy = false }
+                let warning = String(localized: "Tailscale 控制面暂时离线，正在自动恢复（若开启了代理请检查代理状态）。")
+                if controlPlaneWarning != warning { controlPlaneWarning = warning }
+                let canWakeNow = lastControlPlaneWakeAt.map { $0.duration(to: .now) >= .seconds(30) } ?? true
+                if canWakeNow {
+                    lastControlPlaneWakeAt = .now
+                    diagnostics.recordLink("controlPlane", "auto-wake-break-derp")
+                    Task { await node.wake(breakDERP: true) }
+                }
+            }
+        } else {
+            consecutiveControlPlaneIssues = 0
+            if !controlPlaneHealthy { controlPlaneHealthy = true }
+            if controlPlaneWarning != nil { controlPlaneWarning = nil }
+        }
+    }
 
     func refreshStatus(ignoreFailedRestartGate: Bool = false) async {
         guard let node, ignoreFailedRestartGate || !(needsRestart && state == "failed") else { return }
@@ -369,6 +430,7 @@ final class EmbeddedTailnet {
             if state != parsed.backendState { state = parsed.backendState }
             if address != parsed.address { address = parsed.address }
             if authURL != parsed.authURL { authURL = parsed.authURL }
+            applyControlPlaneHealth(parsed, node: node)
             if state == "Running", !needsRestart, message != nil { message = nil }
             if state == "NeedsMachineAuth" {
                 let approvalMessage = String(localized: "请在 Tailscale 管理页面允许这台设备加入。")
@@ -445,15 +507,16 @@ final class EmbeddedTailnet {
         throw TailnetError.loginTimedOut
     }
 
-    func connectedSession(peer: String? = nil, lane: TailnetLane = .bulk) async throws -> URLSession {
-        if let peer { diagnostics.observePeer(peer) }
+    private func ensureReadyNode(peer: String?, awaitWarmup: Bool, maxWait: Duration? = nil) async throws -> TailscaleNode {
+        let overallDeadline = maxWait.map { ContinuousClock.now.advanced(by: $0) }
         try await start()
         ensureWatchRunning(attempt: generation)
         let attempt = generation
         let sessionAttempt = sessionGeneration
         if Self.startupStates.contains(state) {
             if let node { ensureNodeUp(node, attempt: attempt) }
-            let startupDeadline = ContinuousClock.now.advanced(by: startupTimeout)
+            let defaultDeadline = ContinuousClock.now.advanced(by: startupTimeout)
+            let startupDeadline = overallDeadline.map { min($0, defaultDeadline) } ?? defaultDeadline
             while Self.startupStates.contains(state), ContinuousClock.now < startupDeadline {
                 if let node { ensureNodeUp(node, attempt: attempt) }
                 try await Task.sleep(for: .milliseconds(200))
@@ -467,18 +530,26 @@ final class EmbeddedTailnet {
             if state == "NeedsMachineAuth" { throw TailnetError.approvalRequired }
             // A node wedged in Stopped/Starting/NoState/failed after startup wait
             // must be recycled on the next attempt instead of trapping reconnect forever.
-            needsRestart = true
+            if maxWait == nil {
+                needsRestart = true
+            }
             diagnostics.recordLink("startupWait", "node-unavailable")
             throw URLError(.notConnectedToInternet)
         }
+        let isSelfAddress = peer != nil && peer == address
+        if let peer, !isSelfAddress {
+            diagnostics.observePeer(peer)
+        }
         // Running describes the local node. Its first netmap can still omit the
         // paired Mac. Dialing then can select a route outside the peer tunnel.
-        if let peer, !mappedAddresses.contains(peer) {
+        // Skip peerMap and peer warmup when probing this node's own Tailscale IP (e.g. Mac self-check).
+        if let peer, !isSelfAddress, !mappedAddresses.contains(peer) {
             await refreshStatus()
             guard attempt == generation else { throw CancellationError() }
             if !mappedAddresses.contains(peer) {
                 diagnostics.recordLink("peerMap", "waiting")
-                let deadline = ContinuousClock.now.advanced(by: peerMapTimeout)
+                let defaultDeadline = ContinuousClock.now.advanced(by: peerMapTimeout)
+                let deadline = overallDeadline.map { min($0, defaultDeadline) } ?? defaultDeadline
                 while !mappedAddresses.contains(peer) {
                     guard attempt == generation else { throw CancellationError() }
                     guard state == "Running", ContinuousClock.now < deadline else {
@@ -493,23 +564,158 @@ final class EmbeddedTailnet {
                 guard attempt == generation else { throw CancellationError() }
             }
         }
-        if let peer {
+        if let peer, !isSelfAddress {
             diagnostics.recordLink("peerMap", "mapped")
             startPeerWarmupIfNeeded(peer, node: node)
-            try await awaitPeerWarmupIfRunning(maxWait: .milliseconds(1200))
-            guard attempt == generation, sessionAttempt == sessionGeneration else { throw CancellationError() }
+            if awaitWarmup {
+                try await awaitPeerWarmupIfRunning(maxWait: .milliseconds(350))
+                guard attempt == generation, sessionAttempt == sessionGeneration else { throw CancellationError() }
+            }
         }
+        return node
+    }
+
+    /// Opens an in-memory Go FFI stream directly over `tsnet.Server.Dial` + h2c/h1 lane pools,
+    /// completely bypassing `URLSession`, `CFNetwork`, and `127.0.0.1` loopback sockets.
+    func openDirectByteStream(
+        _ request: URLRequest,
+        lane: TailnetLane,
+        freshProbe: Bool = false,
+        timeoutMs: Int32? = nil
+    ) async throws -> AgentByteStream {
+        guard let originalURL = request.url, TailnetEndpoint.accepts(originalURL),
+              let peerHost = originalURL.host, let peerPort = originalURL.port,
+              let components = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) else {
+            throw TailnetError.invalidEndpoint
+        }
+        let resolvedTimeout: Int32 = {
+            if let timeoutMs { return max(500, timeoutMs) }
+            if freshProbe { return 5_000 }
+            let sec = request.timeoutInterval > 0 ? request.timeoutInterval : 95
+            return Int32(max(1_000, min(300_000, sec * 1_000)))
+        }()
+        let node: TailscaleNode
+        if freshProbe {
+            // Fresh probes must fail fast instead of triggering unbounded `start()` / `checkProxyIfNeeded()`.
+            guard let existing = self.node, state == "Running" else { throw TailnetError.unavailable }
+            let isSelfAddress = peerHost == address
+            if !isSelfAddress && !mappedAddresses.contains(peerHost) {
+                throw URLError(.notConnectedToInternet)
+            }
+            node = existing
+        } else {
+            node = try await ensureReadyNode(peer: peerHost, awaitWarmup: false)
+        }
+        let rawPath = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
+        let fullPath = components.percentEncodedQuery.map { "\(rawPath)?\($0)" } ?? rawPath
+        let shouldReset = !freshProbe && (pendingLaneResets.remove(lane) != nil)
+        let bodyIdleTimeoutMs: Int32 = freshProbe ? resolvedTimeout : (lane == .events ? 0 : 95_000)
+        let directStream: TailscaleNode.DirectHTTPStream
+        do {
+            directStream = try await node.openDirectStream(
+                peer: "\(peerHost):\(peerPort)",
+                method: (request.httpMethod ?? "GET").uppercased(),
+                path: fullPath,
+                headers: request.allHTTPHeaderFields ?? [:],
+                body: request.httpBody,
+                lane: freshProbe ? "probe" : lane.rawValue,
+                resetLane: shouldReset,
+                timeoutMs: resolvedTimeout,
+                bodyIdleTimeoutMs: bodyIdleTimeoutMs
+            )
+        } catch {
+            let mapped = Self.mapTailscaleError(error)
+            if !AgentTransportFailure.isCancelled(mapped) {
+                diagnostics.recordFailure(mapped, request: request)
+                if !freshProbe { failedDirectRequest(mapped, lane: lane) }
+            }
+            throw mapped
+        }
+        if !freshProbe {
+            recordDirectSuccess(lane: lane)
+            diagnostics.recordAttempt(request, event: "response-headers", http: directStream.metadata.status)
+        }
+        let diag = diagnostics
+        let chunks = AsyncThrowingStream<Data, Error>(unfolding: { [weak self] in
+            do {
+                let chunk = try await directStream.readChunk(maxBytes: 65_536)
+                if chunk == nil {
+                    directStream.close()
+                }
+                return chunk
+            } catch {
+                directStream.close()
+                let mapped = Self.mapTailscaleError(error)
+                if !AgentTransportFailure.isCancelled(mapped) {
+                    diag.recordFailure(mapped, request: request, stage: "body-read")
+                    if !freshProbe {
+                        await self?.failedDirectRequest(mapped, lane: lane)
+                    }
+                }
+                throw mapped
+            }
+        })
+        return AgentByteStream(
+            status: directStream.metadata.status,
+            contentType: directStream.metadata.contentType,
+            retryAfter: directStream.metadata.retryAfter,
+            chunks: chunks,
+            cancel: { directStream.close() }
+        )
+    }
+
+    func recordDirectProbeSuccess() {
+        consecutiveProbeTimeouts = 0
+    }
+
+    private func recordDirectSuccess(lane: TailnetLane) {
+        consecutiveProbeTimeouts = 0
+        if lane == .interactive {
+            interactiveConsecutiveTimeouts = 0
+        }
+    }
+
+    private func failedDirectRequest(_ error: Error, lane: TailnetLane) {
+        guard !AgentTransportFailure.isCancelled(error) else { return }
+        let nsError = error as NSError
+        let urlCode: URLError.Code? = nsError.domain == NSURLErrorDomain ? URLError.Code(rawValue: nsError.code) : nil
+        let isTimeout = urlCode == .timedOut
+        if lane == .interactive, isTimeout {
+            interactiveConsecutiveTimeouts += 1
+            if interactiveConsecutiveTimeouts < 2 {
+                diagnostics.recordLink("interactivePool", "single-timeout-preserved", error: error)
+                return
+            }
+            interactiveConsecutiveTimeouts = 0
+            diagnostics.recordLink("interactivePool", "rotated-after-repeated-timeouts", error: error)
+        }
+        // Queue a one-shot lane reset consumed atomically by the next `openDirectByteStream`
+        // (never also launch a racing async `resetLane` that can wipe the newly-opened retry).
+        pendingLaneResets.insert(lane)
+        if lane == .interactive {
+            interactiveConsecutiveTimeouts = 0
+            needsProxyCheck = true
+            needsPeerWarmup = true
+            needsWake = true
+        }
+    }
+
+    func connectedSession(peer: String? = nil, lane: TailnetLane = .bulk) async throws -> URLSession {
+        let node = try await ensureReadyNode(peer: peer, awaitWarmup: true)
+        let attempt = generation
+        let sessionAttempt = sessionGeneration
         if let cached = sessions[lane], clientProxy != nil { return cached }
         let configuration: URLSessionConfiguration
         let bridge: TailscaleNode.ClientProxyConfig
         do {
             (configuration, bridge) = try await Self.makeTailnetSessionConfiguration(node, protocolClasses: sessionProtocolClasses)
         } catch {
-            if !Task.isCancelled, !AgentTransportFailure.isCancelled(error), attempt == generation {
+            let mapped = Self.mapTailscaleError(error)
+            if !Task.isCancelled, !AgentTransportFailure.isCancelled(mapped), attempt == generation {
                 localProxyDead = true
                 needsRestart = true
             }
-            throw error
+            throw mapped
         }
         guard attempt == generation, sessionAttempt == sessionGeneration else { throw CancellationError() }
         if let previous = clientProxy, previous != bridge {
@@ -605,7 +811,8 @@ final class EmbeddedTailnet {
         sessionGeneration = UUID()
         interactiveConsecutiveTimeouts = 0
         if cancelProxyCheck {
-            proxyCheck?.cancel(); proxyCheck = nil
+            proxyCheck?.cancel(); proxyCheck = nil; proxyCheckID = nil
+            resumeAllProxyCheckWaiters()
         }
         let existing = sessions.values
         sessions.removeAll()
@@ -658,7 +865,7 @@ final class EmbeddedTailnet {
     func suspendSessions() {
         diagnostics.recordLink("activity", "suspended")
         watch?.cancel(); watch = nil
-        peerWarmup?.cancel(); peerWarmup = nil
+        peerWarmup?.cancel(); peerWarmup = nil; peerWarmupID = nil
         resumeAllPeerWarmupWaiters()
         invalidateCachedSessions(finishTasks: false)
         if node != nil {
@@ -672,7 +879,12 @@ final class EmbeddedTailnet {
     func prewarm(peer: String?) {
         guard !signingOut, !signedOut, proxySettingsError == nil else { return }
         Task { [weak self] in
-            _ = try? await self?.connectedSession(peer: peer, lane: .interactive)
+            guard let self else { return }
+            if self.usesDirectInMemoryStream {
+                _ = try? await self.ensureReadyNode(peer: peer, awaitWarmup: false)
+            } else {
+                _ = try? await self.connectedSession(peer: peer, lane: .interactive)
+            }
         }
     }
 
@@ -733,6 +945,31 @@ final class EmbeddedTailnet {
         }
     }
 
+    /// Called after host system sleep/wake (e.g. macOS `didWakeNotification`) where existing
+    /// DERP TCP sockets through proxies/NAT are frequently half-open even though interfaces stay up.
+    func prepareForSystemWake() {
+        diagnostics.recordLink("activity", "system-wake")
+        if !usesDirectInMemoryStream {
+            pendingLaneResets = Set(TailnetLane.allCases)
+        } else {
+            pendingLaneResets.removeAll()
+        }
+        invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
+        guard let existing = node else { return }
+        recovery.requestWake(.breakDERP)
+        recovery.peerWarmupNeeded = true
+        lastPeerWarmupAt = nil
+        if Self.startupStates.contains(state) {
+            ensureNodeUp(existing, attempt: generation)
+        }
+        ensureWatchRunning(attempt: generation)
+        let attempt = generation
+        Task { @MainActor [weak self] in
+            guard let self, self.generation == attempt else { return }
+            await self.checkProxyIfNeeded()
+        }
+    }
+
     func restartForRecovery() async {
         guard !signingOut, !signedOut else { return }
         try? await rebuildForRecovery()
@@ -745,9 +982,51 @@ final class EmbeddedTailnet {
     }
 
     func recordSessionSuccess(_ pool: URLSession) {
+        consecutiveProbeTimeouts = 0
         if pool === sessions[.interactive] {
             interactiveConsecutiveTimeouts = 0
         }
+    }
+
+    /// Invoked when a supervisor probe (e.g. `probeCapabilities`) times out or hits a link failure,
+    /// since task-group timeout cancellation causes `EmbeddedTailnetTransport` to see `CancellationError`
+    /// and skip `failedRequest`. Escalates deterministically: lane reset -> break DERP -> node rebuild.
+    func recordProbeFailure(_ error: Error, lane: TailnetLane = .interactive) {
+        consecutiveProbeTimeouts += 1
+        if let dead = sessions.removeValue(forKey: lane) {
+            dead.finishTasksAndInvalidate()
+        }
+        let resetAllLanes = consecutiveProbeTimeouts >= 2
+        // Queue one-shot lane resets consumed atomically by the next dial (never spawn an unawaited
+        // async `resetLane` that can race against and wipe the immediately-following recovery probe).
+        if resetAllLanes {
+            pendingLaneResets = Set(TailnetLane.allCases)
+        } else {
+            pendingLaneResets.insert(lane)
+        }
+        if lane == .interactive { interactiveConsecutiveTimeouts = 0 }
+        recovery.requestWake(.rebindAndRestun)
+        recovery.peerWarmupNeeded = true
+        lastPeerWarmupAt = nil
+        let outcome: String
+        if resetAllLanes {
+            recovery.requestWake(.breakDERP)
+            invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
+            if consecutiveProbeTimeouts >= 4, canRebuildForRecoveryNow {
+                recovery.requestRestart(.recovery)
+                outcome = "escalated-node-rebuild"
+            } else {
+                outcome = "escalated-break-derp"
+            }
+        } else {
+            outcome = "lane-reset"
+        }
+        diagnostics.recordLink(
+            "probeFailure",
+            outcome,
+            details: ["lane": lane.rawValue, "count": String(consecutiveProbeTimeouts)],
+            error: error
+        )
     }
 
     func bridgeRequest(for request: URLRequest, using pool: URLSession) throws -> URLRequest {
@@ -772,6 +1051,9 @@ final class EmbeddedTailnet {
         bridged.setValue(bridge.token, forHTTPHeaderField: "X-MoMo-Local-Proxy-Auth")
         bridged.setValue("\(peerHost):\(peerPort)", forHTTPHeaderField: "X-MoMo-Tailnet-Peer")
         bridged.setValue(lane.rawValue, forHTTPHeaderField: "X-MoMo-Lane")
+        if pendingLaneResets.remove(lane) != nil {
+            bridged.setValue("1", forHTTPHeaderField: "X-MoMo-Reset-Lane")
+        }
         return bridged
     }
 
@@ -831,6 +1113,7 @@ final class EmbeddedTailnet {
             diagnostics.recordLink("interactivePool", "rotated-after-repeated-timeouts", error: error)
         }
         sessions.removeValue(forKey: lane)
+        pendingLaneResets.insert(lane)
         if lane == .interactive { interactiveConsecutiveTimeouts = 0 }
         failedSession.finishTasksAndInvalidate()
         // A single lane losing its stream does not imply a change to the shared network path.
@@ -863,12 +1146,16 @@ final class EmbeddedTailnet {
         lastPeerWarmupAt = .now
         let timeout = peerWarmupTimeout
         let diagnostics = self.diagnostics
+        let warmupID = UUID()
+        peerWarmupID = warmupID
         // The mapped peer can accept HTTP while discovery looks for a faster route.
         peerWarmup = Task { [weak self] in
             defer {
-                // Suspension can replace this task without replacing the node.
-                if !Task.isCancelled { self?.peerWarmup = nil }
-                self?.resumeAllPeerWarmupWaiters()
+                if let self, self.peerWarmupID == warmupID {
+                    self.peerWarmup = nil
+                    self.peerWarmupID = nil
+                    self.resumeAllPeerWarmupWaiters()
+                }
             }
             do {
                 try Task.checkCancellation()
@@ -933,74 +1220,163 @@ final class EmbeddedTailnet {
         }
     }
 
-    private func checkProxyIfNeeded() async {
-        if let proxyCheck { await proxyCheck.value; return }
-        guard needsProxyCheck, let node else { return }
-        needsProxyCheck = false
-        let shouldWake = needsWake
-        let breakDERP = wakeBreakDERP
-        needsWake = false
-        wakeBreakDERP = false
-        let attempt = generation
-        let task = Task { [weak self] in
-            do {
-                let bridge = try await node.ensureClientProxy(forceRebind: false)
-                guard !Task.isCancelled, let self, self.generation == attempt else {
-                    if self?.generation == attempt {
-                        self?.needsProxyCheck = true
-                        if shouldWake { self?.needsWake = true }
-                        if breakDERP { self?.wakeBreakDERP = true }
-                    }
-                    return
-                }
-                let rebound = self.clientProxy != nil && self.clientProxy != bridge
-                self.clientProxy = bridge
-                self.localProxyDead = false
-                if rebound {
-                    self.invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
-                    self.diagnostics.recordLink("localProxy", "rebound")
+    private func resumeAllProxyCheckWaiters() {
+        guard !proxyCheckWaiters.isEmpty else { return }
+        let waiters = Array(proxyCheckWaiters.values)
+        proxyCheckWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func cancelProxyCheckWaiter(_ id: UUID) {
+        if let waiter = proxyCheckWaiters.removeValue(forKey: id) {
+            waiter.resume()
+        }
+    }
+
+    private func awaitCurrentProxyCheck() async {
+        guard proxyCheck != nil, !Task.isCancelled else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if self.proxyCheck == nil || Task.isCancelled {
+                    continuation.resume()
                 } else {
-                    self.diagnostics.recordLink("localProxy", "reachable")
+                    self.proxyCheckWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelProxyCheckWaiter(waiterID)
+            }
+        }
+    }
+
+    private func checkProxyIfNeeded() async {
+        var passes = 0
+        while passes < 3 {
+            if proxyCheck != nil {
+                await awaitCurrentProxyCheck()
+                if Task.isCancelled || !needsProxyCheck || node == nil || localProxyDead { return }
+                passes += 1
+                continue
+            }
+            guard needsProxyCheck, let node else { return }
+            passes += 1
+            needsProxyCheck = false
+            let shouldWake = needsWake
+            let breakDERP = wakeBreakDERP
+            needsWake = false
+            wakeBreakDERP = false
+            let attempt = generation
+            let checkID = UUID()
+            proxyCheckID = checkID
+            let checkLoopbackBridge = !usesDirectInMemoryStream || clientProxy != nil
+            let task = Task { [weak self] in
+                defer {
+                    if let self, self.generation == attempt, self.proxyCheckID == checkID {
+                        self.proxyCheck = nil
+                        self.proxyCheckID = nil
+                        self.resumeAllProxyCheckWaiters()
+                    }
+                }
+                if checkLoopbackBridge {
+                    do {
+                        let bridge = try await node.ensureClientProxy(forceRebind: false)
+                        guard !Task.isCancelled, let self, self.generation == attempt, self.proxyCheckID == checkID else {
+                            if let self, self.generation == attempt, self.proxyCheckID == checkID {
+                                self.needsProxyCheck = true
+                                if shouldWake { self.needsWake = true }
+                                if breakDERP { self.wakeBreakDERP = true }
+                            }
+                            return
+                        }
+                        let rebound = self.clientProxy != nil && self.clientProxy != bridge
+                        self.clientProxy = bridge
+                        self.localProxyDead = false
+                        if rebound {
+                            self.invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
+                            self.diagnostics.recordLink("localProxy", "rebound")
+                        } else {
+                            self.diagnostics.recordLink("localProxy", "reachable")
+                        }
+                    } catch {
+                        if !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
+                           let self, self.generation == attempt, self.proxyCheckID == checkID {
+                            self.diagnostics.recordLink("localProxy", "restart-required", error: error)
+                            self.localProxyDead = true
+                            self.needsRestart = true
+                        } else if let self, self.generation == attempt, self.proxyCheckID == checkID {
+                            self.needsProxyCheck = true
+                            if shouldWake { self.needsWake = true }
+                            if breakDERP { self.wakeBreakDERP = true }
+                        }
+                        return
+                    }
+                } else {
+                    guard !Task.isCancelled, let self, self.generation == attempt, self.proxyCheckID == checkID else {
+                        if let self, self.generation == attempt, self.proxyCheckID == checkID {
+                            self.needsProxyCheck = true
+                            if shouldWake { self.needsWake = true }
+                            if breakDERP { self.wakeBreakDERP = true }
+                        }
+                        return
+                    }
+                    self.localProxyDead = false
                 }
                 if shouldWake {
                     await node.wake(breakDERP: breakDERP)
-                    guard !Task.isCancelled, self.generation == attempt else { return }
+                    guard !Task.isCancelled, let self, self.generation == attempt, self.proxyCheckID == checkID else {
+                        if let self, self.generation == attempt, self.proxyCheckID == checkID {
+                            self.needsProxyCheck = true
+                            if shouldWake { self.needsWake = true }
+                            if breakDERP { self.wakeBreakDERP = true }
+                        }
+                        return
+                    }
                     self.diagnostics.recordLink("nodeWake", breakDERP ? "rebind-restun-break-derp" : "rebind-restun")
                 }
-                let data = try await node.statusJSON()
-                guard !Task.isCancelled, self.generation == attempt else { return }
-                let parsed = try await Task.detached(priority: .utility) {
-                    try Self.parseStatusJSON(data)
-                }.value
-                guard !Task.isCancelled, self.generation == attempt else { return }
-                self.mappedAddresses = parsed.mappedAddresses
-                self.lastHealthPacError = parsed.pacError
-                self.diagnostics.recordStatus(data)
-                if self.state != parsed.backendState { self.state = parsed.backendState }
-                if self.address != parsed.address { self.address = parsed.address }
-                if self.authURL != parsed.authURL { self.authURL = parsed.authURL }
-                if parsed.backendState == "Running" {
-                    self.needsRestart = false
-                    if self.message != nil { self.message = nil }
-                } else if Self.startupStates.contains(parsed.backendState) {
-                    self.ensureNodeUp(node, attempt: attempt)
-                }
-            } catch {
-                if !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
-                   let self, self.generation == attempt {
-                    self.diagnostics.recordLink("localProxy", "restart-required", error: error)
-                    self.localProxyDead = true
-                    self.needsRestart = true
-                } else if self?.generation == attempt {
-                    self?.needsProxyCheck = true
-                    if shouldWake { self?.needsWake = true }
-                    if breakDERP { self?.wakeBreakDERP = true }
+                do {
+                    let data = try await node.statusJSON()
+                    guard !Task.isCancelled, let self, self.generation == attempt, self.proxyCheckID == checkID else { return }
+                    let parsed = try await Task.detached(priority: .utility) {
+                        try Self.parseStatusJSON(data)
+                    }.value
+                    guard !Task.isCancelled, self.generation == attempt, self.proxyCheckID == checkID else { return }
+                    self.mappedAddresses = parsed.mappedAddresses
+                    self.lastHealthPacError = parsed.pacError
+                    self.diagnostics.recordStatus(data)
+                    if self.state != parsed.backendState { self.state = parsed.backendState }
+                    if self.address != parsed.address { self.address = parsed.address }
+                    if self.authURL != parsed.authURL { self.authURL = parsed.authURL }
+                    self.applyControlPlaneHealth(parsed, node: node)
+                    if parsed.backendState == "Running" {
+                        if self.consecutiveProbeTimeouts < 4 {
+                            self.needsRestart = false
+                        }
+                        if self.message != nil { self.message = nil }
+                    } else if Self.startupStates.contains(parsed.backendState) {
+                        self.ensureNodeUp(node, attempt: attempt)
+                    }
+                } catch {
+                    if !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
+                       let self, self.generation == attempt, self.proxyCheckID == checkID {
+                        // A statusJSON failure never implies a dead loopback listener;
+                        // gate any node recycle behind the normal recovery cooldown.
+                        self.diagnostics.recordLink("node", "status-check-failed", error: error)
+                        self.needsRestart = true
+                    } else if let self, self.generation == attempt, self.proxyCheckID == checkID {
+                        self.needsProxyCheck = true
+                        if shouldWake { self.needsWake = true }
+                        if breakDERP { self.wakeBreakDERP = true }
+                    }
                 }
             }
+            proxyCheck = task
+            await awaitCurrentProxyCheck()
+            if Task.isCancelled || generation != attempt || !needsProxyCheck || self.node == nil || localProxyDead {
+                return
+            }
         }
-        proxyCheck = task
-        await task.value
-        if generation == attempt, proxyCheck == task { proxyCheck = nil }
     }
 
     func close() async {
@@ -1010,8 +1386,12 @@ final class EmbeddedTailnet {
         pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil; lastPrimaryInterface = nil
         needsRestart = false; localProxyDead = false; needsProxyCheck = false
         needsWake = false; wakeBreakDERP = false; clientProxy = nil; interactiveConsecutiveTimeouts = 0
-        peerWarmup?.cancel(); peerWarmup = nil; needsPeerWarmup = true; lastPeerWarmupAt = nil
+        consecutiveProbeTimeouts = 0; pendingLaneResets.removeAll()
+        consecutiveControlPlaneIssues = 0; lastControlPlaneWakeAt = nil; controlPlaneHealthy = true; controlPlaneWarning = nil
+        peerWarmup?.cancel(); peerWarmup = nil; peerWarmupID = nil; needsPeerWarmup = true; lastPeerWarmupAt = nil
         resumeAllPeerWarmupWaiters()
+        proxyCheck?.cancel(); proxyCheck = nil; proxyCheckID = nil
+        resumeAllProxyCheckWaiters()
         invalidateCachedSessions(finishTasks: false)
         let pending = startup
         let old = node; node = nil; startup = nil

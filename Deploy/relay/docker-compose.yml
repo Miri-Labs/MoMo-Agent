@@ -1,0 +1,29 @@
+services:
+  momo-relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      PORT: "8787"
+      RELAY_REGISTRATION_KEY: "${RELAY_REGISTRATION_KEY:-}"
+      MAX_ROOMS_PER_AGENT: "${MAX_ROOMS_PER_AGENT:-64}"
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      RELAY_DOMAIN: "${RELAY_DOMAIN:?Set RELAY_DOMAIN to your HTTPS domain}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - momo-relay
+
+volumes:
+  caddy_data:
+  caddy_config:

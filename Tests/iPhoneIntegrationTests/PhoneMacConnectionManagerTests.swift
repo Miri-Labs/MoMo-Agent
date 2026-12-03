@@ -248,13 +248,20 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         await (try XCTUnwrap(manager.request(.manual))).value
         XCTAssertEqual(triggers, [.foreground])
 
-        // Simulate a long suspension (> threshold) so foreground uses the 1.5s `.longForeground` probe budget.
+        // Simulate a long suspension (> threshold) so foreground uses `.longForeground`:
+        // Tailscale/DERP gets a DERP-safe budget (6s warm / 15s cold), while nearby LAN stays fast (1.5s).
         manager.background()
         try await Task.sleep(for: .milliseconds(60))
         manager.foreground(monitor: nil)
         await (try XCTUnwrap(manager.request(.manual))).value
         XCTAssertEqual(triggers, [.foreground, .longForeground])
+        XCTAssertEqual(manager.probeTimeout(for: .longForeground), .seconds(6))
+        XCTAssertEqual(manager.probeTimeout(for: .longForeground, tailnetCold: true), .seconds(15))
+        XCTAssertEqual(manager.probeTimeout(for: .silentSocket), .seconds(6))
+        manager.activeRouteKind = .lan
         XCTAssertEqual(manager.probeTimeout(for: .longForeground), .milliseconds(1_500))
+        XCTAssertEqual(manager.probeTimeout(for: .silentSocket), .milliseconds(1_500))
+        manager.activeRouteKind = .tailnet
 
         // Reporting an unanswered request triggers the dual-path checkHostFresh -> rotates zombie pool.
         manager.reportUnansweredRequest()
@@ -412,5 +419,159 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(manager.lastRuntimeEpoch, "epoch-bbbb2222")
         XCTAssertEqual(restorations, 2)
         XCTAssertEqual(manager.state, .ready)
+    }
+
+    func testSilentRecoveryGraceWindowHidesRedBannerOnFirstAutoRetry() async throws {
+        var shouldFail = true
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in
+                if shouldFail { throw URLError(.timedOut) }
+            },
+            onFailure: { _ in },
+            onRestored: {}
+        )
+        manager.livenessInterval = nil
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        // 1st automatic failure: calm silent-recovery grace state (no alarming red error flash).
+        await (try XCTUnwrap(manager.request(.foreground))).value
+        XCTAssertEqual(manager.state, .retrying)
+        XCTAssertEqual(manager.retryAttempts, 1)
+        XCTAssertTrue(manager.isSilentRecovering)
+
+        // 2nd consecutive automatic failure: surface full error/diagnosis UI.
+        await (try XCTUnwrap(manager.request(.retry))).value
+        XCTAssertEqual(manager.retryAttempts, 2)
+        XCTAssertFalse(manager.isSilentRecovering)
+
+        // Explicit manual retry failure: always show immediate feedback (never silently hidden).
+        manager.reset(clearHistory: true)
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.manual))).value
+        XCTAssertEqual(manager.retryAttempts, 1)
+        XCTAssertFalse(manager.isSilentRecovering)
+
+        // Recovery clears silent-recovery flag cleanly.
+        shouldFail = false
+        await (try XCTUnwrap(manager.request(.foreground))).value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertFalse(manager.isSilentRecovering)
+    }
+
+    func testInternalTransportCancellationRetriesInsteadOfStrandingIdle() async throws {
+        // CONN-01: When the supervisor did NOT cancel its own Task, an internal transport
+        // CancellationError / URLError(.cancelled) must schedule a retry instead of stranding `.idle`.
+        var calls = 0
+        let recovered = expectation(description: "retry recovered after internal cancellation")
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in
+                calls += 1
+                if calls == 1 { throw CancellationError() }
+            },
+            onFailure: { _ in },
+            onRestored: { recovered.fulfill() }
+        )
+        manager.livenessInterval = nil
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        let initial = try XCTUnwrap(manager.request(.manual))
+        await initial.value
+        XCTAssertEqual(manager.state, .retrying, "Uncancelled probe hitting internal CancellationError must enter .retrying, never .idle")
+        await fulfillment(of: [recovered], timeout: 5)
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testPathChangeArmsBetterRouteCheckAfterConfirmationAndSilentGraceStaysCalmWhileChecking() async throws {
+        // CONN-05 + CONN-11 + CONN-13:
+        var betterRouteChecked = 0
+        var promotedTriggers: [PhoneMacConnectionManager.Trigger] = []
+        let promoted = expectation(description: "better route promoted immediately after networkPath confirmation")
+        var retryGate: CheckedContinuation<Void, Never>?
+        let retryStarted = expectation(description: "first automatic retry entered .checking")
+
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { trigger in
+                if trigger == .foreground {
+                    throw URLError(.timedOut)
+                }
+                if trigger == .retry {
+                    await withCheckedContinuation { cont in
+                        retryGate = cont
+                        retryStarted.fulfill()
+                    }
+                    return
+                }
+                if trigger == .betterRoute {
+                    promotedTriggers.append(trigger)
+                    promoted.fulfill()
+                }
+            },
+            onFailure: { _ in },
+            onRestored: {},
+            checkBetterRoute: {
+                betterRouteChecked += 1
+                return betterRouteChecked == 1
+            }
+        )
+        manager.livenessInterval = nil
+        manager.betterRouteInterval = .seconds(3600)
+        manager.activeRouteKind = .relay
+        defer { manager.background() }
+
+        // CONN-13: betterRoute timeout scales up when tailnet is cold.
+        XCTAssertEqual(manager.probeTimeout(for: .betterRoute, tailnetCold: true), .seconds(12))
+        XCTAssertEqual(manager.probeTimeout(for: .betterRoute, tailnetCold: false), .seconds(5))
+
+        manager.foreground(monitor: nil)
+        // First foreground attempt fails -> retrying (attempt 1) -> silent grace is true.
+        let first = try XCTUnwrap(manager.request(.foreground))
+        await first.value
+        XCTAssertEqual(manager.state, .retrying)
+        XCTAssertTrue(manager.isSilentRecovering)
+
+        // CONN-11: While the 1st automatic retry is actively `.checking`, isSilentRecovering stays true (no banner flicker).
+        let retryTask = try XCTUnwrap(manager.request(.retry))
+        await fulfillment(of: [retryStarted], timeout: 2)
+        XCTAssertEqual(manager.state, .checking)
+        XCTAssertTrue(manager.isSilentRecovering)
+        retryGate?.resume()
+        await retryTask.value
+        XCTAssertEqual(manager.state, .ready)
+
+        // CONN-05: Switching from cellular -> wifi on Relay arms immediate better-route promotion once networkPath confirms!
+        manager.pathChanged(signature: "true:cellular:pdp_ip0", satisfied: true)
+        manager.pathChanged(signature: "true:wifi:en0", satisfied: true)
+        await fulfillment(of: [promoted], timeout: 3)
+        XCTAssertEqual(betterRouteChecked, 1)
+        XCTAssertEqual(promotedTriggers, [.betterRoute])
+    }
+
+    func testManualRetryFromAuthRequiredRestoresAuthRequiredOnTransientFailure() async throws {
+        // CONN-14: When pairing expired (`canProbe(false) == false`) and a manual probe hits a transient
+        // network error, state must return to `.authenticationRequired` instead of stranding in `.retrying`.
+        var canContactServer = false
+        let manager = PhoneMacConnectionManager(
+            canProbe: { manual in manual || canContactServer },
+            probe: { _ in throw URLError(.timedOut) },
+            onFailure: { _ in },
+            onRestored: {}
+        )
+        manager.livenessInterval = nil
+        defer { manager.background() }
+
+        manager.reset(authenticationRequired: true)
+        manager.foreground(monitor: nil)
+        XCTAssertEqual(manager.state, .authenticationRequired)
+
+        let manual = try XCTUnwrap(manager.request(.manual))
+        await manual.value
+        XCTAssertEqual(manager.state, .authenticationRequired, "Must not strand in .retrying when automatic retry is gated off")
+        canContactServer = true
     }
 }

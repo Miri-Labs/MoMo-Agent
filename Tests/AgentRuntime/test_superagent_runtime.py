@@ -289,6 +289,114 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await accepted_retry.json())["run_id"], (await response.json())["run_id"])
                 self.assertEqual(list(attachments_dir.iterdir()), [other_file])
 
+    async def test_recording_reference_survives_live_append_while_rejecting_rewrite_and_generation_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            conn = momo_agent.initialize(data, 19830)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            payload = make_source_payload("LiveSession", [f"span {i}" for i in range(120)])
+            context = ContextStore(data / "context")
+            try:
+                context.sync_source(payload)
+            finally:
+                context.close()
+
+            # User quotes the first 120 spans at version=1, generation=1.
+            selected = [span["id"] for span in payload["spans"]]
+            reference = {"library_id": payload["library_id"], "sessions": [{
+                "session_id": payload["session_id"], "version": 1, "generation": 1, "span_ids": selected,
+            }]}
+            attachment = {"id": str(uuid.uuid4()), "name": "录音 · 20:55–22:03", "kind": "document",
+                          "media_type": "application/vnd.momo.recording-reference", "byte_count": 0,
+                          "recording": reference}
+            path = "/momo/v1/conversation/messages"
+            headers = {"Authorization": f"Bearer {gateway.api_key}"}
+
+            # Before user hits Send, Mac finishes transcribing the next 60s window and appends new spans (v1 -> v2).
+            base_end = payload["spans"][-1]["recorded_at"]
+            appended_v2 = list(payload["spans"]) + [
+                {"id": str(uuid.uuid4()), "recorded_at": base_end + 5 * (i + 1), "text": f"live tail {i}"}
+                for i in range(10)
+            ]
+            payload_v2 = dict(payload, version=2, spans=appended_v2,
+                              text_sha256=digest("\n".join(s["text"] for s in appended_v2)))
+            context = ContextStore(data / "context")
+            try:
+                context.sync_source(payload_v2)
+            finally:
+                context.close()
+
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                operation = str(uuid.uuid4())
+                request = {"operation_id": operation, "content": "请总结这段录音", "attachments": [attachment]}
+                response = await client.post(path, headers=headers, json=request)
+                self.assertEqual(response.status, 200, await response.text())
+
+                # While the agent is paginating, another live chunk finishes (v2 -> v3).
+                appended_v3 = list(appended_v2) + [
+                    {"id": str(uuid.uuid4()), "recorded_at": base_end + 100 + 5 * i, "text": f"newer tail {i}"}
+                    for i in range(5)
+                ]
+                payload_v3 = dict(payload, version=3, spans=appended_v3,
+                                  text_sha256=digest("\n".join(s["text"] for s in appended_v3)))
+                context = ContextStore(data / "context")
+                try:
+                    context.sync_source(payload_v3)
+                finally:
+                    context.close()
+
+                cli = [sys.executable, "-B", str(REPOSITORY / "Apps/MacApp/Runtime/momo_cli.py"),
+                       "--data-dir", str(data), "recording-reference", operation]
+                page = json.loads(subprocess.check_output([*cli, "--offset", "100", "--limit", "100"], text=True))
+                self.assertEqual([row["id"] for row in page["spans"]], selected[100:])
+                self.assertEqual(
+                    page["spans"][0]["citation_url"],
+                    f'momoagent://source/{payload["session_id"]}/{selected[100]}?version=3&generation=1',
+                )
+
+                # Quoting a future version not yet on Mac (v99 > v3) must still be rejected with 409.
+                future_ref = {"library_id": payload["library_id"], "sessions": [{
+                    "session_id": payload["session_id"], "version": 99, "generation": 1, "span_ids": selected,
+                }]}
+                future_resp = await client.post(path, headers=headers, json={
+                    "operation_id": str(uuid.uuid4()), "content": "future",
+                    "attachments": [{**attachment, "recording": future_ref}],
+                })
+                self.assertEqual(future_resp.status, 409)
+
+                # Re-transcribing a quoted window (replacing a selected span's UUID) must still be rejected with 409.
+                rewritten_spans = [
+                    {**s, "id": str(uuid.uuid4())} if idx == 5 else s
+                    for idx, s in enumerate(appended_v3)
+                ]
+                payload_v4 = dict(payload, version=4, spans=rewritten_spans,
+                                  text_sha256=digest("\n".join(s["text"] for s in rewritten_spans)))
+                context = ContextStore(data / "context")
+                try:
+                    context.sync_source(payload_v4)
+                finally:
+                    context.close()
+                rewritten_resp = await client.post(path, headers=headers, json={
+                    "operation_id": str(uuid.uuid4()), "content": "rewritten",
+                    "attachments": [attachment],
+                })
+                self.assertEqual(rewritten_resp.status, 409)
+
+                # Generation change (replaced recording) must still be rejected even if span IDs matched.
+                payload_g2 = dict(payload, generation=2, version=1, spans=appended_v3,
+                                  text_sha256=digest("\n".join(s["text"] for s in appended_v3)))
+                context = ContextStore(data / "context")
+                try:
+                    context.sync_source(payload_g2)
+                finally:
+                    context.close()
+                gen_resp = await client.post(path, headers=headers, json={
+                    "operation_id": str(uuid.uuid4()), "content": "new-gen",
+                    "attachments": [attachment],
+                })
+                self.assertEqual(gen_resp.status, 409)
+
     async def test_chat_mode_is_authenticated_and_captured_when_each_chat_is_admitted(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)

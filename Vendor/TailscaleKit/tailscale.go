@@ -41,6 +41,7 @@ var servers struct {
 
 type server struct {
 	s       *tsnet.Server
+	mu      sync.Mutex
 	lastErr string
 	started bool
 }
@@ -86,12 +87,34 @@ type conn struct {
 }
 
 func (s *server) recErr(err error) C.int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err == nil {
 		s.lastErr = ""
 		return 0
 	}
 	s.lastErr = err.Error()
 	return -1
+}
+
+func (s *server) markStarted() {
+	s.mu.Lock()
+	s.started = true
+	s.mu.Unlock()
+}
+
+func (s *server) isStarted() bool {
+	s.mu.Lock()
+	started := s.started
+	s.mu.Unlock()
+	return started
+}
+
+func (s *server) getLastErr() string {
+	s.mu.Lock()
+	msg := s.lastErr
+	s.mu.Unlock()
+	return msg
 }
 
 //export TsnetNewServer
@@ -119,10 +142,8 @@ func TsnetStart(sd C.int) C.int {
 	if s == nil {
 		return C.EBADF
 	}
+	s.markStarted()
 	err := s.s.Start()
-	if err == nil {
-		s.started = true
-	}
 	return s.recErr(err)
 }
 
@@ -132,18 +153,15 @@ func TsnetUp(sd C.int) C.int {
 	if s == nil {
 		return C.EBADF
 	}
+	s.markStarted()
 	_, err := s.s.Up(context.Background()) // cancellation is via TsnetClose
-	if err == nil {
-		s.started = true
-	}
 	return s.recErr(err)
 }
 
 //export TsnetClose
 func TsnetClose(sd C.int) C.int {
-	TsnetMoMoStopServe(sd)
-	closeMoMoClientBridge(sd)
-	closeMoMoMedia(sd)
+	// Remove sd from the global registry FIRST so concurrent TsnetMoMo* calls
+	// cannot insert new bridges/streams/proxies after cleanup finishes.
 	servers.mu.Lock()
 	s := servers.m[sd]
 	if s != nil {
@@ -151,13 +169,16 @@ func TsnetClose(sd C.int) C.int {
 	}
 	servers.mu.Unlock()
 
+	TsnetMoMoStopServe(sd)
+	closeMoMoDirectStreams(sd)
+	closeMoMoClientBridge(sd)
+	closeMoMoMedia(sd)
+
 	if s == nil {
 		return C.EBADF
 	}
 
-	// TODO: cancel Up
-	// TODO: close related listeners / conns.
-	if !s.started {
+	if !s.isStarted() {
 		// Server was never started, nothing to close.
 		return 0
 	}
@@ -216,7 +237,7 @@ func TsnetErrmsg(sd C.int, buf *C.char, buflen C.size_t) C.int {
 		out[0] = '\x00'
 		return C.EBADF
 	}
-	n := copy(out, s.lastErr)
+	n := copy(out, s.getLastErr())
 	if n >= len(out) {
 		out[len(out)-1] = '\x00' // always NUL-terminate
 		return C.ERANGE
@@ -236,7 +257,7 @@ func TsnetListen(sd C.int, network, addr *C.char, listenerOut *C.int) C.int {
 	if err != nil {
 		return s.recErr(err)
 	}
-	s.started = true
+	s.markStarted()
 
 	// The tailscale_listener we return to C is one side of a socketpair(2).
 	// We do this so we can proactively call ln.Accept in a goroutine and
@@ -487,7 +508,7 @@ func TsnetGetRemoteAddr(listener C.int, conn C.int, buf *C.char, buflen C.size_t
 	ip, ok := l.m[conn]
 	if !ok {
 		// set errmsg too: EBADF with an empty message is not debuggable
-		l.s.lastErr = fmt.Sprintf("libtailscale: getremoteaddr: no remote address recorded for conn %d on listener %d", conn, listener)
+		_ = l.s.recErr(fmt.Errorf("libtailscale: getremoteaddr: no remote address recorded for conn %d on listener %d", conn, listener))
 		out[0] = '\x00'
 		return C.EBADF
 	}
@@ -518,7 +539,7 @@ func TsnetDial(sd C.int, network, addr *C.char, connOut *C.int) C.int {
 	if err != nil {
 		return s.recErr(err)
 	}
-	s.started = true
+	s.markStarted()
 	if err := newConn(s, netConn, connOut); err != nil {
 		return s.recErr(err)
 	}

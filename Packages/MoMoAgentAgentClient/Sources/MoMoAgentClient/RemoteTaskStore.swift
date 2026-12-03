@@ -252,11 +252,13 @@ public final class RemoteTaskStore {
         private let lock = NSLock()
         private var latestGeneration: UInt64 = 0
         private var staged: (doc: Document, generation: UInt64)?
+        private var invalidated = false
 
         init(file: URL) { self.file = file }
 
         func stage(_ doc: Document, generation: UInt64) {
             lock.withLock {
+                guard !invalidated else { return }
                 if generation > latestGeneration, (staged?.generation ?? 0) < generation {
                     staged = (doc, generation)
                 }
@@ -265,7 +267,7 @@ public final class RemoteTaskStore {
 
         func flushStagedIfNeeded() throws {
             let pending: (doc: Document, generation: UInt64)? = lock.withLock {
-                guard let s = staged, s.generation > latestGeneration else {
+                guard !invalidated, let s = staged, s.generation > latestGeneration else {
                     staged = nil
                     return nil
                 }
@@ -276,9 +278,16 @@ public final class RemoteTaskStore {
             try writeData(data, generation: pending.generation)
         }
 
+        func invalidate() {
+            lock.withLock {
+                invalidated = true
+                staged = nil
+            }
+        }
+
         func writeData(_ data: Data, generation: UInt64) throws {
             try lock.withLock {
-                guard generation >= latestGeneration else { return }
+                guard !invalidated, generation > latestGeneration else { return }
                 try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 latestGeneration = generation
                 if let s = staged, s.generation <= generation {
@@ -613,6 +622,13 @@ public final class RemoteTaskStore {
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
         // No remote stop: an interrupted HTTP response is reconciled with the same identity.
+    }
+
+    /// Permanently flushes and retires this store before replacing it on the same journal file,
+    /// ensuring no detached `.utility` write from this instance can ever overwrite the new store.
+    public func retire() {
+        background()
+        journalWriter.invalidate()
     }
 
     /// Only the paired client's successful authenticated probe may reopen this gate.
@@ -1680,7 +1696,7 @@ public final class RemoteTaskStore {
             case .invalidSubmission: "请输入不超过 16 KB 的文字。"
             case .unsupportedServer: "Mac 尚不支持持久任务投递，请检查运行版本。"
             case .unsupportedRecordingReferences: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
-            case .recordingReferenceChanged: "引用的录音已变化或被删除，请重新选择录音。"
+            case .recordingReferenceChanged: "引用的录音已变化或被删除"
             case .draftOccupied: "请先处理当前聊天草稿，再重新选择录音。"
             case .invalidResponse: "Mac 返回的任务身份不一致，需要核对原任务。"
             case .expiredReceipt: "接收回执已超过安全重试时间，请在 Mac 核对原任务；不会自动重新执行。"

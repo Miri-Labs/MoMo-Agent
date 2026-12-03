@@ -63,6 +63,30 @@ def permitted_route(method, path):
         if method in ('GET', 'POST') and (method == 'POST' or parts.path == '/momo/v1/proactive'):
             return parts.path, False, False
         return None
+    if not context and parts.path in ('/momo/v1/briefing/editions', '/momo/v1/briefing/edition'):
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if method == 'GET' and parts.path == '/momo/v1/briefing/editions':
+            if not query or (set(query) == {'limit'} and len(query['limit']) == 1 and query['limit'][0].isdigit() and 1 <= int(query['limit'][0]) <= 90):
+                return path, False, False
+        if method == 'GET' and parts.path == '/momo/v1/briefing/edition':
+            if not query or (set(query) == {'day'} and len(query['day']) == 1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}', query['day'][0])):
+                return path, False, False
+        return None
+    if not context and parts.path in ('/momo/v1/briefing/todos/confirm', '/momo/v1/briefing/todos/delegate', '/momo/v1/briefing/todos/toggle', '/momo/v1/briefing/todos/add', '/momo/v1/briefing/todos/dismiss', '/momo/v1/briefing/todos/refresh') and not parts.query:
+        if method == 'POST':
+            return parts.path, False, False
+        return None
+    if not context and parts.path.startswith('/momo/v1/briefing/reading'):
+        suffix = parts.path.removeprefix('/momo/v1/briefing/reading')
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if method == 'GET' and suffix == '':
+            if not query or (set(query) == {'day'} and len(query['day']) == 1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}', query['day'][0])):
+                return path, False, False
+        if method == 'POST' and suffix in ('/refresh', '/feedback') and not parts.query:
+            return parts.path, False, False
+        if method == 'GET' and re.fullmatch(r'/image/[a-f0-9]{16,64}\.jpg', suffix) and not parts.query:
+            return parts.path, False, False
+        return None
     if not context and target.startswith('/momo/v1/conversation'):
         suffix = target[len('/momo/v1/conversation'):]
         if method == 'POST' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suffix) and '..' not in suffix and not parts.query: return path, False, False
@@ -93,6 +117,18 @@ def permitted_route(method, path):
         suffix = target.removeprefix('/v1/speech/')
         if (method == 'GET' and suffix == 'settings') or (method in ('POST', 'PATCH') and suffix in ('settings', 'dictate')):
             return target + ('?' + parts.query if parts.query else ''), True, False
+        return None
+    if context and target.startswith('/v1/connectors') and not parts.query:
+        if method == 'GET' and target == '/v1/connectors':
+            return target, True, False
+        if method == 'POST' and target in (
+            '/v1/connectors/email/key',
+            '/v1/connectors/email/oauth/start',
+            '/v1/connectors/email/oauth/check',
+            '/v1/connectors/sync',
+            '/v1/connectors/disconnect',
+        ):
+            return target, True, False
         return None
     if context and target.startswith('/v1/voiceprints/'):
         suffix = target.removeprefix('/v1/voiceprints/')

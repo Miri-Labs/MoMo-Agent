@@ -8,11 +8,13 @@ struct PhoneRemoteView: View {
     var watchStatus: WatchStatusObservation?
     var requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
+    var openToday: () -> Void = {}
     var openMemory: (String?) -> Void = { _ in }
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var chatIsVisible = true
     var chatIsSelected = true
+    var composerFocusToken: UInt64 = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showingTasks = false
     @State private var tasksSheetDetent: PresentationDetent = .medium
@@ -27,10 +29,11 @@ struct PhoneRemoteView: View {
         Group {
             if let store = agent.store {
                 RemoteConversationView(store: store, agent: agent, watchStatus: watchStatus,
-                    requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, reconnect: { reconnecting = true },
+                    requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
                     openDesktop: { showingDesktop = true }, openNotebook: openMemory,
                     dictate: dictate, stopPlayback: stopPlayback,
-                    chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected)
+                    chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected,
+                    composerFocusToken: composerFocusToken)
             } else {
                 VStack(spacing: 24) {
                     RemoteAvatar(size: 120, active: false, watchStatus: watchStatus,
@@ -148,6 +151,7 @@ private struct RemoteConversationView: View {
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
+    let openToday: () -> Void
     let reconnect: () -> Void
     let openDesktop: () -> Void
     let openNotebook: (String?) -> Void
@@ -155,6 +159,7 @@ private struct RemoteConversationView: View {
     let stopPlayback: () async -> Void
     let chatIsVisible: Bool
     let chatIsSelected: Bool
+    var composerFocusToken: UInt64 = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var parentOpenURL
     @State private var composeRevision = 0
@@ -162,7 +167,6 @@ private struct RemoteConversationView: View {
     @State private var viewport = CGRect.zero
     @State private var previewAttachment: AgentAttachment?
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
-    @State private var showingBriefingDetail = false
     @State private var previewingMemoryNote: ContextMemory?
 
     private var briefingDocument: DreamBriefingDocument? {
@@ -200,7 +204,7 @@ private struct RemoteConversationView: View {
                             sendFailure = error.localizedDescription
                         }
                     },
-                    onOpenBriefing: { showingBriefingDetail = true },
+                    onOpenBriefing: openToday,
                     onOpenNotebook: { openNotebook(nil) }
                 )
                 .padding(.top, isEmpty ? 0 : 8)
@@ -215,6 +219,7 @@ private struct RemoteConversationView: View {
                     isRetrying: agent.connectionManager.state == .retrying,
                     isUnavailable: agent.connectionManager.state == .unavailable,
                     isAuthenticationRequired: agent.connectionManager.state == .authenticationRequired,
+                    isSilentRecovering: agent.connectionManager.isSilentRecovering,
                     diagnosis: agent.connectionManager.diagnosis,
                     hostStall: agent.connectionManager.lastHostStall,
                     onDismissHostStall: { agent.connectionManager.dismissHostStall() }
@@ -229,7 +234,10 @@ private struct RemoteConversationView: View {
         .onChange(of: agent.notifications.navigationRevision) { _, _ in
             if agent.notifications.focusedTarget?.messageID == nil { composeRevision += 1 }
         }
-        .task { await agent.context?.refreshMemories() }
+        .task {
+            await agent.context?.refreshMemories()
+            await agent.interestReading.refresh(minimumInterval: 60)
+        }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
         .scrollDismissesKeyboard(.interactively)
@@ -242,27 +250,6 @@ private struct RemoteConversationView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showingBriefingDetail) {
-            if let doc = briefingDocument {
-                NavigationStack {
-                    ScrollView {
-                        MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "assistant.dreamBriefingMarkdown", handwriting: true)
-                            .memoryNotebookPage()
-                            .padding(20)
-                    }
-                    .phonePageSurface()
-                    .navigationTitle(doc.headline)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") { showingBriefingDetail = false }
-                        }
-                    }
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-            }
         }
         .environment(\.openURL, OpenURLAction { url in
             guard DreamMemoryLinkResolver.isMemoryURL(url) else {
@@ -288,6 +275,7 @@ private struct RemoteConversationView: View {
             ClientComposer(text: Binding(get: { store.draft }, set: { store.setDraft($0) }),
                            store: store,
                            prompt: "发消息给 MoMo",
+                           focusRequestToken: composerFocusToken,
                            onCompose: { composeRevision += 1 },
                            onPreviewAttachment: { previewAttachment = $0 },
                            onError: { sendFailure = $0 }, dictate: dictate, stopPlayback: stopPlayback,
@@ -300,7 +288,7 @@ private struct RemoteConversationView: View {
 
     private func transcript(_ snapshot: ChatRenderSnapshot, headerInset: CGFloat) -> some View {
         ChatRendererView(snapshot: snapshot,
-            scrollToBottomRequest: composeRevision, isChatVisible: chatIsVisible && previewAttachment == nil && !showingBriefingDetail && previewingMemoryNote == nil,
+            scrollToBottomRequest: composeRevision, isChatVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
             isChatSelected: chatIsSelected, headerInset: headerInset,
             onReadingPosition: agent.rememberReadingPosition,
             onAttachment: { id in previewAttachment = store.attachment(id: id) },

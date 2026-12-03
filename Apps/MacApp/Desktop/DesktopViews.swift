@@ -6,8 +6,8 @@ import MoMoContracts
 
 struct DesktopRoot: View {
     @Bindable var model: DesktopModel
-    @State private var sidebarVisible = true
-    @State private var sidebarExpandedWidth: CGFloat = 220
+    @State private var sidebarLabelsVisible = true
+    @State private var visitedTabs: Set<String> = ["chat"]
     @State private var chatDetailOpen = false
     @State private var memoryDetailOpen = false
     @State private var sourcesDetailOpen = false
@@ -21,6 +21,10 @@ struct DesktopRoot: View {
     @Environment(\.openWindow) private var openWindow
 
     private func openNote(_ note: ContextMemory) {
+        if note.kind == "briefing" {
+            model.selection = "today"
+            return
+        }
         if model.selection == "chat" {
             chatNoteID = note.id
             chatDetailOpen = true
@@ -47,8 +51,7 @@ struct DesktopRoot: View {
         VStack(spacing: 0) {
             DesktopTopChromeBar(
                 model: model,
-                sidebarVisible: $sidebarVisible,
-                sidebarExpandedWidth: sidebarExpandedWidth,
+                sidebarLabelsVisible: $sidebarLabelsVisible,
                 chatDetailOpen: $chatDetailOpen,
                 activeDetailOpen: activeDetailBinding
             )
@@ -56,9 +59,10 @@ struct DesktopRoot: View {
             HStack(spacing: 0) {
                 DesktopSidebarRail(
                     selection: model.selection,
+                    online: model.status?.agentOnline == true,
                     busy: model.taskStore?.hasActiveTask == true,
-                    memoryCount: model.vaultSnapshot.activeMemories.count,
-                    sidebarVisible: sidebarVisible,
+                    memoryCount: model.vaultSnapshot.flatVisibleItems.count,
+                    showLabels: sidebarLabelsVisible,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
@@ -70,13 +74,7 @@ struct DesktopRoot: View {
                         openWindow(id: MoMoAgentMacApp.settingsID)
                     }
                 )
-                .frame(width: sidebarVisible ? sidebarExpandedWidth : 60)
-                .overlay(alignment: .trailing) {
-                    DesktopSidebarResizeHandle(
-                        sidebarVisible: $sidebarVisible,
-                        expandedWidth: $sidebarExpandedWidth
-                    )
-                }
+                .frame(width: sidebarLabelsVisible ? 74 : 58)
 
                 // Floating white workspace card framed against the outer gray shell (#F2F2F4 / #0D0D0F).
                 VStack(spacing: 0) {
@@ -103,37 +101,114 @@ struct DesktopRoot: View {
                         .accessibilityIdentifier("desktop.failure")
                     }
 
-                    Group {
-                        switch model.selection {
-                        case "memory":
-                            DesktopMemory(
-                                model: model,
-                                notebookTarget: $notebookTarget,
-                                isActive: true,
-                                detailOpen: $memoryDetailOpen,
-                                inspectorWidth: $inspectorWidth
-                            )
-                        case "sources":
-                            DesktopSources(
-                                model: model,
-                                isActive: true,
-                                resetToken: sourcesResetToken,
-                                detailOpen: $sourcesDetailOpen,
-                                inspectorWidth: $inspectorWidth
-                            )
-                        default:
-                            DesktopChat(
-                                model: model,
-                                isActive: true,
-                                composerFocusToken: composerFocusToken,
-                                noteID: $chatNoteID,
-                                openNotebook: { id in notebookTarget = id; model.selection = "memory" },
-                                detailOpen: $chatDetailOpen,
-                                inspectorWidth: $inspectorWidth
-                            )
+                    // Lazily mount each workspace tab once and hide inactive tabs via AppKit `NSView.isHidden`
+                    // so switching tabs is an instant layer toggle with zero teardown, zero scroll loss, and zero tracking-area leakage.
+                    ZStack {
+                        if visitedTabs.contains("chat") || model.selection == "chat" {
+                            let active = model.selection == "chat"
+                            DesktopKeepAliveTabHost(isActive: active) {
+                                DesktopChat(
+                                    model: model,
+                                    isActive: active,
+                                    composerFocusToken: composerFocusToken,
+                                    noteID: $chatNoteID,
+                                    openNotebook: { id in notebookTarget = id; model.selection = "memory" },
+                                    onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
+                                    detailOpen: $chatDetailOpen,
+                                    inspectorWidth: $inspectorWidth
+                                )
+                            }
+                            .accessibilityHidden(!active)
+                            .zIndex(active ? 1 : 0)
+                        }
+
+                        if visitedTabs.contains("sources") || model.selection == "sources" {
+                            let active = model.selection == "sources"
+                            DesktopKeepAliveTabHost(isActive: active) {
+                                DesktopSources(
+                                    model: model,
+                                    isActive: active,
+                                    resetToken: sourcesResetToken,
+                                    detailOpen: $sourcesDetailOpen,
+                                    inspectorWidth: $inspectorWidth
+                                )
+                            }
+                            .accessibilityHidden(!active)
+                            .zIndex(active ? 1 : 0)
+                        }
+
+                        if visitedTabs.contains("today") || model.selection == "today" {
+                            let active = model.selection == "today"
+                            DesktopKeepAliveTabHost(isActive: active) {
+                                TodayMagazineView(
+                                    store: model.interestReading,
+                                    fallbackBriefing: model.vaultSnapshot.briefingDocument,
+                                    canDispatchAction: model.taskStore != nil,
+                                    onSelectActionCard: { card in
+                                        guard let store = model.taskStore else { return }
+                                        do {
+                                            try store.enqueueIndependentMessage(card.prompt)
+                                            model.selection = "chat"
+                                            Task { await store.refresh(userInitiated: true) }
+                                        } catch {
+                                            model.failure = error.localizedDescription
+                                        }
+                                    },
+                                    onDispatchTodo: { todo in
+                                        guard let store = model.taskStore else { return }
+                                        store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
+                                        model.selection = "chat"
+                                        Task { @MainActor in
+                                            try? await Task.sleep(for: .milliseconds(60))
+                                            composerFocusToken &+= 1
+                                        }
+                                    },
+                                    onOpenMemoryURL: { url in
+                                        if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
+                                            openNote(matched)
+                                        } else {
+                                            Task {
+                                                await model.loadContext()
+                                                if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
+                                                    openNote(matched)
+                                                } else {
+                                                    model.selection = "memory"
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onRefreshRequested: {
+                                        await model.loadContext(silent: true)
+                                    }
+                                )
+                            }
+                            .accessibilityHidden(!active)
+                            .zIndex(active ? 1 : 0)
+                        }
+
+                        if visitedTabs.contains("memory") || model.selection == "memory" {
+                            let active = model.selection == "memory"
+                            DesktopKeepAliveTabHost(isActive: active) {
+                                DesktopMemory(
+                                    model: model,
+                                    notebookTarget: $notebookTarget,
+                                    isActive: active,
+                                    detailOpen: $memoryDetailOpen,
+                                    inspectorWidth: $inspectorWidth
+                                )
+                            }
+                            .accessibilityHidden(!active)
+                            .zIndex(active ? 1 : 0)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: model.selection, initial: true) { _, next in
+                        visitedTabs.insert(next)
+                    }
+                    .task(id: model.selection == "today") {
+                        guard model.selection == "today" else { return }
+                        await model.interestReading.refresh(minimumInterval: 20)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
@@ -197,49 +272,102 @@ struct DesktopRoot: View {
     }
 }
 
-/// Draggable resize handle with Grok Bot 10pt collapse hysteresis (collapses < 168pt, expands > 178pt).
-private struct DesktopSidebarResizeHandle: View {
-    @Binding var sidebarVisible: Bool
-    @Binding var expandedWidth: CGFloat
-    @State private var dragStartWidth: CGFloat?
+/// AppKit-backed keep-alive container for desktop workspace tabs.
+/// Toggles `NSView.isHidden` directly instead of tearing down SwiftUI/AppKit subtrees
+/// (`WKWebView`, `NSTableView`, `MKMapView`, `ScrollView`) or leaving invisible `NSTrackingArea`s active.
+private struct DesktopKeepAliveTabHost<Content: View>: NSViewRepresentable {
+    let isActive: Bool
+    @ViewBuilder let content: () -> Content
 
-    var body: some View {
-        Color.clear
-            .frame(width: 7)
-            .contentShape(Rectangle())
-            .onHover { inside in
-                if inside { NSCursor.resizeLeftRight.push() }
-                else { NSCursor.pop() }
+    struct BridgedContent: View {
+        let content: Content
+        let openURL: OpenURLAction
+        let scenePhase: ScenePhase
+        let locale: Locale
+
+        var body: some View {
+            content
+                .tint(MoMoPalette.ink)
+                .foregroundStyle(MoMoPalette.ink)
+                .environment(\.openURL, openURL)
+                .environment(\.scenePhase, scenePhase)
+                .environment(\.locale, locale)
+        }
+    }
+
+    final class ContainerView: NSView {
+        let hostingView: NSHostingView<BridgedContent>
+
+        init(rootView: BridgedContent) {
+            self.hostingView = NSHostingView(rootView: rootView)
+            super.init(frame: .zero)
+            hostingView.sizingOptions = []
+            hostingView.translatesAutoresizingMaskIntoConstraints = true
+            hostingView.autoresizingMask = []
+            addSubview(hostingView)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { nil }
+
+        override func layout() {
+            super.layout()
+            // Skip resizing hidden tabs during live window/sidebar drags; sync lazily on reveal.
+            guard !isHidden else { return }
+            if hostingView.frame != bounds {
+                hostingView.frame = bounds
             }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { value in
-                        let base = dragStartWidth ?? (sidebarVisible ? expandedWidth : 76)
-                        if dragStartWidth == nil { dragStartWidth = base }
-                        let proposed = base + value.translation.width
-                        if sidebarVisible && proposed < 168 {
-                            sidebarVisible = false
-                        } else if !sidebarVisible && proposed > 178 {
-                            sidebarVisible = true
-                            expandedWidth = min(284, max(204, proposed))
-                        } else if sidebarVisible {
-                            expandedWidth = min(284, max(204, proposed))
-                        }
-                    }
-                    .onEnded { _ in
-                        dragStartWidth = nil
-                    }
-            )
-            .accessibilityHidden(true)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ContainerView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func makeNSView(context: Context) -> ContainerView {
+        let container = ContainerView(rootView: makeBridged(context: context))
+        container.isHidden = !isActive
+        return container
+    }
+
+    func updateNSView(_ container: ContainerView, context: Context) {
+        let wasHidden = container.isHidden
+        if isActive {
+            container.hostingView.rootView = makeBridged(context: context)
+            if wasHidden {
+                container.isHidden = false
+                if container.bounds.size != .zero && container.hostingView.frame != container.bounds {
+                    container.hostingView.frame = container.bounds
+                    container.hostingView.layoutSubtreeIfNeeded()
+                }
+            }
+        } else if !wasHidden {
+            if let window = container.window,
+               let responder = window.firstResponder as? NSView,
+               responder.isDescendant(of: container) {
+                window.makeFirstResponder(nil)
+            }
+            container.isHidden = true
+            // Deliver one final update so `isActive: false` suspends WebKit and timers cleanly.
+            container.hostingView.rootView = makeBridged(context: context)
+        }
+    }
+
+    private func makeBridged(context: Context) -> BridgedContent {
+        BridgedContent(
+            content: content(),
+            openURL: context.environment.openURL,
+            scenePhase: context.environment.scenePhase,
+            locale: context.environment.locale
+        )
     }
 }
 
-/// Unified 44pt top gray chrome bar housing traffic lights space, sidebar toggle aligned to the white card's left edge,
-/// and right-aligned toolbar controls (chat mode capsule, tasks toggle, and right detail sidebar toggle).
+/// Unified 44pt top gray chrome bar housing traffic lights space, sidebar density toggle aligned flush with the
+/// floating workspace card's left edge, and right-aligned toolbar controls.
 private struct DesktopTopChromeBar: View {
     @Bindable var model: DesktopModel
-    @Binding var sidebarVisible: Bool
-    let sidebarExpandedWidth: CGFloat
+    @Binding var sidebarLabelsVisible: Bool
     @Binding var chatDetailOpen: Bool
     @Binding var activeDetailOpen: Bool
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -249,14 +377,14 @@ private struct DesktopTopChromeBar: View {
             DesktopWindowDragRegion()
 
             HStack(spacing: 0) {
-                // Reserve traffic-light space so the sidebar toggle aligns flush with the floating white card's left edge.
+                // Keep clear of native traffic lights (~70pt) and align flush with the B2 ceramic rail edge.
                 Color.clear
-                    .frame(width: sidebarVisible ? max(80, sidebarExpandedWidth - 6) : 76)
+                    .frame(width: sidebarLabelsVisible ? 74 : 72)
                     .allowsHitTesting(false)
 
-                DesktopSidebarToggleButton(sidebarVisible: sidebarVisible) {
-                    withAnimation(reducedMotion ? nil : .spring(duration: 0.3, bounce: 0.1)) {
-                        sidebarVisible.toggle()
+                DesktopSidebarToggleButton(sidebarVisible: sidebarLabelsVisible) {
+                    withAnimation(reducedMotion ? nil : .spring(duration: 0.28, bounce: 0.08)) {
+                        sidebarLabelsVisible.toggle()
                     }
                 }
 
@@ -268,9 +396,11 @@ private struct DesktopTopChromeBar: View {
                         DesktopActiveTasksBadgeButton(store: store, showingActiveTasks: $chatDetailOpen)
                     }
 
-                    DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
-                        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                            activeDetailOpen.toggle()
+                    if model.selection != "today" {
+                        DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
+                            withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                                activeDetailOpen.toggle()
+                            }
                         }
                     }
                 }
@@ -291,6 +421,7 @@ struct DesktopRightInspectorContainer<Content: View>: View {
     @Binding var isOpen: Bool
     @Binding var width: CGFloat
     @ViewBuilder var content: () -> Content
+    @State private var keepContentMounted = false
     @State private var dragStartWidth: CGFloat?
     @State private var dragCollapsePreview = false
     @State private var handleHovered = false
@@ -300,18 +431,33 @@ struct DesktopRightInspectorContainer<Content: View>: View {
     var body: some View {
         let clampedWidth = min(Self.maxWidth, max(Self.minWidth, width))
         let visibleWidth: CGFloat = isOpen ? clampedWidth : 0
+        let shouldRenderContent = isOpen || keepContentMounted
 
         ZStack(alignment: .leading) {
-            content()
-                .frame(width: clampedWidth)
-                .frame(maxHeight: .infinity)
-                .background(MoMoPalette.pane)
+            if shouldRenderContent {
+                content()
+                    .frame(width: clampedWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(MoMoPalette.pane)
+            }
         }
         .frame(width: visibleWidth, alignment: .leading)
         .frame(maxHeight: .infinity)
         .clipped()
         .allowsHitTesting(isOpen)
         .accessibilityHidden(!isOpen)
+        .task(id: isOpen) {
+            if isOpen {
+                keepContentMounted = true
+            } else if keepContentMounted {
+                if !reducedMotion {
+                    try? await Task.sleep(for: .milliseconds(550))
+                }
+                if !Task.isCancelled && !isOpen {
+                    keepContentMounted = false
+                }
+            }
+        }
         .overlay(alignment: .leading) {
             if isOpen {
                 ZStack(alignment: .leading) {
@@ -371,106 +517,133 @@ struct DesktopRightInspectorContainer<Content: View>: View {
     }
 }
 
-/// Outer-shell navigation rail resting directly on the gray window base.
+/// Elevated ceramic narrow rail resting directly on the outer desktop shell (B2: crisp white/graphite floating tile).
+/// Defaults to a 74pt icon + micro-caption rail (`showLabels == true`) and toggles to a
+/// 58pt icon-only rail (`showLabels == false`) while preserving all ⌘1–⌘4 / ⌘, affordances.
 private struct DesktopSidebarRail: View {
     let selection: String
+    let online: Bool
     let busy: Bool
     let memoryCount: Int
-    let sidebarVisible: Bool
+    let showLabels: Bool
     let onSelect: (String) -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
     @State private var flagsMonitor: Any?
+    @Namespace private var activeTileNamespace
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private var brandHelpText: String {
+        if busy { return "MoMo 正在处理任务…" }
+        return online ? "MoMo 本地在线就绪" : "MoMo 服务未运行"
+    }
+
+    private var memoryHelpText: String {
+        memoryCount > 0 ? "记忆（⌘4 · \(memoryCount) 篇）" : "记忆（⌘4）"
+    }
 
     var body: some View {
-        VStack(alignment: sidebarVisible ? .leading : .center, spacing: 0) {
-            if sidebarVisible {
-                HStack(spacing: 9.5) {
-                    PhoneBrandIcon(size: 26)
-                    PhoneBrandWordmark(size: 17.5)
-                    Spacer(minLength: 0)
+        VStack(alignment: .center, spacing: 0) {
+            DesktopSidebarBrandBadge(
+                size: showLabels ? 32 : 28,
+                online: online,
+                busy: busy,
+                helpText: brandHelpText
+            ) {
+                onSelect("chat")
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 12)
+
+            Capsule()
+                .fill(MoMoPalette.ink.opacity(0.08))
+                .frame(width: 18, height: 1)
+                .padding(.bottom, 14)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 7) {
+                DesktopSidebarRailItem(
+                    title: "聊天",
+                    helpText: "聊天（⌘1）",
+                    icon: "bubble.left",
+                    activeIcon: "bubble.left.fill",
+                    isSelected: selection == "chat",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘1" : nil,
+                    showBusyDot: busy && selection != "chat",
+                    accessibilityID: "desktop.destination.chat",
+                    namespace: activeTileNamespace
+                ) {
+                    onSelect("chat")
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 16)
+
+                DesktopSidebarRailItem(
+                    title: "今日",
+                    helpText: "今日（⌘2）",
+                    icon: "sun.horizon",
+                    activeIcon: "sun.horizon.fill",
+                    isSelected: selection == "today",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘2" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.today",
+                    namespace: activeTileNamespace
+                ) {
+                    onSelect("today")
+                }
+
+                DesktopSidebarRailItem(
+                    title: "转录",
+                    helpText: "转录（⌘3）",
+                    icon: "waveform",
+                    activeIcon: "waveform",
+                    isSelected: selection == "sources",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘3" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.sources",
+                    namespace: activeTileNamespace
+                ) {
+                    onSelect("sources")
+                }
+
+                DesktopSidebarRailItem(
+                    title: "记忆",
+                    helpText: memoryHelpText,
+                    icon: "book.closed",
+                    activeIcon: "book.closed.fill",
+                    isSelected: selection == "memory",
+                    showLabel: showLabels,
+                    keycap: commandHeld ? "⌘4" : nil,
+                    showBusyDot: false,
+                    accessibilityID: "desktop.destination.memory",
+                    namespace: activeTileNamespace
+                ) {
+                    onSelect("memory")
+                }
+            }
+            .animation(reducedMotion ? nil : .spring(duration: 0.30, bounce: 0.14), value: selection)
+
+            Spacer(minLength: 16)
                 .background(DesktopWindowDragRegion())
 
-                VStack(spacing: 3) {
-                    DesktopSidebarNavButton(
-                        title: "首页",
-                        icon: "house",
-                        isSelected: selection == "chat",
-                        badgeText: nil,
-                        isWorking: busy,
-                        keycap: commandHeld ? "⌘1" : nil,
-                        accessibilityID: "desktop.destination.chat"
-                    ) {
-                        onSelect("chat")
-                    }
-                    DesktopSidebarNavButton(
-                        title: "记忆",
-                        icon: "book.closed",
-                        isSelected: selection == "memory",
-                        badgeText: memoryCount > 0 ? "\(memoryCount)" : nil,
-                        isWorking: false,
-                        keycap: commandHeld ? "⌘2" : nil,
-                        accessibilityID: "desktop.destination.memory"
-                    ) {
-                        onSelect("memory")
-                    }
-                    DesktopSidebarNavButton(
-                        title: "转录",
-                        icon: "waveform",
-                        isSelected: selection == "sources",
-                        badgeText: nil,
-                        isWorking: false,
-                        keycap: commandHeld ? "⌘3" : nil,
-                        accessibilityID: "desktop.destination.sources"
-                    ) {
-                        onSelect("sources")
-                    }
-                }
-                .padding(.horizontal, 10)
+            Capsule()
+                .fill(MoMoPalette.ink.opacity(0.08))
+                .frame(width: 18, height: 1)
+                .padding(.bottom, 10)
+                .accessibilityHidden(true)
 
-                Spacer(minLength: 16)
-                    .background(DesktopWindowDragRegion())
-
-                DesktopSidebarNavButton(
-                    title: "设置",
-                    icon: "gearshape",
-                    isSelected: false,
-                    badgeText: nil,
-                    isWorking: false,
-                    keycap: commandHeld ? "⌘," : nil,
-                    accessibilityID: nil,
-                    action: onOpenSettings
-                )
-                .padding(.horizontal, 10)
-                .padding(.bottom, 14)
-            } else {
-                PhoneBrandIcon(size: 24)
-                    .padding(.top, 4)
-                    .padding(.bottom, 12)
-
-                VStack(spacing: 5) {
-                    DesktopSidebarIconButton(title: "首页", helpText: "首页（⌘1）", icon: "house", isSelected: selection == "chat", accessibilityID: "desktop.destination.chat") {
-                        onSelect("chat")
-                    }
-                    DesktopSidebarIconButton(title: "记忆", helpText: "记忆（⌘2）", icon: "book.closed", isSelected: selection == "memory", accessibilityID: "desktop.destination.memory") {
-                        onSelect("memory")
-                    }
-                    DesktopSidebarIconButton(title: "转录", helpText: "转录（⌘3）", icon: "waveform", isSelected: selection == "sources", accessibilityID: "desktop.destination.sources") {
-                        onSelect("sources")
-                    }
-                }
-
-                Spacer(minLength: 16)
-                    .background(DesktopWindowDragRegion())
-
-                DesktopSidebarIconButton(title: "设置", helpText: "设置（⌘,）", icon: "gearshape", isSelected: false, accessibilityID: nil, action: onOpenSettings)
-                    .padding(.bottom, 14)
-            }
+            DesktopSidebarRailUtilityButton(
+                title: "设置",
+                helpText: "设置（⌘,）",
+                icon: "gearshape",
+                showLabel: showLabels,
+                keycap: commandHeld ? "⌘," : nil,
+                action: onOpenSettings
+            )
+            .padding(.bottom, 14)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             if flagsMonitor == nil {
                 flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
@@ -488,6 +661,81 @@ private struct DesktopSidebarRail: View {
                 flagsMonitor = nil
             }
         }
+    }
+}
+
+/// Top sculpted brand squircle with a quiet cutout status indicator for Mac local-first readiness.
+private struct DesktopSidebarBrandBadge: View {
+    let size: CGFloat
+    let online: Bool
+    let busy: Bool
+    let helpText: String
+    let action: () -> Void
+    @State private var hovered = false
+    @State private var pulsing = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldPulse: Bool {
+        busy && !reducedMotion && scenePhase == .active
+    }
+
+    private func syncPulse() {
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulsing = false
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        if busy { return Color(red: 0.18, green: 0.49, blue: 0.96) }
+        if online { return Color(red: 0.21, green: 0.63, blue: 0.41) }
+        return MoMoPalette.muted.opacity(0.45)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .bottomTrailing) {
+                PhoneBrandIcon(size: size)
+                    .shadow(
+                        color: colorScheme == .dark ? .clear : Color.black.opacity(hovered ? 0.20 : 0.13),
+                        radius: hovered ? 6 : 4,
+                        x: 0,
+                        y: 1.5
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                            .strokeBorder(
+                                Color.white.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                                lineWidth: 0.5
+                            )
+                    }
+
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7.5, height: 7.5)
+                    .opacity(busy && !reducedMotion && pulsing ? 0.42 : 1.0)
+                    .overlay {
+                        Circle().stroke(MoMoPalette.sidebar, lineWidth: 2)
+                    }
+                    .offset(x: 2, y: 2)
+            }
+            .frame(width: 42, height: 38)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.94))
+        .onHover { hovered = $0 }
+        .onAppear { syncPulse() }
+        .onDisappear { pulsing = false }
+        .onChange(of: shouldPulse) { _, _ in syncPulse() }
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 }
 
@@ -697,8 +945,8 @@ private struct DesktopSidebarToggleButton: View {
         }
         .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
         .onHover { hovered = $0 }
-        .help(sidebarVisible ? "收起侧栏（⌃⌘S）" : "展开侧栏（⌃⌘S）")
-        .accessibilityLabel(sidebarVisible ? "收起侧栏" : "显示侧栏")
+        .help(sidebarVisible ? "收起侧栏文字（⌃⌘S）" : "显示侧栏文字（⌃⌘S）")
+        .accessibilityLabel(sidebarVisible ? "收起侧栏文字" : "显示侧栏文字")
         .accessibilityIdentifier("desktop.sidebarToggle")
         .keyboardShortcut("s", modifiers: [.command, .control])
     }
@@ -728,86 +976,105 @@ private struct DesktopRightPanelToggleButton: View {
     }
 }
 
-private struct DesktopSidebarNavButton: View {
-    let title: String
-    let icon: String
-    let isSelected: Bool
-    let badgeText: String?
-    let isWorking: Bool
-    let keycap: String?
-    let accessibilityID: String?
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let btn = Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.muted)
-                    .frame(width: 20)
-                    .accessibilityHidden(true)
-                Text(LocalizedStringKey(title))
-                    .font(.system(size: 14.5, weight: isSelected ? .medium : .regular))
-                    .tracking(-0.06)
-                    .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.84))
-                Spacer(minLength: 4)
-                if let keycap {
-                    SandKeyCapBadge(text: keycap)
-                } else if isWorking {
-                    SandWorkingDots()
-                } else if let badgeText {
-                    Text(badgeText)
-                        .font(.system(size: 11.5, weight: .regular).monospacedDigit())
-                        .foregroundStyle(MoMoPalette.muted)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 1.5)
-                        .background(MoMoPalette.ink.opacity(0.055), in: Capsule())
-                        .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-            .padding(.horizontal, 10)
-            .background(
-                isSelected ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.985))
-        .onHover { hovered = $0 }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-        if let accessibilityID {
-            btn.accessibilityIdentifier(accessibilityID)
-        } else {
-            btn
-        }
-    }
-}
-
-private struct DesktopSidebarIconButton: View {
+/// Elevated ceramic narrow-rail destination (B2): gliding white/graphite porcelain tile + crisp micro-label.
+private struct DesktopSidebarRailItem: View {
     let title: String
     let helpText: String
     let icon: String
+    let activeIcon: String
     let isSelected: Bool
+    let showLabel: Bool
+    let keycap: String?
+    let showBusyDot: Bool
     let accessibilityID: String?
+    let namespace: Namespace.ID
     let action: () -> Void
     @State private var hovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var activeTileFill: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 38.0 / 255, green: 38.0 / 255, blue: 43.0 / 255, opacity: 1.0)
+            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
+    }
+
+    private var activeTileRim: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.13)
+            : Color.black.opacity(0.07)
+    }
+
+    private var activeIconForeground: Color {
+        colorScheme == .dark
+            ? Color.white
+            : Color(.sRGB, red: 28.0 / 255, green: 28.0 / 255, blue: 31.0 / 255, opacity: 1.0)
+    }
 
     var body: some View {
+        let tileWidth: CGFloat = showLabel ? 42 : 38
+        let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+
         let btn = Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected || hovered ? MoMoPalette.ink : MoMoPalette.muted)
-                .frame(width: 36, height: 34)
-                .background(
-                    isSelected ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : Color.clear),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            VStack(spacing: 3.5) {
+                ZStack {
+                    if isSelected {
+                        tileShape
+                            .fill(activeTileFill)
+                            .shadow(
+                                color: colorScheme == .dark ? Color.black.opacity(0.36) : Color.black.opacity(0.065),
+                                radius: colorScheme == .dark ? 6 : 4,
+                                x: 0,
+                                y: colorScheme == .dark ? 2 : 1.5
+                            )
+                            .overlay {
+                                tileShape.strokeBorder(activeTileRim, lineWidth: 0.5)
+                            }
+                            .matchedGeometryEffect(id: "desktop.rail.activeCeramicTile", in: namespace)
+                    } else if hovered {
+                        tileShape.fill(MoMoPalette.hoverFill)
+                    }
+
+                    Image(systemName: isSelected ? activeIcon : icon)
+                        .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? activeIconForeground : (hovered ? MoMoPalette.ink : MoMoPalette.muted))
+                        .accessibilityHidden(true)
+
+                    if showBusyDot {
+                        Circle()
+                            .fill(Color(red: 0.18, green: 0.49, blue: 0.96))
+                            .frame(width: 6, height: 6)
+                            .overlay {
+                                Circle().stroke(MoMoPalette.sidebar, lineWidth: 1.5)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(5)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(width: tileWidth, height: 34)
+
+                if showLabel {
+                    Group {
+                        if let keycap {
+                            Text(keycap)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.muted)
+                        } else {
+                            Text(LocalizedStringKey(title))
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                                .tracking(-0.08)
+                                .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.88)))
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(height: 13)
+                }
+            }
+            .frame(width: showLabel ? 58 : 44)
+            .padding(.vertical, showLabel ? 2 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.94))
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
         .onHover { hovered = $0 }
         .help(helpText)
         .accessibilityLabel(LocalizedStringKey(title))
@@ -818,6 +1085,58 @@ private struct DesktopSidebarIconButton: View {
         } else {
             btn
         }
+    }
+}
+
+/// Quiet bottom rail utility action (Settings) matching the narrow rail's optical proportions.
+private struct DesktopSidebarRailUtilityButton: View {
+    let title: String
+    let helpText: String
+    let icon: String
+    let showLabel: Bool
+    let keycap: String?
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let tileWidth: CGFloat = showLabel ? 42 : 38
+        Button(action: action) {
+            VStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 15.5, weight: .regular))
+                    .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.muted)
+                    .frame(width: tileWidth, height: 34)
+                    .background(
+                        hovered ? MoMoPalette.hoverFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .accessibilityHidden(true)
+
+                if showLabel {
+                    Group {
+                        if let keycap {
+                            Text(keycap)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(MoMoPalette.muted)
+                        } else {
+                            Text(LocalizedStringKey(title))
+                                .font(.system(size: 10.5, weight: .regular))
+                                .tracking(-0.08)
+                                .foregroundStyle(hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.85))
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(height: 13)
+                }
+            }
+            .frame(width: showLabel ? 58 : 44)
+            .padding(.vertical, showLabel ? 2 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
+        .onHover { hovered = $0 }
+        .help(helpText)
+        .accessibilityLabel(LocalizedStringKey(title))
     }
 }
 
@@ -961,6 +1280,10 @@ struct DesktopDevices: View {
                     }
                 }
                 DesktopNetworkProxy(model: model)
+                if model.status?.tunnel.mode != "relay" {
+                    Divider().padding(.vertical, 2)
+                    DesktopBackupRelay(model: model)
+                }
             }.padding(.top, 12).padding(.leading, 5)
         } label: {
             Text("连接详情")
@@ -1007,6 +1330,96 @@ struct DesktopDevices: View {
     }
 }
 
+private struct DesktopBackupRelay: View {
+    let model: DesktopModel
+    @State private var endpoint: String = ""
+    @State private var registrationKey: String = ""
+    @State private var saving = false
+    @State private var localError: String?
+
+    private var backup: AccessStatus.Tunnel? { model.status?.backupRelay }
+
+    private var statusText: String {
+        switch backup?.state {
+        case "connected": return String(localized: "可用")
+        case "starting": return String(localized: "连接中")
+        case "reconnecting": return String(localized: "恢复中")
+        case "needs_setup", "failed": return String(localized: "需要检查")
+        default: return String(localized: "未启用")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("备用加密中继").font(.body)
+                Spacer()
+                Text(statusText).font(.callout).foregroundStyle(backup?.state == "connected" ? .green : .secondary)
+            }
+            Text("与 Tailscale 并行运行，主链路受阻时手机自动无感切换。")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("https://relay.example.com", text: $endpoint)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("settings.backupRelayEndpoint")
+            SecureField("注册密钥（可选）", text: $registrationKey)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("settings.backupRelayKey")
+            HStack(spacing: 8) {
+                Spacer()
+                if backup != nil {
+                    Button("关闭备用") {
+                        Task { await save(enabled: false) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(saving)
+                    .accessibilityIdentifier("settings.disableBackupRelay")
+                }
+                Button(saving ? "正在保存" : "保存并启用") {
+                    Task { await save(enabled: true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving || endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("settings.saveBackupRelay")
+            }
+            if let err = localError ?? backup?.error {
+                Text(err).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure).textSelection(.enabled)
+            }
+        }
+        .onAppear {
+            if endpoint.isEmpty, let existing = backup?.configuredEndpoint ?? backup?.endpoint {
+                endpoint = existing
+            }
+        }
+        .onChange(of: backup?.configuredEndpoint) { _, newValue in
+            if endpoint.isEmpty, let newValue { endpoint = newValue }
+        }
+    }
+
+    @MainActor
+    private func save(enabled: Bool) async {
+        saving = true
+        localError = nil
+        defer { saving = false }
+        let body: [String: Any]
+        if enabled {
+            body = [
+                "enabled": true,
+                "endpoint": endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+                "registration_key": registrationKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+        } else {
+            body = ["enabled": false]
+        }
+        let ok = await model.control("tunnel/backup-relay", body: body)
+        if ok {
+            registrationKey = ""
+            if !enabled { endpoint = "" }
+        } else {
+            localError = model.failure ?? String(localized: "请填写有效的 https:// 中继地址。")
+        }
+    }
+}
+
 struct PairingQRCode: View {
     let payload: String
     @State private var image: NSImage?
@@ -1022,19 +1435,18 @@ struct PairingQRCode: View {
 }
 
 struct DesktopChat: View {
-    @Environment(\.openWindow) private var openWindow
     private let headerOverlap: CGFloat = 12
     @Bindable var model: DesktopModel
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
     @Binding var noteID: String?
     let openNotebook: (String) -> Void
+    let onOpenSettings: () -> Void
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
     @State private var composeRevision = 0
     @State private var previewAttachment: AgentAttachment?
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
-    @State private var showingBriefingDetail = false
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     private var briefingDocument: DreamBriefingDocument? {
@@ -1063,7 +1475,7 @@ struct DesktopChat: View {
                                 isLarge: isEmpty,
                                 onOpenSettings: {
                                     model.managingConnection = true
-                                    openWindow(id: MoMoAgentMacApp.settingsID)
+                                    onOpenSettings()
                                 }
                             )
                             .offset(x: isEmpty ? -18 : -2, y: isEmpty ? -22 : -4)
@@ -1084,7 +1496,7 @@ struct DesktopChat: View {
                             readingPosition: model.readingPosition,
                             composeRevision: composeRevision,
                             headerOverlap: headerOverlap,
-                            isChatVisible: isActive && !showingBriefingDetail && previewAttachment == nil,
+                            isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
                             onPreviewAttachment: { previewAttachment = $0 },
@@ -1103,7 +1515,7 @@ struct DesktopChat: View {
                         compact: !isEmpty,
                         dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
                         onSent: { composeRevision += 1 },
-                        onOpenBriefing: { showingBriefingDetail = true },
+                        onOpenBriefing: { model.selection = "today" },
                         onOpenNotebook: { model.selection = "memory" },
                         onError: { model.failure = $0 }
                     )
@@ -1147,7 +1559,7 @@ struct DesktopChat: View {
                             isLarge: true,
                             onOpenSettings: {
                                 model.managingConnection = true
-                                openWindow(id: MoMoAgentMacApp.settingsID)
+                                onOpenSettings()
                             }
                         )
                         .offset(x: -18, y: -22)
@@ -1160,7 +1572,7 @@ struct DesktopChat: View {
                         .padding(.top, 4)
                     Button("检查连接") {
                         model.managingConnection = true
-                        openWindow(id: MoMoAgentMacApp.settingsID)
+                        onOpenSettings()
                     }
                     .buttonStyle(DesktopSetupButton(minimumHeight: 42, fontSize: 13.5))
                     .frame(width: 200)
@@ -1236,29 +1648,6 @@ struct DesktopChat: View {
             }
         }
         .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
-        .sheet(isPresented: $showingBriefingDetail) {
-            if let doc = briefingDocument {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text(doc.headline).phoneText(.heading)
-                        Spacer()
-                        Button("完成") { showingBriefingDetail = false }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                    }
-                    Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                    ScrollView {
-                        MarkdownReadingView(markdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(doc.rawMarkdown), accessibilityID: "desktop.dreamBriefingMarkdown", handwriting: true)
-                            .equatable()
-                            .memoryNotebookPage()
-                    }
-                }
-                .padding(24)
-                .frame(minWidth: 520, minHeight: 420)
-                .background(MoMoPalette.paper)
-            }
-        }
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }
@@ -1490,11 +1879,20 @@ private struct DesktopHomeSuggestionsHost: View {
 
 /// Codex-aligned 30pt segmented capsule for switching Standard vs Creator mode in the top gray chrome bar.
 private struct DesktopChatModeCapsule: View {
+    @MainActor private static var cachedModeByStore: [ObjectIdentifier: ChatMode] = [:]
+
     let store: RemoteTaskStore
-    @State private var currentMode: ChatMode = .standard
-    @State private var loaded = false
+    @State private var currentMode: ChatMode
+    @State private var loaded: Bool
     @State private var switching = false
     @Environment(\.colorScheme) private var colorScheme
+
+    init(store: RemoteTaskStore) {
+        self.store = store
+        let cached = Self.cachedModeByStore[ObjectIdentifier(store)]
+        _currentMode = State(initialValue: cached ?? .standard)
+        _loaded = State(initialValue: cached != nil)
+    }
 
     var body: some View {
         HStack(spacing: 1) {
@@ -1509,6 +1907,7 @@ private struct DesktopChatModeCapsule: View {
         )
         .task(id: ObjectIdentifier(store)) {
             if let fetched = try? await store.chatMode() {
+                Self.cachedModeByStore[ObjectIdentifier(store)] = fetched
                 currentMode = fetched
                 loaded = true
             }
@@ -1522,12 +1921,15 @@ private struct DesktopChatModeCapsule: View {
             guard !switching, currentMode != mode else { return }
             let previous = currentMode
             currentMode = mode
+            Self.cachedModeByStore[ObjectIdentifier(store)] = mode
             switching = true
             Task {
                 defer { switching = false }
                 if let updated = try? await store.chatMode(setting: mode) {
+                    Self.cachedModeByStore[ObjectIdentifier(store)] = updated
                     currentMode = updated
                 } else {
+                    Self.cachedModeByStore[ObjectIdentifier(store)] = previous
                     currentMode = previous
                 }
             }

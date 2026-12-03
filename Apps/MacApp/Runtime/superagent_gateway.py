@@ -514,6 +514,16 @@ class SuperAgentGateway:
         self._seen_dsh_failure_keys: set[str] = set()
         self._source_meta_cache: dict[str, tuple[str | None, float | None]] = {}
         self._active_api_runs: set[str] = set()
+        self._interest_reading_task: asyncio.Task | None = None
+        self._interest_reading_stop: threading.Event | None = None
+        self._interest_reading_last_attempt: dict[str, float] = {}
+        self._reading_cover_backfill_task: asyncio.Task | None = None
+        self._reading_cover_backfill_stop: threading.Event | None = None
+        self._reading_cover_backfill_last_attempt: dict[str, float] = {}
+        self._today_todos_task: asyncio.Task | None = None
+        self._today_todos_last_attempt: dict[str, float] = {}
+        self._today_dynamic_refresh_task: asyncio.Task | None = None
+        self._today_dynamic_refresh_last_attempt: dict[str, float] = {}
         self._stopping = False
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
@@ -530,6 +540,18 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/proactive", self.handle_post_proactive)
         app.router.add_post("/momo/v1/proactive/ingest", self.handle_proactive_ingest)
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
+        app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
+        app.router.add_get("/momo/v1/briefing/edition", self.handle_get_briefing_edition)
+        app.router.add_post("/momo/v1/briefing/todos/confirm", self.handle_confirm_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/delegate", self.handle_delegate_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/toggle", self.handle_toggle_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/add", self.handle_add_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/dismiss", self.handle_dismiss_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/refresh", self.handle_refresh_today_todos)
+        app.router.add_get("/momo/v1/briefing/reading", self.handle_get_interest_reading)
+        app.router.add_post("/momo/v1/briefing/reading/refresh", self.handle_refresh_interest_reading)
+        app.router.add_post("/momo/v1/briefing/reading/feedback", self.handle_interest_reading_feedback)
+        app.router.add_get("/momo/v1/briefing/reading/image/{filename}", self.handle_interest_reading_image)
         app.router.add_route("*", "/momo/v1/conversation{tail:.*}", self.handle_conversation)
         app.router.add_get("/momo/internal/superagent/triggers", self.handle_internal_triggers)
         app.router.add_get("/momo/internal/superagent/context", self.handle_internal_context)
@@ -589,6 +611,26 @@ class SuperAgentGateway:
 
     async def on_cleanup(self, _: web.Application) -> None:
         self._stopping = True
+        if self._interest_reading_stop is not None:
+            self._interest_reading_stop.set()
+        if self._reading_cover_backfill_stop is not None:
+            self._reading_cover_backfill_stop.set()
+        if self._interest_reading_task is not None and not self._interest_reading_task.done():
+            self._interest_reading_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._interest_reading_task
+        if self._reading_cover_backfill_task is not None and not self._reading_cover_backfill_task.done():
+            self._reading_cover_backfill_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._reading_cover_backfill_task
+        if self._today_todos_task is not None and not self._today_todos_task.done():
+            self._today_todos_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._today_todos_task
+        if self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done():
+            self._today_dynamic_refresh_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._today_dynamic_refresh_task
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -1549,6 +1591,8 @@ class SuperAgentGateway:
             try:
                 self._deliver_speaker_proposal()
                 await self._deliver_morning_briefing()
+                self._maybe_ensure_today_interest_reading()
+                self._maybe_dynamic_refresh_today()
             except Exception:
                 log.exception("Morning briefing delivery failed")
             await asyncio.sleep(60)
@@ -1582,13 +1626,19 @@ class SuperAgentGateway:
             except ValueError as error:
                 return {"success": False, "message": str(error)}
 
-    async def _deliver_morning_briefing(self, *, force: bool = False) -> dict | None:
+    async def _deliver_morning_briefing(
+        self,
+        *,
+        force: bool = False,
+        silent: bool = False,
+        daytime_update: bool = False,
+    ) -> dict | None:
         import memory_review
         import morning_briefing
 
         def due_day():
             now = datetime.now()
-            if force:
+            if force or silent:
                 return now.date().isoformat()
             return now.date().isoformat() if now.hour >= read_day_start_hour(self.data) else None
 
@@ -1597,12 +1647,19 @@ class SuperAgentGateway:
             return None
         # Recognise dated bubbles from releases which used a content hash for the key.
         heading = "# 晨间简报 · " + day
-        if not force and self.store.db.execute(
+        if not force and not silent and self.store.db.execute(
             "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
             "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
             ("dream-briefing:" + day, "# %" + day + "%"),
         ).fetchone():
             return None
+
+        # Kick off 'Related to your interests' discovery and Work/Life Todos in parallel (never blocks BRIEFING.md).
+        with suppress(Exception):
+            # During automatic silent daytime updates, keep existing reading calm (only fill if absent).
+            self._schedule_interest_reading(day, force=(force and not silent))
+        with suppress(Exception):
+            self._schedule_today_todos(day, force=(force or silent))
 
         note = self.data / "memories/BRIEFING.md"
         if not note.is_file():
@@ -1611,9 +1668,10 @@ class SuperAgentGateway:
                 note = alt
         markdown = note.read_text(encoding="utf-8").strip() if note.is_file() else ""
         now_dt = datetime.now()
-        needs_regen = force or morning_briefing.should_regenerate_morning_briefing(
+        needs_regen = force or silent or morning_briefing.should_regenerate_morning_briefing(
             note if note.is_file() else None, markdown, day, self.data, now_dt
         )
+        is_daytime = daytime_update or (silent and now_dt.hour >= 11) or (force and now_dt.hour >= 11)
         if needs_regen:
             bundle = morning_briefing.build_holistic_briefing_pack(self.data, self.store.db, now=now_dt.timestamp())
             fallback = bundle["fallback"]
@@ -1622,7 +1680,12 @@ class SuperAgentGateway:
             generated_ok = False
             markdown = heading + "\n\n" + fallback
             if bundle["evidence_json"]:
-                prompt = morning_briefing.build_morning_briefing_prompt(day, bundle)
+                prompt = morning_briefing.build_morning_briefing_prompt(
+                    day,
+                    bundle,
+                    daytime_update=is_daytime,
+                    local_time=now_dt.strftime("%H:%M"),
+                )
                 try:
                     generated = await asyncio.wait_for(
                         asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
@@ -1634,7 +1697,10 @@ class SuperAgentGateway:
                         generated_ok = True
                 except Exception as exc:
                     log.warning("Morning briefing using recent evidence after %s", type(exc).__name__)
-            if generated_ok and (bundle.get("has_rich_context") or force):
+            if silent and not generated_ok:
+                # Never overwrite a good existing edition with a terse fallback during silent daytime updates.
+                return None
+            if generated_ok and (bundle.get("has_rich_context") or force or silent):
                 with suppress(Exception):
                     from momo_memory import MoMoMemory
                     momo_mem = MoMoMemory(self.data)
@@ -1642,8 +1708,20 @@ class SuperAgentGateway:
                     if note.is_file() and note.resolve() != (momo_mem.memories_dir / "BRIEFING.md").resolve():
                         note.write_text(markdown.rstrip() + "\n", encoding="utf-8")
 
-        if force or due_day() == day:
+        if force or silent or due_day() == day:
             now_ts = time.time()
+            with suppress(Exception):
+                import interest_reading
+                interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
+            if silent:
+                log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
+                return {
+                    "day": day,
+                    "message_id": None,
+                    "briefing_markdown": markdown,
+                    "chat_content": None,
+                    "silent": True,
+                }
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)
             message_id = self.store.append_assistant(key, chat_body, now_ts)
@@ -1662,10 +1740,482 @@ class SuperAgentGateway:
     async def handle_regenerate_briefing(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
-        result = await self._deliver_morning_briefing(force=True)
+        silent = False
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                with suppress(Exception):
+                    body = json.loads(raw)
+                    if isinstance(body, dict):
+                        silent = bool(body.get("silent", False))
+        result = await self._deliver_morning_briefing(force=True, silent=silent)
         if result is None:
             return web.json_response({"ok": False, "error": "no_evidence_available"}, status=409)
         return web.json_response({"ok": True, **result})
+
+    # ── Morning Briefing 'Related to Your Interests' Discovery ──────────────────
+
+    def _is_interest_reading_running(self) -> bool:
+        return self._interest_reading_task is not None and not self._interest_reading_task.done()
+
+    def _is_today_todos_running(self) -> bool:
+        return self._today_todos_task is not None and not self._today_todos_task.done()
+
+    def _is_today_dynamic_refresh_running(self) -> bool:
+        return self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done()
+
+    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 1800.0) -> asyncio.Task | None:
+        """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
+        if self._stopping or self._is_today_dynamic_refresh_running():
+            return None
+        now_dt = datetime.now()
+        if now_dt.hour < read_day_start_hour(self.data):
+            return None
+        day = now_dt.date().isoformat()
+        now_ts = time.time()
+        try:
+            import interest_reading
+
+            store = interest_reading.InterestReadingStore(self.data)
+            briefing_ts = store.get_briefing_generated_at(day)
+            if briefing_ts is None:
+                return None
+            last_baseline = max(briefing_ts, self._today_dynamic_refresh_last_attempt.get(day, 0.0))
+            if now_ts - last_baseline < min_interval_seconds:
+                return None
+            latest_activity = interest_reading.latest_context_activity_ts(self.data, chat_db=self.store.db)
+            if latest_activity <= briefing_ts + 90.0:
+                return None
+            self._today_dynamic_refresh_last_attempt[day] = now_ts
+            task = asyncio.create_task(
+                self._deliver_morning_briefing(force=True, silent=True, daytime_update=True),
+                name=f"today-dynamic-refresh:{day}",
+            )
+            self._today_dynamic_refresh_task = task
+            return task
+        except Exception:
+            log.debug("Skipping daytime Today dynamic refresh check", exc_info=True)
+            return None
+
+    def _maybe_ensure_today_interest_reading(self) -> None:
+        if self._stopping:
+            return
+        now_dt = datetime.now()
+        if now_dt.hour < read_day_start_hour(self.data):
+            return
+        day = now_dt.date().isoformat()
+        now_ts = time.time()
+        try:
+            import interest_reading
+
+            store = interest_reading.InterestReadingStore(self.data)
+            if not self._is_interest_reading_running() and (now_ts - self._interest_reading_last_attempt.get(day, 0.0) >= 1800.0):
+                if not store.has_edition_for_day(day):
+                    self._schedule_interest_reading(day, force=False)
+                elif (
+                    (self._reading_cover_backfill_task is None or self._reading_cover_backfill_task.done())
+                    and (now_ts - self._reading_cover_backfill_last_attempt.get(day, 0.0) >= 1800.0)
+                ):
+                    ed = store.load_edition(day=day, fallback_recent_days=0)
+                    if ed.get("status") == "ready" and any(not it.get("image_file") for it in (ed.get("items") or [])):
+                        self._schedule_reading_cover_backfill(day)
+            if not self._is_today_todos_running() and (now_ts - self._today_todos_last_attempt.get(day, 0.0) >= 1800.0):
+                if not store.has_todos_for_day(day):
+                    self._schedule_today_todos(day, force=False)
+        except Exception:
+            log.debug("Skipping background interest reading / todos check", exc_info=True)
+
+    def _schedule_today_todos(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+        if self._stopping:
+            return None
+        if self._is_today_todos_running():
+            return self._today_todos_task
+        import interest_reading
+
+        if not force and interest_reading.InterestReadingStore(self.data).has_todos_for_day(day):
+            return None
+
+        self._today_todos_last_attempt[day] = time.time()
+
+        async def _runner() -> list | None:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day),
+                    timeout=90,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Today todos extraction failed for %s: %s", day, exc)
+                return None
+
+        task = asyncio.create_task(_runner(), name=f"today-todos:{day}")
+        self._today_todos_task = task
+        return task
+
+    def _schedule_interest_reading(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+        if self._stopping:
+            return None
+        if self._is_interest_reading_running():
+            return self._interest_reading_task
+        import interest_reading
+
+        if not force and interest_reading.InterestReadingStore(self.data).has_edition_for_day(day):
+            return None
+
+        self._interest_reading_last_attempt[day] = time.time()
+        stop_evt = threading.Event()
+        self._interest_reading_stop = stop_evt
+
+        async def _runner() -> dict | None:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        interest_reading.generate_interest_reading,
+                        self.data,
+                        day=day,
+                        stop=stop_evt,
+                    ),
+                    timeout=240,
+                )
+            except asyncio.CancelledError:
+                stop_evt.set()
+                raise
+            except Exception as exc:
+                stop_evt.set()
+                log.warning("Interest reading generation failed for %s: %s", day, exc)
+                return None
+
+        task = asyncio.create_task(_runner(), name=f"interest-reading:{day}")
+        self._interest_reading_task = task
+        return task
+
+    def _schedule_reading_cover_backfill(self, day: str) -> asyncio.Task | None:
+        if self._stopping or self._is_interest_reading_running():
+            return None
+        if self._reading_cover_backfill_task is not None and not self._reading_cover_backfill_task.done():
+            return self._reading_cover_backfill_task
+        import interest_reading
+
+        self._reading_cover_backfill_last_attempt[day] = time.time()
+        stop_evt = threading.Event()
+        self._reading_cover_backfill_stop = stop_evt
+
+        async def _runner() -> int:
+            try:
+                filled = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        interest_reading.backfill_missing_reading_covers,
+                        self.data,
+                        day=day,
+                        stop=stop_evt,
+                    ),
+                    timeout=180,
+                )
+                if filled:
+                    log.info("Backfilled %d generated reading cover(s) for %s", filled, day)
+                return filled
+            except asyncio.CancelledError:
+                stop_evt.set()
+                raise
+            except Exception as exc:
+                stop_evt.set()
+                log.warning("Reading cover backfill failed for %s: %s", day, exc)
+                return 0
+
+        task = asyncio.create_task(_runner(), name=f"reading-cover-backfill:{day}")
+        self._reading_cover_backfill_task = task
+        return task
+
+    async def handle_get_interest_reading(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        query_day = request.query.get("day", "").strip() or None
+        if query_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query_day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        edition = await asyncio.to_thread(store.load_edition, query_day)
+        generating = self._is_interest_reading_running()
+        if generating and edition.get("status") == "idle":
+            edition["status"] = "generating"
+        edition["generating"] = generating
+        return web.json_response(edition)
+
+    async def handle_list_briefing_editions(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        raw_limit = request.query.get("limit", "30").strip()
+        if not raw_limit.isdigit():
+            return web.json_response({"error": {"code": "invalid_limit", "message": "Invalid limit"}}, status=400)
+        limit = max(1, min(int(raw_limit), 90))
+        store = interest_reading.InterestReadingStore(self.data)
+        editions = await asyncio.to_thread(store.list_today_editions, limit=limit)
+        return web.json_response({"editions": editions})
+
+    async def handle_get_briefing_edition(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        query_day = request.query.get("day", "").strip() or None
+        if query_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query_day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        payload = await asyncio.to_thread(
+            store.load_today_edition,
+            query_day,
+            generating=self._is_interest_reading_running(),
+            todos_generating=self._is_today_todos_running(),
+        )
+        return web.json_response(payload)
+
+    async def handle_confirm_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.confirm_todo, day, item_id)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
+
+    async def handle_delegate_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.delegate_todo, day, item_id)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
+
+    async def handle_toggle_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        completed = bool(payload.get("completed", True))
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.toggle_todo, day, item_id, completed)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
+
+    async def handle_add_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        category = str(payload.get("category") or "").strip().lower()
+        title = str(payload.get("title") or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or category not in interest_reading.VALID_TODO_CATEGORIES or not title:
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid todo payload"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        created = await asyncio.to_thread(
+            store.add_manual_todo,
+            day,
+            category,
+            title,
+            detail=str(payload.get("detail") or ""),
+            due=str(payload.get("due") or ""),
+        )
+        return web.json_response({"ok": True, "item": created})
+
+    async def handle_dismiss_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        ok = await asyncio.to_thread(store.dismiss_todo, day, item_id)
+        return web.json_response({"ok": ok})
+
+    async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        body: dict = {}
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        body = loaded
+                except json.JSONDecodeError:
+                    return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        day = str(body.get("day") or datetime.now().date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        wait_sync = bool(body.get("wait", False))
+        task = self._schedule_today_todos(day, force=True)
+        if wait_sync and task is not None:
+            await task
+        store = interest_reading.InterestReadingStore(self.data)
+        todos = await asyncio.to_thread(store.load_todos, day)
+        return web.json_response({
+            "ok": True,
+            "day": day,
+            "todos": todos,
+            "todos_generating": self._is_today_todos_running(),
+        })
+
+    async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        body: dict = {}
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        body = loaded
+                except json.JSONDecodeError:
+                    return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+
+        day = str(body.get("day") or datetime.now().date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        wait_sync = bool(body.get("wait", False))
+        task = self._schedule_interest_reading(day, force=True)
+        if wait_sync and task is not None:
+            await task
+        store = interest_reading.InterestReadingStore(self.data)
+        edition = await asyncio.to_thread(store.load_edition, day)
+        generating = self._is_interest_reading_running()
+        if generating and edition.get("status") == "idle":
+            edition["status"] = "generating"
+        edition["generating"] = generating
+        return web.json_response({"ok": True, **edition})
+
+    async def handle_interest_reading_feedback(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in interest_reading.VALID_FEEDBACK_ACTIONS:
+            return web.json_response(
+                {"error": {"code": "invalid_action", "message": "action must be opened, saved, or dismissed"}},
+                status=400,
+            )
+        store = interest_reading.InterestReadingStore(self.data)
+        receipt = await asyncio.to_thread(
+            store.record_feedback,
+            day=str(payload.get("day") or datetime.now().date().isoformat()),
+            item_id=str(payload.get("item_id") or ""),
+            action=action,
+            title=str(payload.get("title") or ""),
+            url=str(payload.get("url") or ""),
+            topic_slug=str(payload.get("topic_slug") or ""),
+        )
+        return web.json_response(receipt)
+
+    async def handle_interest_reading_image(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        filename = request.match_info.get("filename", "")
+        if not interest_reading.is_safe_image_filename(filename):
+            return web.json_response({"error": {"code": "invalid_filename", "message": "Invalid image filename"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        image_path = (store.images_dir / filename).resolve()
+        try:
+            image_path.relative_to(store.images_dir.resolve())
+        except ValueError:
+            return web.json_response({"error": {"code": "forbidden", "message": "Forbidden path"}}, status=403)
+        if not image_path.is_file():
+            return web.json_response({"error": {"code": "not_found", "message": "Image not found"}}, status=404)
+        data = await asyncio.to_thread(image_path.read_bytes)
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=604800"},
+        )
+
+    def _ticket_summary_text(self, ticket: dict) -> str:
+        raw_summary = str(ticket.get("summary") or "").strip()
+        if not raw_summary and isinstance(ticket.get("report"), dict):
+            raw_summary = str(ticket["report"].get("summary") or "").strip()[:240]
+        if not raw_summary:
+            raw_assignments = ticket.get("assignments")
+            if isinstance(raw_assignments, list):
+                for assign in reversed(raw_assignments):
+                    if isinstance(assign, dict) and isinstance(assign.get("report"), dict):
+                        rep_sum = str(assign["report"].get("summary") or "").strip()
+                        if rep_sum:
+                            raw_summary = rep_sum[:240]
+                            break
+        if not raw_summary:
+            ended_info = ticket.get("ended")
+            if isinstance(ended_info, dict) and ended_info.get("reason"):
+                raw_summary = str(ended_info["reason"]).strip()[:240]
+        return raw_summary
 
     def _recent_proactive_ticket_summaries(
         self,
@@ -1674,7 +2224,14 @@ class SuperAgentGateway:
         now: float | None = None,
         max_items: int = 8,
     ) -> list[dict]:
+        from life_pulse import compute_proactive_engagement_records, is_deposited_summary
+
         ref_now = now if now is not None else time.time()
+        engagement_by_ticket = {
+            rec["ticket_id"]: rec
+            for rec in compute_proactive_engagement_records(self.data, now_ts=ref_now, lookback_days=7)
+            if rec.get("ticket_id")
+        }
         items: list[dict] = []
         for t in self._cached_tickets:
             if not isinstance(t, dict) or not t.get("id"):
@@ -1696,7 +2253,10 @@ class SuperAgentGateway:
                 "canceled",
                 "cancelled",
             )
+            raw_summary = self._ticket_summary_text(t)
             status_label = (ended_outcome or t_state or "ended") if is_ended else "open"
+            if status_label == "dropped" and is_deposited_summary(raw_summary):
+                status_label = "deposited"
             updated_at = (
                 self._iso_to_epoch(t.get("updatedAt"))
                 or (self._iso_to_epoch(ended_info.get("at")) if isinstance(ended_info, dict) else None)
@@ -1715,19 +2275,28 @@ class SuperAgentGateway:
                         if ticket_sid:
                             break
             same_source = bool(source_id and ticket_sid == source_id)
-            recent_enough = not is_ended or (updated_at is not None and (ref_now - updated_at) <= 12 * 3600)
+            recent_enough = not is_ended or (updated_at is not None and (ref_now - updated_at) <= 24 * 3600)
             if not same_source and not recent_enough:
                 continue
-            scope_txt = str(mandate.get("scope") or t.get("summary") or "").strip()[:140]
-            items.append(
-                {
-                    "id": tid,
-                    "title": str(t.get("title") or tid)[:80],
-                    "status": status_label,
-                    "same_source": same_source,
-                    **({"scope": scope_txt} if scope_txt else {}),
-                }
-            )
+            scope_txt = str(mandate.get("scope") or raw_summary or "").strip()[:140]
+            entry: dict = {
+                "id": tid,
+                "title": str(t.get("title") or tid)[:80],
+                "status": status_label,
+                "same_source": same_source,
+                **({"scope": scope_txt} if scope_txt else {}),
+            }
+            eng = engagement_by_ticket.get(tid)
+            if eng is not None:
+                entry["delivered_to_chat"] = True
+                entry["has_attachment"] = eng["has_attachment"]
+                entry["has_choice_card"] = eng["has_choice_card"]
+                entry["user_engagement"] = eng["engagement"]
+                if eng.get("user_reply_excerpt"):
+                    entry["user_reply_excerpt"] = eng["user_reply_excerpt"]
+            elif status_label in ("deposited", "dropped"):
+                entry["delivered_to_chat"] = False
+            items.append(entry)
             if len(items) >= max_items:
                 break
         return items
@@ -1841,14 +2410,32 @@ class SuperAgentGateway:
                 recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, now=now, max_items=6)
                 recent_ticket_note = ""
                 if recent_tickets:
-                    formatted_tickets = "；".join(
-                        f"{rt['id']}《{rt['title']}》[{rt['status']}{',同录音' if rt.get('same_source') else ''}]"
-                        for rt in recent_tickets
-                    )
+                    def _fmt_rt(rt: dict) -> str:
+                        tags = [str(rt["status"])]
+                        if rt.get("same_source"):
+                            tags.append("同录音")
+                        if rt.get("user_engagement"):
+                            tags.append(f"互动={rt['user_engagement']}")
+                        if rt.get("has_attachment"):
+                            tags.append("含附件")
+                        return f"{rt['id']}《{rt['title']}》[{','.join(tags)}]"
+
+                    formatted_tickets = "；".join(_fmt_rt(rt) for rt in recent_tickets)
                     recent_ticket_note = (
                         f"[近期相关工单：{formatted_tickets}。"
                         f"若本段仅是对上述已建单/已结案事项的延续或重复讨论且无新增独立诉求，请勿重复建单。]\n"
                     )
+
+                proactive_feedback_note = ""
+                try:
+                    from life_pulse import compute_proactive_engagement_feedback, format_proactive_feedback_lines
+
+                    fb = compute_proactive_engagement_feedback(self.data, now_ts=now, lookback_days=7, max_examples=3)
+                    fb_lines = format_proactive_feedback_lines(fb, max_replied=2, max_ignored=3)
+                    if fb_lines:
+                        proactive_feedback_note = "\n".join(fb_lines) + "\n"
+                except Exception:
+                    proactive_feedback_note = ""
 
                 title = payload.get("title") or sid
                 now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
@@ -1923,7 +2510,7 @@ class SuperAgentGateway:
                     trigger_id = f"momo:{event_id}"
                     text = (
                         f"[MoMo 同步录音转写 | source_id={sid} | 标题={title} | 录音时间={rec_time_label} | 当前时间={now_str} | 同步状态={sync_status}]\n"
-                        f"{date_anchor_note}{recent_ticket_note}{context_prefix}{body}"
+                        f"{date_anchor_note}{recent_ticket_note}{proactive_feedback_note}{context_prefix}{body}"
                     )
                     self.bridge.enqueue_trigger(
                         trigger_id=trigger_id,
@@ -3429,11 +4016,20 @@ class SuperAgentGateway:
         if not is_ended and is_proactive and t_stage == "person" and t_action in ("blocked", "failed") and not ticket.get("attention"):
             return None
 
+        from life_pulse import is_deposited_summary
+
+        raw_summary = self._ticket_summary_text(ticket) or None
+        is_deposited = is_deposited_summary(raw_summary)
+
         if is_ended:
             outcome = ended_outcome or t_state
             if outcome in ("dropped",):
-                mapped_state = "dropped"
-                native_state = "proactive:dropped" if is_proactive else "dropped"
+                if is_proactive and is_deposited:
+                    mapped_state = "completed"
+                    native_state = "proactive:deposited"
+                else:
+                    mapped_state = "dropped"
+                    native_state = "proactive:dropped" if is_proactive else "dropped"
             elif outcome in ("stopped", "canceled", "cancelled"):
                 mapped_state = "cancelled"
                 native_state = "stopped"
@@ -3466,17 +4062,6 @@ class SuperAgentGateway:
         created_at = self._iso_to_epoch(ticket.get("createdAt"))
         ended_at = self._iso_to_epoch(ended_info.get("at")) if isinstance(ended_info, dict) else None
         updated_at = self._iso_to_epoch(ticket.get("updatedAt")) or ended_at or created_at
-        raw_summary = str(ticket.get("summary") or "").strip() or None
-        raw_assignments = ticket.get("assignments")
-        if not raw_summary and isinstance(raw_assignments, list):
-            for assign in reversed(raw_assignments):
-                if isinstance(assign, dict) and isinstance(assign.get("report"), dict):
-                    rep_sum = str(assign["report"].get("summary") or "").strip()
-                    if rep_sum:
-                        raw_summary = rep_sum[:240]
-                        break
-        if not raw_summary and isinstance(ended_info, dict) and ended_info.get("reason"):
-            raw_summary = str(ended_info["reason"]).strip()[:240] or None
         if not is_ended and self._is_swallowed_agy_error_summary(raw_summary):
             raw_summary = "先前遇到临时网络或模型限流波动，正在自动恢复执行…"
 
@@ -3716,12 +4301,14 @@ class SuperAgentGateway:
                     title = "向你发起确认提问" if purpose == "attention" else "向对话发送回复"
                     detail = msg_txt[:220] if msg_txt else None
                 elif name == "orchestrator_report":
+                    from life_pulse import is_deposited_summary
+
                     kind = "report"
                     rep_state = str(args.get("state") or "")
                     rep_sum = " ".join(str(args.get("summary") or "").split()).strip()
                     label_map = {
                         "ready": "提交任务完成结论",
-                        "dropped": "核查后静默跳过",
+                        "dropped": "静默沉淀进记忆" if is_deposited_summary(rep_sum) else "核查后静默跳过",
                         "waiting": "阶段性汇报并等待",
                         "blocked": "汇报任务受阻",
                         "failed": "汇报执行失败",
@@ -3875,13 +4462,16 @@ class SuperAgentGateway:
                 source_key=f"work-detail:{tid}",
             )
 
+            from life_pulse import is_deposited_summary
+
+            deposited_done = is_deposited_summary(summary)
             status_labels = {
                 "queued": "排队等待执行",
                 "running": "正在等待你的确认" if attention_question else "正在执行",
                 "waiting_for_input": "等待你的确认",
                 "finalizing": "正在整理交付结果",
-                "completed": "已完成",
-                "dropped": "核查后静默跳过",
+                "completed": "静默沉淀进记忆" if deposited_done else "已完成",
+                "dropped": "静默沉淀进记忆" if deposited_done else "核查后静默跳过",
                 "cancelled": "已停止",
                 "failed": "无法完成",
             }
@@ -4626,6 +5216,7 @@ class SuperAgentGateway:
         except ValueError:
             limit = 20
         from life_context import build_life_context_pack
+        from life_pulse import compute_proactive_engagement_feedback
 
         if thread_id.startswith("transcript:") or source_id:
             raw_tid = thread_id.partition(":")[2]
@@ -4634,6 +5225,7 @@ class SuperAgentGateway:
                 sid, message_id=message_id, cursor=cursor, limit=limit
             )
             recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
+            proactive_feedback = compute_proactive_engagement_feedback(self.data)
             life_ctx = await asyncio.to_thread(
                 build_life_context_pack,
                 self.data,
@@ -4649,6 +5241,7 @@ class SuperAgentGateway:
                 "body": {
                     "source_id": sid,
                     **({"recent_tickets": recent_tickets} if recent_tickets else {}),
+                    **({"proactive_feedback": proactive_feedback} if proactive_feedback else {}),
                     **({"life_context": life_ctx} if life_ctx else {}),
                 },
             }
@@ -4674,6 +5267,7 @@ class SuperAgentGateway:
                 for row in reversed(sig_rows)
             ]
             recent_tickets = self._recent_proactive_ticket_summaries(max_items=8)
+            proactive_feedback = compute_proactive_engagement_feedback(self.data)
             life_ctx = await asyncio.to_thread(
                 build_life_context_pack,
                 self.data,
@@ -4689,6 +5283,7 @@ class SuperAgentGateway:
                     "body": {
                         "thread_id": clean_tid,
                         **({"recent_tickets": recent_tickets} if recent_tickets else {}),
+                        **({"proactive_feedback": proactive_feedback} if proactive_feedback else {}),
                         **({"life_context": life_ctx} if life_ctx else {}),
                     },
                 }
@@ -4916,10 +5511,22 @@ class SuperAgentGateway:
         )
 
     def _clean_outbound_reply_text(self, text: str, deliverables: list[dict] | None) -> str:
-        """Strip ugly raw workspace filesystem paths from chat bubbles once deliverables are attached."""
+        """Strip ugly raw workspace filesystem paths from chat bubbles once deliverables are attached.
+
+        Preserves any ```momo-choices JSON block untouched so interactive confirmation cards remain valid JSON.
+        """
         if not text or not deliverables:
             return text
-        cleaned = text
+        from life_pulse import _CHOICE_BLOCK_RE
+
+        saved_blocks: list[str] = []
+
+        def _stash(match: re.Match[str]) -> str:
+            idx = len(saved_blocks)
+            saved_blocks.append(match.group(0))
+            return f"__MOMO_CHOICE_BLOCK_{idx}__"
+
+        cleaned = _CHOICE_BLOCK_RE.sub(_stash, text)
         roots: list[str] = ["$DSH_SUPERAGENT_MOMO_WORKSPACE"]
         for root in (self.data / "workspace", self.dsh_work_dir):
             for candidate in (str(root), str(root.expanduser())):
@@ -4937,6 +5544,8 @@ class SuperAgentGateway:
             path_pat = rf"`?(?:{root_alt})/[^`\r\n]*?{re.escape(name)}`?"
             cleaned = re.sub(rf"\s*[：:]\s*{path_pat}(?P<end>[。！？.!?\s]*)$", lambda m: "。" if "。" in m.group("end") or "." in m.group("end") else m.group("end"), cleaned)
             cleaned = re.sub(path_pat, f"「{name}」", cleaned)
+        for idx, block in enumerate(saved_blocks):
+            cleaned = cleaned.replace(f"__MOMO_CHOICE_BLOCK_{idx}__", block)
         return cleaned.strip() or text
 
     async def handle_internal_outbound(self, request: web.Request) -> web.Response:

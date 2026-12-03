@@ -261,5 +261,248 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 svc1.store.db.close()
                 svc2.store.db.close()
 
+    async def test_chunked_request_reassembly_cancel_and_limit(self):
+        from aiohttp import WSMsgType
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from cryptography.hazmat.primitives import hashes
+        import hashlib as _hl
+
+        class FakeMsg:
+            def __init__(self, payload):
+                self.type = WSMsgType.TEXT
+                self._payload = payload
+            def json(self):
+                return self._payload
+
+        class FakeSocket:
+            def __init__(self):
+                self.incoming = asyncio.Queue()
+                self.sent = []
+                self.closed = False
+            async def send_json(self, frame):
+                self.sent.append(frame)
+            async def close(self):
+                self.closed = True
+                await self.incoming.put(None)
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                item = await self.incoming.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+        def b64u(raw: bytes) -> str:
+            return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+        with tempfile.TemporaryDirectory() as directory:
+            tunnel = RelayTunnel(Path(directory), 8767, 'https://relay.example')
+            sock = FakeSocket()
+            received = []
+            received_event = asyncio.Event()
+
+            async def capture_forward(socket, session, room_id, room, request):
+                received.append(request)
+                received_event.set()
+
+            tunnel.forward = capture_forward
+            serve_task = asyncio.create_task(tunnel.serve(sock, session=None))
+
+            async def open_and_handshake(room_id: str):
+                priv = ec.generate_private_key(ec.SECP256R1())
+                pub = priv.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+                nonce = b'\x22' * 16
+                await sock.incoming.put(FakeMsg(dict(t='wopen', id=room_id, path='/__alma_e2e__')))
+                await sock.incoming.put(FakeMsg(dict(t='wmsg', id=room_id, s=json.dumps(dict(t='hi', epk=b64u(pub), n=b64u(nonce))))))
+                for _ in range(100):
+                    replies = [f for f in sock.sent if f.get('t') == 'wmsg' and f.get('id') == room_id and 's' in f]
+                    if replies:
+                        srv = json.loads(replies[-1]['s'])
+                        srv_pub = base64.urlsafe_b64decode(srv['epk'] + '===')
+                        srv_n = base64.urlsafe_b64decode(srv['n'] + '===')
+                        shared = priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), srv_pub))
+                        transcript = _hl.sha256(b'relay-e2e/v1' + pub + srv_pub + nonce + srv_n).digest()
+                        ci = HKDF(algorithm=hashes.SHA256(), length=32, salt=tunnel.code.encode(), info=b'confirm-i|' + transcript).derive(shared)
+                        await sock.incoming.put(FakeMsg(dict(t='wmsg', id=room_id, s=json.dumps(dict(t='ok', ci=b64u(ci))))))
+                        c2s = HKDF(algorithm=hashes.SHA256(), length=32, salt=tunnel.code.encode(), info=b'c2s|' + transcript).derive(shared)
+                        return c2s, [0]
+                    await asyncio.sleep(0.005)
+                self.fail('Timed out waiting for handshake reply')
+
+            async def send_sealed(room_id: str, c2s: bytes, counter: list[int], obj: dict):
+                seq = counter[0]
+                counter[0] += 1
+                iv = bytes(4) + seq.to_bytes(8, 'big')
+                wire = iv + AESGCM(c2s).encrypt(iv, json.dumps(obj).encode(), None)
+                await sock.incoming.put(FakeMsg(dict(t='wmsg', id=room_id, b=base64.b64encode(wire).decode())))
+
+            # 1) 1.2 MiB chunked upload reassembles byte-for-byte.
+            c2s, seq = await open_and_handshake('room-chunk')
+            payload = bytes((i * 31) & 0xFF for i in range(1_250_000))
+            await send_sealed('room-chunk', c2s, seq, dict(
+                t='hreq_start', id='up-1', method='POST', path='/context/v1/audio/chunks',
+                headers={'Content-Type': 'application/octet-stream'},
+            ))
+            chunk_size = 48 * 1024
+            for offset in range(0, len(payload), chunk_size):
+                await send_sealed('room-chunk', c2s, seq, dict(
+                    t='hreq_chunk', id='up-1', b=base64.b64encode(payload[offset:offset + chunk_size]).decode(),
+                ))
+            await send_sealed('room-chunk', c2s, seq, dict(t='hreq_end', id='up-1'))
+            await asyncio.wait_for(received_event.wait(), 3.0)
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]['raw_body'], payload)
+            self.assertEqual(received[0]['path'], '/context/v1/audio/chunks')
+
+            # 2) Mid-upload hcancel cleans up pending upload without killing room.
+            await send_sealed('room-chunk', c2s, seq, dict(
+                t='hreq_start', id='up-cancel', method='POST', path='/context/v1/audio/chunks', headers={},
+            ))
+            await send_sealed('room-chunk', c2s, seq, dict(
+                t='hreq_chunk', id='up-cancel', b=base64.b64encode(b'partial-data').decode(),
+            ))
+            await send_sealed('room-chunk', c2s, seq, dict(t='hcancel', id='up-cancel'))
+            # Follow-up normal request on same room still succeeds.
+            received_event.clear()
+            await send_sealed('room-chunk', c2s, seq, dict(t='hreq', id='req-after-cancel', method='GET', path='/v1/capabilities'))
+            await asyncio.wait_for(received_event.wait(), 2.0)
+            self.assertEqual(received[-1]['id'], 'req-after-cancel')
+
+            # 3) Upload exceeding MAX_REQUEST_BODY_BYTES closes room with 1008.
+            tunnel.MAX_REQUEST_BODY_BYTES = 100 * 1024
+            c2s_over, seq_over = await open_and_handshake('room-over')
+            await send_sealed('room-over', c2s_over, seq_over, dict(
+                t='hreq_start', id='up-over', method='POST', path='/context/v1/audio/chunks', headers={},
+            ))
+            for _ in range(3):
+                await send_sealed('room-over', c2s_over, seq_over, dict(
+                    t='hreq_chunk', id='up-over', b=base64.b64encode(b'x' * (48 * 1024)).decode(),
+                ))
+            for _ in range(100):
+                closes = [f for f in sock.sent if f.get('t') == 'wclose' and f.get('id') == 'room-over']
+                if closes:
+                    self.assertEqual(closes[-1]['code'], 1008)
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                self.fail('Expected room-over to be closed with 1008 on limit overflow')
+
+            await sock.close()
+            await serve_task
+
+    async def test_wake_breaks_backoff_sleep_immediately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tunnel = RelayTunnel(Path(directory), 8767, 'http://127.0.0.1:1', _allow_loopback=True)
+            tunnel.INITIAL_RETRY_DELAY = 30.0
+            await tunnel.start()
+            try:
+                # Wait until the first failed connect enters reconnecting backoff sleep.
+                async with asyncio.timeout(5):
+                    while tunnel.state['reconnect_count'] < 1:
+                        await asyncio.sleep(0.02)
+                before = tunnel.state['reconnect_count']
+                t0 = asyncio.get_running_loop().time()
+                await tunnel.wake()
+                async with asyncio.timeout(3):
+                    while tunnel.state['reconnect_count'] <= before:
+                        await asyncio.sleep(0.02)
+                elapsed = asyncio.get_running_loop().time() - t0
+                self.assertLess(elapsed, 2.5, 'wake() should interrupt long backoff sleep immediately')
+            finally:
+                await tunnel.stop()
+
+    async def test_concurrent_backup_relay_persists_and_advertises_in_connection_metadata(self):
+        from access_server import AccessService
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / 'connection.json').write_text(json.dumps({
+                'workspace_id': '00000000-0000-0000-0000-000000000001',
+                'assistant_id': '00000000-0000-0000-0000-000000000002',
+                'instance_id': '00000000-0000-0000-0000-000000000003',
+                'port': 8765,
+                'base_url': 'http://127.0.0.1:8765',
+                'data_url': 'http://127.0.0.1:8766',
+            }))
+            (data / 'api-key').write_text('secret-api-key')
+            svc = AccessService(data)
+            try:
+                self.assertEqual(svc.tunnel.provider.state['mode'], 'embedded')
+                await svc.tunnel.configure_backup_relay('https://backup-relay.example', 'backup-key')
+                self.assertIsNotNone(svc.tunnel.backup_relay)
+                self.assertTrue(svc.tunnel.backup_relay_enabled)
+                backup_code = svc.tunnel.backup_relay.code
+
+                # Simulate both Embedded Tailscale AND Backup Relay connected concurrently.
+                svc.tunnel.provider.state.update(state='connected', endpoint='http://100.64.0.2:8767')
+                svc.tunnel.backup_relay.state.update(state='connected', endpoint='https://backup-relay.example')
+                meta = svc.connection_metadata()
+                eps = meta.get('direct_endpoints', [])
+                self.assertEqual(len(eps), 2)
+                self.assertEqual(eps[0]['network'], 'tailscale')
+                self.assertEqual(eps[1]['network'], 'relay')
+                self.assertEqual(eps[1]['base_url'], 'https://backup-relay.example')
+                self.assertEqual(eps[1]['relay_code'], backup_code)
+
+                # Restarting AccessService restores backup_relay with identical code & secret.
+                svc2 = AccessService(data)
+                try:
+                    self.assertIsNotNone(svc2.tunnel.backup_relay)
+                    self.assertEqual(svc2.tunnel.backup_relay.code, backup_code)
+                    self.assertEqual(svc2.tunnel.backup_relay.registration_key, 'backup-key')
+                    # P1-9 regression: trailing slash on re-save preserves registration_key.
+                    await svc2.tunnel.configure_backup_relay('https://backup-relay.example/', '')
+                    self.assertEqual(svc2.tunnel.backup_relay.registration_key, 'backup-key')
+                    await svc2.tunnel.shutdown()
+                    await svc2.tunnel.configure_backup_relay(None)
+                    self.assertIsNone(svc2.tunnel.backup_relay)
+                    self.assertIsNone(svc2.tunnel.backup_relay_state())
+                finally:
+                    svc2.store.db.close()
+            finally:
+                await svc.tunnel.stop()
+                svc.store.db.close()
+
+    async def test_transient_close_during_registration_retries_instead_of_needs_setup(self):
+        from aiohttp import web
+        attempts = 0
+
+        async def ws_agent(request):
+            nonlocal attempts
+            attempts += 1
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            _ = await ws.receive_json()
+            if attempts == 1:
+                await ws.close(code=1001, message=b'edge restart')
+                return ws
+            await ws.send_json({'t': 'registered'})
+            async for _ in ws:
+                pass
+            return ws
+
+        app = web.Application()
+        app.router.add_get('/agent', ws_agent)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        with tempfile.TemporaryDirectory() as directory:
+            tunnel = RelayTunnel(Path(directory), 8767, f'http://127.0.0.1:{port}', _allow_loopback=True)
+            tunnel.INITIAL_RETRY_DELAY = 0.05
+            await tunnel.start()
+            try:
+                async with asyncio.timeout(5):
+                    while tunnel.state['state'] != 'connected':
+                        await asyncio.sleep(0.02)
+                self.assertGreaterEqual(attempts, 2)
+                self.assertEqual(tunnel.state['state'], 'connected')
+            finally:
+                await tunnel.stop()
+                await runner.cleanup()
+
 
 if __name__ == '__main__': unittest.main()

@@ -10,6 +10,10 @@ import Foundation
 /// - Per-stream `hcancel` without tearing down sibling streams
 /// - Active WebSocket ping liveness & generation fencing (`active -> fenced -> closed`)
 public struct RelayTransport: AgentTransport, Sendable {
+    public static let maxRequestBodyBytes = 8 * 1024 * 1024
+    static let singleFrameBodyLimit = 256 * 1024
+    static let requestChunkSize = 48 * 1024
+
     public var requiresExclusiveRouting: Bool { true }
     private let endpoint: URL
     private let code: String
@@ -57,7 +61,35 @@ public struct RelayTransport: AgentTransport, Sendable {
         guard let url = request.url, url.scheme == endpoint.scheme, url.host == endpoint.host,
               url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,
               request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
-        guard (request.httpBody?.count ?? 0) <= 512 * 1024 else { throw RelayError.requestTooLarge }
+        guard (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes else { throw RelayError.requestTooLarge }
+    }
+
+    static func buildRequestFrames(for request: URLRequest, id: String) -> [RelayFrame] {
+        let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+        let path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
+        let method = request.httpMethod ?? "GET"
+        let headers = request.allHTTPHeaderFields ?? [:]
+        guard let body = request.httpBody, body.count > singleFrameBodyLimit else {
+            return [RelayFrame(
+                t: "hreq",
+                id: id,
+                method: method,
+                path: path,
+                headers: headers,
+                b: request.httpBody?.base64EncodedString()
+            )]
+        }
+        var frames: [RelayFrame] = []
+        frames.reserveCapacity(2 + (body.count + requestChunkSize - 1) / requestChunkSize)
+        frames.append(RelayFrame(t: "hreq_start", id: id, method: method, path: path, headers: headers))
+        var offset = body.startIndex
+        while offset < body.endIndex {
+            let end = body.index(offset, offsetBy: requestChunkSize, limitedBy: body.endIndex) ?? body.endIndex
+            frames.append(RelayFrame(t: "hreq_chunk", id: id, b: body[offset..<end].base64EncodedString()))
+            offset = end
+        }
+        frames.append(RelayFrame(t: "hreq_end", id: id))
+        return frames
     }
 }
 
@@ -129,11 +161,14 @@ private actor RelaySessionPool {
         let stream: AsyncThrowingStream<Data, Error>
         let continuation: AsyncThrowingStream<Data, Error>.Continuation
         var receivedHead = false
+        var sentAnyFrame = false
+        var senderTask: Task<Void, Never>?
         var headerDeadline: Task<Void, Never>?
         var idleDeadline: Task<Void, Never>?
 
         init() {
-            (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
+            // 256 * 32 KiB = 8 MiB matches AgentClient's response cap.
+            (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
         }
     }
 
@@ -164,7 +199,9 @@ private actor RelaySessionPool {
     private let endpoint: URL
     private let code: String
     private var active: ActiveSession?
-    private var connecting: Task<ActiveSession, Error>?
+    private var connecting: Task<Void, Never>?
+    private var connectingID: UUID?
+    private var connectWaiters: [UUID: CheckedContinuation<ActiveSession, Error>] = [:]
     /// Monotonic fence incremented on `suspend()` so an in-flight handshake can never install an orphaned socket.
     private var poolGeneration: UInt64 = 0
 
@@ -177,8 +214,25 @@ private actor RelaySessionPool {
         poolGeneration &+= 1
         connecting?.cancel()
         connecting = nil
+        connectingID = nil
+        resumeAllConnectWaiters(with: .failure(CancellationError()))
         if let current = active {
             fence(current, error: CancellationError())
+        }
+    }
+
+    private func resumeAllConnectWaiters(with result: Result<ActiveSession, Error>) {
+        guard !connectWaiters.isEmpty else { return }
+        let waiters = Array(connectWaiters.values)
+        connectWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(with: result)
+        }
+    }
+
+    private func cancelConnectWaiter(_ id: UUID) {
+        if let waiter = connectWaiters.removeValue(forKey: id) {
+            waiter.resume(throwing: CancellationError())
         }
     }
 
@@ -209,8 +263,10 @@ private actor RelaySessionPool {
             || request.value(forHTTPHeaderField: "Idempotency-Key") != nil
 
         var usedExisting = active != nil
+        var attemptedSession: ActiveSession?
         do {
             let conn = try await ensureSession()
+            attemptedSession = conn
             if conn.pending.count >= Self.maxConcurrentStreams {
                 // Overflow into a dedicated isolated exchange so bursts never stall control traffic.
                 return try await openDedicated(request)
@@ -222,43 +278,98 @@ private actor RelaySessionPool {
                   !(error is RelayError && (error as? RelayError) == .invalidConfiguration) else {
                 throw error
             }
+            // Fence a timed-out or broken persistent socket BEFORE retrying so the retry
+            // genuinely establishes a fresh WebSocket instead of re-entering the same zombie room.
+            if let failed = attemptedSession, !failed.fenced {
+                let isTimeout = (error as? URLError)?.code == .timedOut
+                if isTimeout || AgentTransportFailure.isSocketOrLinkFailure(error) || (error as? RelayError) == .unavailable {
+                    fence(failed, error: error)
+                }
+            }
             usedExisting = false
             let fresh = try await ensureSession()
+            if fresh.pending.count >= Self.maxConcurrentStreams {
+                return try await openDedicated(request)
+            }
             return try await dispatch(request, on: fresh)
         }
     }
 
     private func ensureSession() async throws -> ActiveSession {
+        try Task.checkCancellation()
         if let current = active, !current.fenced {
             current.idleTimer?.cancel()
             current.idleTimer = nil
             return current
         }
         let expectedGeneration = poolGeneration
-        if let inFlight = connecting {
-            let established = try await inFlight.value
-            guard self.poolGeneration == expectedGeneration, !established.fenced else {
-                throw CancellationError()
+        if connecting == nil {
+            let connectID = UUID()
+            connectingID = connectID
+            let task = Task<Void, Never> {
+                do {
+                    let established = try await self.establishSession()
+                    self.completeConnecting(expectedGeneration: expectedGeneration, connectID: connectID, result: .success(established))
+                } catch {
+                    self.completeConnecting(expectedGeneration: expectedGeneration, connectID: connectID, result: .failure(error))
+                }
             }
-            return established
+            connecting = task
         }
-        let task = Task<ActiveSession, Error> {
-            try await self.establishSession()
+        let waiterID = UUID()
+        let established: ActiveSession = try await withTaskCancellationHandler {
+            try await self.waitForConnect(waiterID: waiterID, expectedGeneration: expectedGeneration)
+        } onCancel: {
+            Task { await self.cancelConnectWaiter(waiterID) }
         }
-        connecting = task
-        do {
-            let established = try await task.value
-            if connecting == task { connecting = nil }
-            guard self.poolGeneration == expectedGeneration else {
+        try Task.checkCancellation()
+        guard self.poolGeneration == expectedGeneration, !established.fenced else {
+            throw CancellationError()
+        }
+        return established
+    }
+
+    private func waitForConnect(waiterID: UUID, expectedGeneration: UInt64) async throws -> ActiveSession {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ActiveSession, Error>) in
+            if Task.isCancelled || self.poolGeneration != expectedGeneration {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if let current = self.active, !current.fenced {
+                current.idleTimer?.cancel()
+                current.idleTimer = nil
+                continuation.resume(returning: current)
+                return
+            }
+            if self.connecting == nil {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.connectWaiters[waiterID] = continuation
+        }
+    }
+
+    private func completeConnecting(expectedGeneration: UInt64, connectID: UUID, result: Result<ActiveSession, Error>) {
+        // Guard BOTH poolGeneration and connectingID before mutating `connecting`, `active`, or
+        // `connectWaiters` so a cancelled older handshake can never clobber a newer attempt.
+        guard self.poolGeneration == expectedGeneration, self.connectingID == connectID else {
+            if case .success(let established) = result {
                 fence(established, error: CancellationError())
-                throw CancellationError()
+            }
+            return
+        }
+        connecting = nil
+        connectingID = nil
+        switch result {
+        case .success(let established):
+            if let existing = active, existing !== established {
+                fence(existing, error: CancellationError())
             }
             active = established
             startBackgroundLoops(for: established)
-            return established
-        } catch {
-            if connecting == task { connecting = nil }
-            throw error
+            resumeAllConnectWaiters(with: .success(established))
+        case .failure(let error):
+            resumeAllConnectWaiters(with: .failure(error))
         }
     }
 
@@ -267,6 +378,7 @@ private actor RelaySessionPool {
         components.scheme = endpoint.scheme == "https" ? "wss" : "ws"
         components.path = "/c/\(RelayCipher.routingToken(code: code))/__alma_e2e__"
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = Self.handshakeTimeoutSeconds
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
         let session = URLSession(configuration: configuration, delegate: NoRedirects.shared, delegateQueue: nil)
@@ -279,16 +391,28 @@ private actor RelaySessionPool {
         try Task.checkCancellation()
         let (session, socket) = makeWebSocket()
         var cipher = RelayCipher(code: code)
+        let handshakeDeadline = Task {
+            try await Task.sleep(for: .seconds(Self.handshakeTimeoutSeconds))
+            socket.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+        }
+        defer { handshakeDeadline.cancel() }
         do {
-            socket.resume()
-            try await socket.send(.string(String(decoding: JSONEncoder().encode(cipher.hello()), as: UTF8.self)))
-            let replyMsg = try await receiveWithTimeout(socket: socket, seconds: Self.handshakeTimeoutSeconds)
-            guard case .string(let hello) = replyMsg, hello.utf8.count <= 2048 else {
-                throw RelayError.authentication
+            return try await withTaskCancellationHandler {
+                socket.resume()
+                try await socket.send(.string(String(decoding: JSONEncoder().encode(cipher.hello()), as: UTF8.self)))
+                let replyMsg = try await socket.receive()
+                guard case .string(let hello) = replyMsg, hello.utf8.count <= 2048 else {
+                    throw RelayError.authentication
+                }
+                let confirmation = try cipher.accept(JSONDecoder().decode(RelayFrame.self, from: Data(hello.utf8)))
+                try await socket.send(.string(String(decoding: JSONEncoder().encode(confirmation), as: UTF8.self)))
+                return ActiveSession(session: session, socket: socket, cipher: cipher)
+            } onCancel: {
+                handshakeDeadline.cancel()
+                socket.cancel(with: .goingAway, reason: nil)
+                session.invalidateAndCancel()
             }
-            let confirmation = try cipher.accept(JSONDecoder().decode(RelayFrame.self, from: Data(hello.utf8)))
-            try await socket.send(.string(String(decoding: JSONEncoder().encode(confirmation), as: UTF8.self)))
-            return ActiveSession(session: session, socket: socket, cipher: cipher)
         } catch {
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
@@ -323,12 +447,24 @@ private actor RelaySessionPool {
         }
     }
 
-    private func sendSealed(_ frame: RelayFrame, on conn: ActiveSession) async throws {
+    @discardableResult
+    private func sendSealed(
+        _ frame: RelayFrame,
+        on conn: ActiveSession,
+        requirePendingID: String? = nil
+    ) async throws -> Bool {
         await acquireSendLock(on: conn)
         defer { releaseSendLock(on: conn) }
         guard !conn.fenced else { throw RelayError.unavailable }
+        if let reqID = requirePendingID {
+            // Checked atomically under sendLock so no hreq_start/hreq_chunk/hreq_end
+            // can ever be sealed and transmitted after removeRequest queued hcancel.
+            guard let item = conn.pending[reqID] else { return false }
+            item.sentAnyFrame = true
+        }
         let wire = try conn.cipher.seal(frame)
         try await conn.socket.send(.data(wire))
+        return true
     }
 
     private func dispatch(_ request: URLRequest, on conn: ActiveSession) async throws -> AgentByteStream {
@@ -338,16 +474,7 @@ private actor RelaySessionPool {
         conn.idleTimer = nil
 
         let id = UUID().uuidString
-        let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-        let path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
-        let frame = RelayFrame(
-            t: "hreq",
-            id: id,
-            method: request.httpMethod ?? "GET",
-            path: path,
-            headers: request.allHTTPHeaderFields ?? [:],
-            b: request.httpBody?.base64EncodedString()
-        )
+        let frames = RelayTransport.buildRequestFrames(for: request, id: id)
         let headerTimeout = min(max(request.timeoutInterval, 15), 120)
         let generation = conn.generation
 
@@ -361,12 +488,18 @@ private actor RelaySessionPool {
                     await self?.timeoutRequest(id: id, generation: generation)
                 }
                 conn.pending[id] = item
-                Task { [weak self] in
+                item.senderTask = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        try await self.sendSealed(frame, on: conn)
+                        for frame in frames {
+                            if Task.isCancelled { return }
+                            let sent = try await self.sendSealed(frame, on: conn, requirePendingID: id)
+                            if !sent { return }
+                        }
                     } catch {
-                        await self.fenceIfCurrent(generation: generation, error: error)
+                        if !Task.isCancelled {
+                            await self.fenceIfCurrent(generation: generation, error: error)
+                        }
                     }
                 }
             }
@@ -508,6 +641,8 @@ private actor RelaySessionPool {
 
     private func removeRequest(id: String, on conn: ActiveSession, error: Error, sendCancel: Bool) {
         guard let item = conn.pending.removeValue(forKey: id) else { return }
+        item.senderTask?.cancel()
+        item.senderTask = nil
         item.headerDeadline?.cancel()
         item.idleDeadline?.cancel()
         if let header = item.header {
@@ -516,7 +651,7 @@ private actor RelaySessionPool {
         } else {
             item.continuation.finish(throwing: error)
         }
-        if sendCancel && !conn.fenced {
+        if sendCancel && item.sentAnyFrame && !conn.fenced {
             let gen = conn.generation
             Task { [weak self] in
                 guard let self else { return }
@@ -563,6 +698,8 @@ private actor RelaySessionPool {
         let items = conn.pending
         conn.pending.removeAll()
         for item in items.values {
+            item.senderTask?.cancel()
+            item.senderTask = nil
             item.headerDeadline?.cancel()
             item.idleDeadline?.cancel()
             if let header = item.header {
@@ -600,21 +737,66 @@ private actor RelaySessionPool {
     }
 
     private func sendPingWithTimeout(socket: URLSessionWebSocketTask, seconds: Double) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await withCheckedContinuation { continuation in
+        // Use a one-shot lock-protected continuation instead of withTaskGroup so a blackholed
+        // TCP socket (where sendPing never invokes its completion handler until OS TCP timeout)
+        // returns `false` promptly after `seconds` instead of deadlocking pingLoop.
+        final class PingRaceState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private var resolvedValue = false
+            private var continuation: CheckedContinuation<Bool, Never>?
+            private var timeoutTask: Task<Void, Never>?
+
+            /// Returns `true` if attached cleanly (caller should invoke `socket.sendPing`),
+            /// or `false` if already finished/cancelled (resumes `continuation` immediately here).
+            func attach(continuation: CheckedContinuation<Bool, Never>, timeoutTask: Task<Void, Never>) -> Bool {
+                lock.lock()
+                if resumed {
+                    let value = resolvedValue
+                    lock.unlock()
+                    timeoutTask.cancel()
+                    continuation.resume(returning: value)
+                    return false
+                }
+                self.continuation = continuation
+                self.timeoutTask = timeoutTask
+                lock.unlock()
+                return true
+            }
+
+            func finish(_ value: Bool) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                resolvedValue = value
+                let cont = continuation
+                let timer = timeoutTask
+                continuation = nil
+                timeoutTask = nil
+                lock.unlock()
+                timer?.cancel()
+                cont?.resume(returning: value)
+            }
+        }
+
+        let state = PingRaceState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timer = Task {
+                    do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                    state.finish(false)
+                }
+                if state.attach(continuation: continuation, timeoutTask: timer) {
                     socket.sendPing { error in
-                        continuation.resume(returning: error == nil)
+                        state.finish(error == nil)
                     }
                 }
             }
-            group.addTask {
-                do { try await Task.sleep(for: .seconds(seconds)) } catch { return true }
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        } onCancel: {
+            state.finish(false)
         }
     }
 }
@@ -652,17 +834,15 @@ private actor DedicatedRelayExchange {
             guard case .string(let hello) = try await receive(timeout: handshakeTimeout), hello.utf8.count <= 2048 else { throw RelayError.authentication }
             let confirmation = try cipher.accept(JSONDecoder().decode(RelayFrame.self, from: Data(hello.utf8)))
             try await socket.send(.string(String(decoding: JSONEncoder().encode(confirmation), as: UTF8.self)))
-            let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-            let path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
-            let frame = RelayFrame(t: "hreq", id: id, method: request.httpMethod ?? "GET", path: path,
-                                   headers: request.allHTTPHeaderFields ?? [:], b: request.httpBody?.base64EncodedString())
-            try await socket.send(.data(cipher.seal(frame)))
+            for frame in RelayTransport.buildRequestFrames(for: request, id: id) {
+                try await socket.send(.data(cipher.seal(frame)))
+            }
             let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 15), 120)
             guard case .data(let data) = try await receive(timeout: resolvedHeaderTimeout) else { throw RelayError.protocolFailure }
             let head = try cipher.open(data)
             if head.t == "herr" { throw RelayError.unavailable }
             guard head.t == "hres", head.id == id, let status = head.status, (100...599).contains(status) else { throw RelayError.protocolFailure }
-            let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
+            let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
             let worker = Task { await self.readBody(continuation) }
             let session = session, socket = socket
             let cancel: @Sendable () -> Void = {

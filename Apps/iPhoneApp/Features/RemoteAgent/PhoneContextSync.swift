@@ -376,7 +376,7 @@ final class PhoneContextSync {
                 }
                 let available = Set(source.envelope.spans.map(\.id))
                 guard source.envelope.generation == selection.generation,
-                      source.envelope.version == selection.version,
+                      source.envelope.version >= selection.version,
                       selection.spanIDs.allSatisfy({ available.contains($0.uuidString.lowercased()) }) else {
                     throw RemoteTaskStore.StoreError.recordingReferenceChanged
                 }
@@ -398,7 +398,7 @@ final class PhoneContextSync {
             if macOwnedSessions.contains(session) { continue }
             let recording = try await archive.recordingSummary(sessionID: session)
             let source = try await stage(recording)
-            guard source.envelope.version == version, source.envelope.generation == generation,
+            guard source.envelope.version >= version, source.envelope.generation == generation,
                   source.envelope.spans.contains(where: { $0.id == span.uuidString.lowercased() }) else { throw SyncError.sourceChanged }
             try await deliver(source)
         }

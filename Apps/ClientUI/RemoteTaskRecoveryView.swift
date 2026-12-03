@@ -12,6 +12,7 @@ struct RemoteTaskRecoveryView: View {
         let isRetrying: Bool
         let isUnavailable: Bool
         let isAuthenticationRequired: Bool
+        var isSilentRecovering: Bool = false
         var diagnosis: ConnectionDiagnosis? = nil
         var hostStall: HostEventLoopStall? = nil
         var onDismissHostStall: (() -> Void)? = nil
@@ -21,12 +22,17 @@ struct RemoteTaskRecoveryView: View {
         }
     }
 
+    private struct PresentedDiagnosis: Identifiable {
+        let id = UUID()
+        let diagnosis: ConnectionDiagnosis
+    }
+
     let store: RemoteTaskStore
     var connectionStatus: ConnectionStatus? = nil
     var reconnect: (() -> Void)? = nil
     var retry: (() async -> Void)? = nil
     @State private var retrying = false
-    @State private var showingDiagnosis = false
+    @State private var presentedDiagnosis: PresentedDiagnosis?
 
     private var isAuthRequired: Bool {
         store.connectionState == .authenticationRequired || connectionStatus?.isAuthenticationRequired == true
@@ -62,12 +68,20 @@ struct RemoteTaskRecoveryView: View {
                 .accessibilityIdentifier("remote.hostFreezeNotice")
             }
             if shouldShow {
+                let pendingOutbox = store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
+                let calmRetry = !isAuthRequired && !isWaitingForNetwork && !pendingOutbox && (connectionStatus?.isSilentRecovering == true)
                 HStack(spacing: 10) {
-                    Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
+                    if calmRetry {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
+                    }
                     if isAuthRequired {
                         Text("配对已失效")
-                    } else if store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested }) {
+                    } else if pendingOutbox {
                         Text("消息已保存，等待送达确认")
+                    } else if calmRetry {
+                        Text("正在恢复连接…")
                     } else if let headline = connectionStatus?.diagnosis?.headline {
                         Text(headline).lineLimit(2)
                     } else if isWaitingForNetwork {
@@ -78,8 +92,8 @@ struct RemoteTaskRecoveryView: View {
                         Text("暂时无法同步")
                     }
                     Spacer(minLength: 8)
-                    if connectionStatus?.diagnosis != nil {
-                        Button("诊断") { showingDiagnosis = true }
+                    if !calmRetry, let diag = connectionStatus?.diagnosis {
+                        Button("诊断") { presentedDiagnosis = PresentedDiagnosis(diagnosis: diag) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("remote.connectionDiagnosis")
                     }
@@ -107,10 +121,8 @@ struct RemoteTaskRecoveryView: View {
                     .accessibilityIdentifier("remote.connectionRecovery")
             }
         }
-        .sheet(isPresented: $showingDiagnosis) {
-            if let diagnosis = connectionStatus?.diagnosis {
-                ConnectionDiagnosisSheet(diagnosis: diagnosis)
-            }
+        .sheet(item: $presentedDiagnosis) { item in
+            ConnectionDiagnosisSheet(diagnosis: item.diagnosis)
         }
     }
 }

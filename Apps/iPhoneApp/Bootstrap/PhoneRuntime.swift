@@ -114,7 +114,7 @@ final class PhoneRuntime {
             try await uploader?.deliverInBackgroundPass()
         }
         remoteAgent.onAudioRelayCancel = { [weak uploader] in
-            uploader?.cancelUpload()
+            uploader?.cancelActiveNetworkWork()
         }
         remoteAgent.onConnectionConfirmed = { [weak uploader] in
             uploader?.handleNetworkPathRecovered()

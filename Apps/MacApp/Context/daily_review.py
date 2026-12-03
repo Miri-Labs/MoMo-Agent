@@ -316,16 +316,19 @@ def prompt(store, job):
     evidence = read_page(store, job["id"], page or 1)
     if not evidence["has_more_batches"] and payload.get("continuation_of"):
         import time as _time
+        from life_pulse import compute_proactive_engagement_feedback
         from morning_briefing import compute_health_rhythm_digest, recent_recordings_digest
         now_ts = _time.time()
         synth_rhythm = compute_health_rhythm_digest(store, now_ts)
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
         synth_acoustics = _acoustic_timeline_summary(store, now_ts)
-        if synth_rhythm or synth_recs or synth_acoustics:
+        synth_proactive_fb = compute_proactive_engagement_feedback(store.directory.parent, now_ts=now_ts)
+        if synth_rhythm or synth_recs or synth_acoustics or synth_proactive_fb:
             evidence["final_synthesis_context"] = {
                 "health_rhythm": synth_rhythm,
                 "recent_recordings_30h": synth_recs,
                 **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
+                **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
             }
     instruction = ("逐页处理本批证据。确认本页需要的写入均已成功，或确实无需写入后，再用 read_daily_evidence "
                    "传 review_id、page=next_page 和 completed_page=当前页码。最后一页用最终回执确认。")

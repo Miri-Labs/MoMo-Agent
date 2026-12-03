@@ -10,21 +10,14 @@ struct MarkdownReadingView: View, Equatable {
     var plainTextOnly: Bool = false
 
     var body: some View {
-        #if os(macOS)
-        MacMarkdownReaderHost(
-            markdown: markdown,
-            accessibilityID: accessibilityID,
-            handwriting: handwriting,
-            plainTextOnly: plainTextOnly
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
-        #else
         let document = MarkdownDocument.cached(markdown)
-        LazyVStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if plainTextOnly {
                 Text(markdown)
                     .modifier(MarkdownReadingTypography(style: .body, handwriting: handwriting))
-                    .lineSpacing(handwriting ? 4 : PhoneTextStyle.body.extraLeading)
+                    .lineSpacing(handwriting ? 4.5 : PhoneTextStyle.body.extraLeading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("\(accessibilityID).block.original")
             } else {
                 switch document {
@@ -43,7 +36,9 @@ struct MarkdownReadingView: View, Equatable {
                         .phoneText(.metadata).foregroundStyle(.secondary)
                         .padding(.bottom, 12)
                     Text(markdown).modifier(MarkdownReadingTypography(style: .body, handwriting: handwriting))
-                        .lineSpacing(handwriting ? 4 : PhoneTextStyle.body.extraLeading)
+                        .lineSpacing(handwriting ? 4.5 : PhoneTextStyle.body.extraLeading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("\(accessibilityID).block.original")
                 }
             }
@@ -52,7 +47,6 @@ struct MarkdownReadingView: View, Equatable {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
-        #endif
     }
 }
 
@@ -526,7 +520,8 @@ private struct MacMarkdownTextView: NSViewRepresentable {
         return CGSize(width: width, height: height)
     }
 }
-#else
+#endif
+
 private struct MarkdownBlockView: View {
     let block: MarkdownDocument.Block
     let isFirst: Bool
@@ -539,7 +534,7 @@ private struct MarkdownBlockView: View {
     @ScaledMetric(relativeTo: .headline) private var headingSpacing = 3.0
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             if block.listDepth > 0 {
                 Text(block.listMarker ?? "")
                     .font(.system(size: listMarkerSize, weight: .regular))
@@ -549,7 +544,7 @@ private struct MarkdownBlockView: View {
             }
             Text(block.text)
                 .modifier(MarkdownReadingTypography(style: textStyle, handwriting: handwriting))
-                .lineSpacing(handwriting ? 4.0 : (block.headingLevel == nil ? 5 : 2))
+                .lineSpacing(resolvedLineSpacing)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(block.headingLevel == nil ? [] : .isHeader)
@@ -565,12 +560,48 @@ private struct MarkdownBlockView: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.top, block.headingLevel != nil && !isFirst ? headingSpacing + 6 : 0)
-        .padding(.bottom, isLast ? 0 : (block.headingLevel != nil ? headingSpacing + 1 : (block.listDepth > 0 ? listSpacing + 1 : paragraphSpacing + 1)))
+        .padding(.top, topBlockPadding)
+        .padding(.bottom, bottomBlockPadding)
+    }
+
+    private var resolvedLineSpacing: CGFloat {
+        #if os(iOS)
+        if handwriting {
+            return block.headingLevel != nil ? 3.5 : 6.0
+        }
+        return block.headingLevel == nil ? 5.5 : 2.5
+        #else
+        return handwriting ? (block.headingLevel != nil ? 3.0 : 5.0) : (block.headingLevel == nil ? 5 : 2)
+        #endif
+    }
+
+    private var topBlockPadding: CGFloat {
+        guard block.headingLevel != nil && !isFirst else { return 0 }
+        #if os(iOS)
+        return handwriting ? headingSpacing + 14 : headingSpacing + 8
+        #else
+        return headingSpacing + 8
+        #endif
+    }
+
+    private var bottomBlockPadding: CGFloat {
+        guard !isLast else { return 0 }
+        #if os(iOS)
+        if handwriting {
+            if block.headingLevel != nil { return headingSpacing + 5 }
+            if block.listDepth > 0 { return listSpacing + 5 }
+            return paragraphSpacing + 5
+        }
+        #endif
+        return block.headingLevel != nil ? headingSpacing + 2 : (block.listDepth > 0 ? listSpacing + 2 : paragraphSpacing + 2)
     }
 
     private var listMarkerSize: CGFloat {
-        handwriting ? 14.5 : PhoneTextStyle.body.size
+        #if os(iOS)
+        return handwriting ? 15.5 : PhoneTextStyle.body.size
+        #else
+        return handwriting ? 14.5 : PhoneTextStyle.body.size
+        #endif
     }
 
     private var textStyle: PhoneTextStyle {
@@ -595,6 +626,7 @@ private struct MarkdownReadingTypography: ViewModifier {
             } else {
                 content
                     .font(.system(size: size, weight: editorialWeight))
+                    .tracking(editorialTracking)
                     .foregroundStyle(MoMoPalette.ink)
             }
         } else {
@@ -610,13 +642,29 @@ private struct MarkdownReadingTypography: ViewModifier {
         }
     }
 
-    private var size: CGFloat {
+    private var editorialTracking: CGFloat {
         switch style {
-        case .heading: return 17
+        case .heading: return -0.3
+        case .subheading: return -0.2
+        default: return 0
+        }
+    }
+
+    private var size: CGFloat {
+        #if os(iOS)
+        switch style {
+        case .heading: return 20
+        case .subheading: return 17.5
+        case .section: return 16
+        default: return 16
+        }
+        #else
+        switch style {
+        case .heading: return 17.5
         case .subheading: return 15.5
         case .section: return 14.5
         default: return 14.5
         }
+        #endif
     }
 }
-#endif

@@ -51,11 +51,35 @@ class TunnelLifecycle:
         mode = saved.get('provider', 'embedded')
         self.provider = self.make_provider(mode, saved.get('endpoint'), saved.get('registration_key', ''))
         self.enabled = saved.get('enabled') is True and mode in ('tailscale', 'external', 'embedded', 'relay')
+        self.backup_relay = None
+        self.backup_relay_enabled = False
+        backup = saved.get('backup_relay')
+        if isinstance(backup, dict) and backup.get('endpoint'):
+            try:
+                self.backup_relay = RelayTunnel(
+                    self.directory, self.port, backup['endpoint'], backup.get('registration_key', '')
+                )
+                self.backup_relay_enabled = backup.get('enabled', True) is True
+            except ValueError:
+                self.backup_relay = None
+                self.backup_relay_enabled = False
         if self.enabled and isinstance(self.provider, EmbeddedTailscale): self.provider.state['state'] = 'needs_setup'
         if mode not in ('tailscale', 'external', 'embedded', 'relay'):
             # Keep the notice across restarts until the user explicitly selects or starts a supported provider.
             self.provider.state['error'] = '原连接方式已停用。请选择 Tailscale 或自建服务器并重新扫码；已有任务和资料保留。'
         self.lock = asyncio.Lock(); self.unhealthy_since = None; self.retry_at = 0
+
+    def _backup_relay_active_allowed(self):
+        if not (self.backup_relay and self.backup_relay_enabled):
+            return False
+        if isinstance(self.provider, RelayTunnel) and self.provider.url == self.backup_relay.url:
+            return False
+        return True
+
+    def backup_relay_state(self):
+        if not (self.backup_relay and self.backup_relay_enabled):
+            return None
+        return dict(self.backup_relay.state)
 
     def make_provider(self, mode, url=None, registration_key=''):
         if mode == 'relay': return RelayTunnel(self.directory, self.port, url, registration_key)
@@ -66,18 +90,55 @@ class TunnelLifecycle:
     def persist(self):
         value = {'provider': self.provider.state['mode'], 'endpoint': getattr(self.provider, 'url', None), 'enabled': self.enabled}
         if isinstance(self.provider, RelayTunnel): value['registration_key'] = self.provider.registration_key
+        if self.backup_relay and self.backup_relay_enabled:
+            value['backup_relay'] = {
+                'endpoint': self.backup_relay.url,
+                'registration_key': self.backup_relay.registration_key,
+                'enabled': True,
+            }
         temporary = self.file.with_suffix('.tmp')
         temporary.touch(mode=0o600, exist_ok=True); temporary.chmod(0o600)
         temporary.write_text(json.dumps(value)); temporary.replace(self.file)
 
+    async def configure_backup_relay(self, url=None, registration_key=''):
+        async with self.lock:
+            if not url:
+                if self.backup_relay:
+                    await self.backup_relay.stop()
+                self.backup_relay = None
+                self.backup_relay_enabled = False
+                self.persist()
+                return
+            normalized = endpoint(url)
+            if self.backup_relay and self.backup_relay.url == normalized and not registration_key:
+                registration_key = self.backup_relay.registration_key
+            relay = RelayTunnel(self.directory, self.port, normalized, registration_key)
+            if self.backup_relay:
+                await self.backup_relay.stop()
+            self.backup_relay = relay
+            self.backup_relay_enabled = True
+            self.persist()
+            if self.enabled and self._backup_relay_active_allowed():
+                await self.backup_relay.start()
+
     async def configure(self, mode, url=None, registration_key=''):
         if mode not in ('external', 'tailscale', 'embedded', 'relay'): raise ValueError('Unsupported connection provider')
-        if mode == 'relay' and isinstance(self.provider, RelayTunnel) and self.provider.url == url and not registration_key:
-            registration_key = self.provider.registration_key
-        provider = self.make_provider(mode, url, registration_key)
         async with self.lock:
+            normalized = endpoint(url) if (mode == 'relay' and isinstance(url, str) and url) else url
+            if mode == 'relay' and isinstance(self.provider, RelayTunnel) and self.provider.url == normalized and not registration_key:
+                registration_key = self.provider.registration_key
+            provider = self.make_provider(mode, normalized, registration_key)
             await self.provider.stop(); self.provider = provider
+            if self.backup_relay:
+                await self.backup_relay.stop()
             self.enabled = False; self.persist(); self.reset_retry()
+
+    async def shutdown(self):
+        """Stop active primary and backup tunnels on process exit without altering persisted user intent."""
+        async with self.lock:
+            await self.provider.stop()
+            if self.backup_relay:
+                await self.backup_relay.stop()
 
     def reset_retry(self):
         self.unhealthy_since = None; self.retry_at = 0
@@ -86,15 +147,21 @@ class TunnelLifecycle:
         async with self.lock:
             self.enabled = True; self.persist(); self.reset_retry()
             await self.provider.start()
+            if self._backup_relay_active_allowed():
+                await self.backup_relay.start()
 
     async def stop(self):
         async with self.lock:
             self.enabled = False; self.persist(); self.reset_retry()
             await self.provider.stop()
+            if self.backup_relay:
+                await self.backup_relay.stop()
 
     async def tick(self, probe):
         async with self.lock:
             if not self.enabled or self.now() < self.retry_at: return
+            if self._backup_relay_active_allowed() and self.backup_relay.state['state'] == 'stopped':
+                await self.backup_relay.start()
             if isinstance(self.provider, RelayTunnel):
                 if self.provider.state['state'] == 'stopped': await self.provider.start()
                 return

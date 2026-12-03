@@ -104,17 +104,20 @@ public struct ReportedDirectEndpoint: Codable, Sendable, Equatable {
     public let baseURL: URL
     public let dataURL: URL?
     public let network: String?
+    public let relayCode: String?
 
     enum CodingKeys: String, CodingKey {
         case baseURL = "base_url"
         case dataURL = "data_url"
         case network
+        case relayCode = "relay_code"
     }
 
-    public init(baseURL: URL, dataURL: URL? = nil, network: String? = nil) {
+    public init(baseURL: URL, dataURL: URL? = nil, network: String? = nil, relayCode: String? = nil) {
         self.baseURL = baseURL
         self.dataURL = dataURL
         self.network = network
+        self.relayCode = relayCode
     }
 }
 
@@ -159,18 +162,82 @@ public struct ConnectionRouteCatalog: Sendable {
     }
 
     /// Merges server-advertised routes safely. Only accepts encrypted or loopback endpoints
-    /// (`keepsItsHost == true`) so credentials are never routed over cleartext LAN HTTP.
+    /// (`keepsItsHost == true`) and authenticated HTTPS E2EE relays with a valid 43-char relay code.
+    /// When `reconcile` is `true`, performs safe per-category reconciliation:
+    /// - Prunes non-primary `.relay` routes when `backupRelayEnabled == false`, or replaces stale
+    ///   non-primary `.relay` routes when a replacement relay is reported.
+    /// - Replaces stale non-primary `.tailnet` routes ONLY when a newer `.tailnet` route is reported,
+    ///   never deleting a valid Tailscale route just because Mac's Tailscale was transiently `starting`.
     @discardableResult
-    public mutating func learn(_ reported: [ReportedDirectEndpoint]) -> Bool {
-        var changed = false
+    public mutating func learn(
+        _ reported: [ReportedDirectEndpoint],
+        reconcile: Bool = false,
+        backupRelayEnabled: Bool? = nil,
+        preserving primaryID: String? = nil
+    ) -> Bool {
+        let previous = routes
+        var validIDs = Set<String>()
+        var reportedKinds = Set<ConnectionRouteKind>()
         for item in reported {
-            let route = ConnectionRoute(baseURL: item.baseURL, dataURL: item.dataURL, network: item.network)
+            if item.network == "relay" {
+                guard item.baseURL.scheme?.lowercased() == "https",
+                      let code = item.relayCode,
+                      code.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
+                      Data(relayBase64URL: code)?.count == 32 else {
+                    continue
+                }
+            }
+            let route = ConnectionRoute(
+                baseURL: item.baseURL,
+                dataURL: item.dataURL,
+                network: item.network,
+                relayCode: item.relayCode
+            )
             guard route.keepsItsHost else { continue }
-            let previous = routes
+            validIDs.insert(route.id)
+            reportedKinds.insert(route.kind)
             insert(route, aheadOfSameKind: false)
-            if routes != previous { changed = true }
         }
-        return changed
+        if reconcile {
+            let removedIDs = Set(routes.compactMap { route -> String? in
+                guard route.id != primaryID, !validIDs.contains(route.id) else { return nil }
+                if route.kind == .relay {
+                    // Prune stale/disabled backup relay when server explicitly reports backup disabled
+                    // OR reports a newer relay replacement.
+                    if backupRelayEnabled == false || reportedKinds.contains(.relay) {
+                        return route.id
+                    }
+                    return nil
+                }
+                if route.kind == .tailnet {
+                    // Replace stale Tailscale IP only when server advertises a newer Tailscale IP;
+                    // never delete Tailscale while Mac is transiently starting/reconnecting.
+                    return reportedKinds.contains(.tailnet) ? route.id : nil
+                }
+                if reportedKinds.contains(route.kind) {
+                    return route.id
+                }
+                return nil
+            })
+            if !removedIDs.isEmpty {
+                routes.removeAll { removedIDs.contains($0.id) }
+                for id in removedIDs {
+                    silentRoutes.removeValue(forKey: id)
+                    cooldowns.removeValue(forKey: id)
+                }
+            }
+        }
+        return routes != previous
+    }
+
+    /// Promotes `newPrimary` while preserving silent-route backoffs and better-route cooldowns
+    /// for all other routes so switching away from a flaky route cannot cause route flapping.
+    public func promoting(_ newPrimary: ConnectionRoute) -> ConnectionRouteCatalog {
+        var copy = self
+        copy.insert(newPrimary, aheadOfSameKind: true)
+        copy.silentRoutes.removeValue(forKey: newPrimary.id)
+        copy.cooldowns.removeValue(forKey: newPrimary.id)
+        return copy
     }
 
     /// Clears silent-route backoff after a network path switch so previously unreachable
@@ -196,6 +263,22 @@ public struct ConnectionRouteCatalog: Sendable {
     /// Applies a 5-minute cooldown when a better route passed preflight but failed to connect.
     public mutating func markBetterRouteFailed(_ routeID: String, now: ContinuousClock.Instant = .now) {
         cooldowns[routeID] = now.advanced(by: Self.betterRouteCooldown)
+    }
+
+    /// Returns alternate routes eligible for active failover, respecting silent-route backoff
+    /// unless `includeSilent` is true (e.g. explicit user manual retry).
+    public func eligibleFailoverRoutes(
+        excluding activeRouteID: String,
+        includeSilent: Bool = false,
+        now: ContinuousClock.Instant = .now
+    ) -> [ConnectionRoute] {
+        routes.filter { route in
+            guard route.id != activeRouteID, route.keepsItsHost || route.network == "relay" else { return false }
+            if !includeSilent, let silent = silentRoutes[route.id], silent.backoffUntil > now {
+                return false
+            }
+            return true
+        }
     }
 
     /// Returns routes strictly higher priority than `activeRouteID` that are eligible for preflight now.

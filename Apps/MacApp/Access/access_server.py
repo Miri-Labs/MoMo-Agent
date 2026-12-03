@@ -69,17 +69,29 @@ class AccessService:
 
     def connection_metadata(self):
         endpoints = []
-        ep = self.provider.state.get('endpoint')
-        if self.provider.state.get('state') == 'connected' and ep:
+        ep = self.provider.state.get('endpoint') or self.provider.state.get('configured_endpoint')
+        if self.provider.state.get('state') != 'stopped' and ep:
             if isinstance(self.provider, EmbeddedTailscale) and is_tailnet_endpoint(ep):
                 endpoints.append({'base_url': ep, 'data_url': ep + '/context', 'network': 'tailscale'})
-            elif ep.startswith('https://') and not isinstance(self.provider, RelayTunnel):
+            elif self.provider.state.get('state') in ('connected', 'reconnecting') and ep.startswith('https://') and not isinstance(self.provider, RelayTunnel):
                 endpoints.append({'base_url': ep, 'data_url': ep + '/context'})
+        backup = self.tunnel.backup_relay
+        backup_enabled = bool(backup and self.tunnel.backup_relay_enabled)
+        if (backup_enabled
+                and backup.url
+                and backup.code
+                and backup.url != ep):
+            endpoints.append({
+                'base_url': backup.url,
+                'data_url': backup.url + '/context',
+                'network': 'relay',
+                'relay_code': backup.code,
+            })
         stall = self.last_stall
         if stall and time.time() - stall.get('recorded_at', 0) > 300:
             stall = None
             self.last_stall = None
-        meta = {'runtime_epoch': self.runtime_epoch}
+        meta = {'runtime_epoch': self.runtime_epoch, 'backup_relay_enabled': backup_enabled}
         if endpoints:
             meta['direct_endpoints'] = endpoints
         if stall:
@@ -118,7 +130,9 @@ class AccessService:
             h['Content-Type'] = 'application/json'
         stream_read = 300 if method == 'POST' else 45
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
-        timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=120 if long_speech_op else 60, sock_connect=10)
+        long_connector_op = context and path.startswith('/v1/connectors')
+        total_timeout = 300 if (context and path == '/v1/connectors/sync') else (120 if (long_speech_op or long_connector_op) else 60)
+        timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
         return await self.session.request(method, url, data=body, headers=h, allow_redirects=False, timeout=timeout)
 
     async def status(self):
@@ -130,7 +144,8 @@ class AccessService:
         if self.invitation and (self.invitation['expires'] <= time.time() or
                 self.invitation['endpoint'] != url and not self.invitation['endpoint'].startswith('http://127.0.0.1:')):
             self.store.invalidate_invitations(); self.invitation = None
-        return {'agent_online': online, 'tunnel': self.provider.state, 'devices': self.store.devices(),
+        return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
+                'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
                 'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status()}
 
@@ -215,6 +230,9 @@ class AccessService:
                 '/momo/v1/conversation/snapshot',
                 '/momo/v1/conversation/works',
                 '/momo/v1/conversation/messages',
+                '/momo/v1/briefing/reading',
+                '/momo/v1/briefing/editions',
+                '/momo/v1/briefing/edition',
                 '/context/v1/sources',
                 '/context/v1/source',
                 '/context/v1/memories',
@@ -320,6 +338,17 @@ class AccessService:
         elif path == '/tunnel/embedded':
             if not isinstance(self.provider, EmbeddedTailscale) or not self.tunnel.enabled: raise ValueError('Embedded access is not enabled')
             self.provider.report(body, self.tunnel.now())
+        elif path == '/tunnel/backup-relay':
+            if body.get('enabled') is False or not body.get('endpoint'):
+                await self.tunnel.configure_backup_relay(None)
+            else:
+                await self.tunnel.configure_backup_relay(body.get('endpoint'), body.get('registration_key', ''))
+        elif path == '/tunnel/wake':
+            if self.tunnel.enabled:
+                if isinstance(self.provider, RelayTunnel):
+                    await self.provider.wake()
+                if self.tunnel.backup_relay and self.tunnel.backup_relay_enabled:
+                    await self.tunnel.backup_relay.wake()
         elif path == '/pair/invite':
             url = self.provider.state['endpoint'] if self.provider.state['state'] == 'connected' else None
             if body.get('loopback') is True:
@@ -364,7 +393,7 @@ async def errors(request, handler):
 def control_application(service):
     local = web.Application(middlewares=[errors], client_max_size=49152)
     local.router.add_get('/status', service.control)
-    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
+    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/tunnel/backup-relay', '/tunnel/wake', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
         local.router.add_post(path, service.control)
     return local
 
@@ -376,6 +405,9 @@ def public_application(service):
               '/momo/v1/conversation/snapshot', '/momo/v1/conversation/subscribe',
               '/momo/v1/conversation/messages', '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
               '/momo/v1/conversation/works',
+              '/momo/v1/briefing/reading',
+              '/momo/v1/briefing/editions',
+              '/momo/v1/briefing/edition',
               '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream', '/context/v1/audio/clip',
@@ -407,7 +439,7 @@ def public_application(service):
     async def close_log(app):
         sink.close()
 
-    public = web.Application(middlewares=[record_arrival, errors], client_max_size=8_000_000)
+    public = web.Application(middlewares=[record_arrival, errors], client_max_size=8 * 1024 * 1024 + 65536)
     public.router.add_route('*', '/{tail:.*}', service.public)
     public.on_response_prepare.append(record_headers)
     public.on_cleanup.append(close_log)
@@ -440,7 +472,7 @@ async def serve(data):
                 if bg:
                     bg.cancel()
                     await asyncio.gather(bg, return_exceptions=True)
-            await service.provider.stop()
+            await service.tunnel.shutdown()
             await service.rtc.close()
             for runner in runners: await runner.cleanup()
             service.store.db.close(); lock.close()

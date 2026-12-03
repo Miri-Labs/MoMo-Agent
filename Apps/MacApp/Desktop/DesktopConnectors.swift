@@ -60,12 +60,16 @@ struct DesktopConnectorsView: View {
                 if awaitingFeishuOAuth, !feishuRedirectURI.isEmpty {
                     feishuCallbackRow
                 }
+            } header: {
+                Text("协作")
             }
 
-            Section {
-                ComposioMailSetup(model: model, status: status?.connectors.email) {
-                    await refreshStatus(hydrateFields: false)
-                }
+            EmailConnectorsSection(
+                model: model,
+                status: status?.connectors.email,
+                presentation: .settings
+            ) {
+                await refreshStatus(hydrateFields: false)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
@@ -376,10 +380,13 @@ struct DesktopOnboardingConnectors: View {
 
                 Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
 
-                ComposioMailSetup(model: model, status: status?.connectors.email) {
+                EmailConnectorsSection(
+                    model: model,
+                    status: status?.connectors.email,
+                    presentation: .onboarding
+                ) {
                     await refreshStatus()
                 }
-                .padding(.vertical, 10)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 6)
@@ -659,163 +666,1267 @@ struct MailConnectorIcon: View {
     }
 }
 
-/// Both entry points resume the same pending connection after the browser handoff.
-private struct ComposioMailSetup: View {
+// MARK: - Linger-Inspired Mail Connectors (Gmail & Outlook via Composio Managed Auth)
+
+private enum MailProvider: String, CaseIterable, Identifiable {
+    case gmail
+    case outlook
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .gmail: "Gmail"
+        case .outlook: "Outlook"
+        }
+    }
+
+    var shortSummary: String { "邮件" }
+
+    var capabilitySummary: String {
+        "只读同步最近 7 天收件箱邮件，帮助 MoMo 整理记忆与今日回顾。"
+    }
+
+    var other: MailProvider {
+        self == .gmail ? .outlook : .gmail
+    }
+}
+
+private struct EmailKeySetupRequest: Identifiable {
+    enum Mode {
+        case connect(MailProvider)
+        case replaceKey
+    }
+
+    let id = UUID()
+    let mode: Mode
+    let keyRejected: Bool
+
+    var targetProvider: MailProvider? {
+        if case .connect(let provider) = mode { return provider }
+        return nil
+    }
+}
+
+/// First-class Gmail & Outlook connector cards modeled after Linger's Connected Apps flow:
+/// - Direct 1-click OAuth when Composio API key is already saved.
+/// - Focused modal sheet with key link, visibility toggle, Read All + Write All permission reminder,
+///   live key validation, and in-place transition to the browser authorization button when no key is configured.
+/// - Instant loopback return + foreground app-activation refresh + gentle fallback poll.
+private struct EmailConnectorsSection: View {
+    enum Presentation {
+        case settings
+        case onboarding
+    }
+
     let model: DesktopModel
     let status: ConnectorsStatusResponse.EmailStatus?
+    let presentation: Presentation
     let refresh: () async -> Void
 
-    private enum Action { case start, check, sync, disconnect, updateKey }
-
-    @State private var expanded = false
-    @State private var provider = "gmail"
-    @State private var key = ""
-    @State private var replaceKey = false
-    @State private var busy = false
-    @State private var error: String?
-    @State private var polling = true
+    @State private var busyProvider: MailProvider?
+    @State private var syncing = false
     @State private var checking = false
+    @State private var rowError: (provider: MailProvider?, message: String)?
+    @State private var setupRequest: EmailKeySetupRequest?
+    @State private var managingProvider: MailProvider?
+    @State private var disconnectingProvider: MailProvider?
+    @State private var polling = true
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private static let syncTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt
+    }()
+
+    private var activeProvider: MailProvider? {
+        guard let status, status.connected else { return nil }
+        return MailProvider(rawValue: status.provider)
+    }
+
+    private var pendingProvider: MailProvider? {
+        guard let status, status.pending, !status.connected else { return nil }
+        return MailProvider(rawValue: status.provider)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                MailConnectorIcon(connected: status?.connected == true)
-                    .accessibilityHidden(true)
-                if let status, status.connected {
-                    Text(status.account_label).lineLimit(1)
-                } else if status?.pending == true {
-                    Text("等待邮箱授权")
-                } else {
-                    Text("邮件").font(.headline)
-                }
-                Spacer()
-                if let status, status.connected {
-                    Button("同步") { Task { await perform(.sync) } }
-                    Menu {
-                        Button("更换 Composio API key") { replaceKey.toggle() }
-                        Button("断开连接", role: .destructive) { Task { await perform(.disconnect) } }
-                    } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .accessibilityLabel("邮箱连接选项")
-                } else if status?.pending == true {
-                    Button("打开授权页") { Task { await perform(.start) } }
-                    Menu {
-                        Button("检查连接") { Task { await perform(.check) } }
-                        Button("更换 API key") { replaceKey.toggle() }
-                        Button("取消连接", role: .destructive) { Task { await perform(.disconnect) } }
-                    } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .accessibilityLabel("邮箱连接选项")
-                } else if status != nil {
-                    Button(expanded ? "收起" : "连接邮箱") { expanded.toggle() }
-                        .buttonStyle(DesktopSetupButton(filled: true, minimumHeight: 28, fontSize: 12))
-                }
-            }
-            if status?.needs_reconnect == true {
-                Text("旧邮箱连接需要重新授权。已同步的邮件仍可搜索。").font(.caption)
-            }
-            if expanded, status?.connected != true, status?.pending != true {
-                Picker("邮箱服务", selection: $provider) {
-                    Text("Gmail").tag("gmail")
-                    Text("Outlook").tag("outlook")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                if status?.has_api_key != true || replaceKey {
-                    HStack {
-                        SecureField("Composio API key", text: $key)
-                            .textFieldStyle(.roundedBorder)
-                        Link("获取密钥", destination: URL(string: "https://dashboard.composio.dev/~/project/settings/api-keys")!)
-                            .accessibilityLabel("获取 Composio 项目 API key")
+        Group {
+            if presentation == .settings {
+                Section {
+                    rowsContent
+                } header: {
+                    Text("邮件")
+                } footer: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("只读同步近 7 天收件箱邮件，用于记忆与每日回顾。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        if status?.has_api_key == true {
+                            Button("更换 Composio 密钥") {
+                                setupRequest = EmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        }
                     }
-                } else {
-                    Button("更换 Composio API key") { replaceKey = true }
-                        .buttonStyle(.link)
                 }
-                Text("Composio 保存授权凭据，代读近 7 天的收件箱邮件。")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("在浏览器中授权") { Task { await perform(.start) } }
-                    .disabled((replaceKey || status?.has_api_key != true) && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            if replaceKey, status?.connected == true || status?.pending == true {
-                SecureField("同一 Composio 项目的新 API key", text: $key)
-                    .textFieldStyle(.roundedBorder)
-                Button("保存 API key") { Task { await perform(.updateKey) } }
-                    .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            if status == nil {
-                Button("重新读取连接状态") { Task { await refresh() } }
-            }
-            if busy { ProgressView().controlSize(.small).accessibilityLabel("正在联系邮箱服务") }
-            if let message = error ?? status?.last_error {
-                Text(message).foregroundStyle(MoMoPalette.failure).font(.caption).textSelection(.enabled)
+            } else {
+                VStack(spacing: 0) {
+                    rowsContent
+                }
             }
         }
-        .multilineTextAlignment(.leading)
-        .disabled(busy || checking)
+        .sheet(item: $setupRequest) { request in
+            EmailConnectSetupSheet(
+                model: model,
+                request: request,
+                onKeySaved: {
+                    await refresh()
+                },
+                onProceedAuthorize: { provider in
+                    Task { await startOAuth(for: provider) }
+                }
+            )
+        }
+        .sheet(item: $managingProvider) { provider in
+            EmailAppManageSheet(
+                provider: provider,
+                status: status,
+                syncing: syncing,
+                checking: checking,
+                busy: busyProvider != nil,
+                onConnect: {
+                    managingProvider = nil
+                    handleConnectTap(for: provider)
+                },
+                onResumeAuthorize: {
+                    Task { await startOAuth(for: provider) }
+                },
+                onCheckConnection: {
+                    Task { await checkPending(automatic: false) }
+                },
+                onSync: {
+                    Task { await syncEmail() }
+                },
+                onReplaceKey: {
+                    managingProvider = nil
+                    setupRequest = EmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
+                },
+                onRequestDisconnect: {
+                    managingProvider = nil
+                    disconnectingProvider = provider
+                }
+            )
+        }
+        .confirmationDialog(
+            "断开账号连接？",
+            isPresented: Binding(
+                get: { disconnectingProvider != nil },
+                set: { if !$0 { disconnectingProvider = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if disconnectingProvider != nil {
+                Button("断开连接", role: .destructive) {
+                    disconnectingProvider = nil
+                    Task { await disconnectEmail() }
+                }
+                Button("取消", role: .cancel) {
+                    disconnectingProvider = nil
+                }
+            }
+        } message: {
+            let label = status?.account_label ?? ""
+            Text(
+                label.isEmpty
+                    ? "MoMo 将无法再访问这个邮箱，已同步的邮件内容会保留。"
+                    : "MoMo 将无法再访问 \(label)，已同步的邮件内容会保留。"
+            )
+        }
         .task(id: status?.pending) {
             guard status?.pending == true else { return }
             polling = true
-            for _ in 0..<60 {
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            for _ in 0..<72 {
+                do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
                 guard polling, !Task.isCancelled else { return }
-                if !busy { await perform(.check, automatic: true) }
+                if busyProvider == nil && !checking {
+                    await checkPending(automatic: true)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard status?.pending == true, busyProvider == nil, !checking else { return }
+            Task { await checkPending(automatic: true) }
+        }
+    }
+
+    @ViewBuilder
+    private var rowsContent: some View {
+        if status == nil {
+            HStack(spacing: 10) {
+                MailConnectorIcon(connected: false)
+                Text("正在读取邮箱连接状态…")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("重试") { Task { await refresh() } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.vertical, presentation == .onboarding ? 12 : 2)
+        } else {
+            ForEach(Array(MailProvider.allCases.enumerated()), id: \.element.id) { index, provider in
+                if presentation == .onboarding && index > 0 {
+                    Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
+                }
+                providerRow(for: provider)
+            }
+
+            if status?.needs_reconnect == true {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                    Text("旧邮箱连接需要重新授权，已同步的邮件仍可搜索。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, presentation == .onboarding ? 8 : 2)
+            }
+
+            if let message = rowError?.message ?? status?.last_error, !message.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoMoPalette.failure)
+                        .padding(.top, 1)
+                    Text(message)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoMoPalette.failure)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, presentation == .onboarding ? 6 : 2)
             }
         }
     }
 
-    @MainActor
-    private func perform(_ action: Action, automatic: Bool = false) async {
-        guard !busy else { return }
-        if checking { return }
-        if action == .check { checking = true }
-        if !automatic { busy = true }
-        defer {
-            if action == .check { checking = false }
-            if !automatic { busy = false }
-        }
-        error = nil
-        do {
-            switch action {
-            case .start:
-                let selected = status.flatMap { $0.pending ? $0.provider : nil } ?? provider
-                var payload = ["provider": selected]
-                if !key.isEmpty { payload["api_key"] = key }
-                let data = try await model.contextAPIRequest(path: "/v1/connectors/email/oauth/start", method: "POST", body: payload)
-                struct LinkResponse: Decodable { let authorize_url: URL }
-                let link = try JSONDecoder().decode(LinkResponse.self, from: data)
-                key = ""
-                replaceKey = false
-                polling = true
-                if !NSWorkspace.shared.open(link.authorize_url) { error = "无法打开浏览器，请重试打开授权页。" }
-            case .check:
-                let data = try await model.contextAPIRequest(path: "/v1/connectors/email/oauth/check", method: "POST", body: [:])
-                struct Connection: Decodable { let connected: Bool }
-                if try JSONDecoder().decode(Connection.self, from: data).connected { expanded = false }
-            case .sync:
-                let data = try await model.contextAPIRequest(path: "/v1/connectors/sync", method: "POST", body: ["connector": "email"])
-                struct SyncResult: Decodable {
-                    struct MailResult: Decodable { let error: String? }
-                    let results: [String: MailResult]
+    private func providerRow(for provider: MailProvider) -> some View {
+        let isConnected = activeProvider == provider
+        let isPending = pendingProvider == provider
+        let otherConnected = activeProvider != nil && activeProvider != provider
+        let isStartingThis = busyProvider == provider
+
+        return HStack(spacing: 12) {
+            Button {
+                if presentation == .settings {
+                    managingProvider = provider
+                } else if !isConnected && !otherConnected {
+                    handleConnectTap(for: provider)
                 }
-                error = try JSONDecoder().decode(SyncResult.self, from: data).results["email"]?.error
-            case .updateKey:
-                _ = try await model.contextAPIRequest(path: "/v1/connectors/email/key", method: "POST", body: ["api_key": key])
-                key = ""
-                replaceKey = false
-                polling = true
-            case .disconnect:
-                _ = try await model.contextAPIRequest(path: "/v1/connectors/disconnect", method: "POST", body: ["connector": "email"])
-                expanded = false
-                key = ""
-                replaceKey = false
+            } label: {
+                HStack(spacing: 12) {
+                    EmailProviderIcon(
+                        provider: provider,
+                        connected: isConnected,
+                        needsAttention: status?.needs_reconnect == true && !isConnected && !otherConnected,
+                        size: 28
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(provider.displayName)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(MoMoPalette.ink)
+
+                        subtitleView(
+                            provider: provider,
+                            isConnected: isConnected,
+                            isPending: isPending,
+                            otherConnected: otherConnected,
+                            isStartingThis: isStartingThis
+                        )
+                    }
+                    .multilineTextAlignment(.leading)
+
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(provider.displayName)
+
+            trailingActions(
+                for: provider,
+                isConnected: isConnected,
+                isPending: isPending,
+                otherConnected: otherConnected,
+                isStartingThis: isStartingThis
+            )
+        }
+        .padding(.vertical, presentation == .onboarding ? 12 : 3)
+    }
+
+    @ViewBuilder
+    private func subtitleView(
+        provider: MailProvider,
+        isConnected: Bool,
+        isPending: Bool,
+        otherConnected: Bool,
+        isStartingThis: Bool
+    ) -> some View {
+        if isConnected, let status {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(MoMoPalette.success)
+                    .frame(width: 6, height: 6)
+                Text(connectedMeta(status))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else if isPending || isStartingThis {
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                Text(isStartingThis ? "正在打开授权…" : "正在授权…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+        } else if otherConnected, let activeProvider {
+            Text("当前已连接 \(activeProvider.displayName)")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        } else {
+            Text(provider.shortSummary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingActions(
+        for provider: MailProvider,
+        isConnected: Bool,
+        isPending: Bool,
+        otherConnected: Bool,
+        isStartingThis: Bool
+    ) -> some View {
+        if isConnected {
+            if presentation == .onboarding {
+                Label("已连接", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.success)
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        Task { await syncEmail() }
+                    } label: {
+                        if syncing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("同步")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(syncing || busyProvider != nil)
+
+                    Menu {
+                        Button("管理") { managingProvider = provider }
+                        Button("更换 Composio 密钥") {
+                            setupRequest = EmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
+                        }
+                        Divider()
+                        Button("断开连接", role: .destructive) {
+                            disconnectingProvider = provider
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("\(provider.displayName) 操作")
+                }
+            }
+        } else if isPending {
+            HStack(spacing: 6) {
+                Button("继续授权") {
+                    Task { await startOAuth(for: provider) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(busyProvider != nil)
+
+                Menu {
+                    Button("重新检查") { Task { await checkPending(automatic: false) } }
+                    Button("更换 Composio 密钥") {
+                        setupRequest = EmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
+                    }
+                    Divider()
+                    Button("取消授权", role: .destructive) {
+                        Task { await disconnectEmail() }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("\(provider.displayName) 授权选项")
+            }
+        } else if !otherConnected {
+            Button {
+                handleConnectTap(for: provider)
+            } label: {
+                Text("连接")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(busyProvider != nil || isStartingThis)
+            .accessibilityLabel("连接 \(provider.displayName)")
+        } else if presentation == .settings {
+            Button("连接") {}
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(true)
+                .help("MoMo 当前支持同时连接一个邮箱，请先断开 \(activeProvider?.displayName ?? "当前邮箱")。")
+        }
+    }
+
+    private func connectedMeta(_ status: ConnectorsStatusResponse.EmailStatus) -> String {
+        var parts: [String] = []
+        if !status.account_label.isEmpty {
+            parts.append(status.account_label)
+        } else {
+            parts.append("已连接")
+        }
+        if status.item_count > 0 {
+            parts.append("\(status.item_count) 封")
+        }
+        if let synced = status.last_synced {
+            parts.append(Self.syncTimeFormatter.string(from: Date(timeIntervalSince1970: synced)))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func handleConnectTap(for provider: MailProvider) {
+        rowError = nil
+        if status?.has_api_key != true {
+            setupRequest = EmailKeySetupRequest(mode: .connect(provider), keyRejected: false)
+        } else {
+            Task { await startOAuth(for: provider) }
+        }
+    }
+
+    @MainActor
+    private func startOAuth(for provider: MailProvider) async {
+        guard busyProvider == nil else { return }
+        busyProvider = provider
+        rowError = nil
+        defer { busyProvider = nil }
+        do {
+            let data = try await model.contextAPIRequest(
+                path: "/v1/connectors/email/oauth/start",
+                method: "POST",
+                body: ["provider": provider.rawValue]
+            )
+            struct LinkResponse: Decodable { let authorize_url: URL }
+            let link = try JSONDecoder().decode(LinkResponse.self, from: data)
+            polling = true
+            if !NSWorkspace.shared.open(link.authorize_url) {
+                rowError = (provider, "无法打开浏览器，请点击「继续授权」重试。")
+            }
+        } catch let err as DesktopError where err.apiCode == "composio_key_rejected" {
+            setupRequest = EmailKeySetupRequest(mode: .connect(provider), keyRejected: true)
+            return
         } catch {
-            self.error = error.localizedDescription
+            rowError = (provider, error.localizedDescription)
             polling = false
         }
         await refresh()
+    }
+
+    @MainActor
+    private func checkPending(automatic: Bool) async {
+        guard !checking else { return }
+        checking = true
+        if !automatic { rowError = nil }
+        defer { checking = false }
+        do {
+            _ = try await model.contextAPIRequest(path: "/v1/connectors/email/oauth/check", method: "POST", body: [:])
+        } catch let err as DesktopError where err.apiCode == "composio_key_rejected" {
+            polling = false
+            if !automatic, let pendingProvider {
+                setupRequest = EmailKeySetupRequest(mode: .connect(pendingProvider), keyRejected: true)
+            }
+        } catch {
+            if !automatic {
+                rowError = (pendingProvider, error.localizedDescription)
+            }
+            polling = false
+        }
+        await refresh()
+    }
+
+    @MainActor
+    private func syncEmail() async {
+        guard !syncing else { return }
+        syncing = true
+        rowError = nil
+        defer { syncing = false }
+        do {
+            let data = try await model.contextAPIRequest(
+                path: "/v1/connectors/sync",
+                method: "POST",
+                body: ["connector": "email"]
+            )
+            struct SyncResult: Decodable {
+                struct MailResult: Decodable { let error: String? }
+                let results: [String: MailResult]
+            }
+            if let syncErr = try JSONDecoder().decode(SyncResult.self, from: data).results["email"]?.error,
+               !syncErr.isEmpty {
+                rowError = (activeProvider, syncErr)
+            }
+        } catch {
+            rowError = (activeProvider, error.localizedDescription)
+        }
+        await refresh()
+    }
+
+    @MainActor
+    private func disconnectEmail() async {
+        guard busyProvider == nil else { return }
+        busyProvider = activeProvider ?? pendingProvider ?? .gmail
+        rowError = nil
+        polling = false
+        defer { busyProvider = nil }
+        do {
+            _ = try await model.contextAPIRequest(
+                path: "/v1/connectors/disconnect",
+                method: "POST",
+                body: ["connector": "email", "clear_data": false]
+            )
+        } catch {
+            rowError = (nil, error.localizedDescription)
+        }
+        await refresh()
+    }
+}
+
+// MARK: - Linger-Style Two-Step In-Place Connect / Key Setup Sheet
+
+private struct EmailConnectSetupSheet: View {
+    private static let composioKeysURL = URL(string: "https://dashboard.composio.dev/~/project/settings/api-keys")!
+
+    let model: DesktopModel
+    let request: EmailKeySetupRequest
+    let onKeySaved: () async -> Void
+    let onProceedAuthorize: (MailProvider) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @State private var apiKey = ""
+    @State private var revealKey = false
+    @State private var saving = false
+    @State private var validationError: String?
+    @State private var keyVerifiedForConnect = false
+    @FocusState private var keyFieldFocused: Bool
+
+    private var trimmedKey: String {
+        apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var sheetTitle: String {
+        if let provider = request.targetProvider {
+            return "连接 \(provider.displayName)"
+        }
+        return "更新 Composio API 密钥"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if keyVerifiedForConnect, let provider = request.targetProvider {
+                readyToAuthorizeContent(provider: provider)
+            } else {
+                enterKeyContent
+            }
+        }
+        .frame(width: 430)
+        .background(MoMoPalette.paper)
+        .onAppear {
+            keyFieldFocused = true
+        }
+    }
+
+    private var enterKeyContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    if let provider = request.targetProvider {
+                        EmailProviderIcon(provider: provider, connected: false, size: 28)
+                    } else {
+                        MailConnectorIcon(connected: false)
+                    }
+
+                    Text(sheetTitle)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(saving)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("关闭")
+                }
+
+                if request.keyRejected {
+                    Text("Composio 不再接受已保存的 API 密钥。请保存新的密钥，才能继续连接应用。")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            // Body
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Composio API 密钥")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+
+                    Spacer(minLength: 8)
+
+                    Link(destination: Self.composioKeysURL) {
+                        HStack(spacing: 3) {
+                            Text("获取密钥")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                    }
+                    .accessibilityLabel("前往 Composio 获取项目 API 密钥")
+                }
+
+                HStack(spacing: 6) {
+                    Group {
+                        if revealKey {
+                            TextField("粘贴 API 密钥", text: $apiKey)
+                        } else {
+                            SecureField("粘贴 API 密钥", text: $apiKey)
+                        }
+                    }
+                    .textFieldStyle(.plain)
+                    .font(apiKey.isEmpty ? .system(size: 13) : .system(size: 12.5, design: .monospaced))
+                    .focused($keyFieldFocused)
+                    .onSubmit {
+                        if !trimmedKey.isEmpty && !saving {
+                            Task { await submitKey() }
+                        }
+                    }
+                    .onChange(of: apiKey) { _, _ in
+                        if validationError != nil { validationError = nil }
+                    }
+
+                    Button {
+                        revealKey.toggle()
+                    } label: {
+                        Image(systemName: revealKey ? "eye.slash" : "eye")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(revealKey ? "隐藏 API 密钥" : "显示 API 密钥")
+                    .accessibilityLabel(revealKey ? "隐藏 API 密钥" : "显示 API 密钥")
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(MoMoPalette.pane, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            validationError != nil
+                                ? MoMoPalette.failure.opacity(0.75)
+                                : (keyFieldFocused ? MoMoPalette.borderFocus : MoMoPalette.borderDefault),
+                            lineWidth: keyFieldFocused ? 1 : 0.75
+                        )
+                }
+
+                // Linger's critical permission hint so users don't accidentally mint a read-only key.
+                HStack(spacing: 4) {
+                    Text("创建密钥时请选择")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    permissionBadge("Read All")
+                    Text("和")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    permissionBadge("Write All")
+                    Text("。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+
+                if let validationError {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .padding(.top, 1)
+                        Text(validationError)
+                            .font(.system(size: 12))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(MoMoPalette.failure)
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 18)
+
+            Rectangle()
+                .fill(MoMoPalette.borderSubtle)
+                .frame(height: 0.5)
+
+            // Footer
+            HStack(spacing: 8) {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(saving)
+
+                Button {
+                    Task { await submitKey() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if saving {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(MoMoPalette.canvas)
+                        }
+                        Text(saving ? "正在检查密钥…" : "保存密钥")
+                    }
+                }
+                .buttonStyle(DesktopSetupButton(filled: true, minimumHeight: 30, fontSize: 12.5))
+                .disabled(trimmedKey.isEmpty || saving)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private func readyToAuthorizeContent(provider: MailProvider) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                EmailProviderIcon(provider: provider, connected: false, size: 32)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 7) {
+                        Text("连接 \(provider.displayName)")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.ink)
+
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10.5))
+                            Text("密钥已验证")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(MoMoPalette.success)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(MoMoPalette.successBackground, in: Capsule())
+                    }
+
+                    Text("即将打开浏览器完成只读授权，完成后会自动返回 MoMo Agent。")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 18)
+
+            Rectangle()
+                .fill(MoMoPalette.borderSubtle)
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+
+                Button("连接 \(provider.displayName)") {
+                    dismiss()
+                    onProceedAuthorize(provider)
+                }
+                .buttonStyle(DesktopSetupButton(filled: true, minimumHeight: 30, fontSize: 12.5))
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private func permissionBadge(_ title: String) -> some View {
+        Text(verbatim: title)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(MoMoPalette.ink)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(MoMoPalette.ink.opacity(0.07), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+    }
+
+    @MainActor
+    private func submitKey() async {
+        guard !trimmedKey.isEmpty, !saving else { return }
+        saving = true
+        validationError = nil
+        defer { saving = false }
+        do {
+            _ = try await model.contextAPIRequest(
+                path: "/v1/connectors/email/key",
+                method: "POST",
+                body: ["api_key": trimmedKey]
+            )
+            apiKey = ""
+            revealKey = false
+            await onKeySaved()
+            if request.targetProvider != nil {
+                withAnimation(reducedMotion ? nil : .easeInOut(duration: 0.18)) {
+                    keyVerifiedForConnect = true
+                }
+            } else {
+                dismiss()
+            }
+        } catch {
+            validationError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Linger-Style Account Manage Sheet
+
+private struct EmailAppManageSheet: View {
+    let provider: MailProvider
+    let status: ConnectorsStatusResponse.EmailStatus?
+    let syncing: Bool
+    let checking: Bool
+    let busy: Bool
+    let onConnect: () -> Void
+    let onResumeAuthorize: () -> Void
+    let onCheckConnection: () -> Void
+    let onSync: () -> Void
+    let onReplaceKey: () -> Void
+    let onRequestDisconnect: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private static let syncFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt
+    }()
+
+    private var isConnectedHere: Bool {
+        status?.connected == true && status?.provider == provider.rawValue
+    }
+
+    private var isPendingHere: Bool {
+        status?.pending == true && status?.connected != true && status?.provider == provider.rawValue
+    }
+
+    private var otherConnectedProvider: MailProvider? {
+        guard status?.connected == true, let raw = status?.provider, raw != provider.rawValue else { return nil }
+        return MailProvider(rawValue: raw)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            HStack(spacing: 10) {
+                EmailProviderIcon(provider: provider, connected: isConnectedHere, size: 28)
+                Text(provider.displayName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            VStack(alignment: .leading, spacing: 14) {
+                Text(provider.capabilitySummary)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isConnectedHere, let status {
+                    connectedCard(status)
+                } else if isPendingHere {
+                    pendingCard
+                } else if let other = otherConnectedProvider {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        Text("当前已连接 \(other.displayName)（\(status?.account_label ?? "")）。如需切换到 \(provider.displayName)，请先断开当前邮箱连接。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(MoMoPalette.pane, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.75)
+                    }
+                } else {
+                    Button {
+                        onConnect()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("连接 \(provider.displayName)")
+                        }
+                    }
+                    .buttonStyle(DesktopSetupButton(filled: true, minimumHeight: 32, fontSize: 13))
+                    .disabled(busy)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 18)
+
+            Rectangle()
+                .fill(MoMoPalette.borderSubtle)
+                .frame(height: 0.5)
+
+            // Quiet Composio API key management row
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Composio API 密钥")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                    Text(status?.has_api_key == true ? "已配置项目密钥" : "首次连接邮箱时配置")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(status?.has_api_key == true ? "更换密钥" : "配置密钥") {
+                    onReplaceKey()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 440)
+        .background(MoMoPalette.paper)
+    }
+
+    private func connectedCard(_ status: ConnectorsStatusResponse.EmailStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(status.account_label.isEmpty ? provider.displayName : status.account_label)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+
+                    HStack(spacing: 7) {
+                        Text("正常")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(MoMoPalette.success)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 1.5)
+                            .background(MoMoPalette.successBackground, in: Capsule())
+
+                        let syncDetail: String = {
+                            var parts = ["\(status.item_count) 封邮件"]
+                            if let synced = status.last_synced {
+                                parts.append("同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))")
+                            }
+                            return parts.joined(separator: " · ")
+                        }()
+                        Text(syncDetail)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 4) {
+                    Button(action: onSync) {
+                        Group {
+                            if syncing {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(syncing || busy)
+                    .help("立即同步")
+                    .accessibilityLabel("立即同步")
+
+                    Button(action: onRequestDisconnect) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                    .help("断开连接")
+                    .accessibilityLabel("断开连接")
+                }
+            }
+
+            if let err = status.last_error, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MoMoPalette.failure)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .background(MoMoPalette.pane, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.75)
+        }
+    }
+
+    private var pendingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("授权进行中")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                    Text("请在浏览器中批准只读权限，完成后会自动回跳并生效。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("打开授权页", action: onResumeAuthorize)
+                    .buttonStyle(DesktopSetupButton(filled: true, minimumHeight: 28, fontSize: 12))
+                    .disabled(busy)
+                Button(checking ? "检查中…" : "重新检查", action: onCheckConnection)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(checking || busy)
+                Spacer()
+                Button("取消授权", role: .destructive, action: onRequestDisconnect)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.failure)
+                    .disabled(busy)
+            }
+        }
+        .padding(12)
+        .background(MoMoPalette.pane, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.75)
+        }
+    }
+}
+
+// MARK: - Crisp Vector Brand Icons for Gmail & Outlook
+
+private struct EmailProviderIcon: View {
+    let provider: MailProvider
+    let connected: Bool
+    var needsAttention: Bool = false
+    var size: CGFloat = 28
+
+    var body: some View {
+        let radius = size * 0.24
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(provider == .gmail ? Color.white : Color(red: 0.05, green: 0.44, blue: 0.85))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(
+                                provider == .gmail ? Color.black.opacity(0.09) : Color.white.opacity(0.18),
+                                lineWidth: 0.5
+                            )
+                    }
+                    .shadow(color: .black.opacity(0.08), radius: 1.5, y: 0.5)
+
+                if provider == .gmail {
+                    gmailGlyph
+                        .frame(width: size * 0.68, height: size * 0.52)
+                } else {
+                    outlookGlyph
+                        .frame(width: size * 0.66, height: size * 0.60)
+                }
+            }
+            .frame(width: size, height: size)
+
+            if connected || needsAttention {
+                Circle()
+                    .fill(connected ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                    .offset(x: 2, y: 2)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private var gmailGlyph: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let strokeW = max(2.2, w * 0.16)
+
+            // Left blue vertical leg
+            let leftBar = Path(roundedRect: CGRect(x: 0, y: h * 0.14, width: strokeW, height: h * 0.86), cornerRadius: strokeW * 0.35)
+            context.fill(leftBar, with: .color(Color(red: 0.26, green: 0.52, blue: 0.96)))
+
+            // Right green vertical leg
+            let rightBar = Path(roundedRect: CGRect(x: w - strokeW, y: h * 0.14, width: strokeW, height: h * 0.86), cornerRadius: strokeW * 0.35)
+            context.fill(rightBar, with: .color(Color(red: 0.20, green: 0.66, blue: 0.33)))
+
+            // Red central V fold
+            var vFold = Path()
+            vFold.move(to: CGPoint(x: strokeW * 0.45, y: strokeW * 0.45))
+            vFold.addLine(to: CGPoint(x: w * 0.50, y: h * 0.56))
+            vFold.addLine(to: CGPoint(x: w - strokeW * 0.45, y: strokeW * 0.45))
+            context.stroke(
+                vFold,
+                with: .color(Color(red: 0.92, green: 0.26, blue: 0.21)),
+                style: StrokeStyle(lineWidth: strokeW, lineCap: .round, lineJoin: .round)
+            )
+
+            // Yellow top-right shoulder accent
+            var yellowCorner = Path()
+            yellowCorner.move(to: CGPoint(x: w - strokeW * 0.45, y: strokeW * 0.45))
+            yellowCorner.addLine(to: CGPoint(x: w - strokeW * 0.45, y: h * 0.34))
+            context.stroke(
+                yellowCorner,
+                with: .color(Color(red: 0.98, green: 0.74, blue: 0.02)),
+                style: StrokeStyle(lineWidth: strokeW, lineCap: .round)
+            )
+
+            // Deep red top-left shoulder accent
+            var darkRedCorner = Path()
+            darkRedCorner.move(to: CGPoint(x: strokeW * 0.45, y: strokeW * 0.45))
+            darkRedCorner.addLine(to: CGPoint(x: strokeW * 0.45, y: h * 0.34))
+            context.stroke(
+                darkRedCorner,
+                with: .color(Color(red: 0.77, green: 0.13, blue: 0.12)),
+                style: StrokeStyle(lineWidth: strokeW, lineCap: .round)
+            )
+        }
+    }
+
+    private var outlookGlyph: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+
+            // Back envelope card (bright sky blue)
+            let envRect = CGRect(x: w * 0.24, y: h * 0.16, width: w * 0.76, height: h * 0.70)
+            let envPath = Path(roundedRect: envRect, cornerRadius: max(1.8, w * 0.10))
+            context.fill(envPath, with: .color(Color(red: 0.56, green: 0.85, blue: 1.00)))
+
+            var flap = Path()
+            flap.move(to: CGPoint(x: envRect.minX + 1, y: envRect.minY + 1))
+            flap.addLine(to: CGPoint(x: envRect.midX, y: envRect.midY + h * 0.06))
+            flap.addLine(to: CGPoint(x: envRect.maxX - 1, y: envRect.minY + 1))
+            context.stroke(
+                flap,
+                with: .color(Color(red: 0.06, green: 0.45, blue: 0.86)),
+                style: StrokeStyle(lineWidth: max(1.2, w * 0.08), lineCap: .round, lineJoin: .round)
+            )
+
+            // Front deep-blue Outlook tile with crisp white O
+            let badgeRect = CGRect(x: 0, y: h * 0.22, width: w * 0.54, height: h * 0.58)
+            let badgePath = Path(roundedRect: badgeRect, cornerRadius: max(1.8, w * 0.10))
+            context.fill(badgePath, with: .color(Color(red: 0.01, green: 0.34, blue: 0.70)))
+
+            let oRect = badgeRect.insetBy(dx: badgeRect.width * 0.24, dy: badgeRect.height * 0.22)
+            context.stroke(
+                Path(ellipseIn: oRect),
+                with: .color(.white),
+                style: StrokeStyle(lineWidth: max(1.5, w * 0.10))
+            )
+        }
     }
 }

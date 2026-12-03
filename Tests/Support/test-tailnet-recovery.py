@@ -13,6 +13,14 @@ SDK = r'''
 import Foundation
 import Network
 public let kDefaultControlURL = "https://fixture.invalid"
+public enum TailscaleError: Error {
+    case badInterfaceHandle, listenerClosed, invalidTimeout, connectionClosed
+    case readFailed, shortWrite, invalidProxyAddress, invalidControlURL
+    case cannotFetchIps(String? = nil)
+    case posixError(POSIXError, String? = nil)
+    case unknownPosixError(Int32, String? = nil)
+    case internalError(String? = nil)
+}
 public struct Configuration: Sendable {
     public init(hostName: String, path: String, authKey: String?, controlURL: String, ephemeral: Bool) {}
 }
@@ -27,6 +35,8 @@ public enum Probe {
     nonisolated(unsafe) private static var bridgeVersion = 1
     nonisolated(unsafe) private static var bridgeOverride: String?
     nonisolated(unsafe) private static var wakeHistory: [Bool] = []
+    nonisolated(unsafe) private static var wakeDelay: Duration?
+    nonisolated(unsafe) private static var failStatusJSON = false
     nonisolated(unsafe) private static var loginState = "Running"
     nonisolated(unsafe) private static var loginDelay: Duration?
     nonisolated(unsafe) private static var loginStarted: ContinuousClock.Instant?
@@ -34,6 +44,35 @@ public enum Probe {
     nonisolated(unsafe) private static var upCalls = 0
     nonisolated(unsafe) private static var resumeRunningOnUp = false
     nonisolated(unsafe) private static var mappedPeers: [String] = []
+    nonisolated(unsafe) private static var directStreamOpens: [(peer: String, path: String, lane: String, resetLane: Bool)] = []
+    nonisolated(unsafe) private static var directFailNext = 0
+    nonisolated(unsafe) private static var directFailError: Error = URLError(.timedOut)
+    nonisolated(unsafe) private static var laneResets: [String] = []
+    public static func resetDirectStats(failNext: Int = 0, error: Error = URLError(.timedOut)) {
+        lock.withLock {
+            directStreamOpens.removeAll()
+            directFailNext = failNext
+            directFailError = error
+            laneResets.removeAll()
+        }
+    }
+    public static var directOpens: [(peer: String, path: String, lane: String, resetLane: Bool)] {
+        lock.withLock { directStreamOpens }
+    }
+    public static var recordedLaneResets: [String] { lock.withLock { laneResets } }
+    static func recordDirectOpen(peer: String, path: String, lane: String, resetLane: Bool) -> Error? {
+        lock.withLock {
+            directStreamOpens.append((peer, path, lane, resetLane))
+            if directFailNext > 0 {
+                directFailNext -= 1
+                return directFailError
+            }
+            return nil
+        }
+    }
+    static func recordLaneReset(_ lane: String) {
+        lock.withLock { laneResets.append(lane) }
+    }
     public static func setBridgeOverride(_ address: String?) {
         lock.withLock { bridgeOverride = address }
     }
@@ -45,6 +84,10 @@ public enum Probe {
     }
     public static var wakes: [Bool] { lock.withLock { wakeHistory } }
     public static func resetWakes() { lock.withLock { wakeHistory.removeAll() } }
+    public static func setWakeDelay(_ delay: Duration?) { lock.withLock { wakeDelay = delay } }
+    public static var currentWakeDelay: Duration? { lock.withLock { wakeDelay } }
+    public static func setFailStatusJSON(_ value: Bool) { lock.withLock { failStatusJSON = value } }
+    public static var shouldFailStatusJSON: Bool { lock.withLock { failStatusJSON } }
     static func recordWake(_ breakDERP: Bool) { lock.withLock { wakeHistory.append(breakDERP) } }
     public static func configureLogin(state: String = "NeedsLogin", delay: Duration? = nil) {
         lock.withLock { loginState = state; loginDelay = delay; loginStarted = nil; loginRequests = 0 }
@@ -108,7 +151,12 @@ public actor TailscaleNode {
         try await Task.sleep(for: .milliseconds(30)); Probe.closed()
     }
     public func logout() async throws {}
-    public func statusJSON() throws -> Data { Probe.status }
+    public func statusJSON() throws -> Data {
+        if Probe.shouldFailStatusJSON {
+            throw TailscaleError.internalError("transient status read")
+        }
+        return Probe.status
+    }
     public func ensureClientProxy(forceRebind: Bool = false) async throws -> ClientProxyConfig {
         try await Task.sleep(for: .milliseconds(10))
         if closed || Probe.shouldFailEnsureProxy {
@@ -118,6 +166,9 @@ public actor TailscaleNode {
         return ClientProxyConfig(address: Probe.proxyAddress, token: "0123456789abcdef0123456789abcdef")
     }
     public func wake(breakDERP: Bool = false) async {
+        if let delay = Probe.currentWakeDelay {
+            try? await Task.sleep(for: delay)
+        }
         Probe.recordWake(breakDERP)
     }
     public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
@@ -131,6 +182,59 @@ public actor TailscaleNode {
     }
     public func startLoginInteractiveInMemory() async throws {
         Probe.requestLogin()
+    }
+    public struct DirectHTTPMetadata: Decodable, Sendable {
+        public let status: Int
+        public let contentType: String?
+        public let retryAfter: String?
+        public let proto: String?
+        public init(status: Int, contentType: String?, retryAfter: String?, proto: String? = nil) {
+            self.status = status
+            self.contentType = contentType
+            self.retryAfter = retryAfter
+            self.proto = proto
+        }
+    }
+    public final class DirectHTTPStream: @unchecked Sendable {
+        public let metadata: DirectHTTPMetadata
+        private let lock = NSLock()
+        private var chunks: [Data]
+        private var closed = false
+        public init(metadata: DirectHTTPMetadata, chunks: [Data]) {
+            self.metadata = metadata
+            self.chunks = chunks
+        }
+        public func close() {
+            lock.withLock { closed = true; chunks.removeAll() }
+        }
+        public func readChunk(maxBytes: Int = 65536) async throws -> Data? {
+            lock.withLock {
+                if closed || chunks.isEmpty { return nil }
+                return chunks.removeFirst()
+            }
+        }
+    }
+    public func openDirectStream(
+        peer: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data?,
+        lane: String,
+        resetLane: Bool = false,
+        timeoutMs: Int32 = 95_000,
+        bodyIdleTimeoutMs: Int32 = 0
+    ) async throws -> DirectHTTPStream {
+        if let err = Probe.recordDirectOpen(peer: peer, path: path, lane: lane, resetLane: resetLane) {
+            throw err
+        }
+        return DirectHTTPStream(
+            metadata: DirectHTTPMetadata(status: 200, contentType: "application/json", retryAfter: nil, proto: "HTTP/2.0"),
+            chunks: [Data("{\"ok\":true,\"direct\":true}".utf8)]
+        )
+    }
+    public func resetLane(_ lane: String? = nil) async {
+        Probe.recordLaneReset(lane ?? "*")
     }
 }
 public struct LocalAPIClient {
@@ -389,7 +493,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(network.node === currentNode)
         try await network.updateProxy(TailnetProxySettings())
         try await network.start()
-        precondition(network.proxySettings.mode == .system)
+        precondition(network.proxySettings.mode == .auto)
         await network.close()
         try Data("broken".utf8).write(to: directory.appendingPathComponent("connection-proxy.json"))
         let corrupt = EmbeddedTailnet(directory: directory, device: "fixture")
@@ -734,11 +838,48 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(interactiveAfterTwoTimeouts !== interactiveBeforeSingleTimeout,
                      "Two consecutive interactive timeouts must rotate the interactive session")
 
-        TransientPeerProtocol.reset(failures: 2, code: .cannotConnectToHost)
+        TransientPeerProtocol.reset(failures: 1, code: .cannotConnectToHost)
         let twoRetryStream = try await transport.open(memReq)!
         for try await _ in twoRetryStream.chunks {}
-        precondition(twoRetryStream.status == 200 && TransientPeerProtocol.attempts == 3,
-                     "Cold tunnel wakeup must survive 2 transient pre-response failures via bounded retry")
+        precondition(twoRetryStream.status == 200 && TransientPeerProtocol.attempts == 2,
+                     "Cold tunnel wakeup must survive transient pre-response failure via single-retry-owner policy")
+
+        // Regression 10: Fresh probes use dedicated unpooled `probe` lane, failed lanes emit one-shot
+        // `X-MoMo-Reset-Lane: 1`, repeated probe timeouts escalate to `breakDERP`, and Mac system wake breaks DERP.
+        let freshProbeURLReq = URLRequest(url: endpoint.appendingPathComponent("v1/capabilities"))
+        let (freshSession, freshBridged) = try await zombieNet.makeFreshProbeRequest(freshProbeURLReq)
+        freshSession.invalidateAndCancel()
+        precondition(freshBridged.value(forHTTPHeaderField: "X-MoMo-Lane") == "probe",
+                     "Fresh probe must route on unpooled `probe` lane, never shared `interactive` pool")
+
+        let ctxSession = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .context)
+        zombieNet.failedRequest(URLError(.networkConnectionLost), session: ctxSession)
+        let renewedCtx = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .context)
+        let resetBridged = try zombieNet.bridgeRequest(for: memReq, using: renewedCtx)
+        precondition(resetBridged.value(forHTTPHeaderField: "X-MoMo-Reset-Lane") == "1",
+                     "First request after lane failure must emit X-MoMo-Reset-Lane: 1")
+        let subsequentBridged = try zombieNet.bridgeRequest(for: memReq, using: renewedCtx)
+        precondition(subsequentBridged.value(forHTTPHeaderField: "X-MoMo-Reset-Lane") == nil,
+                     "X-MoMo-Reset-Lane must be one-shot per reset")
+
+        Probe.resetWakes()
+        zombieNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.wakes == [false], "First probe timeout wakes with rebind+restun")
+        zombieNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.wakes == [false, true], "Second consecutive probe timeout must escalate to breakDERP")
+        let recoveredInteractive = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
+        zombieNet.recordSessionSuccess(recoveredInteractive)
+        Probe.resetWakes()
+        zombieNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        await zombieNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.wakes == [false], "Successful session response must reset probe failure escalation")
+
+        Probe.resetWakes()
+        zombieNet.prepareForSystemWake()
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(Probe.wakes == [true], "Host system wake must immediately break stale DERP connections")
 
         await zombieNet.restartForRecovery()
         _ = try await zombieNet.connectedSession(peer: "100.118.16.18")
@@ -768,7 +909,104 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setFailEnsureProxy(false)
 
         await zombieNet.close()
-        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, h2c bridge headers and pre-header retry")
+        try await testDirectInMemoryFFI()
+        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, direct FFI stream & lane reset")
+    }
+
+    @MainActor static func testDirectInMemoryFFI() async throws {
+        // Regression: Direct in-memory FFI transport bypasses loopback 127.0.0.1 completely,
+        // never triggers loopback proxy rebuilds, supports unpooled freshProbe ("probe" lane),
+        // and invokes per-lane Go resetLane on transient failure.
+        let directDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directDir) }
+        Probe.useHealthyProxy(false) // Even with unavailable loopback proxy, direct FFI MUST succeed!
+        Probe.configureState("Running", peers: ["100.118.16.18"])
+        Probe.resetDirectStats(failNext: 1, error: URLError(.networkConnectionLost))
+        let directNet = EmbeddedTailnet(directory: directDir, device: "fixture")
+        precondition(directNet.usesDirectInMemoryStream, "Production mode (no URLProtocol) must use direct in-memory FFI")
+        let directTransport = EmbeddedTailnetTransport(
+            network: directNet,
+            endpoint: URL(string: "http://100.118.16.18:8767")!
+        )
+        var directReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/v1/capabilities")!)
+        directReq.httpMethod = "GET"
+        guard let directStream = try await directTransport.open(directReq) else {
+            preconditionFailure("Expected EmbeddedTailnetTransport to handle tailnet host over direct FFI")
+        }
+        precondition(directStream.status == 200)
+        var directBody = Data()
+        for try await chunk in directStream.chunks { directBody.append(chunk) }
+        precondition(String(decoding: directBody, as: UTF8.self).contains("\"direct\":true"))
+        let opens = Probe.directOpens
+        precondition(opens.count == 2 && opens[0].lane == "interactive" && !opens[0].resetLane && opens[1].resetLane,
+                     "Expected first attempt on interactive lane and automatic retry with resetLane=true; got \(opens)")
+        precondition(Probe.recordedLaneResets.isEmpty,
+                     "failedDirectRequest must rely on one-shot resetLane instead of launching a racing async resetLane")
+        // Verify transient TailscaleError maps to transient TailnetError.unavailable (CONN-03).
+        Probe.resetDirectStats(failNext: 3, error: TailscaleError.badInterfaceHandle)
+        do {
+            _ = try await directTransport.open(directReq)
+            preconditionFailure("Expected TailscaleError.badInterfaceHandle to fail")
+        } catch let error as TailnetError {
+            precondition(error == .unavailable && AgentTransportFailure.isTransient(error),
+                         "Transient TailscaleError must map to transient TailnetError.unavailable")
+        }
+        Probe.resetDirectStats(failNext: 0)
+        // Verify statusJSON failure inside checkProxyIfNeeded does NOT mark localProxyDead and bypass cooldown (P1-4).
+        await directNet.restartForRecovery()
+        try await directNet.start()
+        let nodesBeforeStatusFail = Probe.counts.0
+        Probe.setFailStatusJSON(true)
+        await directNet.ensureForegroundReady(peer: "100.118.16.18")
+        precondition(Probe.counts.0 == nodesBeforeStatusFail,
+                     "statusJSON failure must NOT bypass recovery cooldown via localProxyDead")
+        Probe.setFailStatusJSON(false)
+        // Verify checkProxyIfNeeded drains escalated breakDERP wake arriving while a soft wake is in flight (CONN-06).
+        Probe.resetWakes()
+        Probe.setWakeDelay(.milliseconds(60))
+        let softWake = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        try await Task.sleep(for: .milliseconds(15))
+        directNet.prepareForSystemWake()
+        await softWake.value
+        try await Task.sleep(for: .milliseconds(120))
+        Probe.setWakeDelay(nil)
+        precondition(Probe.wakes.contains(true),
+                     "Escalated breakDERP wake arriving during an in-flight soft wake must not be dropped; got \(Probe.wakes)")
+        // Verify freshProbe routes to unpooled "probe" lane.
+        let freshStream = try await directNet.openDirectByteStream(directReq, lane: .interactive, freshProbe: true, timeoutMs: 3_000)
+        precondition(freshStream.status == 200)
+        freshStream.cancel()
+        precondition(Probe.directOpens.last?.lane == "probe", "freshProbe must use unpooled 'probe' lane")
+        // Verify probing the node's own Tailscale IP (100.64.0.1, NOT in mappedPeers) skips peerMap cleanly!
+        var selfReq = URLRequest(url: URL(string: "http://100.64.0.1:8767/pair/identity")!)
+        selfReq.httpMethod = "GET"
+        let selfStream = try await directNet.openDirectByteStream(selfReq, lane: .interactive, freshProbe: true, timeoutMs: 2_000)
+        precondition(selfStream.status == 200)
+        selfStream.cancel()
+        // Verify recordProbeFailure queues one-shot resetLane (zero racing async reset), and
+        // async rotatePoolsForSilentSocket awaits resetLane("*") before returning (REM-P1-2).
+        Probe.resetDirectStats(failNext: 0)
+        directNet.recordProbeFailure(URLError(.timedOut), lane: .interactive)
+        precondition(Probe.recordedLaneResets.isEmpty, "recordProbeFailure must not fire an unawaited racing resetLane")
+        let afterProbeFailStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        afterProbeFailStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == true, "Next dial after recordProbeFailure must carry resetLane=true")
+        await directNet.rotatePoolsForSilentSocket(peer: "100.118.16.18")
+        precondition(Probe.recordedLaneResets.contains("*"), "rotatePoolsForSilentSocket must await node.resetLane(nil) before returning")
+        // Verify REM-P1-3: cancelled caller waiting on checkProxyIfNeeded returns promptly without blocking on slow wake().
+        Probe.setWakeDelay(.milliseconds(400))
+        directNet.prepareForSystemWake()
+        try await Task.sleep(for: .milliseconds(20))
+        let cancelStart = ContinuousClock.now
+        let cancelledCaller = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledCaller.cancel()
+        await cancelledCaller.value
+        let cancelElapsed = cancelStart.duration(to: .now)
+        precondition(cancelElapsed < .milliseconds(200), "Cancelled caller must return promptly from checkProxyIfNeeded; took \(cancelElapsed)")
+        Probe.setWakeDelay(nil)
+        await directNet.close()
+        Probe.useHealthyProxy(true)
     }
 }
 
