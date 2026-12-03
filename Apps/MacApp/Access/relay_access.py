@@ -107,6 +107,11 @@ class RelayTunnel:
                                 self.CONTROL_SEND_TIMEOUT_SECONDS,
                             )
                             message = await asyncio.wait_for(socket.receive(), 15)
+                            if message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                                if socket.close_code in (4000, 4002, 4003, 4401):
+                                    self.state.update(state='needs_setup', endpoint=None, error='中继拒绝连接，请检查地址与注册密钥。', connected_since=None, active_rooms=0)
+                                    return
+                                raise ClientError(f'Transient relay close during registration ({socket.close_code})')
                             registration = message.json() if message.type == WSMsgType.TEXT else None
                             if not isinstance(registration, dict) or registration.get('t') != 'registered':
                                 self.state.update(state='needs_setup', endpoint=None, error='中继拒绝连接，请检查地址与注册密钥。', connected_since=None, active_rooms=0)
@@ -146,9 +151,11 @@ class RelayTunnel:
 
     async def serve(self, socket, session):
         rooms = {}
+        socket_lock = asyncio.Lock()
 
         async def send_control(frame):
-            await asyncio.wait_for(socket.send_json(frame), self.CONTROL_SEND_TIMEOUT_SECONDS)
+            async with socket_lock:
+                await asyncio.wait_for(socket.send_json(frame), self.CONTROL_SEND_TIMEOUT_SECONDS)
 
         async def close_room(room_id):
             room = rooms.pop(room_id, None)
@@ -199,7 +206,7 @@ class RelayTunnel:
                         await send_control(dict(t='werr', id=room_id, message='E2E required'))
                         continue
                     now = time.monotonic()
-                    rooms[room_id] = dict(cipher=RelayCipher(self.code), tasks={}, uploads={}, created=now, last_active=now, lock=asyncio.Lock())
+                    rooms[room_id] = dict(cipher=RelayCipher(self.code), tasks={}, uploads={}, created=now, last_active=now, lock=asyncio.Lock(), socket_lock=socket_lock)
                     self.state['active_rooms'] = len(rooms)
                     await send_control(dict(t='wopened', id=room_id))
                 elif kind == 'wclose':
@@ -283,11 +290,24 @@ class RelayTunnel:
             self.state['active_rooms'] = 0
 
     async def forward(self, socket, session, room_id, room, request):
+        socket_lock = room.get('socket_lock')
         async def send(frame):
-            # Keep the directional counter and socket write in the same critical section.
+            # Keep the directional counter and socket write ordered: room['lock'] -> socket_lock.
             async with room['lock']:
                 wire = room['cipher'].seal(dict(frame, id=request['id']))
-                await asyncio.wait_for(socket.send_json(dict(t='wmsg', id=room_id, b=base64.b64encode(wire).decode())), 15)
+                payload = dict(t='wmsg', id=room_id, b=base64.b64encode(wire).decode())
+                try:
+                    if socket_lock is not None:
+                        async with socket_lock:
+                            await asyncio.wait_for(socket.send_json(payload), self.CONTROL_SEND_TIMEOUT_SECONDS)
+                    else:
+                        await asyncio.wait_for(socket.send_json(payload), self.CONTROL_SEND_TIMEOUT_SECONDS)
+                except (OSError, ClientError, asyncio.TimeoutError):
+                    try:
+                        await asyncio.wait_for(socket.close(), 2)
+                    except Exception:
+                        pass
+                    raise
                 room['last_active'] = time.monotonic()
 
         try:

@@ -86,13 +86,13 @@ extension Data {
 
 public enum RelayError: Error, LocalizedError, TransientTransportError {
     case invalidConfiguration, authentication, protocolFailure, requestTooLarge, unavailable
-    public var isTransientTransportFailure: Bool { self == .unavailable }
+    public var isTransientTransportFailure: Bool { self == .unavailable || self == .protocolFailure }
     public var errorDescription: String? {
         switch self {
         case .invalidConfiguration: "中继配置无效，请重新扫描 Mac 配对码。"
         case .authentication: "中继加密验证失败，请重新配对。"
-        case .protocolFailure: "中继加密连接异常，已停止传输。"
-        case .requestTooLarge: "此请求超过中继的 512 KB 限制，请使用 Tailscale 传输。"
+        case .protocolFailure: "中继加密连接异常，正在自动重连。"
+        case .requestTooLarge: "此请求超过中继的 8 MB 限制。"
         case .unavailable: "暂时无法通过中继连接 Mac，请稍后重试。"
         }
     }

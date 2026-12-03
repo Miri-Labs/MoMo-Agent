@@ -101,18 +101,18 @@ class TunnelLifecycle:
         temporary.write_text(json.dumps(value)); temporary.replace(self.file)
 
     async def configure_backup_relay(self, url=None, registration_key=''):
-        if not url:
-            async with self.lock:
+        async with self.lock:
+            if not url:
                 if self.backup_relay:
                     await self.backup_relay.stop()
                 self.backup_relay = None
                 self.backup_relay_enabled = False
                 self.persist()
-            return
-        if self.backup_relay and self.backup_relay.url == url and not registration_key:
-            registration_key = self.backup_relay.registration_key
-        relay = RelayTunnel(self.directory, self.port, url, registration_key)
-        async with self.lock:
+                return
+            normalized = endpoint(url)
+            if self.backup_relay and self.backup_relay.url == normalized and not registration_key:
+                registration_key = self.backup_relay.registration_key
+            relay = RelayTunnel(self.directory, self.port, normalized, registration_key)
             if self.backup_relay:
                 await self.backup_relay.stop()
             self.backup_relay = relay
@@ -123,14 +123,22 @@ class TunnelLifecycle:
 
     async def configure(self, mode, url=None, registration_key=''):
         if mode not in ('external', 'tailscale', 'embedded', 'relay'): raise ValueError('Unsupported connection provider')
-        if mode == 'relay' and isinstance(self.provider, RelayTunnel) and self.provider.url == url and not registration_key:
-            registration_key = self.provider.registration_key
-        provider = self.make_provider(mode, url, registration_key)
         async with self.lock:
+            normalized = endpoint(url) if (mode == 'relay' and isinstance(url, str) and url) else url
+            if mode == 'relay' and isinstance(self.provider, RelayTunnel) and self.provider.url == normalized and not registration_key:
+                registration_key = self.provider.registration_key
+            provider = self.make_provider(mode, normalized, registration_key)
             await self.provider.stop(); self.provider = provider
             if self.backup_relay:
                 await self.backup_relay.stop()
             self.enabled = False; self.persist(); self.reset_retry()
+
+    async def shutdown(self):
+        """Stop active primary and backup tunnels on process exit without altering persisted user intent."""
+        async with self.lock:
+            await self.provider.stop()
+            if self.backup_relay:
+                await self.backup_relay.stop()
 
     def reset_retry(self):
         self.unhealthy_since = None; self.retry_at = 0

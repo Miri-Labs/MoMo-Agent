@@ -168,3 +168,66 @@ func TestRelayEndToEndRoomAndAgentPreemption(t *testing.T) {
 		t.Fatalf("expected agent1 preempted with 4000, got status=%d err=%v", websocket.CloseStatus(agent1Err), agent1Err)
 	}
 }
+
+func TestRelayGracefulCloseFlushesFrameAndDeliversCloseCode(t *testing.T) {
+	ts := httptest.NewServer(NewRelayServer("", 16).Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	token := "close-test-routing-token"
+	th := sha256Hex(token)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	agent, _, err := websocket.Dial(ctx, wsURL+"/agent?th="+th, nil)
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	defer agent.CloseNow()
+	reg, _ := json.Marshal(relayFrame{T: "register", TokenHash: th, Name: "Mac"})
+	if err := agent.Write(ctx, websocket.MessageText, reg); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if _, _, err := agent.Read(ctx); err != nil {
+		t.Fatalf("read registered: %v", err)
+	}
+
+	// Agent sends wopened -> wmsg -> wclose(1008) back-to-back.
+	go func() {
+		for {
+			_, raw, err := agent.Read(ctx)
+			if err != nil {
+				return
+			}
+			var f relayFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			if f.T == "wopen" {
+				b1, _ := json.Marshal(relayFrame{T: "wopened", ID: f.ID})
+				b2, _ := json.Marshal(relayFrame{T: "wmsg", ID: f.ID, S: `{"final":true}`})
+				b3, _ := json.Marshal(relayFrame{T: "wclose", ID: f.ID, Code: 1008})
+				_ = agent.Write(ctx, websocket.MessageText, b1)
+				_ = agent.Write(ctx, websocket.MessageText, b2)
+				_ = agent.Write(ctx, websocket.MessageText, b3)
+			}
+		}
+	}()
+
+	client, _, err := websocket.Dial(ctx, wsURL+"/c/"+token+"/__alma_e2e__", nil)
+	if err != nil {
+		t.Fatalf("dial client: %v", err)
+	}
+	defer client.CloseNow()
+
+	// Final queued wmsg MUST arrive before the close frame!
+	mType, data, err := client.Read(ctx)
+	if err != nil || mType != websocket.MessageText || string(data) != `{"final":true}` {
+		t.Fatalf("expected queued wmsg before close, got type=%v data=%q err=%v", mType, string(data), err)
+	}
+	// Follow-up Read MUST observe WebSocket status 1008 (PolicyViolation), NOT 1006!
+	_, _, closeErr := client.Read(ctx)
+	if websocket.CloseStatus(closeErr) != websocket.StatusPolicyViolation {
+		t.Fatalf("expected graceful close code 1008, got %d (err=%v)", websocket.CloseStatus(closeErr), closeErr)
+	}
+}
