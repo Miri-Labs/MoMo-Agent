@@ -108,6 +108,7 @@ final class PhoneRemoteAgent {
             return self.hasPendingAudioUpload?() == true
                 || self.context?.needsDelivery == true
                 || self.context?.needsIllustrationRefresh == true
+                || self.interestReading.hasPendingMutations
         }, deliver: { [weak self] in
             guard let self, let context = self.context else { throw CancellationError() }
             if self.connection?.network == "tailscale" {
@@ -122,6 +123,14 @@ final class PhoneRemoteAgent {
                 throw error
             }
             if context.needsDelivery { try await context.synchronize(includeMemories: false) }
+            if self.interestReading.hasPendingMutations {
+                do {
+                    try await self.interestReading.synchronizePendingMutations()
+                } catch {
+                    if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
+                    throw error
+                }
+            }
             let sourceRevision = context.sourceChangeRevision
             do {
                 try context.requestIllustrationRefresh()
@@ -151,6 +160,7 @@ final class PhoneRemoteAgent {
                 || self.lifeIllustrations.error != nil
                 || self.context?.hasUnfinishedIllustrationDownload == true
                 || self.lifeIllustrations.settings.pendingCount > 0
+                || self.interestReading.hasPendingMutations
             PhoneContextDeliveryScheduler.schedule(pending: pending, minimumDelay: urgent ? 5 * 60 : 15 * 60)
         })
     @ObservationIgnored private lazy var replyContinuation = PhoneReplyContinuation(
@@ -894,6 +904,7 @@ final class PhoneRemoteAgent {
             let pending = hasPendingAudioUpload?() == true
                 || context?.needsDelivery == true
                 || context?.needsIllustrationRefresh == true
+                || interestReading.hasPendingMutations
             if pending {
                 PhoneContextDeliveryScheduler.schedule(pending: true, minimumDelay: 5 * 60)
             }
@@ -1158,6 +1169,11 @@ final class PhoneRemoteAgent {
         }
         lifeIllustrations.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
         lifeIllustrations.onLinkFailure = { [weak self, weak tasks] error in
+            guard let self, let tasks, self.store === tasks else { return }
+            self.connectionManager.requestFailed(error)
+        }
+        interestReading.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+        interestReading.onLinkFailure = { [weak self, weak tasks] error in
             guard let self, let tasks, self.store === tasks else { return }
             self.connectionManager.requestFailed(error)
         }
