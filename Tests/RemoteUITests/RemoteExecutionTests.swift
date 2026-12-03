@@ -13,7 +13,7 @@ final class RemoteExecutionTests: XCTestCase {
             XCTAssertTrue(app.buttons["onboarding.finish"].waitForExistence(timeout: 25), app.debugDescription)
             app.buttons["onboarding.finish"].tap()
         }
-        let input = app.textFields["remote.input"]
+        let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 45), app.debugDescription)
         app.buttons["remote.settings"].tap()
         app.buttons["settings.mac"].tap()

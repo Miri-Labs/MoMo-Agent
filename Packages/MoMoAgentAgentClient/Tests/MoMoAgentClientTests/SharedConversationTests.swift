@@ -813,6 +813,29 @@ import XCTest
         XCTAssertEqual(afterBackground["draft"] as? String, "hello world")
     }
 
+    func testUserTypingDraftDoesNotBumpExternalRevisionWhileExternalMutationsDo() async throws {
+        let (_, connection, client, folder) = try fixture()
+        let file = folder.appendingPathComponent("external-rev.json")
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        let baseline = store.draftExternalRevision
+
+        store.setDraft("你", fromUserTyping: true)
+        store.setDraft("你好", fromUserTyping: true)
+        store.setDraft("你好世界", fromUserTyping: true)
+        XCTAssertEqual(store.draft, "你好世界")
+        XCTAssertTrue(store.hasDraftContent)
+        XCTAssertEqual(store.draftExternalRevision, baseline, "User typing must not bump draftExternalRevision so UIKit UITextView skips SwiftUI updateUIView loops")
+
+        store.setDraft("来自今日待办的预填内容")
+        XCTAssertEqual(store.draftExternalRevision, baseline &+ 1, "External draft prefill must bump draftExternalRevision")
+
+        let beforeEnqueue = store.draftExternalRevision
+        _ = try store.enqueue()
+        XCTAssertEqual(store.draft, "")
+        XCTAssertFalse(store.hasDraftContent)
+        XCTAssertEqual(store.draftExternalRevision, beforeEnqueue &+ 1, "Sending and clearing draft must bump draftExternalRevision")
+    }
+
     func testUnavailableConnectionRecoversOnUserRefreshOrForegroundReopen() async throws {
         let (wire, connection, client, folder) = try fixture()
         await wire.setDiscoveryFailure(.missingEndpoint)
