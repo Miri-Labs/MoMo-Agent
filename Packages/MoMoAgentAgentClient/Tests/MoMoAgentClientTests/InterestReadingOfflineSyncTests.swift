@@ -235,6 +235,109 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(store.hasPendingMutations)
     }
 
+    @MainActor
+    func testTodayTodoItemDecodesLegacyAndRolloverPayloadsAndAgingThreshold() throws {
+        let legacyJSON = Data("""
+        {
+          "id": "td_legacy",
+          "day": "2026-12-03",
+          "category": "work",
+          "title": "旧版服务端待办",
+          "detail": "",
+          "due": "",
+          "source": "昨日录音",
+          "status": "suggested",
+          "completed": false,
+          "origin": "auto"
+        }
+        """.utf8)
+        let legacy = try JSONDecoder().decode(TodayTodoItem.self, from: legacyJSON)
+        XCTAssertEqual(legacy.originDay, "2026-12-03")
+        XCTAssertEqual(legacy.carriedDays, 0)
+        XCTAssertEqual(legacy.completionHint, "")
+        XCTAssertFalse(legacy.isCarriedOver)
+        XCTAssertFalse(legacy.isAgingBacklog)
+        XCTAssertNil(legacy.carriedLabel)
+
+        let day1 = TodayTodoItem(id: "d1", day: "2026-12-03", category: .work, title: "昨日待办", origin: "manual", originDay: "2026-12-02", carriedDays: 1)
+        XCTAssertEqual(day1.carriedLabel, "昨日")
+        XCTAssertFalse(day1.isAgingBacklog)
+
+        let day3 = TodayTodoItem(id: "d3", day: "2026-12-03", category: .work, title: "三天前待办", origin: "manual", originDay: "2026-11-30", carriedDays: 3)
+        XCTAssertEqual(day3.carriedLabel, "3天前")
+        XCTAssertFalse(day3.isAgingBacklog)
+
+        let day4 = TodayTodoItem(id: "d4", day: "2026-12-03", category: .work, title: "四天前待办", origin: "manual", originDay: "2026-11-29", carriedDays: 4, completionHint: "录音中似已完成")
+        XCTAssertEqual(day4.carriedLabel, "4天前")
+        XCTAssertTrue(day4.isAgingBacklog)
+        XCTAssertEqual(day4.completionHint, "录音中似已完成")
+
+        let completedOld = TodayTodoItem(id: "d5", day: "2026-12-03", category: .work, title: "已完成的旧项", completed: true, origin: "manual", originDay: "2026-11-28", carriedDays: 5, completionHint: "录音中似已完成")
+        XCTAssertFalse(completedOld.isAgingBacklog)
+        XCTAssertEqual(completedOld.completionHint, "")
+    }
+
+    @MainActor
+    func testOfflineRenewTodoAndCrossDayRolledOverMutationConvergeCleanly() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let transport = TodaySyncMockTransport(initialTodos: [
+            TodayTodoItem(id: "t_aging", day: "2026-12-03", category: .work, title: "整理季度规划", status: .confirmed, completed: false, origin: "manual", originDay: "2026-11-28", carriedDays: 5, completionHint: "录音中似已完成"),
+            TodayTodoItem(id: "t_roll", day: "2026-12-02", category: .life, title: "给猫驱虫", status: .confirmed, completed: false, origin: "manual", originDay: "2026-12-02", carriedDays: 0),
+        ])
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "workspace-rollover-test")
+        await store.refresh(minimumInterval: 0)
+
+        XCTAssertEqual(store.agingBacklogTodos.map(\.id), ["t_aging"])
+        XCTAssertTrue(store.activeWorkTodos.isEmpty)
+
+        // Go offline: renew aging todo ("拉回今日") and toggle t_roll while cached under day=2026-12-02.
+        await transport.setMutationsOffline(true)
+        let aging = try XCTUnwrap(store.agingBacklogTodos.first { $0.id == "t_aging" })
+        let roll = try XCTUnwrap(store.todos.first { $0.id == "t_roll" })
+        store.renewTodo(aging)
+        store.toggleTodo(roll)
+
+        XCTAssertTrue(store.agingBacklogTodos.isEmpty)
+        XCTAssertEqual(store.activeWorkTodos.map(\.id), ["t_aging"])
+        XCTAssertEqual(store.activeWorkTodos.first?.carriedDays, 0)
+        XCTAssertEqual(store.activeWorkTodos.first?.completionHint, "")
+        XCTAssertEqual(store.todos.first { $0.id == "t_roll" }?.completed, true)
+        _ = await store.flushPendingMutations()
+        await store.waitForPendingDiskWrites()
+
+        // Simulate Mac rolling t_roll forward to day=2026-12-03 before iPhone flushes its offline checkmark.
+        await transport.rollOverServerTodo(id: "t_roll", toDay: "2026-12-03", carriedDays: 1)
+
+        // Even before POST succeeds, fetching the rolled-over edition must preserve local overlay by todoId!
+        await store.selectDay("2026-12-03")
+        XCTAssertEqual(store.todos.first { $0.id == "t_roll" }?.completed, true)
+        XCTAssertEqual(store.todos.first { $0.id == "t_aging" }?.carriedDays, 0)
+
+        // Relaunch while mutations are still offline, then reconnect and flush.
+        let relaunched = InterestReadingStore(directory: dir)
+        relaunched.configure(client: client, scope: "workspace-rollover-test")
+        XCTAssertEqual(relaunched.todos.first { $0.id == "t_aging" }?.carriedDays, 0)
+        XCTAssertEqual(relaunched.todos.first { $0.id == "t_roll" }?.completed, true)
+
+        await transport.setMutationsOffline(false)
+        let flushed = await relaunched.flushPendingMutations()
+        XCTAssertTrue(flushed)
+        XCTAssertFalse(relaunched.hasPendingMutations)
+
+        let serverTodos = await transport.currentTodos()
+        let serverAging = try XCTUnwrap(serverTodos.first { $0.id == "t_aging" })
+        let serverRoll = try XCTUnwrap(serverTodos.first { $0.id == "t_roll" })
+        XCTAssertEqual(serverAging.carriedDays, 0)
+        XCTAssertEqual(serverAging.originDay, "2026-11-28")
+        XCTAssertEqual(serverAging.completionHint, "")
+        XCTAssertEqual(serverRoll.day, "2026-12-03")
+        XCTAssertTrue(serverRoll.completed)
+    }
+
     // MARK: - Helpers
 
     private func temporaryDirectory() -> URL {
@@ -278,6 +381,13 @@ private actor TodaySyncMockTransport: AgentTransport {
 
     func removeServerTodo(id: String) {
         todos.removeAll { $0.id == id }
+    }
+
+    func rollOverServerTodo(id: String, toDay: String, carriedDays: Int) {
+        if let idx = todos.firstIndex(where: { $0.id == id }) {
+            todos[idx].day = toDay
+            todos[idx].carriedDays = carriedDays
+        }
     }
 
     func holdFirstToggle(stream: AsyncStream<Void>, started: @escaping @Sendable () -> Void) {
@@ -353,7 +463,22 @@ private actor TodaySyncMockTransport: AgentTransport {
                 return jsonStream(status: 404, object: ["error": ["code": "not_found", "message": "Todo not found"]])
             }
             todos[idx].completed = completed
-            if completed { todos[idx].status = .confirmed }
+            if completed {
+                todos[idx].status = .confirmed
+                todos[idx].completionHint = ""
+            }
+            return try encodableStream(status: 200, value: TodoItemEnvelope(item: todos[idx]))
+
+        case "/momo/v1/briefing/todos/renew":
+            let id = bodyDict["id"] as? String ?? ""
+            let day = bodyDict["day"] as? String ?? "2026-12-03"
+            guard let idx = todos.firstIndex(where: { $0.id == id }) else {
+                return jsonStream(status: 404, object: ["error": ["code": "not_found", "message": "Todo not found"]])
+            }
+            todos[idx].day = day
+            todos[idx].carriedDays = 0
+            todos[idx].completionHint = ""
+            todos[idx].status = .confirmed
             return try encodableStream(status: 200, value: TodoItemEnvelope(item: todos[idx]))
 
         case "/momo/v1/briefing/todos/dismiss":

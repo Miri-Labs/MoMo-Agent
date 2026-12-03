@@ -545,6 +545,7 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/briefing/todos/confirm", self.handle_confirm_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/delegate", self.handle_delegate_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/toggle", self.handle_toggle_today_todo)
+        app.router.add_post("/momo/v1/briefing/todos/renew", self.handle_renew_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/add", self.handle_add_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/dismiss", self.handle_dismiss_today_todo)
         app.router.add_post("/momo/v1/briefing/todos/refresh", self.handle_refresh_today_todos)
@@ -1984,7 +1985,7 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
-        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        day = str(payload.get("day") or interest_reading.logical_today_day(self.data)).strip()
         item_id = str(payload.get("id") or "").strip()
         if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
@@ -2005,7 +2006,7 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
-        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        day = str(payload.get("day") or interest_reading.logical_today_day(self.data)).strip()
         item_id = str(payload.get("id") or "").strip()
         if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
@@ -2026,13 +2027,34 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
-        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        day = str(payload.get("day") or interest_reading.logical_today_day(self.data)).strip()
         item_id = str(payload.get("id") or "").strip()
         if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
         completed = bool(payload.get("completed", True))
         store = interest_reading.InterestReadingStore(self.data)
         updated = await asyncio.to_thread(store.toggle_todo, day, item_id, completed)
+        if updated is None:
+            return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        return web.json_response({"ok": True, "item": updated})
+
+    async def handle_renew_today_todo(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import interest_reading
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
+        day = str(payload.get("day") or interest_reading.logical_today_day(self.data)).strip()
+        item_id = str(payload.get("id") or "").strip()
+        if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
+        store = interest_reading.InterestReadingStore(self.data)
+        updated = await asyncio.to_thread(store.renew_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
         return web.json_response({"ok": True, "item": updated})
@@ -2048,7 +2070,7 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
-        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        day = str(payload.get("day") or interest_reading.logical_today_day(self.data)).strip()
         category = str(payload.get("category") or "").strip().lower()
         title = str(payload.get("title") or "").strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or category not in interest_reading.VALID_TODO_CATEGORIES or not title:
@@ -2075,7 +2097,7 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": {"code": "invalid_json", "message": "Expected JSON object"}}, status=400)
-        day = str(payload.get("day") or datetime.now().date().isoformat()).strip()
+        day = str(payload.get("day") or interest_reading.logical_today_day(self.data)).strip()
         item_id = str(payload.get("id") or "").strip()
         if not item_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
@@ -2098,7 +2120,7 @@ class SuperAgentGateway:
                         body = loaded
                 except json.JSONDecodeError:
                     return web.json_response({"error": {"code": "invalid_json", "message": "Invalid JSON body"}}, status=400)
-        day = str(body.get("day") or datetime.now().date().isoformat()).strip()
+        day = str(body.get("day") or interest_reading.logical_today_day(self.data)).strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
         wait_sync = bool(body.get("wait", False))

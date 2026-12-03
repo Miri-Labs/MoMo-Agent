@@ -164,8 +164,10 @@ public enum TodayTodoStatus: String, Codable, Equatable, Sendable {
 }
 
 public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
+    public static let agingCollapseThresholdDays = 3
+
     public let id: String
-    public let day: String
+    public var day: String
     public let category: TodayTodoCategory
     public let title: String
     public let detail: String
@@ -174,9 +176,34 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
     public var status: TodayTodoStatus
     public var completed: Bool
     public let origin: String
+    public let originDay: String
+    public var carriedDays: Int
+    public var completionHint: String
 
     public var isSuggested: Bool {
         status == .suggested && !completed
+    }
+
+    public var isCarriedOver: Bool {
+        carriedDays > 0
+    }
+
+    /// Incomplete items untouched for more than 3 days automatically collapse into the quiet bottom backlog.
+    public var isAgingBacklog: Bool {
+        !completed && carriedDays > Self.agingCollapseThresholdDays
+    }
+
+    /// Whisper-quiet rollover age tag ("昨日" / "N天前"), nil for same-day or renewed items.
+    public var carriedLabel: String? {
+        guard carriedDays > 0 else { return nil }
+        return carriedDays == 1 ? "昨日" : "\(carriedDays)天前"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, day, category, title, detail, due, source, status, completed, origin
+        case originDay = "origin_day"
+        case carriedDays = "carried_days"
+        case completionHint = "completion_hint"
     }
 
     public init(
@@ -189,7 +216,10 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         source: String = "",
         status: TodayTodoStatus = .confirmed,
         completed: Bool = false,
-        origin: String = "auto"
+        origin: String = "auto",
+        originDay: String? = nil,
+        carriedDays: Int = 0,
+        completionHint: String = ""
     ) {
         self.id = id
         self.day = day
@@ -201,6 +231,9 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         self.status = completed ? .confirmed : status
         self.completed = completed
         self.origin = origin
+        self.originDay = (originDay?.isEmpty == false) ? originDay! : day
+        self.carriedDays = max(0, carriedDays)
+        self.completionHint = completed ? "" : completionHint
     }
 
     public init(from decoder: Decoder) throws {
@@ -215,6 +248,11 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
         completed = try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
         origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? "auto"
+        let decodedOriginDay = try c.decodeIfPresent(String.self, forKey: .originDay) ?? ""
+        originDay = decodedOriginDay.isEmpty ? day : decodedOriginDay
+        carriedDays = max(0, try c.decodeIfPresent(Int.self, forKey: .carriedDays) ?? 0)
+        let decodedHint = try c.decodeIfPresent(String.self, forKey: .completionHint) ?? ""
+        completionHint = completed ? "" : decodedHint
         let rawStatus = try c.decodeIfPresent(String.self, forKey: .status)
         if completed || origin == "manual" {
             status = .confirmed

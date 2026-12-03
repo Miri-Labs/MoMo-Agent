@@ -404,7 +404,7 @@ class InterestReadingRTCRouteTests(unittest.TestCase):
         )
         self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/edition?day=invalid"))
         self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/briefing/editions?limit=999"))
-        for action in ("toggle", "add", "dismiss", "refresh"):
+        for action in ("toggle", "renew", "add", "dismiss", "refresh"):
             self.assertEqual(
                 rtc_transport.permitted_route("POST", f"/momo/v1/briefing/todos/{action}"),
                 (f"/momo/v1/briefing/todos/{action}", False, False),
@@ -748,6 +748,242 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
         ).fetchone()[0]
         self.assertEqual(before_msgs, after_msgs)
+
+    async def test_todo_tiered_rollover_cross_day_mutations_and_renew_route(self) -> None:
+        headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
+        store = ir.InterestReadingStore(self.data_dir)
+        t0 = 1_796_000_000.0
+
+        # Day 1 (2026-11-28): manual todos + auto todos across all states
+        m_ephemeral = store.add_manual_todo("2026-11-28", "work", "发 Tapien 评测报告", due="今天 18:00", now=t0)
+        m_concrete = store.add_manual_todo("2026-11-28", "work", "准备季度复盘材料", due="本周五", now=t0 + 1)
+        autos = store.save_auto_todos(
+            "2026-11-28",
+            [
+                {"category": "work", "title": "和 Haoyu 对齐上线窗口", "due": "今天", "source": "昨日录音"},
+                {"category": "work", "title": "未处理的 AI 建议项", "due": "今天", "source": "项目笔记"},
+                {"category": "life", "title": "给猫买粮", "due": "今晚", "source": "提醒事项"},
+                {"category": "life", "title": "不需要的琐碎提醒", "source": "昨日录音"},
+            ],
+            now=t0 + 2,
+        )
+        a_confirmed = next(x for x in autos if x["title"] == "和 Haoyu 对齐上线窗口")
+        a_suggested = next(x for x in autos if x["title"] == "未处理的 AI 建议项")
+        a_completed = next(x for x in autos if x["title"] == "给猫买粮")
+        a_dismissed = next(x for x in autos if x["title"] == "不需要的琐碎提醒")
+
+        store.confirm_todo("2026-11-28", a_confirmed["id"], now=t0 + 3)
+        store.toggle_todo("2026-11-28", a_completed["id"], True, now=t0 + 4)
+        store.dismiss_todo("2026-11-28", a_dismissed["id"], now=t0 + 5)
+
+        # Roll forward 5 days to 2026-12-03: only incomplete manual & confirmed move in-place
+        moved = store.rollover_pending_todos("2026-12-03")
+        self.assertEqual(moved, 3)
+        # Strictly idempotent
+        self.assertEqual(store.rollover_pending_todos("2026-12-03"), 0)
+
+        dec03 = {it["id"]: it for it in store.load_todos("2026-12-03")}
+        self.assertEqual(set(dec03.keys()), {m_ephemeral["id"], m_concrete["id"], a_confirmed["id"]})
+        # Single-entity move: origin_day preserved, carried_days == 5, ephemeral "今天" cleared, concrete "本周五" kept
+        self.assertEqual(dec03[m_ephemeral["id"]]["origin_day"], "2026-11-28")
+        self.assertEqual(dec03[m_ephemeral["id"]]["carried_days"], 5)
+        self.assertEqual(dec03[m_ephemeral["id"]]["due"], "")
+        self.assertEqual(dec03[m_concrete["id"]]["due"], "本周五")
+        self.assertEqual(dec03[a_confirmed["id"]]["carried_days"], 5)
+        self.assertEqual(dec03[a_confirmed["id"]]["due"], "")
+
+        # Original day retains only untouched auto+suggested and completed (no duplicate ghost rows!)
+        nov28_visible = {it["id"]: it for it in store.load_todos("2026-11-28")}
+        self.assertEqual(set(nov28_visible.keys()), {a_suggested["id"], a_completed["id"]})
+        self.assertTrue(nov28_visible[a_completed["id"]]["completed"])
+
+        # Cross-day offline mutation resilience: stale day="2026-11-28" still toggles rolled-over item cleanly
+        store.apply_completion_hints("2026-12-03", {m_ephemeral["id"]: "录音中似已完成"})
+        tog_resp = await self.client.post(
+            "/momo/v1/briefing/todos/toggle",
+            headers=headers,
+            json={"day": "2026-11-28", "id": m_ephemeral["id"], "completed": True},
+        )
+        self.assertEqual(tog_resp.status, 200)
+        tog_item = (await tog_resp.json())["item"]
+        self.assertEqual(tog_item["day"], "2026-12-03")
+        self.assertTrue(tog_item["completed"])
+        self.assertEqual(tog_item["completion_hint"], "")
+
+        # Renew ("拉回今日") resets carried_days to 0 while keeping origin_day intact
+        renew_resp = await self.client.post(
+            "/momo/v1/briefing/todos/renew",
+            headers=headers,
+            json={"day": "2026-12-03", "id": m_concrete["id"]},
+        )
+        self.assertEqual(renew_resp.status, 200)
+        renewed = (await renew_resp.json())["item"]
+        self.assertEqual(renewed["day"], "2026-12-03")
+        self.assertEqual(renewed["origin_day"], "2026-11-28")
+        self.assertEqual(renewed["carried_days"], 0)
+        self.assertEqual(renewed["completion_hint"], "")
+
+        fb_block = store.build_todo_feedback_prompt_block(21, now=time.time())
+        self.assertIn("拉回今日", fb_block)
+        self.assertIn("准备季度复盘材料", fb_block)
+
+
+class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
+    def test_natural_day_boundary_prevents_premature_overnight_rollover(self) -> None:
+        import datetime as _dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "runtime").mkdir(parents=True, exist_ok=True)
+            (base / "runtime/day-boundary.json").write_text('{"day_start_hour": 8}', encoding="utf-8")
+
+            store = ir.InterestReadingStore(base)
+            ts_dec02 = _dt.datetime(2026, 12, 2, 21, 0).timestamp()
+            store.save_briefing_edition("2026-12-02", "# 晨间简报 · 2026-12-02\n\n## 状态与节律\nOK", now=ts_dec02)
+            todo = store.add_manual_todo("2026-12-02", "work", "凌晨前补完测试用例", now=ts_dec02)
+
+            # At 01:30 AM on Dec 3 (before day_start_hour=8), logical day is still 2026-12-02
+            ts_0130 = _dt.datetime(2026, 12, 3, 1, 30).timestamp()
+            self.assertEqual(ir.logical_today_day(base, now=ts_0130), "2026-12-02")
+            ed_night = store.load_today_edition(now=ts_0130)
+            self.assertEqual(ed_night["day"], "2026-12-02")
+            self.assertEqual(len(ed_night["todos"]), 1)
+            self.assertEqual(ed_night["todos"][0]["id"], todo["id"])
+            self.assertEqual(ed_night["todos"][0]["carried_days"], 0)
+
+            # At 08:30 AM on Dec 3 (after day_start_hour=8), logical day advances to 2026-12-03
+            ts_0830 = _dt.datetime(2026, 12, 3, 8, 30).timestamp()
+            self.assertEqual(ir.logical_today_day(base, now=ts_0830), "2026-12-03")
+            ed_morning = store.load_today_edition(day="2026-12-03", now=ts_0830)
+            self.assertEqual(ed_morning["day"], "2026-12-03")
+            self.assertEqual(len(ed_morning["todos"]), 1)
+            self.assertEqual(ed_morning["todos"][0]["id"], todo["id"])
+            self.assertEqual(ed_morning["todos"][0]["origin_day"], "2026-12-02")
+            self.assertEqual(ed_morning["todos"][0]["carried_days"], 1)
+
+    def test_generate_today_todos_dedup_prior_candidates_and_completion_hints(self) -> None:
+        import datetime as _dt
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            t_yest = _dt.datetime(2026, 12, 2, 10, 0).timestamp()
+            t_today = _dt.datetime(2026, 12, 3, 9, 0).timestamp()
+
+            carried = store.add_manual_todo("2026-12-02", "work", "发 Tapien 评测报告给 Haoyu", now=t_yest)
+            autos = store.save_auto_todos(
+                "2026-12-02",
+                [
+                    {"category": "work", "title": "跟进设计师确认封面规范", "detail": "确认圆角参数", "source": "昨日录音"},
+                    {"category": "life", "title": "给屁屁补买猫粮", "source": "提醒事项"},
+                ],
+                now=t_yest + 10,
+            )
+            done_auto = next(x for x in autos if x["title"] == "给屁屁补买猫粮")
+            store.toggle_todo("2026-12-02", done_auto["id"], True, now=t_yest + 20)
+
+            chat_db = sqlite3.connect(":memory:")
+            captured_prompts: list[str] = []
+
+            def fake_llm(prompt: str) -> str:
+                captured_prompts.append(prompt)
+                return json.dumps(
+                    {
+                        "work": [
+                            {"title": "跟进设计师确认封面规范", "detail": "继续推进圆角参数", "due": "今天", "source": "昨日录音"},
+                            {"title": "同步本周发布排期", "detail": "", "due": "今天 16:00", "source": "飞书"},
+                        ],
+                        "life": [],
+                        "completion_hints": [
+                            {"id": carried["id"], "hint": "录音中似已完成"},
+                            {"id": "td_unknown_injected", "hint": "不应生效"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+
+            fake_bundle = {
+                "pack": {
+                    "recent_recordings_36h": [{"transcript_excerpt": "上午已经把 Tapien 评测报告发给 Haoyu 了，另外下午要同步发布排期。"}],
+                }
+            }
+            with patch("morning_briefing.build_holistic_briefing_pack", return_value=fake_bundle):
+                todos = ir.generate_today_todos(base, day="2026-12-03", chat_db=chat_db, now=t_today, llm_fn=fake_llm)
+            chat_db.close()
+
+            self.assertEqual(len(captured_prompts), 1)
+            prompt = captured_prompts[0]
+            # Prompt includes carried-over manual todo (for hard semantic dedup & soft completion hint),
+            # yesterday's unhandled auto suggestion (candidate pool), and yesterday's completed item (exclusion).
+            self.assertIn(carried["id"], prompt)
+            self.assertIn("已顺延1天", prompt)
+            self.assertIn("跟进设计师确认封面规范", prompt)
+            self.assertIn("近两日 AI 曾建议但用户未操作的候选池", prompt)
+            self.assertIn("给屁屁补买猫粮", prompt)
+
+            by_id = {it["id"]: it for it in todos}
+            self.assertIn(carried["id"], by_id)
+            carried_now = by_id[carried["id"]]
+            self.assertFalse(carried_now["completed"], "Completion hints must NEVER auto-complete manual todos")
+            self.assertEqual(carried_now["carried_days"], 1)
+            self.assertEqual(carried_now["origin_day"], "2026-12-02")
+            self.assertEqual(carried_now["completion_hint"], "录音中似已完成")
+            self.assertNotIn("td_unknown_injected", by_id)
+
+            titles = {it["title"] for it in todos}
+            self.assertIn("跟进设计师确认封面规范", titles)
+            self.assertIn("同步本周发布排期", titles)
+            self.assertNotIn("给屁屁补买猫粮", titles)
+
+    def test_legacy_todo_schema_migration_backfills_origin_day(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db_path = base / "runtime/interest_reading.sqlite"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE today_todos (
+                    id TEXT PRIMARY KEY,
+                    day TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    due TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'suggested',
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    completed_at REAL,
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    origin TEXT NOT NULL DEFAULT 'auto',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                INSERT INTO today_todos(id, day, category, title, status, completed, dismissed, origin, sort_order, created_at)
+                VALUES ('tdm_legacy', '2026-12-01', 'work', '旧表遗留待办', 'confirmed', 0, 0, 'manual', 0, 1796000000.0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            ir._SCHEMA_READY_PATHS.discard(str(db_path.resolve()))
+            store = ir.InterestReadingStore(base)
+            loaded = store.load_todos("2026-12-01")
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["origin_day"], "2026-12-01")
+            self.assertEqual(loaded[0]["carried_days"], 0)
+            self.assertEqual(loaded[0]["completion_hint"], "")
+
+            moved = store.rollover_pending_todos("2026-12-03")
+            self.assertEqual(moved, 1)
+            rolled = store.load_todos("2026-12-03")
+            self.assertEqual(len(rolled), 1)
+            self.assertEqual(rolled[0]["origin_day"], "2026-12-01")
+            self.assertEqual(rolled[0]["carried_days"], 2)
 
 
 class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
