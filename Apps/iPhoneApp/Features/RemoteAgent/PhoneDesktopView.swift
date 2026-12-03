@@ -33,13 +33,20 @@ private struct RemoteDesktopSessionView: View {
     @State private var reconnecting = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var keyboard = false
+    @State private var inputMode: DesktopInputMode = .direct
+    @State private var zoomScale: CGFloat = 1
+    @State private var resetZoomToken = 0
+    @State private var takeoverHintTask: Task<Void, Never>?
+    @State private var showTakeoverHint = false
+
     init(client: AgentClient, tailnet: EmbeddedTailnet, pair: @escaping () -> Void) {
         self.pair = pair
         _session = State(initialValue: PhoneDesktopSession(client: client, tailnet: tailnet))
     }
 
     var body: some View {
-        VStack(spacing: 16) {
+        let hasLiveVideo = session.videoTrack != nil && session.videoSize.width > 0
+        VStack(spacing: hasLiveVideo ? 8 : 16) {
             Group {
                 if let track = session.videoTrack, session.videoSize.width > 0 {
                     desktopStage(track)
@@ -85,7 +92,25 @@ private struct RemoteDesktopSessionView: View {
                     .accessibilityIdentifier("desktop.checkPermissions")
             }
         }
-        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 16)
+        .padding(.horizontal, hasLiveVideo ? 6 : 20)
+        .padding(.top, hasLiveVideo ? 6 : 16)
+        .padding(.bottom, hasLiveVideo ? 8 : 16)
+        // Never shrink the desktop viewport when opening the system keyboard; PhoneDesktopCanvas
+        // adjusts its scroll contentInset and pans the tapped target above the keyboard instead.
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .overlay(alignment: .top) {
+            if showTakeoverHint && !session.canControl {
+                Text("点下方「接管」即可操作电脑")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(.top, 12)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .allowsHitTesting(false)
+            }
+        }
         .background(alignment: .bottom) {
             PhoneDesktopKeyboard(active: keyboard && session.canControl, sendText: type, sendKey: key, didClose: { keyboard = false })
                 .frame(width: 1, height: 1).opacity(0.01)
@@ -102,10 +127,29 @@ private struct RemoteDesktopSessionView: View {
                         .accessibilityIdentifier("desktop.telemetryBadge")
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if zoomScale > 1.05 {
+                    Button("1×") {
+                        resetZoomToken += 1
+                    }
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .accessibilityLabel("重置缩放")
+                    .accessibilityIdentifier("desktop.tool.resetZoom")
+                }
                 if session.canControl {
-                    Button(keyboard ? "收起键盘" : "键盘", systemImage: keyboard ? "keyboard.chevron.compact.down" : "keyboard") { keyboard.toggle() }
-                        .accessibilityIdentifier("desktop.tool.keyboard")
+                    Button {
+                        inputMode = inputMode == .direct ? .trackpad : .direct
+                    } label: {
+                        Image(systemName: inputMode == .trackpad ? "hand.draw" : "hand.tap")
+                    }
+                    .accessibilityLabel(inputMode == .trackpad ? "切换为直触模式" : "切换为触控板模式")
+                    .accessibilityValue(inputMode == .trackpad ? "触控板" : "直触")
+                    .accessibilityIdentifier("desktop.tool.inputMode")
+
+                    Button(keyboard ? "收起键盘" : "键盘", systemImage: keyboard ? "keyboard.chevron.compact.down" : "keyboard") {
+                        keyboard.toggle()
+                    }
+                    .accessibilityIdentifier("desktop.tool.keyboard")
                 }
             }
         }
@@ -113,21 +157,59 @@ private struct RemoteDesktopSessionView: View {
             if scenePhase != .background { await session.observe() }
             else { session.suspend() }
         }
-        .onChange(of: session.canControl) { _, allowed in if !allowed { keyboard = false } }
-        .onDisappear { session.suspend() }
+        .onChange(of: session.canControl) { _, allowed in
+            if !allowed {
+                keyboard = false
+            } else {
+                showTakeoverHint = false
+                takeoverHintTask?.cancel()
+            }
+        }
+        .onDisappear {
+            takeoverHintTask?.cancel()
+            session.suspend()
+        }
+    }
+
+    private func flashTakeoverHint() {
+        guard session.status?.owner != "other", session.hasLivePicture else { return }
+        takeoverHintTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) { showTakeoverHint = true }
+        takeoverHintTask = Task {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            await MainActor.run {
+                withAnimation(.easeIn(duration: 0.2)) { showTakeoverHint = false }
+            }
+        }
     }
 
     private func desktopStage(_ track: RTCVideoTrack) -> some View {
         GeometryReader { geometry in
             let hasControls = session.status?.approved == true && session.status?.screen == true && session.status?.input == true
-            let availableHeight = max(1, geometry.size.height - (hasControls ? 68 : 0))
+            let availableHeight = max(1, geometry.size.height - (hasControls ? 60 : 0))
             let scale = min(geometry.size.width / max(1, session.videoSize.width), availableHeight / max(1, session.videoSize.height))
-            VStack(spacing: 16) {
-                PhoneDesktopCanvas(track: track, size: session.videoSize, controlling: session.canControl, send: session.send)
-                    .frame(width: session.videoSize.width * scale, height: session.videoSize.height * scale)
+            let fittedWidth = session.videoSize.width * scale
+            let fittedHeight = session.videoSize.height * scale
+            let expandViewport = zoomScale > 1.02 || keyboard
+            VStack(spacing: 8) {
+                PhoneDesktopCanvas(
+                    track: track,
+                    size: session.videoSize,
+                    controlling: session.canControl,
+                    inputMode: inputMode,
+                    resetZoomToken: resetZoomToken,
+                    onZoomChange: { zoomScale = $0 },
+                    onTappedWhileNotControlling: { flashTakeoverHint() },
+                    send: session.send
+                )
+                .frame(
+                    width: expandViewport ? geometry.size.width : fittedWidth,
+                    height: expandViewport ? availableHeight : fittedHeight
+                )
                 if hasControls, let status = session.status { controlIsland(status) }
             }.frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
     @ViewBuilder private func controlIsland(_ status: DesktopStatus) -> some View {
@@ -152,9 +234,11 @@ private struct RemoteDesktopSessionView: View {
         if #available(iOS 26.0, *) { content.glassEffect(.regular, in: .capsule) }
         else { content.background(.regularMaterial, in: Capsule()).overlay(Capsule().strokeBorder(MoMoPalette.line, lineWidth: 1)) }
     }
+
     private func key(_ name: String, _ hardwareModifiers: [String]) {
         session.send(.init(kind: "key", key: name, modifiers: hardwareModifiers))
     }
+
     private func type(_ text: String) {
         var chunk = ""
         func flush() { if !chunk.isEmpty { session.send(.init(kind: "text", text: chunk)); chunk = "" } }
@@ -165,14 +249,23 @@ private struct RemoteDesktopSessionView: View {
         }
         flush()
     }
+
     private func permissionLabel(_ status: DesktopStatus) -> String {
         let missing = [status.screen ? nil : String(localized: "屏幕录制"), status.input ? nil : String(localized: "辅助功能")].compactMap { $0 }.joined(separator: String(localized: "与"))
         return String(localized: "在电脑「系统设置 → 隐私与安全性」（或 MoMo Agent「设置 → 设备 → 屏幕与控制权限」）开启") + missing + String(localized: "。以后可直接接管。")
     }
+
     private var controlLabel: String {
         guard let status = session.status else { return "" }
         if !status.screen || !status.input { return String(localized: "需要首次设置") }
-        if status.owner == "you" { return status.active ? String(localized: "你正在控制") : String(localized: "MoMo 已暂停") }
+        if status.owner == "you" {
+            if status.active {
+                return inputMode == .trackpad
+                    ? String(localized: "你正在控制 · 触控板")
+                    : String(localized: "你正在控制")
+            }
+            return String(localized: "MoMo 已暂停")
+        }
         if status.owner == "other" { return String(localized: "其他设备正在控制") }
         return String(localized: "MoMo 使用中")
     }

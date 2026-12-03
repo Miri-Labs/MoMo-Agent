@@ -14,17 +14,20 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
     public let rttMs: Int?
     public let fps: Int?
     public let codec: String?
+    public let resolutionLabel: String?
 
-    public init(routeLabel: String, rttMs: Int?, fps: Int?, codec: String?) {
+    public init(routeLabel: String, rttMs: Int?, fps: Int?, codec: String?, resolutionLabel: String? = nil) {
         self.routeLabel = routeLabel
         self.rttMs = rttMs
         self.fps = fps
         self.codec = codec
+        self.resolutionLabel = resolutionLabel
     }
 
     public var compactBadge: String {
         var parts = [routeLabel]
         if let rttMs { parts.append("\(rttMs)ms") }
+        if let resolutionLabel { parts.append(resolutionLabel) }
         if let fps, fps > 0 { parts.append("\(fps)fps") }
         if let codec { parts.append(codec) }
         return parts.joined(separator: " · ")
@@ -70,6 +73,7 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
     private var incoming: [DesktopControlPacket] = []
     private var inputWorker: Task<Void, Never>?
     private var disconnectGrace: Task<Void, Never>?
+    private var appliedConnectedBWE = false
 
     private static let factory: RTCPeerConnectionFactory = {
         RTCInitializeSSL()
@@ -130,18 +134,39 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
     private func configureVideo(_ transceiver: RTCRtpTransceiver) throws {
         let allCodecs = Self.factory.rtpSenderCapabilities(forKind: kRTCMediaStreamTrackKindVideo).codecs
         let hevc = allCodecs.filter { $0.mimeType.lowercased() == "video/h265" || $0.mimeType.lowercased() == "video/hevc" }
-        let h264 = allCodecs.filter { $0.mimeType.lowercased() == "video/h264" }
-        let preferred = hevc + h264
+        let h264All = allCodecs.filter { $0.mimeType.lowercased() == "video/h264" }
+        // Prefer H.264 High Profile (640c/6400) ahead of Constrained Baseline (42e0) for crisp desktop text.
+        let h264High = h264All.filter { ($0.parameters["profile-level-id"] ?? "").lowercased().hasPrefix("64") }
+        let h264Other = h264All.filter { !($0.parameters["profile-level-id"] ?? "").lowercased().hasPrefix("64") }
+        let preferred = hevc + h264High + h264Other
         guard !preferred.isEmpty else { throw DesktopRTCError.remote(503, "Hardware video codec unavailable") }
         try transceiver.setCodecPreferences(preferred, error: ())
-        let parameters = transceiver.sender.parameters
-        parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
-        for encoding in parameters.encodings {
-            encoding.minBitrateBps = 500_000
-            encoding.maxBitrateBps = 12_000_000
-            encoding.maxFramerate = 60
+        applySenderEncodingParameters(to: transceiver)
+    }
+
+    /// Locks crisp 1:1 resolution (`maintainResolution`, `scaleResolutionDownBy = 1.0`), 30 fps desktop
+    /// pacing, and a 1.2–12 Mbps BWE envelope so transient RTT jitter cannot trap libwebrtc in a
+    /// low-bitrate 360p starvation loop.
+    private func applySenderEncodingParameters(to transceiver: RTCRtpTransceiver? = nil) {
+        guard !closed, outgoingTrack != nil else { return }
+        let target = transceiver ?? peer.transceivers.first(where: { $0.mediaType == .video })
+        if let target {
+            let parameters = target.sender.parameters
+            parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+            for encoding in parameters.encodings {
+                encoding.minBitrateBps = NSNumber(value: 1_200_000)
+                encoding.maxBitrateBps = NSNumber(value: 12_000_000)
+                encoding.maxFramerate = NSNumber(value: 30)
+                encoding.scaleResolutionDownBy = NSNumber(value: 1.0)
+                encoding.networkPriority = .high
+            }
+            target.sender.parameters = parameters
         }
-        transceiver.sender.parameters = parameters
+        _ = peer.setBweMinBitrateBps(
+            NSNumber(value: 1_200_000),
+            currentBitrateBps: NSNumber(value: 3_500_000),
+            maxBitrateBps: NSNumber(value: 12_000_000)
+        )
     }
 
     public func localDescription(answer: Bool = false) async throws -> String {
@@ -154,6 +179,11 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
         }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             peer.setLocalDescription(description) { error in if let error { c.resume(throwing: error) } else { c.resume() } }
+        }
+        if answer {
+            // Re-apply sender encoding limits & BWE floor AFTER setLocalDescription(answer),
+            // because libwebrtc populates/normalizes sender encodings during SDP negotiation.
+            applySenderEncodingParameters()
         }
         // Wait for local host candidates, plus a brief bounded window (<= 650ms) for STUN srflx
         // candidates when STUN is enabled so public P2P hole-punching works without slowing LAN connects.
@@ -285,7 +315,7 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
             peer.statistics { report in
                 var result: [String: String] = [:]
                 for item in report.statistics.values where ["inbound-rtp", "outbound-rtp", "codec", "media-source"].contains(item.type) {
-                    for key in ["frames", "framesDecoded", "framesEncoded", "bytesSent", "bytesReceived", "mimeType", "frameWidth", "frameHeight", "framesPerSecond", "encoderImplementation", "decoderImplementation", "powerEfficientEncoder", "powerEfficientDecoder", "totalEncodeTime"] {
+                    for key in ["frames", "framesDecoded", "framesEncoded", "framesDropped", "bytesSent", "bytesReceived", "mimeType", "frameWidth", "frameHeight", "framesPerSecond", "qualityLimitationReason", "targetBitrate", "encoderImplementation", "decoderImplementation", "powerEfficientEncoder", "powerEfficientDecoder", "totalEncodeTime"] {
                         if let v = item.values[key] { result[item.type + "." + key] = String(describing: v) }
                     }
                 }
@@ -334,9 +364,12 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
         }
         let rttMs = stats["pair.rttMs"].flatMap(Int.init)
         let fps = (stats["inbound-rtp.framesPerSecond"] ?? stats["outbound-rtp.framesPerSecond"]).flatMap { Double($0) }.map { Int($0.rounded()) }
+        let width = (stats["inbound-rtp.frameWidth"] ?? stats["outbound-rtp.frameWidth"]).flatMap(Int.init)
+        let height = (stats["inbound-rtp.frameHeight"] ?? stats["outbound-rtp.frameHeight"]).flatMap(Int.init)
+        let resolutionLabel: String? = if let width, let height, width > 0, height > 0 { "\(min(width, height))p" } else { nil }
         let rawMime = (stats["codec.mimeType"] ?? "").lowercased()
         let codec: String? = rawMime.contains("265") || rawMime.contains("hevc") ? "HEVC" : (rawMime.contains("264") ? "H.264" : nil)
-        return DesktopTransportTelemetry(routeLabel: routeLabel, rttMs: rttMs, fps: fps, codec: codec)
+        return DesktopTransportTelemetry(routeLabel: routeLabel, rttMs: rttMs, fps: fps, codec: codec, resolutionLabel: resolutionLabel)
     }
 
     public func close() {
@@ -393,6 +426,10 @@ extension DesktopRTC: RTCPeerConnectionDelegate {
             case .connected, .completed:
                 self.disconnectGrace?.cancel()
                 self.disconnectGrace = nil
+                if !self.appliedConnectedBWE {
+                    self.appliedConnectedBWE = true
+                    self.applySenderEncodingParameters()
+                }
             case .disconnected:
                 guard self.disconnectGrace == nil else { return }
                 self.disconnectGrace = Task { [weak self] in
