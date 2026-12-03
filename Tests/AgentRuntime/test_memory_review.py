@@ -599,6 +599,37 @@ class MemoryReviewTests(unittest.TestCase):
         self.assertEqual(1, review.successful_writes(self.data / "hermes", session))
         self.assertIsNone(review.state(self.store, "chat_cursor"))
 
+    def test_openai_tool_loop_preserves_gemini_extra_content_thought_signature(self):
+        from types import SimpleNamespace
+        from superagent_gateway import SuperAgentGateway
+        gateway = SuperAgentGateway.__new__(SuperAgentGateway)
+        gateway.data = self.data
+        signed_call = SimpleNamespace(
+            id="call_gem_1",
+            function=SimpleNamespace(
+                name="notebook",
+                arguments=json.dumps({"action": "list"}),
+            ),
+            extra_content={"google": {"thought_signature": "VGhvdWdodFNpZw=="}},
+        )
+        seen_messages = []
+        replies = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[signed_call]))]),
+            self._mock_openai_reply(content=json.dumps({"memory_review": {"outcome": "no_change", "reason": "nothing new"}})),
+        ]
+        def fake_create(**kwargs):
+            seen_messages.append(json.loads(json.dumps(kwargs["messages"])))
+            return replies[len(seen_messages) - 1]
+        with patch("superagent_gateway.resolve_superagent_llm", return_value=self._mock_custom_llm()), \
+             patch("openai.OpenAI", return_value=self._mock_openai_client(fake_create)):
+            gateway._call_configured_llm_memory_review("momo-review-sig", "review")
+        self.assertEqual(len(seen_messages), 2)
+        replayed_assistant = next(m for m in seen_messages[1] if m["role"] == "assistant")
+        self.assertEqual(
+            replayed_assistant["tool_calls"][0]["extra_content"],
+            {"google": {"thought_signature": "VGhvdWdodFNpZw=="}},
+        )
+
     def test_batch_rollback_retains_original_evidence_and_cursor(self):
         import daily_review
         self.message(1, "fixture")

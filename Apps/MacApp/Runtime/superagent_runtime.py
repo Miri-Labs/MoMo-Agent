@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 from collections.abc import Callable
 
 REPOSITORY = Path(__file__).resolve().parents[3]
@@ -563,6 +564,17 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
+def _normalize_google_gemini_base_url(base_url: str) -> str:
+    """Normalize a Google Gemini OpenAI-compat URL (e.g. .../v1beta/openai) to its native Gemini base URL."""
+    parsed = urlsplit(base_url)
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith("/openai"):
+        path = path[: -len("/openai")].rstrip("/")
+    if not path:
+        path = "/v1beta"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
 def resolve_superagent_llm(data: Path) -> dict:
     """Bridge MoMo's configured model & subscription/API credentials into dsh-llm-pi-ai config."""
     import sys as _sys
@@ -642,26 +654,53 @@ def resolve_superagent_llm(data: Path) -> dict:
             dotenv.get("OPENAI_API_KEY")
             or dotenv.get("DEEPSEEK_API_KEY")
             or dotenv.get("CUSTOM_API_KEY")
+            or dotenv.get("GEMINI_API_KEY")
             or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("DEEPSEEK_API_KEY")
             or "momo-local-key"
         ).strip()
-        from urllib.parse import urlsplit
+        host = (urlsplit(base_url).hostname or "").lower()
+        if host == "generativelanguage.googleapis.com":
+            # Route Google Gemini through native google-generative-ai so pi-ai omits OpenAI-only
+            # fields (`store`) and preserves multi-turn tool-call thoughtSignature replay.
+            return {
+                "dsh_provider": "google",
+                "model_id": model_id,
+                "base_url": base_url,
+                "env": {"MOMO_LLM_API_KEY": api_key},
+                "providers_config": {
+                    "google": {
+                        "api": "google-generative-ai",
+                        "baseURL": _normalize_google_gemini_base_url(base_url),
+                        "apiKeyEnv": "MOMO_LLM_API_KEY",
+                        "defaultMaxTokens": 65536,
+                        "models": [
+                            {
+                                "id": model_id,
+                                "input": ["text", "image"],
+                                "reasoningEfforts": False,
+                            }
+                        ],
+                    }
+                },
+            }
 
-        custom_api = "openai-responses" if (urlsplit(base_url).hostname or "").lower() == "api.openai.com" else "openai-completions"
+        custom_api = "openai-responses" if host == "api.openai.com" else "openai-completions"
+        provider_entry = {
+            "api": custom_api,
+            "baseURL": base_url,
+            "apiKeyEnv": "MOMO_LLM_API_KEY",
+            "models": [{"id": model_id, "input": ["text", "image"]}],
+        }
+        if custom_api == "openai-completions":
+            # Omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.
+            provider_entry["compat"] = {"supportsStore": False}
         return {
             "dsh_provider": "momo-custom",
             "model_id": model_id,
             "base_url": base_url,
             "env": {"MOMO_LLM_API_KEY": api_key},
-            "providers_config": {
-                "momo-custom": {
-                    "api": custom_api,
-                    "baseURL": base_url,
-                    "apiKeyEnv": "MOMO_LLM_API_KEY",
-                    "models": [{"id": model_id, "input": ["text", "image"]}],
-                }
-            },
+            "providers_config": {"momo-custom": provider_entry},
         }
     finally:
         if old_profile is None:

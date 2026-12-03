@@ -2634,6 +2634,11 @@ def _run_llm_curator_loop(
                             "name": tc.function.name,
                             "arguments": tc.function.arguments or "{}",
                         },
+                        **(
+                            {"extra_content": extra}
+                            if (extra := getattr(tc, "extra_content", None)) is not None
+                            else {}
+                        ),
                     }
                     for tc in tool_calls
                 ],

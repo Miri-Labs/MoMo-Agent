@@ -53,7 +53,7 @@ from momo_memory import MoMoMemory
 from rtc_transport import permitted_route
 from runtime_engine import engine_config_path, read_engine_config, write_engine_config
 from superagent_gateway import BridgeStore, SuperAgentGateway
-from superagent_runtime import prepare_dsh_instance
+from superagent_runtime import prepare_dsh_instance, resolve_superagent_llm
 
 
 class RuntimeEngineConfigTests(unittest.TestCase):
@@ -173,6 +173,152 @@ class RuntimeEngineConfigTests(unittest.TestCase):
         self.assertIsNone(permitted_route("GET", "/momo/v1/conversation/work/..%2Fsecret"))
         self.assertIsNone(permitted_route("GET", "/momo/v1/proactive/ingest"))
         self.assertIsNone(permitted_route("GET", "/momo/internal/superagent/triggers"))
+
+
+class ResolveSuperAgentLLMTests(unittest.TestCase):
+    def _init_profile(self, tmp: str, model_cfg: dict, dotenv_text: str = "OPENAI_API_KEY=test-api-key\n") -> Path:
+        data = Path(tmp) / "Agent"
+        momo_agent.initialize(data, 19840)
+        (data / "profile/config.yaml").write_text(json.dumps({"model": model_cfg}), encoding="utf-8")
+        (data / "profile/.env").write_text(dotenv_text, encoding="utf-8")
+        return data
+
+    def test_google_gemini_custom_api_routes_to_native_google_generative_ai(self) -> None:
+        cases = [
+            ("https://generativelanguage.googleapis.com/v1beta/openai", "https://generativelanguage.googleapis.com/v1beta"),
+            ("https://generativelanguage.googleapis.com/v1beta/openai/", "https://generativelanguage.googleapis.com/v1beta"),
+            ("https://generativelanguage.googleapis.com/v1/openai", "https://generativelanguage.googleapis.com/v1"),
+            ("https://generativelanguage.googleapis.com/v1beta/", "https://generativelanguage.googleapis.com/v1beta"),
+            ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/v1beta"),
+        ]
+        for configured_url, expected_dsh_url in cases:
+            with self.subTest(base_url=configured_url), tempfile.TemporaryDirectory() as tmp:
+                data = self._init_profile(
+                    tmp,
+                    {"provider": "custom", "default": "gemini-4-hydrogen", "base_url": configured_url},
+                )
+                llm = resolve_superagent_llm(data)
+                self.assertEqual(llm["dsh_provider"], "google")
+                self.assertEqual(llm["model_id"], "gemini-4-hydrogen")
+                # Keep the configured OpenAI-compat URL for Python OpenAI SDK background callers.
+                self.assertEqual(llm["base_url"], configured_url)
+                self.assertEqual(llm["env"], {"MOMO_LLM_API_KEY": "test-api-key"})
+                self.assertEqual(
+                    llm["providers_config"],
+                    {
+                        "google": {
+                            "api": "google-generative-ai",
+                            "baseURL": expected_dsh_url,
+                            "apiKeyEnv": "MOMO_LLM_API_KEY",
+                            "defaultMaxTokens": 65536,
+                            "models": [
+                                {
+                                    "id": "gemini-4-hydrogen",
+                                    "input": ["text", "image"],
+                                    "reasoningEfforts": False,
+                                }
+                            ],
+                        }
+                    },
+                )
+
+        # Verify GEMINI_API_KEY fallback in profile .env and momo-runtime.patch.yml materialization.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "gemini-4-hydrogen",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                },
+                dotenv_text="GEMINI_API_KEY=gemini-dotenv-key\n",
+            )
+            instance = prepare_dsh_instance(data, python_executable=Path(sys.executable), dsh_port=19841)
+            self.assertEqual(instance["dsh_provider"], "google")
+            self.assertEqual(instance["llm_env"], {"MOMO_LLM_API_KEY": "gemini-dotenv-key"})
+            patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
+            default_model = next(e for e in patch_entries if e["id"] == "agent-default-model")["config"]
+            pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
+            self.assertEqual(default_model, {"provider": "google", "model": "gemini-4-hydrogen"})
+            self.assertEqual(pi_ai_cfg["providers"]["google"]["api"], "google-generative-ai")
+            self.assertEqual(pi_ai_cfg["providers"]["google"]["baseURL"], "https://generativelanguage.googleapis.com/v1beta")
+
+    def test_third_party_openai_compatible_endpoints_disable_store_compat(self) -> None:
+        endpoints = [
+            ("https://api.deepseek.com/v1", "deepseek-chat"),
+            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro"),
+            ("http://127.0.0.1:11434/v1", "qwen3:32b"),
+        ]
+        for base_url, model_id in endpoints:
+            with self.subTest(base_url=base_url), tempfile.TemporaryDirectory() as tmp:
+                data = self._init_profile(
+                    tmp,
+                    {"provider": "custom", "default": model_id, "base_url": base_url},
+                )
+                llm = resolve_superagent_llm(data)
+                self.assertEqual(llm["dsh_provider"], "momo-custom")
+                self.assertEqual(llm["base_url"], base_url)
+                provider_cfg = llm["providers_config"]["momo-custom"]
+                self.assertEqual(provider_cfg["api"], "openai-completions")
+                self.assertEqual(provider_cfg["baseURL"], base_url)
+                self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
+                self.assertEqual(provider_cfg["models"], [{"id": model_id, "input": ["text", "image"]}])
+
+    def test_official_openai_custom_api_keeps_openai_responses_without_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {"provider": "custom", "default": "gpt-5.4", "base_url": "https://api.openai.com/v1"},
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "openai-responses")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.openai.com/v1")
+            self.assertNotIn("compat", provider_cfg)
+
+    def test_codex_and_claude_providers_remain_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "openai-codex", "default": "gpt-5.4"}, dotenv_text="")
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "codex-token", "base_url": "https://chatgpt.com/backend-api"},
+            ):
+                codex = resolve_superagent_llm(data)
+            self.assertEqual(codex["dsh_provider"], "openai-codex")
+            self.assertEqual(codex["providers_config"]["openai-codex"]["baseURL"], "https://chatgpt.com/backend-api")
+            self.assertNotIn("compat", codex["providers_config"]["openai-codex"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "anthropic", "default": "claude-sonnet-4-6"}, dotenv_text="")
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "sk-ant-oat01-token", "base_url": "https://api.anthropic.com"},
+            ):
+                claude_oauth = resolve_superagent_llm(data)
+            self.assertEqual(claude_oauth["dsh_provider"], "anthropic")
+            self.assertEqual(claude_oauth["env"], {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-token"})
+            self.assertNotIn("apiKeyEnv", claude_oauth["providers_config"]["anthropic"])
+            self.assertNotIn("compat", claude_oauth["providers_config"]["anthropic"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "anthropic", "default": "claude-sonnet-4-6"}, dotenv_text="")
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "sk-ant-api03-key", "base_url": "https://api.anthropic.com"},
+            ):
+                claude_key = resolve_superagent_llm(data)
+            self.assertEqual(claude_key["dsh_provider"], "anthropic")
+            self.assertEqual(claude_key["env"], {"MOMO_LLM_API_KEY": "sk-ant-api03-key"})
+            self.assertEqual(claude_key["providers_config"]["anthropic"]["apiKeyEnv"], "MOMO_LLM_API_KEY")
+
+    def test_provider_notice_maps_google_and_momo_custom_to_custom(self) -> None:
+        from provider_notice import build_provider_notice, canonical_provider
+
+        self.assertEqual(canonical_provider("google"), "custom")
+        self.assertEqual(canonical_provider("momo-custom"), "custom")
+        self.assertEqual(build_provider_notice("auth", provider="google")["title"], "自定义 API 密钥需要更新")
+        self.assertEqual(build_provider_notice("auth", provider="momo-custom")["title"], "自定义 API 密钥需要更新")
 
 
 class SharedContextAndMemoryCLITests(unittest.TestCase):
