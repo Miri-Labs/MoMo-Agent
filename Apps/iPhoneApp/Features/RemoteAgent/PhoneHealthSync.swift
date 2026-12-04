@@ -86,14 +86,22 @@ final class PhoneHealthSync {
     func disable() async {
         guard !isSyncing else { return }
         isSyncing = true
+        defer { isSyncing = false }
         do {
             var next = state; next.enabled = false; next.revision += 1; next.hasReadableData = false
             next.pending = snapshot(revision: next.revision, state: "disabled", observations: [])
             try commit(next)
-            try await deliverPending()
+            do {
+                try await deliverPending()
+            } catch let AgentClientError.http(code, _, _, _) where code == 409 {
+                var bumped = state
+                bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
+                bumped.pending = snapshot(revision: bumped.revision, state: "disabled", observations: [])
+                try commit(bumped)
+                try await deliverPending()
+            }
             failure = nil
         } catch { failure = enabled ? String(localized: "无法保存设置，尚未停用，请重试。") : String(localized: "已停止采集，连接 Mac 后将移除健康副本。") }
-        isSyncing = false
     }
 
     func refresh() async {
@@ -102,7 +110,29 @@ final class PhoneHealthSync {
         defer { isSyncing = false }
         do {
             try Task.checkCancellation()
-            try await deliverPending() // Lost ACK retries the exact same version before reading newer data.
+            if !state.enabled {
+                do {
+                    try await deliverPending()
+                } catch let AgentClientError.http(code, _, _, _) where code == 409 {
+                    var bumped = state
+                    bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
+                    bumped.pending = snapshot(revision: bumped.revision, state: "disabled", observations: [])
+                    try commit(bumped)
+                    try await deliverPending()
+                }
+            } else if state.pending != nil {
+                do {
+                    try await deliverPending() // Lost ACK retries the exact same version before reading newer data.
+                } catch let AgentClientError.http(code, _, _, _) where code == 400 || code == 409 || code == 413 || code == 422 {
+                    // Drop poisoned or superseded pending snapshot so a single rejected payload never wedges sync forever.
+                    var recovered = state
+                    recovered.pending = nil
+                    if code == 409 {
+                        recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
+                    }
+                    try commit(recovered)
+                }
+            }
             if state.enabled {
                 let now = Date(), calendar = Calendar.current
                 let start = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))!
@@ -126,13 +156,38 @@ final class PhoneHealthSync {
                     activitySummaries: result.activitySummaries
                 )
                 try commit(next)
-                try await deliverPending()
+                do {
+                    try await deliverPending()
+                } catch let AgentClientError.http(code, _, _, _) where code == 409 {
+                    var bumped = state
+                    bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
+                    bumped.pending = .init(
+                        device: deviceID,
+                        revision: bumped.revision,
+                        state: status,
+                        observedAt: now,
+                        windowStart: start,
+                        timezone: calendar.timeZone.identifier,
+                        observations: result.observations,
+                        sleepSessions: result.sleepSessions,
+                        workouts: result.workouts,
+                        activitySummaries: result.activitySummaries
+                    )
+                    try commit(bumped)
+                    try await deliverPending()
+                }
                 failure = status == "temporarily_unavailable" ? String(localized: "暂时无法读取健康数据，请解锁手机后重试。") : nil
             } else { failure = nil }
         } catch is CancellationError { }
         catch {
-            if case AgentClientError.http(401, _, _, _) = error { background(); onAuthenticationRequired?(error) }
-            else { onLinkFailure?(error) }
+            if case AgentClientError.http(401, _, _, _) = error {
+                background()
+                onAuthenticationRequired?(error)
+            } else if case AgentClientError.http(let code, _, _, _) = error, (400..<500).contains(code) {
+                // 4xx proves the Mac link is reachable; do not trigger transport failover on client validation errors.
+            } else {
+                onLinkFailure?(error)
+            }
             failure = deletionPending ? String(localized: "连接 Mac 后将移除健康副本。") : String(localized: "尚未同步到 Mac，连接后自动重试。")
         }
     }

@@ -369,8 +369,12 @@ def main() -> int:
     check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
           and "markedTextRange == nil" in composer_surface
-          and "recalculateHeightIfNeeded" in composer_surface,
-          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard and height-delta gating")
+          and "recalculateHeightIfNeeded" in composer_surface
+          and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
+          and "override var intrinsicContentSize: CGSize" in composer_surface
+          and "UIView.noIntrinsicMetric" in composer_surface
+          and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface,
+          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
@@ -435,6 +439,33 @@ def main() -> int:
           and "仅当未对任何用户可见状态或外部对象做变更" in sa_rt
           and "行动知会硬规则（通用，不限工具类型）" in sa_rt,
           "superagent_runtime.py: MOMO_PROMPT_CONFIG must enforce general Action Disclosure across user-visible mutations while preserving [deposited] silent memory updates")
+
+    # 21. Today reading cover OCR filtering/backfill/prefetch & Health/Telemetry poison-pill recovery
+    ir_store_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")
+    ir_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingClient.swift")
+    health_sync_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneHealthSync.swift")
+    health_reader_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneHealthReader.swift")
+    sources_sync_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneSourcesSync.swift")
+    check("def _detect_title_card_bytes_vision(" in ir_py
+          and "def item_needs_cover_backfill(" in ir_py
+          and "check_title_card=False" in ir_py,
+          "interest_reading.py: must run server-side Vision OCR title-card filtering and backfill legacy text banners")
+    check("item_needs_cover_backfill(it, store.images_dir, allow_ocr=False)" in gateway_py,
+          "superagent_gateway.py: _maybe_ensure_today_interest_reading must check item_needs_cover_backfill(..., allow_ocr=False) without blocking the event loop")
+    check("bypassDataChannel: true" in ir_client_swift
+          and "loadOrClassifyTitleCard(at: fileURL)" in ir_store_swift
+          and ir_store_swift.count("prefetchImages(for: items)") >= 3,
+          "InterestReadingStore/Client: must bypass WebRTC DataChannel for covers, resume prefetchImages on reconnect/hydration/throttled refresh, and classify Vision OCR before publishing localImageURLs")
+    check("where code == 400 || code == 409 || code == 413 || code == 422" in health_sync_swift
+          and sources_sync_swift.count("where code == 400 || code == 409 || code == 413 || code == 422") >= 2,
+          "PhoneHealthSync.swift & PhoneSourcesSync.swift: Health, PhoneSources, and DeviceTelemetry sync must drop poisoned 400/409/413/422 pending snapshots instead of wedging forever")
+    check("func sanitizedProvenance(" in health_reader_swift
+          and "func finiteNonNegative(" in health_reader_swift
+          and "max: 3 * 86400" in health_reader_swift,
+          "PhoneHealthReader.swift: must clamp workout/sleep durations and sanitize provenance/observation bounds before upload")
+    for route in ("/context/v1/health", "/momo/v1/briefing/reading/image/"):
+        check(f'"{route}"' in diag, f"TailnetDiagnostics.swift: missing route observability for {route}")
+        check(f"'{route}'" in access or f'"{route}"' in access, f"access_server.py: missing phone-link.log route observability for {route}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

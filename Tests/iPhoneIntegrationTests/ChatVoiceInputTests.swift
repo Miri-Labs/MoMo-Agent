@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MoMoAgent
 
@@ -99,6 +101,60 @@ final class ChatVoiceInputTests: XCTestCase {
         XCTAssertEqual(draft, "原有草稿补充")
     }
 
+    func testNativeComposerWrapsLongDispatchedTodoWithinScreenWidth() async throws {
+        let longTodoPrompt = "帮我推进「把晓敏反馈的案例纳入 Benchmark」（从飞书原对话找回案例详情、补齐边界用例并与最新评测基线对齐）"
+        let textView = ComposerUITextView()
+        textView.text = longTodoPrompt
+        XCTAssertEqual(
+            textView.intrinsicContentSize.width,
+            UIView.noIntrinsicMetric,
+            "ComposerUITextView must never advertise unwrapped single-line text width"
+        )
+        XCTAssertEqual(textView.contentCompressionResistancePriority(for: .horizontal), .defaultLow)
+
+        let screenWidth: CGFloat = 393
+        let host = UIHostingController(
+            rootView: StatefulComposerProbe(initialText: longTodoPrompt)
+                .padding(.horizontal, 16)
+                .frame(width: screenWidth)
+        )
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: screenWidth, height: 852))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+        host.view.layoutIfNeeded()
+
+        let fitting = host.sizeThatFits(in: CGSize(width: screenWidth, height: UIView.layoutFittingCompressedSize.height))
+        XCTAssertLessThanOrEqual(fitting.width, screenWidth + 0.5, "Long dispatched Today draft must never blow out composer width past screen bounds")
+
+        let embedded = findSubview(ofType: ComposerUITextView.self, in: host.view)
+        let composerView = try XCTUnwrap(embedded)
+        XCTAssertGreaterThan(composerView.bounds.width, 100)
+        XCTAssertLessThan(composerView.bounds.width, screenWidth - 80, "TextView must leave room for surrounding composer controls inside screen width")
+        // Verify direct height calculation AND SwiftUI state propagation after main RunLoop tick.
+        let expectedWrappedHeight = composerView.fittedBoxHeight(forWidth: composerView.bounds.width)
+        XCTAssertGreaterThan(expectedWrappedHeight, 50, "fittedBoxHeight for long Chinese draft at width \(composerView.bounds.width) must exceed single-line height")
+        try await Task.sleep(for: .milliseconds(150))
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertGreaterThan(
+            composerView.bounds.height,
+            50,
+            "Long dispatched Today draft must wrap vertically into multiple lines (bounds=\(composerView.bounds), lastReported=\(composerView.lastReportedHeight), expected=\(expectedWrappedHeight))"
+        )
+        XCTAssertEqual(composerView.contentOffset.x, 0, accuracy: 0.5)
+    }
+
+    private func findSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {
+        if let match = root as? T { return match }
+        for child in root.subviews {
+            if let found = findSubview(ofType: type, in: child) { return found }
+        }
+        return nil
+    }
+
     private func eventually(_ condition: () async -> Bool) async throws {
         for _ in 0..<200 {
             if await condition() { return }
@@ -127,4 +183,19 @@ private actor VoiceRecognitionGate {
     var waiting: Bool { continuation != nil }
     func wait() async -> String { await withCheckedContinuation { continuation = $0 } }
     func release() { continuation?.resume(returning: "旧会话文字"); continuation = nil }
+}
+
+private struct StatefulComposerProbe: View {
+    @State private var text: String
+    init(initialText: String) {
+        _text = State(initialValue: initialText)
+    }
+    var body: some View {
+        ClientComposer(
+            text: $text,
+            inputID: "probe.composer.input",
+            prompt: "发消息给 MoMo",
+            send: {}
+        )
+    }
 }

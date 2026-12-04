@@ -133,6 +133,7 @@ public final class InterestReadingStore {
 
     private static let retryBackoffSeconds: [UInt64] = [3, 10, 25]
     private static let maxPersistedEditions = 4
+    @ObservationIgnored internal var imageRetryDelay: Duration = .milliseconds(1500)
 
     private static let isoDayFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -210,6 +211,7 @@ public final class InterestReadingStore {
             if hasPendingMutations {
                 scheduleFlush()
             }
+            prefetchImages(for: items)
             return
         }
         persistTask?.cancel(); persistTask = nil
@@ -249,6 +251,7 @@ public final class InterestReadingStore {
         refreshedAt = .distantPast
 
         hydrateFromDisk(dir: dir)
+        prefetchImages(for: items)
         if hasPendingMutations {
             scheduleFlush()
         }
@@ -298,6 +301,7 @@ public final class InterestReadingStore {
         guard let client else { return }
         let shouldFetch = Date().timeIntervalSince(refreshedAt) >= minimumInterval
         if !shouldFetch {
+            prefetchImages(for: items)
             if hasPendingMutations {
                 _ = await flushPendingMutations()
             }
@@ -1332,6 +1336,7 @@ public final class InterestReadingStore {
     private func prefetchImages(for list: [InterestReadingItem]) {
         guard let client, let dir = scopeDirectory else { return }
         let owner = revision
+        let retryDelay = imageRetryDelay
         let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
         for item in list {
             guard let filename = item.imageFile, !filename.isEmpty, !item.imageIsTitleCard else { continue }
@@ -1345,50 +1350,82 @@ public final class InterestReadingStore {
             inFlightImages.insert(filename)
             let fileURL = imagesDir.appendingPathComponent(filename)
             Task(priority: .utility) { @MainActor [weak self] in
-                defer { self?.inFlightImages.remove(filename) }
-                let existsOnDisk = await Task.detached(priority: .utility) {
-                    FileManager.default.fileExists(atPath: fileURL.path)
+                defer {
+                    if self?.revision == owner {
+                        self?.inFlightImages.remove(filename)
+                    }
+                }
+                let cachedResult: (exists: Bool, isTitleCard: Bool) = await Task.detached(priority: .utility) {
+                    guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                        return (false, false)
+                    }
+                    let isTC = Self.loadOrClassifyTitleCard(at: fileURL)
+                    return (true, isTC)
                 }.value
                 guard let self, self.revision == owner else { return }
-                if existsOnDisk {
+                if cachedResult.exists {
+                    self.visionTitleCardFlags[filename] = cachedResult.isTitleCard
                     self.localImageURLs[filename] = fileURL
-                    if self.visionTitleCardFlags[filename] == nil {
-                        self.classifyTitleCardAsync(filename: filename, fileURL: fileURL, owner: owner)
-                    }
                     return
                 }
-                do {
-                    let data = try await client.interestReadingImage(filename: filename)
-                    guard self.revision == owner, !data.isEmpty else { return }
-                    try await Task.detached(priority: .utility) {
+                var downloaded: Data?
+                for attempt in 0..<2 {
+                    do {
+                        let data = try await client.interestReadingImage(filename: filename)
+                        guard self.revision == owner else { return }
+                        if !data.isEmpty {
+                            downloaded = data
+                            break
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch let AgentClientError.http(status, _, _, _) where status == 401 || status == 403 || status == 404 {
+                        return
+                    } catch {
+                        if attempt == 0 {
+                            try? await Task.sleep(for: retryDelay)
+                            guard !Task.isCancelled, self.revision == owner else { return }
+                        }
+                    }
+                }
+                guard let data = downloaded, self.revision == owner else { return }
+                let classified: Bool? = await Task.detached(priority: .utility) {
+                    do {
                         try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
                         try data.write(to: fileURL, options: .atomic)
-                    }.value
-                    guard self.revision == owner else { return }
-                    self.localImageURLs[filename] = fileURL
-                    self.classifyTitleCardAsync(filename: filename, fileURL: fileURL, owner: owner)
-                } catch {
-                    // Leave nil so card renders editorial Serif poster cleanly.
-                }
+                        return Self.loadOrClassifyTitleCard(at: fileURL)
+                    } catch {
+                        return nil
+                    }
+                }.value
+                guard let isTitleCard = classified, self.revision == owner else { return }
+                // Set Vision verdict before publishing localImageURLs so a rejected title card never flashes.
+                self.visionTitleCardFlags[filename] = isTitleCard
+                self.localImageURLs[filename] = fileURL
             }
         }
     }
 
     private func classifyTitleCardAsync(filename: String, fileURL: URL, owner: Int) {
-        let flagURL = fileURL.appendingPathExtension("tc")
         Task.detached(priority: .utility) {
-            let isTitleCard: Bool
-            if let saved = try? String(contentsOf: flagURL, encoding: .utf8) {
-                isTitleCard = (saved.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
-            } else {
-                isTitleCard = Self.detectTitleCardWithVision(at: fileURL)
-                try? (isTitleCard ? "1" : "0").write(to: flagURL, atomically: true, encoding: .utf8)
-            }
+            let isTitleCard = Self.loadOrClassifyTitleCard(at: fileURL)
             await MainActor.run { [weak self] in
                 guard let self, self.revision == owner else { return }
                 self.visionTitleCardFlags[filename] = isTitleCard
             }
         }
+    }
+
+    nonisolated private static func loadOrClassifyTitleCard(at fileURL: URL) -> Bool {
+        let flagURL = fileURL.appendingPathExtension("tc")
+        if let saved = try? String(contentsOf: flagURL, encoding: .utf8) {
+            let trimmed = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "1" { return true }
+            if trimmed == "0" { return false }
+        }
+        let isTitleCard = Self.detectTitleCardWithVision(at: fileURL)
+        try? (isTitleCard ? "1" : "0").write(to: flagURL, atomically: true, encoding: .utf8)
+        return isTitleCard
     }
 
     /// Dayflow-grade Vision OCR title-card detector: images whose recognized text covers >= 3% of
