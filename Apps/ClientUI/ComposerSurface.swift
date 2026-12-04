@@ -239,12 +239,15 @@ final class NativeComposerController {
         if moveCaretToEnd {
             let end = ((textView.text ?? "") as NSString).length
             textView.selectedRange = NSRange(location: end, length: 0)
+            textView.scrollRangeToVisible(textView.selectedRange)
         }
     }
 }
 
 /// Native UIKit `UITextView` engineered for 120Hz chat typing and Chinese Pinyin IME composition:
 /// - Owns full 44pt+ tap region directly (no SwiftUI padding dead zones);
+/// - Constrains horizontal intrinsic/proposed width so long pasted or dispatched Today task drafts
+///   always wrap vertically inside the composer pill instead of expanding the whole chat screen;
 /// - Gates SwiftUI height notifications strictly on line-wrap deltas (`> 0.5pt`) so same-line
 ///   keystrokes trigger zero `.safeAreaInset` / `TabView` / `WKWebView` relayouts.
 final class ComposerUITextView: UITextView {
@@ -263,6 +266,12 @@ final class ComposerUITextView: UITextView {
     }
     private(set) var lastReportedHeight: CGFloat = 44
     private var lastMeasuredWidth: CGFloat = 0
+
+    override var intrinsicContentSize: CGSize {
+        // Never advertise unwrapped single-line text width to UIKit / SwiftUI auto-sizing;
+        // horizontal width is always owned by the SwiftUI composer HStack proposal.
+        CGSize(width: UIView.noIntrinsicMetric, height: lastReportedHeight)
+    }
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
@@ -288,8 +297,13 @@ final class ComposerUITextView: UITextView {
         showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = true
         alwaysBounceVertical = false
+        alwaysBounceHorizontal = false
         contentInsetAdjustmentBehavior = .never
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
         self.textContainer.lineFragmentPadding = 0
+        self.textContainer.lineBreakMode = .byWordWrapping
+        self.textContainer.widthTracksTextView = true
         applyInsets()
 
         placeholderLabel.font = scaledFont
@@ -321,6 +335,9 @@ final class ComposerUITextView: UITextView {
         let labelWidth = max(0, bounds.width - inset.left - inset.right)
         let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
         placeholderLabel.frame = CGRect(x: inset.left, y: inset.top, width: labelWidth, height: lineHeight)
+        if contentOffset.x != 0 {
+            contentOffset.x = 0
+        }
         if bounds.width > 1, abs(bounds.width - lastMeasuredWidth) > 0.5 {
             lastMeasuredWidth = bounds.width
             recalculateHeightIfNeeded(asyncDispatch: true)
@@ -334,6 +351,14 @@ final class ComposerUITextView: UITextView {
         }
     }
 
+    func fittedBoxHeight(forWidth width: CGFloat) -> CGFloat {
+        guard width > 1 else { return minBoxHeight }
+        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
+        let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
+        let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return min(maxHeight, max(minBoxHeight, ceil(fitting)))
+    }
+
     func recalculateHeightIfNeeded(asyncDispatch: Bool = false) {
         let width = bounds.width > 1 ? bounds.width : lastMeasuredWidth
         guard width > 1 else { return }
@@ -344,6 +369,9 @@ final class ComposerUITextView: UITextView {
         let shouldScroll = fitting > maxHeight + 1.0
         if isScrollEnabled != shouldScroll {
             isScrollEnabled = shouldScroll
+        }
+        if contentOffset.x != 0 {
+            contentOffset.x = 0
         }
         guard abs(clamped - lastReportedHeight) > 0.5 else { return }
         lastReportedHeight = clamped
@@ -379,6 +407,24 @@ struct NativeComposerTextView: UIViewRepresentable {
             onHasTextChange: onHasTextChange,
             onFocusChange: onFocusChange
         )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView, context: Context) -> CGSize? {
+        // Strictly honor SwiftUI's finite proposed width (including 0pt min-width probes) so a
+        // non-scrolling UITextView containing a long single-line draft never expands past screen width.
+        let width: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            width = max(0, proposedWidth)
+        } else {
+            width = uiView.bounds.width > 1 ? uiView.bounds.width : 120
+        }
+        let height: CGFloat
+        if let proposedHeight = proposal.height, proposedHeight.isFinite {
+            height = max(uiView.minBoxHeight, proposedHeight)
+        } else {
+            height = uiView.fittedBoxHeight(forWidth: max(1, width))
+        }
+        return CGSize(width: width, height: height)
     }
 
     func makeUIView(context: Context) -> ComposerUITextView {

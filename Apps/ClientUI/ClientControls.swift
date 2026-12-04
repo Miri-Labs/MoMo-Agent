@@ -331,11 +331,12 @@ struct ClientComposer: View {
                             }
                         }
                     )
-                    .frame(maxWidth: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity)
                     .frame(height: nativeInputHeight)
                     voiceButton
                     sendControl
                 }
+                .frame(maxWidth: .infinity)
             }
             if let failure = voice.failure {
                 HStack(alignment: .top, spacing: 8) {
