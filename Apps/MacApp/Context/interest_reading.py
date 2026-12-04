@@ -16,6 +16,7 @@ import concurrent.futures
 import contextlib
 from contextlib import closing
 import copy
+import ctypes
 import datetime as _dt
 import hashlib
 import html
@@ -25,6 +26,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import platform
 import re
 import socket
 import sqlite3
@@ -103,9 +105,21 @@ TITLE_CARD_IMAGE_SUBSTRINGS: tuple[str, ...] = (
     "/api/og",
     "/og-image",
     "/og_image",
+    "/opengraph_images/",
+    "/opengraph-images/",
     "social-card",
     "social_card",
+    "card-share",
+    "share-card",
+    "share_card",
+    "pmc-card",
+    "default-og",
+    "default_og",
 )
+VISION_TITLE_CARD_AREA_THRESHOLD = 0.03
+_VISION_OCR_LOCK = threading.Lock()
+_VISION_OCR_BRIDGE: Any = None
+_VISION_OCR_INIT_FAILED = False
 
 VALID_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"opened", "saved", "dismissed"})
 VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
@@ -1890,6 +1904,222 @@ def _is_known_title_card_url(image_url: str) -> bool:
     return any(sub in low for sub in TITLE_CARD_IMAGE_SUBSTRINGS)
 
 
+class _VisionCGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _VisionCGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+class _VisionCGRect(ctypes.Structure):
+    _fields_ = [("origin", _VisionCGPoint), ("size", _VisionCGSize)]
+
+
+class _MacVisionOCRBridge:
+    """Zero-dependency Apple Vision OCR bridge via libobjc on Apple Silicon macOS."""
+
+    def __init__(self) -> None:
+        libobjc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        ctypes.CDLL("/System/Library/Frameworks/Vision.framework/Vision")
+
+        libobjc.objc_getClass.restype = ctypes.c_void_p
+        libobjc.objc_getClass.argtypes = [ctypes.c_char_p]
+        libobjc.sel_registerName.restype = ctypes.c_void_p
+        libobjc.sel_registerName.argtypes = [ctypes.c_char_p]
+        libobjc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
+        libobjc.objc_autoreleasePoolPush.argtypes = []
+        libobjc.objc_autoreleasePoolPop.restype = None
+        libobjc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
+        self._libobjc = libobjc
+
+        msg_addr = ctypes.cast(libobjc.objc_msgSend, ctypes.c_void_p).value
+
+        def bind(restype: Any, argtypes: list[Any]) -> Any:
+            return ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(msg_addr)
+
+        self._send_id0 = bind(ctypes.c_void_p, [])
+        self._send_id_bytes_len = bind(ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_ulong])
+        self._send_id_id = bind(ctypes.c_void_p, [ctypes.c_void_p])
+        self._send_id_id_id = bind(ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p])
+        self._send_void_long = bind(None, [ctypes.c_long])
+        self._send_void_bool = bind(None, [ctypes.c_bool])
+        self._send_void0 = bind(None, [])
+        self._send_bool_id_ptr = bind(ctypes.c_bool, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])
+        self._send_ulong0 = bind(ctypes.c_ulong, [])
+        self._send_id_ulong = bind(ctypes.c_void_p, [ctypes.c_ulong])
+        self._send_float0 = bind(ctypes.c_float, [])
+        self._send_rect0 = bind(_VisionCGRect, [])
+
+        self._cls_nsdata = libobjc.objc_getClass(b"NSData")
+        self._cls_nsdict = libobjc.objc_getClass(b"NSDictionary")
+        self._cls_nsarray = libobjc.objc_getClass(b"NSArray")
+        self._cls_req = libobjc.objc_getClass(b"VNRecognizeTextRequest")
+        self._cls_handler = libobjc.objc_getClass(b"VNImageRequestHandler")
+        if not all((self._cls_nsdata, self._cls_nsdict, self._cls_nsarray, self._cls_req, self._cls_handler)):
+            raise RuntimeError("Required Vision/Foundation ObjC classes unavailable")
+
+        self._sel_alloc = libobjc.sel_registerName(b"alloc")
+        self._sel_init = libobjc.sel_registerName(b"init")
+        self._sel_release = libobjc.sel_registerName(b"release")
+        self._sel_data_with_bytes = libobjc.sel_registerName(b"dataWithBytes:length:")
+        self._sel_dict = libobjc.sel_registerName(b"dictionary")
+        self._sel_array_with_obj = libobjc.sel_registerName(b"arrayWithObject:")
+        self._sel_set_level = libobjc.sel_registerName(b"setRecognitionLevel:")
+        self._sel_set_lang_corr = libobjc.sel_registerName(b"setUsesLanguageCorrection:")
+        self._sel_init_with_data = libobjc.sel_registerName(b"initWithData:options:")
+        self._sel_perform = libobjc.sel_registerName(b"performRequests:error:")
+        self._sel_results = libobjc.sel_registerName(b"results")
+        self._sel_count = libobjc.sel_registerName(b"count")
+        self._sel_obj_at = libobjc.sel_registerName(b"objectAtIndex:")
+        self._sel_confidence = libobjc.sel_registerName(b"confidence")
+        self._sel_bbox = libobjc.sel_registerName(b"boundingBox")
+
+    def recognized_text_area(self, image_bytes: bytes) -> float:
+        if not image_bytes:
+            return 0.0
+        pool = self._libobjc.objc_autoreleasePoolPush()
+        req = None
+        handler = None
+        try:
+            ns_data = self._send_id_bytes_len(self._cls_nsdata, self._sel_data_with_bytes, image_bytes, len(image_bytes))
+            if not ns_data:
+                return 0.0
+            req = self._send_id0(self._send_id0(self._cls_req, self._sel_alloc), self._sel_init)
+            if not req:
+                return 0.0
+            self._send_void_long(req, self._sel_set_level, 1)  # VNRequestTextRecognitionLevelFast
+            self._send_void_bool(req, self._sel_set_lang_corr, False)
+            empty_dict = self._send_id0(self._cls_nsdict, self._sel_dict)
+            handler = self._send_id_id_id(
+                self._send_id0(self._cls_handler, self._sel_alloc),
+                self._sel_init_with_data,
+                ns_data,
+                empty_dict,
+            )
+            if not handler:
+                return 0.0
+            req_arr = self._send_id_id(self._cls_nsarray, self._sel_array_with_obj, req)
+            err = ctypes.c_void_p(0)
+            ok = self._send_bool_id_ptr(handler, self._sel_perform, req_arr, ctypes.byref(err))
+            if not ok:
+                return 0.0
+            results = self._send_id0(req, self._sel_results)
+            if not results:
+                return 0.0
+            count = int(self._send_ulong0(results, self._sel_count))
+            total_area = 0.0
+            for idx in range(count):
+                obs = self._send_id_ulong(results, self._sel_obj_at, idx)
+                if not obs:
+                    continue
+                if float(self._send_float0(obs, self._sel_confidence)) >= 0.4:
+                    rect = self._send_rect0(obs, self._sel_bbox)
+                    total_area += max(0.0, float(rect.size.width)) * max(0.0, float(rect.size.height))
+            return total_area
+        finally:
+            if handler:
+                self._send_void0(handler, self._sel_release)
+            if req:
+                self._send_void0(req, self._sel_release)
+            self._libobjc.objc_autoreleasePoolPop(pool)
+
+
+def _detect_title_card_bytes_vision(image_bytes: bytes) -> bool:
+    """Detect text-heavy OG title cards / boilerplate share banners using Apple Vision OCR.
+
+    Matches the iOS/macOS client detector (VNRecognizeTextRequest fast, confidence >= 0.4,
+    cumulative text bounding-box area >= 3% of image area) so server-side cover curation
+    rejects text banners early and triggers editorial cover generation instead.
+    Returns False cleanly on non-Apple-Silicon-macOS platforms.
+    """
+    global _VISION_OCR_BRIDGE, _VISION_OCR_INIT_FAILED
+    if not image_bytes or sys.platform != "darwin" or platform.machine().lower() != "arm64":
+        return False
+    with _VISION_OCR_LOCK:
+        if _VISION_OCR_INIT_FAILED:
+            return False
+        if _VISION_OCR_BRIDGE is None:
+            try:
+                _VISION_OCR_BRIDGE = _MacVisionOCRBridge()
+            except Exception:
+                _VISION_OCR_INIT_FAILED = True
+                log.debug("Apple Vision OCR bridge unavailable for reading cover filtering", exc_info=True)
+                return False
+        try:
+            area = _VISION_OCR_BRIDGE.recognized_text_area(image_bytes)
+            return area >= VISION_TITLE_CARD_AREA_THRESHOLD
+        except Exception:
+            log.debug("Apple Vision OCR cover check failed", exc_info=True)
+            return False
+
+
+def _write_title_card_sidecar(image_path: Path, is_title_card: bool) -> None:
+    sidecar = image_path.with_name(f"{image_path.name}.tc")
+    with contextlib.suppress(OSError):
+        tmp = image_path.with_name(f".{image_path.name}.tc.{os.getpid()}.tmp")
+        tmp.write_text("1" if is_title_card else "0", encoding="utf-8")
+        tmp.replace(sidecar)
+
+
+def is_cached_cover_title_card(
+    image_path: Path,
+    *,
+    title_card_detector: Callable[[bytes], bool] | None = None,
+    allow_ocr: bool = True,
+) -> bool | None:
+    """Check cached .tc verdict for a cover image, optionally running OCR once to populate it.
+
+    Returns None when allow_ocr is False and no cached .tc sidecar exists yet.
+    """
+    sidecar = image_path.with_name(f"{image_path.name}.tc")
+    try:
+        if sidecar.is_file():
+            raw_flag = sidecar.read_text(encoding="utf-8").strip()
+            if raw_flag in ("0", "1"):
+                return raw_flag == "1"
+    except OSError:
+        pass
+    if not allow_ocr:
+        return None
+    try:
+        raw_bytes = image_path.read_bytes()
+    except OSError:
+        return False
+    detector = title_card_detector or _detect_title_card_bytes_vision
+    verdict = bool(detector(raw_bytes))
+    _write_title_card_sidecar(image_path, verdict)
+    return verdict
+
+
+def item_needs_cover_backfill(
+    item: dict[str, Any],
+    image_dir: Path,
+    *,
+    title_card_detector: Callable[[bytes], bool] | None = None,
+    allow_ocr: bool = True,
+) -> bool:
+    """Return True when a reading card has no usable local cover or holds a text title-card banner."""
+    fn = item.get("image_file")
+    if not is_safe_image_filename(fn):
+        return True
+    if bool(item.get("image_is_title_card")):
+        return True
+    image_path = image_dir / str(fn)
+    if not image_path.is_file():
+        return True
+    verdict = is_cached_cover_title_card(
+        image_path,
+        title_card_detector=title_card_detector,
+        allow_ocr=allow_ocr,
+    )
+    if verdict is None:
+        # Unchecked legacy image: trigger background backfill thread to OCR once off the event loop.
+        return True
+    return verdict
+
+
 def _fetch_page_status_and_html(url: str, *, timeout: float = 12.0) -> tuple[int | None, str, str]:
     """Fetch a candidate URL once. Returns (http_status_or_None, final_url, html_text)."""
     parsed = urllib.parse.urlsplit(url)
@@ -1958,8 +2188,11 @@ def _process_and_save_cover_image(
     raw_bytes: bytes,
     image_url: str,
     image_dir: Path,
+    *,
+    check_title_card: bool = True,
+    title_card_detector: Callable[[bytes], bool] | None = None,
 ) -> tuple[str | None, bool]:
-    """Validate dimensions/aspect ratio, downscale to JPEG, and save. Returns (filename, is_title_card)."""
+    """Validate dimensions/aspect ratio, filter title cards, downscale to JPEG, and save."""
     try:
         from PIL import Image
     except ImportError:
@@ -1975,7 +2208,9 @@ def _process_and_save_cover_image(
             if aspect < MIN_IMAGE_ASPECT or aspect > MAX_IMAGE_ASPECT:
                 return None, False
 
-            is_title_card = _is_known_title_card_url(image_url)
+            is_title_card = check_title_card and _is_known_title_card_url(image_url)
+            if is_title_card:
+                return None, True
 
             if img.mode in ("RGBA", "LA", "P"):
                 bg = Image.new("RGB", img.size, (248, 246, 242))
@@ -1996,6 +2231,11 @@ def _process_and_save_cover_image(
     except Exception:
         return None, False
 
+    if check_title_card:
+        detector = title_card_detector or _detect_title_card_bytes_vision
+        if detector(jpeg_bytes):
+            return None, True
+
     digest = hashlib.sha256(jpeg_bytes).hexdigest()[:24]
     filename = f"{digest}.jpg"
     image_dir.mkdir(parents=True, exist_ok=True)
@@ -2004,7 +2244,8 @@ def _process_and_save_cover_image(
         tmp = image_dir / f".{filename}.{os.getpid()}.tmp"
         tmp.write_bytes(jpeg_bytes)
         tmp.replace(target)
-    return filename, is_title_card
+    _write_title_card_sidecar(target, False)
+    return filename, False
 
 
 def prune_old_briefing_images(image_dir: Path, *, max_age_days: int = IMAGE_RETENTION_DAYS, now: float | None = None) -> int:
@@ -2012,12 +2253,21 @@ def prune_old_briefing_images(image_dir: Path, *, max_age_days: int = IMAGE_RETE
         return 0
     cutoff = (time.time() if now is None else float(now)) - max_age_days * 86400
     removed = 0
-    for path in image_dir.iterdir():
-        if not path.is_file() or not is_safe_image_filename(path.name):
+    for path in list(image_dir.iterdir()):
+        if not path.is_file():
+            continue
+        if path.name.endswith(".jpg.tc"):
+            parent_img = image_dir / path.name[:-3]
+            if not parent_img.is_file():
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+            continue
+        if not is_safe_image_filename(path.name):
             continue
         try:
             if path.stat().st_mtime < cutoff:
                 path.unlink(missing_ok=True)
+                path.with_name(f"{path.name}.tc").unlink(missing_ok=True)
                 removed += 1
         except OSError:
             continue
@@ -2069,6 +2319,7 @@ def fill_missing_covers(
     image_dir: Path,
     *,
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None,
+    title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
     on_item_updated: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> int:
@@ -2079,8 +2330,7 @@ def fill_missing_covers(
     missing_indices = [
         idx
         for idx, item in enumerate(items)
-        if not is_safe_image_filename(item.get("image_file"))
-        or not (image_dir / str(item.get("image_file"))).is_file()
+        if item_needs_cover_backfill(item, image_dir, title_card_detector=title_card_detector, allow_ocr=True)
     ]
     if not missing_indices:
         return 0
@@ -2100,6 +2350,7 @@ def fill_missing_covers(
             raw_bytes,
             f"generated://{item_id}",
             image_dir,
+            check_title_card=False,
         )
         return idx, saved_name
 
@@ -2132,6 +2383,7 @@ def verify_and_enrich_items(
     page_fetcher: Callable[[str], tuple[int | None, str, str]] | None = None,
     image_downloader: Callable[[str], bytes | None] | None = None,
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
+    title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently verify live URLs (drop 404/410, keep 403/429), cache clean og:image covers,
@@ -2170,7 +2422,13 @@ def verify_and_enrich_items(
             raw_img = download_img(img_url)
             if not raw_img:
                 continue
-            saved_name, is_tc = _process_and_save_cover_image(raw_img, img_url, image_dir)
+            saved_name, is_tc = _process_and_save_cover_image(
+                raw_img,
+                img_url,
+                image_dir,
+                check_title_card=True,
+                title_card_detector=title_card_detector,
+            )
             if saved_name and not is_tc:
                 image_file = saved_name
                 image_is_title_card = False
@@ -2196,7 +2454,13 @@ def verify_and_enrich_items(
 
     surviving = [r for r in results if r is not None]
     if surviving and cover_generator is not None and (stop is None or not stop.is_set()):
-        fill_missing_covers(surviving, image_dir, cover_generator=cover_generator, stop=stop)
+        fill_missing_covers(
+            surviving,
+            image_dir,
+            cover_generator=cover_generator,
+            title_card_detector=title_card_detector,
+            stop=stop,
+        )
 
     with contextlib.suppress(Exception):
         prune_old_briefing_images(image_dir)
@@ -2908,9 +3172,10 @@ def backfill_missing_reading_covers(
     day: str | None = None,
     now: float | None = None,
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
+    title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
 ) -> int:
-    """Backfill generated editorial covers for any existing reading card missing a local cover file."""
+    """Backfill generated editorial covers for any existing reading card missing a usable local cover."""
     base = Path(data_dir)
     now_ts = time.time() if now is None else float(now)
     target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
@@ -2925,6 +3190,7 @@ def backfill_missing_reading_covers(
         raw_items,
         store.images_dir,
         cover_generator=resolved_cover_gen,
+        title_card_detector=title_card_detector,
         stop=stop,
         on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
     )
