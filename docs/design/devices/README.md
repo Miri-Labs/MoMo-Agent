@@ -1,6 +1,6 @@
 # README device illustration
 
-The English and Chinese README illustrations use three freely downloadable 3D models, rendered together with one orthographic camera. They illustrate Watch capture, iPhone transcription, and the Mac agent. The pictured hardware models are examples, not minimum hardware requirements. The watch displays MoMo's recording screen and the phone displays MoMo's chat home, using the existing localized screenshots in `docs/assets/watch-and-iphone-en.png` and `docs/assets/watch-and-iphone-zh.png`. The screenshots are mapped onto the actual 3D screen planes; the Mac mini has no display.
+The English and Chinese README illustrations use three freely downloadable 3D models, rendered together with one orthographic camera. They illustrate Watch capture, iPhone transcription, and the Mac agent. The pictured hardware models are examples, not minimum hardware requirements. The watch displays MoMo's recording screen and the phone displays MoMo's chat home, using the localized screenshots kept in `docs/design/readme-showcase/screens/`. The screenshots are mapped onto the actual 3D screen planes; the Mac mini has no display.
 
 ## Attribution and license
 
@@ -12,7 +12,7 @@ All three source models were downloaded for free from Sketchfab on 2026-10-30. *
 | iphone 17 pro max | [izatrcsldssb](https://sketchfab.com/izatrcsldssb) | [Free 3D model](https://sketchfab.com/3d-models/iphone-17-pro-max-d24511d4d7534a4b89efdcf8fb6fae88) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | Mac Mini M4 | [B41dur](https://sketchfab.com/B41dur) | [Free 3D model](https://sketchfab.com/3d-models/mac-mini-m4-0f077eb1cbb04a97a46ed5d7bdf78a51) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
-Modifications: dimensions calibrated to the listed hardware; three-quarter orientation; shared lighting and composition; watch sport band curved from the supplied flat pose while keeping the case rigid; adjusted Mac body and port materials; simplified phone glass; MoMo screenshots cropped from the existing README artwork and applied as watch/phone screen textures; localized labels. These are independent community models, not Apple CAD drawings. Small modelling details, including ports, can differ from the actual products.
+Modifications: dimensions calibrated to the listed hardware; three-quarter orientation; shared lighting and composition; watch sport band curved from the supplied flat pose while keeping the case rigid; adjusted Mac body and port materials; simplified phone glass; MoMo screenshots from `docs/design/readme-showcase/screens/` and applied as watch/phone screen textures; localized labels. These are independent community models, not Apple CAD drawings. Small modelling details, including ports, can differ from the actual products.
 
 The adapted device imagery in `docs/assets/devices-3d-en.png` and `docs/assets/devices-3d-zh.png` retains the above attribution and respective CC BY-NC / CC BY 4.0 notices. Apple device names and marks belong to Apple; the MoMo avatar remains the project's existing brand asset. No creator or Apple endorsement is implied.
 

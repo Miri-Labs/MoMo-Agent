@@ -47,21 +47,21 @@ Your **Mac serves as your private personal backend**—running Apple Silicon Cor
 #### 1. Wrist Capture, Proactive Butler, Illustrated Journal & Mobile Memory (`watchOS` + `iOS`)
 
 <p align="center">
-  <img src="docs/assets/watch-and-iphone-en.png" width="100%" alt="Apple Watch Capture, Proactive Momo Butler, Illustrated Transcripts, and Living Memory Vault on iPhone" />
+  <img src="docs/assets/watch-and-iphone-en.png" width="100%" alt="Apple Watch recording screen next to three iPhones showing MoMo chat, the transcript timeline, and the memory vault." />
 </p>
 
-- **1. Apple Watch All-Day Capture**: Hands-free wrist recording with live waveform, one-tap mute & bookmark, and fast automatic sync to iPhone.
-- **2. Proactive Butler & Morning Briefing**: Start each day with a tailored briefing and ask Momo anything across your conversations, tasks, and schedule.
-- **3. Illustrated Journal & Timeline**: Browse daily life illustrations, footprint map, and speaker-aware transcripts with silence-skipping playback.
-- **4. Self-Organizing Memory Vault**: Explore multi-level project, people, and journal notes on the go, jump back to original audio, or refine memories in one sentence.
+- **Capture — Apple Watch All-Day Recording**: Hands-free wrist recording with live waveform, one-tap mute & bookmark, and fast automatic sync to iPhone.
+- **Ask MoMo — Proactive Butler & Morning Briefing**: Start each day with a tailored briefing and ask Momo anything across your conversations, tasks, and schedule.
+- **Look Back — Illustrated Journal & Timeline**: Browse daily life illustrations, footprint map, and speaker-aware transcripts with silence-skipping playback.
+- **Remember — Self-Organizing Memory Vault**: Explore multi-level project, people, and journal notes on the go, jump back to original audio, or refine memories in one sentence.
 
 #### 2. Self-Hosted Mac Hub, Living Memory Reader & Flexible AI Subscriptions (`macOS`)
 
 <p align="center">
-  <img src="docs/assets/mac-agent-en.png" width="100%" alt="MoMo Agent on Mac: Living Memory Vault and Subscription Model Switching" />
+  <img src="docs/assets/mac-agent-en.png" width="100%" alt="Two MoMo Agent windows on Mac: a chat that files reminders, overlapping a linked memory vault note." />
 </p>
 
-- **Left — Proactive Steward & Closed-Loop Actions**: Hear your spoken commitments turn into Apple Reminders automatically, or tell Momo in one sentence to split a note and sync a speaker voiceprint back to iPhone.
+- **Left — Chat That Gets Things Done**: Hear your spoken commitments turn into Apple Reminders automatically, or tell Momo in one sentence to split a note and sync a speaker voiceprint back to iPhone.
 - **Right — Multi-Level Memory Vault**: Browse your self-organized Markdown knowledge tree, follow bidirectional links and backlinks, replay cited voice clips, and switch across **Codex** or **Claude** subscriptions anytime.
 
 ---
