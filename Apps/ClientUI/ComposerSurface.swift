@@ -184,7 +184,12 @@ import UIKit
 @MainActor
 final class NativeComposerController {
     weak var textView: ComposerUITextView?
+    /// Non-`@Observable` focus mirror so `UITextViewDelegate.textViewDidBeginEditing` /
+    /// `textViewDidEndEditing` never mutate SwiftUI `@State` synchronously inside
+    /// `becomeFirstResponder()` / `resignFirstResponder()`.
+    var isFocused: Bool = false
     private var pendingFocus: (active: Bool, moveCaretToEnd: Bool) = (false, false)
+    private var focusGeneration: UInt64 = 0
 
     func attach(_ view: ComposerUITextView) {
         textView = view
@@ -192,16 +197,17 @@ final class NativeComposerController {
             guard let self, let view, self.pendingFocus.active else { return }
             let moveEnd = self.pendingFocus.moveCaretToEnd
             self.pendingFocus = (false, false)
-            self.applyFocus(to: view, moveCaretToEnd: moveEnd)
+            self.scheduleFocus(on: view, moveCaretToEnd: moveEnd)
         }
         if pendingFocus.active, view.window != nil {
             let moveEnd = pendingFocus.moveCaretToEnd
             pendingFocus = (false, false)
-            applyFocus(to: view, moveCaretToEnd: moveEnd)
+            scheduleFocus(on: view, moveCaretToEnd: moveEnd)
         }
     }
 
     func focus(moveCaretToEnd: Bool = false) {
+        focusGeneration &+= 1
         guard let textView else {
             pendingFocus = (true, moveCaretToEnd)
             return
@@ -211,11 +217,16 @@ final class NativeComposerController {
             return
         }
         pendingFocus = (false, false)
-        applyFocus(to: textView, moveCaretToEnd: moveCaretToEnd)
+        scheduleFocus(on: textView, moveCaretToEnd: moveCaretToEnd)
+    }
+
+    func cancelPendingFocus() {
+        focusGeneration &+= 1
+        pendingFocus = (false, false)
     }
 
     func blur() {
-        pendingFocus = (false, false)
+        cancelPendingFocus()
         guard let textView, textView.isFirstResponder else { return }
         textView.resignFirstResponder()
     }
@@ -232,14 +243,39 @@ final class NativeComposerController {
         return textView.text ?? ""
     }
 
-    private func applyFocus(to textView: ComposerUITextView, moveCaretToEnd: Bool) {
-        if !textView.isFirstResponder {
-            textView.becomeFirstResponder()
+    /// Defers programmatic `becomeFirstResponder()` to the next RunLoop turn so it never runs
+    /// synchronously inside SwiftUI's `.onChange` / `updateUIView` / `didMoveToWindow` commit
+    /// transaction, preventing `UIKeyboardTaskQueue` contention during tab transitions.
+    private func scheduleFocus(on textView: ComposerUITextView, moveCaretToEnd: Bool) {
+        focusGeneration &+= 1
+        let gen = focusGeneration
+        DispatchQueue.main.async { [weak self, weak textView] in
+            guard let self, let textView, self.focusGeneration == gen, textView.window != nil else { return }
+            self.applyFocus(to: textView, moveCaretToEnd: moveCaretToEnd)
         }
-        if moveCaretToEnd {
-            let end = ((textView.text ?? "") as NSString).length
-            textView.selectedRange = NSRange(location: end, length: 0)
-            textView.scrollRangeToVisible(textView.selectedRange)
+    }
+
+    private func applyFocus(to textView: ComposerUITextView, moveCaretToEnd: Bool) {
+        // Position the caret BEFORE `becomeFirstResponder()` so UIKit starts the keyboard /
+        // IME session once with the final selection rather than issuing a mid-handshake
+        // selection-change IPC to `UIKeyboardTaskQueue`.
+        let endRange: NSRange? = moveCaretToEnd
+            ? NSRange(location: ((textView.text ?? "") as NSString).length, length: 0)
+            : nil
+        if let endRange, textView.selectedRange != endRange {
+            textView.selectedRange = endRange
+        }
+        if !textView.isFirstResponder {
+            _ = textView.becomeFirstResponder()
+        }
+        if let endRange {
+            // Defer caret scrolling to the next turn after height / bounds settle.
+            let gen = focusGeneration
+            DispatchQueue.main.async { [weak self, weak textView] in
+                guard let self, let textView, self.focusGeneration == gen, textView.window != nil else { return }
+                let clampedEnd = min(endRange.location, ((textView.text ?? "") as NSString).length)
+                textView.scrollRangeToVisible(NSRange(location: clampedEnd, length: 0))
+            }
         }
     }
 }
@@ -293,9 +329,16 @@ final class ComposerUITextView: UITextView {
         textColor = ink
         tintColor = ink
         allowsEditingTextAttributes = false
-        isScrollEnabled = false
+        if #available(iOS 18.0, *) {
+            supportsAdaptiveImageGlyph = false
+        }
+        // Keep `isScrollEnabled = true` permanently so importing a long (>5-line) Today draft
+        // never flips TextKit 2 between non-scrolling and scrolling container modes right before
+        // `becomeFirstResponder()`. Single-line drafts still cannot bounce or show scrollbars.
+        isScrollEnabled = true
+        bounces = false
         showsHorizontalScrollIndicator = false
-        showsVerticalScrollIndicator = true
+        showsVerticalScrollIndicator = false
         alwaysBounceVertical = false
         alwaysBounceHorizontal = false
         contentInsetAdjustmentBehavior = .never
@@ -367,8 +410,11 @@ final class ComposerUITextView: UITextView {
         let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         let clamped = min(maxHeight, max(minBoxHeight, ceil(fitting)))
         let shouldScroll = fitting > maxHeight + 1.0
-        if isScrollEnabled != shouldScroll {
-            isScrollEnabled = shouldScroll
+        if showsVerticalScrollIndicator != shouldScroll {
+            showsVerticalScrollIndicator = shouldScroll
+        }
+        if bounces != shouldScroll {
+            bounces = shouldScroll
         }
         if contentOffset.x != 0 {
             contentOffset.x = 0
@@ -411,7 +457,7 @@ struct NativeComposerTextView: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView, context: Context) -> CGSize? {
         // Strictly honor SwiftUI's finite proposed width (including 0pt min-width probes) so a
-        // non-scrolling UITextView containing a long single-line draft never expands past screen width.
+        // UITextView containing a long single-line draft never expands past screen width.
         let width: CGFloat
         if let proposedWidth = proposal.width, proposedWidth.isFinite {
             width = max(0, proposedWidth)
@@ -488,6 +534,12 @@ struct NativeComposerTextView: UIViewRepresentable {
                 }
             }
         }
+    }
+
+    static func dismantleUIView(_ uiView: ComposerUITextView, coordinator: Coordinator) {
+        uiView.onWindowAttached = nil
+        uiView.onHeightChange = nil
+        uiView.delegate = nil
     }
 
     @MainActor

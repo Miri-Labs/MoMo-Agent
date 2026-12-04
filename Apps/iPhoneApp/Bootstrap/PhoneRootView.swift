@@ -11,6 +11,7 @@ struct PhoneRootView: View {
     @State private var notebookTarget: String?
     @State private var discussionRequest: UUID?
     @State private var composerFocusToken: UInt64 = 0
+    @State private var todoFocusTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -39,7 +40,13 @@ struct PhoneRootView: View {
         } message: { notice in
             Text(verbatim: notice.message)
         }
-        .onChange(of: selectedTab) { _, _ in updateChatVisibility() }
+        .onChange(of: selectedTab) { _, tab in
+            if tab != .chat {
+                todoFocusTask?.cancel()
+                todoFocusTask = nil
+            }
+            updateChatVisibility()
+        }
         .onChange(of: showingSettings) { _, _ in updateChatVisibility() }
         .onChange(of: scenePhase) { _, _ in updateChatVisibility() }
         .task {
@@ -98,8 +105,13 @@ struct PhoneRootView: View {
                                     store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
                                 }
                                 selectedTab = .chat
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(80))
+                                todoFocusTask?.cancel()
+                                todoFocusTask = Task { @MainActor in
+                                    // Let the iOS TabView transition and multi-line composer height commit
+                                    // settle before requesting first responder so UIKeyboardTaskQueue never
+                                    // races an in-flight tab / safeAreaInset relayout.
+                                    try? await Task.sleep(for: .milliseconds(220))
+                                    guard !Task.isCancelled, selectedTab == .chat else { return }
                                     composerFocusToken &+= 1
                                 }
                             },
