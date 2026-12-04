@@ -117,6 +117,30 @@ final class PhoneHealthReader: PhoneHealthReading {
         try await readSnapshot(now: now, start: start, calendar: calendar).observations
     }
 
+    private nonisolated static func sanitizedProvenance(name: String, bundle: String) -> (name: String, bundle: String) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBundle = bundle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = trimmedName.isEmpty ? "Apple Health" : String(trimmedName.prefix(256))
+        let safeBundle = trimmedBundle.isEmpty ? "com.apple.Health" : String(trimmedBundle.prefix(256))
+        return (safeName, safeBundle)
+    }
+
+    private nonisolated static func finiteNonNegative(_ value: Double, max upperBound: Double? = nil) -> Double {
+        guard value.isFinite, value >= 0 else { return 0 }
+        if let upperBound {
+            return min(value, upperBound)
+        }
+        return value
+    }
+
+    private nonisolated static func isValidObservationValue(_ value: Double, for metric: String) -> Bool {
+        guard value.isFinite else { return false }
+        if metric == "wrist_temperature" {
+            return (-25.0...45.0).contains(value)
+        }
+        return value >= 0
+    }
+
     func readSnapshot(now: Date, start: Date, calendar: Calendar) async throws -> PhoneHealthReadResult {
         var observations: [HealthSnapshot.Observation] = []
 
@@ -138,7 +162,7 @@ final class PhoneHealthReader: PhoneHealthReading {
                     options: .cumulativeSum,
                     from: window.start,
                     to: window.end
-                ), total.isFinite {
+                ), Self.isValidObservationValue(total, for: spec.metric) {
                     observations.append(.init(
                         metric: spec.metric,
                         unit: spec.unitLabel,
@@ -168,21 +192,32 @@ final class PhoneHealthReader: PhoneHealthReading {
                         from: window.start,
                         to: window.end,
                         average: true
-                    ), avg.isFinite {
-                        observations.append(.init(
-                            metric: spec.metric,
-                            unit: spec.unitLabel,
-                            value: avg * spec.scale,
-                            start: window.start,
-                            end: window.end,
-                            sourceName: "Apple Health · 每日均值",
-                            sourceBundle: "com.apple.Health.daily_avg"
-                        ))
+                    ) {
+                        let scaled = avg * spec.scale
+                        if Self.isValidObservationValue(scaled, for: spec.metric) {
+                            observations.append(.init(
+                                metric: spec.metric,
+                                unit: spec.unitLabel,
+                                value: scaled,
+                                start: window.start,
+                                end: window.end,
+                                sourceName: "Apple Health · 每日均值",
+                                sourceBundle: "com.apple.Health.daily_avg"
+                            ))
+                        }
                     }
                 }
             }
         }
 
+        // Deduplicate on the exact server key (metric, rounded start ms, sourceBundle) so HealthKit
+        // overlaps or DST boundaries can never produce a 400 duplicate-observation rejection.
+        var seenObservationKeys = Set<String>()
+        observations = observations.filter { obs in
+            let roundedMillis = Int64((obs.start * 1000.0).rounded())
+            let key = "\(obs.metric)|\(roundedMillis)|\(obs.sourceBundle)"
+            return seenObservationKeys.insert(key).inserted
+        }
         if observations.count > 150 {
             observations = Array(observations.suffix(150))
         }
@@ -265,20 +300,24 @@ final class PhoneHealthReader: PhoneHealthReading {
                         return
                     }
                     let rawValue = sample.quantity.doubleValue(for: hkUnit) * scale
-                    guard rawValue.isFinite else {
+                    guard Self.isValidObservationValue(rawValue, for: metric) else {
                         continuation.resume(returning: nil)
                         return
                     }
                     let clampedStart = max(start, min(end, sample.startDate))
                     let clampedEnd = max(clampedStart, min(end, sample.endDate))
+                    let provenance = Self.sanitizedProvenance(
+                        name: sample.sourceRevision.source.name,
+                        bundle: sample.sourceRevision.source.bundleIdentifier
+                    )
                     let obs = HealthSnapshot.Observation(
                         metric: metric,
                         unit: unitLabel,
                         value: rawValue,
                         start: clampedStart,
                         end: clampedEnd,
-                        sourceName: sample.sourceRevision.source.name,
-                        sourceBundle: sample.sourceRevision.source.bundleIdentifier
+                        sourceName: provenance.name,
+                        sourceBundle: provenance.bundle
                     )
                     continuation.resume(returning: obs)
                 }
@@ -397,20 +436,24 @@ final class PhoneHealthReader: PhoneHealthReading {
                 sourceSleepWeights[key] = entry
             }
 
-            let deepSeconds = mergedDuration(deepIntervals)
-            let coreSeconds = mergedDuration(coreIntervals)
-            let remSeconds = mergedDuration(remIntervals)
-            let awakeSeconds = mergedDuration(awakeIntervals)
+            let maxSleepSeconds: Double = 3 * 86400
+            let deepSeconds = Self.finiteNonNegative(mergedDuration(deepIntervals), max: maxSleepSeconds)
+            let coreSeconds = Self.finiteNonNegative(mergedDuration(coreIntervals), max: maxSleepSeconds)
+            let remSeconds = Self.finiteNonNegative(mergedDuration(remIntervals), max: maxSleepSeconds)
+            let awakeSeconds = Self.finiteNonNegative(mergedDuration(awakeIntervals), max: maxSleepSeconds)
             let allAsleepIntervals = deepIntervals + coreIntervals + remIntervals + unspecIntervals
-            let asleepSeconds = mergedDuration(allAsleepIntervals)
-            let inBedSeconds = mergedDuration(inBedIntervals + allAsleepIntervals + awakeIntervals)
+            let asleepSeconds = Self.finiteNonNegative(mergedDuration(allAsleepIntervals), max: maxSleepSeconds)
+            let inBedSeconds = Self.finiteNonNegative(mergedDuration(inBedIntervals + allAsleepIntervals + awakeIntervals), max: maxSleepSeconds)
 
             guard asleepSeconds > 0 || inBedSeconds > 0 else { continue }
             let dominantSource = sourceSleepWeights.values.max(by: { $0.seconds < $1.seconds })
                 ?? (cluster[0].sourceName, cluster[0].sourceBundle, 0)
+            let provenance = Self.sanitizedProvenance(name: dominantSource.name, bundle: dominantSource.bundle)
+            let sessionID = "sleep-\(Int(sessionStart))-\(Int(sessionEnd))"
+            if sessions.contains(where: { $0.id == sessionID }) { continue }
 
             sessions.append(.init(
-                id: "sleep-\(Int(sessionStart))-\(Int(sessionEnd))",
+                id: sessionID,
                 start: sessionStart,
                 end: sessionEnd,
                 asleepSeconds: asleepSeconds,
@@ -419,8 +462,8 @@ final class PhoneHealthReader: PhoneHealthReading {
                 coreSeconds: coreSeconds,
                 remSeconds: remSeconds,
                 awakeSeconds: awakeSeconds,
-                sourceName: dominantSource.name,
-                sourceBundle: dominantSource.bundle
+                sourceName: provenance.name,
+                sourceBundle: provenance.bundle
             ))
         }
 
@@ -461,21 +504,34 @@ final class PhoneHealthReader: PhoneHealthReading {
                     }
                     let workouts = (samples as? [HKWorkout]) ?? []
                     let energyType = HKQuantityType(.activeEnergyBurned)
-                    let summaries: [HealthSnapshot.WorkoutSummary] = workouts.map { workout in
+                    let summaries: [HealthSnapshot.WorkoutSummary] = workouts.compactMap { workout in
                         let energy = workout.statistics(for: energyType)?.sumQuantity()?.doubleValue(for: .kilocalorie())
                         let distance = workout.totalDistance?.doubleValue(for: .meter())
-                        let wStart = workout.startDate.timeIntervalSince1970
-                        let wEnd = max(wStart, min(end.timeIntervalSince1970 + 30, workout.endDate.timeIntervalSince1970))
+                        let windowEndSec = end.timeIntervalSince1970
+                        let windowStartSec = start.timeIntervalSince1970
+                        let rawStart = workout.startDate.timeIntervalSince1970
+                        let rawEnd = workout.endDate.timeIntervalSince1970
+                        guard rawStart.isFinite, rawEnd.isFinite, rawStart > 0 else { return nil }
+                        let wStart = min(rawStart, windowEndSec)
+                        let wEnd = max(wStart, min(windowEndSec + 30, rawEnd))
+                        guard wEnd >= windowStartSec else { return nil }
+                        // Clamp absurd unended workout durations to <= 3 days so both current and legacy
+                        // Mac servers accept the snapshot without wedging Health sync.
+                        let clampedDuration = Self.finiteNonNegative(workout.duration, max: 3 * 86400)
+                        let provenance = Self.sanitizedProvenance(
+                            name: workout.sourceRevision.source.name,
+                            bundle: workout.sourceRevision.source.bundleIdentifier
+                        )
                         return HealthSnapshot.WorkoutSummary(
                             id: workout.uuid.uuidString.lowercased(),
                             activityType: Self.workoutActivityIdentifier(workout.workoutActivityType),
                             start: wStart,
                             end: wEnd,
-                            durationSeconds: max(0, workout.duration),
+                            durationSeconds: clampedDuration,
                             activeEnergyKcal: (energy?.isFinite == true && energy! >= 0) ? energy : nil,
                             distanceMeters: (distance?.isFinite == true && distance! > 0) ? distance : nil,
-                            sourceName: workout.sourceRevision.source.name,
-                            sourceBundle: workout.sourceRevision.source.bundleIdentifier
+                            sourceName: provenance.name,
+                            sourceBundle: provenance.bundle
                         )
                     }
                     continuation.resume(returning: summaries.sorted { $0.start < $1.start })
@@ -510,9 +566,10 @@ final class PhoneHealthReader: PhoneHealthReading {
                         continuation.resume(throwing: error)
                         return
                     }
-                    let mapped: [HealthSnapshot.ActivityRingSummary] = (summaries ?? []).compactMap { summary in
+                    var byDate: [String: HealthSnapshot.ActivityRingSummary] = [:]
+                    for summary in summaries ?? [] {
                         let comps = summary.dateComponents(for: queryCalendar)
-                        guard let year = comps.year, let month = comps.month, let day = comps.day else { return nil }
+                        guard let year = comps.year, let month = comps.month, let day = comps.day else { continue }
                         let dateString = String(format: "%04d-%02d-%02d", year, month, day)
                         let activeEnergy = summary.activeEnergyBurned.doubleValue(for: .kilocalorie())
                         let activeEnergyGoal = summary.activeEnergyBurnedGoal.doubleValue(for: .kilocalorie())
@@ -520,16 +577,17 @@ final class PhoneHealthReader: PhoneHealthReading {
                         let exerciseGoal = summary.exerciseTimeGoal?.doubleValue(for: .minute()) ?? 0
                         let stand = summary.appleStandHours.doubleValue(for: .count())
                         let standGoal = summary.standHoursGoal?.doubleValue(for: .count()) ?? 0
-                        return HealthSnapshot.ActivityRingSummary(
+                        byDate[dateString] = HealthSnapshot.ActivityRingSummary(
                             date: dateString,
-                            activeEnergyKcal: max(0, activeEnergy),
-                            activeEnergyGoalKcal: max(0, activeEnergyGoal),
-                            exerciseMinutes: max(0, exercise),
-                            exerciseGoalMinutes: max(0, exerciseGoal),
-                            standHours: max(0, stand),
-                            standGoalHours: max(0, standGoal)
+                            activeEnergyKcal: Self.finiteNonNegative(activeEnergy),
+                            activeEnergyGoalKcal: Self.finiteNonNegative(activeEnergyGoal),
+                            exerciseMinutes: Self.finiteNonNegative(exercise),
+                            exerciseGoalMinutes: Self.finiteNonNegative(exerciseGoal),
+                            standHours: Self.finiteNonNegative(stand),
+                            standGoalHours: Self.finiteNonNegative(standGoal)
                         )
-                    }.sorted { $0.date < $1.date }
+                    }
+                    let mapped = byDate.values.sorted { $0.date < $1.date }
                     continuation.resume(returning: Array(mapped.suffix(7)))
                 }
                 store.execute(query)

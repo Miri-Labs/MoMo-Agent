@@ -165,7 +165,7 @@ final class PhoneSourcesSync {
                 } else if preference(kind).pending != nil {
                     do {
                         try await deliver(kind)
-                    } catch let AgentClientError.http(code, _, _, _) where code == 400 || code == 409 || code == 422 {
+                    } catch let AgentClientError.http(code, _, _, _) where code == 400 || code == 409 || code == 413 || code == 422 {
                         // Drop poisoned/superseded pending snapshot and advance revision so a fresh snapshot can succeed.
                         var recovered = preference(kind)
                         recovered.pending = nil
@@ -214,7 +214,11 @@ final class PhoneSourcesSync {
                 return
             } catch {
                 if case AgentClientError.http(401, _, _, _) = error { background(); onAuthenticationRequired?(error); return }
-                onLinkFailure?(error)
+                if case AgentClientError.http(let code, _, _, _) = error, (400..<500).contains(code) {
+                    // 4xx proves the Mac link is reachable; avoid triggering transport failover on client validation errors.
+                } else {
+                    onLinkFailure?(error)
+                }
                 failures[kind] = preference(kind).enabled ? String(localized: "尚未同步到 Mac，连接后重试。") : String(localized: "连接 Mac 后移除副本。")
                 return
             }
@@ -387,7 +391,23 @@ final class PhoneDeviceTelemetrySync {
                 watch: nil
             )
             try commit(next)
-            try await deliverPending()
+            do {
+                try await deliverPending()
+            } catch let AgentClientError.http(code, _, _, _) where code == 409 {
+                var bumped = state
+                bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
+                bumped.pending = DeviceTelemetrySnapshot(
+                    device: deviceID,
+                    revision: bumped.revision,
+                    state: "disabled",
+                    observedAt: Date(),
+                    timezone: TimeZone.current.identifier,
+                    phone: nil,
+                    watch: nil
+                )
+                try commit(bumped)
+                try await deliverPending()
+            }
             failure = nil
         } catch {
             failure = enabled
@@ -409,7 +429,36 @@ final class PhoneDeviceTelemetrySync {
             guard state.enabled || state.pending != nil else { break }
             do {
                 try Task.checkCancellation()
-                try await deliverPending()
+                if !state.enabled {
+                    do {
+                        try await deliverPending()
+                    } catch let AgentClientError.http(code, _, _, _) where code == 409 {
+                        var bumped = state
+                        bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
+                        bumped.pending = DeviceTelemetrySnapshot(
+                            device: deviceID,
+                            revision: bumped.revision,
+                            state: "disabled",
+                            observedAt: Date(),
+                            timezone: TimeZone.current.identifier,
+                            phone: nil,
+                            watch: nil
+                        )
+                        try commit(bumped)
+                        try await deliverPending()
+                    }
+                } else if state.pending != nil {
+                    do {
+                        try await deliverPending()
+                    } catch let AgentClientError.http(code, _, _, _) where code == 400 || code == 409 || code == 413 || code == 422 {
+                        var recovered = state
+                        recovered.pending = nil
+                        if code == 409 {
+                            recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
+                        }
+                        try commit(recovered)
+                    }
+                }
                 if state.enabled {
                     let now = Date()
                     let phone = Self.readPhoneTelemetry(near: directory)
@@ -426,7 +475,23 @@ final class PhoneDeviceTelemetrySync {
                         watch: watch
                     )
                     try commit(next)
-                    try await deliverPending()
+                    do {
+                        try await deliverPending()
+                    } catch let AgentClientError.http(code, _, _, _) where code == 409 {
+                        var bumped = state
+                        bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
+                        bumped.pending = DeviceTelemetrySnapshot(
+                            device: deviceID,
+                            revision: bumped.revision,
+                            state: "enabled",
+                            observedAt: now,
+                            timezone: TimeZone.current.identifier,
+                            phone: phone,
+                            watch: watch
+                        )
+                        try commit(bumped)
+                        try await deliverPending()
+                    }
                 }
                 failure = nil
             } catch is CancellationError {
@@ -438,7 +503,11 @@ final class PhoneDeviceTelemetrySync {
                     onAuthenticationRequired?(error)
                     return
                 }
-                onLinkFailure?(error)
+                if case AgentClientError.http(let code, _, _, _) = error, (400..<500).contains(code) {
+                    // 4xx proves the Mac link is reachable; avoid triggering transport failover.
+                } else {
+                    onLinkFailure?(error)
+                }
                 failure = deletionPending
                     ? String(localized: "连接 Mac 后移除设备状态副本。")
                     : String(localized: "尚未同步到 Mac，连接后自动重试。")

@@ -409,6 +409,7 @@ def public_application(service):
               '/momo/v1/briefing/editions',
               '/momo/v1/briefing/edition',
               '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
+              '/context/v1/health', '/context/v1/phone-sources', '/context/v1/device-telemetry',
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream', '/context/v1/audio/clip',
               '/context/v1/life-illustrations/manifest',
@@ -423,7 +424,8 @@ def public_application(service):
     @web.middleware
     async def record_arrival(request, handler):
         attempt = request.headers.get('X-MoMo-Connection-Attempt', '')
-        if request.path in routes and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
+        logged_route = request.path in routes or request.path.startswith('/momo/v1/briefing/reading/image/')
+        if logged_route and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt
             log.info('%.3f %s received %s', time.time(), attempt, request.path)
         response = await handler(request)

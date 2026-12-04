@@ -65,7 +65,7 @@ public extension AgentClient {
             path: ["momo", "v1", "briefing", "reading", "image", filename],
             method: "GET",
             timeout: 25,
-            bypassDataChannel: false
+            bypassDataChannel: true
         )
     }
 

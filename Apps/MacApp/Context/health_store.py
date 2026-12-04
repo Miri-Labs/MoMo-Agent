@@ -148,7 +148,7 @@ def sync_health(store, payload):
         if not (0 < w_start <= w_end <= end + 60 and w_end >= start):
             raise ValueError('Invalid workout interval')
         dur = _number(item['duration_seconds'])
-        if dur < 0 or dur > 3 * 86400:
+        if dur < 0 or dur > 10 * 86400:
             raise ValueError('Invalid workout duration_seconds')
         kcal_raw = item.get('active_energy_kcal')
         kcal = None if kcal_raw is None else float(_number(kcal_raw))

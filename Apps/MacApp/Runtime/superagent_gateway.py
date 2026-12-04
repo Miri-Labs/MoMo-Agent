@@ -2080,7 +2080,10 @@ class SuperAgentGateway:
                     and (now_ts - self._reading_cover_backfill_last_attempt.get(day, 0.0) >= 1800.0)
                 ):
                     ed = store.load_edition(day=day, fallback_recent_days=0)
-                    if ed.get("status") == "ready" and any(not it.get("image_file") for it in (ed.get("items") or [])):
+                    if ed.get("status") == "ready" and any(
+                        interest_reading.item_needs_cover_backfill(it, store.images_dir, allow_ocr=False)
+                        for it in (ed.get("items") or [])
+                    ):
                         self._schedule_reading_cover_backfill(day)
             if not self._is_today_todos_running() and (now_ts - self._today_todos_last_attempt.get(day, 0.0) >= 1800.0):
                 if not store.has_todos_for_day(day):

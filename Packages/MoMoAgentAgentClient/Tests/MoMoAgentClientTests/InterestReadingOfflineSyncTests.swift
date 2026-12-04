@@ -1,4 +1,7 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import MoMoAgentClient
 
@@ -396,7 +399,100 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(prefetchRequests.isEmpty, "Background adjacent-day prefetch must tag X-MoMo-Prefetch=1")
     }
 
+    @MainActor
+    func testCoverImagePrefetchRetriesTransientFailureAndResumesOnReconnectAndThrottledRefresh() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpegData = makeTestJPEGData()
+        let item = InterestReadingItem(
+            id: "ir_cover_1",
+            day: "2026-12-04",
+            title: "Clean Editorial Photo",
+            source: "Yamaha Music",
+            url: "https://example.org/guitar",
+            hook: "真实摄影封面应在瞬时超时后自动重试恢复",
+            reason: "测试封面图下载重试与重连补拉。",
+            imageFile: "0123456789abcdef01234567.jpg",
+            imageIsTitleCard: false
+        )
+        let transport = TodaySyncMockTransport(
+            initialTodos: [],
+            initialReadingItems: [item],
+            imageBytesByFilename: ["0123456789abcdef01234567.jpg": jpegData],
+            availableDays: ["2026-12-04"]
+        )
+        // First attempt times out transiently, second attempt within prefetchImages succeeds.
+        await transport.setImageFailuresRemaining(filename: "0123456789abcdef01234567.jpg", count: 1)
+
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.imageRetryDelay = .milliseconds(25)
+        store.configure(client: client, scope: "workspace-cover-retry-test")
+        await store.refresh(minimumInterval: 0)
+
+        for _ in 0..<40 {
+            if store.coverImageURL(for: item) != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(store.coverImageURL(for: item), "Transient cover download timeout must auto-retry and resolve")
+
+        // Now verify full failure recovers on throttled refresh(minimumInterval: 60) and same-scope configure reconnect.
+        let dir2 = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir2) }
+        let transport2 = TodaySyncMockTransport(
+            initialTodos: [],
+            initialReadingItems: [item],
+            imageBytesByFilename: ["0123456789abcdef01234567.jpg": jpegData],
+            availableDays: ["2026-12-04"]
+        )
+        await transport2.setImageFailuresRemaining(filename: "0123456789abcdef01234567.jpg", count: 2)
+        let client2 = try makeClient(transport: transport2)
+        let store2 = InterestReadingStore(directory: dir2)
+        store2.imageRetryDelay = .milliseconds(15)
+        store2.configure(client: client2, scope: "workspace-cover-resume-test")
+        await store2.refresh(minimumInterval: 0)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertNil(store2.coverImageURL(for: item), "Both initial attempts failed transiently")
+
+        // Throttled refresh(minimumInterval: 60) skips edition fetch but MUST still trigger missing cover prefetch.
+        await store2.refresh(minimumInterval: 60)
+        for _ in 0..<40 {
+            if store2.coverImageURL(for: item) != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(store2.coverImageURL(for: item), "Throttled refresh must retry missing cover images")
+    }
+
     // MARK: - Helpers
+
+    private func makeTestJPEGData() -> Data {
+        let width = 32
+        let height = 20
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 140, count: width * height * 4)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            pixels[i] = 90
+            pixels[i + 1] = 140
+            pixels[i + 2] = 180
+            pixels[i + 3] = 255
+        }
+        let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let cgImage = ctx.makeImage()!
+        let mutableData = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        CGImageDestinationFinalize(dest)
+        return mutableData as Data
+    }
 
     private func temporaryDirectory() -> URL {
         let url = FileManager.default.temporaryDirectory
@@ -427,6 +523,9 @@ private actor TodaySyncMockTransport: AgentTransport {
     private var offline = false
     private var mutationsOffline = false
     private var todos: [TodayTodoItem]
+    private var readingItems: [InterestReadingItem]
+    private var imageBytesByFilename: [String: Data]
+    private var imageFailuresRemaining: [String: Int] = [:]
     private var toggleValues: [Bool] = []
     private var firstToggleBarrier: (stream: AsyncStream<Void>, started: @Sendable () -> Void)?
     private var toggleCount = 0
@@ -437,12 +536,20 @@ private actor TodaySyncMockTransport: AgentTransport {
 
     init(
         initialTodos: [TodayTodoItem],
+        initialReadingItems: [InterestReadingItem] = [],
+        imageBytesByFilename: [String: Data] = [:],
         embedSummariesInEdition: Bool = false,
         availableDays: [String] = ["2026-12-03"]
     ) {
         self.todos = initialTodos
+        self.readingItems = initialReadingItems
+        self.imageBytesByFilename = imageBytesByFilename
         self.embedSummariesInEdition = embedSummariesInEdition
         self.availableDays = availableDays
+    }
+
+    func setImageFailuresRemaining(filename: String, count: Int) {
+        imageFailuresRemaining[filename] = count
     }
 
     func setOffline(_ value: Bool) {
@@ -521,13 +628,20 @@ private actor TodaySyncMockTransport: AgentTransport {
                     TodayEditionSummary(day: d, hasBriefing: true, readingCount: 0, preview: "摘要 \(d)", generatedAt: 1_764_720_000)
                 }
                 : []
+            let readingForDay = targetDay == (availableDays.first ?? "2026-12-03") ? readingItems : []
             let edition = TodayEdition(
                 day: targetDay,
                 briefingMarkdown: "## 今日脉络\n- 正常推进 (\(targetDay))",
                 briefingGeneratedAt: 1_764_720_000,
                 todosUpdatedAt: 1_764_720_000,
                 updatedAt: 1_764_720_000,
-                reading: InterestReadingFeed(day: targetDay, status: "empty", generatedAt: 1_764_720_000, items: [], generating: false),
+                reading: InterestReadingFeed(
+                    day: targetDay,
+                    status: readingForDay.isEmpty ? "empty" : "ready",
+                    generatedAt: 1_764_720_000,
+                    items: readingForDay,
+                    generating: false
+                ),
                 todos: targetDay == (availableDays.first ?? "2026-12-03") ? todos : [],
                 todosGenerating: false,
                 availableDays: availableDays,
@@ -592,6 +706,17 @@ private actor TodaySyncMockTransport: AgentTransport {
             return jsonStream(status: 200, object: ["ok": true])
 
         default:
+            if path.hasPrefix("/momo/v1/briefing/reading/image/") {
+                let filename = String(path.dropFirst("/momo/v1/briefing/reading/image/".count))
+                if let remaining = imageFailuresRemaining[filename], remaining > 0 {
+                    imageFailuresRemaining[filename] = remaining - 1
+                    throw URLError(.timedOut)
+                }
+                if let imageData = imageBytesByFilename[filename] {
+                    return byteStream(status: 200, data: imageData, contentType: "image/jpeg")
+                }
+                return jsonStream(status: 404, object: ["error": ["code": "not_found", "message": "Image not found"]])
+            }
             return jsonStream(status: 404, object: ["error": ["code": "not_found", "message": path]])
         }
     }
@@ -610,11 +735,11 @@ private actor TodaySyncMockTransport: AgentTransport {
         return byteStream(status: status, data: data)
     }
 
-    private func byteStream(status: Int, data: Data) -> AgentByteStream {
+    private func byteStream(status: Int, data: Data, contentType: String = "application/json") -> AgentByteStream {
         let stream = AsyncThrowingStream<Data, Error> { continuation in
             continuation.yield(data)
             continuation.finish()
         }
-        return AgentByteStream(status: status, contentType: "application/json", chunks: stream)
+        return AgentByteStream(status: status, contentType: contentType, chunks: stream)
     }
 }

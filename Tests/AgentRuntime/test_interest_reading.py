@@ -1288,6 +1288,128 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
                 out = fn({"id": "ir_123", "title": "Test Title", "hook": "Test Hook", "topic_slug": "test"})
                 self.assertEqual(out, gen_bytes)
 
+    def test_vision_title_card_filter_rejects_text_og_and_triggers_generated_cover(self) -> None:
+        self.assertTrue(ir._is_known_title_card_url("https://cdn.ncbi.nlm.nih.gov/pmc/cms/images/pmc-card-share.jpg?_=0"))
+        self.assertTrue(ir._is_known_title_card_url("https://media.nngroup.com/media/articles/opengraph_images/Slide16.png"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_dir = Path(tmp) / "briefing_images"
+            text_banner = _make_jpeg_bytes(1200, 628, color=(150, 20, 20))
+            gen_cover = _make_jpeg_bytes(1536, 1024, color=(200, 190, 175))
+            generated_for: list[str] = []
+
+            def fake_fetch(url: str):
+                return (
+                    200,
+                    url,
+                    '<html><head><meta property="og:image" content="https://example.org/banner.jpg"></head></html>',
+                )
+
+            def fake_gen(item: dict) -> bytes | None:
+                generated_for.append(str(item.get("title") or ""))
+                return gen_cover
+
+            enriched = ir.verify_and_enrich_items(
+                [
+                    {
+                        "title": "Text Banner Article",
+                        "source": "Example",
+                        "url": "https://example.org/post-with-text-banner",
+                        "hook": "Text-heavy OG card should be rejected before caching",
+                        "reason": "Verify OCR filter triggers generated editorial cover",
+                        "topic_slug": "ocr-filter-test",
+                    }
+                ],
+                img_dir,
+                day="2026-12-04",
+                page_fetcher=fake_fetch,
+                image_downloader=lambda _u: text_banner,
+                cover_generator=fake_gen,
+                title_card_detector=lambda _b: True,
+            )
+            self.assertEqual(len(enriched), 1)
+            self.assertEqual(generated_for, ["Text Banner Article"])
+            saved_fn = enriched[0]["image_file"]
+            self.assertIsNotNone(saved_fn)
+            self.assertFalse(enriched[0]["image_is_title_card"])
+            # Rejected banner was never persisted; only the generated cover + .tc=0 sidecar exist.
+            saved_jpegs = sorted(p.name for p in img_dir.glob("*.jpg"))
+            self.assertEqual(saved_jpegs, [saved_fn])
+            self.assertEqual((img_dir / f"{saved_fn}.tc").read_text().strip(), "0")
+            self.assertFalse(ir.item_needs_cover_backfill(enriched[0], img_dir, allow_ocr=False))
+
+    def test_backfill_replaces_legacy_title_card_image_without_event_loop_ocr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            bad_bytes = _make_jpeg_bytes(1200, 628, color=(12, 60, 140))
+            good_bytes = _make_jpeg_bytes(1200, 630, color=(40, 120, 80))
+            gen_bytes = _make_jpeg_bytes(1536, 1024, color=(215, 200, 180))
+
+            store.images_dir.mkdir(parents=True, exist_ok=True)
+            bad_fn = "aaaaaaaaaaaaaaaaaaaaaaaa.jpg"
+            good_fn = "bbbbbbbbbbbbbbbbbbbbbbbb.jpg"
+            (store.images_dir / bad_fn).write_bytes(bad_bytes)
+            (store.images_dir / good_fn).write_bytes(good_bytes)
+            (store.images_dir / f"{good_fn}.tc").write_text("0", encoding="utf-8")
+
+            store.save_edition(
+                "2026-12-04",
+                [
+                    {
+                        "id": "ir_bad_tc",
+                        "day": "2026-12-04",
+                        "title": "Legacy PMC Banner",
+                        "source": "BMJ",
+                        "url": "https://example.org/bmj",
+                        "hook": "Legacy text banner needs backfill",
+                        "reason": "Should be replaced",
+                        "image_file": bad_fn,
+                        "image_is_title_card": False,
+                    },
+                    {
+                        "id": "ir_good_photo",
+                        "day": "2026-12-04",
+                        "title": "Real Photo",
+                        "source": "Yamaha",
+                        "url": "https://example.org/yamaha",
+                        "hook": "Real photo stays untouched",
+                        "reason": "Keep real photo",
+                        "image_file": good_fn,
+                        "image_is_title_card": False,
+                    },
+                ],
+                status="ready",
+            )
+
+            # Fast event-loop check (allow_ocr=False) flags the unchecked legacy image without running OCR.
+            loaded_before = store.load_edition(day="2026-12-04")
+            by_id_before = {it["id"]: it for it in loaded_before["items"]}
+            self.assertTrue(ir.item_needs_cover_backfill(by_id_before["ir_bad_tc"], store.images_dir, allow_ocr=False))
+            self.assertFalse(ir.item_needs_cover_backfill(by_id_before["ir_good_photo"], store.images_dir, allow_ocr=False))
+
+            called_ids: list[str] = []
+
+            def fake_gen(item: dict) -> bytes | None:
+                called_ids.append(str(item.get("id") or ""))
+                return gen_bytes
+
+            filled = ir.backfill_missing_reading_covers(
+                base,
+                day="2026-12-04",
+                cover_generator=fake_gen,
+                title_card_detector=lambda raw: raw == bad_bytes,
+            )
+            self.assertEqual(filled, 1)
+            self.assertEqual(called_ids, ["ir_bad_tc"])
+
+            loaded_after = store.load_edition(day="2026-12-04")
+            by_id_after = {it["id"]: it for it in loaded_after["items"]}
+            self.assertNotEqual(by_id_after["ir_bad_tc"]["image_file"], bad_fn)
+            self.assertEqual(by_id_after["ir_good_photo"]["image_file"], good_fn)
+            self.assertFalse(ir.item_needs_cover_backfill(by_id_after["ir_bad_tc"], store.images_dir, allow_ocr=False))
+            self.assertFalse(ir.item_needs_cover_backfill(by_id_after["ir_good_photo"], store.images_dir, allow_ocr=False))
+
 
 if __name__ == "__main__":
     unittest.main()
