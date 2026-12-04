@@ -647,6 +647,9 @@ final class DesktopModel {
             try launchAgent()
             UserDefaults.standard.set(true, forKey: resumeKey)
             await refresh()
+            if modelProvider == .api {
+                await lifeIllustrations.refresh()
+            }
         } catch { if !modelConnectionCancelled { failure = error.localizedDescription } }
     }
 

@@ -1008,5 +1008,201 @@ class NativeImageStreamTests(unittest.TestCase):
             with patch.object(generator, 'resolve', side_effect=RuntimeError('sqlite busy')):
                 self.assertEqual({'provider': 'openai-codex', 'supported': False, 'service_status': 'unavailable'}, generator.availability())
 
+    def test_custom_sub2api_availability_filters_models_hosts_and_missing_key(self):
+        with tempfile.TemporaryDirectory() as raw:
+            data = Path(raw)
+            profile = data / 'profile'
+            profile.mkdir(parents=True)
+            generator = CodexIllustrationGenerator(data)
+
+            def write_cfg(model_id, base_url='https://sub2api.example.com/v1', key='sk-sub2api-key'):
+                (profile / 'config.yaml').write_text(
+                    json.dumps({'model': {'provider': 'custom', 'default': model_id, 'base_url': base_url}}),
+                    encoding='utf-8',
+                )
+                env_text = f'OPENAI_API_KEY={key}\n' if key is not None else ''
+                (profile / '.env').write_text(env_text, encoding='utf-8')
+
+            write_cfg('gpt-5.4')
+            self.assertEqual({'provider': 'custom', 'supported': True, 'service_status': 'ready'}, generator.availability())
+
+            write_cfg('openai/gpt-5.6-sol')
+            self.assertEqual({'provider': 'custom', 'supported': True, 'service_status': 'ready'}, generator.availability())
+
+            for bad_model in ('claude-sonnet-4-6', 'gpt-5.3-codex-spark', 'deepseek-chat', 'gemini-2.5-pro'):
+                write_cfg(bad_model)
+                self.assertEqual(
+                    {'provider': 'custom', 'supported': False, 'service_status': 'unsupported_provider'},
+                    generator.availability(),
+                    msg=bad_model,
+                )
+
+            write_cfg('gpt-5.4', base_url='https://api.deepseek.com/v1')
+            self.assertEqual({'provider': 'custom', 'supported': False, 'service_status': 'unsupported_provider'}, generator.availability())
+
+            with patch.dict(os.environ, {'OPENAI_API_KEY': '', 'DEEPSEEK_API_KEY': '', 'CUSTOM_API_KEY': ''}, clear=False):
+                write_cfg('gpt-5.4', key=None)
+                self.assertEqual({'provider': 'custom', 'supported': False, 'service_status': 'not_signed_in'}, generator.availability())
+
+    def test_end_to_end_sub2api_responses_proxy_scene_sticker_and_reading_cover(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from interest_reading import _make_subscribed_cover_generator
+
+        sticker_png = png()
+        cover_png = png()
+        captured = []
+        mode = {'status': 200}
+
+        class FakeSub2APIHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                raw_body = self.rfile.read(length)
+                body = json.loads(raw_body.decode('utf-8'))
+                captured.append({
+                    'path': self.path,
+                    'auth': self.headers.get('Authorization'),
+                    'account_id': self.headers.get('ChatGPT-Account-ID'),
+                    'encoding': self.headers.get('Content-Encoding'),
+                    'body': body,
+                })
+                if mode['status'] != 200:
+                    err = json.dumps({'error': {'type': 'permission_error', 'message': 'Group disables image generation'}}).encode('utf-8')
+                    self.send_response(mode['status'])
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
+                tools = body.get('tools') or []
+                is_image = any(isinstance(t, dict) and t.get('type') == 'image_generation' for t in tools)
+                events = [
+                    {'type': 'response.created', 'response': {'id': 'resp_sub2api_1', 'status': 'in_progress'}},
+                ]
+                if is_image:
+                    size = tools[0].get('size')
+                    if size == '1024x1024':
+                        events.append({
+                            'type': 'response.output_item.done',
+                            'item': {
+                                'id': 'ig_sub2api_1',
+                                'type': 'image_generation_call',
+                                'status': 'completed',
+                                'result': base64.b64encode(sticker_png).decode('ascii'),
+                            },
+                        })
+                        events.append({'type': 'response.completed', 'response': {'id': 'resp_sub2api_1', 'status': 'completed', 'output': []}})
+                    else:
+                        # Exercise proxy-buffered delivery where result arrives in response.completed output.
+                        events.append({
+                            'type': 'response.completed',
+                            'response': {
+                                'id': 'resp_sub2api_cover',
+                                'status': 'completed',
+                                'output': [{
+                                    'id': 'ig_sub2api_cover',
+                                    'type': 'image_generation_call',
+                                    'status': 'completed',
+                                    'result': base64.b64encode(cover_png).decode('ascii'),
+                                }],
+                            },
+                        })
+                else:
+                    brief_text = 'SUMMARY: 桌边搭积木推演模块边界\nBRIEF: 两个小小的剪纸 MoMo 围在桌前摆弄几何积木块推演数据流向，方案仍在讨论中。'
+                    events.extend([
+                        {'type': 'response.output_item.added', 'output_index': 0, 'item': {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'content': []}},
+                        {'type': 'response.content_part.added', 'output_index': 0, 'content_index': 0, 'part': {'type': 'output_text', 'text': ''}},
+                        {'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0, 'delta': brief_text},
+                        {'type': 'response.output_text.done', 'output_index': 0, 'content_index': 0, 'text': brief_text},
+                        {
+                            'type': 'response.output_item.done',
+                            'output_index': 0,
+                            'item': {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': [{'type': 'output_text', 'text': brief_text}]},
+                        },
+                        {
+                            'type': 'response.completed',
+                            'response': {
+                                'id': 'resp_sub2api_text',
+                                'status': 'completed',
+                                'output': [{'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': [{'type': 'output_text', 'text': brief_text}]}],
+                            },
+                        },
+                    ])
+
+                sse = ''.join(f'event: {ev["type"]}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n' for ev in events).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), FakeSub2APIHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                data = Path(raw)
+                profile = data / 'profile'
+                profile.mkdir(parents=True)
+                (data / 'memories').mkdir(parents=True)
+                base_url = f'http://127.0.0.1:{server.server_port}/v1'
+                (profile / 'config.yaml').write_text(
+                    json.dumps({'model': {'provider': 'custom', 'default': 'gpt-5.4', 'base_url': base_url}}),
+                    encoding='utf-8',
+                )
+                (profile / '.env').write_text('OPENAI_API_KEY=sk-sub2api-live\n', encoding='utf-8')
+
+                generator = CodexIllustrationGenerator(data)
+                self.assertEqual({'provider': 'custom', 'supported': True, 'service_status': 'ready'}, generator.availability())
+
+                raw_scene = generator.prepare({'passages': [{'spans': [{'text': TEXT, 'recorded_at': 1700000000.0}]}]})
+                summary, brief = parse_scene_output(raw_scene)
+                self.assertEqual('桌边搭积木推演模块边界', summary)
+                self.assertIn('MoMo', brief)
+
+                remembered = []
+                out_sticker = generator.generate(brief, 'req-sub2api-1', remembered.append)
+                self.assertEqual(sticker_png, out_sticker)
+                self.assertEqual(['resp_sub2api_1'], remembered)
+
+                cover_fn = _make_subscribed_cover_generator(data)
+                self.assertIsNotNone(cover_fn)
+                out_cover = cover_fn({'id': 'art1', 'title': 'Architecture Notes', 'hook': 'Clean boundaries'})
+                self.assertEqual(cover_png, out_cover)
+
+                self.assertEqual(3, len(captured))
+                for req in captured:
+                    self.assertEqual('/v1/responses', req['path'])
+                    self.assertEqual('Bearer sk-sub2api-live', req['auth'])
+                    self.assertIsNone(req['account_id'])
+                    self.assertIsNone(req['encoding'])
+                self.assertEqual({'type': 'image_generation'}, captured[1]['body']['tool_choice'])
+                self.assertEqual('transparent', captured[1]['body']['tools'][0]['background'])
+                self.assertEqual('1536x1024', captured[2]['body']['tools'][0]['size'])
+                self.assertEqual('jpeg', captured[2]['body']['tools'][0]['output_format'])
+
+                # A 403 image-permission denial on sub2api must not mark the chat API key invalid.
+                mode['status'] = 403
+                with self.assertRaises(Exception):
+                    generator.generate(brief, 'req-sub2api-403', lambda _: None)
+                self.assertFalse((data / 'runtime/provider-notice.json').exists())
+
+                # A real 401 unauthorized key still surfaces a canonical custom auth notice.
+                mode['status'] = 401
+                with self.assertRaises(Exception):
+                    generator.generate(brief, 'req-sub2api-401', lambda _: None)
+                notice = json.loads((data / 'runtime/provider-notice.json').read_text(encoding='utf-8'))
+                self.assertEqual('custom', notice['provider'])
+                self.assertEqual('auth', notice['kind'])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
 
 if __name__ == '__main__': unittest.main()
