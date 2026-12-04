@@ -369,8 +369,12 @@ def main() -> int:
     check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
           and "markedTextRange == nil" in composer_surface
-          and "recalculateHeightIfNeeded" in composer_surface,
-          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard and height-delta gating")
+          and "recalculateHeightIfNeeded" in composer_surface
+          and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
+          and "override var intrinsicContentSize: CGSize" in composer_surface
+          and "UIView.noIntrinsicMetric" in composer_surface
+          and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface,
+          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
