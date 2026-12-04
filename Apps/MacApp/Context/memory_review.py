@@ -337,7 +337,7 @@ DREAM_INSTRUCTION = """
    - 维护 `projects/overview.md`（`# 在研项目总览`）及各活跃项目活页 `projects/<项目短名>.md`（或项目子目录），清晰呈现项目目标、当前定案结论、核心相关人与下一步杠杆点；`topics/` 仅保留跨项目或需独立沉淀的方法论专题。
 6. 【晨间简报昼夜分工与全景合成（`BRIEFING.md` + `memory`）】
    - **凌晨睡眠前不预写死次日简报**：若 `Current Local Time` 处于每日分界线之前的凌晨时段（如 `00:00–07:59`，用户尚未睡醒、当晚睡眠与晨间 HRV 尚未出炉），本轮专注把 `journal`、项目/人物/生活活页、`MEMORY.md` 与 `USER.md` 沉淀扎实，**不要提前把次日日期写入 `BRIEFING.md`**（系统会在早晨醒后结合整晚睡眠恢复、全天录音脉络与今日日程实时生成晨间简报）。
-   - **白天触发整理时（如 `08:00` 及之后手动运行 Dream）**：先回读最新 `journal`、`list_recordings`、`phone_context(kind='health')` 与 `phone_context(kind='all')`，撰写融合 **「状态与节律（睡眠/HRV/心率恢复）+ 昨日原音与推进脉络（优先真实会议与生活脉络，主动降权在聊天框里调试 MoMo 自身的元对话）+ 今日焦点与必办（对齐日程待办）+ 底部可执行 `## 卡片：`」** 的 `# 晨间简报 · YYYY-MM-DD` 写入 `BRIEFING.md`（可见正文约 220–320 字）。
+   - **白天触发整理时（如 `08:00` 及之后手动运行 Dream）**：先回读最新 `journal`、`list_recordings`、`search_memory(kind='connector')`、`phone_context(kind='health')` 与 `phone_context(kind='all')`，撰写融合 **「状态与节律（睡眠/HRV/心率恢复）+ 昨日原音与推进脉络（综合录音、日志、日程与待回应外部实质来信等全源高优动态，按密度写 2–5 条；绝不把关键进展只留在会被 UI 独立待办区隐藏的今日焦点里，主动降权在聊天框里调试 MoMo 自身的元对话）+ 今日焦点与必办（对齐日程待办）+ 底部可执行 `## 卡片：`」** 的 `# 晨间简报 · YYYY-MM-DD` 写入 `BRIEFING.md`（可见正文约 220–380 字）。
    - 最后用 `memory` 工具精炼校准 `USER.md` 与 `MEMORY.md`。若所有来源与笔记均已整洁最新且无需任何调整，返回 `no_change`。"""
 
 
