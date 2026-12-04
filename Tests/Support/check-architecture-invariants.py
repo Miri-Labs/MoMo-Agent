@@ -423,6 +423,23 @@ def main() -> int:
           and "pnpm --dir Vendor/SuperAgent test" in ci_yml,
           "ci.yml & run-agent-runtime-tests.py: CI must run unified AgentRuntime tests (including superagent_runtime) and Vendor/SuperAgent checks")
 
+    # 20. Cross-source Today visible pulse contract & general Action Disclosure contract
+    mb_py = read("Apps/MacApp/Context/morning_briefing.py")
+    mr_py = read("Apps/MacApp/Context/memory_review.py")
+    sa_rt = read("Apps/MacApp/Runtime/superagent_runtime.py")
+    check("2–5 条" in mb_py
+          and "不再输出 `## 今日焦点与必办` 或 `## 卡片：`" in mb_py
+          and "## 今日焦点与必办\\n" not in mb_py
+          and "## 卡片：<简短行动标题" not in mb_py
+          and "无论来自哪一个外部渠道" in mb_py
+          and "2–5 条" in mr_py
+          and "不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`" in mr_py,
+          "morning_briefing.py & memory_review.py: Today briefing prompt must stay source-agnostic (2-5 visible pulse items) and omit UI-stripped ## 今日焦点与必办 / ## 卡片： sections")
+    check("行动知会原则" in sa_rt
+          and "仅当未对任何用户可见状态或外部对象做变更" in sa_rt
+          and "行动知会硬规则（通用，不限工具类型）" in sa_rt,
+          "superagent_runtime.py: MOMO_PROMPT_CONFIG must enforce general Action Disclosure across user-visible mutations while preserving [deposited] silent memory updates")
+
     # 21. Today reading cover OCR filtering/backfill/prefetch & Health/Telemetry poison-pill recovery
     ir_store_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")
     ir_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingClient.swift")
