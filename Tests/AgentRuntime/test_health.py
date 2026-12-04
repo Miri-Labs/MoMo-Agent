@@ -139,6 +139,40 @@ class HealthTests(unittest.TestCase):
         self.assertEqual('running', workouts_only['workouts'][0]['activity_type'])
         self.assertAlmostEqual(6.5, sleep_only['summary']['latest_sleep']['asleep_hours'])
 
+    def test_workout_duration_accepts_multiday_within_window_and_rejects_excessive_or_negative(self):
+        base = dict(
+            device_id=str(uuid.uuid4()),
+            revision=1,
+            state='enabled',
+            observed_at=900000,
+            window_start=900000 - 7 * 86400,
+            window_end=900000,
+            timezone='Asia/Shanghai',
+            observations=[],
+            workouts=[
+                dict(
+                    id='wk-long',
+                    activity_type='walking',
+                    start=900000 - 4 * 86400,
+                    end=900000 - 1000,
+                    duration_seconds=3.5 * 86400,
+                    active_energy_kcal=200.0,
+                    distance_meters=None,
+                    source_name='Apple Watch',
+                    source_bundle='com.apple.health.watch',
+                )
+            ],
+        )
+        receipt = sync_health(self.store, base)
+        self.assertEqual(1, receipt['revision'])
+
+        for bad_dur in (-1.0, 10 * 86400 + 1.0):
+            bad = copy.deepcopy(base)
+            bad['revision'] = 2
+            bad['workouts'][0]['duration_seconds'] = bad_dur
+            with self.assertRaises(ValueError):
+                sync_health(self.store, bad)
+
 
 class HealthMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_stdio_tool_reads_the_synced_copy_and_is_absent_from_memory_ingestion(self):
