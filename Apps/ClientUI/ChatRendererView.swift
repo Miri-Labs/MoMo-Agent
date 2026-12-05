@@ -12,10 +12,18 @@ struct ChatScrollRequest: Equatable {
     let id = UUID()
 }
 
+/// Only the renderer observes scroll changes. Focusing the editor must not rebuild the transcript snapshot.
+@MainActor @Observable
+final class ComposerScroll {
+    private(set) var revision = 0
+
+    func requestLatest() { revision &+= 1 }
+}
+
 /// Offline presentation surface. It cannot execute agent tools or access provider configuration.
 struct ChatRendererView: View {
     let snapshot: ChatRenderSnapshot
-    var scrollToBottomRequest = 0
+    var composerScroll: ComposerScroll?
     var isChatVisible = true
     var isChatSelected = true
     var headerInset: CGFloat = 0
@@ -66,7 +74,7 @@ struct ChatRendererView: View {
         .onChange(of: isChatSelected) { _, selected in
             if selected { scrollRequest = ChatScrollRequest(destination: .resumeTab) }
         }
-        .onChange(of: scrollToBottomRequest) { scrollRequest = ChatScrollRequest(destination: .latest) }
+        .onChange(of: composerScroll?.revision) { scrollRequest = ChatScrollRequest(destination: .latest) }
         .onChange(of: snapshot.sessionID) { renderingFailed = false; scrollRequest = ChatScrollRequest(destination: .entry) }
         .onChange(of: scenePhase) {
             if scenePhase == .active, renderingFailed { rendererReady = false; renderingFailed = false }

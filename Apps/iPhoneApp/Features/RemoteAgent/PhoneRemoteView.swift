@@ -167,7 +167,7 @@ private struct RemoteConversationView: View {
     var composerFocusToken: UInt64 = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var parentOpenURL
-    @State private var composeRevision = 0
+    @State private var composerScroll = ComposerScroll()
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
@@ -184,14 +184,14 @@ private struct RemoteConversationView: View {
                     PhoneTranscriptHost(
                         store: store,
                         agent: agent,
-                        composeRevision: composeRevision,
+                        composerScroll: composerScroll,
                         chatIsVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
                         chatIsSelected: chatIsSelected,
                         headerInset: inset,
                         openLibrary: openLibrary,
                         onPreviewAttachment: { previewAttachment = $0 },
                         onSentQuickReply: {
-                            composeRevision += 1
+                            composerScroll.requestLatest()
                             sendFailure = nil
                         },
                         onError: { sendFailure = $0 }
@@ -206,7 +206,7 @@ private struct RemoteConversationView: View {
                 dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
                 onSent: {
                     sendFailure = nil
-                    composeRevision += 1
+                    composerScroll.requestLatest()
                 },
                 onOpenToday: openToday,
                 onOpenNotebook: { openNotebook(nil) },
@@ -238,7 +238,7 @@ private struct RemoteConversationView: View {
             }
         }
         .onChange(of: agent.notifications.navigationRevision) { _, _ in
-            if agent.notifications.focusedTarget?.messageID == nil { composeRevision += 1 }
+            if agent.notifications.focusedTarget?.messageID == nil { composerScroll.requestLatest() }
         }
         .task {
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
@@ -286,10 +286,10 @@ private struct RemoteConversationView: View {
                 voiceInputEnabled: chatIsVisible && previewAttachment == nil,
                 dictate: dictate,
                 stopPlayback: stopPlayback,
-                onCompose: { composeRevision += 1 },
+                onCompose: { composerScroll.requestLatest() },
                 onSent: {
                     sendFailure = nil
-                    composeRevision += 1
+                    composerScroll.requestLatest()
                 },
                 onPreviewAttachment: { previewAttachment = $0 },
                 onError: { sendFailure = $0 }
@@ -315,7 +315,7 @@ private struct RemoteConversationView: View {
 private struct PhoneTranscriptHost: View {
     let store: RemoteTaskStore
     let agent: PhoneRemoteAgent
-    let composeRevision: Int
+    let composerScroll: ComposerScroll
     let chatIsVisible: Bool
     let chatIsSelected: Bool
     let headerInset: CGFloat
@@ -332,7 +332,7 @@ private struct PhoneTranscriptHost: View {
         )
         ChatRendererView(
             snapshot: snapshot,
-            scrollToBottomRequest: composeRevision,
+            composerScroll: composerScroll,
             isChatVisible: chatIsVisible,
             isChatSelected: chatIsSelected,
             headerInset: headerInset,

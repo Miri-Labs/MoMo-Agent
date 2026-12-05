@@ -815,6 +815,7 @@ final class ChatRendererTests: XCTestCase {
         let previous = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
         let session = UUID()
+        let composerScroll = ComposerScroll()
         let messages = (0..<40).map { index in
             AgentChatMessage(id: "m\(index)", turnID: "t\(index)", role: "assistant",
                 blocks: [.init(id: "b\(index)", content: .text("消息 \(index)"))], state: .complete)
@@ -828,7 +829,7 @@ final class ChatRendererTests: XCTestCase {
             snapshot.chatEntryReady = ready
             return TabView(selection: .constant(tab)) {
                 Tab("聊天", systemImage: "bubble.left.and.bubble.right", value: TabID.chat) {
-                    ChatRendererView(snapshot: snapshot, isChatVisible: visible && tab == .chat,
+                    ChatRendererView(snapshot: snapshot, composerScroll: composerScroll, isChatVisible: visible && tab == .chat,
                         isChatSelected: tab == .chat, onReadingPosition: { bookmark = $0 })
                 }
                 Tab("转录", systemImage: "doc.text", value: TabID.transcripts) { Text("转录") }
@@ -876,6 +877,11 @@ final class ChatRendererTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(250))
         try await waitFor("scrollY === 100 && !document.querySelector('#jump').hidden")
         _ = try await web.evaluateJavaScript("document.querySelector('#jump').click(); true")
+        try await waitFor(atBottom)
+
+        _ = try await web.evaluateJavaScript("window.scrollTo(0,100); true")
+        try await waitFor("scrollY === 100 && !document.querySelector('#jump').hidden")
+        composerScroll.requestLatest()
         try await waitFor(atBottom)
     }
 
