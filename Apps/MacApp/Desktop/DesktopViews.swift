@@ -1444,7 +1444,7 @@ struct DesktopChat: View {
     let onOpenSettings: () -> Void
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
-    @State private var composeRevision = 0
+    @State private var composerScroll = ComposerScroll()
     @State private var previewAttachment: AgentAttachment?
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -1494,7 +1494,7 @@ struct DesktopChat: View {
                         DesktopChatTranscriptStage(
                             store: store,
                             readingPosition: model.readingPosition,
-                            composeRevision: composeRevision,
+                            composerScroll: composerScroll,
                             headerOverlap: headerOverlap,
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
@@ -1514,7 +1514,7 @@ struct DesktopChat: View {
                         briefingDocument: briefingDocument,
                         compact: !isEmpty,
                         dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
-                        onSent: { composeRevision += 1 },
+                        onSent: { composerScroll.requestLatest() },
                         onOpenBriefing: { model.selection = "today" },
                         onOpenNotebook: { model.selection = "memory" },
                         onError: { model.failure = $0 }
@@ -1540,7 +1540,7 @@ struct DesktopChat: View {
                     DesktopComposerHost(
                         store: store,
                         focusRequestToken: composerFocusToken,
-                        onSent: { composeRevision += 1 },
+                        onSent: { composerScroll.requestLatest() },
                         onPreviewAttachment: { previewAttachment = $0 },
                         onError: { model.failure = $0 }
                     )
@@ -1793,7 +1793,7 @@ private struct DesktopMascotStatusAnchor: View {
 private struct DesktopChatTranscriptStage: View {
     let store: RemoteTaskStore
     let readingPosition: ChatReadingPosition?
-    let composeRevision: Int
+    let composerScroll: ComposerScroll
     let headerOverlap: CGFloat
     let isChatVisible: Bool
     let isChatSelected: Bool
@@ -1806,7 +1806,7 @@ private struct DesktopChatTranscriptStage: View {
         let snapshot = ChatRenderSnapshot(store: store, readingPosition: readingPosition)
         ChatRendererView(
             snapshot: snapshot,
-            scrollToBottomRequest: composeRevision,
+            composerScroll: composerScroll,
             isChatVisible: isChatVisible,
             isChatSelected: isChatSelected,
             headerInset: headerOverlap,

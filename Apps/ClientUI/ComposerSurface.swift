@@ -511,19 +511,32 @@ struct NativeComposerTextView: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             guard let composer = textView as? ComposerUITextView else { return }
-            let current = composer.text ?? ""
             composer.updatePlaceholderVisibility()
             composer.setNeedsLayout()
-            let hasText = current.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
-            if hasText != lastHasText {
-                lastHasText = hasText
-                onHasTextChange(hasText)
+            // A nonblank marked range already enables Send. Avoid bridging the entire
+            // draft to String for each intermediate syllable in a long message.
+            if let marked = composer.markedTextRange,
+               let composing = composer.text(in: marked), hasContent(composing) {
+                updateHasText(true)
+                return
             }
-            // Never push intermediate marked text (e.g. Chinese Pinyin syllables) into SwiftUI or store.
+            let current = composer.text ?? ""
+            updateHasText(hasContent(current))
             guard composer.markedTextRange == nil else { return }
             if current != lastSyncedText {
                 lastSyncedText = current
                 onCommitText(current)
+            }
+        }
+
+        private func hasContent(_ text: String) -> Bool {
+            text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        }
+
+        private func updateHasText(_ hasText: Bool) {
+            if hasText != lastHasText {
+                lastHasText = hasText
+                onHasTextChange(hasText)
             }
         }
     }

@@ -105,9 +105,10 @@ final class ChatVoiceInputTests: XCTestCase {
     func testNativeComposerLaysOutMarkedTextAndShrinksAfterCommit() {
         let view = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 180, height: 44), textContainer: nil)
         var commits: [String] = []
+        var contentChanges: [Bool] = []
         let coordinator = NativeComposerTextView.Coordinator(
             onCommitText: { commits.append($0) },
-            onHasTextChange: { _ in },
+            onHasTextChange: { contentChanges.append($0) },
             onFocusChange: { _ in }
         )
         view.delegate = coordinator
@@ -115,6 +116,7 @@ final class ChatVoiceInputTests: XCTestCase {
         view.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0))
         view.layoutIfNeeded()
         XCTAssertTrue(commits.isEmpty)
+        XCTAssertEqual(contentChanges, [true])
         XCTAssertGreaterThan(view.lastReportedHeight, view.minBoxHeight)
         XCTAssertGreaterThan(view.contentSize.height, view.lastReportedHeight)
 
