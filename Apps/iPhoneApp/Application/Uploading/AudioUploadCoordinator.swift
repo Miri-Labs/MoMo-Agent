@@ -1716,7 +1716,9 @@ final class AudioUploadCoordinator {
                         endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
                         speaker: sp.speaker,
                         isOwner: sp.isOwner,
-                        timezoneOffset: sp.timezoneOffset
+                        timezoneOffset: sp.timezoneOffset,
+                        clusterKey: sp.clusterKey,
+                        voiceProfileID: sp.voiceProfileId.flatMap(UUID.init(uuidString:))
                     )
                 }
                 if !inputs.isEmpty {

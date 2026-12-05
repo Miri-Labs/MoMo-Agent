@@ -974,6 +974,13 @@ class ContextStore:
                      span_ids=json.loads(r["span_ids"]), recorded_from=r["recorded_from"])
                 for r in self.db.execute("SELECT * FROM speaker_exclusions WHERE applied_on_phone=0 ORDER BY rowid LIMIT 32")]
 
+    def configured_owner_profile(self) -> dict | None:
+        # Voiceprint storage is optional until the first profile is configured.
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'").fetchone():
+            return None
+        row = self.db.execute("SELECT id, name FROM voice_profiles WHERE is_owner=1 LIMIT 1").fetchone()
+        return dict(row) if row else None
+
     def relabel_speakers(self, source_id, target_speaker, **kwargs):
         """Agent requests always propose; only a direct chat decision can apply them."""
         from speaker_proposals import propose
@@ -991,7 +998,8 @@ class ContextStore:
         reason: str = "",
         enqueue_phone_sync: bool = True,
     ) -> dict:
-        clean_target = "我" if is_owner else str(target_speaker or "").strip()
+        raw_target = str(target_speaker or "").strip()
+        clean_target = (raw_target or "我") if is_owner else raw_target
         if clean_target == "身份待确认":
             raise ValueError("Use exclude_speaker to reject a name without assigning a new identity")
         if not clean_target or len(clean_target) > 80:
@@ -1052,7 +1060,10 @@ class ContextStore:
                 ).rowcount
             if updated:
                 # Mac-authoritative transcripts do not need a phone-side mutation round-trip.
-                if enqueue_phone_sync and not payload.get("transcribed_on_mac"):
+                if payload.get("transcribed_on_mac"):
+                    if enqueue_phone_sync:
+                        self.refresh_mac_source_speakers([source_id])
+                elif enqueue_phone_sync:
                     relabel_id = str(uuid.uuid4())
                     self.db.execute(
                         """INSERT INTO speaker_relabel_queue(

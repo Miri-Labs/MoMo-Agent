@@ -354,4 +354,163 @@ class ContextTests(unittest.TestCase):
         self.assertIn('citation_url', full['spans'][0])
         self.assertNotIn('citation_url', compact['spans'][0])
 
+    def test_owner_speaker_binding_preserves_custom_owner_name(self):
+        from voiceprint_store import VoiceprintStore
+        span_id = str(uuid.uuid4())
+        payload = dict(
+            self.payload,
+            version=2,
+            spans=[dict(id=span_id, speaker='说话人 1', text='[说话人 1] 周一上午同步项目进度。', recorded_at=1005)],
+        )
+        payload['text_sha256'] = digest(payload['spans'][0]['text'])
+        receipt = self.store.sync_source(payload)
+        source_id = receipt['source_id']
+
+        vp = VoiceprintStore(self.store)
+        owner = vp.create_or_update_profile(name='陈明', is_owner=True)
+        self.assertEqual('陈明', owner['name'])
+        self.assertTrue(owner['is_owner'])
+
+        bound = vp.bind_transcript_speaker(
+            source_id=source_id,
+            span_ids=[span_id],
+            profile_id=owner['id'],
+            target_name=owner['name'],
+            is_owner=True,
+            enroll_voiceprint=False,
+            rematch_history=False,
+            scope='selection',
+        )
+        self.assertTrue(bound['success'])
+        self.assertEqual(1, bound['updated_span_count'])
+        read_back = self.store.read_source(source_id)
+        self.assertEqual('陈明', read_back['spans'][0]['speaker'])
+        self.assertTrue(read_back['spans'][0]['is_owner'])
+
+        # Empty target_speaker with is_owner=True still falls back to default '我'.
+        fallback = self.store._relabel_speakers(source_id, '', is_owner=True, span_ids=[span_id], scope='selection')
+        self.assertTrue(fallback['changed'])
+        self.assertEqual('我', self.store.read_source(source_id)['spans'][0]['speaker'])
+
+    def test_owner_speaker_proposal_approval_preserves_custom_owner_name_for_phone_sync(self):
+        import speaker_proposals
+        from voiceprint_store import VoiceprintStore
+
+        span_id = str(uuid.uuid4())
+        payload = dict(
+            self.payload,
+            version=2,
+            spans=[dict(id=span_id, speaker='说话人 1', text='[说话人 1] 下周三我去客户现场演示。', recorded_at=1010)],
+        )
+        payload['text_sha256'] = digest(payload['spans'][0]['text'])
+        receipt = self.store.sync_source(payload)
+        source_id = receipt['source_id']
+
+        vp = VoiceprintStore(self.store)
+        vp.create_or_update_profile(name='陈明', is_owner=True)
+
+        proposed = self.store.relabel_speakers(
+            source_id,
+            '我',
+            is_owner=True,
+            span_ids=[span_id],
+            scope='selection',
+            reason='用户明确说明下周三由自己去现场演示',
+            importance='task',
+            benefit='确认演示负责人归属',
+        )
+        self.assertEqual('pending', proposed['state'])
+        question = speaker_proposals.next_question(self.store, now=2000)
+        self.assertIsNotNone(question)
+        self.assertIn('「陈明」', question['message'])
+
+        self.store.db.execute('UPDATE speaker_proposals SET delivered=2000 WHERE id=?', (proposed['proposal_id'],))
+        decided = speaker_proposals.decide(self.store, proposed['proposal_id'], True, 'op-approve-owner')
+        self.assertEqual('applied', decided['state'])
+        self.assertEqual('陈明', decided['new_speaker'])
+        self.assertTrue(decided['is_owner'])
+
+        read_back = self.store.read_source(source_id)
+        self.assertEqual('陈明', read_back['spans'][0]['speaker'])
+        self.assertTrue(read_back['spans'][0]['is_owner'])
+
+        queued = self.store.pending_speaker_relabels()
+        self.assertEqual(1, len(queued))
+        self.assertEqual('陈明', queued[0]['new_speaker'])
+        self.assertTrue(queued[0]['is_owner'])
+
+    def delivered_owner_proposal(self):
+        from voiceprint_store import VoiceprintStore
+        vp = VoiceprintStore(self.store)
+        owner = vp.create_or_update_profile(name='陈明', is_owner=True)
+        args = dict(source_id=self.receipt['source_id'], target_speaker='我', is_owner=True,
+                    span_ids=[self.payload['spans'][0]['id']], reason='用户确认由本人跟进',
+                    importance='task', benefit='确认负责人')
+        proposal = self.store.relabel_speakers(**args)
+        self.store.db.execute('UPDATE speaker_proposals SET delivered=2000 WHERE id=?', (proposal['proposal_id'],))
+        return vp, owner, proposal['proposal_id'], args
+
+    def test_owner_proposal_uses_current_name_after_rename_and_retries_idempotently(self):
+        import speaker_proposals
+        vp, owner, proposal_id, args = self.delivered_owner_proposal()
+        vp.create_or_update_profile(profile_id=owner['id'], name='小陈', is_owner=True)
+        result = speaker_proposals.decide(self.store, proposal_id, True, 'approve-renamed-owner')
+        self.assertEqual('applied', result['state'])
+        self.assertEqual('小陈', result['new_speaker'])
+        self.assertEqual('小陈', self.store.read_source(args['source_id'])['spans'][0]['speaker'])
+        self.assertEqual('小陈', self.store.pending_speaker_relabels()[0]['new_speaker'])
+        self.assertEqual(result, speaker_proposals.decide(self.store, proposal_id, True, 'retry'))
+        self.assertEqual(1, len(self.store.pending_speaker_relabels()))
+
+    def test_owner_proposal_preserves_reset_to_default_name(self):
+        import speaker_proposals
+        vp, owner, proposal_id, args = self.delivered_owner_proposal()
+        vp.create_or_update_profile(profile_id=owner['id'], name='', is_owner=True)
+        result = speaker_proposals.decide(self.store, proposal_id, True, 'approve-reset-owner')
+        self.assertEqual('applied', result['state'])
+        self.assertEqual('我', self.store.pending_speaker_relabels()[0]['new_speaker'])
+        self.assertEqual('我', self.store.read_source(args['source_id'])['spans'][0]['speaker'])
+
+    def test_owner_proposal_expires_when_owner_identity_changes_even_with_same_name(self):
+        import speaker_proposals
+        vp, owner, proposal_id, args = self.delivered_owner_proposal()
+        replacement = vp.create_or_update_profile(name='陈明', is_owner=False)
+        vp.create_or_update_profile(profile_id=replacement['id'], name='陈明', is_owner=True)
+        result = speaker_proposals.decide(self.store, proposal_id, True, 'approve-replaced-owner')
+        self.assertEqual('obsolete', result['state'])
+        self.assertFalse(result['success'])
+        self.assertEqual([], self.store.pending_speaker_relabels())
+        self.assertEqual(self.payload['spans'][0]['text'], self.store.read_source(args['source_id'])['text'])
+        fresh = self.store.relabel_speakers(**args)
+        self.assertNotEqual(proposal_id, fresh['proposal_id'])
+        self.assertEqual('pending', fresh['state'])
+
+    def test_legacy_owner_proposal_without_identity_requires_fresh_confirmation(self):
+        import speaker_proposals
+        _, _, proposal_id, _ = self.delivered_owner_proposal()
+        row = self.store.db.execute('SELECT payload FROM speaker_proposals WHERE id=?', (proposal_id,)).fetchone()
+        payload = json.loads(row['payload'])
+        payload.pop('owner_profile_id', None)
+        self.store.db.execute('UPDATE speaker_proposals SET payload=? WHERE id=?', (json.dumps(payload), proposal_id))
+        result = speaker_proposals.decide(self.store, proposal_id, True, 'approve-legacy-owner')
+        self.assertEqual('obsolete', result['state'])
+        self.assertEqual([], self.store.pending_speaker_relabels())
+
+    def test_owner_proposal_expires_when_profile_loses_owner_role(self):
+        import speaker_proposals
+        vp, owner, proposal_id, _ = self.delivered_owner_proposal()
+        vp.create_or_update_profile(profile_id=owner['id'], name='陈明', is_owner=False)
+        result = speaker_proposals.decide(self.store, proposal_id, True, 'approve-former-owner')
+        self.assertEqual('obsolete', result['state'])
+        self.assertEqual([], self.store.pending_speaker_relabels())
+
+    def test_owner_proposal_without_configured_voice_profile_keeps_default(self):
+        import speaker_proposals
+        proposal = self.store.relabel_speakers(self.receipt['source_id'], '我', is_owner=True,
+            span_ids=[self.payload['spans'][0]['id']], reason='用户确认是本人')
+        self.store.db.execute('UPDATE speaker_proposals SET delivered=2000 WHERE id=?', (proposal['proposal_id'],))
+        result = speaker_proposals.decide(self.store, proposal['proposal_id'], True, 'approve-unconfigured-owner')
+        self.assertEqual('applied', result['state'])
+        self.assertEqual('我', self.store.pending_speaker_relabels()[0]['new_speaker'])
+
 if __name__=='__main__': unittest.main()
