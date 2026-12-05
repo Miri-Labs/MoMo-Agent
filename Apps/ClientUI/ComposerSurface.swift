@@ -228,7 +228,7 @@ final class NativeComposerController {
             textView.unmarkText()
         }
         textView.updatePlaceholderVisibility()
-        textView.recalculateHeightIfNeeded(asyncDispatch: true)
+        textView.setNeedsLayout()
         return textView.text ?? ""
     }
 
@@ -265,7 +265,6 @@ final class ComposerUITextView: UITextView {
         }
     }
     private(set) var lastReportedHeight: CGFloat = 44
-    private var lastMeasuredWidth: CGFloat = 0
 
     override var intrinsicContentSize: CGSize {
         // Never advertise unwrapped single-line text width to UIKit / SwiftUI auto-sizing;
@@ -293,7 +292,9 @@ final class ComposerUITextView: UITextView {
         textColor = ink
         tintColor = ink
         allowsEditingTextAttributes = false
-        isScrollEnabled = false
+        // Keep TextKit updating contentSize. With bouncing disabled, only overflow scrolls.
+        isScrollEnabled = true
+        bounces = false
         showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = true
         alwaysBounceVertical = false
@@ -338,14 +339,11 @@ final class ComposerUITextView: UITextView {
         if contentOffset.x != 0 {
             contentOffset.x = 0
         }
-        if bounds.width > 1, abs(bounds.width - lastMeasuredWidth) > 0.5 {
-            lastMeasuredWidth = bounds.width
-            recalculateHeightIfNeeded(asyncDispatch: true)
-        }
+        recalculateHeightIfNeeded()
     }
 
     func updatePlaceholderVisibility() {
-        let shouldHide = !(text ?? "").isEmpty
+        let shouldHide = textStorage.length > 0
         if placeholderLabel.isHidden != shouldHide {
             placeholderLabel.isHidden = shouldHide
         }
@@ -359,29 +357,18 @@ final class ComposerUITextView: UITextView {
         return min(maxHeight, max(minBoxHeight, ceil(fitting)))
     }
 
-    func recalculateHeightIfNeeded(asyncDispatch: Bool = false) {
-        let width = bounds.width > 1 ? bounds.width : lastMeasuredWidth
-        guard width > 1 else { return }
+    // Reuse TextKit's completed layout, including marked text and trailing newlines.
+    private func recalculateHeightIfNeeded() {
+        guard bounds.width > 1, contentSize.height > 0 else { return }
         let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
         let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
-        let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let fitting = contentSize.height
         let clamped = min(maxHeight, max(minBoxHeight, ceil(fitting)))
-        let shouldScroll = fitting > maxHeight + 1.0
-        if isScrollEnabled != shouldScroll {
-            isScrollEnabled = shouldScroll
-        }
-        if contentOffset.x != 0 {
-            contentOffset.x = 0
-        }
         guard abs(clamped - lastReportedHeight) > 0.5 else { return }
         lastReportedHeight = clamped
-        if asyncDispatch {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.onHeightChange?(clamped)
-            }
-        } else {
-            onHeightChange?(clamped)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lastReportedHeight == clamped else { return }
+            self.onHeightChange?(clamped)
         }
     }
 }
@@ -479,7 +466,7 @@ struct NativeComposerTextView: UIViewRepresentable {
             view.text = external
             context.coordinator.lastSyncedText = external
             view.updatePlaceholderVisibility()
-            view.recalculateHeightIfNeeded(asyncDispatch: true)
+            view.setNeedsLayout()
             let hasText = !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if hasText != context.coordinator.lastHasText {
                 context.coordinator.lastHasText = hasText
@@ -526,8 +513,8 @@ struct NativeComposerTextView: UIViewRepresentable {
             guard let composer = textView as? ComposerUITextView else { return }
             let current = composer.text ?? ""
             composer.updatePlaceholderVisibility()
-            composer.recalculateHeightIfNeeded(asyncDispatch: false)
-            let hasText = !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            composer.setNeedsLayout()
+            let hasText = current.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
             if hasText != lastHasText {
                 lastHasText = hasText
                 onHasTextChange(hasText)

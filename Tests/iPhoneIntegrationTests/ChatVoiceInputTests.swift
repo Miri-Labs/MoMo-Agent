@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import XCTest
+import MoMoAgentClient
 @testable import MoMoAgent
 
 @MainActor
@@ -99,6 +100,59 @@ final class ChatVoiceInputTests: XCTestCase {
         voice.finish()
         try await eventually { !voice.isActive }
         XCTAssertEqual(draft, "原有草稿补充")
+    }
+
+    func testNativeComposerLaysOutMarkedTextAndShrinksAfterCommit() {
+        let view = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 180, height: 44), textContainer: nil)
+        var commits: [String] = []
+        let coordinator = NativeComposerTextView.Coordinator(
+            onCommitText: { commits.append($0) },
+            onHasTextChange: { _ in },
+            onFocusChange: { _ in }
+        )
+        view.delegate = coordinator
+        let marked = String(repeating: "nihao", count: 30)
+        view.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0))
+        view.layoutIfNeeded()
+        XCTAssertTrue(commits.isEmpty)
+        XCTAssertGreaterThan(view.lastReportedHeight, view.minBoxHeight)
+        XCTAssertGreaterThan(view.contentSize.height, view.lastReportedHeight)
+
+        view.frame.size.height = view.lastReportedHeight
+        view.insertText("你好")
+        view.layoutIfNeeded()
+        XCTAssertEqual(commits.last, "你好")
+        XCTAssertLessThanOrEqual(view.contentSize.height, view.lastReportedHeight)
+        XCTAssertEqual(view.lastReportedHeight, view.minBoxHeight, accuracy: 1)
+        withExtendedLifetime(coordinator) {}
+    }
+
+    func testStoreBackedComposerRestoresDraftWithoutLiveBinding() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        func mount() throws -> ComposerUITextView {
+            let host = UIHostingController(rootView: ClientComposer(text: .constant(""), store: store, send: {}))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            return try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
+        }
+
+        let revision = store.draftExternalRevision
+        try mount().insertText("你好")
+        XCTAssertEqual(store.draft, "你好")
+        let restored = try mount()
+        XCTAssertEqual(restored.text, "你好")
+        restored.selectedRange = NSRange(location: restored.textStorage.length, length: 0)
+        restored.insertText("世界")
+        XCTAssertEqual(store.draft, "你好世界")
+        XCTAssertEqual(store.draftExternalRevision, revision)
+        store.flushDraft()
     }
 
     func testNativeComposerWrapsLongDispatchedTodoWithinScreenWidth() async throws {
