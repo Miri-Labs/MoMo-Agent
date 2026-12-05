@@ -444,7 +444,8 @@ private struct PhoneComposerHost: View {
 
     var body: some View {
         ClientComposer(
-            text: Binding(get: { store.draft }, set: { store.setDraft($0) }),
+            // UIKit reads and commits through the store. A live Binding here observes every edit.
+            text: .constant(""),
             store: store,
             prompt: "发消息给 MoMo",
             focusRequestToken: focusRequestToken,
