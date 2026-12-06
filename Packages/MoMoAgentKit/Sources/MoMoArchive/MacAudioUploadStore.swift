@@ -54,6 +54,8 @@ public struct MacRemoteTranscriptSpanInput: Sendable, Equatable {
     public let speaker: String?
     public let isOwner: Bool?
     public let timezoneOffset: Int?
+    public let clusterKey: String?
+    public let voiceProfileID: UUID?
 
     public init(
         id: UUID,
@@ -62,7 +64,9 @@ public struct MacRemoteTranscriptSpanInput: Sendable, Equatable {
         endAt: Date? = nil,
         speaker: String? = nil,
         isOwner: Bool? = nil,
-        timezoneOffset: Int? = nil
+        timezoneOffset: Int? = nil,
+        clusterKey: String? = nil,
+        voiceProfileID: UUID? = nil
     ) {
         self.id = id
         self.text = text
@@ -71,6 +75,8 @@ public struct MacRemoteTranscriptSpanInput: Sendable, Equatable {
         self.speaker = speaker
         self.isOwner = isOwner
         self.timezoneOffset = timezoneOffset
+        self.clusterKey = clusterKey
+        self.voiceProfileID = voiceProfileID
     }
 }
 
@@ -504,7 +510,7 @@ extension ArchiveStore {
 
         var transcriptSpans: [TranscriptSpan] = []
         transcriptSpans.reserveCapacity(spans.count)
-        var lastSpeaker: String?
+        var lastTurnKey: String?
         for sp in spans {
             let anchor = anchors.last(where: { $0.chunkStartDate <= sp.recordedAt }) ?? firstAnchor
             let offsetSec = max(0.0, sp.recordedAt.timeIntervalSince(anchor.chunkStartDate))
@@ -516,8 +522,10 @@ extension ArchiveStore {
             let remaining = max(1, anchor.frames.end - startFrame)
             let countFrames = min(remaining, max(1600, Int64((durSec * hz).rounded())))
             let range = try FrameRange(start: startFrame, count: max(1, countFrames))
-            let isNewTurn = sp.speaker != nil && sp.speaker != lastSpeaker
-            lastSpeaker = sp.speaker
+            let attribution = Self.macSpanAttribution(sessionID: sessionID, span: sp)
+            let turnKey = sp.speaker.map { "\($0)|\(attribution?.isUser == true ? 1 : 0)|\(attribution?.personID?.uuidString ?? "")" }
+            let isNewTurn = turnKey != nil && turnKey != lastTurnKey
+            lastTurnKey = turnKey
             transcriptSpans.append(TranscriptSpan(
                 id: sp.id,
                 chunkID: anchor.chunkID,
@@ -525,7 +533,7 @@ extension ArchiveStore {
                 text: sp.text,
                 speaker: sp.speaker,
                 sourceRanges: [TranscriptAudioRange(chunkID: anchor.chunkID, frames: range)],
-                attribution: nil,
+                attribution: attribution,
                 startsNewSpeakerTurn: isNewTurn
             ))
         }
@@ -574,5 +582,66 @@ extension ArchiveStore {
                     """, [.text(chunkID.uuidString)])
             }
         }
+    }
+
+    private static func isAnonymousRemoteSpeakerLabel(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return true
+        }
+        if trimmed == "说话人" || trimmed == "说话人未确定" || trimmed == "身份待确认" {
+            return true
+        }
+        return trimmed.range(
+            of: #"^(?:说话人|发言人|speaker|spk)\s*[-#_]?\s*(?:\d+|[a-z])$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private static func deterministicUUID(_ seed: String) -> UUID {
+        let hex = String(ContentHash.sha256(Data(seed.utf8)).prefix(32))
+        let chars = Array(hex)
+        var bytes = (0..<16).map { idx -> UInt8 in
+            UInt8(String(chars[(idx * 2)..<(idx * 2 + 2)]), radix: 16) ?? 0
+        }
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    private static func macSpanAttribution(
+        sessionID: UUID,
+        span: MacRemoteTranscriptSpanInput
+    ) -> SpeakerAttribution? {
+        let trimmedSpeaker = span.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSpeaker = trimmedSpeaker.map { !$0.isEmpty } ?? false
+        let cleanCluster = span.clusterKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCluster = cleanCluster.map { !$0.isEmpty } ?? false
+        guard span.isOwner != nil || span.voiceProfileID != nil || hasSpeaker || hasCluster else {
+            return nil
+        }
+        let isOwner = span.isOwner ?? (trimmedSpeaker == "我")
+        let isAnonymous = !isOwner && span.voiceProfileID == nil && isAnonymousRemoteSpeakerLabel(trimmedSpeaker)
+        let clusterSeed = "mac-cluster:\(sessionID.uuidString.lowercased()):\(hasCluster ? cleanCluster! : (trimmedSpeaker ?? "")):\(isOwner ? 1 : 0)"
+        let clusterID = deterministicUUID(clusterSeed)
+        let personID: UUID?
+        if isAnonymous {
+            personID = nil
+        } else if let explicitID = span.voiceProfileID {
+            personID = explicitID
+        } else {
+            personID = deterministicUUID("mac-person:\(isOwner ? "owner" : "other"):\(trimmedSpeaker ?? "")")
+        }
+        return SpeakerAttribution(
+            clusterID: clusterID,
+            personID: personID,
+            isUser: isOwner,
+            confirmed: false,
+            canLearn: false
+        )
     }
 }

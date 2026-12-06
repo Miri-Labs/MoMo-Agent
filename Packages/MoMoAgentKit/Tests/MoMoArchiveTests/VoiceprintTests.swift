@@ -4,6 +4,33 @@ import MoMoContracts
 @testable import MoMoArchive
 
 struct VoiceprintTests {
+    @Test func queuedOwnerNameCanResetToDefaultWithoutChangingIdentity() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let initial = try await append(vector(), fixture: fixture, store: store, index: 0)
+        let initialRef = initial.source(for: initial.spans[0])
+        try await store.correctSpeakers([initialRef], feedback: .owner,
+            deliveryID: "custom-owner", ownerName: "陈明")
+        let named = try await store.readTranscript(sessionID: fixture.sessionID)
+        let ownerID = try #require(named.spans[0].attribution?.personID)
+        #expect(named.spans[0].speaker == "陈明")
+
+        // Omitting a name preserves it; an explicit default name resets it.
+        try await store.correctSpeakers([named.source(for: named.spans[0])], feedback: .owner)
+        let unchanged = try await store.readTranscript(sessionID: fixture.sessionID)
+        #expect(unchanged.spans[0].speaker == "陈明")
+        try await store.correctSpeakers([unchanged.source(for: unchanged.spans[0])], feedback: .owner,
+            deliveryID: "reset-owner", ownerName: "我")
+        // Replaying an already-applied delivery must not restore the former name.
+        try await store.correctSpeakers([initialRef], feedback: .owner,
+            deliveryID: "custom-owner", ownerName: "陈明")
+        let reset = try await store.readTranscript(sessionID: fixture.sessionID)
+        #expect(reset.spans[0].speaker == "我")
+        #expect(reset.spans[0].attribution?.personID == ownerID)
+        #expect(reset.spans[0].attribution?.isUser == true)
+        #expect(try await store.speakerProfiles().first(where: \.isUser)?.name == "我")
+    }
+
     @Test func mergedReadingTurnCorrectsAndPlaysAllItsMembersAtomically() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = try fixture.store()

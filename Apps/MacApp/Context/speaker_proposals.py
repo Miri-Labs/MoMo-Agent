@@ -47,10 +47,9 @@ def _snapshot(store, source_id):
 def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=None,
             span_ids=None, scope="selection", reason="", importance="incidental", benefit="",
             supporting_source_ids=None):
-    target = "我" if is_owner else str(target_speaker or "").strip()
-    if (type(is_owner) is not bool or not target or len(target) > 80 or target == "身份待确认"
-            or any(c in target for c in "\r\n[]") or target == "我" and not is_owner):
+    if type(is_owner) is not bool:
         raise ValueError("A specific speaker name and boolean is_owner are required")
+    raw_target = str(target_speaker or "").strip()
     if scope not in ("selection", "cluster") or not isinstance(reason, str) or not reason.strip() or len(reason) > 400:
         raise ValueError("A valid scope and evidence-based reason (1-400 chars) are required")
     if span_ids is not None and (not isinstance(span_ids, list) or any(not isinstance(s, str) for s in span_ids)):
@@ -64,6 +63,12 @@ def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=No
     wanted = set(s.lower() for s in (span_ids or []))
     label = str(from_speaker or "").strip().strip("[]")
     with store.write():
+        owner = store.configured_owner_profile() if is_owner else None
+        owner_id = owner["id"] if owner else None
+        target = (owner["name"] if owner else raw_target or "我") if is_owner else raw_target
+        if (not target or len(target) > 80 or target == "身份待确认"
+                or any(c in target for c in "\r\n[]") or target == "我" and not is_owner):
+            raise ValueError("A specific speaker name and boolean is_owner are required")
         row, spans, stamp = _snapshot(store, source_id)
         if scope == "cluster":
             if not re.fullmatch(r"(?:说话人\s*|speaker\s*)[0-9]+", label, re.I):
@@ -83,18 +88,21 @@ def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=No
         ids = [s["id"].lower() for s in selected]
         args = dict(source_id=source_id, target_speaker=target, is_owner=is_owner,
                     span_ids=ids, scope="selection", reason=reason.strip())
-        evidence_key = digest(canonical([source_id, sorted(selected, key=lambda s: s["id"]), target, is_owner]))
+        identity = [target, is_owner, owner_id] if is_owner else [target, is_owner]
+        evidence_key = digest(canonical([source_id, sorted(selected, key=lambda s: s["id"]), *identity]))
         rejected = store.db.execute("""SELECT id FROM speaker_proposals WHERE source_id=? AND state='rejected'
             AND json_extract(payload,'$.evidence_key')=?""", (source_id, evidence_key)).fetchone()
         if rejected:
             return {"success": True, "changed": False, "proposal_id": rejected["id"], "state": "rejected"}
-        fingerprint = digest(canonical([source_id, stamp, sorted(ids), target, is_owner]))
+        fingerprint = digest(canonical([source_id, stamp, sorted(ids), *identity]))
         times = [s["recorded_at"] for s in selected if s.get("recorded_at")]
         display = dict(args=args, evidence_key=evidence_key, source_revision=row["revision"], title=json.loads(row["payload"]).get("title") or "录音",
                        start=min(times) if times else None, end=max(times) if times else None,
                        labels=sorted({classify_transcript_span(s)[0] or "未标注" for s in selected}),
                        importance=importance, benefit=benefit.strip(),
                        supporting_source_ids=list(dict.fromkeys([source_id, *(supporting_source_ids or [])])))
+        if is_owner:
+            display["owner_profile_id"] = owner_id
         store.db.execute("""INSERT OR IGNORE INTO speaker_proposals
             (fingerprint,source_id,source_stamp,payload,created) VALUES(?,?,?,?,?)""",
             (fingerprint, source_id, stamp, canonical(display), time.time()))
@@ -115,6 +123,12 @@ def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=No
 
 def _current(store, proposal):
     try:
+        payload = json.loads(proposal["payload"])
+        if payload["args"].get("is_owner"):
+            owner = store.configured_owner_profile()
+            # Old proposals without a captured identity cannot prove whose consent applies.
+            if "owner_profile_id" not in payload or payload["owner_profile_id"] != (owner["id"] if owner else None):
+                return False
         return _snapshot(store, proposal["source_id"])[2] == proposal["source_stamp"]
     except (ValueError, KeyError):
         return False
@@ -174,7 +188,12 @@ def decide(store, proposal_id, approve, operation_id):
         elif not approve:
             result = {"success": True, "changed": False, "state": "rejected", "message": "已保留原标注，不会重复询问这条建议。"}
         else:
-            result = store._relabel_speakers(**json.loads(row["payload"])["args"])
+            call_args = dict(json.loads(row["payload"])["args"])
+            if call_args.get("is_owner"):
+                owner = store.configured_owner_profile()
+                if owner:
+                    call_args["target_speaker"] = owner["name"]
+            result = store._relabel_speakers(**call_args)
             result["state"] = "applied" if result.get("success") else "obsolete"
             result["message"] = (f"已标注 {result.get('updated_span_count', 0)} 段发言；手机同步待确认。" if result.get("success") else "未能应用标注，请重新核对录音。")
         store.db.execute("UPDATE speaker_proposals SET state=?,result=?,decision_operation=? WHERE id=?",
