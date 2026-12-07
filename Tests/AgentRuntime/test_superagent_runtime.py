@@ -2181,6 +2181,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 },
                 manage_dsh=False,
             )
+            async def _noop_briefings() -> None:
+                return None
+            gateway._morning_briefings = _noop_briefings  # type: ignore[method-assign]
             async with TestClient(TestServer(gateway.create_app())) as client:
                 auth = {"Authorization": f"Bearer {gateway.api_key}"}
                 bridge_headers = {"X-MoMo-Bridge": gateway.bridge_secret}
@@ -2492,6 +2495,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     base_env={"MOMO_TRANSCRIPT_SILENCE_SECONDS": "90", "MOMO_TRANSCRIPT_MAX_WINDOW_SECONDS": "300"},
                     manage_dsh=False,
                 )
+                stop_gw._morning_briefings = _noop_briefings  # type: ignore[method-assign]
                 stop_now = time.time()
                 stop_payload = make_source_payload("停机刷盘测试", ["优雅关闭前仍在缓冲区里的实时录音内容。"])
                 stop_payload["spans"][0]["recorded_at"] = stop_now - 2.0
@@ -2580,6 +2584,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     base_env={"MOMO_TRANSCRIPT_SILENCE_SECONDS": "90", "MOMO_TRANSCRIPT_MAX_WINDOW_SECONDS": "300"},
                     manage_dsh=False,
                 )
+                restarted_gw._morning_briefings = _noop_briefings  # type: ignore[method-assign]
                 async with TestClient(TestServer(restarted_gw.create_app())):
                     recovered = restarted_gw.bridge.list_triggers(0)[0]
                     self.assertEqual(len(recovered), 1)
@@ -2592,6 +2597,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
             data = Path(tmp) / "Agent"
             conn = momo_agent.initialize(data, 19837)
             gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable), base_env={}, manage_dsh=False)
+            async def _noop_briefings() -> None:
+                return None
+            gateway._morning_briefings = _noop_briefings  # type: ignore[method-assign]
             async with TestClient(TestServer(gateway.create_app())) as client:
                 auth = {"Authorization": f"Bearer {gateway.api_key}"}
                 bridge_headers = {"X-MoMo-Bridge": gateway.bridge_secret}
