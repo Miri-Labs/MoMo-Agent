@@ -37,8 +37,14 @@ def parts(row, store=None):
             # re-clustering automatically surface earlier passages for retrospective correction.
             chunk = text[offset:offset + MAX_PART_BYTES].encode()[:MAX_PART_BYTES].decode("utf-8", errors="ignore")
             key = f'{span["id"]}:{offset}'
-            part_hash_payload = [span["recorded_at"], chunk]
-            if speaker or is_owner is not None:
+            hash_chunk = chunk
+            # Strip volatile anonymous diarization prefixes (`[说话人 388]` -> `[说话人 390]`) from
+            # the content hash so cluster renumbering does not falsely re-queue already-reviewed
+            # spans, while real speaker confirmations (`speaker_role != "unattributed"`) still do.
+            if speaker_role == "unattributed" and offset == 0 and speaker and hash_chunk.startswith(f"[{speaker}]"):
+                hash_chunk = hash_chunk[len(speaker) + 2:].lstrip()
+            part_hash_payload = [span["recorded_at"], hash_chunk]
+            if speaker_role != "unattributed" and (speaker or is_owner is not None):
                 part_hash_payload.append(speaker or "")
                 part_hash_payload.append(speaker_role)
             item = {"id": key, "span_id": span["id"], "hash": digest(canonical(part_hash_payload)), "text": chunk,

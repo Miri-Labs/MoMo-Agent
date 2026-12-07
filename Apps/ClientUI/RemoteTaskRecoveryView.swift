@@ -8,6 +8,8 @@ import AppKit
 
 struct RemoteTaskRecoveryView: View {
     struct ConnectionStatus {
+        var isConnecting: Bool = false
+        var suppressCalmConnectingBanner: Bool = false
         let isWaitingForNetwork: Bool
         let isRetrying: Bool
         let isUnavailable: Bool
@@ -18,7 +20,7 @@ struct RemoteTaskRecoveryView: View {
         var onDismissHostStall: (() -> Void)? = nil
 
         var needsBanner: Bool {
-            isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
+            isConnecting || isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
         }
     }
 
@@ -46,8 +48,29 @@ struct RemoteTaskRecoveryView: View {
         !isAuthRequired && !isWaitingForNetwork && (store.connectionState == .retrying || connectionStatus?.isRetrying == true)
     }
 
+    private var pendingOutbox: Bool {
+        store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
+    }
+
+    private var isInitialConnecting: Bool {
+        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+            && connectionStatus?.isConnecting == true
+            && connectionStatus?.isSilentRecovering != true
+            && connectionStatus?.isRetrying != true
+            && connectionStatus?.isUnavailable != true
+    }
+
+    private var isCalmRetry: Bool {
+        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+            && connectionStatus?.isSilentRecovering == true
+    }
+
+    private var isSuppressedByHeader: Bool {
+        connectionStatus?.suppressCalmConnectingBanner == true && (isInitialConnecting || isCalmRetry)
+    }
+
     private var shouldShow: Bool {
-        store.connectionState != .ready || connectionStatus?.needsBanner == true
+        (store.connectionState != .ready || connectionStatus?.needsBanner == true) && !isSuppressedByHeader
     }
 
     var body: some View {
@@ -68,10 +91,11 @@ struct RemoteTaskRecoveryView: View {
                 .accessibilityIdentifier("remote.hostFreezeNotice")
             }
             if shouldShow {
-                let pendingOutbox = store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
-                let calmRetry = !isAuthRequired && !isWaitingForNetwork && !pendingOutbox && (connectionStatus?.isSilentRecovering == true)
+                let pendingOutbox = self.pendingOutbox
+                let isInitialConnecting = self.isInitialConnecting
+                let calmRetry = self.isCalmRetry
                 HStack(spacing: 10) {
-                    if calmRetry {
+                    if isInitialConnecting || calmRetry {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
@@ -80,6 +104,8 @@ struct RemoteTaskRecoveryView: View {
                         Text("配对已失效")
                     } else if pendingOutbox {
                         Text("消息已保存，等待送达确认")
+                    } else if isInitialConnecting {
+                        Text("正在连接中")
                     } else if calmRetry {
                         Text("正在恢复连接…")
                     } else if let headline = connectionStatus?.diagnosis?.headline {
@@ -92,12 +118,14 @@ struct RemoteTaskRecoveryView: View {
                         Text("暂时无法同步")
                     }
                     Spacer(minLength: 8)
-                    if !calmRetry, let diag = connectionStatus?.diagnosis {
+                    if !isInitialConnecting && !calmRetry, let diag = connectionStatus?.diagnosis {
                         Button("诊断") { presentedDiagnosis = PresentedDiagnosis(diagnosis: diag) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("remote.connectionDiagnosis")
                     }
-                    if !isAuthRequired {
+                    if isInitialConnecting {
+                        EmptyView()
+                    } else if !isAuthRequired {
                         Button {
                             retrying = true
                             Task {

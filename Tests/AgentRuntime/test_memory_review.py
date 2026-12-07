@@ -147,7 +147,8 @@ class MemoryReviewTests(unittest.TestCase):
         from superagent_gateway import SuperAgentGateway
         from unittest.mock import Mock
         self.source("示例记录" * 45000)
-        self.source("另一场录音")
+        for i in range(5):
+            self.source(f"另一场录音 {i}")
         self.message(1, "chat evidence")
         review.set_state(self.store, "v2_migrated", True)
         admissions = []
@@ -178,7 +179,8 @@ class MemoryReviewTests(unittest.TestCase):
             item = json.loads(daily_review.prompt(self.store, job).split("DAILY_EVIDENCE=")[-1])
             if not pages:
                 self.assertEqual(item["evidence"]["messages"][0]["text"], "chat evidence")
-                self.assertGreater(item["total_pages"], 20)
+                # Large recording condenses into 1 autonomous_source_digest page (+ 1 chat + 5 short recordings = 7 pages, 2 batches).
+                self.assertEqual(item["total_pages"], 7)
                 self.source("later arrival")
                 self.message(2, "later chat")
             first = item["page"]
@@ -198,7 +200,8 @@ class MemoryReviewTests(unittest.TestCase):
                 break
             wake(start)
         self.assertEqual(pages, list(range(1, item["total_pages"] + 1)))
-        self.assertEqual(len(sources), 2)
+        self.assertEqual(len(sources), 6)
+        self.assertGreater(len(admissions), 1)
         completed_batches = len(admissions)
         self.assertEqual(review.state(self.store, "chat_cursor"), [2, 0])
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0], 1)
@@ -835,7 +838,11 @@ class MemoryReviewTests(unittest.TestCase):
         system_prompt,tool_specs,execute_tool=gateway._build_memory_review_session(session)
         self.assertIn('empty',system_prompt)
         self.assertEqual(
-            {'memory','notebook','relabel_speakers','list_recordings','read_recording','search_recordings','phone_context','session_search','read_daily_evidence','search_memory','read_memory_evidence'},
+            {
+                'memory', 'notebook', 'relabel_speakers', 'list_recordings', 'read_recording',
+                'search_recordings', 'phone_context', 'session_search', 'read_daily_evidence',
+                'search_memory', 'read_memory_evidence', 'list_connector_activity', 'list_people_roster',
+            },
             {t['name'] for t in tool_specs},
         )
 
@@ -1169,6 +1176,309 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         recalled_paths = [r.get("path") for r in recalled if r.get("kind") == "note"]
         self.assertIn("topics/active.md", recalled_paths)
         self.assertNotIn("archive/old-proj.md", recalled_paths)
+
+    def test_autonomous_time_window_dream_tools_radars_hygiene_and_auto_link(self):
+        import datetime as _dt
+        import time as _time
+        from context_store import ContextStore, digest
+        from connectors import list_connector_activity_in_window
+        import daily_review
+        from momo_memory import MoMoMemory
+
+        now_ts = _dt.datetime(2026, 12, 7, 16, 0, 0).timestamp()
+        ctx_dir = self.gateway.data / "context"
+        store = ContextStore(ctx_dir)
+        self.addCleanup(store.close)
+
+        # 1. Seed three recordings with out-of-order UUIDs and distinct timestamps & speakers.
+        def _add_rec(lib_id: str, rec_at: float, spans: list[tuple[str, str]]):
+            span_objs = [
+                {"id": str(uuid.uuid4()), "text": f"[{spk}] {txt}", "recorded_at": rec_at + i * 10}
+                for i, (spk, txt) in enumerate(spans)
+            ]
+            joined = "\n".join(s["text"] for s in span_objs)
+            return store.sync_source({
+                "library_id": lib_id,
+                "session_id": str(uuid.uuid4()),
+                "device_id": str(uuid.uuid4()),
+                "generation": 1,
+                "version": 1,
+                "deleted": False,
+                "recorded_at": rec_at,
+                "spans": span_objs,
+                "text_sha256": digest(joined),
+            })
+
+        _add_rec("00000000-0000-0000-0000-000000000001", now_ts - 20 * 86400, [("我", "上个月旧录音")])
+        rec_mid = _add_rec("ffffffff-ffff-ffff-ffff-ffffffffffff", now_ts - 3 * 86400, [("盛立", "讨论新版评估流程"), ("我", "好的")])
+        rec_new = _add_rec("55555555-5555-5555-5555-555555555555", now_ts - 3600, [("子然", "今天确认界面细节"), ("明樟", "下午对一下排期")])
+
+        # list_sources_in_window must order newest-first (NOT by UUID id) and report speakers.
+        win_all = store.list_sources_in_window(limit=10)
+        self.assertEqual([it["id"] for it in win_all["items"][:2]], [rec_new["source_id"], rec_mid["source_id"]])
+        spk_names = [s["name"] for s in win_all["items"][0]["speakers"]]
+        self.assertIn("子然", spk_names)
+        self.assertIn("明樟", spk_names)
+
+        win_7d = store.list_sources_in_window(since="2026-12-01", until="2026-12-07", limit=10)
+        self.assertEqual(len(win_7d["items"]), 2)
+
+        # 2. Seed confirmed voiceprints (unlinked) and connector messages (Feishu).
+        from connectors import ensure_connector_tables
+        ensure_connector_tables(store.db)
+        with store.write():
+            for vid, name, is_owner in (
+                ("vp-owner", "我", 1),
+                ("vp-sl", "盛立", 0),
+                ("vp-zr", "子然", 0),
+                ("vp-hy", "haoyu", 0),
+                ("vp-mz", "明樟", 0),
+            ):
+                store.db.execute(
+                    """INSERT INTO voice_profiles(id, name, is_owner, aliases, memory_file, created_at, updated_at)
+                       VALUES(?, ?, ?, '[]', NULL, ?, ?)""",
+                    (vid, name, is_owner, now_ts - 5 * 86400, now_ts - 5 * 86400),
+                )
+            conn_rows = [
+                ("盛立", "飞书私聊 (盛立)", 1, "发你一份方案评审稿"),
+                ("周子然", "项目设计群", 1, "图标切图已更新"),
+                ("明樟", "技术研发群", 2, "新版本链路已压测通过"),
+                ("路人甲", "偶发群", 2, "仅出现一次不建档"),
+                ("旧同事", "历史群", 25, "很久以前的旧消息"),
+            ]
+            for d_ago in (2, 5, 8):
+                for seq_i in range(6):
+                    conn_rows.append(("Estrella Ma", "产品周会群", d_ago, f"访谈讨论第 {d_ago}-{seq_i} 条"))
+            for idx, (sender, title, days_ago, body) in enumerate(conn_rows):
+                ts = now_ts - days_ago * 86400
+                store.db.execute(
+                    """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
+                       VALUES(?, 'feishu', 'message', ?, ?, ?, 'chat', ?, ?, ?, ?)""",
+                    (
+                        f"feishu:msg:{idx}",
+                        f"thread:{title}",
+                        title,
+                        sender,
+                        body,
+                        ts,
+                        ts,
+                        json.dumps({"sender_name": sender, "chat_name": title}, ensure_ascii=False),
+                    ),
+                )
+
+        # list_connector_activity_in_window filters by time window and sender substring.
+        conn_sl = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", sender="盛立", now=now_ts)
+        self.assertEqual(conn_sl["total_threads"], 1)
+        self.assertEqual(conn_sl["threads"][0]["message_count"], 1)
+        self.assertEqual(conn_sl["threads"][0]["title"], "飞书私聊 (盛立)")
+        conn_recent = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", now=now_ts)
+        self.assertNotIn("历史群", [t["title"] for t in conn_recent["threads"]])
+
+        # 3. Verify pure factual people_context returns confirmed voiceprints, existing notes, and recent speakers/senders.
+        mem = MoMoMemory(self.gateway.data)
+        mem.write_notebook("person", "# 明樟 · 技术负责人\n\n旧版记录。\n", path="people/明樟.md", mode="replace")
+        roster = review.people_context(store, self.gateway.data, days=14, now=now_ts)
+        self.assertIn("盛立", [vp["name"] for vp in roster["voice_profiles"]])
+        self.assertIn("people/明樟.md", [n["path"] for n in roster["people_notes"]])
+        self.assertIn("子然", [s["name"] for s in roster["recent_speakers"]])
+        self.assertIn("Estrella Ma", [s["name"] for s in roster["recent_senders"]])
+
+        # 4. Verify unified _run_memory_tool_op auto-links voiceprints on write & move and Dream session exposes window tools.
+        sys_prompt, tool_specs, run_tool = self.gateway._build_memory_review_session("momo-review-autonomous")
+        tool_names = {s["name"] for s in tool_specs}
+        self.assertIn("list_connector_activity", tool_names)
+        self.assertIn("list_people_roster", tool_names)
+        self.assertIn("Primary Consolidation Window:", sys_prompt)
+        roster_res = json.loads(run_tool("list_people_roster", {"days": 14}))
+        self.assertIn("voice_profiles", roster_res)
+        conn_res = json.loads(run_tool("list_connector_activity", {"since": "2026-12-01", "sender": "盛立"}))
+        self.assertEqual(conn_res["total_threads"], 1)
+
+        write_res = json.loads(run_tool("notebook", {
+            "action": "write",
+            "path": "people/郑皓予.md",
+            "content": "# 郑皓予（haoyu）\n\n核心协作同事。\n",
+            "mode": "replace",
+        }))
+        self.assertTrue(write_res["success"])
+        self.assertIn("haoyu", write_res.get("linked_voiceprints", []))
+        self.assertEqual(
+            store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()["memory_file"],
+            "people/郑皓予.md",
+        )
+        move_res = json.loads(run_tool("notebook", {
+            "action": "move",
+            "path": "people/郑皓予.md",
+            "to_path": "people/核心团队/郑皓予.md",
+        }))
+        self.assertTrue(move_res["success"])
+        self.assertEqual(
+            store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()["memory_file"],
+            "people/核心团队/郑皓予.md",
+        )
+
+        # 5. Verify single-batch Dream prompt gets final_synthesis_context with review_window + people snapshot.
+        job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
+        self.assertTrue(created)
+        with store.write():
+            store.db.execute("UPDATE memory_reviews SET state='running', first_attempt=? WHERE id=?", (now_ts, job["id"]))
+        prompt_text = daily_review.prompt(store, job)
+        ev = json.loads(prompt_text.split("DAILY_EVIDENCE=")[-1])
+        self.assertFalse(ev["has_more_batches"])
+        self.assertIn("final_synthesis_context", ev)
+        self.assertIn("review_window", ev["final_synthesis_context"])
+        self.assertIn("people", ev["final_synthesis_context"])
+
+    async def test_dsh_memory_session_bridge_enforces_readonly_subagents_and_routes_through_dsh(self):
+        from aiohttp.test_utils import make_mocked_request
+        from context_store import ContextStore
+        from superagent_gateway import BridgeStore
+
+        self.gateway.bridge_secret = "bridge-test-secret"
+        self.gateway.dsh_ready = True
+        self.gateway.dsh_port = 19999
+        self.gateway._active_memory_sessions = {"momo-review-dsh-1"}
+        self.gateway._memory_review_heartbeats = {}
+        self.gateway.bridge = BridgeStore(self.root / "bridge.sqlite")
+        self.addCleanup(self.gateway.bridge.db.close)
+        store = ContextStore(self.gateway.data / "context")
+        self.addCleanup(store.close)
+
+        async def post_pim(body: dict):
+            req = make_mocked_request(
+                "POST",
+                "/momo/internal/superagent/pim",
+                headers={"x-momo-bridge": "bridge-test-secret"},
+                payload=None,
+            )
+            async def _read():
+                return json.dumps(body).encode("utf-8")
+            req.read = _read
+            return await self.gateway.handle_internal_pim(req)
+
+        # Read-only recursive subagent can list people/recordings, CANNOT write notebooks or reminders.
+        r_ok = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": True, "op": "list_people_roster", "args": {"days": 14}})
+        self.assertEqual(r_ok.status, 200)
+        r_deny_write = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": True, "op": "write_memory_notebook", "args": {"path": "people/test.md", "content": "# T"}})
+        self.assertEqual(r_deny_write.status, 409)
+        # Coordinator can write memory notebooks (recording durable write receipt), CANNOT mutate Apple Reminders.
+        from momo_memory import memory_home
+        r_write = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": False, "op": "write_memory_notebook", "args": {"path": "people/盛立.md", "content": "# 盛立\n\n测试。"}})
+        self.assertEqual(r_write.status, 200)
+        self.assertEqual(review.successful_writes(memory_home(self.gateway.data), "momo-review-dsh-1"), 1)
+        r_deny_pim = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": False, "op": "create_reminder", "args": {"title": "evil"}})
+        self.assertEqual(r_deny_pim.status, 409)
+        # Inactive memory session is refused when dsh_ready=True.
+        r_inactive = await post_pim({"memory_session_id": "momo-review-stale", "read_only": True, "op": "list_people_roster", "args": {}})
+        self.assertEqual(r_inactive.status, 409)
+
+        # Live Dream routes through DSH POST /orchestrator/api/memory-review when dsh_ready=True.
+        with patch("superagent_gateway.dsh_api_request", return_value={"ok": True, "output": '{"memory_review":{"outcome":"updated","reason":"DSH consolidated"}}'}) as mock_dsh:
+            out = self.gateway._call_dsh_memory_review("momo-review-dsh-1", "MOMO_MEMORY_REVIEW test")
+            self.assertIn("DSH consolidated", out)
+            self.assertEqual(mock_dsh.call_args.args[1], "POST")
+            self.assertEqual(mock_dsh.call_args.args[2], "/orchestrator/api/memory-review")
+
+    def test_large_recording_collapses_into_autonomous_digest_and_anonymous_renumber_is_stable(self):
+        import datetime as _dt
+        from context_store import ContextStore, digest
+        import daily_review
+        import transcript_ingestion as ti
+
+        now_ts = _dt.datetime(2026, 12, 7, 18, 0, 0).timestamp()
+        ctx_dir = self.gateway.data / "context"
+        store = ContextStore(ctx_dir)
+        self.addCleanup(store.close)
+
+        # Build a large all-day recording (> AUTONOMOUS_DIGEST_PAGE_THRESHOLD raw 32KB batches = 450 spans across 5 hours).
+        lib_id = str(uuid.uuid4())
+        sess_id = str(uuid.uuid4())
+        dev_id = str(uuid.uuid4())
+        spans = []
+        base_ts = now_ts - 5 * 3600
+        for i in range(450):
+            spk = "盛立" if i % 5 == 0 else ("我" if i % 5 == 1 else "说话人 12")
+            spans.append({
+                "id": str(uuid.uuid4()),
+                "text": f"[{spk}] 第 {i} 段讨论记录：关于新版自动整理与人物关系维护的关键细节推进。",
+                "recorded_at": base_ts + i * 38,
+            })
+        joined = "\n".join(s["text"] for s in spans)
+        res = store.sync_source({
+            "library_id": lib_id,
+            "session_id": sess_id,
+            "device_id": dev_id,
+            "generation": 1,
+            "version": 1,
+            "deleted": False,
+            "recorded_at": base_ts,
+            "spans": spans,
+            "text_sha256": digest(joined),
+        })
+        src_id = res["source_id"]
+        src_job = store.db.execute("SELECT * FROM jobs WHERE source_id=? AND state='pending'", (src_id,)).fetchone()
+        raw_batch_count = len(list(ti.batches(store, src_job)))
+        self.assertGreater(raw_batch_count, daily_review.AUTONOMOUS_DIGEST_PAGE_THRESHOLD)
+
+        # Enqueue Dream: MUST collapse all raw pages into 1 lightweight recording_window_pointer page!
+        job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
+        self.assertTrue(created)
+        pages = store.db.execute(
+            "SELECT page, evidence FROM daily_review_pages WHERE review_id=? ORDER BY page", (job["id"],)
+        ).fetchall()
+        self.assertEqual(len(pages), 1)
+        ptr_ev = json.loads(pages[0]["evidence"])
+        self.assertEqual(ptr_ev["mode"], "recording_window_pointer")
+        self.assertEqual(ptr_ev["raw_page_count"], raw_batch_count)
+        self.assertEqual(ptr_ev["unread_span_count"], 450)
+        self.assertIn("盛立", [s["name"] for s in ptr_ev["speakers"]])
+
+        # Prompt runs in ONE single batch (has_more_batches=False) with full final_synthesis_context!
+        with store.write():
+            store.db.execute("UPDATE memory_reviews SET state='running', first_attempt=? WHERE id=?", (now_ts, job["id"]))
+        prompt_text = daily_review.prompt(store, job)
+        ev = json.loads(prompt_text.split("DAILY_EVIDENCE=")[-1])
+        self.assertFalse(ev["has_more_batches"])
+        self.assertIn("final_synthesis_context", ev)
+        self.assertIn("当 `next_page` 为 `null` 时", prompt_text)
+
+        # Finish Dream -> source job is marked done with ALL 450 compact span hashes acknowledged.
+        review.finish(store, job, {"outcome": "no_change", "reason": "verified"}, self.gateway.data)
+        done_job = store.db.execute("SELECT state, input FROM jobs WHERE id=?", (src_job["id"],)).fetchone()
+        self.assertEqual(done_job["state"], "done")
+        ack = json.loads(done_job["input"])
+        self.assertEqual(len(ack["passages"]), 450)
+        self.assertEqual(ack["remaining_parts"], 0)
+
+        # Re-clustering anonymous speaker `说话人 12` -> `说话人 99` MUST NOT re-queue already-reviewed spans;
+        # confirming ONE span `[说话人 12]` -> `[子然]` MUST re-queue ONLY that span!
+        renumbered = []
+        target_sid = None
+        for sp in spans:
+            if "[说话人 12]" in sp["text"]:
+                if target_sid is None:
+                    target_sid = sp["id"]
+                    renumbered.append({**sp, "text": sp["text"].replace("[说话人 12]", "[子然]")})
+                else:
+                    renumbered.append({**sp, "text": sp["text"].replace("[说话人 12]", "[说话人 99]")})
+            else:
+                renumbered.append(sp)
+        joined2 = "\n".join(s["text"] for s in renumbered)
+        store.sync_source({
+            "library_id": lib_id,
+            "session_id": sess_id,
+            "device_id": dev_id,
+            "generation": 1,
+            "version": 2,
+            "deleted": False,
+            "recorded_at": base_ts,
+            "spans": renumbered,
+            "text_sha256": digest(joined2),
+        })
+        new_job = store.db.execute("SELECT * FROM jobs WHERE source_id=? AND state='pending'", (src_id,)).fetchone()
+        new_parts = [p for b in ti.batches(store, new_job) for p in b["passages"]]
+        self.assertEqual(len(new_parts), 1)
+        self.assertEqual(new_parts[0]["span_id"], target_sid)
 
 
 if __name__ == "__main__":

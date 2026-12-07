@@ -450,7 +450,143 @@ def main() -> int:
         check(f'"{route}"' in diag, f"TailnetDiagnostics.swift: missing route observability for {route}")
         check(f"'{route}'" in access or f'"{route}"' in access, f"access_server.py: missing phone-link.log route observability for {route}")
 
-    # 22. Orchestrator prefix-cache preservation, tail momo-memory context, and router pruner isolation (#259)
+    # 22. Pre-connection lag elimination & cold-start chat scroll anchoring invariants
+    m_record_chat = re.search(r"func recordChat\([\s\S]{0,3500}?\n    \}", diag)
+    check(bool(m_record_chat and "queue.sync" not in m_record_chat.group(0) and "queue.async" in m_record_chat.group(0)),
+          "TailnetDiagnostics.swift: recordChat must use non-blocking queue.async instead of queue.sync on MainActor")
+    check("recordParsedStatus(" in diag and "recordParsedStatus(" in embedded_tailnet,
+          "EmbeddedTailnet & TailnetDiagnostics: must pass pre-parsed status summary instead of double-parsing statusJSON")
+    check("statusRefreshTask" in embedded_tailnet and "readinessPollTask" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must single-flight refreshStatus and share one readinessPollTask across concurrent waiters")
+    check('"context-meta.json"' in phone_ctx_sync
+          and "private actor ContextDiskWriter" in phone_ctx_sync
+          and "private actor MemoryCacheWriter" in phone_ctx_sync,
+          "PhoneContextSync.swift: must persist tiny metadata to context-meta.json and write multi-MB caches off MainActor")
+    rec_summaries = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift")
+    check("strippedLegacyWindow" in rec_summaries
+          and "rawData.count > 256 * 1024" not in rec_summaries
+          and "private actor SummaryDiskWriter" in rec_summaries,
+          "PhoneRecordingSummaries.swift: must only compact legacy terminal windows and write recording-summaries.json off MainActor")
+    m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1000}?recordConnectionFailure", remote_store)
+    check(bool(m_sub_failed and "self.flushPendingPersistence()" not in m_sub_failed.group(0)),
+          "RemoteTaskStore.swift: ConversationSubscription failure callback must not call blocking flushPendingPersistence() mid-typing")
+    check("localBridgesSnapshot" in remote_store,
+          "RemoteTaskStore.swift: applyConversationSnapshot must preserve olderMessagesBefore when local history bridges contiguously")
+    check("guard agent.connectionManager.state == .ready else { return }" in phone_remote_view,
+          "PhoneRemoteView.swift: chat .task must wait until connectionManager.state == .ready before firing ancillary refreshes")
+    chat_js = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    chat_renderer = read("Apps/ClientUI/ChatRendererView.swift")
+    check("function armEntryGuard(" in chat_js and "function applyEntryGuardNow(" in chat_js and "syncEntryScroll" in chat_js,
+          "chat.js: must guard cold-start entry scroll placement against non-user stale scrollY=0 events and sync native scrollView")
+    check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "syncNativeEntryScroll(" in chat_renderer,
+          "ChatRendererView.swift: must reset nativeEntryPlaced on recovery, reset sentScroll on reloadDocument, and sync native UIScrollView on cold start")
+    recovery_view = read("Apps/ClientUI/RemoteTaskRecoveryView.swift")
+    personal_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
+    phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
+    check("var isConnecting: Bool = false" in recovery_view
+          and "var suppressCalmConnectingBanner: Bool = false" in recovery_view
+          and '"正在连接中"' in recovery_view
+          and "isConnecting: agent.connectionManager.state == .checking" in phone_remote_view
+          and "suppressCalmConnectingBanner: true" in phone_remote_view
+          and "private struct RemoteIdentityHeader: View" in phone_remote_view
+          and '"正在连接 Mac"' in phone_remote_view
+          and "private struct ConnectingOrbitRing: View" in personal_brand
+          and "private struct WordmarkShimmerSweep: View" in personal_brand
+          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand
+          and '"正在连接中"' in phone_root,
+          "PersonalAgentBrand, RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display header MoMo connecting motion (orbit ring, solid shimmer, sub-label) without duplicating bottom banner, and keep non-chat tab connecting pill")
+    check("breakDERP: Bool = false" in embedded_tailnet
+          and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
+          and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
+          and "!Task.isCancelled && AgentTransportFailure.isCancelled(error)" in phone_remote,
+          "EmbeddedTailnet & PhoneRemoteAgent: must break half-open DERP on long resume/manual and remap uncancelled internal CancellationError to link loss")
+    check("defaultMaxRetryBackoff: TimeInterval = 20.0" in conn_mgr
+          and "func wakeIfBackedOff()" in conn_mgr
+          and "wakeIfBackedOff()" in phone_remote_view
+          and "wakeIfBackedOff()" in phone_root,
+          "PhoneMacConnectionManager & views: must bound foreground retry backoff at 20s and wake immediately on explicit user send")
+    archive_sqlite = read("Packages/MoMoAgentKit/Sources/MoMoArchive/SQLite.swift")
+    archive_reconcile = read("Packages/MoMoAgentKit/Sources/MoMoArchive/Reconciliation.swift")
+    phone_receive = read("Apps/iPhoneApp/Application/Receiving/PhoneReceiveCoordinator.swift")
+    check("reconcile_requests_response_id ON reconcile_requests(response_id)" in archive_sqlite
+          and "sessions_source_deleted ON sessions(source_device, deleted, id)" in archive_sqlite
+          and "receipt_outbox_sent_chunk ON receipt_outbox(sent, chunk_id)" in archive_sqlite
+          and "mac_audio_uploads_uploaded ON mac_audio_uploads(upload_state, uploaded_at DESC, chunk_id)" in archive_sqlite
+          and "func pruneExcessReconcileRequests(" in archive_sqlite
+          and "func pendingReconcileResponseCount(" in archive_reconcile
+          and "archive.pendingReconcileResponseCount(" in phone_receive
+          and "reclaimFreelistStorage()" in phone_runtime,
+          "MoMoArchive & PhoneReceiveCoordinator: must index reconcile_requests(response_id) and mac_audio_uploads_uploaded, prune stale reconcile rows, use index-only pendingReconcileResponseCount in recovery, and reclaim freelist pages")
+
+    # 23. Full-stack iOS performance hygiene (history compaction, skip-unchanged diagnostics, upload query memoization, idle push backoff, off-MainActor disk writes, leaf SwiftUI isolation)
+    sync_diag = read("Packages/MoMoAgentKit/Sources/MoMoArchive/ArchiveSyncDiagnostic.swift")
+    mac_upload_store = read("Packages/MoMoAgentKit/Sources/MoMoArchive/MacAudioUploadStore.swift")
+    phone_notifications = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneNotifications.swift")
+    check("compactTranscriptHistoryBatch(" in phone_runtime
+          and "reclaimCompactedTranscriptStorage(fullVacuum: false)" in phone_runtime
+          and "await refresh(reconcileFiles: false)" in phone_runtime,
+          "PhoneRuntime.swift: must compact legacy transcript_versions in bounded maintenance batches and avoid cold-start full-archive file scans")
+    check("skipIfUnchanged: Bool = false" in sync_diag
+          and "syncDiagnosticRevision" in archive_sqlite
+          and "skipIfUnchanged:" in phone_receive,
+          "ArchiveSyncDiagnostic & PhoneReceiveCoordinator: must skip rewriting sync-receive-diagnostic.json when archive state is unchanged")
+    check("macUploadRevision" in archive_sqlite
+          and "cachedMacAudioUploadCounts" in mac_upload_store
+          and "cachedUnsettledMacAudioEmpty" in mac_upload_store
+          and "anchors.last(where:" not in mac_upload_store
+          and "(self.pendingCount > 0 || self.failedCount > 0)" in uploader,
+          "MacAudioUploadStore & AudioUploadCoordinator: must memoize upload counts/unsettled-empty by revision, binary-search transcript anchors, and skip idle pendingMacAudioUploads polls")
+    check("private var foregroundPollInterval: Duration" in phone_notifications
+          and ".seconds(300)" in phone_notifications,
+          "PhoneNotifications.swift: must relax settled foreground push polling to 300s")
+    check("private actor HealthDiskWriter" in health_sync_swift
+          and "private actor SourcesDiskWriter" in sources_sync_swift
+          and "private actor TelemetryDiskWriter" in sources_sync_swift
+          and "private actor VoiceprintCacheWriter" in phone_remote,
+          "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
+    check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
+          and "private struct PhoneTodayTabHost: View" in phone_root
+          and "private struct PhoneTabConnectingOverlay: View" in phone_root,
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts")
+
+    # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
+    context_store_py = read("Apps/MacApp/Context/context_store.py")
+    connectors_py = read("Apps/MacApp/Context/connectors.py")
+    memory_review_py = read("Apps/MacApp/Context/memory_review.py")
+    daily_review_py = read("Apps/MacApp/Context/daily_review.py")
+    transcript_ingestion_py = read("Apps/MacApp/Context/transcript_ingestion.py")
+    gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    sa_sessions_ts = read("Vendor/SuperAgent/src/app/sessions.ts")
+    sa_http_ts = read("Vendor/SuperAgent/src/app/http.ts")
+    sa_pim_ts = read("Vendor/SuperAgent/src/app/tools/momo-pim.ts")
+    check("def list_sources_in_window(" in context_store_py and "def parse_time_bound(" in context_store_py,
+          "context_store.py: must provide newest-first time-windowed list_sources_in_window with parse_time_bound")
+    check("def list_connector_activity_in_window(" in connectors_py,
+          "connectors.py: must provide time-windowed/sender-filtered list_connector_activity_in_window")
+    check("def people_context(" in memory_review_py
+          and "def auto_link_voiceprint_memory_file(" in memory_review_py
+          and "subagent" in memory_review_py,
+          "memory_review.py: must provide minimal factual people_context, voiceprint auto-link, and recursive subagent guidance")
+    check('"window_start": window_start' in daily_review_py
+          and 'if not evidence["has_more_batches"]:' in daily_review_py
+          and "def _build_recording_window_pointer(" in daily_review_py,
+          "daily_review.py: must persist review window, condense large recordings into lightweight recording_window_pointer, and attach final_synthesis_context on single-batch Dreams")
+    check('speaker_role != "unattributed"' in transcript_ingestion_py,
+          "transcript_ingestion.py: anonymous speaker cluster renumbering must not invalidate already-reviewed span hashes")
+    check("def _call_dsh_memory_review(" in gateway_py
+          and "def _run_memory_tool_op(" in gateway_py
+          and "_MEMORY_READ_OPS" in gateway_py
+          and "memory_session_id" in gateway_py
+          and "auto_link_voiceprint_memory_file(" in gateway_py,
+          "superagent_gateway.py: must route live Dream into DSH memory sessions, unify memory tool dispatch, enforce read-only subagent boundary, and auto-link voiceprints")
+    check("export const isMemorySession" in sa_sessions_ts
+          and "async runMemoryReview(" in sa_sessions_ts
+          and "momoMemorySessionTools(parent, true)" in sa_sessions_ts
+          and "'POST memory-review':" in sa_http_ts
+          and "export function momoMemorySessionTools(" in sa_pim_ts,
+          "Vendor/SuperAgent: must expose isolated DSH memory-review session with read-only recursive subagents and no host shell/PIM side effects")
+
+    # 25. Orchestrator prefix-cache preservation, tail momo-memory context, and router pruner isolation (#259)
     m_policy_sec = re.search(
         r"systemPrompt\.section\(\{\s*name:\s*'dsh-superagent-policy'[\s\S]{0,1200}?\}\)",
         sa_sessions,

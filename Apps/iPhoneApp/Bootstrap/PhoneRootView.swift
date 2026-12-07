@@ -64,7 +64,7 @@ struct PhoneRootView: View {
             Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
                 NavigationStack {
                     PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
-                        watchStatus: runtime.library.watchStatus, requestWatchStatus: runtime.requestWatchStatus,
+                        library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
                         openLibrary: { selectedTab = .transcripts },
                         openToday: { selectedTab = .today },
                         openMemory: { id in notebookTarget = id; selectedTab = .memory },
@@ -80,63 +80,20 @@ struct PhoneRootView: View {
             }
             Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
                 NavigationStack {
-                    if runtime.remoteAgent.connection != nil {
-                        let memories = runtime.remoteAgent.context?.memories ?? []
-                        TodayMagazineView(
-                            store: runtime.remoteAgent.interestReading,
-                            fallbackBriefing: DreamBriefingDocument.resolve(from: memories),
-                            canDispatchAction: runtime.remoteAgent.store != nil,
-                            onSelectActionCard: { card in
-                                selectedTab = .chat
-                                if let store = runtime.remoteAgent.store {
-                                    try? store.enqueueIndependentMessage(card.prompt)
-                                    Task { await store.refresh(userInitiated: true) }
-                                }
-                            },
-                            onDispatchTodo: { todo in
-                                if let store = runtime.remoteAgent.store {
-                                    store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
-                                }
-                                selectedTab = .chat
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(80))
-                                    composerFocusToken &+= 1
-                                }
-                            },
-                            onOpenMemoryURL: { url in
-                                if let matched = DreamMemoryLinkResolver.resolve(url: url, in: memories) {
-                                    notebookTarget = matched.id
-                                    selectedTab = .memory
-                                } else {
-                                    Task {
-                                        await runtime.remoteAgent.context?.refreshMemories()
-                                        if let matched = DreamMemoryLinkResolver.resolve(url: url, in: runtime.remoteAgent.context?.memories ?? []) {
-                                            notebookTarget = matched.id
-                                        }
-                                        selectedTab = .memory
-                                    }
-                                }
-                            },
-                            onRefreshRequested: {
-                                await runtime.remoteAgent.context?.refreshMemories()
+                    PhoneTodayTabHost(
+                        agent: runtime.remoteAgent,
+                        onOpenChat: { selectedTab = .chat },
+                        onFocusComposer: {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(80))
+                                composerFocusToken &+= 1
                             }
-                        )
-                    } else {
-                        ContentUnavailableView {
-                            Label("尚未连接 Mac", systemImage: "sun.horizon")
-                        } description: {
-                            Text("配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。")
-                        } actions: {
-                            Button("连接 Mac") {
-                                runtime.remoteAgent.advanceSetup(.connect)
-                            }
-                            .buttonStyle(ClientPrimaryButton())
+                        },
+                        onOpenMemory: { targetID in
+                            if let targetID { notebookTarget = targetID }
+                            selectedTab = .memory
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .phonePageSurface()
-                        .navigationTitle("今日")
-                        .navigationBarTitleDisplayMode(.inline)
-                    }
+                    )
                 }
             }
             Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
@@ -161,6 +118,7 @@ struct PhoneRootView: View {
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)
+                                runtime.remoteAgent.connectionManager.wakeIfBackedOff()
                                 Task { await store.refresh(userInitiated: true) }
                             }
                         }
@@ -206,6 +164,11 @@ struct PhoneRootView: View {
                 }.padding(12).background(.regularMaterial)
             }
         }
+        .overlay(alignment: .top) {
+            if selectedTab != .chat {
+                PhoneTabConnectingOverlay(agent: runtime.remoteAgent)
+            }
+        }
     }
 
     private func updateChatVisibility() {
@@ -228,6 +191,107 @@ struct PhoneRootView: View {
                 title = String(localized: "录音引用")
             }
             runtime.remoteAgent.selectSources(resolved, title: title)
+        }
+    }
+}
+
+/// Leaf host isolating `context.memories` observations from `PhoneRootView`'s 4-tab hierarchy.
+private struct PhoneTodayTabHost: View {
+    let agent: PhoneRemoteAgent
+    let onOpenChat: () -> Void
+    let onFocusComposer: () -> Void
+    let onOpenMemory: (String?) -> Void
+
+    var body: some View {
+        if agent.connection != nil {
+            let memories = agent.context?.memories ?? []
+            TodayMagazineView(
+                store: agent.interestReading,
+                fallbackBriefing: DreamBriefingDocument.resolve(from: memories),
+                canDispatchAction: agent.store != nil,
+                onSelectActionCard: { card in
+                    onOpenChat()
+                    if let store = agent.store {
+                        try? store.enqueueIndependentMessage(card.prompt)
+                        agent.connectionManager.wakeIfBackedOff()
+                        Task { await store.refresh(userInitiated: true) }
+                    }
+                },
+                onDispatchTodo: { todo in
+                    if let store = agent.store {
+                        store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
+                    }
+                    onOpenChat()
+                    onFocusComposer()
+                },
+                onOpenMemoryURL: { url in
+                    if let matched = DreamMemoryLinkResolver.resolve(url: url, in: memories) {
+                        onOpenMemory(matched.id)
+                    } else {
+                        Task {
+                            await agent.context?.refreshMemories()
+                            let matchedID = DreamMemoryLinkResolver.resolve(url: url, in: agent.context?.memories ?? [])?.id
+                            onOpenMemory(matchedID)
+                        }
+                    }
+                },
+                onRefreshRequested: {
+                    await agent.context?.refreshMemories()
+                }
+            )
+        } else {
+            ContentUnavailableView {
+                Label("尚未连接 Mac", systemImage: "sun.horizon")
+            } description: {
+                Text("配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。")
+            } actions: {
+                Button("连接 Mac") {
+                    agent.advanceSetup(.connect)
+                }
+                .buttonStyle(ClientPrimaryButton())
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .phonePageSurface()
+            .navigationTitle("今日")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+/// Leaf overlay isolating `connectionManager.state` transitions from `PhoneRootView`'s 4-tab hierarchy.
+private struct PhoneTabConnectingOverlay: View {
+    let agent: PhoneRemoteAgent
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if agent.connection != nil,
+           agent.connectionManager.state == .checking,
+           !agent.connectionManager.isProbingLiveSession {
+            connectingPill
+                .padding(.top, 8)
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("remote.connectingBanner")
+        }
+    }
+
+    @ViewBuilder private var connectingPill: some View {
+        let label = HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在连接中")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        if reduceTransparency {
+            label
+                .background(MoMoPalette.paper, in: Capsule())
+                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+        } else if #available(iOS 26, *) {
+            label.glassEffect(.regular, in: .capsule)
+        } else {
+            label.background(.regularMaterial, in: Capsule())
+                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
         }
     }
 }

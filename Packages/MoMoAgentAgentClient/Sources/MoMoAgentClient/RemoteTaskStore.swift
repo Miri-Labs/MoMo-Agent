@@ -640,9 +640,11 @@ public final class RemoteTaskStore {
             if self?.conversation?.capabilities.messageIdempotency == nil {
                 _ = try? await self?.submissionCapabilities()
             }
+            var firstIteration = true
             while !Task.isCancelled {
                 guard let self else { return }
-                self.startConversationSubscription()
+                self.startConversationSubscription(respectBackoff: !firstIteration)
+                firstIteration = false
                 await self.refresh()
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
             }
@@ -1259,10 +1261,14 @@ public final class RemoteTaskStore {
                         if !immediate { await self?.scheduleCheckpointSave() }
                     }
                 }
-                self?.flushPendingPersistence()
+                if let self, self.draftDirty || self.journalDirty {
+                    self.persistInBackground(tasksChanged: self.journalDirty)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.flushPendingPersistence()
+                if let self, self.draftDirty || self.journalDirty {
+                    self.persistInBackground(tasksChanged: self.journalDirty)
+                }
                 if case AgentClientError.http(401, _, _, _) = error { self?.recordConnectionFailure(error); return }
                 // Events are ephemeral on gateway restart; status remains authoritative.
                 if case AgentClientError.http(let status, _, _, _) = error, status == 404 {
@@ -1344,8 +1350,9 @@ public final class RemoteTaskStore {
         } catch { failures[.storage] = error.localizedDescription }
     }
 
-    private func startConversationSubscription() {
+    private func startConversationSubscription(respectBackoff: Bool = false) {
         if subscription?.isRunning == false { subscription = nil }
+        if respectBackoff, let deadline = nextConnectionAttempt, now() < deadline { return }
         guard subscription == nil, !serverIsThrottling, conversation?.capabilities.conversationEvents == true,
               canContactServer, connectionState != .unavailable, let owner = observationID else { return }
         subscription = ConversationSubscription(client: client, cursor: { [weak self] in self?.eventCursor },
@@ -1357,7 +1364,11 @@ public final class RemoteTaskStore {
                 try self.applyConversationEvent(value)
             }, failed: { [weak self] error in
                 guard let self, self.observationID == owner else { return }
-                self.flushPendingPersistence()
+                // Never synchronously block MainActor encoding multi-MB tasks.json mid-typing when
+                // the stream disconnects; flushPendingPersistence() stays reserved for background()/retire().
+                if self.draftDirty || self.journalDirty {
+                    self.persistInBackground(tasksChanged: self.journalDirty)
+                }
                 if !self.confirmedInCurrentForeground, !self.absorbedInitialStreamSocketFailure,
                    self.connectionState == .ready, AgentTransportFailure.isTransient(error) {
                     self.absorbedInitialStreamSocketFailure = true
@@ -1473,7 +1484,19 @@ public final class RemoteTaskStore {
                 pruneSharedRunReplies()
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
-            olderMessagesBefore = value.messages.hasMore ? value.messages.data.map(\.seq).min() : nil
+            if value.messages.hasMore, let snapshotMin = value.messages.data.map(\.seq).min() {
+                let hasEarlierThanSnapshot = oldMessages.first.map { $0.seq < snapshotMin } ?? false
+                let localBridgesSnapshot = !oldMessages.isEmpty && oldMessageCursor >= snapshotMin - 1
+                if oldBefore == nil && localBridgesSnapshot && hasEarlierThanSnapshot {
+                    olderMessagesBefore = nil
+                } else if let oldBefore, localBridgesSnapshot && oldBefore < snapshotMin {
+                    olderMessagesBefore = oldBefore
+                } else {
+                    olderMessagesBefore = snapshotMin
+                }
+            } else {
+                olderMessagesBefore = nil
+            }
             eventCursor = value.cursor
             try persist(tasks: tasks, draft: draft)
         } catch {

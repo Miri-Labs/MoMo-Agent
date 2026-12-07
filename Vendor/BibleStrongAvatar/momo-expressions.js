@@ -30,6 +30,10 @@ const MOMO_EXPRESSIONS = Object.freeze({
     left: momoEye({ width: 36, height: 8, bend: -9, tilt: -8, y: -1 }),
     right: momoEye({ width: 27, height: 37, tilt: 8, x: 1, y: -2 }), duration: 220,
   },
+  connecting: {
+    left: momoEye({ width: 25, height: 12, bend: 2.5, tilt: 4, x: 0, y: 2 }),
+    right: momoEye({ width: 25, height: 12, bend: 2.5, tilt: -4, x: 0, y: 2 }), duration: 320,
+  },
 });
 
 function momoEyeContour(eye) {

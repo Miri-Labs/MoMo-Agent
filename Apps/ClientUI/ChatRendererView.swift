@@ -59,7 +59,7 @@ struct ChatRendererView: View {
                     ChatWebSurface(snapshot: snapshot, scrollRequest: scrollRequest, dark: colorScheme == .dark,
                         reduceMotion: reduceMotion, scale: fontSize / Double(PhoneTextStyle.body.size), headerInset: headerInset, active: isChatVisible && scenePhase == .active,
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
-                        recovering: { rendererReady = false },
+                        recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
                         readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply)
                         .opacity(rendererReady ? 1 : 0)
@@ -534,6 +534,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     fileprivate var cachedSelectionRawLayout: RawExtractedBubbleLayout?
     fileprivate var selectionPrefetchGeneration = 0
     fileprivate var pendingSelectionRequest: PendingBubbleSelectionRequest?
+    private var entryScrollSyncTask: Task<Void, Never>?
+    private var entryScrollSyncEpoch = 0
     #else
     fileprivate var pendingMacCopyText: String?
     fileprivate var pendingMacCodeText: String?
@@ -649,10 +651,11 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         #if os(iOS)
         dismissActiveBubbleSelection(animated: false)
         cachedSelectionRawLayout = nil
+        entryScrollSyncTask?.cancel(); entryScrollSyncTask = nil; entryScrollSyncEpoch = 0
         #endif
         coalescedFlushTask?.cancel(); coalescedFlushTask = nil
         reloads += 1; needsReload = false; ready = false; sending = false
-        documentID = UUID(); sent = nil; didRender = false; lastFlushTime = nil
+        documentID = UUID(); sent = nil; sentScroll = nil; didRender = false; lastFlushTime = nil
         recoveryNavigation = webView.loadFileURL(resourceDirectory.appendingPathComponent("index.html"), allowingReadAccessTo: resourceDirectory)
     }
 
@@ -813,6 +816,22 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                }) { systemAction(id) }
         case "readingPosition":
             if let value = body["value"] as? [String: Any] { receiveReadingPosition(value) }
+        case "syncEntryScroll":
+            #if os(iOS)
+            if let value = body["value"] as? [String: Any],
+               let top = value["top"] as? Double, top.isFinite, top > 8,
+               let epoch = value["epoch"] as? Int {
+                syncNativeEntryScroll(targetTop: CGFloat(top), epoch: epoch)
+            }
+            #endif
+        case "cancelEntryScroll":
+            #if os(iOS)
+            if let value = body["value"] as? [String: Any], let epoch = value["epoch"] as? Int {
+                cancelNativeEntryScroll(epoch: epoch)
+            } else {
+                cancelNativeEntryScroll(epoch: entryScrollSyncEpoch + 1)
+            }
+            #endif
         case "bubbleRegions":
             if let list = body["value"] as? [[String: Any]] { receiveBubbleRegions(list) }
         case "pressedBubble":
@@ -858,6 +877,52 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         guard position.isValid else { return }
         readingPosition(position)
     }
+
+    #if os(iOS)
+    private func cancelNativeEntryScroll(epoch: Int) {
+        if epoch > entryScrollSyncEpoch {
+            entryScrollSyncEpoch = epoch
+        }
+        entryScrollSyncTask?.cancel()
+        entryScrollSyncTask = nil
+    }
+
+    /// Reconciles UIKit's `WKWebView.scrollView.contentOffset` when cold-start JS scrolled
+    /// before UIKit committed the full `contentSize`, preventing the viewport from staying stuck at y=0.
+    private func syncNativeEntryScroll(targetTop: CGFloat, epoch: Int) {
+        guard epoch >= entryScrollSyncEpoch else { return }
+        entryScrollSyncEpoch = epoch
+        entryScrollSyncTask?.cancel()
+        entryScrollSyncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.entryScrollSyncEpoch == epoch {
+                    self.entryScrollSyncTask = nil
+                }
+            }
+            for attempt in 0..<8 {
+                if attempt > 0 {
+                    do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
+                }
+                guard !Task.isCancelled, let self, self.active, self.entryScrollSyncEpoch == epoch,
+                      let webView = self.webView else { return }
+                let scrollView = webView.scrollView
+                if scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating {
+                    return
+                }
+                let minY = -scrollView.adjustedContentInset.top
+                let maxY = max(minY, scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - scrollView.bounds.height)
+                guard maxY > minY + 16 else { continue }
+                let clamped = min(maxY, max(minY, targetTop - scrollView.adjustedContentInset.top))
+                if abs(scrollView.contentOffset.y - clamped) > 8 {
+                    scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: clamped), animated: false)
+                }
+                if scrollView.contentSize.height >= targetTop && abs(scrollView.contentOffset.y - clamped) <= 8 {
+                    return
+                }
+            }
+        }
+    }
+    #endif
 
     func requestRegeneration(_ value: [String: String]) {
         guard let snapshot = pending?.snapshot, !snapshot.busy,

@@ -23,6 +23,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
     @State private var showAdvanced = false
     @State private var busyMessage: String?
     @State private var statusBanner: String?
+    @State private var saveGeneration = 0
     @State private var error: String?
 
     @State private var showingNewProfileSheet = false
@@ -308,13 +309,19 @@ struct DesktopVoiceprintsAndSpeechView: View {
                         .frame(width: 32, alignment: .trailing)
                 }
 
-                Stepper("原音保留 \(settings.audioRetentionDays) 天", value: Binding(
+                Picker("原音保留", selection: Binding(
                     get: { settings.audioRetentionDays },
                     set: { val in
                         settings.audioRetentionDays = val
                         Task { await saveSettings(silent: true) }
                     }
-                ), in: 1...365)
+                )) {
+                    Text("7 天").tag(7)
+                    Text("30 天").tag(30)
+                    Text("90 天").tag(90)
+                    Text("1 年").tag(365)
+                    Text("永久").tag(0)
+                }
 
                 if let st = txStatus?.storage {
                     LabeledContent("原音缓存") {
@@ -360,11 +367,17 @@ struct DesktopVoiceprintsAndSpeechView: View {
             .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        saveGeneration += 1
+        let generation = saveGeneration
+        let snapshot = settings
         do {
-            settings = try await model.updateSpeechSettings(settings)
+            let updated = try await model.updateSpeechSettings(snapshot)
+            guard generation == saveGeneration else { return }
+            settings = updated
             hotwordsText = settings.customHotwords.joined(separator: ", ")
             if !silent { statusBanner = "已保存" }
         } catch {
+            guard generation == saveGeneration else { return }
             self.error = error.localizedDescription
         }
     }
