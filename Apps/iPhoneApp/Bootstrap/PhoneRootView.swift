@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MoMoArchive
 
 private enum PhoneTab: Hashable { case chat, today, transcripts, memory }
@@ -169,6 +170,14 @@ struct PhoneRootView: View {
                 PhoneTabConnectingOverlay(agent: runtime.remoteAgent)
             }
         }
+        .overlay {
+            PhoneTabBarEdgeTouchOverlay(
+                tabs: [.chat, .today, .transcripts, .memory],
+                selectedTab: $selectedTab,
+                isEnabled: !showingSettings
+            )
+            .ignoresSafeArea()
+        }
     }
 
     private func updateChatVisibility() {
@@ -293,5 +302,222 @@ private struct PhoneTabConnectingOverlay: View {
             label.background(.regularMaterial, in: Capsule())
                 .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
         }
+    }
+}
+
+/// Captures taps in the outer bottom/side margins around iOS 26+'s floating capsule `UITabBar`
+/// so taps under or beside a tab item switch tabs instead of falling through to underlying
+/// scroll views (e.g. `TodayMagazineView`). Native `UIControl` tab buttons are never intercepted.
+private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable {
+    let tabs: [PhoneTab]
+    @Binding var selectedTab: PhoneTab
+    let isEnabled: Bool
+
+    func makeUIView(context: Context) -> PhoneTabBarEdgeTouchView {
+        PhoneTabBarEdgeTouchView()
+    }
+
+    func updateUIView(_ view: PhoneTabBarEdgeTouchView, context: Context) {
+        view.tabs = tabs
+        view.isTouchForwardingEnabled = isEnabled
+        view.onSelectTab = { tab in
+            if selectedTab != tab {
+                selectedTab = tab
+            }
+        }
+    }
+}
+
+@MainActor
+private final class PhoneTabBarEdgeTouchView: UIView {
+    var tabs: [PhoneTab] = []
+    var isTouchForwardingEnabled = true
+    var onSelectTab: ((PhoneTab) -> Void)?
+
+    private weak var cachedTabBar: UITabBar?
+    private var pendingStartPoint: CGPoint?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureOverlay()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureOverlay()
+    }
+
+    private func configureOverlay() {
+        backgroundColor = .clear
+        isOpaque = false
+        isAccessibilityElement = false
+        accessibilityElementsHidden = true
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isTouchForwardingEnabled, !isHidden, alpha > 0.01, !tabs.isEmpty, let window,
+              let tabBar = resolveTabBar(in: window),
+              !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window,
+              !hasPresentedModal(in: window, tabBar: tabBar) else {
+            return nil
+        }
+        let barFrame = tabBar.convert(tabBar.bounds, to: self)
+        guard barFrame.width > 100, barFrame.height > 20,
+              barFrame.maxY <= bounds.maxY + 2,
+              barFrame.minY >= bounds.maxY - 140,
+              barFrame.minY < bounds.maxY - 12 else {
+            return nil
+        }
+        let barBand = CGRect(x: 0, y: barFrame.minY, width: bounds.width, height: bounds.maxY - barFrame.minY)
+        guard barBand.contains(point) else { return nil }
+
+        let pointInBar = tabBar.convert(point, from: self)
+        if let nativeHit = tabBar.hitTest(pointInBar, with: event),
+           Self.containsInteractiveControl(nativeHit, stoppingAt: tabBar) {
+            return nil
+        }
+        return self
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard touches.count == 1, let touch = touches.first else {
+            pendingStartPoint = nil
+            return
+        }
+        pendingStartPoint = touch.location(in: self)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let start = pendingStartPoint, let touch = touches.first else { return }
+        let loc = touch.location(in: self)
+        if hypot(loc.x - start.x, loc.y - start.y) > 16 {
+            pendingStartPoint = nil
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        pendingStartPoint = nil
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let start = pendingStartPoint, let touch = touches.first, !tabs.isEmpty else {
+            pendingStartPoint = nil
+            return
+        }
+        pendingStartPoint = nil
+        let end = touch.location(in: self)
+        guard hypot(end.x - start.x, end.y - start.y) <= 16,
+              let window, let tabBar = resolveTabBar(in: window) else {
+            return
+        }
+        let barFrame = tabBar.convert(tabBar.bounds, to: self)
+        guard end.y >= barFrame.minY - 8, end.y <= bounds.maxY + 2,
+              let targetTab = resolveTab(atX: end.x, in: tabBar) else {
+            return
+        }
+        onSelectTab?(targetTab)
+    }
+
+    private func resolveTab(atX x: CGFloat, in tabBar: UITabBar) -> PhoneTab? {
+        guard !tabs.isEmpty else { return nil }
+        let controls = Self.tabControls(in: tabBar, relativeTo: self)
+        if controls.count == tabs.count {
+            var bestIndex = 0
+            var bestDistance = CGFloat.greatestFiniteMagnitude
+            for (idx, frame) in controls.enumerated() {
+                let distance = abs(frame.midX - x)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    bestIndex = idx
+                }
+            }
+            return tabs[bestIndex]
+        }
+        let clampedX = max(0, min(max(1, bounds.width) - 0.5, x))
+        let index = Int(floor((clampedX / max(1, bounds.width)) * CGFloat(tabs.count)))
+        return tabs[min(max(0, index), tabs.count - 1)]
+    }
+
+    private func resolveTabBar(in window: UIWindow) -> UITabBar? {
+        if let cached = cachedTabBar, cached.window === window, !cached.isHidden {
+            return cached
+        }
+        let rootView = window.rootViewController?.view ?? window
+        let found = Self.findTabBar(in: rootView, ignoring: self)
+        cachedTabBar = found
+        return found
+    }
+
+    private func hasPresentedModal(in window: UIWindow, tabBar: UITabBar) -> Bool {
+        func hasModal(in controller: UIViewController?) -> Bool {
+            guard let controller else { return false }
+            if controller.presentedViewController != nil { return true }
+            return controller.children.contains(where: hasModal(in:))
+        }
+        if hasModal(in: window.rootViewController) {
+            return true
+        }
+        var responder: UIResponder? = tabBar
+        while let next = responder?.next {
+            if let vc = next as? UIViewController {
+                return hasModal(in: vc)
+            }
+            responder = next
+        }
+        return false
+    }
+
+    private static func containsInteractiveControl(_ view: UIView, stoppingAt ancestor: UIView) -> Bool {
+        var cur: UIView? = view
+        while let candidate = cur {
+            if candidate is UIControl {
+                return true
+            }
+            if candidate === ancestor {
+                break
+            }
+            cur = candidate.superview
+        }
+        return false
+    }
+
+    private static func findTabBar(in root: UIView, ignoring ignored: UIView) -> UITabBar? {
+        if root === ignored { return nil }
+        if let tabBar = root as? UITabBar, !tabBar.isHidden {
+            return tabBar
+        }
+        for subview in root.subviews {
+            if let found = findTabBar(in: subview, ignoring: ignored) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func tabControls(in tabBar: UITabBar, relativeTo target: UIView) -> [CGRect] {
+        var frames: [CGRect] = []
+        func collect(_ view: UIView) {
+            if let control = view as? UIControl, control.isUserInteractionEnabled, !control.isHidden, control.alpha > 0.01 {
+                let rect = control.convert(control.bounds, to: target)
+                if rect.width > 12, rect.height > 12 {
+                    frames.append(rect)
+                    return
+                }
+            }
+            for sub in view.subviews {
+                collect(sub)
+            }
+        }
+        collect(tabBar)
+        frames.sort { $0.minX < $1.minX }
+        // Deduplicate mirrored portal/glass copies that occupy the exact same horizontal slot.
+        var merged: [CGRect] = []
+        for frame in frames {
+            if let last = merged.last, abs(last.midX - frame.midX) < 12 {
+                continue
+            }
+            merged.append(frame)
+        }
+        return merged
     }
 }

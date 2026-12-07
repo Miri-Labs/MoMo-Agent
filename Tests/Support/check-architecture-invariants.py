@@ -369,12 +369,14 @@ def main() -> int:
     check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
           and "markedTextRange == nil" in composer_surface
+          and "draftScopeID" in composer_surface
+          and "func closestPosition(to point: CGPoint)" in composer_surface
           and "recalculateHeightIfNeeded" in composer_surface
           and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
           and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface,
-          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
+          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange/draftScopeID guards, vertical tap clamping, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
@@ -546,8 +548,9 @@ def main() -> int:
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root
-          and "private struct PhoneTabConnectingOverlay: View" in phone_root,
-          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts")
+          and "private struct PhoneTabConnectingOverlay: View" in phone_root
+          and "private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable" in phone_root,
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts and cover floating TabBar edge margins")
 
     # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
     context_store_py = read("Apps/MacApp/Context/context_store.py")
