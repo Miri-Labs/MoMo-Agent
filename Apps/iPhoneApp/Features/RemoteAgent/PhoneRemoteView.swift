@@ -454,7 +454,7 @@ private struct PhoneComposerHost: View {
             // UIKit reads and commits through the store. A live Binding here observes every edit.
             text: .constant(""),
             store: store,
-            prompt: "发消息给 MoMo",
+            prompt: String(localized: "发消息给 MoMo"),
             focusRequestToken: focusRequestToken,
             onCompose: onCompose,
             onPreviewAttachment: onPreviewAttachment,

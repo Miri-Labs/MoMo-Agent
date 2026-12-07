@@ -8,7 +8,8 @@ struct DesktopMemory: View {
     var isActive: Bool = true
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
-    @State private var selectedMemoryID: String? = nil
+    @State private var selectedMemoryID: String? = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
+        ? ProcessInfo.processInfo.environment["MOMO_PREVIEW_MEMORY_ID"] : nil
     @State private var revealInExplorerID: String? = nil
     @State private var readerBackStack: [String] = []
     @State private var readerForwardStack: [String] = []
@@ -276,8 +277,8 @@ struct DesktopMemory: View {
             VaultIconButton(
                 symbol: searching ? "xmark" : "magnifyingglass",
                 isActive: searching,
-                help: searching ? "关闭搜索" : "搜索笔记",
-                accessibilityLabel: searching ? "关闭搜索" : "搜索记忆"
+                help: searching ? String(localized: "关闭搜索") : String(localized: "搜索笔记"),
+                accessibilityLabel: searching ? String(localized: "关闭搜索") : String(localized: "搜索记忆")
             ) {
                 searching.toggle()
                 if !searching { searchQuery = "" }
@@ -287,8 +288,8 @@ struct DesktopMemory: View {
                 VaultIconButton(
                     symbol: allFoldersExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical",
                     isActive: false,
-                    help: allFoldersExpanded ? "全部折叠" : "全部展开",
-                    accessibilityLabel: allFoldersExpanded ? "全部折叠" : "全部展开"
+                    help: allFoldersExpanded ? String(localized: "全部折叠") : String(localized: "全部展开"),
+                    accessibilityLabel: allFoldersExpanded ? String(localized: "全部折叠") : String(localized: "全部展开")
                 ) {
                     toggleAllFolders()
                 }
@@ -438,7 +439,7 @@ struct DesktopMemory: View {
                 selectedMemoryID = nextID
                 revealInExplorerID = nextID
             } : nil
-            let backText: String? = readerBackStack.isEmpty ? (!wide ? "目录" : nil) : "后退"
+            let backText: String? = readerBackStack.isEmpty ? (!wide ? String(localized: "目录") : nil) : String(localized: "后退")
 
             VStack(spacing: 0) {
                 DesktopNoteTopBar(
@@ -563,8 +564,8 @@ private struct DesktopNoteTopBar: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(onBack == nil)
-                            .help(backLabel ?? "后退")
-                            .accessibilityLabel(backLabel ?? "返回")
+                            .help(backLabel ?? String(localized: "后退"))
+                            .accessibilityLabel(backLabel ?? String(localized: "返回"))
 
                             if onForward != nil {
                                 Button {
@@ -1454,7 +1455,7 @@ private enum MacFullNoteComposer {
             // Outgoing Links
             if !outgoing.isEmpty {
                 result.append(NSAttributedString(
-                    string: "关联笔记 · \(outgoing.count)\n",
+                    string: String(localized: "关联笔记 · \(outgoing.count)") + "\n",
                     attributes: [
                         .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
                         .kern: 0.2,
@@ -1494,7 +1495,7 @@ private enum MacFullNoteComposer {
                 }
             } else if !digest.linkedPaths.isEmpty {
                 result.append(NSAttributedString(
-                    string: "关联笔记 · \(digest.linkedPaths.count)\n",
+                    string: String(localized: "关联笔记 · \(digest.linkedPaths.count)") + "\n",
                     attributes: [
                         .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
                         .kern: 0.2,
@@ -1540,7 +1541,7 @@ private enum MacFullNoteComposer {
             // Backlinks (Linked Mentions)
             if !incoming.isEmpty {
                 result.append(NSAttributedString(
-                    string: "被以下笔记提及 · \(incoming.count)\n",
+                    string: String(localized: "被以下笔记提及 · \(incoming.count)") + "\n",
                     attributes: [
                         .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
                         .kern: 0.2,
@@ -1963,7 +1964,7 @@ private struct DesktopMemoryDetail: View {
                         memory = $0
                     },
                     onSelectLinkedMemory: { push($0) },
-                    backLabel: "后退",
+                    backLabel: String(localized: "后退"),
                     onBack: backAction,
                     canGoForward: !forwardStack.isEmpty,
                     onForward: forwardAction,
