@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import WebKit
 
 @main
 struct MoMoAgentMacApp: App {
@@ -21,6 +22,13 @@ struct MoMoAgentMacApp: App {
                     if launchSettings {
                         launchSettings = false
                         openWindow(id: Self.settingsID)
+                    }
+                    if model.isLivePreviewClient,
+                       let idx = ProcessInfo.processInfo.arguments.firstIndex(of: "--snapshot"),
+                       ProcessInfo.processInfo.arguments.indices.contains(idx + 1) {
+                        let outPath = ProcessInfo.processInfo.arguments[idx + 1]
+                        await Self.capturePreviewSnapshot(to: outPath)
+                        NSApp.terminate(nil)
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in companion.remove(); model.shutdown() }
@@ -64,5 +72,59 @@ struct MoMoAgentMacApp: App {
             .defaultSize(width: 820, height: 560)
             .windowResizability(.contentMinSize)
             .windowToolbarStyle(.unified)
+    }
+
+    @MainActor
+    private static func capturePreviewSnapshot(to path: String) async {
+        try? await Task.sleep(for: .seconds(5))
+        guard let window = NSApp.windows.first(where: { $0.frame.width > 400 }),
+              let content = window.contentView else { return }
+        let targetSize = NSSize(width: 1060, height: 752)
+        window.setContentSize(targetSize)
+        window.appearance = NSAppearance(named: .aqua)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        try? await Task.sleep(for: .milliseconds(800))
+        let view = content.superview ?? content
+        let bounds = view.bounds
+        let scale: CGFloat = 2.0
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int((bounds.width * scale).rounded()),
+            pixelsHigh: Int((bounds.height * scale).rounded()),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return }
+        rep.size = bounds.size
+        view.cacheDisplay(in: bounds, to: rep)
+
+        // Composite any visible WKWebView (Chat transcript) cleanly via takeSnapshot.
+        func findWebViews(in root: NSView) -> [WKWebView] {
+            var out: [WKWebView] = []
+            if let w = root as? WKWebView, !w.isHiddenOrHasHiddenAncestor, w.bounds.width > 40, w.bounds.height > 40 {
+                out.append(w)
+            }
+            for sub in root.subviews { out.append(contentsOf: findWebViews(in: sub)) }
+            return out
+        }
+        let webViews = findWebViews(in: view)
+        if !webViews.isEmpty, let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            for web in webViews {
+                let cfg = WKSnapshotConfiguration()
+                cfg.rect = web.bounds
+                if let img = try? await web.takeSnapshot(configuration: cfg) {
+                    let rect = web.convert(web.bounds, to: view)
+                    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: path))
+        }
     }
 }
