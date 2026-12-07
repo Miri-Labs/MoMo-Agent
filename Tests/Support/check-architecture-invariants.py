@@ -481,12 +481,20 @@ def main() -> int:
     check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "syncNativeEntryScroll(" in chat_renderer,
           "ChatRendererView.swift: must reset nativeEntryPlaced on recovery, reset sentScroll on reloadDocument, and sync native UIScrollView on cold start")
     recovery_view = read("Apps/ClientUI/RemoteTaskRecoveryView.swift")
+    personal_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
     phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
     check("var isConnecting: Bool = false" in recovery_view
+          and "var suppressCalmConnectingBanner: Bool = false" in recovery_view
           and '"正在连接中"' in recovery_view
           and "isConnecting: agent.connectionManager.state == .checking" in phone_remote_view
+          and "suppressCalmConnectingBanner: true" in phone_remote_view
+          and "private struct RemoteIdentityHeader: View" in phone_remote_view
+          and '"正在连接 Mac"' in phone_remote_view
+          and "private struct ConnectingOrbitRing: View" in personal_brand
+          and "private struct WordmarkShimmerSweep: View" in personal_brand
+          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand
           and '"正在连接中"' in phone_root,
-          "RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display calm connecting indicator while connecting and hide when ready")
+          "PersonalAgentBrand, RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display header MoMo connecting motion (orbit ring, solid shimmer, sub-label) without duplicating bottom banner, and keep non-chat tab connecting pill")
     check("breakDERP: Bool = false" in embedded_tailnet
           and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet

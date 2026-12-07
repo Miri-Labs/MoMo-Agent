@@ -25,11 +25,20 @@ struct PhoneBrandWordmark: View {
     }
 
     let name: Name
+    var shimmering: Bool = false
     @ScaledMetric private var size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
-    init(_ name: Name = .momoAgent, size: CGFloat = 18) {
+    init(_ name: Name = .momoAgent, size: CGFloat = 18, shimmering: Bool = false) {
         self.name = name
+        self.shimmering = shimmering
         _size = ScaledMetric(wrappedValue: size, relativeTo: .body)
+    }
+
+    private var shimmerActive: Bool {
+        shimmering && !reduceMotion && scenePhase == .active
     }
 
     var body: some View {
@@ -40,19 +49,58 @@ struct PhoneBrandWordmark: View {
             .fixedSize(horizontal: false, vertical: true)
             .foregroundStyle(.clear)
             .overlay {
-                Image(name.asset)
+                let wordmark = Image(name.asset)
                     .renderingMode(.template)
                     .resizable()
                     .scaledToFit()
+                wordmark
                     .foregroundStyle(MoMoPalette.ink)
+                    .opacity(shimmerActive && colorScheme == .dark ? 0.84 : 1)
+                    .overlay {
+                        if shimmerActive {
+                            WordmarkShimmerSweep(isDark: colorScheme == .dark, travel: max(64, size * 4.8))
+                                .mask { wordmark }
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: shimmerActive)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
     }
 }
 
+private struct WordmarkShimmerSweep: View {
+    let isDark: Bool
+    let travel: CGFloat
+    @State private var sweeping = false
+
+    var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .clear, location: 0.34),
+                .init(color: Color.white.opacity(isDark ? 0.92 : 0.42), location: 0.50),
+                .init(color: .clear, location: 0.66),
+                .init(color: .clear, location: 1.0),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .scaleEffect(x: 2.4, y: 1.4)
+        .offset(x: sweeping ? travel : -travel)
+        .onAppear {
+            guard !sweeping else { return }
+            withAnimation(.linear(duration: 1.8).repeatForever(autoreverses: false)) {
+                sweeping = true
+            }
+        }
+        .onDisappear { sweeping = false }
+    }
+}
+
 enum PersonalAgentExpression: String, CaseIterable {
-    case present, listening, thinking, working, speaking, settled, concerned, greeting
+    case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting
 }
 
 /// One live actor keeps its identity as the parent moves it between home and conversation.
@@ -111,6 +159,11 @@ struct PersonalAgentActor: View {
 
     var body: some View {
         ZStack {
+            ConnectingOrbitRing(
+                size: size,
+                visible: expression == .connecting,
+                animating: expression == .connecting && active && !reduceMotion && scenePhase == .active
+            )
             Image("MoMoStill").renderingMode(.template).resizable().scaledToFit()
                 .foregroundStyle(MoMoPalette.ink).frame(width: size, height: size)
                 .opacity(loaded ? 0 : 1)
@@ -130,6 +183,62 @@ struct PersonalAgentActor: View {
         }
         .onChange(of: scenePhase) {
             if scenePhase == .active { lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
+        }
+    }
+}
+
+/// GPU-accelerated monochrome orbital halo shown behind MoMo while establishing a Mac link.
+private struct ConnectingOrbitRing: View {
+    let size: CGFloat
+    let visible: Bool
+    let animating: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var spinning = false
+
+    private var diameter: CGFloat { size * 0.90 }
+    private var lineWidth: CGFloat { max(1.8, size * (2.1 / 84.0)) }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(MoMoPalette.ink.opacity(0.11), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0.0, to: 0.27)
+                .stroke(
+                    AngularGradient(
+                        stops: [
+                            .init(color: MoMoPalette.ink.opacity(0.0), location: 0.0),
+                            .init(color: MoMoPalette.ink.opacity(0.20), location: 0.14),
+                            .init(color: MoMoPalette.ink.opacity(0.68), location: 0.26),
+                            .init(color: MoMoPalette.ink.opacity(0.68), location: 0.30),
+                            .init(color: MoMoPalette.ink.opacity(0.0), location: 0.31),
+                        ],
+                        center: .center
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+        }
+        .frame(width: diameter, height: diameter)
+        .offset(y: -size * 0.06)
+        .scaleEffect(visible ? 1.0 : 0.88)
+        .opacity(visible ? 1.0 : 0.0)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible)
+        .onAppear { syncSpin(animating) }
+        .onChange(of: animating) { _, active in syncSpin(active) }
+        .onDisappear { spinning = false }
+    }
+
+    private func syncSpin(_ shouldSpin: Bool) {
+        if shouldSpin {
+            guard !spinning else { return }
+            withAnimation(.linear(duration: 1.85).repeatForever(autoreverses: false)) {
+                spinning = true
+            }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { spinning = false }
         }
     }
 }

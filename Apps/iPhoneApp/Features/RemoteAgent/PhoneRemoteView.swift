@@ -37,7 +37,7 @@ struct PhoneRemoteView: View {
                     composerFocusToken: composerFocusToken)
             } else {
                 VStack(spacing: 24) {
-                    RemoteAvatar(size: 120, active: false, library: library, watchStatus: watchStatus,
+                    RemoteAvatar(size: 120, expression: .present, library: library, watchStatus: watchStatus,
                         requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
                     PhoneBrandWordmark(.momo, size: 26)
                         .accessibilityIdentifier("personalAgent.name")
@@ -226,6 +226,7 @@ private struct RemoteConversationView: View {
                 store: store,
                 connectionStatus: .init(
                     isConnecting: agent.connectionManager.state == .checking && !agent.connectionManager.isProbingLiveSession,
+                    suppressCalmConnectingBanner: true,
                     isWaitingForNetwork: agent.connectionManager.state == .waitingForNetwork,
                     isRetrying: agent.connectionManager.state == .retrying,
                     isUnavailable: agent.connectionManager.state == .unavailable,
@@ -307,15 +308,119 @@ private struct RemoteConversationView: View {
     }
 
     private func identityHeader(isEmpty: Bool) -> some View {
+        RemoteIdentityHeader(
+            isEmpty: isEmpty,
+            store: store,
+            agent: agent,
+            library: library,
+            watchStatus: watchStatus,
+            requestWatchStatus: requestWatchStatus,
+            openLibrary: openLibrary
+        )
+    }
+}
+
+/// Leaf header isolating connection-state animations, wordmark shimmer, and the folding connecting sub-label
+/// from the surrounding chat viewport without shifting `PhoneHeaderViewport`'s top inset.
+private struct RemoteIdentityHeader: View {
+    let isEmpty: Bool
+    let store: RemoteTaskStore
+    let agent: PhoneRemoteAgent
+    let library: LibraryModel?
+    let watchStatus: WatchStatusObservation?
+    let requestWatchStatus: (() -> Void)?
+    let openLibrary: () -> Void
+
+    private var isConnectingToMac: Bool {
+        guard agent.connection != nil else { return false }
+        let manager = agent.connectionManager
+        return (manager.state == .checking && !manager.isProbingLiveSession) || manager.isSilentRecovering
+    }
+
+    private var avatarExpression: PersonalAgentExpression {
+        if isConnectingToMac { return .connecting }
+        return store.hasActiveTask ? .working : .present
+    }
+
+    var body: some View {
         VStack(spacing: 6) {
-            RemoteAvatar(size: isEmpty ? 144 : 84, active: store.hasActiveTask,
+            RemoteAvatar(size: isEmpty ? 144 : 84, expression: avatarExpression,
                 library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
-            PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
+            PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14, shimmering: isConnectingToMac)
                 .accessibilityIdentifier("personalAgent.name")
+                .overlay(alignment: .bottom) {
+                    ConnectingHeaderSublabel(visible: isConnectingToMac)
+                        .alignmentGuide(.bottom) { d in d[.top] - 4 }
+                }
         }
         .frame(maxWidth: .infinity)
         .frame(maxHeight: isEmpty ? .infinity : nil)
         .padding(.bottom, isEmpty ? 0 : 8)
+    }
+}
+
+private struct ConnectingHeaderSublabel: View {
+    let visible: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text("正在连接 Mac")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(MoMoPalette.muted)
+            ConnectingWaveDots(active: visible && !reduceMotion && scenePhase == .active)
+        }
+        .fixedSize()
+        .opacity(visible ? 1 : 0)
+        .offset(y: visible ? 0 : -4)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible)
+        .allowsHitTesting(false)
+        .accessibilityHidden(!visible)
+        .accessibilityIdentifier("remote.headerConnecting")
+    }
+}
+
+private struct ConnectingWaveDots: View {
+    let active: Bool
+
+    var body: some View {
+        HStack(spacing: 2.5) {
+            ForEach(0..<3, id: \.self) { index in
+                ConnectingWaveDot(active: active, delay: Double(index) * 0.21)
+            }
+        }
+        .offset(y: 1)
+    }
+}
+
+private struct ConnectingWaveDot: View {
+    let active: Bool
+    let delay: Double
+    @State private var lit = false
+
+    var body: some View {
+        Circle()
+            .fill(MoMoPalette.muted)
+            .frame(width: 3, height: 3)
+            .scaleEffect(lit ? 1.08 : 0.85)
+            .opacity(lit ? 0.92 : 0.25)
+            .onAppear { sync(active) }
+            .onChange(of: active) { _, on in sync(on) }
+            .onDisappear { lit = false }
+    }
+
+    private func sync(_ on: Bool) {
+        if on {
+            guard !lit else { return }
+            withAnimation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true).delay(delay)) {
+                lit = true
+            }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { lit = false }
+        }
     }
 }
 
@@ -476,14 +581,14 @@ private struct PhoneComposerHost: View {
 
 private struct RemoteAvatar: View {
     let size: CGFloat
-    let active: Bool
+    var expression: PersonalAgentExpression = .present
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
-        PersonalAgentSlot(size: size, active: true, expression: active ? .working : .present)
+        PersonalAgentSlot(size: size, active: true, expression: expression)
             .watchStatusRefresh(requestWatchStatus)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {

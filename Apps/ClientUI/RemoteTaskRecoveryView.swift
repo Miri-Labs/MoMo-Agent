@@ -9,6 +9,7 @@ import AppKit
 struct RemoteTaskRecoveryView: View {
     struct ConnectionStatus {
         var isConnecting: Bool = false
+        var suppressCalmConnectingBanner: Bool = false
         let isWaitingForNetwork: Bool
         let isRetrying: Bool
         let isUnavailable: Bool
@@ -47,8 +48,29 @@ struct RemoteTaskRecoveryView: View {
         !isAuthRequired && !isWaitingForNetwork && (store.connectionState == .retrying || connectionStatus?.isRetrying == true)
     }
 
+    private var pendingOutbox: Bool {
+        store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
+    }
+
+    private var isInitialConnecting: Bool {
+        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+            && connectionStatus?.isConnecting == true
+            && connectionStatus?.isSilentRecovering != true
+            && connectionStatus?.isRetrying != true
+            && connectionStatus?.isUnavailable != true
+    }
+
+    private var isCalmRetry: Bool {
+        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+            && connectionStatus?.isSilentRecovering == true
+    }
+
+    private var isSuppressedByHeader: Bool {
+        connectionStatus?.suppressCalmConnectingBanner == true && (isInitialConnecting || isCalmRetry)
+    }
+
     private var shouldShow: Bool {
-        store.connectionState != .ready || connectionStatus?.needsBanner == true
+        (store.connectionState != .ready || connectionStatus?.needsBanner == true) && !isSuppressedByHeader
     }
 
     var body: some View {
@@ -69,13 +91,9 @@ struct RemoteTaskRecoveryView: View {
                 .accessibilityIdentifier("remote.hostFreezeNotice")
             }
             if shouldShow {
-                let pendingOutbox = store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
-                let isInitialConnecting = !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
-                    && connectionStatus?.isConnecting == true
-                    && connectionStatus?.isSilentRecovering != true
-                    && connectionStatus?.isRetrying != true
-                    && connectionStatus?.isUnavailable != true
-                let calmRetry = !isAuthRequired && !isWaitingForNetwork && !pendingOutbox && (connectionStatus?.isSilentRecovering == true)
+                let pendingOutbox = self.pendingOutbox
+                let isInitialConnecting = self.isInitialConnecting
+                let calmRetry = self.isCalmRetry
                 HStack(spacing: 10) {
                     if isInitialConnecting || calmRetry {
                         ProgressView().controlSize(.small)

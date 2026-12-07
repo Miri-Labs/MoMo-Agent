@@ -662,7 +662,7 @@ final class ChatRendererTests: XCTestCase {
             let stopped = try await web.evaluateJavaScript("document.querySelector('#agent').dataset.avatarActive === 'false'")
             XCTAssertEqual(stopped as? Bool, true)
         }
-        XCTAssertEqual(shapes.count, 8)
+        XCTAssertEqual(shapes.count, 9)
         host.rootView = content(.settled, dark: true)
         host.view.layoutIfNeeded()
         var darkEyes = ""

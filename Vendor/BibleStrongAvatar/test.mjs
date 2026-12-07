@@ -199,11 +199,11 @@ test('low power halves geometry work without restarting the pose or creating a t
   actor.setActive(false); actor.destroy(); assert.equal(scheduled.size,0);
 });
 
-test('all eight original scene expressions change only the eyes and render statically without scheduling',() => {
+test('all nine original scene expressions change only the eyes and render statically without scheduling',() => {
   const target = new Element('span'), actor = context.window.MoMoAvatar.create(target);
   const head = find(target,'class','avatar-head'), original = head.attributes.d;
   const eyes = find(target,'class','avatar-eyes'), shapes = new Set();
-  assert.equal(context.window.MoMoAvatar.expressions.length, 8);
+  assert.equal(context.window.MoMoAvatar.expressions.length, 9);
   for (const expression of context.window.MoMoAvatar.expressions) {
     actor.setExpression(expression);
     shapes.add(eyes.children.map(eye => eye.attributes.d).join('|'));
@@ -212,7 +212,7 @@ test('all eight original scene expressions change only the eyes and render stati
     assert.equal(target.dataset.avatarExpression, expression);
     assert.equal(scheduled.size, 0, 'A reduced-motion or hidden actor must not start a face animation.');
   }
-  assert.equal(shapes.size, 8);
+  assert.equal(shapes.size, 9);
   assert.throws(() => actor.setExpression('toString'), /Unknown avatar expression/);
   actor.destroy();
 });
@@ -355,6 +355,13 @@ test('the bundled page restores state after greetings and stops all work when hi
   surface.update({ ...appearance, greeting: 2, expression: 'settled' });
   assert.equal(target.dataset.avatarExpression, 'settled', 'Finishing an active response should acknowledge the result.');
   advance(2100);
+  surface.update({ ...appearance, greeting: 2, expression: 'connecting' }); advance(300);
+  assert.equal(target.dataset.avatarExpression, 'connecting');
+  surface.update({ ...appearance, greeting: 2, expression: 'present' }); advance(120);
+  assert.equal(target.dataset.avatarExpression, 'listening', 'Completing connection should wake MoMo with a brief wide-awake open eye transition.');
+  advance(700);
+  assert.equal(target.dataset.avatarExpression, 'present');
+  assert.equal(find(target, 'class', 'avatar-greeting').hasAttribute('transform'), false);
   doc.hidden = true; listeners.get('visibilitychange')(); assert.equal(scheduled.size, 0);
   doc.hidden = false; listeners.get('visibilitychange')(); advance(100);
   for (const expression of page.MoMoAvatar.expressions) {
