@@ -4,7 +4,7 @@ import type { Commands } from '../infra/commands.ts'
 import { readFeishuLink } from '../sources/feishu-read.ts'
 import { feishuRef, feishuSettings } from '../sources/feishu.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
-import { isCreatorRequest, triggerMessage } from '../executor/dsh.ts'
+import { isCreatorRequest, MOMO_TRANSCRIPT_CARD_CHARS, triggerMessage } from '../executor/dsh.ts'
 import { relatedTickets, ticketCard, triggerCard } from './cards.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
@@ -65,8 +65,16 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
   const handedBack = candidate.triggers.flatMap(trigger => (host.store.triggers.disposition(trigger.id)?.handbacks ?? [])
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
   // Format the primary trigger like a worker input (including the message it replies to) and summarize earlier batch triggers as cards.
+  // Single-trigger MoMo transcript cards use a higher inline cap so coalesced ambient speech fits untruncated for single-step ignore.
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
-  const message = triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary))
+  const isSingleMomoTranscript = others.length === 0 && primary.source === 'momo' && primary.meta.stream === 'transcripts'
+  const message = triggerMessage(
+    primary,
+    await sourceLink(host, primary),
+    undefined,
+    repliedTo(host, primary),
+    isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : undefined,
+  )
   const truncated = 'chars' in message || 'read' in message
   const cardComplete = !truncated && others.length === 0
   return { ...message, strength: candidate.strength,

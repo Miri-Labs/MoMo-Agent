@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -84,6 +86,62 @@ CAPABILITIES = dict(
 
 class RepeatedToolRead(RuntimeError):
     """A tool loop stopped making progress on the current turn."""
+
+
+@dataclass(frozen=True)
+class _TranscriptWindowConfig:
+    """Bounded coalescing thresholds for live ambient transcript buffering."""
+
+    silence_seconds: float
+    min_silence_chars: int
+    max_window_seconds: float
+    max_buffer_chars: int
+    catchup_lag_seconds: float
+    tick_seconds: float
+
+    def should_flush(self, *, silence_elapsed: float, window_elapsed: float, total_chars: int) -> bool:
+        return (
+            (silence_elapsed >= self.silence_seconds and total_chars >= self.min_silence_chars)
+            or window_elapsed >= self.max_window_seconds
+            or total_chars >= self.max_buffer_chars
+        )
+
+
+def _split_transcript_trigger_text(raw_text: str) -> tuple[str, list[str], list[str], list[str]]:
+    """Split a transcript trigger into (header, new_body_lines, meta_notes, prior_context_lines)."""
+    hdr: list[str] = []
+    body_lines: list[str] = []
+    meta_notes: list[str] = []
+    prior_lines: list[str] = []
+    in_prior = False
+    saw_body = False
+    for line in raw_text.strip().splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[MoMo 同步录音转写 |") and not saw_body and not hdr:
+            hdr.append(stripped)
+            continue
+        if (
+            stripped.startswith("[⚠️")
+            or stripped.startswith("[日期参考：")
+            or stripped.startswith("[近期相关工单：")
+            or stripped.startswith("[说话人归属提醒：")
+        ):
+            meta_notes.append(stripped)
+            continue
+        if stripped == "[近期前文参考]":
+            in_prior = True
+            continue
+        if stripped == "[本次新增转写]":
+            in_prior = False
+            continue
+        if in_prior:
+            prior_lines.append(stripped)
+        else:
+            saw_body = True
+            body_lines.append(stripped)
+    return "\n".join(hdr), body_lines, meta_notes, prior_lines
 
 
 _EVIDENCE_READS = frozenset({
@@ -393,47 +451,11 @@ class BridgeStore:
                 [],
             ).append(row)
 
-        def _split_trigger_parts(raw_text: str) -> tuple[str, str, list[str], list[str]]:
-            lines = raw_text.strip().splitlines()
-            hdr: list[str] = []
-            body_lines: list[str] = []
-            meta_notes: list[str] = []
-            prior_lines: list[str] = []
-            in_prior = False
-            saw_body = False
-            for line in lines:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                if stripped.startswith("[MoMo 同步录音转写 |") and not saw_body and not hdr:
-                    hdr.append(stripped)
-                    continue
-                if (
-                    stripped.startswith("[⚠️")
-                    or stripped.startswith("[日期参考：")
-                    or stripped.startswith("[近期相关工单：")
-                    or stripped.startswith("[说话人归属提醒：")
-                ):
-                    meta_notes.append(stripped)
-                    continue
-                if stripped == "[近期前文参考]":
-                    in_prior = True
-                    continue
-                if stripped == "[本次新增转写]":
-                    in_prior = False
-                    continue
-                if in_prior:
-                    prior_lines.append(stripped)
-                else:
-                    saw_body = True
-                    body_lines.append(stripped)
-            return "\n".join(hdr), "\n".join(body_lines).strip(), meta_notes, prior_lines
-
         def _render_merged(sid: str, bucket_rows: list[sqlite3.Row], bucket_lines: list[str]) -> str:
             keep = bucket_rows[-1]
             title = str(keep["title"] or sid)
-            keep_hdr, _, keep_meta, _ = _split_trigger_parts(str(keep["text"] or ""))
-            _, _, _, first_prior = _split_trigger_parts(str(bucket_rows[0]["text"] or ""))
+            keep_hdr, _, keep_meta, _ = _split_transcript_trigger_text(str(keep["text"] or ""))
+            _, _, _, first_prior = _split_transcript_trigger_text(str(bucket_rows[0]["text"] or ""))
             hdr_block = keep_hdr or f"[MoMo 同步录音转写 | source_id={sid} | 标题={title}]"
             merged_body = "\n".join(bucket_lines)
             body_block = f"[本次新增转写]\n{merged_body}" if first_prior else merged_body
@@ -452,7 +474,8 @@ class BridgeStore:
             bucket_lines: list[str] = []
             bucket_chars = 0
             for item in group:
-                _, body, _, _ = _split_trigger_parts(str(item["text"] or ""))
+                _, body_lines, _, _ = _split_transcript_trigger_text(str(item["text"] or ""))
+                body = "\n".join(body_lines).strip()
                 if not body:
                     to_delete.append(int(item["seq"]))
                     continue
@@ -493,7 +516,8 @@ class SuperAgentGateway:
     TRANSCRIPT_CATCHUP_LAG_SECONDS = 600.0
     TRANSCRIPT_BUFFER_TICK_SECONDS = 15.0
     # Wake-word fast-path: skips live coalescing only when the speaker directly addresses MoMo
-    # (including common Chinese ASR spellings 默默/陌陌/摸摸 paired with a wake greeting or direct command).
+    # (including common Chinese ASR spellings 默默/陌陌/摸摸 paired with a wake greeting or direct command,
+    # and unpunctuated continuous Chinese ASR like "刚才那个嘿MoMo帮我查一下").
     # Trade-off: false positives only flush early; misses add at most one coalescing window (<=300s).
     _MOMO_WAKE_RE = re.compile(
         r"(?i)"
@@ -508,6 +532,9 @@ class SuperAgentGateway:
         r"帮我(?!们)|麻烦|请|记一下|记个|记录|提醒|查一下|看看|帮查|总结|安排|跟进|问一下|能帮|可以帮|帮看|帮找|帮整理|搜一下|搜索"
         r"|(?:help\s+me|remind\s+me|(?:check|note|save|record)\b|please\s+(?:help|remind|check|note|save|record|find|search|schedule|summarize)\b)"
         r")"
+        r"|"
+        r"(?:嘿|嗨|喂|哈喽)\s*[,，]?\s*(?:momo|默默|陌陌|摸摸)(?![a-z0-9_])\s*[,，!！:：]?\s*"
+        r"(?:帮我(?!们)|麻烦|请|记一下|记个|记录|提醒|查一下|看看|帮查|总结|安排|跟进|问一下|能帮|可以帮|帮看|帮找|帮整理|搜一下|搜索)"
         r")"
     )
 
@@ -690,8 +717,10 @@ class SuperAgentGateway:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
-        with suppress(Exception):
+        try:
             self.flush_pending_transcripts(force=True)
+        except Exception as exc:
+            log.warning("Shutdown pending transcript flush failed: %s", exc)
         await asyncio.to_thread(self._stop_dsh_process)
         self.bridge.close()
         self.store.db.close()
@@ -2655,9 +2684,9 @@ class SuperAgentGateway:
             raw = os.environ.get(name)
         if raw is None or not str(raw).strip():
             return default
-        with suppress(ValueError):
+        with suppress(ValueError, OverflowError):
             val = float(str(raw).strip())
-            if val >= minimum:
+            if math.isfinite(val) and val >= minimum:
                 return val
         return default
 
@@ -2667,20 +2696,35 @@ class SuperAgentGateway:
             raw = os.environ.get(name)
         if raw is None or not str(raw).strip():
             return default
-        with suppress(ValueError):
-            val = int(float(str(raw).strip()))
-            if val >= minimum:
-                return val
+        with suppress(ValueError, OverflowError):
+            parsed = float(str(raw).strip())
+            if math.isfinite(parsed):
+                val = int(parsed)
+                if val >= minimum:
+                    return val
         return default
 
-    def _transcript_window_config(self) -> tuple[float, int, float, int, float, float]:
-        silence_sec = self._read_env_float("MOMO_TRANSCRIPT_SILENCE_SECONDS", self.TRANSCRIPT_SILENCE_FLUSH_SECONDS, minimum=0.0)
-        min_silence_chars = self._read_env_int("MOMO_TRANSCRIPT_MIN_SILENCE_CHARS", self.TRANSCRIPT_MIN_SILENCE_CHARS, minimum=0)
-        max_window_sec = self._read_env_float("MOMO_TRANSCRIPT_MAX_WINDOW_SECONDS", self.TRANSCRIPT_MAX_WINDOW_SECONDS, minimum=1.0)
-        max_buffer_chars = self._read_env_int("MOMO_TRANSCRIPT_MAX_BUFFER_CHARS", self.TRANSCRIPT_MAX_BUFFER_CHARS, minimum=1)
-        catchup_lag = self._read_env_float("MOMO_TRANSCRIPT_CATCHUP_LAG_SECONDS", self.TRANSCRIPT_CATCHUP_LAG_SECONDS, minimum=0.0)
-        tick_sec = self._read_env_float("MOMO_TRANSCRIPT_BUFFER_TICK_SECONDS", self.TRANSCRIPT_BUFFER_TICK_SECONDS, minimum=0.05)
-        return silence_sec, min_silence_chars, max_window_sec, max_buffer_chars, catchup_lag, tick_sec
+    def _transcript_window_config(self) -> _TranscriptWindowConfig:
+        return _TranscriptWindowConfig(
+            silence_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_SILENCE_SECONDS", self.TRANSCRIPT_SILENCE_FLUSH_SECONDS, minimum=0.0
+            ),
+            min_silence_chars=self._read_env_int(
+                "MOMO_TRANSCRIPT_MIN_SILENCE_CHARS", self.TRANSCRIPT_MIN_SILENCE_CHARS, minimum=0
+            ),
+            max_window_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_MAX_WINDOW_SECONDS", self.TRANSCRIPT_MAX_WINDOW_SECONDS, minimum=1.0
+            ),
+            max_buffer_chars=self._read_env_int(
+                "MOMO_TRANSCRIPT_MAX_BUFFER_CHARS", self.TRANSCRIPT_MAX_BUFFER_CHARS, minimum=1
+            ),
+            catchup_lag_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_CATCHUP_LAG_SECONDS", self.TRANSCRIPT_CATCHUP_LAG_SECONDS, minimum=0.0
+            ),
+            tick_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_BUFFER_TICK_SECONDS", self.TRANSCRIPT_BUFFER_TICK_SECONDS, minimum=0.05
+            ),
+        )
 
     @classmethod
     def _has_explicit_momo_wake(cls, text: str) -> bool:
@@ -2690,7 +2734,7 @@ class SuperAgentGateway:
         if not self._pending_transcript_sources:
             return []
         ref_now = time.time() if now is None else float(now)
-        silence_sec, min_silence_chars, max_window_sec, max_buffer_chars, _, _ = self._transcript_window_config()
+        window_cfg = self._transcript_window_config()
         due_sids: list[str] = []
         for sid, buf in list(self._pending_transcript_sources.items()):
             if force:
@@ -2699,10 +2743,10 @@ class SuperAgentGateway:
             silence_elapsed = ref_now - float(buf.get("last_activity_at") or ref_now)
             window_elapsed = ref_now - float(buf.get("first_seen_at") or ref_now)
             total_chars = int(buf.get("total_chars") or 0)
-            if (
-                (silence_elapsed >= silence_sec and total_chars >= min_silence_chars)
-                or window_elapsed >= max_window_sec
-                or total_chars >= max_buffer_chars
+            if window_cfg.should_flush(
+                silence_elapsed=silence_elapsed,
+                window_elapsed=window_elapsed,
+                total_chars=total_chars,
             ):
                 due_sids.append(sid)
         emitted: list[str] = []
@@ -2719,8 +2763,7 @@ class SuperAgentGateway:
                 if not self._pending_transcript_sources:
                     await self._pending_transcript_event.wait()
                     continue
-            _, _, _, _, _, tick_sec = self._transcript_window_config()
-            await asyncio.sleep(tick_sec)
+            await asyncio.sleep(self._transcript_window_config().tick_seconds)
             if self._stopping or not self._pending_transcript_sources:
                 continue
             try:
@@ -2759,9 +2802,7 @@ class SuperAgentGateway:
                 if not sources:
                     self._pending_transcript_sources.pop(source_id, None)
             now = time.time() if now is None else float(now)
-            silence_sec, min_silence_chars, max_window_sec, max_buffer_chars, catchup_lag, _ = (
-                self._transcript_window_config()
-            )
+            window_cfg = self._transcript_window_config()
             day_start_hour = read_day_start_hour(self.data)
             today_day = logical_local_date(now, day_start_hour)
             upgrading = not self.bridge.db.execute("SELECT 1 FROM meta WHERE key='recording_observations_v2'").fetchone()
@@ -2860,7 +2901,7 @@ class SuperAgentGateway:
                     total_new_chars > 0
                     and not force_flush
                     and not catch_up
-                    and source_lag_seconds < catchup_lag
+                    and source_lag_seconds < window_cfg.catchup_lag_seconds
                     and not source_ended
                     and len(segment_groups) == 1
                     and not wake_matched
@@ -2888,12 +2929,11 @@ class SuperAgentGateway:
                         buf["total_chars"] = total_new_chars
                     silence_elapsed = now - float(buf["last_activity_at"])
                     window_elapsed = now - float(buf["first_seen_at"])
-                    should_flush = (
-                        (silence_elapsed >= silence_sec and total_new_chars >= min_silence_chars)
-                        or window_elapsed >= max_window_sec
-                        or total_new_chars >= max_buffer_chars
-                    )
-                    if not should_flush:
+                    if not window_cfg.should_flush(
+                        silence_elapsed=silence_elapsed,
+                        window_elapsed=window_elapsed,
+                        total_chars=total_new_chars,
+                    ):
                         self._pending_transcript_sources[sid] = buf
                         self._pending_transcript_event.set()
                         continue
@@ -4331,42 +4371,8 @@ class SuperAgentGateway:
     def _clean_trigger_excerpt(raw_text: str | None) -> str | None:
         if not raw_text:
             return None
-        kept: list[str] = []
-        in_prior = False
-        for line in raw_text.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if (
-                s.startswith("[MoMo 同步录音转写 |")
-                or s.startswith("[⚠️")
-                or s.startswith("[日期参考：")
-                or s.startswith("[近期相关工单：")
-                or s.startswith("[说话人归属提醒：")
-            ):
-                continue
-            if s == "[近期前文参考]":
-                in_prior = True
-                continue
-            if s == "[本次新增转写]":
-                in_prior = False
-                continue
-            if not in_prior:
-                kept.append(s)
-        if not kept:
-            for line in raw_text.splitlines():
-                s = line.strip()
-                if (
-                    s
-                    and not s.startswith("[MoMo 同步录音转写 |")
-                    and not s.startswith("[⚠️")
-                    and not s.startswith("[日期参考：")
-                    and not s.startswith("[近期相关工单：")
-                    and not s.startswith("[说话人归属提醒：")
-                    and s not in ("[近期前文参考]", "[本次新增转写]")
-                ):
-                    kept.append(s)
-        joined = "\n".join(kept).strip()
+        _, body_lines, _, prior_lines = _split_transcript_trigger_text(raw_text)
+        joined = "\n".join(body_lines or prior_lines).strip()
         return joined[:380] if joined else None
 
     def _ticket_origin_and_source(
@@ -5723,39 +5729,6 @@ class SuperAgentGateway:
         from life_context import build_life_context_pack
         from life_pulse import compute_proactive_engagement_feedback
 
-        if thread_id.startswith("transcript:") or source_id:
-            raw_tid = thread_id.partition(":")[2]
-            sid = source_id or re.split(r":[ws]\d+", raw_tid, maxsplit=1)[0]
-            messages, next_cursor = self._transcript_thread_messages(
-                sid, message_id=message_id, cursor=cursor, limit=limit
-            )
-            body_obj: dict = {"source_id": sid}
-            if include_body:
-                if cursor:
-                    body_obj["messages"] = messages
-                else:
-                    recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
-                    proactive_feedback = compute_proactive_engagement_feedback(self.data)
-                    life_ctx = await asyncio.to_thread(
-                        build_life_context_pack,
-                        self.data,
-                        texts=[m["text"] for m in messages[-6:] if m.get("text")],
-                        exclude_source_ids={sid},
-                        include_core_memory=False,
-                        include_situation=True,
-                        recall_limit=5,
-                        max_recall_chars=1800,
-                    )
-                    if recent_tickets:
-                        body_obj["recent_tickets"] = recent_tickets
-                    if proactive_feedback:
-                        body_obj["proactive_feedback"] = proactive_feedback
-                    if life_ctx:
-                        body_obj["life_context"] = life_ctx
-            payload: dict = {"messages": messages, "body": body_obj}
-            if next_cursor:
-                payload["next"] = next_cursor
-            return web.json_response(payload)
         clean_tid = thread_id.removeprefix("momo:")
         if clean_tid.startswith(("pulse:", "signal:")):
             base_tid = re.sub(r":r\d+$", "", clean_tid)
@@ -5794,6 +5767,39 @@ class SuperAgentGateway:
                 if life_ctx:
                     sig_body["life_context"] = life_ctx
             return web.json_response({"messages": sig_messages, "body": sig_body})
+        if clean_tid.startswith("transcript:") or source_id:
+            raw_tid = clean_tid.partition(":")[2]
+            sid = source_id or re.split(r":[ws]\d+", raw_tid, maxsplit=1)[0]
+            messages, next_cursor = self._transcript_thread_messages(
+                sid, message_id=message_id, cursor=cursor, limit=limit
+            )
+            body_obj: dict = {"source_id": sid}
+            if include_body:
+                if cursor:
+                    body_obj["messages"] = messages
+                else:
+                    recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
+                    proactive_feedback = compute_proactive_engagement_feedback(self.data)
+                    life_ctx = await asyncio.to_thread(
+                        build_life_context_pack,
+                        self.data,
+                        texts=[m["text"] for m in messages[-6:] if m.get("text")],
+                        exclude_source_ids={sid},
+                        include_core_memory=False,
+                        include_situation=True,
+                        recall_limit=5,
+                        max_recall_chars=1800,
+                    )
+                    if recent_tickets:
+                        body_obj["recent_tickets"] = recent_tickets
+                    if proactive_feedback:
+                        body_obj["proactive_feedback"] = proactive_feedback
+                    if life_ctx:
+                        body_obj["life_context"] = life_ctx
+            payload: dict = {"messages": messages, "body": body_obj}
+            if next_cursor:
+                payload["next"] = next_cursor
+            return web.json_response(payload)
         rows = self.store.db.execute(
             "SELECT id, role, content, created_at FROM messages ORDER BY seq DESC LIMIT 30"
         ).fetchall()
@@ -5913,26 +5919,14 @@ class SuperAgentGateway:
                     (message_id, f"momo:{message_id}"),
                 ).fetchone()
                 if trig_row and trig_row["text"]:
-                    trig_lines: list[str] = []
-                    in_prior = False
-                    for raw_ln in str(trig_row["text"]).splitlines():
-                        s = raw_ln.strip()
-                        if not s:
-                            continue
-                        if s == "[近期前文参考]":
-                            in_prior = True
-                            continue
-                        if s == "[本次新增转写]":
-                            in_prior = False
-                            continue
-                        if in_prior:
-                            continue
-                        if (
-                            not s.startswith("[")
-                            or bool(re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", s))
-                            or bool(re.match(r"^\[\d{2}:\d{2}:\d{2}\]", s))
-                        ):
-                            trig_lines.append(s)
+                    _, body_lines, _, _ = _split_transcript_trigger_text(str(trig_row["text"]))
+                    trig_lines = [
+                        s
+                        for s in body_lines
+                        if not s.startswith("[")
+                        or bool(re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", s))
+                        or bool(re.match(r"^\[\d{2}:\d{2}:\d{2}\]", s))
+                    ]
                     probe = trig_lines[-1] if trig_lines else ""
                     if probe:
                         matched = False

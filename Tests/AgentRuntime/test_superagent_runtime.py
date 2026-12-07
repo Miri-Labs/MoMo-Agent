@@ -2211,6 +2211,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "I told momo, please stop",
                     "我在手机上下载了陌陌",
                     "这只猫毛真软，摸摸它",
+                    "刚才那个嘿MoMo帮我们省了不少时间",
+                    "刚才说到嘿MoMo挺好用的",
+                    "他在那儿喊喂默默真可爱",
                 ):
                     self.assertFalse(gateway._has_explicit_momo_wake(non_wake), msg=non_wake)
                 for explicit_wake in (
@@ -2220,8 +2223,28 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "摸摸，提醒我明天十点开会",
                     "嘿 陌陌，帮我看看明天日程",
                     "MoMo, please check my calendar",
+                    "刚才那个嘿MoMo帮我查一下",
+                    "对了对了喂陌陌记一下明天交周报",
+                    "然后嗨摸摸提醒我下午三点开会",
                 ):
                     self.assertTrue(gateway._has_explicit_momo_wake(explicit_wake), msg=explicit_wake)
+
+                # Non-finite / overflowing env overrides fall back safely without raising OverflowError.
+                for bad_env in ("inf", "-inf", "nan", "1e999"):
+                    gateway.base_env["MOMO_TRANSCRIPT_MAX_BUFFER_CHARS"] = bad_env
+                    gateway.base_env["MOMO_TRANSCRIPT_SILENCE_SECONDS"] = bad_env
+                    self.assertEqual(
+                        gateway._read_env_int("MOMO_TRANSCRIPT_MAX_BUFFER_CHARS", 2000, minimum=1),
+                        2000,
+                        msg=bad_env,
+                    )
+                    self.assertEqual(
+                        gateway._read_env_float("MOMO_TRANSCRIPT_SILENCE_SECONDS", 90.0, minimum=0.0),
+                        90.0,
+                        msg=bad_env,
+                    )
+                gateway.base_env["MOMO_TRANSCRIPT_MAX_BUFFER_CHARS"] = "2000"
+                gateway.base_env["MOMO_TRANSCRIPT_SILENCE_SECONDS"] = "90"
                 self.assertEqual(gateway.ingest_context_sources(sid, now=t0), [])
                 self.assertIn(sid, gateway._pending_transcript_sources)
                 self.assertIsNone(
@@ -2504,6 +2527,22 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     reopened_bridge.close()
 
+            # 10b. Shutdown flush errors in on_cleanup log a warning instead of failing silently or aborting cleanup.
+            with tempfile.TemporaryDirectory() as err_tmp:
+                err_data = Path(err_tmp) / "Agent"
+                err_conn = momo_agent.initialize(err_data, 19840)
+                err_gw = SuperAgentGateway(
+                    err_data,
+                    err_conn,
+                    python_executable=Path(sys.executable),
+                    base_env={},
+                    manage_dsh=False,
+                )
+                with self.assertLogs("momo.superagent_gateway", level="WARNING") as captured_logs:
+                    with patch.object(err_gw, "flush_pending_transcripts", side_effect=RuntimeError("simulated shutdown flush failure")):
+                        await err_gw.on_cleanup(err_gw.create_app())
+                self.assertTrue(any("Shutdown pending transcript flush failed" in ln for ln in captured_logs.output))
+
             # 11. Restart recovery: live spans buffered in memory before an ungraceful crash are recovered on startup (force_flush=True).
             with tempfile.TemporaryDirectory() as crash_tmp:
                 crash_data = Path(crash_tmp) / "Agent"
@@ -2745,6 +2784,29 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 ).json()
                 # Must stay anchored on the latest passage instead of jumping back to passage containing "好的。".
                 self.assertIn("明天上午十点统一回归测试", ctx_short_probe["messages"][-1]["text"])
+
+                # pulse:/signal: threads route to life_signals even when source_id is supplied (never hijacked into before: recording paging).
+                pulse_tid = "pulse:2026-12-07"
+                gateway.bridge.enqueue_trigger(
+                    trigger_id="momo:pulse:2026-12-07:p1",
+                    kind="life_signals",
+                    thread_id=pulse_tid,
+                    message_id="pulse:2026-12-07:p1",
+                    source_id=sid,
+                    title="生活态势",
+                    addressed=False,
+                    observed=True,
+                    text="当前位置与日程脉搏摘要。",
+                )
+                ctx_pulse = await (
+                    await client.get(
+                        f"/momo/internal/superagent/context?thread_id={pulse_tid}&message_id=pulse:2026-12-07:p1&source_id={sid}&include_body=0",
+                        headers=bridge_headers,
+                    )
+                ).json()
+                self.assertEqual(ctx_pulse["body"], {"thread_id": pulse_tid})
+                self.assertEqual([m["id"] for m in ctx_pulse["messages"]], ["pulse:2026-12-07:p1"])
+                self.assertNotIn("next", ctx_pulse)
 
 
 if __name__ == "__main__":

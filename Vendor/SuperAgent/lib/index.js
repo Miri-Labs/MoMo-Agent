@@ -2894,11 +2894,15 @@ async function admissionContext(context, commands, maxPages) {
 	let status;
 	let more = true;
 	for (let page = 0; more && page < maxPages; page++) {
-		const result = await context.read(commands, "thread", next, { includeBody: false });
+		const requestCursor = next;
+		const result = await context.read(commands, "thread", requestCursor, { includeBody: false });
+		const batch = [];
 		for (const message of result.messages) if (!seen.has(message.id)) {
 			seen.add(message.id);
-			messages.push(message);
+			batch.push(message);
 		}
+		if (requestCursor?.startsWith("before:")) messages.unshift(...batch);
+		else messages.push(...batch);
 		status ??= result.status;
 		next = result.next;
 		more = next !== void 0;
@@ -3600,7 +3604,8 @@ async function candidateCard(host, candidate) {
 		reason: item.reason
 	})));
 	const others = candidate.triggers.filter((trigger) => trigger.id !== primary.id);
-	const message = triggerMessage(primary, await sourceLink(host, primary), void 0, repliedTo(host, primary));
+	const isSingleMomoTranscript = others.length === 0 && primary.source === "momo" && primary.meta.stream === "transcripts";
+	const message = triggerMessage(primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
 	const cardComplete = !("chars" in message || "read" in message) && others.length === 0;
 	return {
 		...message,
@@ -4863,7 +4868,7 @@ var MasterAssessor = class {
 						timeout
 					]);
 					const commands = this.host.commands.withSignal(signal);
-					const maxPages = trigger.source === "momo" && trigger.meta.stream === "transcripts" ? 1 : this.host.deployment.admissionContextMaxPages.get();
+					const maxPages = trigger.source === "momo" && (trigger.meta.stream === "transcripts" || Boolean(trigger.meta.sourceId)) ? 1 : this.host.deployment.admissionContextMaxPages.get();
 					const context = await admissionContext(thread, commands, maxPages);
 					if (!current()) return;
 					reads.context = context;
@@ -5344,6 +5349,8 @@ function ticketExecution(ticket, outcome, settings, stateDir) {
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500;
 const TRIGGER_CHARS = 600;
+/** Inline character limit for single-trigger MoMo transcript candidate cards so coalesced ambient speech fits untruncated. */
+const MOMO_TRANSCRIPT_CARD_CHARS = 2400;
 /** Returns `text` up to `limit` characters, or a truncated preview with total character count and the resource path to read the full text. */
 const capped = (text, limit, read) => text.length <= limit ? { text } : {
 	text: `${text.slice(0, limit)}…`,
@@ -5354,16 +5361,16 @@ function isCreatorRequest(trigger) {
 	return trigger?.source === "momo" && trigger.meta.stream === "chat" && trigger.meta.chatMode === "creator" && trigger.actor.id === "owner" && trigger.human && trigger.addressed === "direct";
 }
 /**
-* Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
-* optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
+* Formats a Trigger for worker delivery or candidate cards: author, thread, timestamp, text up to `limit` (default
+* `TRIGGER_CHARS`), source message link, optional routing note, and a preview of the replied-to message when unseen.
 */
-function triggerMessage(trigger, link, note, repliesTo) {
+function triggerMessage(trigger, link, note, repliesTo, limit = TRIGGER_CHARS) {
 	return {
 		trigger_id: trigger.id,
 		from: trigger.actor.id,
 		thread: threadKey(trigger.threads[0]),
 		at: trigger.at,
-		...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`),
+		...capped(trigger.text, limit, `trigger/${trigger.id}`),
 		...link,
 		...note ? { routing_note: note } : {},
 		...repliesTo ? { replies_to: {
@@ -9624,8 +9631,9 @@ function momoMemoryGuidanceBlock() {
 /**
 * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
 * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
-* the vault index (selecting the 80 most recently modified notes, then sorting that set deterministically by path so
-* newest journals stay visible without needless snapshot churn).
+* the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
+* `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
+* note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
 */
 function momoMemoryPromptBlock(options = {}) {
 	const dataDir = process.env.MOMO_DATA_DIR?.trim();

@@ -214,8 +214,9 @@ export function momoMemoryGuidanceBlock(): string {
 /**
  * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
  * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
- * the vault index (selecting the 80 most recently modified notes, then sorting that set deterministically by path so
- * newest journals stay visible without needless snapshot churn).
+ * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
+ * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
+ * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
  */
 export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {}): string {
   const dataDir = process.env.MOMO_DATA_DIR?.trim()
@@ -262,6 +263,8 @@ export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {
     } catch {}
   }
   collectVaultMd('', 0)
+  // Pick the active Top-80 notes by recency, then path-sort that set so touches inside the Top-80 keep order stable
+  // (promoting a >80th note into Top-80 refreshes only the tail context snapshot, never surface node 0).
   vaultCandidates.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.relPath.localeCompare(b.relPath))
   const selected = vaultCandidates.slice(0, 80).sort((a, b) => a.relPath.localeCompare(b.relPath))
   const notesIndex = selected.map(item => {

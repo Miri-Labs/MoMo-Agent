@@ -262,8 +262,25 @@ describe('momoKind policy and loopback bridge', () => {
       expect(String(card.next_action)).toContain('orchestrator_route(ignore)')
       expect(String(card.next_action)).toContain('orchestrator_eval')
 
-      // Truncated transcript card (>600 chars, carries chars/read) must require orchestrator_eval and forbid card-only ignore.
-      const longTranscript = { ...ingested[0]!, id: 'momo:m1-long', text: '长录音讨论内容，后面还有关键承诺与行动项。'.repeat(40) }
+      // Single-trigger coalesced transcript card (~1200 chars, <=2400) fits untruncated and permits card-level orchestrator_route(ignore).
+      const mediumTranscript = { ...ingested[0]!, id: 'momo:m1-medium', text: '这是一段持续录音的日常闲聊内容。'.repeat(75) }
+      expect(mediumTranscript.text.length).toBe(1200)
+      const mediumCard = await candidateCard(linkHost, {
+        evalId: 'eval-1b',
+        thread: emptyThread('transcript:s1'),
+        triggers: [mediumTranscript],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(mediumCard).not.toHaveProperty('chars')
+      expect(mediumCard).not.toHaveProperty('read')
+      expect(String(mediumCard.next_action)).toContain('orchestrator_route(ignore)')
+      expect(String(mediumCard.next_action)).toContain('orchestrator_eval')
+
+      // Truncated transcript card (>2400 chars, carries chars/read) must require orchestrator_eval and forbid card-only ignore.
+      const longTranscript = { ...ingested[0]!, id: 'momo:m1-long', text: '长录音讨论内容，后面还有关键承诺与行动项。'.repeat(130) }
+      expect(longTranscript.text.length).toBeGreaterThan(2400)
       const truncatedCard = await candidateCard(linkHost, {
         evalId: 'eval-2',
         thread: emptyThread('transcript:s1'),
@@ -289,6 +306,18 @@ describe('momoKind policy and loopback bridge', () => {
       expect(batchedCard).toHaveProperty('batch')
       expect(String(batchedCard.next_action)).not.toContain('orchestrator_route(ignore)')
       expect(String(batchedCard.next_action)).toContain('orchestrator_eval')
+
+      // Non-transcript triggers (e.g. chat/life_signals) retain the 600-char inline card cap.
+      const longChat = { ...ingested[1]!, id: 'momo:m2-long', text: 'a'.repeat(800) }
+      const chatCard = await candidateCard(linkHost, {
+        evalId: 'eval-4',
+        thread: emptyThread('chat:main'),
+        triggers: [longChat],
+        strength: 'explicit',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(chatCard).toMatchObject({ chars: 800, read: 'trigger/momo:m2-long' })
 
       const sent = await sendMomo({ commands }, {
         id: 'reply-1',

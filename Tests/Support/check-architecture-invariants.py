@@ -450,6 +450,39 @@ def main() -> int:
         check(f'"{route}"' in diag, f"TailnetDiagnostics.swift: missing route observability for {route}")
         check(f"'{route}'" in access or f'"{route}"' in access, f"access_server.py: missing phone-link.log route observability for {route}")
 
+    # 22. Orchestrator prefix-cache preservation, tail momo-memory context, and router pruner isolation (#259)
+    m_policy_sec = re.search(
+        r"systemPrompt\.section\(\{\s*name:\s*'dsh-superagent-policy'[\s\S]{0,1200}?\}\)",
+        sa_sessions,
+    )
+    check(
+        bool(
+            m_policy_sec
+            and "momoMemoryPromptBlock" not in m_policy_sec.group(0)
+            and "BRIEFING.md" not in m_policy_sec.group(0)
+        ),
+        "Vendor/SuperAgent/src/app/sessions.ts: surface-0 dsh-superagent-policy section must not embed dynamic momoMemoryPromptBlock or BRIEFING.md",
+    )
+    check(
+        bool(
+            re.search(
+                r"systemPrompt\.context\(\{\s*name:\s*'momo-memory'[\s\S]{0,300}?momoMemoryPromptBlock\(\{\s*includeBriefing:\s*!master\s*\}\)",
+                sa_sessions,
+            )
+        ),
+        "Vendor/SuperAgent/src/app/sessions.ts: dynamic momo-memory must be injected via tail systemPrompt.context with includeBriefing: !master",
+    )
+    cordis_patch = read("Vendor/SuperAgent/cordis.patch.yml")
+    router_idx = cordis_patch.find("id: dsh-superagent-router-preset")
+    router_block = cordis_patch[router_idx:] if router_idx != -1 else ""
+    check(
+        router_idx != -1
+        and "toolResultPruner: true" in router_block
+        and "dsh-compaction-tool-result-pruner" not in router_block
+        and "retainTokens:" not in router_block,
+        "Vendor/SuperAgent/cordis.patch.yml: dsh-superagent-router-preset must isolate toolResultPruner: true, omit tool-result-pruner, and avoid hardcoding retainTokens",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

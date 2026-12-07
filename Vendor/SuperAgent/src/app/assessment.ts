@@ -154,8 +154,9 @@ export class MasterAssessor implements Assessor {
           const timeout = AbortSignal.timeout(this.host.deployment.admissionContextTimeoutMs.get())
           const signal = AbortSignal.any([this.controller.signal, ...(caller ? [caller] : []), timeout])
           const commands = this.host.commands.withSignal(signal)
-          // MoMo transcripts return a bounded chronological tail window on page 1 with a backward cursor for older passages.
-          const maxPages = trigger.source === 'momo' && trigger.meta.stream === 'transcripts'
+          // MoMo transcripts (or any MoMo trigger referencing a recording sourceId) return a bounded chronological tail window
+          // on page 1 with a backward `before:` cursor for older passages.
+          const maxPages = trigger.source === 'momo' && (trigger.meta.stream === 'transcripts' || Boolean(trigger.meta.sourceId))
             ? 1
             : this.host.deployment.admissionContextMaxPages.get()
           const context = await admissionContext(thread, commands, maxPages)
