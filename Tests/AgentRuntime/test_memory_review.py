@@ -1274,59 +1274,23 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         conn_recent = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", now=now_ts)
         self.assertNotIn("历史群", [t["title"] for t in conn_recent["threads"]])
 
-        # 3. Seed an existing stale people/明樟.md (20 days old), a stale MEMORY.md (<80% usage!), and a broken link.
+        # 3. Verify pure factual people_context returns confirmed voiceprints, existing notes, and recent speakers/senders.
         mem = MoMoMemory(self.gateway.data)
         mem.write_notebook("person", "# 明樟 · 技术负责人\n\n旧版记录。\n", path="people/明樟.md", mode="replace")
-        mz_file = self.gateway.data / "memories" / "people" / "明樟.md"
-        old_mtime = now_ts - 20 * 86400
-        import os as _os
-        _os.utime(mz_file, (old_mtime, old_mtime))
-        mem.write_notebook("project", "# 示例项目\n\n最新内容。\n", path="projects/demo/overview.md", mode="replace")
-        with mem.store() as mstore:
-            mstore.add("memory", "**【过期旧事项】**（2026-11-10复核）：这条超过14天且引用了已移动路径 `projects/overview.md`。")
-            mstore.add("memory", "**【近期主线】**（2026-12-06）：正在推进最新规划。")
+        roster = review.people_context(store, self.gateway.data, days=14, now=now_ts)
+        self.assertIn("盛立", [vp["name"] for vp in roster["voice_profiles"]])
+        self.assertIn("people/明樟.md", [n["path"] for n in roster["people_notes"]])
+        self.assertIn("子然", [s["name"] for s in roster["recent_speakers"]])
+        self.assertIn("Estrella Ma", [s["name"] for s in roster["recent_senders"]])
 
-        # 4. Verify build_people_roster catches missing voiceprints (merging 周子然 -> 子然), recurring collaborator, stale active profile, and unlinked voiceprints.
-        roster = review.build_people_roster(store, self.gateway.data, days=14, now=now_ts)
-        missing_names = [p["name"] for p in roster["missing_profiles"]]
-        self.assertIn("盛立", missing_names)
-        self.assertIn("子然", missing_names)
-        self.assertNotIn("周子然", missing_names)
-        self.assertIn("haoyu", missing_names)
-        self.assertIn("Estrella Ma", missing_names)
-        self.assertNotIn("路人甲", missing_names)
-        zr_entry = next(p for p in roster["missing_profiles"] if p["name"] == "子然")
-        self.assertIn("周子然", zr_entry["aliases"])
-        self.assertGreaterEqual(zr_entry["connector_messages"], 1)
-        stale_paths = [p["path"] for p in roster["stale_active_profiles"]]
-        self.assertIn("people/明樟.md", stale_paths)
-        self.assertIn("明樟", [u["name"] for u in roster["unlinked_voiceprints"]])
-
-        # 5. Verify audit_vault_hygiene flags stale MEMORY.md entries even below 80% AND broken internal links with suggestion.
-        hygiene = review.audit_vault_hygiene(self.gateway.data, now=now_ts, stale_days=14)
-        self.assertLess(hygiene["memory_usage_pct"], 80)
-        self.assertTrue(hygiene["needs_pruning"])
-        self.assertEqual(len(hygiene["stale_memory_entries"]), 1)
-        self.assertIn("过期旧事项", hygiene["stale_memory_entries"][0]["title"])
-        self.assertEqual(hygiene["stale_memory_entries"][0]["latest_date"], "2026-11-10")
-        self.assertEqual(len(hygiene["broken_links"]), 1)
-        self.assertEqual(hygiene["broken_links"][0]["broken_path"], "projects/overview.md")
-        self.assertEqual(hygiene["broken_links"][0]["suggested_target"], "projects/demo/overview.md")
-
-        # 6. Verify Dream session exposes new tools, injects radars/window, and auto-links voiceprints on write & move.
+        # 4. Verify unified _run_memory_tool_op auto-links voiceprints on write & move and Dream session exposes window tools.
         sys_prompt, tool_specs, run_tool = self.gateway._build_memory_review_session("momo-review-autonomous")
         tool_names = {s["name"] for s in tool_specs}
         self.assertIn("list_connector_activity", tool_names)
         self.assertIn("list_people_roster", tool_names)
         self.assertIn("Primary Consolidation Window:", sys_prompt)
-        self.assertIn("People Roster & Coverage Radar", sys_prompt)
-        self.assertIn("Vault Hygiene Audit", sys_prompt)
-        self.assertIn("盛立", sys_prompt)
-        self.assertIn("people/明樟.md", sys_prompt)
-
-        # Tool calls through Dream session work end-to-end and auto-link voice_profiles.memory_file.
         roster_res = json.loads(run_tool("list_people_roster", {"days": 14}))
-        self.assertIn("missing_profiles", roster_res)
+        self.assertIn("voice_profiles", roster_res)
         conn_res = json.loads(run_tool("list_connector_activity", {"since": "2026-12-01", "sender": "盛立"}))
         self.assertEqual(conn_res["total_threads"], 1)
 
@@ -1338,19 +1302,22 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         }))
         self.assertTrue(write_res["success"])
         self.assertIn("haoyu", write_res.get("linked_voiceprints", []))
-        vp_row = store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()
-        self.assertEqual(vp_row["memory_file"], "people/郑皓予.md")
-
+        self.assertEqual(
+            store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()["memory_file"],
+            "people/郑皓予.md",
+        )
         move_res = json.loads(run_tool("notebook", {
             "action": "move",
             "path": "people/郑皓予.md",
             "to_path": "people/核心团队/郑皓予.md",
         }))
         self.assertTrue(move_res["success"])
-        vp_moved = store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()
-        self.assertEqual(vp_moved["memory_file"], "people/核心团队/郑皓予.md")
+        self.assertEqual(
+            store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()["memory_file"],
+            "people/核心团队/郑皓予.md",
+        )
 
-        # 7. Verify single-batch Dream prompt also gets final_synthesis_context (with review_window, people_roster, vault_hygiene).
+        # 5. Verify single-batch Dream prompt gets final_synthesis_context with review_window + people snapshot.
         job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
         self.assertTrue(created)
         with store.write():
@@ -1360,8 +1327,57 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ev["has_more_batches"])
         self.assertIn("final_synthesis_context", ev)
         self.assertIn("review_window", ev["final_synthesis_context"])
-        self.assertIn("people_roster", ev["final_synthesis_context"])
-        self.assertIn("vault_hygiene", ev["final_synthesis_context"])
+        self.assertIn("people", ev["final_synthesis_context"])
+
+    async def test_dsh_memory_session_bridge_enforces_readonly_subagents_and_routes_through_dsh(self):
+        from aiohttp.test_utils import make_mocked_request
+        from context_store import ContextStore
+        from superagent_gateway import BridgeStore
+
+        self.gateway.bridge_secret = "bridge-test-secret"
+        self.gateway.dsh_ready = True
+        self.gateway.dsh_port = 19999
+        self.gateway._active_memory_sessions = {"momo-review-dsh-1"}
+        self.gateway._memory_review_heartbeats = {}
+        self.gateway.bridge = BridgeStore(self.root / "bridge.sqlite")
+        self.addCleanup(self.gateway.bridge.db.close)
+        store = ContextStore(self.gateway.data / "context")
+        self.addCleanup(store.close)
+
+        async def post_pim(body: dict):
+            req = make_mocked_request(
+                "POST",
+                "/momo/internal/superagent/pim",
+                headers={"x-momo-bridge": "bridge-test-secret"},
+                payload=None,
+            )
+            async def _read():
+                return json.dumps(body).encode("utf-8")
+            req.read = _read
+            return await self.gateway.handle_internal_pim(req)
+
+        # Read-only recursive subagent can list people/recordings, CANNOT write notebooks or reminders.
+        r_ok = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": True, "op": "list_people_roster", "args": {"days": 14}})
+        self.assertEqual(r_ok.status, 200)
+        r_deny_write = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": True, "op": "write_memory_notebook", "args": {"path": "people/test.md", "content": "# T"}})
+        self.assertEqual(r_deny_write.status, 409)
+        # Coordinator can write memory notebooks (recording durable write receipt), CANNOT mutate Apple Reminders.
+        from momo_memory import memory_home
+        r_write = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": False, "op": "write_memory_notebook", "args": {"path": "people/盛立.md", "content": "# 盛立\n\n测试。"}})
+        self.assertEqual(r_write.status, 200)
+        self.assertEqual(review.successful_writes(memory_home(self.gateway.data), "momo-review-dsh-1"), 1)
+        r_deny_pim = await post_pim({"memory_session_id": "momo-review-dsh-1", "read_only": False, "op": "create_reminder", "args": {"title": "evil"}})
+        self.assertEqual(r_deny_pim.status, 409)
+        # Inactive memory session is refused when dsh_ready=True.
+        r_inactive = await post_pim({"memory_session_id": "momo-review-stale", "read_only": True, "op": "list_people_roster", "args": {}})
+        self.assertEqual(r_inactive.status, 409)
+
+        # Live Dream routes through DSH POST /orchestrator/api/memory-review when dsh_ready=True.
+        with patch("superagent_gateway.dsh_api_request", return_value={"ok": True, "output": '{"memory_review":{"outcome":"updated","reason":"DSH consolidated"}}'}) as mock_dsh:
+            out = self.gateway._call_dsh_memory_review("momo-review-dsh-1", "MOMO_MEMORY_REVIEW test")
+            self.assertIn("DSH consolidated", out)
+            self.assertEqual(mock_dsh.call_args.args[1], "POST")
+            self.assertEqual(mock_dsh.call_args.args[2], "/orchestrator/api/memory-review")
 
     def test_large_recording_collapses_into_autonomous_digest_and_anonymous_renumber_is_stable(self):
         import datetime as _dt
@@ -1404,25 +1420,18 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         raw_batch_count = len(list(ti.batches(store, src_job)))
         self.assertGreater(raw_batch_count, daily_review.AUTONOMOUS_DIGEST_PAGE_THRESHOLD)
 
-        # Enqueue Dream: MUST collapse all raw pages into 1 single autonomous_source_digest page!
+        # Enqueue Dream: MUST collapse all raw pages into 1 lightweight recording_window_pointer page!
         job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
         self.assertTrue(created)
         pages = store.db.execute(
             "SELECT page, evidence FROM daily_review_pages WHERE review_id=? ORDER BY page", (job["id"],)
         ).fetchall()
         self.assertEqual(len(pages), 1)
-        digest_ev = json.loads(pages[0]["evidence"])
-        self.assertEqual(digest_ev["mode"], "autonomous_source_digest")
-        self.assertEqual(digest_ev["raw_page_count"], raw_batch_count)
-        self.assertEqual(digest_ev["unread_span_count"], 450)
-        self.assertTrue(digest_ev["chapters"])
-        self.assertIn("盛立", [s["name"] for s in digest_ev["speakers"]])
-
-        # Verify chapter read_offset points accurately into store.read_source!
-        mid_chap = digest_ev["chapters"][len(digest_ev["chapters"]) // 2]
-        read_res = store.read_source(src_id, digest_ev["source_revision"], offset=mid_chap["read_offset"], limit=2000)
-        self.assertTrue(read_res["spans"])
-        self.assertIn("讨论记录", read_res["text"])
+        ptr_ev = json.loads(pages[0]["evidence"])
+        self.assertEqual(ptr_ev["mode"], "recording_window_pointer")
+        self.assertEqual(ptr_ev["raw_page_count"], raw_batch_count)
+        self.assertEqual(ptr_ev["unread_span_count"], 450)
+        self.assertIn("盛立", [s["name"] for s in ptr_ev["speakers"]])
 
         # Prompt runs in ONE single batch (has_more_batches=False) with full final_synthesis_context!
         with store.write():

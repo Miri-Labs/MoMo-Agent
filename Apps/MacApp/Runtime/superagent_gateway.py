@@ -92,6 +92,17 @@ _EVIDENCE_READS = frozenset({
     "session_search", "read_memory_notebook", "list_memory_notebooks", "read_daily_evidence",
     "list_connector_activity", "list_people_roster",
 })
+_MEMORY_READ_OPS = frozenset({
+    "search_memory", "read_memory_evidence", "search_recordings",
+    "list_memory_notebooks", "read_memory_notebook",
+    "list_recordings", "read_recording", "list_connector_activity",
+    "list_people_roster", "phone_context", "session_search",
+})
+_MEMORY_WRITE_OPS = frozenset({
+    "write_memory_notebook", "move_memory_notebook", "remove_memory_notebook",
+    "update_core_memory", "exclude_recording_speaker", "relabel_recording_speakers",
+    "read_daily_evidence",
+})
 
 
 def search_recording_evidence(data, args):
@@ -3010,13 +3021,54 @@ class SuperAgentGateway:
     def _is_memory_review_run(session_id: str, prompt: str) -> bool:
         return session_id.startswith(("momo-transcript-", "momo-review-")) or prompt.startswith("MOMO_MEMORY_REVIEW")
 
+    def _call_dsh_memory_review(self, session_id: str, prompt: str, stop: threading.Event | None = None) -> str:
+        """Run Dream inside the main SuperAgent (dsh) engine in an isolated memory session with native recursive subagent."""
+        res = dsh_api_request(
+            self.dsh_port,
+            "POST",
+            "/orchestrator/api/memory-review",
+            {"sessionId": session_id, "prompt": prompt},
+            timeout=350.0,
+        )
+        raw = str(res.get("output") or "").strip()
+        output = raw if "\nDAILY_EVIDENCE=" in prompt else self._finalize_memory_review_output(session_id, raw)
+        try:
+            verify_review_receipt(memory_home(self.data), session_id, output)
+            return output
+        except InvalidReviewReceipt as err:
+            if stop is not None and stop.is_set():
+                raise
+            retry = dsh_api_request(
+                self.dsh_port,
+                "POST",
+                "/orchestrator/api/memory-review",
+                {
+                    "sessionId": session_id,
+                    "prompt": (
+                        f"Receipt check failed ({err}). Keep all already-persisted writes. "
+                        "If any write is still needed, perform it now; otherwise explain why no change was needed "
+                        'and return ONLY the JSON receipt: {"memory_review":{"outcome":"updated|no_change","reason":"..."}}.'
+                    ),
+                },
+                timeout=180.0,
+            )
+            raw2 = str(retry.get("output") or "").strip()
+            output2 = raw2 if "\nDAILY_EVIDENCE=" in prompt else self._finalize_memory_review_output(session_id, raw2)
+            verify_review_receipt(memory_home(self.data), session_id, output2)
+            return output2
+
     async def _execute_direct_api_run(self, run_id: str, prompt: str, *, session_id: str = "") -> None:
         if not hasattr(self, "_active_api_runs"):
             self._active_api_runs = set()
+        if not hasattr(self, "_active_memory_sessions"):
+            self._active_memory_sessions = set()
+        if not hasattr(self, "_memory_review_heartbeats"):
+            self._memory_review_heartbeats = {}
         self._active_api_runs.add(run_id)
         stop_review = threading.Event()
+        is_mem_review = self._is_memory_review_run(session_id, prompt)
         try:
-            if self._is_memory_review_run(session_id, prompt):
+            if is_mem_review:
                 loop = asyncio.get_running_loop()
                 async with asyncio.timeout(360) as idle_timeout:
                     def heartbeat():
@@ -3026,10 +3078,16 @@ class SuperAgentGateway:
                         with self.bridge.db:
                             self.bridge.db.execute("UPDATE api_runs SET updated_at=? WHERE run_id=? AND status='started'",
                                                    (time.time(), run_id))
-                    text = await asyncio.to_thread(
-                        self._call_configured_llm_memory_review, session_id, prompt, stop_review,
-                        lambda: loop.call_soon_threadsafe(heartbeat),
-                    )
+                    hb_cb = lambda: loop.call_soon_threadsafe(heartbeat)
+                    if session_id:
+                        self._active_memory_sessions.add(session_id)
+                        self._memory_review_heartbeats[session_id] = hb_cb
+                    if getattr(self, "dsh_ready", False) and session_id.startswith(("momo-review-", "momo-transcript-")):
+                        text = await asyncio.to_thread(self._call_dsh_memory_review, session_id, prompt, stop_review)
+                    else:
+                        text = await asyncio.to_thread(
+                            self._call_configured_llm_memory_review, session_id, prompt, stop_review, hb_cb,
+                        )
             else:
                 text = await asyncio.wait_for(
                     asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
@@ -3060,6 +3118,251 @@ class SuperAgentGateway:
         finally:
             stop_review.set()
             self._active_api_runs.discard(run_id)
+            if session_id:
+                self._active_memory_sessions.discard(session_id)
+                self._memory_review_heartbeats.pop(session_id, None)
+
+    def _run_memory_tool_op(self, op: str, args: dict, *, session_id: str = "", mem_store=None) -> dict:
+        """Single unified executor for MoMo memory, recording, connector, people, phone, and chat tools."""
+        from contextlib import closing
+        from context_store import Conflict, ContextStore, parse_time_bound
+        from health_store import read_health
+        from momo_memory import MoMoMemory, execute_memory_tool
+        import memory_review
+        from phone_sources import KINDS as PHONE_SOURCE_KINDS, read_phone_sources
+
+        notebook_home = memory_home(self.data)
+        record_write = bool(session_id and session_id.startswith(("momo-review-", "momo-transcript-")))
+        if op == "memory":
+            op = "update_core_memory"
+        elif op == "relabel_speakers":
+            op = "relabel_recording_speakers"
+        elif op == "notebook":
+            act = str(args.get("action") or "list").strip().lower()
+            op = {
+                "list": "list_memory_notebooks",
+                "read": "read_memory_notebook",
+                "write": "write_memory_notebook",
+                "remove": "remove_memory_notebook",
+                "move": "move_memory_notebook",
+            }.get(act, f"unknown_notebook_{act}")
+
+        def _maybe_record(res: dict) -> dict:
+            if record_write:
+                memory_review.record_superagent_memory_write(notebook_home, session_id, json.dumps(res, ensure_ascii=False))
+            return res
+
+        def _maybe_link(res: dict, *, title=None, content=None, from_path=None) -> None:
+            written = str(res.get("path") or "")
+            if res.get("success") is True and written.startswith("people/") and (self.data / "context").exists():
+                with suppress(Exception):
+                    vp_store = ContextStore(self.data / "context")
+                    try:
+                        linked = memory_review.auto_link_voiceprint_memory_file(
+                            vp_store, written, title=title, content=content, from_path=from_path
+                        )
+                        if linked:
+                            res["linked_voiceprints"] = linked
+                    finally:
+                        vp_store.close()
+
+        if op in ("search_memory", "read_memory_evidence", "search_recordings"):
+            return search_recording_evidence(self.data, args) if op == "search_recordings" else execute_search_tool(self.data, op, args)
+
+        if op == "read_daily_evidence":
+            import daily_review
+            if session_id and session_id != "momo-review-" + str(args.get("review_id", "")):
+                return {"error": "Page belongs to another review"}
+            store = ContextStore(self.data / "context")
+            try:
+                return daily_review.read_page(store, args["review_id"], args.get("page"), args.get("completed_page"))
+            except (ValueError, Conflict) as exc:
+                return {"error": str(exc)}
+            finally:
+                store.close()
+
+        if op == "update_core_memory":
+            def _exec(ms):
+                return json.loads(execute_memory_tool(
+                    ms,
+                    action=str(args.get("action") or "").strip() or None,
+                    target=str(args.get("target") or "memory").strip().lower(),
+                    content=args.get("content"),
+                    old_text=args.get("old_text"),
+                    new_text=args.get("new_text"),
+                    operations=args.get("operations"),
+                ))
+            if mem_store is not None:
+                res = _exec(mem_store)
+            else:
+                with MoMoMemory(self.data).store() as ms:
+                    res = _exec(ms)
+            return _maybe_record(res)
+
+        if op in ("list_memory_notebooks", "read_memory_notebook", "write_memory_notebook", "remove_memory_notebook", "move_memory_notebook"):
+            mem = MoMoMemory(self.data)
+            cat = str(args.get("category") or "").strip() or None
+            slug = args.get("slug")
+            rel_path = str(args.get("path") or "").strip() or None
+            if op == "list_memory_notebooks":
+                return {"success": True, "notes": mem.list_notebook(cat, path_prefix=rel_path)}
+            if op == "read_memory_notebook":
+                lower_target = (rel_path or cat or "").lower()
+                if lower_target in ("user", "memory", "user.md", "memory.md"):
+                    is_user = lower_target.startswith("user")
+                    fname = "USER.md" if is_user else "MEMORY.md"
+                    fpath = mem.memories_dir / fname
+                    txt = fpath.read_text(encoding="utf-8").strip() if fpath.is_file() else ""
+                    return {"success": True, "category": "user" if is_user else "memory", "path": fname, "content": txt, "characters": len(txt)}
+                return mem.read_notebook(cat or (None if rel_path else "briefing"), slug, path=rel_path)
+            if op == "remove_memory_notebook":
+                try:
+                    res = mem.remove_notebook(cat, slug, path=rel_path)
+                except Exception as exc:
+                    res = {"success": False, "error": str(exc)}
+                return _maybe_record(res)
+            if op == "move_memory_notebook":
+                try:
+                    res = mem.move_notebook(
+                        cat, slug,
+                        path=str(args.get("from_path") or rel_path or "").strip() or None,
+                        to_path=str(args.get("to_path") or "").strip() or None,
+                        to_category=str(args.get("to_category") or "").strip() or None,
+                        to_slug=args.get("to_slug"),
+                        overwrite=bool(args.get("overwrite", False)),
+                    )
+                except Exception as exc:
+                    res = {"success": False, "error": str(exc)}
+                _maybe_link(res, from_path=res.get("from_path"))
+                return _maybe_record(res)
+            try:
+                res = mem.write_notebook(
+                    cat or (None if rel_path else "briefing"),
+                    str(args.get("content") or ""),
+                    slug=slug,
+                    title=args.get("title"),
+                    mode=str(args.get("mode") or "replace"),
+                    path=rel_path,
+                    deduplicate_append=record_write,
+                )
+            except Exception as exc:
+                res = {"success": False, "error": str(exc)}
+            _maybe_link(res, title=args.get("title") or res.get("title"), content=str(args.get("content") or ""))
+            return _maybe_record(res)
+
+        if op == "session_search":
+            conv_path = self.data / "runtime/conversation.sqlite"
+            if not conv_path.exists():
+                return {"messages": []}
+            q = str(args.get("query") or "").strip()
+            lim = max(1, min(int(args.get("limit") or 15), 50))
+            since_ts = parse_time_bound(args.get("since"), is_end=False)
+            until_ts = parse_time_bound(args.get("until"), is_end=True)
+            if q:
+                result = MemorySearch(self.data).search(q, args.get("alternative_queries"), kind="chat", limit=lim)
+                matches = [{**m, "content": m["text"]} for m in result["matches"]]
+                if since_ts is not None:
+                    matches = [m for m in matches if float(m.get("created_at") or 0) >= since_ts]
+                if until_ts is not None:
+                    matches = [m for m in matches if float(m.get("created_at") or 0) <= until_ts]
+                return {"messages": matches, "method": result["method"], "has_more": result["has_more"]}
+            clauses, params = [], []
+            if since_ts is not None:
+                clauses.append("created_at >= ?"); params.append(since_ts)
+            if until_ts is not None:
+                clauses.append("created_at <= ?"); params.append(until_ts)
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(lim)
+            with closing(memory_review.readonly(conv_path)) as db:
+                rows = db.execute(
+                    f"SELECT seq,role,substr(content, 1, 1200) AS content,created_at "
+                    f"FROM ({memory_review.eligible_chat_messages(db)}) {where_sql} ORDER BY seq DESC LIMIT ?",
+                    params,
+                ).fetchall()
+            out = []
+            for r in reversed(rows):
+                d = dict(r)
+                if d.get("created_at"):
+                    d["created_at_local"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(d["created_at"])))
+                out.append(d)
+            return {"messages": out}
+
+        store = ContextStore(self.data / "context")
+        try:
+            if op == "exclude_recording_speaker":
+                return store.exclude_speaker(args.get("speaker"), source_id=args.get("source_id"),
+                                             span_ids=args.get("span_ids"), recorded_from=args.get("recorded_from"))
+            if op == "relabel_recording_speakers":
+                try:
+                    res = store.relabel_speakers(
+                        str(args.get("source_id") or ""),
+                        str(args.get("target_speaker") or ""),
+                        is_owner=args.get("is_owner", False),
+                        from_speaker=args.get("from_speaker"),
+                        span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
+                        scope=str(args.get("scope") or "selection"),
+                        reason=str(args.get("reason") or ""),
+                        importance=args.get("importance", "incidental"),
+                        benefit=args.get("benefit", ""),
+                        supporting_source_ids=args.get("supporting_source_ids"),
+                    )
+                except Exception as exc:
+                    res = {"success": False, "error": str(exc)}
+                return _maybe_record(res)
+            if op == "list_recordings":
+                lim = max(1, min(int(args.get("limit") or 20), 50))
+                after = str(args.get("after") or "").strip()
+                if after and not args.get("since") and not args.get("until"):
+                    res = store.list_sources(after, lim)
+                    for item in res.get("items") or []:
+                        item.pop("windows", None)
+                        if item.get("recorded_at"):
+                            item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(item["recorded_at"])))
+                    return res
+                return store.list_sources_in_window(since=args.get("since"), until=args.get("until"), limit=lim)
+            if op == "list_connector_activity":
+                from connectors import list_connector_activity_in_window
+                return list_connector_activity_in_window(
+                    store, since=args.get("since"), until=args.get("until"),
+                    connector=args.get("connector"), sender=args.get("sender"), limit=int(args.get("limit") or 25),
+                )
+            if op == "list_people_roster":
+                return memory_review.people_context(store, self.data, days=int(args.get("days") or 14))
+            if op == "read_recording":
+                res = store.read_source(
+                    str(args.get("source_id") or ""),
+                    str(args.get("source_revision") or "") or None,
+                    int(args.get("offset") or 0),
+                    max(1, min(int(args.get("limit") or 12000), 24000)),
+                    location_offset=args.get("location_offset", 0),
+                )
+                for sp in res.get("spans") or []:
+                    if sp.get("recorded_at"):
+                        sp["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(sp["recorded_at"])))
+                    spk_label, spk_is_owner, _ = classify_transcript_span(sp)
+                    if spk_label and "speaker" not in sp:
+                        sp["speaker"] = spk_label
+                    sp["speaker_role"] = "owner" if spk_is_owner is True else ("other" if spk_is_owner is False else "unattributed")
+                return res
+            if op == "phone_context":
+                kind = str(args.get("kind") or "all").strip().lower()
+                after = args.get("after") if "after" in args else (args.get("cursor") or "")
+                if not isinstance(after, str) or kind not in (*PHONE_SOURCE_KINDS, "health", "all") or (after and kind == "all"):
+                    return {"error": "Choose one source kind for its next_cursor and pass the cursor as after."}
+                out = {}
+                for k in ("visits", "calendar", "reminders"):
+                    if kind in ("all", k):
+                        out[k] = read_phone_sources(store, k, after, limit=40)
+                if kind == "motion":
+                    out["motion"] = read_phone_sources(store, "motion", after, limit=40)
+                if kind == "health":
+                    if after and str(uuid.UUID(after)) != after:
+                        raise ValueError("Invalid health cursor")
+                    out["health"] = read_health(store, after, limit=10)
+                return out
+        finally:
+            store.close()
+        return {"error": f"Unknown tool: {op}"}
 
     def _build_memory_review_session(self, session_id: str) -> tuple[str, list[dict], object]:
         import copy
@@ -3111,8 +3414,6 @@ class SuperAgentGateway:
 
         recent_rec_lines: list[str] = []
         recent_conn_lines: list[str] = []
-        people_radar_summary = ""
-        vault_hygiene_summary = ""
         dream_window_line = ""
         now_ts = time.time()
         ctx_dir = self.data / "context"
@@ -3146,50 +3447,10 @@ class SuperAgentGateway:
                         recent_conn_lines.append(
                             f"- [{citem['connector']}/{citem['channel']}]{c_tag} `{citem['id']}` time=`{c_dt}` {citem['title']} — {c_prev}"
                         )
-                with suppress(Exception):
-                    roster = memory_review.build_people_roster(store, self.data, days=14, now=now_ts)
-                    radar_lines: list[str] = []
-                    if roster["missing_profiles"]:
-                        radar_lines.append("Missing `people/<name>.md` dossiers (create for confirmed voiceprints & recurring collaborators, or unify with existing alias page):")
-                        for p in roster["missing_profiles"][:12]:
-                            tag = "已建声纹·必建档" if p["priority"] == "voiceprint_confirmed" else "高频协作人"
-                            alias_str = f" aliases={p['aliases']}" if p.get("aliases") else ""
-                            radar_lines.append(
-                                f"  - [{tag}] {p['name']}{alias_str} (rec={p['recording_spans']} spans/{p['recording_days']}d, "
-                                f"connector={p['connector_messages']} msgs/{p['connector_days']}d, latest={p['latest_day'] or 'n/a'})"
-                            )
-                    if roster["stale_active_profiles"]:
-                        radar_lines.append("Stale `people/*.md` dossiers with recent activity (refresh via `mode='replace'`):")
-                        for p in roster["stale_active_profiles"][:10]:
-                            radar_lines.append(
-                                f"  - `{p['path']}` (last updated {p['updated_day']}, {p['age_days']}d ago; "
-                                f"recent rec={p['recording_spans']} spans, connector={p['connector_messages']} msgs, names={p['observed_names']})"
-                            )
-                    if radar_lines:
-                        people_radar_summary = "People Roster & Coverage Radar (last 14d; call `list_people_roster` for full details):\n" + "\n".join(radar_lines)
             except Exception:
                 pass
             finally:
                 store.close()
-        with suppress(Exception):
-            hygiene = memory_review.audit_vault_hygiene(notebook_home, now=now_ts, stale_days=14)
-            hyg_lines: list[str] = []
-            if hygiene["stale_memory_entries"]:
-                hyg_lines.append(
-                    f"Stale `MEMORY.md` entries (>={hygiene['stale_days_threshold']}d old; audit every Dream — demote finished/historical details to notebook pages or `archive/` and remove/refresh):"
-                )
-                for se in hygiene["stale_memory_entries"][:10]:
-                    hyg_lines.append(f"  - ({se['age_days']}d, {se['latest_date']}) {se['title']}")
-            if hygiene["broken_links"]:
-                hyg_lines.append("Broken internal Markdown references (fix with `memory` or `notebook`):")
-                for bl in hygiene["broken_links"][:10]:
-                    sugg = f" -> `{bl['suggested_target']}`" if bl.get("suggested_target") else ""
-                    hyg_lines.append(f"  - in `{bl['in_file']}`: missing `{bl['broken_path']}`{sugg}")
-            if hyg_lines:
-                vault_hygiene_summary = (
-                    f"Vault Hygiene Audit (MEMORY.md={hygiene['memory_usage_pct']}%, {hygiene['memory_entry_count']} entries; USER.md={hygiene['user_usage_pct']}%):\n"
-                    + "\n".join(hyg_lines)
-                )
         recent_recordings_summary = (
             "Recent Recordings Snapshot (newest-first; use `list_recordings(since, until)` or `read_recording` for full spans):\n"
             + "\n".join(recent_rec_lines)
@@ -3209,23 +3470,11 @@ class SuperAgentGateway:
         system_prompt = (
             "You are performing MoMo Agent's autonomous idle-time Dream & memory consolidation agent for a single principal (the user).\n"
             "Write durable understanding for future conversations — memory is not a transcript, transaction log, or work ledger. "
-            "Speech-to-text can produce fluent mishearings, and missing reminders/records do not prove offline tasks remain undone; "
-            "verify uncertain details against primary sources before committing them to memory or a briefing.\n"
+            "Verify uncertain details against primary sources before committing them.\n"
             f"Current Local Time: {local_now_str} (Logical Day: {logical_day}, day boundary: {day_hour:02d}:00).\n"
             + (f"{dream_window_line}\n" if dream_window_line else "")
-            + "Use:\n"
-            "- `memory` to curate compact core `MEMORY.md` (`target='memory'`) or `USER.md` (`target='user'`);\n"
-            "- `notebook` to freely read, write, move, or remove pure Markdown (`.md`) notes anywhere in the multi-level `memories/` vault "
-            "(`BRIEFING.md`, `PROACTIVE_PREFERENCES.md`, `projects/<project>/<doc>.md`, `journal/YYYY-MM/YYYY-MM-DD.md`, `people/<name>.md`, or custom folders);\n"
-            "- `list_people_roster` to inspect confirmed voiceprints, active recording speakers, Feishu/Email collaborators, missing `people/*.md` dossiers, and stale profiles;\n"
-            "- `list_connector_activity` to explore Feishu chats/docs and Emails across any `[since, until]` time window or for a specific person (`sender`);\n"
-            "- `list_recordings` (with optional `since`/`until` time window) & `read_recording` & `search_recordings` to inspect recordings newest-first;\n"
-            "- `session_search` (with optional `since`/`until` time window) & `phone_context` & `search_memory` + `read_memory_evidence` for cross-source verification;\n"
-            "- `relabel_speakers` to propose evidence-based speaker labels for user consent; pending means no transcript or voiceprint change.\n"
-            "Never claim `outcome: \"updated\"` unless at least one `memory`, `notebook` (write/remove/move), or `relabel_speakers` call confirmed a persisted change (`success: true`, `changed: true`).\n\n"
+            + "Never claim `outcome: \"updated\"` unless at least one `memory`, `notebook` (write/remove/move), or `relabel_speakers` call confirmed a persisted change (`success: true`, `changed: true`).\n\n"
             f"{memory_context}\n\n{notebook_summary}"
-            + (f"\n\n{people_radar_summary}" if people_radar_summary else "")
-            + (f"\n\n{vault_hygiene_summary}" if vault_hygiene_summary else "")
             + f"\n\n{recent_recordings_summary}"
             + (f"\n\n{recent_connectors_summary}" if recent_connectors_summary else "")
         )
@@ -3468,280 +3717,12 @@ class SuperAgentGateway:
                     args = {}
             except Exception as exc:
                 return json.dumps({"success": False, "error": f"Invalid tool JSON arguments: {exc}"}, ensure_ascii=False)
-
             clean_name = name[5:] if name.startswith("mcp__") else name
-            if clean_name in ("search_memory", "read_memory_evidence", "search_recordings"):
-                try:
-                    if clean_name == "search_recordings":
-                        result = search_recording_evidence(self.data, args)
-                    else:
-                        result = execute_search_tool(self.data, clean_name, args)
-                    return json.dumps(result, ensure_ascii=False)
-                except (ValueError, OSError, sqlite3.Error) as error:
-                    return json.dumps({"error": str(error)}, ensure_ascii=False)
-            if clean_name == "read_daily_evidence":
-                import daily_review
-                if session_id != "momo-review-" + str(args.get("review_id", "")):
-                    return json.dumps({"error": "Page belongs to another review"})
-                store = ContextStore(self.data / "context")
-                try:
-                    completed_page = args.get("completed_page")
-                    page = daily_review.read_page(store, args["review_id"], args.get("page"), completed_page)
-                    return json.dumps(page, ensure_ascii=False)
-                except (ValueError, Conflict) as exc:
-                    return json.dumps({"error": str(exc)})
-                finally:
-                    store.close()
-            if clean_name == "memory":
-                result_json = execute_memory_tool(
-                    mem_store,
-                    action=args.get("action") or None,
-                    target=args.get("target", "memory"),
-                    content=args.get("content"),
-                    old_text=args.get("old_text"),
-                    new_text=args.get("new_text"),
-                    operations=args.get("operations"),
-                )
-                memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
-                return result_json
-
-            if clean_name == "notebook":
-                action = str(args.get("action") or "list").strip().lower()
-                category = args.get("category")
-                slug = args.get("slug")
-                rel_path = args.get("path")
-                try:
-                    if action == "list":
-                        res = {"success": True, "notes": momo_mem.list_notebook(category, path_prefix=rel_path)}
-                    elif action == "read":
-                        res = momo_mem.read_notebook(category, slug, path=rel_path)
-                    elif action == "write":
-                        res = momo_mem.write_notebook(
-                            category,
-                            str(args.get("content") or ""),
-                            slug=slug,
-                            title=args.get("title"),
-                            mode=str(args.get("mode") or "replace"),
-                            path=rel_path,
-                            deduplicate_append=True,
-                        )
-                    elif action == "remove":
-                        res = momo_mem.remove_notebook(category, slug, path=rel_path)
-                    elif action == "move":
-                        res = momo_mem.move_notebook(
-                            category,
-                            slug,
-                            path=rel_path,
-                            to_path=args.get("to_path"),
-                            to_category=args.get("to_category"),
-                            to_slug=args.get("to_slug"),
-                            overwrite=bool(args.get("overwrite", False)),
-                        )
-                    else:
-                        res = {"success": False, "error": f"Unknown notebook action: {action}"}
-                except Exception as exc:
-                    res = {"success": False, "error": str(exc)}
-                if action in {"write", "move"} and isinstance(res, dict) and res.get("success") is True:
-                    written_path = str(res.get("path") or "")
-                    if written_path.startswith("people/") and (self.data / "context").exists():
-                        with suppress(Exception):
-                            vp_store = ContextStore(self.data / "context")
-                            try:
-                                linked_vps = memory_review.auto_link_voiceprint_memory_file(
-                                    vp_store,
-                                    written_path,
-                                    title=args.get("title") or res.get("title"),
-                                    content=str(args.get("content") or "") if action == "write" else None,
-                                    from_path=res.get("from_path") if action == "move" else None,
-                                )
-                                if linked_vps:
-                                    res["linked_voiceprints"] = linked_vps
-                            finally:
-                                vp_store.close()
-                result_json = json.dumps(res, ensure_ascii=False)
-                if action in {"write", "remove", "move"}:
-                    memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
-                return result_json
-
-            if clean_name == "relabel_speakers":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    res = store.relabel_speakers(
-                        str(args.get("source_id") or ""),
-                        str(args.get("target_speaker") or ""),
-                        is_owner=args.get("is_owner", False),
-                        from_speaker=args.get("from_speaker"),
-                        span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
-                        scope=str(args.get("scope") or "selection"),
-                        reason=str(args.get("reason") or ""),
-                        importance=args.get("importance", "incidental"),
-                        benefit=args.get("benefit", ""),
-                        supporting_source_ids=args.get("supporting_source_ids"),
-                    )
-                except Exception as exc:
-                    res = {"success": False, "error": str(exc)}
-                finally:
-                    store.close()
-                result_json = json.dumps(res, ensure_ascii=False)
-                memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
-                return result_json
-
-            if clean_name == "list_recordings":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    lim = max(1, min(int(args.get("limit") or 20), 50))
-                    after = str(args.get("after") or "").strip()
-                    if after and not args.get("since") and not args.get("until"):
-                        res = store.list_sources(after, lim)
-                        for item in res.get("items") or []:
-                            item.pop("windows", None)
-                            rec_at = item.get("recorded_at")
-                            if rec_at:
-                                item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                    else:
-                        res = store.list_sources_in_window(
-                            since=args.get("since"),
-                            until=args.get("until"),
-                            limit=lim,
-                        )
-                    return json.dumps(res, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "list_connector_activity":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    from connectors import list_connector_activity_in_window
-                    res = list_connector_activity_in_window(
-                        store,
-                        since=args.get("since"),
-                        until=args.get("until"),
-                        connector=args.get("connector"),
-                        sender=args.get("sender"),
-                        limit=int(args.get("limit") or 25),
-                    )
-                    return json.dumps(res, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "list_people_roster":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    res = memory_review.build_people_roster(
-                        store,
-                        self.data,
-                        days=int(args.get("days") or 14),
-                    )
-                    return json.dumps(res, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "read_recording":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    res = store.read_source(
-                        str(args.get("source_id") or ""),
-                        str(args.get("source_revision") or "") or None,
-                        int(args.get("offset") or 0),
-                        max(1, min(int(args.get("limit") or 12000), 24000)),
-                        location_offset=args.get("location_offset", 0),
-                    )
-                    for sp in res.get("spans") or []:
-                        rec_at = sp.get("recorded_at")
-                        if rec_at:
-                            sp["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                        spk_label, spk_is_owner, _ = classify_transcript_span(sp)
-                        if spk_label and "speaker" not in sp:
-                            sp["speaker"] = spk_label
-                        sp["speaker_role"] = "owner" if spk_is_owner is True else ("other" if spk_is_owner is False else "unattributed")
-                    return json.dumps(res, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "phone_context":
-                kind = str(args.get("kind") or "all").strip().lower()
-                after = args.get("after", "")
-                if not isinstance(after, str) or kind not in (*PHONE_SOURCE_KINDS, "health", "all") or (after and kind == "all"):
-                    return json.dumps({"error": "Choose one source kind for its next_cursor and pass the cursor as after."})
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    out = {}
-                    for k in ("visits", "calendar", "reminders"):
-                        if kind in ("all", k):
-                            out[k] = read_phone_sources(store, k, after, limit=40)
-                    if kind == "motion":
-                        out["motion"] = read_phone_sources(store, "motion", after, limit=40)
-                    if kind == "health":
-                        if after and str(uuid.UUID(after)) != after:
-                            raise ValueError("Invalid health cursor")
-                        out["health"] = read_health(store, after, limit=10)
-                    return json.dumps(out, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "session_search":
-                from context_store import parse_time_bound
-                conv_path = self.data / "runtime/conversation.sqlite"
-                if not conv_path.exists():
-                    return json.dumps({"messages": []}, ensure_ascii=False)
-                q = str(args.get("query") or "").strip()
-                lim = max(1, min(int(args.get("limit") or 15), 30))
-                since_ts = parse_time_bound(args.get("since"), is_end=False)
-                until_ts = parse_time_bound(args.get("until"), is_end=True)
-                if q:
-                    try:
-                        result = MemorySearch(self.data).search(q, args.get("alternative_queries"), kind="chat", limit=lim)
-                        matches = [{**m, "content": m["text"]} for m in result["matches"]]
-                        if since_ts is not None:
-                            matches = [m for m in matches if float(m.get("created_at") or 0) >= since_ts]
-                        if until_ts is not None:
-                            matches = [m for m in matches if float(m.get("created_at") or 0) <= until_ts]
-                        return json.dumps({"messages": matches,
-                                           "method": result["method"], "has_more": result["has_more"]}, ensure_ascii=False)
-                    except (ValueError, OSError, sqlite3.Error) as error:
-                        return json.dumps({"error": str(error)}, ensure_ascii=False)
-                clauses = []
-                params: list = []
-                if since_ts is not None:
-                    clauses.append("created_at >= ?")
-                    params.append(since_ts)
-                if until_ts is not None:
-                    clauses.append("created_at <= ?")
-                    params.append(until_ts)
-                where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-                params.append(lim)
-                with closing(memory_review.readonly(conv_path)) as db:
-                    rows = db.execute(
-                        f"SELECT seq,role,substr(content, 1, 1200) AS content,created_at "
-                        f"FROM ({memory_review.eligible_chat_messages(db)}) "
-                        f"{where_sql} ORDER BY seq DESC LIMIT ?",
-                        params,
-                    ).fetchall()
-                msgs_out = []
-                for r in reversed(rows):
-                    d = dict(r)
-                    if d.get("created_at"):
-                        d["created_at_local"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(d["created_at"])))
-                    msgs_out.append(d)
-                return json.dumps({"messages": msgs_out}, ensure_ascii=False)
-
-            return json.dumps({"error": f"Unknown tool: {clean_name}"}, ensure_ascii=False)
+            try:
+                res = self._run_memory_tool_op(clean_name, args, session_id=session_id, mem_store=mem_store)
+                return json.dumps(res, ensure_ascii=False)
+            except Exception as exc:
+                return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
         return system_prompt, tool_specs, execute_tool
 
@@ -5532,6 +5513,22 @@ class SuperAgentGateway:
             body = json.loads(payload)
             if not isinstance(body, dict) or not isinstance(body.get("args"), dict):
                 raise ValueError("Invalid PIM request")
+            op = str(body.get("op") or "").strip()
+            args = body["args"]
+            memory_session_id = str(body.get("memory_session_id") or "").strip()
+            if memory_session_id:
+                if not memory_session_id.startswith(("momo-review-", "momo-transcript-")):
+                    raise PermissionError("Invalid memory session")
+                if self.dsh_ready and memory_session_id not in getattr(self, "_active_memory_sessions", set()):
+                    raise PermissionError("Memory session is not active")
+                allowed_ops = _MEMORY_READ_OPS if body.get("read_only") else (_MEMORY_READ_OPS | _MEMORY_WRITE_OPS)
+                if op not in allowed_ops:
+                    raise PermissionError(f"Operation '{op}' is not allowed in this memory session")
+                if hb := getattr(self, "_memory_review_heartbeats", {}).get(memory_session_id):
+                    hb()
+                res = await asyncio.to_thread(self._run_memory_tool_op, op, args, session_id=memory_session_id)
+                ok = bool(res.get("success", True)) and "error" not in res
+                return web.json_response({"ok": ok, **res})
             ticket_id = str(body.get("ticket_id") or "").strip()
             assignment_id = body.get("assignment_id")
             if self.dsh_ready:
@@ -5551,169 +5548,10 @@ class SuperAgentGateway:
                 )
                 if not running or running.get("id") != assignment_id:
                     raise PermissionError("Ticket assignment is no longer running")
-            op = str(body.get("op") or "").strip()
-            args = body["args"]
-            if op in ("search_memory", "read_memory_evidence", "search_recordings"):
-                if op == "search_recordings":
-                    result = await asyncio.to_thread(search_recording_evidence, self.data, args)
-                else:
-                    result = await asyncio.to_thread(execute_search_tool, self.data, op, args)
-                return web.json_response({"ok": True, **result})
-            if op in (
-                "list_memory_notebooks",
-                "read_memory_notebook",
-                "write_memory_notebook",
-                "remove_memory_notebook",
-                "move_memory_notebook",
-                "update_core_memory",
-            ):
-                from momo_memory import MoMoMemory, execute_memory_tool
-
-                mem = MoMoMemory(self.data)
-                if op == "list_memory_notebooks":
-                    cat = str(args.get("category") or "").strip() or None
-                    pfx = str(args.get("path") or "").strip() or None
-                    return web.json_response({"ok": True, "notes": mem.list_notebook(cat, path_prefix=pfx)})
-                if op == "read_memory_notebook":
-                    raw_path = str(args.get("path") or "").strip() or None
-                    cat = str(args.get("category") or ("" if raw_path else "briefing")).strip()
-                    lower_target = (raw_path or cat).lower()
-                    if lower_target in ("user", "memory", "user.md", "memory.md"):
-                        is_user = lower_target.startswith("user")
-                        fname = "USER.md" if is_user else "MEMORY.md"
-                        fpath = mem.memories_dir / fname
-                        txt = fpath.read_text(encoding="utf-8").strip() if fpath.is_file() else ""
-                        return web.json_response({"ok": True, "category": "user" if is_user else "memory", "path": fname, "content": txt, "characters": len(txt)})
-                    res = mem.read_notebook(cat or None, args.get("slug"), path=raw_path)
-                    return web.json_response({"ok": bool(res.get("success")), **res})
-                if op == "remove_memory_notebook":
-                    res = mem.remove_notebook(
-                        str(args.get("category") or "").strip() or None,
-                        args.get("slug"),
-                        path=str(args.get("path") or "").strip() or None,
-                    )
-                    return web.json_response({"ok": bool(res.get("success")), **res})
-                if op == "move_memory_notebook":
-                    res = mem.move_notebook(
-                        str(args.get("category") or "").strip() or None,
-                        args.get("slug"),
-                        path=str(args.get("from_path") or args.get("path") or "").strip() or None,
-                        to_path=str(args.get("to_path") or "").strip() or None,
-                        to_category=str(args.get("to_category") or "").strip() or None,
-                        to_slug=args.get("to_slug"),
-                        overwrite=bool(args.get("overwrite", False)),
-                    )
-                    if res.get("success") and str(res.get("path") or "").startswith("people/") and (self.data / "context").exists():
-                        with suppress(Exception):
-                            from context_store import ContextStore
-                            import memory_review as _mr
-                            vp_store = ContextStore(self.data / "context")
-                            try:
-                                linked = _mr.auto_link_voiceprint_memory_file(
-                                    vp_store, str(res["path"]), from_path=res.get("from_path")
-                                )
-                                if linked:
-                                    res["linked_voiceprints"] = linked
-                            finally:
-                                vp_store.close()
-                    return web.json_response({"ok": bool(res.get("success")), **res})
-                if op == "update_core_memory":
-                    with mem.store() as mem_store:
-                        raw_res = execute_memory_tool(
-                            mem_store,
-                            action=str(args.get("action") or "").strip() or None,
-                            target=str(args.get("target") or "memory").strip().lower(),
-                            content=args.get("content"),
-                            old_text=args.get("old_text"),
-                            new_text=args.get("new_text"),
-                        )
-                    parsed = json.loads(raw_res)
-                    return web.json_response({"ok": bool(parsed.get("success")), **parsed})
-                raw_write_path = str(args.get("path") or "").strip() or None
-                cat_write = str(args.get("category") or ("" if raw_write_path else "briefing")).strip()
-                res = mem.write_notebook(
-                    cat_write or None,
-                    str(args.get("content") or ""),
-                    slug=args.get("slug"),
-                    title=args.get("title"),
-                    mode=str(args.get("mode") or "replace"),
-                    path=raw_write_path,
-                )
-                if res.get("success") and str(res.get("path") or "").startswith("people/") and (self.data / "context").exists():
-                    with suppress(Exception):
-                        from context_store import ContextStore
-                        import memory_review as _mr
-                        vp_store = ContextStore(self.data / "context")
-                        try:
-                            linked = _mr.auto_link_voiceprint_memory_file(
-                                vp_store,
-                                str(res["path"]),
-                                title=args.get("title") or res.get("title"),
-                                content=str(args.get("content") or ""),
-                            )
-                            if linked:
-                                res["linked_voiceprints"] = linked
-                        finally:
-                            vp_store.close()
-                return web.json_response({"ok": bool(res.get("success")), **res})
-            if op in ("list_recordings", "read_recording", "relabel_recording_speakers", "exclude_recording_speaker"):
-                from context_store import ContextStore
-
-                cstore = ContextStore(self.data / "context")
-                try:
-                    if op == "exclude_recording_speaker":
-                        res = cstore.exclude_speaker(args.get("speaker"), source_id=args.get("source_id"),
-                                                     span_ids=args.get("span_ids"), recorded_from=args.get("recorded_from"))
-                        return web.json_response({"ok": True, **res})
-                    if op == "list_recordings":
-                        lim = max(1, min(int(args.get("limit") or 20), 50))
-                        after = str(args.get("after") or "").strip()
-                        if after and not args.get("since") and not args.get("until"):
-                            res = cstore.list_sources(after, lim)
-                            for item in res.get("items") or []:
-                                item.pop("windows", None)
-                                rec_at = item.get("recorded_at")
-                                if rec_at:
-                                    item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                        else:
-                            res = cstore.list_sources_in_window(
-                                since=args.get("since"),
-                                until=args.get("until"),
-                                limit=lim,
-                            )
-                        return web.json_response({"ok": True, **res})
-                    if op == "read_recording":
-                        res = cstore.read_source(
-                            str(args.get("source_id") or ""),
-                            str(args.get("source_revision") or "") or None,
-                            int(args.get("offset") or 0),
-                            max(1, min(int(args.get("limit") or 12000), 24000)),
-                            location_offset=args.get("location_offset", 0),
-                        )
-                        for sp in res.get("spans") or []:
-                            rec_at = sp.get("recorded_at")
-                            if rec_at:
-                                sp["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                            spk_label, spk_is_owner, _ = classify_transcript_span(sp)
-                            if spk_label and "speaker" not in sp:
-                                sp["speaker"] = spk_label
-                            sp["speaker_role"] = "owner" if spk_is_owner is True else ("other" if spk_is_owner is False else "unattributed")
-                        return web.json_response({"ok": True, **res})
-                    res = cstore.relabel_speakers(
-                        str(args.get("source_id") or ""),
-                        str(args.get("target_speaker") or ""),
-                        is_owner=args.get("is_owner", False),
-                        from_speaker=args.get("from_speaker"),
-                        span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
-                        scope=str(args.get("scope") or "selection"),
-                        reason=str(args.get("reason") or ""),
-                        importance=args.get("importance", "incidental"),
-                        benefit=args.get("benefit", ""),
-                        supporting_source_ids=args.get("supporting_source_ids"),
-                    )
-                finally:
-                    cstore.close()
-                return web.json_response({"ok": bool(res.get("success")), **res})
+            if op in (_MEMORY_READ_OPS | _MEMORY_WRITE_OPS):
+                res = await asyncio.to_thread(self._run_memory_tool_op, op, args)
+                ok = bool(res.get("success", True)) and "error" not in res
+                return web.json_response({"ok": ok, **res})
             result = await self.pim.call(op, args)
             return web.json_response(result)
         except PermissionError as error:

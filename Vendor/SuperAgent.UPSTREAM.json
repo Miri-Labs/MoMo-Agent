@@ -77,6 +77,11 @@
       "file": "tests/environment.spec.ts",
       "reason": "Pin LC_ALL='C' in the two isolated git subprocess env fixtures that assert English git stderr strings so pnpm check passes deterministically on non-English macOS locales.",
       "validation": "pnpm --dir Vendor/SuperAgent check (62/62 test files pass on zh_CN macOS)."
+    },
+    {
+      "file": "src/app/sessions.ts, src/app/tools/momo-pim.ts, src/app/api.ts, src/app/http.ts, src/app/runtime.ts, lib/",
+      "reason": "Run MoMo Dream memory consolidation directly inside SuperAgent (dsh) via POST /orchestrator/api/memory-review in an isolated memory session (zero pollution to masterId) with native recursive read-only subagents and unified time-windowed source/connector/people/memory tools, blocking host bash and external PIM mutations.",
+      "validation": "pnpm --dir Vendor/SuperAgent check (62/62 test files, 1224 tests, tsc + tsdown) and Tests/AgentRuntime/test_memory_review.py."
     }
   ]
 }

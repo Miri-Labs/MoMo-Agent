@@ -541,40 +541,42 @@ def main() -> int:
           and "private struct PhoneTabConnectingOverlay: View" in phone_root,
           "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts")
 
-    # 24. Autonomous time-windowed Dream Agent (4-phase loop, People Roster radar, Vault Hygiene audit, newest-first time-windowed retrieval, voiceprint auto-linking)
+    # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
     context_store_py = read("Apps/MacApp/Context/context_store.py")
     connectors_py = read("Apps/MacApp/Context/connectors.py")
     memory_review_py = read("Apps/MacApp/Context/memory_review.py")
     daily_review_py = read("Apps/MacApp/Context/daily_review.py")
+    transcript_ingestion_py = read("Apps/MacApp/Context/transcript_ingestion.py")
     gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    sa_sessions_ts = read("Vendor/SuperAgent/src/app/sessions.ts")
+    sa_http_ts = read("Vendor/SuperAgent/src/app/http.ts")
+    sa_pim_ts = read("Vendor/SuperAgent/src/app/tools/momo-pim.ts")
     check("def list_sources_in_window(" in context_store_py and "def parse_time_bound(" in context_store_py,
           "context_store.py: must provide newest-first time-windowed list_sources_in_window with parse_time_bound")
     check("def list_connector_activity_in_window(" in connectors_py,
           "connectors.py: must provide time-windowed/sender-filtered list_connector_activity_in_window")
-    check("def build_people_roster(" in memory_review_py
-          and "def audit_vault_hygiene(" in memory_review_py
+    check("def people_context(" in memory_review_py
           and "def auto_link_voiceprint_memory_file(" in memory_review_py
-          and "Phase 1 · Orient" in memory_review_py
-          and "Phase 4 · Prune, Index & Briefing" in memory_review_py,
-          "memory_review.py: must implement People Roster radar, Vault Hygiene audit, voiceprint auto-link, and 4-phase Dream playbook")
+          and "subagent" in memory_review_py,
+          "memory_review.py: must provide minimal factual people_context, voiceprint auto-link, and recursive subagent guidance")
     check('"window_start": window_start' in daily_review_py
-          and '"people_roster": {' in daily_review_py
-          and '"vault_hygiene": synth_hygiene' in daily_review_py
           and 'if not evidence["has_more_batches"]:' in daily_review_py
-          and "def _build_autonomous_source_digest(" in daily_review_py
-          and 'batch.get("mode") == "autonomous_source_digest"' in daily_review_py,
-          "daily_review.py: must persist review window, condense large recordings into autonomous_source_digest with read_offset pointers, and attach final_synthesis_context on both single-batch and multi-batch final Dreams")
-    transcript_ingestion_py = read("Apps/MacApp/Context/transcript_ingestion.py")
+          and "def _build_recording_window_pointer(" in daily_review_py,
+          "daily_review.py: must persist review window, condense large recordings into lightweight recording_window_pointer, and attach final_synthesis_context on single-batch Dreams")
     check('speaker_role != "unattributed"' in transcript_ingestion_py,
           "transcript_ingestion.py: anonymous speaker cluster renumbering must not invalidate already-reviewed span hashes")
-    check('"list_connector_activity"' in gateway_py
-          and '"list_people_roster"' in gateway_py
-          and "store.list_sources_in_window(" in gateway_py
-          and "cstore.list_sources_in_window(" in gateway_py
-          and "auto_link_voiceprint_memory_file(" in gateway_py
-          and "People Roster & Coverage Radar" in gateway_py
-          and "Vault Hygiene Audit" in gateway_py,
-          "superagent_gateway.py: must expose time-windowed Dream/chat retrieval tools, inject People/Hygiene radars, and auto-link voice_profiles on people/*.md writes")
+    check("def _call_dsh_memory_review(" in gateway_py
+          and "def _run_memory_tool_op(" in gateway_py
+          and "_MEMORY_READ_OPS" in gateway_py
+          and "memory_session_id" in gateway_py
+          and "auto_link_voiceprint_memory_file(" in gateway_py,
+          "superagent_gateway.py: must route live Dream into DSH memory sessions, unify memory tool dispatch, enforce read-only subagent boundary, and auto-link voiceprints")
+    check("export const isMemorySession" in sa_sessions_ts
+          and "async runMemoryReview(" in sa_sessions_ts
+          and "momoMemorySessionTools(parent, true)" in sa_sessions_ts
+          and "'POST memory-review':" in sa_http_ts
+          and "export function momoMemorySessionTools(" in sa_pim_ts,
+          "Vendor/SuperAgent: must expose isolated DSH memory-review session with read-only recursive subagents and no host shell/PIM side effects")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

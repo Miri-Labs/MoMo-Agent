@@ -13,7 +13,7 @@ from personal_context import INSTRUCTION as PERSONAL_CONTEXT
 CHAT_IDLE_SECONDS = 10 * 60
 DREAM_INTERVAL = 24 * 60 * 60
 AUTOMATIC_INTERVAL = DREAM_INTERVAL
-CURATION_POLICY_VERSION = "v11-autonomous-time-window-dream"
+CURATION_POLICY_VERSION = "v12-forked-recursive-dream"
 MAX_BYTES = 32_000
 MAX_PARTS = 48
 RECEIPT = '''最后只返回 JSON：{"memory_review":{"outcome":"updated 或 no_change","reason":"本批保存、合并、清理、目录分层重整或纠正了什么（含记忆、Markdown 活页笔记重组/移动/删除或说话人修正），或为何无需改动"}}。
@@ -270,8 +270,6 @@ def _iter_vault_markdown_files(mem_dir: Path) -> list[Path]:
 
 
 _GENERIC_SPEAKER_RE = _re.compile(r"^(?:说话人|speaker|用户)\s*\d+$", _re.IGNORECASE)
-_ISO_DATE_RE = _re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
-_MD_BACKTICK_REF_RE = _re.compile(r"`((?:[\w\u4e00-\u9fff.-]+/)+[\w\u4e00-\u9fff.-]+\.md)`")
 _CJK_RE = _re.compile(r"^[\u4e00-\u9fff]+$")
 
 
@@ -281,333 +279,117 @@ def _norm_person_key(name: str) -> str:
 
 def _is_generic_person_label(name: str) -> bool:
     clean = str(name or "").strip()
-    if not clean or clean in {"我", "本人", "owner", "me", "user"}:
-        return True
-    if clean.startswith("我（") or clean.startswith("我("):
-        return True
-    return bool(_GENERIC_SPEAKER_RE.match(clean))
+    return (
+        not clean
+        or clean in {"我", "本人", "owner", "me", "user"}
+        or clean.startswith(("我（", "我("))
+        or bool(_GENERIC_SPEAKER_RE.match(clean))
+    )
 
 
-def _match_people_note(
-    name: str,
-    aliases: list[str],
-    memory_file: str | None,
-    notes_by_path: dict[str, dict],
-) -> dict | None:
-    if memory_file and memory_file in notes_by_path:
-        return notes_by_path[memory_file]
-    candidates = [_norm_person_key(x) for x in [name, *(aliases or [])] if str(x or "").strip()]
-    if not candidates:
-        return None
-    for note in notes_by_path.values():
-        keys = note["_keys"]
-        if any(c in keys for c in candidates):
-            return note
-    # Conservative 3-char Chinese full-name -> unique 2-char given-name stem match (e.g. 郑明樟 -> people/明樟.md).
-    for raw in [name, *(aliases or [])]:
-        clean = str(raw or "").strip()
-        if len(clean) == 3 and _CJK_RE.match(clean):
-            given = _norm_person_key(clean[1:])
-            hits = [n for n in notes_by_path.values() if given in n["_keys"]]
-            if len(hits) == 1:
-                return hits[0]
-    return None
-
-
-def build_people_roster(store, data, *, days: int = 14, now: float | None = None) -> dict:
-    """Build a deterministic People Radar combining confirmed voiceprints, recent recording
-    speakers, recent Feishu/Email collaborators, and existing `memories/people/**/*.md` dossiers."""
+def people_context(store, data, *, days: int = 14, now: float | None = None) -> dict:
+    """Pure factual people snapshot: confirmed voiceprints, existing `people/*.md` mtimes, and recent active speakers/senders."""
     from momo_memory import memory_home
     from transcript_speakers import classify_transcript_span
 
     now_ts = time.time() if now is None else float(now)
-    lookback_days = max(1, min(int(days or 14), 60))
-    cutoff_ts = now_ts - lookback_days * 86400.0
+    lookback = max(1, min(int(days or 14), 60))
+    cutoff = now_ts - lookback * 86400.0
     mem_dir = memory_home(Path(data)) / "memories"
-    people_dir = mem_dir / "people"
 
-    existing_notes: list[dict] = []
-    notes_by_path: dict[str, dict] = {}
-    if people_dir.is_dir():
-        for md_file in sorted(people_dir.rglob("*.md")):
-            if not md_file.is_file():
+    notes = []
+    if (mem_dir / "people").is_dir():
+        for p in sorted((mem_dir / "people").rglob("*.md")):
+            if not p.is_file():
                 continue
             try:
-                rel = md_file.relative_to(mem_dir).as_posix()
-                text = md_file.read_text(encoding="utf-8", errors="ignore")
-                st = md_file.stat()
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                mtime = p.stat().st_mtime
             except OSError:
                 continue
-            first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-            title = first_line.lstrip("#").strip() if first_line.startswith("#") else md_file.stem
-            age_days = max(0, int((now_ts - st.st_mtime) // 86400))
-            stem_key = _norm_person_key(md_file.stem)
-            keys = {stem_key}
-            # Extract short name tokens from the H1 heading before punctuation (e.g. "明樟 · 职业经历" -> "明樟")
-            head_primary = _re.split(r"[·•\-—–:：|（(]", title, maxsplit=1)[0].strip()
-            if head_primary:
-                keys.add(_norm_person_key(head_primary))
-            note_info = {
-                "path": rel,
-                "stem": md_file.stem,
-                "title": title[:80],
-                "characters": len(text),
-                "updated_day": time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)),
-                "age_days": age_days,
-                "_keys": keys,
-            }
-            existing_notes.append(note_info)
-            notes_by_path[rel] = note_info
+            head = next((ln.lstrip("#").strip() for ln in text.splitlines() if ln.strip()), p.stem)
+            notes.append({
+                "path": p.relative_to(mem_dir).as_posix(),
+                "title": head[:80],
+                "chars": len(text),
+                "updated_day": time.strftime("%Y-%m-%d", time.localtime(mtime)),
+            })
 
-    voice_profiles: list[dict] = []
-    has_vp = store.db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'"
-    ).fetchone()
-    if has_vp:
+    voice_profiles = []
+    if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'").fetchone():
         for row in store.db.execute(
-            "SELECT id, name, is_owner, aliases, memory_file, notes, created_at FROM voice_profiles ORDER BY is_owner DESC, created_at ASC"
+            "SELECT name, aliases, memory_file, notes FROM voice_profiles WHERE is_owner=0 ORDER BY created_at ASC"
         ).fetchall():
             try:
-                aliases = json.loads(row["aliases"] or "[]")
-                if not isinstance(aliases, list):
-                    aliases = []
+                aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
             except Exception:
                 aliases = []
             voice_profiles.append({
-                "id": row["id"],
                 "name": str(row["name"] or "").strip(),
-                "is_owner": bool(row["is_owner"]),
-                "aliases": [str(a).strip() for a in aliases if str(a).strip()],
+                "aliases": aliases,
                 "memory_file": row["memory_file"],
-                "notes": str(row["notes"] or "").strip()[:120],
+                **({"notes": str(row["notes"]).strip()[:100]} if str(row["notes"] or "").strip() else {}),
             })
 
-    # Aggregate recent recording speaker activity.
-    rec_stats: dict[str, dict] = {}
+    speakers: dict[str, dict] = {}
     for row in store.db.execute(
-        "SELECT id, payload FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 200",
-        (cutoff_ts - 86400.0,),
+        "SELECT id, payload FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 120",
+        (cutoff - 86400.0,),
     ).fetchall():
         try:
-            payload = json.loads(row["payload"] or "{}")
+            spans = store._apply_speaker_overrides(row["id"], (json.loads(row["payload"] or "{}")).get("spans") or [])
         except Exception:
             continue
-        spans = store._apply_speaker_overrides(row["id"], payload.get("spans") or [])
         for sp in spans:
             ra = sp.get("recorded_at")
-            if isinstance(ra, (int, float)) and float(ra) < cutoff_ts:
+            if isinstance(ra, (int, float)) and float(ra) < cutoff:
                 continue
             label, is_owner, _ = classify_transcript_span(sp)
             if is_owner is True or not label or _is_generic_person_label(label):
                 continue
-            day = time.strftime("%Y-%m-%d", time.localtime(float(ra))) if isinstance(ra, (int, float)) else ""
-            st = rec_stats.setdefault(label, {"spans": 0, "days": set(), "latest_day": "", "source_ids": []})
+            st = speakers.setdefault(label, {"name": label, "spans": 0, "_days": set()})
             st["spans"] += 1
-            if day:
-                st["days"].add(day)
-                if day > st["latest_day"]:
-                    st["latest_day"] = day
-            if row["id"] not in st["source_ids"] and len(st["source_ids"]) < 3:
-                st["source_ids"].append(row["id"])
+            if isinstance(ra, (int, float)):
+                st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(float(ra))))
+    recent_speakers = sorted(
+        [{"name": s["name"], "spans": s["spans"], "days": len(s["_days"])} for s in speakers.values()],
+        key=lambda x: (-x["spans"], x["name"]),
+    )[:20]
 
-    # Aggregate recent Feishu/Email collaborator activity.
-    conn_stats: dict[str, dict] = {}
-    has_conn = store.db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='connector_items'"
-    ).fetchone()
-    if has_conn:
+    senders: dict[str, dict] = {}
+    if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connector_items'").fetchone():
         for row in store.db.execute(
-            "SELECT connector, item_type, sender, channel, occurred_at, metadata FROM connector_items "
-            "WHERE occurred_at>=? AND occurred_at<=? ORDER BY occurred_at DESC LIMIT 4000",
-            (cutoff_ts, now_ts + 300.0),
+            "SELECT connector, item_type, sender, occurred_at, metadata FROM connector_items "
+            "WHERE occurred_at>=? AND occurred_at<=? ORDER BY occurred_at DESC LIMIT 3000",
+            (cutoff, now_ts + 300.0),
         ).fetchall():
             try:
                 meta = json.loads(row["metadata"] or "{}")
             except Exception:
                 meta = {}
-            if meta.get("is_self"):
-                continue
-            if str(meta.get("policy_action") or "").lower() in ("drop", "archive_only"):
+            if meta.get("is_self") or str(meta.get("policy_action") or "").lower() in ("drop", "archive_only"):
                 continue
             if row["connector"] == "feishu" and row["item_type"] == "feishu_message":
                 sid = str(meta.get("sender_id") or row["sender"] or "").strip().lower()
-                mtype = str(meta.get("msg_type") or "").strip().lower()
-                stype = str(meta.get("sender_type") or "").strip().lower()
-                if sid.startswith("cli_") or mtype in ("interactive", "system") or (stype and stype != "user"):
+                if sid.startswith("cli_") or str(meta.get("msg_type") or "").lower() in ("interactive", "system"):
                     continue
-            sender_name = str(row["sender"] or "").strip()
-            if not sender_name or _is_generic_person_label(sender_name):
+            name = str(row["sender"] or "").strip()
+            if not name or _is_generic_person_label(name):
                 continue
-            day = time.strftime("%Y-%m-%d", time.localtime(float(row["occurred_at"])))
-            st = conn_stats.setdefault(
-                sender_name,
-                {"messages": 0, "days": set(), "latest_day": "", "connectors": set(), "channels": []},
-            )
+            st = senders.setdefault(name, {"name": name, "messages": 0, "_days": set()})
             st["messages"] += 1
-            st["days"].add(day)
-            if day > st["latest_day"]:
-                st["latest_day"] = day
-            st["connectors"].add(row["connector"])
-            ch = str(row["channel"] or "").strip()
-            if ch and ch not in st["channels"] and len(st["channels"]) < 4:
-                st["channels"].append(ch)
+            st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(float(row["occurred_at"]))))
+    recent_senders = sorted(
+        [{"name": s["name"], "messages": s["messages"], "days": len(s["_days"])} for s in senders.values()],
+        key=lambda x: (-x["messages"], x["name"]),
+    )[:25]
 
-    missing_profiles: list[dict] = []
-    unlinked_voiceprints: list[dict] = []
-    note_activity: dict[str, dict] = {}
-    seen_missing_keys: set[str] = set()
-
-    def _record_note_activity(note: dict, *, rec_spans: int = 0, conn_msgs: int = 0, latest_day: str = "", alias: str = ""):
-        acc = note_activity.setdefault(
-            note["path"],
-            {"recording_spans": 0, "connector_messages": 0, "latest_activity_day": "", "observed_names": []},
-        )
-        acc["recording_spans"] += rec_spans
-        acc["connector_messages"] += conn_msgs
-        if latest_day and latest_day > acc["latest_activity_day"]:
-            acc["latest_activity_day"] = latest_day
-        if alias and alias not in acc["observed_names"]:
-            acc["observed_names"].append(alias)
-
-    # 1. Confirmed non-owner voiceprints ALWAYS deserve a people dossier (or explicit link).
-    merged_conn_names: set[str] = set()
-    for vp in voice_profiles:
-        if vp["is_owner"] or not vp["name"]:
-            continue
-        rstat = rec_stats.get(vp["name"]) or {}
-        vp_conn_msgs = 0
-        vp_conn_days: set[str] = set()
-        vp_conn_latest = ""
-        vp_conn_channels: list[str] = []
-        vp_aliases = list(vp["aliases"])
-        for cname, cstat in conn_stats.items():
-            exact = _norm_person_key(cname) == _norm_person_key(vp["name"]) or any(
-                _norm_person_key(cname) == _norm_person_key(a) for a in vp_aliases
-            )
-            full_matches_given = (
-                len(cname) == 3
-                and len(vp["name"]) == 2
-                and _CJK_RE.match(cname)
-                and _CJK_RE.match(vp["name"])
-                and cname[1:] == vp["name"]
-            )
-            if exact or full_matches_given:
-                merged_conn_names.add(cname)
-                vp_conn_msgs += cstat["messages"]
-                vp_conn_days.update(cstat["days"])
-                if cstat["latest_day"] > vp_conn_latest:
-                    vp_conn_latest = cstat["latest_day"]
-                for ch in cstat["channels"]:
-                    if ch not in vp_conn_channels and len(vp_conn_channels) < 4:
-                        vp_conn_channels.append(ch)
-                if full_matches_given and cname not in vp_aliases:
-                    vp_aliases.append(cname)
-        matched = _match_people_note(vp["name"], vp_aliases, vp["memory_file"], notes_by_path)
-        latest_day = max(rstat.get("latest_day", ""), vp_conn_latest)
-        if matched is not None:
-            if vp["memory_file"] != matched["path"]:
-                unlinked_voiceprints.append({"name": vp["name"], "matched_path": matched["path"]})
-            _record_note_activity(
-                matched,
-                rec_spans=rstat.get("spans", 0),
-                conn_msgs=vp_conn_msgs,
-                latest_day=latest_day,
-                alias=vp["name"],
-            )
-        else:
-            k = _norm_person_key(vp["name"])
-            seen_missing_keys.add(k)
-            missing_profiles.append({
-                "name": vp["name"],
-                "priority": "voiceprint_confirmed",
-                "aliases": vp_aliases,
-                "recording_spans": rstat.get("spans", 0),
-                "recording_days": len(rstat.get("days", ())),
-                "connector_messages": vp_conn_msgs,
-                "connector_days": len(vp_conn_days),
-                "latest_day": latest_day,
-                "channels": vp_conn_channels,
-                "sample_source_ids": rstat.get("source_ids", []),
-            })
-
-    # 2. Other labeled recording speakers and multi-day connector collaborators.
-    all_other_names = set(rec_stats.keys()) | set(conn_stats.keys())
-    vp_names = {_norm_person_key(vp["name"]) for vp in voice_profiles if vp["name"]}
-    for name in sorted(all_other_names):
-        if name in merged_conn_names:
-            continue
-        k = _norm_person_key(name)
-        if k in vp_names:
-            continue
-        rstat = rec_stats.get(name) or {}
-        cstat = conn_stats.get(name) or {}
-        matched = _match_people_note(name, [], None, notes_by_path)
-        latest_day = max(rstat.get("latest_day", ""), cstat.get("latest_day", ""))
-        if matched is not None:
-            _record_note_activity(
-                matched,
-                rec_spans=rstat.get("spans", 0),
-                conn_msgs=cstat.get("messages", 0),
-                latest_day=latest_day,
-                alias=name,
-            )
-            continue
-        rec_days = len(rstat.get("days", ()))
-        conn_days = len(cstat.get("days", ()))
-        rec_spans = rstat.get("spans", 0)
-        conn_msgs = cstat.get("messages", 0)
-        # Filter out one-off passersby; surface recurring real collaborators/family (>=2 days & substantive volume).
-        if (rec_days >= 2 and rec_spans >= 15) or (conn_days >= 2 and conn_msgs >= 15):
-            if k not in seen_missing_keys:
-                seen_missing_keys.add(k)
-                missing_profiles.append({
-                    "name": name,
-                    "priority": "recurring_collaborator",
-                    "aliases": [],
-                    "recording_spans": rec_spans,
-                    "recording_days": rec_days,
-                    "connector_messages": conn_msgs,
-                    "connector_days": conn_days,
-                    "latest_day": latest_day,
-                    "channels": cstat.get("channels", []),
-                    "sample_source_ids": rstat.get("source_ids", []),
-                })
-
-    missing_profiles.sort(
-        key=lambda item: (
-            0 if item["priority"] == "voiceprint_confirmed" else 1,
-            -(item["recording_spans"] + item["connector_messages"]),
-            item["name"],
-        )
-    )
-
-    stale_active_profiles: list[dict] = []
-    public_notes: list[dict] = []
-    for note in existing_notes:
-        act = note_activity.get(note["path"])
-        clean_note = {k: v for k, v in note.items() if not k.startswith("_")}
-        if act:
-            clean_note["recent_activity"] = act
-            if note["age_days"] >= 10 and (act["recording_spans"] > 0 or act["connector_messages"] > 0):
-                stale_active_profiles.append({
-                    "path": note["path"],
-                    "title": note["title"],
-                    "updated_day": note["updated_day"],
-                    "age_days": note["age_days"],
-                    **act,
-                })
-        public_notes.append(clean_note)
-
-    stale_active_profiles.sort(
-        key=lambda item: (-(item["recording_spans"] + item["connector_messages"]), -item["age_days"])
-    )
     return {
-        "window_days": lookback_days,
-        "confirmed_voice_profiles": [vp for vp in voice_profiles if not vp["is_owner"]],
-        "existing_people_notes": public_notes,
-        "missing_profiles": missing_profiles[:15],
-        "stale_active_profiles": stale_active_profiles[:12],
-        "unlinked_voiceprints": unlinked_voiceprints,
+        "window_days": lookback,
+        "voice_profiles": voice_profiles,
+        "people_notes": notes,
+        "recent_speakers": recent_speakers,
+        "recent_senders": recent_senders,
     }
 
 
@@ -623,133 +405,36 @@ def auto_link_voiceprint_memory_file(
     rel = str(notebook_path or "").strip()
     if not rel.startswith("people/") or not rel.endswith(".md"):
         return []
-    has_vp = store.db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'"
-    ).fetchone()
-    if not has_vp:
+    if not store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'").fetchone():
         return []
-    stem = Path(rel).stem
-    keys = {_norm_person_key(stem)}
+    keys = {_norm_person_key(Path(rel).stem)}
     heading = str(title or "").strip()
     if not heading and content:
-        for line in str(content).splitlines():
-            s = line.strip()
-            if s.startswith("#"):
-                heading = s.lstrip("#").strip()
-                break
+        heading = next((ln.lstrip("#").strip() for ln in str(content).splitlines() if ln.strip().startswith("#")), "")
     if heading:
         head_primary = _re.split(r"[·•\-—–:：|（(]", heading, maxsplit=1)[0].strip()
         if head_primary:
             keys.add(_norm_person_key(head_primary))
         for inner in _re.findall(r"[（(]([^）)]{1,48})[）)]", heading):
             for part in _re.split(r"[/、,，|·\s]+", inner):
-                tok = _norm_person_key(part)
-                if len(tok) >= 2:
+                if len(tok := _norm_person_key(part)) >= 2:
                     keys.add(tok)
     old_rel = str(from_path or "").strip() or None
     linked: list[str] = []
     with store.write():
-        rows = store.db.execute(
-            "SELECT id, name, aliases, memory_file FROM voice_profiles WHERE is_owner=0"
-        ).fetchall()
-        for row in rows:
+        for row in store.db.execute("SELECT id, name, aliases, memory_file FROM voice_profiles WHERE is_owner=0").fetchall():
             name = str(row["name"] or "").strip()
             try:
                 aliases = json.loads(row["aliases"] or "[]")
             except Exception:
                 aliases = []
             vp_keys = {_norm_person_key(x) for x in [name, *aliases] if str(x or "").strip()}
-            matched = bool(vp_keys & keys)
-            if not matched and len(name) == 3 and _CJK_RE.match(name) and _norm_person_key(name[1:]) in keys:
-                matched = True
-            current_link = str(row["memory_file"] or "").strip()
-            should_update = (
-                (old_rel and current_link == old_rel)
-                or (matched and (not current_link or current_link == old_rel))
-            )
-            if should_update and current_link != rel:
-                store.db.execute(
-                    "UPDATE voice_profiles SET memory_file=?, updated_at=? WHERE id=?",
-                    (rel, time.time(), row["id"]),
-                )
+            matched = bool(vp_keys & keys) or (len(name) == 3 and _CJK_RE.match(name) and _norm_person_key(name[1:]) in keys)
+            cur = str(row["memory_file"] or "").strip()
+            if ((old_rel and cur == old_rel) or (matched and (not cur or cur == old_rel))) and cur != rel:
+                store.db.execute("UPDATE voice_profiles SET memory_file=?, updated_at=? WHERE id=?", (rel, time.time(), row["id"]))
                 linked.append(name)
     return linked
-
-
-def audit_vault_hygiene(home, *, now: float | None = None, stale_days: int = 14) -> dict:
-    """Detect stale `MEMORY.md` entries (even below the 80% char watermark) and broken internal links."""
-    import datetime as _dt
-    from momo_memory import DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT, ENTRY_DELIMITER
-
-    now_ts = time.time() if now is None else float(now)
-    today = _dt.date.fromtimestamp(now_ts)
-    mem_dir = Path(home) / "memories"
-    all_files = _iter_vault_markdown_files(mem_dir)
-    existing_rels = {p.relative_to(mem_dir).as_posix() for p in all_files}
-    by_basename: dict[str, list[str]] = {}
-    for rel in existing_rels:
-        by_basename.setdefault(Path(rel).name, []).append(rel)
-
-    memory_path = mem_dir / "MEMORY.md"
-    user_path = mem_dir / "USER.md"
-    mem_raw = memory_path.read_text(encoding="utf-8", errors="ignore") if memory_path.is_file() else ""
-    user_raw = user_path.read_text(encoding="utf-8", errors="ignore") if user_path.is_file() else ""
-    entries = [e.strip() for e in mem_raw.split(ENTRY_DELIMITER) if e.strip()]
-
-    stale_entries: list[dict] = []
-    for entry in entries:
-        dates = _ISO_DATE_RE.findall(entry)
-        latest_date = None
-        for d_str in dates:
-            try:
-                parsed = _dt.date.fromisoformat(d_str)
-            except ValueError:
-                continue
-            if latest_date is None or parsed > latest_date:
-                latest_date = parsed
-        if latest_date is not None:
-            age = (today - latest_date).days
-            if age >= stale_days:
-                head = entry.splitlines()[0].strip()[:64]
-                stale_entries.append({
-                    "title": head,
-                    "latest_date": latest_date.isoformat(),
-                    "age_days": age,
-                    "chars": len(entry),
-                })
-    stale_entries.sort(key=lambda item: (-item["age_days"], -item["chars"]))
-
-    broken_links: list[dict] = []
-    seen_broken: set[tuple[str, str]] = set()
-    for rel in ("MEMORY.md", "USER.md", "projects/overview.md"):
-        p = mem_dir / rel
-        if not p.is_file():
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        for ref in _MD_BACKTICK_REF_RE.findall(text):
-            if ref in existing_rels or (rel, ref) in seen_broken:
-                continue
-            seen_broken.add((rel, ref))
-            suggestions = sorted(by_basename.get(Path(ref).name, []))
-            broken_links.append({
-                "in_file": rel,
-                "broken_path": ref,
-                **({"suggested_target": suggestions[0]} if len(suggestions) == 1 else {}),
-            })
-
-    mem_pct = int(round(100.0 * len(mem_raw) / DEFAULT_MEMORY_CHAR_LIMIT)) if DEFAULT_MEMORY_CHAR_LIMIT else 0
-    user_pct = int(round(100.0 * len(user_raw) / DEFAULT_USER_CHAR_LIMIT)) if DEFAULT_USER_CHAR_LIMIT else 0
-    return {
-        "memory_chars": len(mem_raw),
-        "memory_usage_pct": mem_pct,
-        "memory_entry_count": len(entries),
-        "user_chars": len(user_raw),
-        "user_usage_pct": user_pct,
-        "stale_days_threshold": stale_days,
-        "stale_memory_entries": stale_entries[:15],
-        "broken_links": broken_links[:15],
-        "needs_pruning": bool(stale_entries or broken_links or mem_pct >= 75 or user_pct >= 80),
-    }
 
 
 def signature(home, chat_cursor, source_revision):
@@ -791,44 +476,13 @@ def next_review(store, data, now):
 
 
 DREAM_INSTRUCTION = """
-执行 MoMo 自主闲时记忆整理 Agent（Autonomous Time-Windowed Dream Agent），按四阶段闭环（Phase 1 Orient → Phase 2 Gather Signal → Phase 3 Consolidate → Phase 4 Prune & Index）自主取证、深度沉淀、严格保鲜。聚焦真实高信噪比证据、认知纠偏与未来复用价值，把人物关系、工作主线与立体个人生活上下文（Life Context）同等打磨扎实，绝不做无脑流水账，也不必为凑工作量全库重写：
-
-### Phase 1 · Orient（定窗、盘点与扫描缺口）
-- 先锚定系统注入的 `Primary Consolidation Window`（及 `final_synthesis_context.review_window`），明确本次主整理时间窗。
-- 审视系统注入的 `Current Markdown Notebook`、`People Roster & Coverage Radar`（缺失档案的已建声纹/高频协作人、久未更新的活跃人物页）与 `Vault Hygiene Audit`（超 14 天陈旧 `MEMORY.md` 条目与断链）；需要更细名单或目录时主动调用 `list_people_roster(days=14)` 与 `notebook(action='list')`。
-
-### Phase 2 · Gather Signal（按时间窗自主跨源取证）
-- 像自主研究代理一样按时间窗与缺口主动拉取原始证据，不被动等待单页喂料：
-  - **录音**：用 `list_recordings(since, until)`（默认最新优先，附每位说话人分段数）与 `read_recording` 检视该时间窗内真实对话；结合 `acoustic_tags` / `acoustic_timeline_summary`，若 `bgm_dominant=true` 或 `media_likely=true`，主动剥离手机/电脑外放的音乐、短视频旁白、赛事直播或同事个人闲聊，跳过纯媒体噪音。
-  - **飞书与邮件**：用 `list_connector_activity(since, until, sender)` 按时间窗或具体人物拉取近期飞书私聊/群聊/文档与邮件脉络；需要原文核查时配合 `search_memory` 与 `read_memory_evidence(id, revision)`（按 `next_offset` 续读）。
-  - **聊天与手机资料**：用 `session_search(since, until)` 回查窗口内对话与用户显式更正；用 `phone_context(kind='all')` 与 `phone_context(kind='health')` 核对到访地点（`visits`）、出行（`motion`）、日程（`calendar`）、待办（`reminders`）与睡眠/HRV/心率/运动恢复节律。牢记视野谦逊：旧笔记与助手复述不构成独立事实确认；日程只代表计划，待办消失或未勾不单独证明已完成或未完成。
-
-### Phase 3 · Consolidate（人物、生活、日志、项目与经验的一等公民沉淀）
-1. **【人物档案一等公民与关系动态（`people/<姓名>.md`）】**
-   - **必建与必更新**：对 `People Roster & Coverage Radar` 中标注 `[已建声纹·必建档]` 的全部已确认非本人声纹，以及近 14 天跨多日真实互动的高频协作人/家人，**必须先用 `list_recordings` / `search_recordings` / `list_connector_activity(sender=...)` 核实其真实互动，再新建或用 `mode='replace'` 重写 `people/<姓名>.md`**。
-   - **别名统一与自动挂接**：同一人存在拼音/英文/中文全名与简称（如 `haoyu` / `郑皓予` / `浩宇`、`周子然` / `子然`）或已有旧页时，合并维护在同一主活页并在 `# 一级标题` 注明别名（系统在写入/移动 `people/*.md` 时会自动关联 `voice_profiles.memory_file`）。对 `stale_active_profiles` 中超 10 天未更新但近期仍有大量录音或飞书互动的人物页，及时重写刷新最新共同项目、承诺与协作动态。
-   - **人物深度与边界**：沉淀①与用户的关系/角色；②当前共同推进事项与明确约定；③协作风格、沟通偏好与近期动态演变（用具体日期 `YYYY-MM-DD` 锚定，新共识直接覆盖过时判断）。偶遇路人、店员与背景音仍不建档；对确有长期价值的未确认说话人用 `relabel_speakers` 提交精确片段建议（仅收到 `applied` 回执后按已确认身份记述）。
-2. **【立体生活画像、家庭宠物与空间脉络（`USER.md` + `MEMORY.md` + 自由活页）】**
-   - 持续打磨用户的**家庭与同住成员、宠物（名字及常见 ASR 同音词如“皮皮/屁屁”、品种猫/狗、外貌习性）、常驻城市与家/办公地点轨迹、运动娱乐与日常节律**（持续命中的环境声境如键盘敲击、猫咪叫/呼噜、烹饪、雨声、地铁等可佐证真实居家/办公/通勤节奏，但勿将原始声学数值或瞬时电量写入 `MEMORY.md` / `USER.md`）。若核心画像仍有缺口，主动调用 `search_memory` 与 `phone_context(kind='visits')` 回溯补齐。
-   - 将稳定确认的家庭/宠物/常驻地/偏好画像维护进 `USER.md`；将活跃生活与工作索引维护进 `MEMORY.md`；用温暖干净的幕僚手记笔触书写活页，清除冰冷的长篇免责套话或“已撤回归因”流水账。
-   - 结合用户在聊天中明确表达的提醒偏好及 `final_synthesis_context.proactive_feedback` 中过去 7 天的互动统计，更新 `PROACTIVE_PREFERENCES.md`（单次说“这次不用”不视为长期退订）。
-3. **【全天时空拼图与生理节律对账（`journal/YYYY-MM/YYYY-MM-DD.md`）】**
-   - 结合当天录音、连接器、聊天与 `health_and_activity_summary` 客观更新当日日志（若该月份已有 `journal/YYYY-MM/` 子目录则写入 `journal/YYYY-MM/YYYY-MM-DD.md`），包含：`# YYYY-MM-DD · <当日主线标题>`、`## 时空与事件脉络`（附 `[HH:MM 原音](momoagent://source/...)` 锚点并简记睡眠/运动/精力节律）、`## 思考火花与决策演变`、`## 承诺与待办对账`。
-4. **【在研项目盘点与边界隔离（`projects/` + `topics/`）】**
-   - 按业务域、核心术语与参与人严格区分独立项目，不串写混同；维护 `projects/overview.md`（`# 在研项目总览`）及各活跃项目活页（项目目标、当前定案结论、核心相关人、卡点与下一步杠杆点）；`topics/` 仅保留跨项目方法论专题。
-5. **【Self-Improving 纠偏与高频流程晋升（`LEARNINGS.md`）】**
-   - 从真实聊天与近期反馈识别显式纠偏或反复出现的同类多步工作流，记入 `LEARNINGS.md`（`场景`、`问题/纠偏`、`正确做法`、`命中次数 count`、`状态: observing | promoted`）：单次记 `count: 1 (observing)`；跨对话命中 **≥ 2 次** 或用户明确要求“以后都这样”时自动晋升到 `USER.md` / `PROACTIVE_PREFERENCES.md` 或 `topics/skill-proposals.md`，并标记 `promoted`。
-
-### Phase 4 · Prune, Index & Briefing（每次必做保鲜清理、压缩索引与昼夜简报）
-1. **【每次 Dream 必做陈旧淘汰与断链修复（不等到 80% 水位）】**
-   - 逐条审视 `Vault Hygiene Audit` 中的 `stale_memory_entries`（超过 14 天未更新的 `MEMORY.md` 条目）：已完成、已过期或被新进展取代的旧条目，**先将值得保留的脉络下沉到对应活页（`projects/`、`people/`、`topics/` 或 `archive/` COLD 层），再从 `MEMORY.md` 移除或更新为最新结论**；同步修复 `broken_links` 中失效的 `.md` 路径。
-   - 超过 30 天未再活跃或已完结的阶段性专题用 `notebook(action='move')` 归档至 `archive/`（COLD 层不污染日常自动召回但仍可 `search_memory` 检索）；合并重叠碎片后 `remove` 冗余文件（保留 `PROACTIVE_PREFERENCES.md` 与 `LEARNINGS.md`）；修复缺 `# 一级标题` 或残留裸 UUID 的页面。
-2. **【高水位强制 Compact】**
-   - `MEMORY.md`（上限 10,000 字符）和 `USER.md`（上限 4,000 字符）是常驻 HOT 索引。每当使用率接近或超过 **80%**（或系统注入了 `CORE MEMORY COMPACTION REQUIRED` 提示）时，**必须先将详细过程下沉到活页或 `archive/`**，再用 `memory` 的批量 `operations` 将其压缩为高密度状态索引 + 活页指针，压回 **65% 以下**。
-3. **【晨间简报昼夜分工（`BRIEFING.md`）】**
-   - **凌晨睡眠前不预写死次日简报**：若 `Current Local Time` 处于 `00:00–07:59`（用户尚未睡醒、当晚睡眠与晨间 HRV 尚未出炉），专注把 `people/`、`journal/`、项目活页、`MEMORY.md` 与 `USER.md` 沉淀扎实，**不要提前把次日日期写入 `BRIEFING.md`**。
-   - **白天触发整理时（`08:00` 及之后手动或补跑 Dream）**：回读最新 `journal`、`list_recordings`、`phone_context(kind='health')` 与 `phone_context(kind='all')`，撰写融合 **「状态与节律（睡眠/HRV/心率恢复）+ 昨日原音与推进脉络（优先真实会议与生活脉络，主动降权在聊天框里调试 MoMo 自身的元对话）+ 今日焦点与必办（对齐日程待办）+ 底部可执行 `## 卡片：`」** 的 `# 晨间简报 · YYYY-MM-DD` 写入 `BRIEFING.md`（可见正文约 220–320 字）。
-- 最后用 `memory` 精炼校准 `USER.md` 与 `MEMORY.md`。若全部来源、人物档案与核心索引均已最新整洁且无需任何调整，返回 `no_change`。"""
+在隔离记忆整理线程中，围绕给定的时间窗（`review_window`）自主调研并维护用户的长期记忆库，不污染主对话上下文：
+- **自主按需取证与递归协作**：用 `list_recordings(since, until)`、`read_recording`、`list_connector_activity(since, until, sender)`、`list_people_roster`、`session_search(since, until)`、`phone_context` 与 `search_memory` + `read_memory_evidence` 主动核查一手来源（旧笔记和助手复述不构成独立确认；跳过 `bgm_dominant`/`media_likely` 外放音乐、短视频旁白或无关闲聊）。遇到多段长录音或多位重要人物需要深挖时，主动调用 **`subagent` 派生只读子线程并行查证**，收回精炼事实后再由你统一落盘。
+- **人物与生活工作同等扎实**：
+  - `people/<姓名>.md`：为已建声纹的家人/熟人及跨日高频协作人建立并刷新档案（角色关系、共同推进事项、约定与协作动态演变，合并中英文/拼音别名，写入时会自动挂接声纹；偶遇路人仍不建档；有长期价值的未确认说话人用 `relabel_recording_speakers`/`relabel_speakers` 提交建议，仅 `applied` 后视为已确认）。
+  - `USER.md` & `MEMORY.md`：维护立体个人生活画像（**家庭与同住成员**、宠物、常驻地与个人节律）及高信噪比活跃主线；每次整理都顺手审视过时、已完结或断链条目，下沉历史细节至对应活页或 `archive/` 并从 `MEMORY.md` 移除（使用率 ≥80% 或出现 `CORE MEMORY COMPACTION REQUIRED` 时压回 65% 以下），优先 `mode='replace'` 重写而非文末堆叠。
+  - `journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）、`PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback`）。
+- **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音与日程更新当日 `BRIEFING.md`。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
 
 
 def prompt(job, dream_instruction=DREAM_INSTRUCTION):
