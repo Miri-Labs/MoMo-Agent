@@ -2091,16 +2091,26 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
 
   const master = agents.get(runtime.masterId)! as unknown as {
     ctx: Context
-    session: { requestHeader: () => unknown; surface?: { nodes: number[] }; eventAt?: (seq: number) => { type: string } | undefined }
+    session: {
+      requestHeader: () => unknown
+      requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined
+      surface?: { nodes: number[] }
+      eventAt?: (seq: number) => { type: string } | undefined
+    }
   }
   master.session.requestHeader = () => ({ config: { provider: 'google', model: 'gemini-4-hydrogen' } })
   master.session.surface = { nodes: [1, 2, 3] }
   master.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
 
   const stepSignal = new AbortController().signal
-  const firePreStep = (target: typeof master, turn: number, step: number) => target.ctx.waterfall(
+  const firePreStep = (
+    target: typeof master,
+    turn: number,
+    step: number,
+    modelSelection: { provider: string; model: string } = { provider: 'google', model: 'gemini-4-hydrogen' },
+  ) => target.ctx.waterfall(
     'agent/pre-step',
-    { agent: target as never, messages: [], turn, step, signal: stepSignal, modelSelection: { provider: 'google', model: 'gemini-4-hydrogen' } },
+    { agent: target as never, messages: [], turn, step, signal: stepSignal, modelSelection },
     async () => ({ kind: 'enter', messages: [] }),
   )
 
@@ -2162,6 +2172,25 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
   measuredTokens = 50_000
   await firePreStep(master, 6, 1)
   expect(compactRegion).toHaveBeenCalledTimes(5)
+
+  // Stale requestContext() window from a prior model (1M) must NOT be reused after switching to a different model (64K).
+  master.session.requestContext = () => ({ provider: 'google', model: 'gemini-4-hydrogen', contextWindow: 1_000_000 })
+  resolveModelInfo.mockClear()
+  resolveModelInfo.mockResolvedValue({ context: { contextWindow: 64_000 } })
+  measuredTokens = 130_000
+  await firePreStep(master, 7, 1, { provider: 'local', model: 'qwen-64k' })
+  expect(resolveModelInfo).toHaveBeenCalledWith('local', 'qwen-64k', stepSignal)
+  expect(compactRegion).toHaveBeenCalledTimes(5)
+  // When provider and model match requestContext(), its cached contextWindow is reused without calling resolveModelInfo.
+  resolveModelInfo.mockClear()
+  compactRegion.mockImplementationOnce(async () => {
+    measuredTokens = 40_000
+    return { compactionId: 'cmp-matched-ctx' }
+  })
+  await firePreStep(master, 7, 2, { provider: 'google', model: 'gemini-4-hydrogen' })
+  expect(resolveModelInfo).not.toHaveBeenCalled()
+  expect(compactRegion).toHaveBeenCalledTimes(6)
+  master.session.requestContext = undefined
 
   // Worker session with 500K tokens on the same 1M model must NOT trigger the orchestrator 120K cap.
   resolveModelInfo.mockResolvedValue({ context: { contextWindow: 1_000_000 } })

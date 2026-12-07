@@ -457,9 +457,10 @@ class BridgeStore:
                     to_delete.append(int(item["seq"]))
                     continue
                 if bucket_rows and bucket_chars + len(body) + 1 > max_chars:
-                    keep = bucket_rows[-1]
-                    to_update.append((_render_merged(sid, bucket_rows, bucket_lines), int(keep["seq"])))
-                    to_delete.extend(int(r["seq"]) for r in bucket_rows[:-1])
+                    if len(bucket_rows) > 1:
+                        keep = bucket_rows[-1]
+                        to_update.append((_render_merged(sid, bucket_rows, bucket_lines), int(keep["seq"])))
+                        to_delete.extend(int(r["seq"]) for r in bucket_rows[:-1])
                     bucket_rows = []
                     bucket_lines = []
                     bucket_chars = 0

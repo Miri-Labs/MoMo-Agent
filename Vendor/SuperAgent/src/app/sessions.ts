@@ -582,7 +582,12 @@ export class Sessions {
     const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
     const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
     if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return
-    let contextWindow = (agent.session as { requestContext?: () => { contextWindow?: number } | undefined }).requestContext?.()?.contextWindow
+    const requestContext = (
+      agent.session as { requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined }
+    ).requestContext?.()
+    let contextWindow = requestContext?.provider === provider && requestContext?.model === model
+      ? requestContext.contextWindow
+      : undefined
     if (contextWindow === undefined) {
       const llm = this.ctx.get('llm') as { resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ context?: { contextWindow?: number } }> } | undefined
       contextWindow = (await llm?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow

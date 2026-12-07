@@ -2363,6 +2363,63 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("第 0 段短转写", pair_events[0]["text"])
                 self.assertIn("第 1 段短转写", pair_events[0]["text"])
 
+                # 7b. Single-row buckets cut by max_chars skip redundant UPDATEs while multi-row buckets still coalesce cleanly.
+                cut_sid = "lib/single-bucket-cut"
+                cut_texts = [
+                    f"[MoMo 同步录音转写 | source_id={cut_sid} | 标题=单条切桶]\n[12:10:00] " + ("甲" * 100),
+                    f"[MoMo 同步录音转写 | source_id={cut_sid} | 标题=单条切桶]\n[12:11:00] " + ("乙" * 100),
+                ]
+                for idx, raw_text in enumerate(cut_texts):
+                    gateway.bridge.enqueue_trigger(
+                        trigger_id=f"momo:transcript:{cut_sid}:only{idx}",
+                        kind="transcripts",
+                        thread_id=f"transcript:{cut_sid}:s0",
+                        message_id=f"transcript:{cut_sid}:only{idx}",
+                        source_id=cut_sid,
+                        title="单条切桶",
+                        addressed=False,
+                        observed=True,
+                        text=raw_text,
+                    )
+                changes_before_noop = gateway.bridge.db.total_changes
+                self.assertEqual(gateway.bridge.coalesce_unpolled_transcripts(max_chars=120), 0)
+                self.assertEqual(gateway.bridge.db.total_changes, changes_before_noop)
+
+                mix_sid = "lib/mixed-bucket-cut"
+                mix_texts = [
+                    f"[MoMo 同步录音转写 | source_id={mix_sid} | 标题=混合切桶]\n[12:20:00] " + ("丙" * 100),
+                    f"[MoMo 同步录音转写 | source_id={mix_sid} | 标题=混合切桶]\n[12:21:00] 短片段一",
+                    f"[MoMo 同步录音转写 | source_id={mix_sid} | 标题=混合切桶]\n[12:22:00] 短片段二",
+                ]
+                for idx, raw_text in enumerate(mix_texts):
+                    gateway.bridge.enqueue_trigger(
+                        trigger_id=f"momo:transcript:{mix_sid}:m{idx}",
+                        kind="transcripts",
+                        thread_id=f"transcript:{mix_sid}:s0",
+                        message_id=f"transcript:{mix_sid}:m{idx}",
+                        source_id=mix_sid,
+                        title="混合切桶",
+                        addressed=False,
+                        observed=True,
+                        text=raw_text,
+                    )
+                sql_updates: list[str] = []
+                gateway.bridge.db.set_trace_callback(
+                    lambda sql: sql_updates.append(sql) if sql.lstrip().upper().startswith("UPDATE TRIGGERS") else None
+                )
+                try:
+                    self.assertEqual(gateway.bridge.coalesce_unpolled_transcripts(max_chars=120), 1)
+                finally:
+                    gateway.bridge.db.set_trace_callback(None)
+                self.assertEqual(len(sql_updates), 1)
+                mix_rows = gateway.bridge.db.execute(
+                    "SELECT id, text FROM triggers WHERE source_id=? ORDER BY seq ASC", (mix_sid,)
+                ).fetchall()
+                self.assertEqual([r["id"] for r in mix_rows], [f"momo:transcript:{mix_sid}:m0", f"momo:transcript:{mix_sid}:m2"])
+                self.assertEqual(mix_rows[0]["text"], mix_texts[0])
+                self.assertIn("短片段一", mix_rows[1]["text"])
+                self.assertIn("短片段二", mix_rows[1]["text"])
+
                 # 8. Turning proactive_mode off clears pending transcript buffers so the flush loop does not spin.
                 t4 = t3 + 25.0
                 chunk5 = dict(chunk4)

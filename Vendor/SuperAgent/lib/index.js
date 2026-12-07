@@ -10036,7 +10036,8 @@ var Sessions = class {
 		const meter = this.ctx.get("tokenMeter");
 		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
 		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return;
-		let contextWindow = agent.session.requestContext?.()?.contextWindow;
+		const requestContext = agent.session.requestContext?.();
+		let contextWindow = requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
 		if (contextWindow === void 0) contextWindow = (await this.ctx.get("llm")?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow;
 		const limits = orchestratorContextCap(contextWindow);
 		if (!limits) return;
