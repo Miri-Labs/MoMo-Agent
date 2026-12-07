@@ -24,8 +24,23 @@ public struct ArchiveSyncDiagnostic: Codable, Sendable {
 
 extension ArchiveStore {
     /// One actor-owned snapshot, unlike copying SQLite and its changing WAL separately.
-    public func writeSyncDiagnostic(now: Date = Date(), minimumInterval: TimeInterval = 30) throws {
+    public func writeSyncDiagnostic(
+        now: Date = Date(),
+        minimumInterval: TimeInterval = 30,
+        skipIfUnchanged: Bool = false
+    ) throws {
         guard lastSyncDiagnosticAt.map({ now.timeIntervalSince($0) >= minimumInterval }) ?? true else { return }
+        let outputURL = rootURL.appendingPathComponent("Library/Application Support/MoMoAgent/sync-receive-diagnostic.json")
+        let dataVersion = try database.rows("PRAGMA data_version").first?.integer(0) ?? 0
+        let revision = database.syncDiagnosticRevision
+        if skipIfUnchanged,
+           let last = lastSyncDiagnosticState,
+           last.dataVersion == dataVersion,
+           last.revision == revision,
+           files.fileExists(atPath: outputURL.path) {
+            lastSyncDiagnosticAt = now
+            return
+        }
         lastSyncDiagnosticAt = now
         let startedMs = APIPerformanceMonitor.uptimeMilliseconds()
         let rows = try database.rows("""
@@ -117,7 +132,11 @@ extension ArchiveStore {
             pendingReceiptCountsBySource: try Dictionary(uniqueKeysWithValues: receiptCounts.map { (try $0.requireString(0), Int(try $0.requireInt(1))) }),
             pendingReconcileResponseCountsBySource: try Dictionary(uniqueKeysWithValues: responseCounts.map { (try $0.requireString(0), Int(try $0.requireInt(1))) }),
             latestCommit: latest, days: days)
-        try ArchiveFilePolicy.write(WireJSON.encode(snapshot), to: rootURL.appendingPathComponent("Library/Application Support/MoMoAgent/sync-receive-diagnostic.json"))
+        try ArchiveFilePolicy.write(WireJSON.encode(snapshot), to: outputURL)
+        lastSyncDiagnosticState = (dataVersion, revision)
+        #if DEBUG
+        syncDiagnosticWriteCount += 1
+        #endif
         performanceMonitor.record(.writeSyncDiagnostic, durationMs: APIPerformanceMonitor.uptimeMilliseconds() - startedMs, itemCount: rows.count)
     }
 

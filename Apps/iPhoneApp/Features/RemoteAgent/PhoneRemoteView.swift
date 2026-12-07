@@ -5,7 +5,8 @@ import MoMoArchive
 struct PhoneRemoteView: View {
     let agent: PhoneRemoteAgent
     let openSettings: () -> Void
-    var watchStatus: WatchStatusObservation?
+    var library: LibraryModel? = nil
+    var watchStatus: WatchStatusObservation? = nil
     var requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
     var openToday: () -> Void = {}
@@ -28,7 +29,7 @@ struct PhoneRemoteView: View {
     var body: some View {
         Group {
             if let store = agent.store {
-                RemoteConversationView(store: store, agent: agent, watchStatus: watchStatus,
+                RemoteConversationView(store: store, agent: agent, library: library, watchStatus: watchStatus,
                     requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
                     openDesktop: { showingDesktop = true }, openNotebook: openMemory,
                     dictate: dictate, stopPlayback: stopPlayback,
@@ -36,7 +37,7 @@ struct PhoneRemoteView: View {
                     composerFocusToken: composerFocusToken)
             } else {
                 VStack(spacing: 24) {
-                    RemoteAvatar(size: 120, active: false, watchStatus: watchStatus,
+                    RemoteAvatar(size: 120, active: false, library: library, watchStatus: watchStatus,
                         requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
                     PhoneBrandWordmark(.momo, size: 26)
                         .accessibilityIdentifier("personalAgent.name")
@@ -153,6 +154,7 @@ private final class ConversationViewportState {
 private struct RemoteConversationView: View {
     let store: RemoteTaskStore
     let agent: PhoneRemoteAgent
+    let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
@@ -307,7 +309,7 @@ private struct RemoteConversationView: View {
     private func identityHeader(isEmpty: Bool) -> some View {
         VStack(spacing: 6) {
             RemoteAvatar(size: isEmpty ? 144 : 84, active: store.hasActiveTask,
-                watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
+                library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
             PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
                 .accessibilityIdentifier("personalAgent.name")
         }
@@ -475,24 +477,34 @@ private struct PhoneComposerHost: View {
 private struct RemoteAvatar: View {
     let size: CGFloat
     let active: Bool
+    let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: (() -> Void)?
     let openLibrary: () -> Void
-    @State private var showingStatus = false
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
         PersonalAgentSlot(size: size, active: true, expression: active ? .working : .present)
             .watchStatusRefresh(requestWatchStatus)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {
-                if let earphone, earphone.settings.device == .earphone { earphoneBadge(earphone) }
-                else { watchBadge }
+                if let earphone, earphone.settings.device == .earphone {
+                    RemoteEarphoneBadgeHost(earphone: earphone, openLibrary: openLibrary)
+                } else {
+                    RemoteWatchBadgeHost(library: library, fallbackWatchStatus: watchStatus, openLibrary: openLibrary)
+                }
             }
     }
+}
 
-    private func earphoneBadge(_ earphone: EarphoneCaptureRuntime) -> some View {
+/// Leaf view isolating EarphoneCaptureRuntime state updates from the Avatar and Chat hierarchy.
+private struct RemoteEarphoneBadgeHost: View {
+    let earphone: EarphoneCaptureRuntime
+    let openLibrary: () -> Void
+    @State private var showingStatus = false
+
+    var body: some View {
         let status = EarphoneStatusPresentation(earphone)
-        return Button { showingStatus.toggle() } label: {
+        Button { showingStatus.toggle() } label: {
             HStack(spacing: 2) {
                 Image(systemName: CaptureDevice.earphone.symbol).font(.system(size: 11, weight: .medium))
                 Circle().fill(status.indicatorColor).frame(width: 5, height: 5)
@@ -509,10 +521,23 @@ private struct RemoteAvatar: View {
             }
             .offset(x: 8, y: 8)
     }
+}
 
-    private var watchBadge: some View {
+/// Leaf view isolating 5-second WatchStatusObservation ticks from PhoneRootView, Chat, and Avatar WKWebView.
+private struct RemoteWatchBadgeHost: View {
+    let library: LibraryModel?
+    let fallbackWatchStatus: WatchStatusObservation?
+    let openLibrary: () -> Void
+    @State private var showingStatus = false
+
+    private var currentWatchStatus: WatchStatusObservation? {
+        library?.watchStatus ?? fallbackWatchStatus
+    }
+
+    var body: some View {
+        let observation = currentWatchStatus
         TimelineView(.periodic(from: .now, by: 5)) { clock in
-            let status = WatchStatusPresentation(observation: watchStatus, now: clock.date)
+            let status = WatchStatusPresentation(observation: observation, now: clock.date)
             Button { showingStatus.toggle() } label: {
                 HStack(spacing: 2) {
                     Image(systemName: "applewatch").font(.system(size: 11, weight: .medium))
@@ -525,7 +550,7 @@ private struct RemoteAvatar: View {
                 .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
                 .accessibilityHint("查看录音与同步状态").accessibilityIdentifier("assistant.watchStatus")
                 .popover(isPresented: $showingStatus, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                    WatchStatusPopover(observation: watchStatus) { showingStatus = false; openLibrary() }
+                    WatchStatusPopover(observation: observation) { showingStatus = false; openLibrary() }
                         .presentationCompactAdaptation(.popover)
                 }
         }.offset(x: 8, y: 8)

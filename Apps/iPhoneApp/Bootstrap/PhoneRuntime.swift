@@ -46,6 +46,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var pendingForegroundBatchFlush = false
     @ObservationIgnored private var lastAudioMaintenance: Date?
     @ObservationIgnored private var audioMaintenance: Task<Void, Never>?
+    @ObservationIgnored private var audioMaintenanceFollowUp: Task<Void, Never>?
     @ObservationIgnored private var audioMaintenanceRequested = false
     @ObservationIgnored private var obsoleteArtifactsRemoved = false
     @ObservationIgnored private var libraryPresentationDeferred = false
@@ -269,7 +270,9 @@ final class PhoneRuntime {
         catch { failure = String(localized: "上次导出的临时文件尚未清理：\(error.localizedDescription)") }
         do { try await archive.cleanDeletedFiles() }
         catch { failure = String(localized: "部分已删除资料的文件尚未清理：\(error.localizedDescription)") }
-        await refresh()
+        // Only reconcile blocked/changed sessions on cold start so launch never full-scans
+        // every historical recording directory before the app becomes interactive.
+        await refresh(reconcileFiles: false)
     }
 
     func dismissFailure() {
@@ -320,7 +323,8 @@ final class PhoneRuntime {
             guard isForeground else { return }
             libraryPresentationDeferred = false
         } else if !startedCold {
-            await refresh(reconcileFiles: true)
+            let needsFullFileCheck = lastFullFileReconciliationAt.map { Date().timeIntervalSince($0) >= 300 } ?? true
+            await refresh(reconcileFiles: needsFullFileCheck)
             guard isForeground else { return }
         }
         playback.requestWaveformPreparation()
@@ -342,8 +346,9 @@ final class PhoneRuntime {
     func leavingForeground() {
         guard isForeground else { return }
         isForeground = false
-        lastFullFileReconciliationAt = nil
         pendingForegroundBatchFlush = false
+        audioMaintenanceFollowUp?.cancel()
+        audioMaintenanceFollowUp = nil
         uploader.background()
         remoteAgent.leavingForeground()
     }
@@ -506,16 +511,48 @@ final class PhoneRuntime {
                         await Task.yield()
                     }
                     _ = try? await self.archive.pruneReconcileRequests(keepPerSourcePerState: 64, batchLimit: 2_000)
+                    var compactedVersions = 0
+                    var hasMoreTranscriptCompaction = false
+                    for batchIndex in 0..<12 {
+                        guard !Task.isCancelled else { return }
+                        let compacted = (try? await self.archive.compactTranscriptHistoryBatch(limit: 4)) ?? 0
+                        compactedVersions += compacted
+                        if compacted < 4 {
+                            hasMoreTranscriptCompaction = false
+                            break
+                        }
+                        if batchIndex == 11 {
+                            hasMoreTranscriptCompaction = true
+                        }
+                        await Task.yield()
+                    }
+                    if compactedVersions > 0 {
+                        try? await self.archive.reclaimCompactedTranscriptStorage(fullVacuum: false)
+                    }
                     _ = try? await self.archive.reclaimFreelistStorage()
                     self.lastAudioMaintenance = Date()
                     if self.obsoleteArtifactsRemoved { self.audioMaintenanceFailure = nil }
                     if changed { await self.library.refresh() }
+                    if hasMoreTranscriptCompaction, self.isForeground, !Task.isCancelled {
+                        self.scheduleAudioMaintenanceFollowUp()
+                    }
                 } catch is CancellationError { return }
                 catch {
                     self.lastAudioMaintenance = Date()
                     self.audioMaintenanceFailure = String(localized: "储存整理未完成：\(error.localizedDescription)")
                 }
             } while self.audioMaintenanceRequested && !Task.isCancelled
+        }
+    }
+
+    private func scheduleAudioMaintenanceFollowUp() {
+        guard audioMaintenanceFollowUp == nil else { return }
+        audioMaintenanceFollowUp = Task(priority: .utility) { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.audioMaintenanceFollowUp = nil
+            guard self.isForeground else { return }
+            self.requestAudioMaintenance(force: true)
         }
     }
 

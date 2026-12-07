@@ -51,6 +51,18 @@ final class PhoneRemoteAgent {
     private(set) var desktopClientID = UUID()
     @ObservationIgnored private var voiceprintRefreshTask: Task<[VoiceprintProfile], Error>?
     @ObservationIgnored private var voiceprintCacheFile: URL { directory.appendingPathComponent("voiceprints-cache.json") }
+    @ObservationIgnored private let voiceprintCacheWriter = VoiceprintCacheWriter()
+    @ObservationIgnored private var voiceprintCacheGeneration: UInt64 = 0
+
+    private actor VoiceprintCacheWriter {
+        private var latestGeneration: UInt64 = 0
+        func write(_ profiles: [VoiceprintProfile], generation: UInt64, to url: URL) {
+            guard generation >= latestGeneration else { return }
+            latestGeneration = generation
+            guard let encoded = try? JSONEncoder().encode(profiles) else { return }
+            try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
@@ -945,8 +957,12 @@ final class PhoneRemoteAgent {
     private func storeVoiceprintProfilesCache(_ profiles: [VoiceprintProfile]) {
         cachedVoiceprintProfiles = profiles
         hasLoadedVoiceprintProfiles = true
-        if let encoded = try? JSONEncoder().encode(profiles) {
-            try? encoded.write(to: voiceprintCacheFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        voiceprintCacheGeneration &+= 1
+        let generation = voiceprintCacheGeneration
+        let targetURL = voiceprintCacheFile
+        let writer = voiceprintCacheWriter
+        Task.detached(priority: .utility) {
+            await writer.write(profiles, generation: generation, to: targetURL)
         }
     }
 

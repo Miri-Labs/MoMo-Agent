@@ -47,12 +47,25 @@ final class PhoneNotifications {
             registerIfNeeded()
         }
     }
+    private var foregroundPollInterval: Duration {
+        guard !revokePending, route.pending == nil, let status else { return .seconds(15) }
+        if !status.configured { return .seconds(300) }
+        if !enabled || authorization == .denied {
+            return registeredID == nil ? .seconds(300) : .seconds(15)
+        }
+        if allowed, token != nil, registeredID == registrationID, status.enabled, status.registered {
+            return .seconds(300)
+        }
+        return .seconds(15)
+    }
+
     func foreground() {
         guard polling == nil else { return }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                let interval = self?.foregroundPollInterval ?? .seconds(300)
+                do { try await Task.sleep(for: interval) } catch { return }
             }
         }
     }

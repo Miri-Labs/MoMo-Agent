@@ -238,12 +238,23 @@ extension ArchiveStore {
             JOIN mac_audio_uploads u ON u.chunk_id = c.id
             WHERE c.retention = 'present' AND u.upload_state = 'uploaded'
             """).first?.requireInt(0) ?? 0
+        guard uploadedLocalBytes > 0 else { return [] }
         let leasedSessions = try Set(Set(audioLeases.values).map { id in
             guard let row = try database.rows("SELECT session_id FROM chunks WHERE id=?", [.text(id.uuidString)]).first else {
                 throw ArchiveError.database(11)
             }
             return try row.requireUUID(0)
         })
+        let ageClause: String
+        let queryParams: [SQLValue]
+        if uploadedLocalBytes <= maxUploadedLocalBytes {
+            // Skip fetching/decoding manifest BLOBs for chunks still inside the hot window.
+            ageClause = " AND (c.sealed_at = 0 OR c.sealed_at < ?)"
+            queryParams = [.double(cutoff.timeIntervalSince1970)]
+        } else {
+            ageClause = ""
+            queryParams = []
+        }
         var reclaimed: [UUID] = []
         for row in try database.rows("""
             SELECT c.id, c.manifest, c.relative_path, c.session_id
@@ -257,9 +268,9 @@ extension ArchiveStore {
               AND s.keep_audio = 0
               AND u.upload_state = 'uploaded'
               AND u.remote_sha256 IS NOT NULL AND u.remote_sha256 != ''
-              AND j.state = 'complete'
+              AND j.state = 'complete'\(ageClause)
             ORDER BY c.sealed_at ASC, c.storage_sequence ASC
-            """) {
+            """, queryParams) {
             try Task.checkCancellation()
             let chunkID = try row.requireUUID(0)
             let manifest = try WireJSON.decode(ChunkManifest.self, from: row.requireData(1))

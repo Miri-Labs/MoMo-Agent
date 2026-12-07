@@ -79,6 +79,10 @@ public actor ArchiveStore {
     var speakerObservationEvidenceCache: [UUID: [UUID: (byteCount: Int, checksum: UInt64, evidence: SpeakerEvidence?)]] = [:]
     var speakerObservationSessionOrder: [UUID] = []
     var lastSyncDiagnosticAt: Date?
+    var lastSyncDiagnosticState: (dataVersion: Int64, revision: UInt64)?
+    var cachedMacAudioUploadCounts: (dataVersion: Int64, revision: UInt64, value: MacAudioUploadCounts)?
+    var cachedMacAuthoritativeSessionIDs: (dataVersion: Int64, revision: UInt64, value: Set<UUID>)?
+    var cachedUnsettledMacAudioEmpty: (dataVersion: Int64, revision: UInt64, nextRecheckAt: Double?)?
     var cachedEarliestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var cachedLatestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var insightCatalogCache: InsightCatalogCache?
@@ -99,6 +103,8 @@ public actor ArchiveStore {
     var transcriptReadDecodeCount = 0
     var audioContentValidationCount = 0
     var playbackPreviewStampReadCount = 0
+    var macAudioUploadCountsQueryCount = 0
+    var syncDiagnosticWriteCount = 0
     #endif
     #if DEBUG && os(macOS)
     var receiveBoundaryObserver: (@Sendable (ArchiveReceiveBoundary) -> Void)?

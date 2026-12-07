@@ -503,11 +503,43 @@ def main() -> int:
     check("reconcile_requests_response_id ON reconcile_requests(response_id)" in archive_sqlite
           and "sessions_source_deleted ON sessions(source_device, deleted, id)" in archive_sqlite
           and "receipt_outbox_sent_chunk ON receipt_outbox(sent, chunk_id)" in archive_sqlite
+          and "mac_audio_uploads_uploaded ON mac_audio_uploads(upload_state, uploaded_at DESC, chunk_id)" in archive_sqlite
           and "func pruneExcessReconcileRequests(" in archive_sqlite
           and "func pendingReconcileResponseCount(" in archive_reconcile
           and "archive.pendingReconcileResponseCount(" in phone_receive
           and "reclaimFreelistStorage()" in phone_runtime,
-          "MoMoArchive & PhoneReceiveCoordinator: must index reconcile_requests(response_id), prune stale reconcile rows, use index-only pendingReconcileResponseCount in recovery, and reclaim freelist pages")
+          "MoMoArchive & PhoneReceiveCoordinator: must index reconcile_requests(response_id) and mac_audio_uploads_uploaded, prune stale reconcile rows, use index-only pendingReconcileResponseCount in recovery, and reclaim freelist pages")
+
+    # 23. Full-stack iOS performance hygiene (history compaction, skip-unchanged diagnostics, upload query memoization, idle push backoff, off-MainActor disk writes, leaf SwiftUI isolation)
+    sync_diag = read("Packages/MoMoAgentKit/Sources/MoMoArchive/ArchiveSyncDiagnostic.swift")
+    mac_upload_store = read("Packages/MoMoAgentKit/Sources/MoMoArchive/MacAudioUploadStore.swift")
+    phone_notifications = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneNotifications.swift")
+    check("compactTranscriptHistoryBatch(" in phone_runtime
+          and "reclaimCompactedTranscriptStorage(fullVacuum: false)" in phone_runtime
+          and "await refresh(reconcileFiles: false)" in phone_runtime,
+          "PhoneRuntime.swift: must compact legacy transcript_versions in bounded maintenance batches and avoid cold-start full-archive file scans")
+    check("skipIfUnchanged: Bool = false" in sync_diag
+          and "syncDiagnosticRevision" in archive_sqlite
+          and "skipIfUnchanged:" in phone_receive,
+          "ArchiveSyncDiagnostic & PhoneReceiveCoordinator: must skip rewriting sync-receive-diagnostic.json when archive state is unchanged")
+    check("macUploadRevision" in archive_sqlite
+          and "cachedMacAudioUploadCounts" in mac_upload_store
+          and "cachedUnsettledMacAudioEmpty" in mac_upload_store
+          and "anchors.last(where:" not in mac_upload_store
+          and "(self.pendingCount > 0 || self.failedCount > 0)" in uploader,
+          "MacAudioUploadStore & AudioUploadCoordinator: must memoize upload counts/unsettled-empty by revision, binary-search transcript anchors, and skip idle pendingMacAudioUploads polls")
+    check("private var foregroundPollInterval: Duration" in phone_notifications
+          and ".seconds(300)" in phone_notifications,
+          "PhoneNotifications.swift: must relax settled foreground push polling to 300s")
+    check("private actor HealthDiskWriter" in health_sync_swift
+          and "private actor SourcesDiskWriter" in sources_sync_swift
+          and "private actor TelemetryDiskWriter" in sources_sync_swift
+          and "private actor VoiceprintCacheWriter" in phone_remote,
+          "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
+    check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
+          and "private struct PhoneTodayTabHost: View" in phone_root
+          and "private struct PhoneTabConnectingOverlay: View" in phone_root,
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

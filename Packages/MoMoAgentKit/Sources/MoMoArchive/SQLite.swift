@@ -6,6 +6,8 @@ final class ArchiveDatabase: @unchecked Sendable {
     private var handle: OpaquePointer?
     private(set) var insightRevision: UInt64 = 0
     private(set) var timelineRevision: UInt64 = 0
+    private(set) var syncDiagnosticRevision: UInt64 = 0
+    private(set) var macUploadRevision: UInt64 = 0
     private(set) var rollbackCount: UInt64 = 0
     private var insightRows: [String: Set<Int64>] = [:]
     private var insightNeedsFullScan = false
@@ -217,6 +219,12 @@ final class ArchiveDatabase: @unchecked Sendable {
 
     private func noteInsightChange(table: String, row: Int64, operation: Int32) {
         if compactingTranscriptHistory { return }
+        if ["sessions", "chunks", "receipt_outbox", "reconcile_requests", "metadata"].contains(table) {
+            syncDiagnosticRevision &+= 1
+        }
+        if ["sessions", "chunks", "transcription_jobs", "mac_audio_uploads"].contains(table) {
+            macUploadRevision &+= 1
+        }
         if ["sessions", "chunks", "epochs", "transcript_versions", "capture_events", "epoch_closures",
             "analysis_windows", "analysis_coverage", "transcription_jobs", "processing_failures", "watch_status"].contains(table) {
             timelineRevision &+= 1
@@ -259,6 +267,8 @@ final class ArchiveDatabase: @unchecked Sendable {
         insightRows.removeAll()
         insightRevision &+= 1
         timelineRevision &+= 1
+        syncDiagnosticRevision &+= 1
+        macUploadRevision &+= 1
     }
 
     private func tableColumns(_ table: String) throws -> Set<String> {
@@ -358,6 +368,7 @@ final class ArchiveDatabase: @unchecked Sendable {
             "CREATE INDEX IF NOT EXISTS reconcile_requests_response_id ON reconcile_requests(response_id)",
             "CREATE INDEX IF NOT EXISTS sessions_source_deleted ON sessions(source_device, deleted, id)",
             "CREATE INDEX IF NOT EXISTS receipt_outbox_sent_chunk ON receipt_outbox(sent, chunk_id)",
+            "CREATE INDEX IF NOT EXISTS mac_audio_uploads_uploaded ON mac_audio_uploads(upload_state, uploaded_at DESC, chunk_id)",
             "CREATE INDEX IF NOT EXISTS epochs_session ON epochs(session_id)",
             "CREATE INDEX IF NOT EXISTS epochs_wall_clock ON epochs(wall_clock_anchor)",
             "CREATE INDEX IF NOT EXISTS analysis_windows_session ON analysis_windows(session_id)",
