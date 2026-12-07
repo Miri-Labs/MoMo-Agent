@@ -1023,6 +1023,17 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         afterLongSuspendStream.cancel()
         precondition(Probe.directOpens.last?.resetLane == true,
                      "First direct dial after suspendSessions/longForeground must reset stale Go h2c lane")
+        // Verify uncancelled internal CancellationError from Go FFI remaps to networkConnectionLost and resets lane.
+        Probe.resetDirectStats(failNext: 1, error: CancellationError())
+        do {
+            _ = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+            preconditionFailure("Expected internal CancellationError to throw remapped URLError(.networkConnectionLost)")
+        } catch let error as URLError where error.code == .networkConnectionLost {
+        }
+        let postInternalCancelStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        postInternalCancelStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == true,
+                     "Uncancelled internal CancellationError must arm resetLane on next dial")
         try await verifyCoalescedReadinessPolling(directNet)
         await directNet.close()
         Probe.useHealthyProxy(true)

@@ -436,18 +436,20 @@ final class PhoneRemoteAgent {
             if connectionManager.confirmations != confirmationsBeforeProbe && connectionManager.state == .ready {
                 throw error
             }
+            let effectiveError: Error = (!Task.isCancelled && AgentTransportFailure.isCancelled(error))
+                ? URLError(.networkConnectionLost) : error
             if connection.network == "tailscale", !Task.isCancelled,
-               AgentTransportFailure.isSocketOrLinkFailure(error) {
-                tailnet.recordProbeFailure(error, lane: .interactive)
+               AgentTransportFailure.isSocketOrLinkFailure(effectiveError) {
+                tailnet.recordProbeFailure(effectiveError, lane: .interactive)
             }
             if !Task.isCancelled,
                trigger != .liveness,
-               AgentTransportFailure.isTransient(error),
+               AgentTransportFailure.isTransient(effectiveError),
                (routeCatalog?.routes.count ?? 0) > 1,
                await failoverToAlternateRoute(from: connection, trigger: trigger) {
                 return
             }
-            throw error
+            throw effectiveError
         }
         try Task.checkCancellation()
         guard self.store === store else { throw CancellationError() }

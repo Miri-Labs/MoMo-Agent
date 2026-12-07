@@ -725,7 +725,13 @@ final class EmbeddedTailnet {
                 bodyIdleTimeoutMs: bodyIdleTimeoutMs
             )
         } catch {
-            let mapped = Self.mapTailscaleError(error)
+            var mapped = Self.mapTailscaleError(error)
+            // When Swift's task is NOT cancelled, a CancellationError / URLError(.cancelled) came from
+            // Go's internal http2/tsnet dial layer (e.g. a wedged node aborting at 10s), never from
+            // caller cancellation. Remap it to link loss so lane reset, wake, and node-rebuild escalation engage.
+            if !Task.isCancelled && AgentTransportFailure.isCancelled(mapped) {
+                mapped = URLError(.networkConnectionLost)
+            }
             if !AgentTransportFailure.isCancelled(mapped) {
                 diagnostics.recordFailure(mapped, request: request)
                 if !freshProbe { failedDirectRequest(mapped, lane: lane) }

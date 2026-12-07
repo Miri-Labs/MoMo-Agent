@@ -488,8 +488,10 @@ def main() -> int:
           and '"正在连接中"' in phone_root,
           "RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display calm connecting indicator while connecting and hide when ready")
     check("breakDERP: Bool = false" in embedded_tailnet
-          and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote,
-          "EmbeddedTailnet & PhoneRemoteAgent: must break half-open DERP and reset Go h2c lanes on long foreground resume and manual reconnect")
+          and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
+          and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
+          and "!Task.isCancelled && AgentTransportFailure.isCancelled(error)" in phone_remote,
+          "EmbeddedTailnet & PhoneRemoteAgent: must break half-open DERP on long resume/manual and remap uncancelled internal CancellationError to link loss")
     check("defaultMaxRetryBackoff: TimeInterval = 20.0" in conn_mgr
           and "func wakeIfBackedOff()" in conn_mgr
           and "wakeIfBackedOff()" in phone_remote_view
