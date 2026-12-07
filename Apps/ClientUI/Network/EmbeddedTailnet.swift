@@ -970,6 +970,9 @@ final class EmbeddedTailnet {
         watch?.cancel(); watch = nil
         peerWarmup?.cancel(); peerWarmup = nil; peerWarmupID = nil
         resumeAllPeerWarmupWaiters()
+        if usesDirectInMemoryStream {
+            pendingLaneResets = Set(TailnetLane.allCases)
+        }
         invalidateCachedSessions(finishTasks: false)
         if node != nil {
             needsProxyCheck = true
@@ -993,12 +996,20 @@ final class EmbeddedTailnet {
 
     /// Verify and rebind any iOS-reclaimed local bridge listener (in <1ms without restarting tsnet)
     /// and wake magicsock before foreground chat/context streams open.
-    func ensureForegroundReady(peer: String? = nil) async {
-        diagnostics.recordLink("activity", "foreground-check")
+    /// Pass `breakDERP: true` after long iOS background suspensions or manual reconnects so half-open
+    /// DERP TCP sockets and stale Go h2c pools are replaced on the first probe instead of timing out twice.
+    func ensureForegroundReady(peer: String? = nil, breakDERP: Bool = false) async {
+        diagnostics.recordLink("activity", breakDERP ? "long-foreground-check" : "foreground-check")
         guard !signingOut, !signedOut, proxySettingsError == nil else { return }
         if let existing = node {
+            if breakDERP && usesDirectInMemoryStream {
+                pendingLaneResets = Set(TailnetLane.allCases)
+            }
             needsProxyCheck = true
             needsWake = true
+            if breakDERP {
+                wakeBreakDERP = true
+            }
             needsPeerWarmup = true
             lastPeerWarmupAt = nil
             if Self.startupStates.contains(state) {

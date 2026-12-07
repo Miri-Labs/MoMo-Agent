@@ -413,7 +413,10 @@ final class PhoneRemoteAgent {
         if connection.network == "tailscale" {
             // A single data request or passive liveness check can run against the live session before waking the tunnel.
             if trigger != .requestFailure && trigger != .liveness {
-                await tailnet.ensureForegroundReady(peer: connection.baseURL.host)
+                await tailnet.ensureForegroundReady(
+                    peer: connection.baseURL.host,
+                    breakDERP: trigger == .longForeground || trigger == .manual
+                )
             }
             try Task.checkCancellation()
         } else {

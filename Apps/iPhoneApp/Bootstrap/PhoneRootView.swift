@@ -6,6 +6,7 @@ private enum PhoneTab: Hashable { case chat, today, transcripts, memory }
 struct PhoneRootView: View {
     let runtime: PhoneRuntime
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selectedTab: PhoneTab = .chat
     @State private var showingSettings = false
     @State private var notebookTarget: String?
@@ -90,6 +91,7 @@ struct PhoneRootView: View {
                                 selectedTab = .chat
                                 if let store = runtime.remoteAgent.store {
                                     try? store.enqueueIndependentMessage(card.prompt)
+                                    runtime.remoteAgent.connectionManager.wakeIfBackedOff()
                                     Task { await store.refresh(userInitiated: true) }
                                 }
                             },
@@ -161,6 +163,7 @@ struct PhoneRootView: View {
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)
+                                runtime.remoteAgent.connectionManager.wakeIfBackedOff()
                                 Task { await store.refresh(userInitiated: true) }
                             }
                         }
@@ -205,6 +208,38 @@ struct PhoneRootView: View {
                     Button("关闭", action: runtime.dismissFailure).accessibilityIdentifier("app.failure.dismiss")
                 }.padding(12).background(.regularMaterial)
             }
+        }
+        .overlay(alignment: .top) {
+            if selectedTab != .chat,
+               runtime.remoteAgent.connection != nil,
+               runtime.remoteAgent.connectionManager.state == .checking,
+               !runtime.remoteAgent.connectionManager.isProbingLiveSession {
+                connectingPill
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("remote.connectingBanner")
+            }
+        }
+    }
+
+    @ViewBuilder private var connectingPill: some View {
+        let label = HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在连接中")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        if reduceTransparency {
+            label
+                .background(MoMoPalette.paper, in: Capsule())
+                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+        } else if #available(iOS 26, *) {
+            label.glassEffect(.regular, in: .capsule)
+        } else {
+            label.background(.regularMaterial, in: Capsule())
+                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
         }
     }
 

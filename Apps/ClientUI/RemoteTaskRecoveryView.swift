@@ -8,6 +8,7 @@ import AppKit
 
 struct RemoteTaskRecoveryView: View {
     struct ConnectionStatus {
+        var isConnecting: Bool = false
         let isWaitingForNetwork: Bool
         let isRetrying: Bool
         let isUnavailable: Bool
@@ -18,7 +19,7 @@ struct RemoteTaskRecoveryView: View {
         var onDismissHostStall: (() -> Void)? = nil
 
         var needsBanner: Bool {
-            isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
+            isConnecting || isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
         }
     }
 
@@ -69,9 +70,14 @@ struct RemoteTaskRecoveryView: View {
             }
             if shouldShow {
                 let pendingOutbox = store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
+                let isInitialConnecting = !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+                    && connectionStatus?.isConnecting == true
+                    && connectionStatus?.isSilentRecovering != true
+                    && connectionStatus?.isRetrying != true
+                    && connectionStatus?.isUnavailable != true
                 let calmRetry = !isAuthRequired && !isWaitingForNetwork && !pendingOutbox && (connectionStatus?.isSilentRecovering == true)
                 HStack(spacing: 10) {
-                    if calmRetry {
+                    if isInitialConnecting || calmRetry {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
@@ -80,6 +86,8 @@ struct RemoteTaskRecoveryView: View {
                         Text("配对已失效")
                     } else if pendingOutbox {
                         Text("消息已保存，等待送达确认")
+                    } else if isInitialConnecting {
+                        Text("正在连接中")
                     } else if calmRetry {
                         Text("正在恢复连接…")
                     } else if let headline = connectionStatus?.diagnosis?.headline {
@@ -92,12 +100,14 @@ struct RemoteTaskRecoveryView: View {
                         Text("暂时无法同步")
                     }
                     Spacer(minLength: 8)
-                    if !calmRetry, let diag = connectionStatus?.diagnosis {
+                    if !isInitialConnecting && !calmRetry, let diag = connectionStatus?.diagnosis {
                         Button("诊断") { presentedDiagnosis = PresentedDiagnosis(diagnosis: diag) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("remote.connectionDiagnosis")
                     }
-                    if !isAuthRequired {
+                    if isInitialConnecting {
+                        EmptyView()
+                    } else if !isAuthRequired {
                         Button {
                             retrying = true
                             Task {

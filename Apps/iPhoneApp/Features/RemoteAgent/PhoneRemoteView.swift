@@ -193,6 +193,7 @@ private struct RemoteConversationView: View {
                         onSentQuickReply: {
                             composerScroll.requestLatest()
                             sendFailure = nil
+                            agent.connectionManager.wakeIfBackedOff()
                         },
                         onError: { sendFailure = $0 }
                     )
@@ -207,6 +208,7 @@ private struct RemoteConversationView: View {
                 onSent: {
                     sendFailure = nil
                     composerScroll.requestLatest()
+                    agent.connectionManager.wakeIfBackedOff()
                 },
                 onOpenToday: openToday,
                 onOpenNotebook: { openNotebook(nil) },
@@ -221,6 +223,7 @@ private struct RemoteConversationView: View {
             RemoteTaskRecoveryView(
                 store: store,
                 connectionStatus: .init(
+                    isConnecting: agent.connectionManager.state == .checking && !agent.connectionManager.isProbingLiveSession,
                     isWaitingForNetwork: agent.connectionManager.state == .waitingForNetwork,
                     isRetrying: agent.connectionManager.state == .retrying,
                     isUnavailable: agent.connectionManager.state == .unavailable,
@@ -291,6 +294,7 @@ private struct RemoteConversationView: View {
                 onSent: {
                     sendFailure = nil
                     composerScroll.requestLatest()
+                    agent.connectionManager.wakeIfBackedOff()
                 },
                 onPreviewAttachment: { previewAttachment = $0 },
                 onError: { sendFailure = $0 }

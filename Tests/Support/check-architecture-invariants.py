@@ -480,6 +480,21 @@ def main() -> int:
           "chat.js: must guard cold-start entry scroll placement against non-user stale scrollY=0 events and sync native scrollView")
     check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "syncNativeEntryScroll(" in chat_renderer,
           "ChatRendererView.swift: must reset nativeEntryPlaced on recovery, reset sentScroll on reloadDocument, and sync native UIScrollView on cold start")
+    recovery_view = read("Apps/ClientUI/RemoteTaskRecoveryView.swift")
+    phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
+    check("var isConnecting: Bool = false" in recovery_view
+          and '"正在连接中"' in recovery_view
+          and "isConnecting: agent.connectionManager.state == .checking" in phone_remote_view
+          and '"正在连接中"' in phone_root,
+          "RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display calm connecting indicator while connecting and hide when ready")
+    check("breakDERP: Bool = false" in embedded_tailnet
+          and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote,
+          "EmbeddedTailnet & PhoneRemoteAgent: must break half-open DERP and reset Go h2c lanes on long foreground resume and manual reconnect")
+    check("defaultMaxRetryBackoff: TimeInterval = 20.0" in conn_mgr
+          and "func wakeIfBackedOff()" in conn_mgr
+          and "wakeIfBackedOff()" in phone_remote_view
+          and "wakeIfBackedOff()" in phone_root,
+          "PhoneMacConnectionManager & views: must bound foreground retry backoff at 20s and wake immediately on explicit user send")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

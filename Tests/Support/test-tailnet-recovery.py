@@ -1013,6 +1013,16 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let cancelElapsed = cancelStart.duration(to: .now)
         precondition(cancelElapsed < .milliseconds(200), "Cancelled caller must return promptly from checkProxyIfNeeded; took \(cancelElapsed)")
         Probe.setWakeDelay(nil)
+        // Verify long foreground suspension recovery breaks half-open DERP and resets Go h2c lanes on attempt #1.
+        Probe.resetWakes()
+        Probe.resetDirectStats(failNext: 0)
+        directNet.suspendSessions()
+        await directNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(Probe.wakes.contains(true), "Long suspension ensureForegroundReady(breakDERP: true) must break half-open DERP")
+        let afterLongSuspendStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        afterLongSuspendStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == true,
+                     "First direct dial after suspendSessions/longForeground must reset stale Go h2c lane")
         try await verifyCoalescedReadinessPolling(directNet)
         await directNet.close()
         Probe.useHealthyProxy(true)
