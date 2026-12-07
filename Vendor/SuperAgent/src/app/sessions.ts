@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -80,7 +80,145 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
  * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
  * job wait its timeout; the router preset ends both after 5 seconds.
  */
-function momoMemoryPromptBlock(): string {
+/** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and verbatim retention tail. */
+export const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 120_000
+export const MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 16_000
+export const MIN_ORCHESTRATOR_CAP_CONTEXT_WINDOW = 64_000
+export const ORCHESTRATOR_RETAIN_TOKENS = 24_000
+const ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS = 3
+
+/**
+ * Compute the effective orchestrator context compaction cap and verbatim retention tail for a model's context window.
+ * Keeps long-context models (e.g. 1M Gemini) below 120K while scaling safely for medium windows (e.g. 128K -> 89,600),
+ * and returns `null` for small windows (`<= 64_000`) so the custom hook defers to DSH's built-in threshold instead of thrashing.
+ */
+export function orchestratorContextCap(
+  contextWindow?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): { cap: number; retainTokens: number } | null {
+  const raw = env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS?.trim()
+  const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+  const configured = Number.isSafeInteger(parsed) && parsed >= MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS
+    ? parsed
+    : DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS
+  let cap = configured
+  if (typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0) {
+    if (contextWindow <= MIN_ORCHESTRATOR_CAP_CONTEXT_WINDOW) return null
+    cap = Math.min(configured, Math.floor(contextWindow * 0.7))
+  }
+  const retainTokens = Math.min(ORCHESTRATOR_RETAIN_TOKENS, Math.floor(cap * 0.25))
+  return { cap, retainTokens }
+}
+
+/** Structural views of optional DSH compaction/metering services resolved at runtime without adding package dependencies. */
+interface MeterNode { readonly seq: SessionSeq; readonly tokens: number }
+interface TokenMeterLike {
+  measure(session: Agent['session'], header?: unknown): { totalTokens: number; nodes: readonly MeterNode[] }
+}
+interface CompactionLike {
+  compactRegion(start: SessionSeq, end: SessionSeq, agent: Agent, signal?: AbortSignal): Promise<unknown>
+}
+interface PresetRegistryLike {
+  presetForSession?: (session: Agent['session']) => string | null
+  serviceFor?: (agent: { ctx: Context }, name: string) => unknown
+}
+interface ContextCapGuardState {
+  seenSteps: number
+  retryAtTokens: number | null
+  backoffUntilStep: number
+  consecutiveFailures: number
+}
+
+function isCompactionSummaryEvent(event: { type: string; data?: unknown } | undefined): boolean {
+  if (event?.type !== 'user/message') return false
+  const data = event.data as { source?: { kind?: unknown }; message?: { source?: { kind?: unknown } } } | undefined
+  return data?.source?.kind === 'compact-checkpoint' || data?.message?.source?.kind === 'compact-checkpoint'
+}
+
+/**
+ * Select the oldest tool-pairing-balanced surface span to summarize while keeping `retainTokens` verbatim at the tail.
+ * Mirrors `@deepseek-ai/dsh-compaction-basic`'s `selectCompactableRange` + tool-pairing invariant so surface node 0
+ * (`system/message`) is never compacted, no assistant tool-call/result pair is ever split, and a range consisting solely
+ * of prior compaction summary checkpoint(s) is never re-summarized.
+ */
+export function selectBalancedCompactionRange(
+  session: {
+    surface?: { nodes?: readonly SessionSeq[] }
+    eventAt?: (seq: SessionSeq) => { type: string; data?: unknown } | undefined
+  },
+  pricedNodes: readonly MeterNode[],
+  retainTokens: number,
+): { start: SessionSeq; end: SessionSeq } | null {
+  const surfaceNodes = session.surface?.nodes
+  if (!surfaceNodes || !session.eventAt || pricedNodes.length === 0 || surfaceNodes.length !== pricedNodes.length) return null
+  if (surfaceNodes.some((seq, index) => seq !== pricedNodes[index]?.seq)) return null
+  const firstIdx = session.eventAt(surfaceNodes[0]!)?.type === 'system/message' ? 1 : 0
+  if (surfaceNodes.length <= firstIdx + 1) return null
+
+  // Compute tool-call nesting depth immediately before each surface index.
+  const balancedBefore: boolean[] = new Array(surfaceNodes.length + 1).fill(false)
+  let openToolCalls = 0
+  balancedBefore[0] = true
+  for (let i = 0; i < surfaceNodes.length; i++) {
+    const event = session.eventAt(surfaceNodes[i]!)
+    if (event?.type === 'assistant/message') {
+      const content = (event.data as { message?: { content?: readonly { type?: string }[] } } | undefined)?.message?.content
+      if (Array.isArray(content)) openToolCalls += content.filter(block => block?.type === 'tool-call').length
+    } else if (event?.type === 'tool/result') {
+      openToolCalls -= 1
+    }
+    if (openToolCalls < 0) return null
+    balancedBefore[i + 1] = openToolCalls === 0
+  }
+
+  let accumulated = 0
+  let keepFromIdx = pricedNodes.length
+  for (let i = pricedNodes.length - 1; i >= 0; i--) {
+    accumulated += pricedNodes[i]!.tokens
+    keepFromIdx = i
+    if (accumulated >= retainTokens) break
+  }
+  if (keepFromIdx <= firstIdx) return null
+  while (keepFromIdx > firstIdx && !balancedBefore[keepFromIdx]) keepFromIdx -= 1
+  if (keepFromIdx <= firstIdx) return null
+
+  let hasNonSummary = false
+  for (let i = firstIdx; i < keepFromIdx; i++) {
+    if (!isCompactionSummaryEvent(session.eventAt(surfaceNodes[i]!))) {
+      hasNonSummary = true
+      break
+    }
+  }
+  if (!hasNonSummary) return null
+  return { start: surfaceNodes[firstIdx]!, end: surfaceNodes[keepFromIdx - 1]! }
+}
+
+/** Static MoMo Life-Context, Dream maintenance, and fact-boundary guidance kept in byte-stable surface node 0. */
+const MOMO_MEMORY_STATIC_GUIDANCE = [
+  '## MoMo 共享长期记忆与 Dream 工作规范',
+  '### 全维 Life Context 融会贯通与动态检索\n回答问题、规划任务或评估录音/态势时，把用户的核心画像（家庭成员、宠物、常驻城市与办公/居住空间、作息运动与个人偏好）、跨日记忆、实时态势（`situation`）和历史原音视为有机整体加以利用，而不是只盯着当前单句字面意思。遇到人名、昵称、宠物（及同音别称如“皮皮/屁屁”）、生活习惯或过往主线时，主动使用 `search_memory`（支持最多 3 个 `alternative_queries` 覆盖同义词/别称）检索全部 Markdown 笔记、历史录音与聊天，再用 `read_memory_evidence(id, revision)` 核对原文并按 `next_offset` 续读（主控亦可通过 `"$DSH_SUPERAGENT_MOMO_CLI" search-memory` 与 `situation` 快速查证）。懂他的生活全貌是为了判断更准、配合更默契，对外与对内表达保持自然克制，不生硬背诵记忆。',
+  `### 记忆订正、说话人声纹回写与多级目录自由组织工作流\n`
+    + `当用户指出某段记忆/日志总结有误，告知说话人归属，或要求整理记忆目录结构时：\n`
+    + `1. 若涉及录音事实或说话人，立即使用 \`search_recordings\` / \`read_recording\` 找到对应录音 \`source_id\` 及精确的 \`span_ids\`；\n`
+    + `2. 若用户仅排除一个人，调用 exclude_recording_speaker，按明确范围传片段或带时区的起始日期，并保留未知身份。有依据时调用 \`relabel_recording_speakers\` 创建标注建议；系统在聊天请求用户同意，只有 applied 回执才表示录音标签已修正，pending 不修改声纹库（若原标签已是具名人或“我”仅局部串轨，必须传精确 \`span_ids\` + \`scope="selection"\` 避免误改同场其他发言；若原标签是整组匿名 \`[说话人 N]\` 可用 \`scope="cluster"\`）；\n`
+    + `3. 按新证据排查受影响的笔记并用 \`read_memory_notebook\` / \`write_memory_notebook\` / \`move_memory_notebook\` / \`remove_memory_notebook\` / \`update_core_memory\` 同步订正所有受影响的笔记与 \`BRIEFING.md\` / \`MEMORY.md\` / \`USER.md\`，顺手清除正文中残留的调试字样或冗长免责套话。\n`
+    + `4. **多级目录自由有机组织与断舍离**：\`memories/\` 支持任意自然的目录结构，不为单篇短文硬套死板分类。优先用 \`mode="replace"\` 重整结构、确保首行有清晰的 \`# 一级标题\`，主动合并重叠碎片、用 \`move_memory_notebook\` 归整、用 \`remove_memory_notebook\` 删除过时/冗余活页。`,
+  '### 立体生活理解与事实边界\n不仅关注工作项目，也主动从跨日原音转录、聊天与 `phone_context`/位置快照中沉淀用户的真实生活图景（家庭与同住关系、宠物名字/品种/习性、常驻城市与家/办公地点、通勤与生活节律），把稳定事实精简更新进 `USER.md` / `MEMORY.md` 及自然组织的活页。注意区分真实家庭对话与手机/电脑外放的短视频旁白、赛事直播或同事家事；结合精度与跨日规律理解位置，夜间不机械等于家、日程只是计划、听到声音不证明同地、匿名编号不跨录音混同。不以认全路人为目标：仅在改善当前真实任务（`importance="task"`）或跨日重要家人/熟人（`importance="recurring"` 且附 `supporting_source_ids` 与具体 `benefit`）时提交声纹标注候选，滚动 24 小时最多由统一投递器询问一人一次。',
+].join('\n\n')
+
+/** Returns byte-stable MoMo memory policy guidance for surface node 0 when MoMo runtime is active. */
+export function momoMemoryGuidanceBlock(): string {
+  return process.env.MOMO_DATA_DIR?.trim() ? MOMO_MEMORY_STATIC_GUIDANCE : ''
+}
+
+/**
+ * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
+ * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
+ * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
+ * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
+ * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
+ */
+export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {}): string {
   const dataDir = process.env.MOMO_DATA_DIR?.trim()
   if (!dataDir) return ''
   const memDir = existsSync(join(dataDir, 'memories')) ? join(dataDir, 'memories') : join(dataDir, 'hermes/memories')
@@ -98,48 +236,46 @@ function momoMemoryPromptBlock(): string {
   if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`)
   const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 1800)
   if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`)
-  const briefingMd = readMd('BRIEFING.md', 2400)
-  if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`)
-  const vaultCandidates: { relPath: string; title: string; mtimeMs: number }[] = []
+  if (options.includeBriefing) {
+    const briefingMd = readMd('BRIEFING.md', 2400)
+    if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`)
+  }
+  const vaultCandidates: { relPath: string; name: string; mtimeMs: number }[] = []
   const collectVaultMd = (relDir: string, depth: number) => {
-    if (depth > 6 || vaultCandidates.length >= 240) return
+    if (depth > 6 || vaultCandidates.length >= 4096) return
     try {
       const absDir = relDir ? join(memDir, relDir) : memDir
       const entries = readdirSync(absDir, { withFileTypes: true })
         .filter(e => !e.name.startsWith('.'))
+        .sort((a, b) => a.name.localeCompare(b.name))
       for (const entry of entries) {
-        if (vaultCandidates.length >= 240) break
+        if (vaultCandidates.length >= 4096) break
         const relPath = relDir ? `${relDir}/${entry.name}` : entry.name
         if (entry.isDirectory()) {
           collectVaultMd(relPath, depth + 1)
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
           if (!relDir && ['MEMORY.MD', 'USER.MD', 'BRIEFING.MD', 'PROACTIVE_PREFERENCES.MD'].includes(entry.name.toUpperCase())) continue
-          const absFile = join(memDir, relPath)
-          const mtimeMs = statSync(absFile).mtimeMs
-          const raw = readMd(relPath, 240)
-          const title = (raw.split('\n')[0] ?? entry.name).replace(/^#+\s*/, '').trim()
-          vaultCandidates.push({ relPath, title, mtimeMs })
+          let mtimeMs = 0
+          try { mtimeMs = statSync(join(absDir, entry.name)).mtimeMs } catch {}
+          vaultCandidates.push({ relPath, name: entry.name, mtimeMs })
         }
       }
     } catch {}
   }
   collectVaultMd('', 0)
-  vaultCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath))
-  const notesIndex = vaultCandidates.slice(0, 80).map(item => `- \`${item.relPath}\` — ${item.title}`)
+  // Pick the active Top-80 notes by recency, then path-sort that set so touches inside the Top-80 keep order stable
+  // (promoting a >80th note into Top-80 refreshes only the tail context snapshot, never surface node 0).
+  vaultCandidates.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.relPath.localeCompare(b.relPath))
+  const selected = vaultCandidates.slice(0, 80).sort((a, b) => a.relPath.localeCompare(b.relPath))
+  const notesIndex = selected.map(item => {
+    const raw = readMd(item.relPath, 240)
+    const title = (raw.split('\n')[0] ?? item.name).replace(/^#+\s*/, '').trim()
+    return `- \`${item.relPath}\` — ${title}`
+  })
   if (notesIndex.length > 0) {
-    sections.push(`### Markdown 记忆库近期活跃索引（按更新时间排序，最多 80 条，完整内容通过 search_memory 检索）\n${notesIndex.join('\n')}`)
+    sections.push(`### Markdown 记忆库活跃索引（最近更新最多 80 条，按路径稳定排序，完整内容通过 search_memory 检索）\n${notesIndex.join('\n')}`)
   }
-  sections.push('### 全维 Life Context 融会贯通与动态检索\n回答问题、规划任务或评估录音/态势时，把用户的核心画像（家庭成员、宠物、常驻城市与办公/居住空间、作息运动与个人偏好）、跨日记忆、实时态势（`situation`）和历史原音视为有机整体加以利用，而不是只盯着当前单句字面意思。遇到人名、昵称、宠物（及同音别称如“皮皮/屁屁”）、生活习惯或过往主线时，主动使用 `search_memory`（支持最多 3 个 `alternative_queries` 覆盖同义词/别称）检索全部 Markdown 笔记、历史录音与聊天，再用 `read_memory_evidence(id, revision)` 核对原文并按 `next_offset` 续读（主控亦可通过 `"$DSH_SUPERAGENT_MOMO_CLI" search-memory` 与 `situation` 快速查证）。懂他的生活全貌是为了判断更准、配合更默契，对外与对内表达保持自然克制，不生硬背诵记忆。')
-  sections.push(
-    `### 记忆订正、说话人声纹回写与多级目录自由组织工作流\n`
-    + `当用户指出某段记忆/日志总结有误，告知说话人归属，或要求整理记忆目录结构时：\n`
-    + `1. 若涉及录音事实或说话人，立即使用 \`search_recordings\` / \`read_recording\` 找到对应录音 \`source_id\` 及精确的 \`span_ids\`；\n`
-    + `2. 若用户仅排除一个人，调用 exclude_recording_speaker，按明确范围传片段或带时区的起始日期，并保留未知身份。有依据时调用 \`relabel_recording_speakers\` 创建标注建议；系统在聊天请求用户同意，只有 applied 回执才表示录音标签已修正，pending 不修改声纹库（若原标签已是具名人或“我”仅局部串轨，必须传精确 \`span_ids\` + \`scope="selection"\` 避免误改同场其他发言；若原标签是整组匿名 \`[说话人 N]\` 可用 \`scope="cluster"\`）；\n`
-    + `3. 按新证据排查受影响的笔记并用 \`read_memory_notebook\` / \`write_memory_notebook\` / \`move_memory_notebook\` / \`remove_memory_notebook\` / \`update_core_memory\` 同步订正所有受影响的笔记与 \`BRIEFING.md\` / \`MEMORY.md\` / \`USER.md\`，顺手清除正文中残留的调试字样或冗长免责套话。\n`
-    + `4. **多级目录自由有机组织与断舍离**：\`memories/\` 支持任意自然的目录结构，不为单篇短文硬套死板分类。优先用 \`mode="replace"\` 重整结构、确保首行有清晰的 \`# 一级标题\`，主动合并重叠碎片、用 \`move_memory_notebook\` 归整、用 \`remove_memory_notebook\` 删除过时/冗余活页。`
-  )
-  sections.push('### 立体生活理解与事实边界\n不仅关注工作项目，也主动从跨日原音转录、聊天与 `phone_context`/位置快照中沉淀用户的真实生活图景（家庭与同住关系、宠物名字/品种/习性、常驻城市与家/办公地点、通勤与生活节律），把稳定事实精简更新进 `USER.md` / `MEMORY.md` 及自然组织的活页。注意区分真实家庭对话与手机/电脑外放的短视频旁白、赛事直播或同事家事；结合精度与跨日规律理解位置，夜间不机械等于家、日程只是计划、听到声音不证明同地、匿名编号不跨录音混同。不以认全路人为目标：仅在改善当前真实任务（`importance="task"`）或跨日重要家人/熟人（`importance="recurring"` 且附 `supporting_source_ids` 与具体 `benefit`）时提交声纹标注候选，滚动 24 小时最多由统一投递器询问一人一次。')
-  return sections.length > 0 ? `\n\n## MoMo 共享长期记忆与 Dream Markdown 活页笔记本\n${sections.join('\n\n')}` : ''
+  return sections.length > 0 ? `## MoMo 共享长期记忆与 Dream Markdown 活页笔记本\n${sections.join('\n\n')}` : ''
 }
 
 function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
@@ -350,14 +486,32 @@ export class Sessions {
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
     // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.
+    // Keep surface node 0 invariant across memory/briefing updates (only static MoMo guidance lives here);
+    // dynamic USER/MEMORY/PROACTIVE_PREFERENCES + vault index are injected at the tail via `systemPrompt.context(...)`.
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       const mandate = current ? mandateInstructions(current.mandate, host.store.settings().policy.rules) : ''
       const guidance = creator ? `\n${CREATOR_GUIDANCE}` : ''
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${mandate}${guidance}${momoMemoryPromptBlock()}`
+      const momoGuidance = momoMemoryGuidanceBlock()
+      const staticGuidance = momoGuidance ? `\n\n${momoGuidance}` : ''
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${mandate}${guidance}${staticGuidance}`
     }, ...(master ? { complete: true } : {}) }))
+    if (typeof agent.ctx.systemPrompt.context === 'function') {
+      binding.disposers.push(agent.ctx.systemPrompt.context({
+        name: 'momo-memory',
+        order: 300,
+        interpolate: false,
+        required: true,
+        text: () => momoMemoryPromptBlock({ includeBriefing: !master }),
+      }))
+    } else if (process.env.MOMO_DATA_DIR?.trim()) {
+      this.ctx.logger.warn(
+        'dsh-superagent cannot inject momo-memory for %s: host systemPrompt.context() is unavailable on this DSH version',
+        agent.id,
+      )
+    }
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
       if (creator) {
@@ -376,11 +530,98 @@ export class Sessions {
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))),
+        this.installOrchestratorContextCap(agent))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id, creator))
     }
+  }
+  /**
+   * Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
+   * summarize cleanly back to ~24K instead of crossing 200K pricing cliffs; Worker sessions keep their full model window.
+   * Re-measures after compaction to latch a high-water threshold on non-convergence/no-ops and backs off on failures.
+   */
+  private installOrchestratorContextCap(agent: Agent): () => void {
+    const state: ContextCapGuardState = {
+      seenSteps: 0,
+      retryAtTokens: null,
+      backoffUntilStep: 0,
+      consecutiveFailures: 0,
+    }
+    return agent.ctx.on('agent/pre-step', async ({ signal, modelSelection }, next) => {
+      const decision = await next()
+      if (decision.kind === 'reject' || signal.aborted) return decision
+      state.seenSteps += 1
+      if (state.seenSteps < state.backoffUntilStep) return decision
+      try {
+        await this.compactOrchestratorIfOverCap(agent, signal, state, modelSelection)
+      } catch (error: unknown) {
+        if (!signal.aborted) {
+          state.consecutiveFailures += 1
+          const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures)
+          state.backoffUntilStep = state.seenSteps + backoffSteps
+          this.ctx.logger.warn(
+            'dsh-superagent orchestrator context-cap compaction failed: %s; backing off for %d steps',
+            String(error),
+            backoffSteps,
+          )
+        }
+      }
+      return decision
+    }, { prepend: true })
+  }
+  private async compactOrchestratorIfOverCap(
+    agent: Agent,
+    signal: AbortSignal,
+    state: ContextCapGuardState,
+    modelSelection?: { readonly provider?: string; readonly model?: string },
+  ): Promise<void> {
+    const header = agent.session.requestHeader()
+    const provider = modelSelection?.provider ?? header?.config?.provider
+    const model = modelSelection?.model ?? header?.config?.model
+    if (!provider || !model) return
+    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
+    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
+    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return
+    const requestContext = (
+      agent.session as { requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined }
+    ).requestContext?.()
+    let contextWindow = requestContext?.provider === provider && requestContext?.model === model
+      ? requestContext.contextWindow
+      : undefined
+    if (contextWindow === undefined) {
+      const llm = this.ctx.get('llm') as { resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ context?: { contextWindow?: number } }> } | undefined
+      contextWindow = (await llm?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow
+    }
+    const limits = orchestratorContextCap(contextWindow)
+    if (!limits) return
+    const { cap, retainTokens } = limits
+    const measurement = meter.measure(agent.session, header)
+    if (measurement.totalTokens < cap) {
+      state.retryAtTokens = null
+      state.consecutiveFailures = 0
+      state.backoffUntilStep = 0
+      return
+    }
+    if (state.retryAtTokens !== null && measurement.totalTokens < state.retryAtTokens) return
+    const range = selectBalancedCompactionRange(agent.session as Parameters<typeof selectBalancedCompactionRange>[0], measurement.nodes, retainTokens)
+    if (!range) {
+      state.retryAtTokens = measurement.totalTokens + retainTokens
+      return
+    }
+    const result = await compaction.compactRegion(range.start, range.end, agent, signal)
+    const after = meter.measure(agent.session, header)
+    if (result == null) {
+      state.retryAtTokens = Math.max(measurement.totalTokens, after.totalTokens) + retainTokens
+    } else if (after.totalTokens >= cap) {
+      state.retryAtTokens = after.totalTokens + retainTokens
+    } else {
+      state.retryAtTokens = null
+    }
+    state.consecutiveFailures = 0
+    state.backoffUntilStep = 0
   }
   /**
    * Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection
@@ -388,7 +629,7 @@ export class Sessions {
    */
   private routed(agent: Agent): boolean {
     try {
-      const presets = this.ctx.get('agentPresets') as { presetForSession?: (session: Agent['session']) => string | null } | undefined
+      const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
       const projections = this.ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
       const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
         : projections?.stateOf?.(agent.session, 'agentPreset')

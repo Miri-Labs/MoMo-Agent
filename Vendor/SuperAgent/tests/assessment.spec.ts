@@ -9,6 +9,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { deferred } from './fixtures/async.ts'
 import { githubKind } from '../src/sources/github.ts'
+import { admissionContext } from '../src/sources/admission-context.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 
 /** Assessor fixture backed by in-memory repositories and fake GitHub Issue and file reads. */
@@ -180,4 +181,154 @@ it('lets the main Session read on from the cursor its loaded window ends with, a
   s2.engine.receive(long); s2.engine.receive({ ...issue(3), threads: issue(1).threads }); s2.engine.evaluateDue()
   const other = await s2.assessor.context('issue-3', signal) as { batch: Record<string, unknown>[] }
   expect(other.batch).toEqual([expect.objectContaining({ trigger_id: 'long', chars: long.text.length, read: 'trigger/long' })])
+})
+
+it('collapses distant out-of-window stubs into omitted counts only for MoMo sources while preserving GitHub stubs', async () => {
+  const bodies = Array.from({ length: 45 }, (_, i) => `passage ${i}: discussion content ${i}.`)
+  // Non-MoMo (GitHub) keeps individual stub IDs and previews unchanged.
+  const gh = setup('inferred', bodies)
+  const ghTrigger = { ...issue(1), id: 'c25', text: bodies[25]!, url: 'https://github.com/acme/widgets/issues/1#c25', meta: { number: 1,
+    kind: 'comment' } }
+  gh.engine.receive(ghTrigger); gh.engine.evaluateDue()
+  const ghResult = await gh.assessor.context('c25', signal) as { thread: { messages: Record<string, unknown>[] } }
+  expect(ghResult.thread.messages.some(item => typeof item.omitted === 'number')).toBe(false)
+  expect(ghResult.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c10' && 'preview' in item)).toBe(true)
+
+  // MoMo sources collapse distant out-of-window stubs into `{ omitted }` while keeping nearby stubs readable.
+  const momoMessages = bodies.map((text, i) => ({ id: `momo-msg-${i}`, from: 'owner', at: new Date(Date.UTC(2026, 8, 9, 0, i)).toISOString(), text }))
+  const momoContext = {
+    messageId: 'momo-msg-25',
+    read: async () => ({ messages: momoMessages, body: { thread_id: 'chat:1' } }),
+    images: () => [],
+    image: async () => { throw new Error('No images') },
+  }
+  const momo = setup('inferred', undefined, () => momoContext)
+  const momoTrigger = {
+    ...issue(1),
+    id: 'momo:chat:25',
+    source: 'momo',
+    threads: [{ source: 'momo', id: 'chat:1' }],
+    actor: { source: 'momo', id: 'owner' },
+    text: bodies[25]!,
+    url: undefined,
+    meta: { stream: 'chat', messageId: 'momo-msg-25' },
+  }
+  momo.engine.receive(momoTrigger); momo.engine.evaluateDue()
+  const momoResult = await momo.assessor.context('momo:chat:25', signal) as { thread: { messages: Record<string, unknown>[] } }
+  const omitted = momoResult.thread.messages.filter(item => typeof item.omitted === 'number')
+  expect(omitted.length).toBeGreaterThanOrEqual(2)
+  const totalOmitted = omitted.reduce((sum, item) => sum + Number(item.omitted), 0)
+  // 45 messages total; first 5 (0..4) + 11 window (20..30) + 3 nearby stubs on each side (17..19, 31..33) = 22 shown; remaining 23 collapsed.
+  expect(totalOmitted).toBe(23)
+  expect(momoResult.thread.messages.some(item => item.id === 'momo-msg-17' && 'preview' in item)).toBe(true)
+  expect(momoResult.thread.messages.some(item => item.id === 'momo-msg-33' && 'preview' in item)).toBe(true)
+  expect(momoResult.thread.messages.some(item => item.id === 'momo-msg-10')).toBe(false)
+})
+
+it('limits momo transcript admission context to page 1 with includeBody=false and caps trigger text at 2400 chars', async () => {
+  const calls: { cursor?: string; includeBody?: boolean }[] = []
+  const context = {
+    messageId: 'transcript:s1:r9',
+    read: async (_commands: Commands, _part: string, cursor?: string, options?: { includeBody?: boolean }) => {
+      calls.push({ cursor, includeBody: options?.includeBody })
+      return {
+        messages: [
+          { id: 'rec-s1-p20', from: 'owner', at: '2026-12-07T04:00:00Z', text: 'earlier passage' },
+          { id: 'transcript:s1:r9', from: 'owner', at: '2026-12-07T04:05:00Z', text: 'latest passage' },
+        ],
+        next: 'before:20',
+        body: { source_id: 's1' },
+      }
+    },
+    images: () => [],
+    image: async () => { throw new Error('No images') },
+  }
+  const s = setup('inferred', undefined, () => context)
+  const hugeText = '录音转写正文。'.repeat(600)
+  const trigger = {
+    ...issue(1),
+    id: 'momo:transcript:s1:r9',
+    source: 'momo',
+    threads: [{ source: 'momo', id: 'transcript:s1:s0' }],
+    actor: { source: 'momo', id: 'recorder' },
+    text: hugeText,
+    meta: { stream: 'transcripts', messageId: 'transcript:s1:r9', sourceId: 's1' },
+  }
+  s.engine.receive(trigger); s.engine.evaluateDue()
+  const result = await s.assessor.context('momo:transcript:s1:r9', signal) as {
+    text: string; chars?: number; thread: { next_cursor?: string; loaded_messages: number }
+  }
+  expect(calls).toEqual([{ cursor: undefined, includeBody: false }])
+  expect(result.thread.loaded_messages).toBe(2)
+  expect(result.thread.next_cursor).toBe('before:20')
+  expect(result.chars).toBe(hugeText.length)
+  expect(result.text.length).toBe(2401)
+})
+
+it('preserves strict chronological order across multi-page before: cursors and caps non-transcript MoMo sourceId triggers to page 1', async () => {
+  const pages: Record<string, { messages: { id: string; from: string; at: string; text: string }[]; next?: string }> = {
+    '': {
+      messages: [
+        { id: 'p20', from: 'owner', at: '2026-12-07T04:20:00Z', text: 'passage 20' },
+        { id: 'p21', from: 'owner', at: '2026-12-07T04:21:00Z', text: 'passage 21' },
+      ],
+      next: 'before:20',
+    },
+    'before:20': {
+      messages: [
+        { id: 'p18', from: 'owner', at: '2026-12-07T04:18:00Z', text: 'passage 18' },
+        { id: 'p19', from: 'owner', at: '2026-12-07T04:19:00Z', text: 'passage 19' },
+      ],
+      next: 'before:18',
+    },
+    'before:18': {
+      messages: [
+        { id: 'p16', from: 'owner', at: '2026-12-07T04:16:00Z', text: 'passage 16' },
+        { id: 'p17', from: 'owner', at: '2026-12-07T04:17:00Z', text: 'passage 17' },
+      ],
+    },
+  }
+  const backwardContext = {
+    messageId: 'p21',
+    read: async (_commands: Commands, _part: string, cursor?: string) => ({
+      ...pages[cursor ?? '']!,
+      body: { source_id: 's1' },
+    }),
+    images: () => [],
+    image: async () => { throw new Error('No images') },
+  }
+  const loaded = await admissionContext(backwardContext, {} as Commands, 3)
+  expect(loaded.messages.map(m => m.id)).toEqual(['p16', 'p17', 'p18', 'p19', 'p20', 'p21'])
+  expect(loaded.complete).toBe(true)
+
+  // Non-transcript MoMo trigger carrying sourceId (e.g. life_signals / chat reference) also stops at page 1 in MasterAssessor.
+  const calls: (string | undefined)[] = []
+  const singlePageContext = {
+    messageId: 'sig:s1:1',
+    read: async (_commands: Commands, _part: string, cursor?: string) => {
+      calls.push(cursor)
+      return {
+        messages: [{ id: 'sig:s1:1', from: 'owner', at: '2026-12-07T04:21:00Z', text: 'signal with source_id' }],
+        next: 'before:10',
+        body: { source_id: 's1' },
+      }
+    },
+    images: () => [],
+    image: async () => { throw new Error('No images') },
+  }
+  const s = setup('inferred', undefined, () => singlePageContext)
+  const trigger = {
+    ...issue(1),
+    id: 'momo:signal:s1:1',
+    source: 'momo',
+    threads: [{ source: 'momo', id: 'chat:ref' }],
+    actor: { source: 'momo', id: 'owner' },
+    text: 'signal referencing recording',
+    meta: { stream: 'life_signals', messageId: 'sig:s1:1', sourceId: 's1' },
+  }
+  s.engine.receive(trigger); s.engine.evaluateDue()
+  const assessed = await s.assessor.context('momo:signal:s1:1', signal) as { thread: { next_cursor?: string; loaded_messages: number } }
+  expect(calls).toEqual([undefined])
+  expect(assessed.thread.loaded_messages).toBe(1)
+  expect(assessed.thread.next_cursor).toBe('before:10')
 })
