@@ -12,6 +12,9 @@ final class CaptureMeter {
     @ObservationIgnored private var presented = true
     @ObservationIgnored private var lastTick: TimeInterval?
     @ObservationIgnored private var visibleSince: TimeInterval?
+    #if DEBUG && targetEnvironment(simulator)
+    @ObservationIgnored private var showcaseFrozen = false
+    #endif
 
     func setVisible(_ value: Bool, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard value != visible else { return }
@@ -49,6 +52,9 @@ final class CaptureMeter {
     }
 
     func record(rms: Float, at uptime: TimeInterval) {
+        #if DEBUG && targetEnvironment(simulator)
+        if showcaseFrozen { return }
+        #endif
         guard visible, presented else { return }
         let tick = (uptime * 10).rounded(.down)
         guard tick.isFinite, tick >= 0 else { return }
@@ -99,6 +105,21 @@ final class CaptureMeter {
         lastTick = nil
         visibleSince = nil
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Static speech-like envelope for simulator showcase screenshots (no live mic signal in sim).
+    func seedShowcaseWaveform() {
+        let wave: [Float] = [
+            0.08, 0.14, 0.24, 0.38, 0.22, 0.16, 0.34, 0.56, 0.44, 0.26,
+            0.32, 0.62, 0.78, 0.52, 0.36, 0.68, 0.58, 0.30, 0.46, 0.72,
+            0.48, 0.28, 0.18, 0.40, 0.30, 0.16, 0.22, 0.12, 0.08
+        ]
+        samples = wave
+        history = wave
+        lastTick = nil
+        showcaseFrozen = true
+    }
+    #endif
 
     static func strength(for rms: Float) -> Double {
         guard rms.isFinite, rms > 0 else { return 0 }

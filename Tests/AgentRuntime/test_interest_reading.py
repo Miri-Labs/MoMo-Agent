@@ -1,6 +1,7 @@
 """Unit tests for Dayflow-inspired 'Related to your interests' morning briefing pipeline."""
 from __future__ import annotations
 
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -459,12 +460,13 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
 
     async def test_reading_feed_feedback_and_image_routes(self) -> None:
         headers = {"Authorization": "Bearer test-secret-key"}
+        today = datetime.now().date().isoformat()
         store = ir.InterestReadingStore(self.data_dir)
         store.images_dir.mkdir(parents=True, exist_ok=True)
         img_name = "abcdef0123456789abcdef01.jpg"
         (store.images_dir / img_name).write_bytes(_make_jpeg_bytes(800, 420))
         store.save_edition(
-            "2026-12-02",
+            today,
             [
                 {
                     "id": "ir_http_1",
@@ -491,7 +493,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         resp = await self.client.get("/momo/v1/briefing/reading", headers=headers)
         self.assertEqual(resp.status, 200)
         body = await resp.json()
-        self.assertEqual(body["day"], "2026-12-02")
+        self.assertEqual(body["day"], today)
         self.assertEqual(len(body["items"]), 1)
         self.assertEqual(body["items"][0]["image_file"], img_name)
         self.assertNotIn("why", body["items"][0])
@@ -510,7 +512,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             "/momo/v1/briefing/reading/feedback",
             headers=headers,
             json={
-                "day": "2026-12-02",
+                "day": today,
                 "item_id": "ir_http_1",
                 "title": "Deep Dive",
                 "url": "https://anthropic.com/engineering/deep-dive",

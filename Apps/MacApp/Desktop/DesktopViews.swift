@@ -9,9 +9,11 @@ struct DesktopRoot: View {
     @State private var sidebarLabelsVisible = true
     @State private var visitedTabs: Set<String> = ["chat"]
     @State private var chatDetailOpen = false
-    @State private var memoryDetailOpen = false
+    @State private var memoryDetailOpen = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
+        && ProcessInfo.processInfo.environment["MOMO_PREVIEW_OPEN_DETAIL"] == "1"
     @State private var sourcesDetailOpen = false
-    @State private var inspectorWidth: CGFloat = 360
+    @State private var inspectorWidth: CGFloat = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
+        && ProcessInfo.processInfo.environment["MOMO_PREVIEW_OPEN_DETAIL"] == "1" ? 560 : 360
     @State private var sourcesResetToken: UInt64 = 0
     @State private var composerFocusToken: UInt64 = 0
     @State private var recordingCitation: RecordingCitation?
@@ -539,7 +541,7 @@ private struct DesktopSidebarRail: View {
     }
 
     private var memoryHelpText: String {
-        memoryCount > 0 ? "记忆（⌘4 · \(memoryCount) 篇）" : "记忆（⌘4）"
+        memoryCount > 0 ? String(localized: "记忆（⌘4 · \(memoryCount) 篇）") : String(localized: "记忆（⌘4）")
     }
 
     var body: some View {
@@ -563,8 +565,8 @@ private struct DesktopSidebarRail: View {
 
             VStack(spacing: 7) {
                 DesktopSidebarRailItem(
-                    title: "聊天",
-                    helpText: "聊天（⌘1）",
+                    title: String(localized: "聊天"),
+                    helpText: String(localized: "聊天（⌘1）"),
                     icon: "bubble.left",
                     activeIcon: "bubble.left.fill",
                     isSelected: selection == "chat",
@@ -578,8 +580,8 @@ private struct DesktopSidebarRail: View {
                 }
 
                 DesktopSidebarRailItem(
-                    title: "今日",
-                    helpText: "今日（⌘2）",
+                    title: String(localized: "今日"),
+                    helpText: String(localized: "今日（⌘2）"),
                     icon: "sun.horizon",
                     activeIcon: "sun.horizon.fill",
                     isSelected: selection == "today",
@@ -593,8 +595,8 @@ private struct DesktopSidebarRail: View {
                 }
 
                 DesktopSidebarRailItem(
-                    title: "转录",
-                    helpText: "转录（⌘3）",
+                    title: String(localized: "转录"),
+                    helpText: String(localized: "转录（⌘3）"),
                     icon: "waveform",
                     activeIcon: "waveform",
                     isSelected: selection == "sources",
@@ -608,7 +610,7 @@ private struct DesktopSidebarRail: View {
                 }
 
                 DesktopSidebarRailItem(
-                    title: "记忆",
+                    title: String(localized: "记忆"),
                     helpText: memoryHelpText,
                     icon: "book.closed",
                     activeIcon: "book.closed.fill",
@@ -634,8 +636,8 @@ private struct DesktopSidebarRail: View {
                 .accessibilityHidden(true)
 
             DesktopSidebarRailUtilityButton(
-                title: "设置",
-                helpText: "设置（⌘,）",
+                title: String(localized: "设置"),
+                helpText: String(localized: "设置（⌘,）"),
                 icon: "gearshape",
                 showLabel: showLabels,
                 keycap: commandHeld ? "⌘," : nil,
@@ -1896,8 +1898,8 @@ private struct DesktopChatModeCapsule: View {
 
     var body: some View {
         HStack(spacing: 1) {
-            modeOption(.standard, title: "日常")
-            modeOption(.creator, title: "创作")
+            modeOption(.standard, title: String(localized: "日常"))
+            modeOption(.creator, title: String(localized: "创作"))
         }
         .padding(3)
         .frame(height: 30)
@@ -1971,7 +1973,7 @@ private struct DesktopComposerHost: View {
             store: store,
             inputID: "desktop.message",
             sendID: "desktop.send",
-            prompt: "发消息给 MoMo…",
+            prompt: String(localized: "发消息给 MoMo"),
             focusRequestToken: focusRequestToken,
             onPreviewAttachment: onPreviewAttachment,
             onError: onError
