@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 
-interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
+interface Row { id?: string; name: string; disabled?: unknown; isolate?: Record<string, boolean>; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
 /** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */
 async function patched(): Promise<Row[]> {
   const cordis = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/cordis/package.json'))
@@ -65,8 +65,10 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     '@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic']) expect(named(plugins, name).length, name).toBeGreaterThan(0)
   expect(named(plugins, '@deepseek-ai/dsh-compaction-basic')).toEqual([{ retainTokens: 24000 }])
   expect(named(plugins, '@deepseek-ai/dsh-tool-fs')).toEqual([{ write: false, edit: false }])
+  const compactionGroup = router.plugins.find(row => row.id === 'compaction')
+  expect(compactionGroup?.isolate).toEqual({ compaction: true, toolResultPruner: true })
   const names = plugins.map(row => row.name)
-  // Router preset must omit tool-result-pruner so summarization runs cleanly without mutating cached prefixes in place.
+  // Router preset isolates toolResultPruner without registering a provider so Cordis blocks inheriting dsh-base's root pruner.
   for (const name of ['@deepseek-ai/dsh-compaction-tool-result-pruner', '@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-web', '@deepseek-ai/dsh-tool-fs-search',
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode',
     '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-goal',

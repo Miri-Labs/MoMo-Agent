@@ -182,21 +182,46 @@ it('lets the main Session read on from the cursor its loaded window ends with, a
   expect(other.batch).toEqual([expect.objectContaining({ trigger_id: 'long', chars: long.text.length, read: 'trigger/long' })])
 })
 
-it('collapses distant out-of-window stubs into omitted counts while keeping nearby stubs readable', async () => {
+it('collapses distant out-of-window stubs into omitted counts only for MoMo sources while preserving GitHub stubs', async () => {
   const bodies = Array.from({ length: 45 }, (_, i) => `passage ${i}: discussion content ${i}.`)
-  const s = setup('inferred', bodies)
-  const trigger = { ...issue(1), id: 'c25', text: bodies[25]!, url: 'https://github.com/acme/widgets/issues/1#c25', meta: { number: 1,
+  // Non-MoMo (GitHub) keeps individual stub IDs and previews unchanged.
+  const gh = setup('inferred', bodies)
+  const ghTrigger = { ...issue(1), id: 'c25', text: bodies[25]!, url: 'https://github.com/acme/widgets/issues/1#c25', meta: { number: 1,
     kind: 'comment' } }
-  s.engine.receive(trigger); s.engine.evaluateDue()
-  const result = await s.assessor.context('c25', signal) as { thread: { messages: Record<string, unknown>[] } }
-  const omitted = result.thread.messages.filter(item => typeof item.omitted === 'number')
+  gh.engine.receive(ghTrigger); gh.engine.evaluateDue()
+  const ghResult = await gh.assessor.context('c25', signal) as { thread: { messages: Record<string, unknown>[] } }
+  expect(ghResult.thread.messages.some(item => typeof item.omitted === 'number')).toBe(false)
+  expect(ghResult.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c10' && 'preview' in item)).toBe(true)
+
+  // MoMo sources collapse distant out-of-window stubs into `{ omitted }` while keeping nearby stubs readable.
+  const momoMessages = bodies.map((text, i) => ({ id: `momo-msg-${i}`, from: 'owner', at: new Date(Date.UTC(2026, 8, 9, 0, i)).toISOString(), text }))
+  const momoContext = {
+    messageId: 'momo-msg-25',
+    read: async () => ({ messages: momoMessages, body: { thread_id: 'chat:1' } }),
+    images: () => [],
+    image: async () => { throw new Error('No images') },
+  }
+  const momo = setup('inferred', undefined, () => momoContext)
+  const momoTrigger = {
+    ...issue(1),
+    id: 'momo:chat:25',
+    source: 'momo',
+    threads: [{ source: 'momo', id: 'chat:1' }],
+    actor: { source: 'momo', id: 'owner' },
+    text: bodies[25]!,
+    url: undefined,
+    meta: { stream: 'chat', messageId: 'momo-msg-25' },
+  }
+  momo.engine.receive(momoTrigger); momo.engine.evaluateDue()
+  const momoResult = await momo.assessor.context('momo:chat:25', signal) as { thread: { messages: Record<string, unknown>[] } }
+  const omitted = momoResult.thread.messages.filter(item => typeof item.omitted === 'number')
   expect(omitted.length).toBeGreaterThanOrEqual(2)
   const totalOmitted = omitted.reduce((sum, item) => sum + Number(item.omitted), 0)
-  // Issue body + 45 comments = 46 messages total; first 5 + 11 window (21..31) + 3 nearby stubs on each side = 22 shown; remaining 24 collapsed.
-  expect(totalOmitted).toBe(24)
-  expect(result.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c17' && 'preview' in item)).toBe(true)
-  expect(result.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c33' && 'preview' in item)).toBe(true)
-  expect(result.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c10')).toBe(false)
+  // 45 messages total; first 5 (0..4) + 11 window (20..30) + 3 nearby stubs on each side (17..19, 31..33) = 22 shown; remaining 23 collapsed.
+  expect(totalOmitted).toBe(23)
+  expect(momoResult.thread.messages.some(item => item.id === 'momo-msg-17' && 'preview' in item)).toBe(true)
+  expect(momoResult.thread.messages.some(item => item.id === 'momo-msg-33' && 'preview' in item)).toBe(true)
+  expect(momoResult.thread.messages.some(item => item.id === 'momo-msg-10')).toBe(false)
 })
 
 it('limits momo transcript admission context to page 1 with includeBody=false and caps trigger text at 2400 chars', async () => {

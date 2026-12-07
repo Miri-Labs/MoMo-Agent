@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { momoMemoryPromptBlock, orchestratorContextCap, selectBalancedCompactionRange } from '../src/app/sessions.ts'
+import { momoMemoryGuidanceBlock, momoMemoryPromptBlock, orchestratorContextCap, selectBalancedCompactionRange } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -1883,7 +1883,7 @@ it('exposes terminal orchestrator turn/end errors on GET state across idle trans
   expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: null })
 })
 
-it('injects MoMo memory via tail systemPrompt.context (excluding BRIEFING.md on master, sorting deterministically by path) so surface-0 stays byte-stable', async () => {
+it('keeps static MoMo policy in byte-stable node 0, injects dynamic memory via tail context with recency-aware path-sorted vault index, and warns when systemPrompt.context is missing', async () => {
   const prevDataDir = process.env.MOMO_DATA_DIR
   const dataDir = mkdtempSync(join(tmpdir(), 'momo-memory-ctx-'))
   try {
@@ -1906,10 +1906,19 @@ it('injects MoMo memory via tail systemPrompt.context (excluding BRIEFING.md on 
     expect(masterMemContexts).toHaveLength(1)
     const masterCtxSpec = masterMemContexts[0]!
     const masterMemBefore = masterCtxSpec.text({})
-    expect(masterSectionBefore).not.toContain('USER.md')
-    expect(masterSectionBefore).not.toContain('BRIEFING.md')
-    expect(masterMemBefore).toContain('USER.md')
-    expect(masterMemBefore).toContain('MEMORY.md')
+    // Static Life-Context / Dream maintenance / fact-boundary policy stays in byte-stable surface node 0 (system role).
+    expect(masterSectionBefore).toContain('### 全维 Life Context 融会贯通与动态检索')
+    expect(masterSectionBefore).toContain('### 记忆订正、说话人声纹回写与多级目录自由组织工作流')
+    expect(masterSectionBefore).toContain('### 立体生活理解与事实边界')
+    expect(masterSectionBefore).not.toContain('### USER.md')
+    expect(masterSectionBefore).not.toContain('Prefers concise updates.')
+    expect(masterSectionBefore).not.toContain('Morning Briefing v1')
+    expect(momoMemoryGuidanceBlock()).toContain('全维 Life Context')
+    // Tail `momo-memory` context carries ONLY dynamic files + vault index (does not re-send static policy).
+    expect(masterMemBefore).toContain('### USER.md')
+    expect(masterMemBefore).toContain('### MEMORY.md')
+    expect(masterMemBefore).not.toContain('### 全维 Life Context')
+    expect(masterMemBefore).not.toContain('### 立体生活理解与事实边界')
     expect(masterMemBefore).not.toContain('### BRIEFING.md')
     expect(masterMemBefore).not.toContain('Morning Briefing v1')
     expect(masterMemBefore.indexOf('projects/alpha.md')).toBeLessThan(masterMemBefore.indexOf('projects/zeta.md'))
@@ -1924,23 +1933,76 @@ it('injects MoMo memory via tail systemPrompt.context (excluding BRIEFING.md on 
     expect(renderPrompt(assembly)).toBe(masterSectionBefore)
     expect(renderContextSections(assembly)).toEqual([{ name: 'momo-memory', text: masterMemBefore }])
 
-    // Mutate BRIEFING.md and flip file mtimes: surface-0 section AND orchestrator memory context stay byte-identical.
+    // Mutate USER.md, BRIEFING.md, and flip file mtimes: surface-0 stays byte-identical; flipping mtimes alone keeps tail identical.
     writeFileSync(join(memDir, 'BRIEFING.md'), '# Morning Briefing v2\nCompletely rewritten 10 minutes later.\n')
     utimesSync(alpha, new Date('2026-12-05T00:00:00Z'), new Date('2026-12-05T00:00:00Z'))
     utimesSync(zeta, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'))
     expect(sections.get(runtime.masterId)!.text({})).toBe(masterSectionBefore)
     expect(masterCtxSpec!.text({})).toBe(masterMemBefore)
+    writeFileSync(join(memDir, 'USER.md'), '# User\nUpdated preference.\n')
+    expect(sections.get(runtime.masterId)!.text({})).toBe(masterSectionBefore)
+    expect(masterCtxSpec!.text({})).toContain('Updated preference.')
 
-    // Worker sessions still receive BRIEFING.md via their tail momo-memory context, while surface-0 stays clean.
+    // Worker sessions still receive BRIEFING.md via their tail momo-memory context, while surface-0 stays clean of dynamic files.
     const { sessionId: workerSessionId } = await acceptedTicket()
     const workerSection = sections.get(workerSessionId)!.text({})
     const workerCtxSpec = promptContexts.get(workerSessionId)?.find(item => item.name === 'momo-memory')
-    expect(workerSection).not.toContain('BRIEFING.md')
+    expect(workerSection).toContain('### 全维 Life Context 融会贯通与动态检索')
+    expect(workerSection).not.toContain('Morning Briefing v2')
     expect(workerCtxSpec).toBeDefined()
     expect(workerCtxSpec!.text({})).toContain('### BRIEFING.md')
     expect(workerCtxSpec!.text({})).toContain('Morning Briefing v2')
+    expect(workerCtxSpec!.text({})).not.toContain('### 全维 Life Context')
     expect(momoMemoryPromptBlock({ includeBriefing: false })).not.toContain('### BRIEFING.md')
     expect(momoMemoryPromptBlock({ includeBriefing: true })).toContain('Morning Briefing v2')
+
+    // Vault index with >80 notes selects the 80 most recently modified notes (keeping newest journals visible), then sorts them by path.
+    mkdirSync(join(memDir, 'journal/2025-01'), { recursive: true })
+    mkdirSync(join(memDir, 'journal/2026-12'), { recursive: true })
+    const oldBaseMs = Date.parse('2025-01-01T00:00:00Z')
+    for (let i = 1; i <= 85; i++) {
+      const p = join(memDir, `journal/2025-01/day-${String(i).padStart(2, '0')}.md`)
+      writeFileSync(p, `# Old Journal ${i}\n`)
+      const ts = new Date(oldBaseMs + i * 60_000)
+      utimesSync(p, ts, ts)
+    }
+    const newBaseMs = Date.parse('2026-12-01T00:00:00Z')
+    for (let i = 1; i <= 10; i++) {
+      const p = join(memDir, `journal/2026-12/day-${String(i).padStart(2, '0')}.md`)
+      writeFileSync(p, `# Recent Journal ${i}\n`)
+      const ts = new Date(newBaseMs + i * 60_000)
+      utimesSync(p, ts, ts)
+    }
+    const largeBlock = momoMemoryPromptBlock({ includeBriefing: false })
+    const listedPaths = [...largeBlock.matchAll(/^- `([^`]+)` — /gm)].map(match => match[1]!)
+    expect(listedPaths).toHaveLength(80)
+    // All 10 newest 2026-12 journals must be visible; oldest 2025-01/day-01..day-15 must drop out.
+    expect(listedPaths).toContain('journal/2026-12/day-10.md')
+    expect(listedPaths).toContain('journal/2026-12/day-01.md')
+    expect(listedPaths).not.toContain('journal/2025-01/day-01.md')
+    expect(listedPaths).not.toContain('journal/2025-01/day-15.md')
+    // Selected 80-item set must be deterministically sorted by path.
+    expect(listedPaths).toEqual([...listedPaths].sort((a, b) => a.localeCompare(b)))
+
+    // Older DSH hosts lacking `systemPrompt.context` log a warning instead of silently dropping MoMo memory.
+    const ctx = (runtime as unknown as { ctx: Context }).ctx
+    const warnSpy = vi.spyOn(ctx.logger, 'warn')
+    const legacyCtx = new Context()
+    legacyCtx.reflect.provide('tools', { register: () => () => {}, get: () => undefined, restrict: () => () => {}, guard: () => () => {} })
+    legacyCtx.reflect.provide('skills', { register: () => () => {} })
+    legacyCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+    const legacyAgent = {
+      id: runtime.masterId,
+      status: 'idle',
+      ctx: legacyCtx,
+      session: { id: runtime.masterId, header: {}, snapshotEvents: () => [] },
+    }
+    await (runtime as unknown as { sessions: { decorate: (agent: unknown) => Promise<void> } }).sessions.decorate(legacyAgent)
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('systemPrompt.context()'),
+      runtime.masterId,
+    )
+    warnSpy.mockRestore()
   } finally {
     if (prevDataDir === undefined) delete process.env.MOMO_DATA_DIR
     else process.env.MOMO_DATA_DIR = prevDataDir
@@ -1948,10 +2010,20 @@ it('injects MoMo memory via tail systemPrompt.context (excluding BRIEFING.md on 
   }
 })
 
-it('enforces the orchestrator-only 120K context cap without shrinking worker sessions or splitting tool pairs', async () => {
+it('enforces the orchestrator-only 120K context cap with strict env parsing, small-window safety, convergence latch, and failure backoff', async () => {
   expect(orchestratorContextCap(1_000_000, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
   expect(orchestratorContextCap(128_000, {})).toEqual({ cap: 89_600, retainTokens: 22_400 })
   expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '80000' })).toEqual({ cap: 80_000, retainTokens: 20_000 })
+  expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '16000' })).toEqual({ cap: 16_000, retainTokens: 4_000 })
+  // Unknown or zero contextWindow falls back to 120K; small windows (<= 64K) return null to defer to DSH's built-in threshold.
+  expect(orchestratorContextCap(undefined, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
+  expect(orchestratorContextCap(0, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
+  expect(orchestratorContextCap(32_000, {})).toBeNull()
+  expect(orchestratorContextCap(64_000, {})).toBeNull()
+  // Malformed or sub-floor env overrides fall back safely to 120K.
+  for (const bad of ['120k', '1e5', 'abc', '-5', '500', '15999', '120000.5']) {
+    expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: bad }), bad).toEqual({ cap: 120_000, retainTokens: 24_000 })
+  }
 
   // Tool-call/result pairs must never be split when selecting a compaction range.
   const eventsBySeq = new Map<number, { type: string; data?: unknown }>([
@@ -1981,20 +2053,41 @@ it('enforces the orchestrator-only 120K context cap without shrinking worker ses
   )
   expect(range).toEqual({ start: 2, end: 2 })
 
-  // Pre-step hook compacts master when >= 120K on a 1M model, and never installs on worker sessions.
+  // A candidate range consisting solely of a prior compaction summary checkpoint must never be re-summarized.
+  const summaryOnlySession = {
+    surface: { nodes: [1, 2, 3] as never[] },
+    eventAt: (seq: number) => seq === 1
+      ? { type: 'system/message' }
+      : seq === 2
+        ? { type: 'user/message', data: { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'cmp-1' } } }
+        : { type: 'user/message' },
+  }
+  expect(selectBalancedCompactionRange(
+    summaryOnlySession as never,
+    [
+      { seq: 1 as never, tokens: 20_000 },
+      { seq: 2 as never, tokens: 80_000 },
+      { seq: 3 as never, tokens: 30_000 },
+    ],
+    24_000,
+  )).toBeNull()
+
+  // Pre-step hook compacts master when >= 120K on a 1M model, latches on non-convergence, and backs off on errors.
   const ctx = (runtime as unknown as { ctx: Context }).ctx
-  const compactRegion = vi.fn(async () => ({}))
+  let measuredTokens = 130_000
+  const compactRegion = vi.fn(async (): Promise<unknown> => ({ compactionId: 'cmp-1' }))
   const measure = vi.fn(() => ({
-    totalTokens: 130_000,
+    totalTokens: measuredTokens,
     nodes: [
       { seq: 1, tokens: 10_000 },
-      { seq: 2, tokens: 90_000 },
+      { seq: 2, tokens: Math.max(10_000, measuredTokens - 40_000) },
       { seq: 3, tokens: 30_000 },
     ],
   }))
+  const resolveModelInfo = vi.fn(async () => ({ context: { contextWindow: 1_000_000 } }))
   ctx.reflect.provide('tokenMeter', { measure })
   ctx.reflect.provide('agentPresets', { serviceFor: (_agent: unknown, name: string) => name === 'compaction' ? { compactRegion } : undefined })
-  ;(services.llm as Record<string, unknown>).resolveModelInfo = vi.fn(async () => ({ context: { contextWindow: 1_000_000 } }))
+  ;(services.llm as Record<string, unknown>).resolveModelInfo = resolveModelInfo
 
   const master = agents.get(runtime.masterId)! as unknown as {
     ctx: Context
@@ -2005,29 +2098,80 @@ it('enforces the orchestrator-only 120K context cap without shrinking worker ses
   master.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
 
   const stepSignal = new AbortController().signal
-  await master.ctx.waterfall(
+  const firePreStep = (target: typeof master, turn: number, step: number) => target.ctx.waterfall(
     'agent/pre-step',
-    { agent: master as never, messages: [], turn: 1, step: 1, signal: stepSignal, modelSelection: { provider: 'google', model: 'gemini-4-hydrogen' } },
+    { agent: target as never, messages: [], turn, step, signal: stepSignal, modelSelection: { provider: 'google', model: 'gemini-4-hydrogen' } },
     async () => ({ kind: 'enter', messages: [] }),
   )
+
+  // Step 1: measure stays >= 120K (130K -> 125K) after compaction -> latches high-water threshold at 125K + 24K = 149K.
+  compactRegion.mockImplementationOnce(async () => {
+    measuredTokens = 125_000
+    return { compactionId: 'cmp-non-convergent' }
+  })
+  await firePreStep(master, 1, 1)
   expect(compactRegion).toHaveBeenCalledTimes(1)
   expect(compactRegion).toHaveBeenCalledWith(2, 2, master, stepSignal)
 
-  // Worker session with 500K tokens on the same 1M model must NOT trigger the orchestrator 120K cap.
-  compactRegion.mockClear()
-  measure.mockReturnValue({
-    totalTokens: 500_000,
-    nodes: [{ seq: 1, tokens: 10_000 }, { seq: 2, tokens: 460_000 }, { seq: 3, tokens: 30_000 }],
+  // Step 2 & 3 (below 149K): must NOT thrash / re-compact on every step.
+  measuredTokens = 132_000
+  await firePreStep(master, 1, 2)
+  measuredTokens = 148_999
+  await firePreStep(master, 2, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(1)
+
+  // Step 4: once context grows by >= retainTokens (149K), compaction resumes and converges down to 40K.
+  measuredTokens = 149_000
+  compactRegion.mockImplementationOnce(async () => {
+    measuredTokens = 40_000
+    return { compactionId: 'cmp-converged' }
   })
+  await firePreStep(master, 2, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(2)
+
+  // No-op compaction returning null also latches high-water threshold instead of looping.
+  measuredTokens = 130_000
+  compactRegion.mockResolvedValueOnce(null)
+  await firePreStep(master, 3, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(3)
+  measuredTokens = 140_000
+  await firePreStep(master, 3, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(3)
+
+  // Reset latch by dropping below cap, then verify thrown compaction error backs off for subsequent steps.
+  measuredTokens = 50_000
+  await firePreStep(master, 4, 1)
+  measuredTokens = 130_000
+  compactRegion.mockRejectedValueOnce(new Error('summarizer 503'))
+  await firePreStep(master, 4, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(4)
+  // Next 2 immediate steps stay in backoff and do not retry.
+  await firePreStep(master, 4, 3)
+  await firePreStep(master, 5, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(4)
+  // After backoff expires (3 steps later), hook retries and succeeds.
+  compactRegion.mockImplementationOnce(async () => {
+    measuredTokens = 45_000
+    return { compactionId: 'cmp-recovered' }
+  })
+  await firePreStep(master, 5, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(5)
+
+  // Small contextWindow (<= 64K) skips the custom hook entirely so 32K/64K models never thrash.
+  resolveModelInfo.mockResolvedValue({ context: { contextWindow: 64_000 } })
+  measuredTokens = 50_000
+  await firePreStep(master, 6, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(5)
+
+  // Worker session with 500K tokens on the same 1M model must NOT trigger the orchestrator 120K cap.
+  resolveModelInfo.mockResolvedValue({ context: { contextWindow: 1_000_000 } })
+  compactRegion.mockClear()
+  measuredTokens = 500_000
   const { sessionId: workerSessionId } = await acceptedTicket()
   const worker = agents.get(workerSessionId)! as unknown as typeof master
   worker.session.requestHeader = () => ({ config: { provider: 'google', model: 'gemini-4-hydrogen' } })
   worker.session.surface = { nodes: [1, 2, 3] }
   worker.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
-  await worker.ctx.waterfall(
-    'agent/pre-step',
-    { agent: worker as never, messages: [], turn: 1, step: 1, signal: stepSignal, modelSelection: { provider: 'google', model: 'gemini-4-hydrogen' } },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
+  await firePreStep(worker, 1, 1)
   expect(compactRegion).not.toHaveBeenCalled()
 })

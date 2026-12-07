@@ -198,8 +198,10 @@ export class MasterAssessor implements Assessor {
     const thread = context ? (() => {
       const shown = new Map(context.window.entries.map(entry => [entry.message.id, entry]))
       const at = context.messages.findIndex(message => message.id === source?.messageId)
-      // Keep only nearby out-of-window stubs adjacent to the trigger window; collapse long distant runs to `{ omitted }`.
+      const collapseDistantStubs = trigger.source === 'momo'
+      // Collapse distant out-of-window stubs into `{ omitted }` on MoMo sources while preserving individual stub IDs/previews on non-MoMo sources.
       const keepStub = (index: number): boolean => {
+        if (!collapseDistantStubs) return true
         if (at < 0) return index < 5 + MAX_NEARBY_STUBS
         const distanceFromWindow = Math.abs(index - at) - 5
         return distanceFromWindow > 0 && distanceFromWindow <= MAX_NEARBY_STUBS

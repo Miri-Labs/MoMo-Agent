@@ -66,12 +66,18 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
   // Format the primary trigger like a worker input (including the message it replies to) and summarize earlier batch triggers as cards.
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
-  return { ...triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary)), strength: candidate.strength,
+  const message = triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary))
+  const truncated = 'chars' in message || 'read' in message
+  const cardComplete = !truncated && others.length === 0
+  return { ...message, strength: candidate.strength,
     mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     next_action: isCreatorRequest(primary) ? CREATOR_NEXT_ACTION
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
-      : primary.source === 'momo' && primary.meta.stream === 'transcripts' ? 'Ignore obvious ambient chatter, noise, or already-covered topics with orchestrator_route(ignore) from the card; otherwise assess with orchestrator_eval, orchestrator_eval_read as needed, and orchestrator_eval_decide.'
+      : primary.source === 'momo' && primary.meta.stream === 'transcripts'
+        ? (cardComplete
+          ? 'This single-trigger transcript card is untruncated: ignore obvious ambient chatter, noise, or already-covered discussions with orchestrator_route(ignore); otherwise assess with orchestrator_eval, orchestrator_eval_read as needed, and orchestrator_eval_decide.'
+          : 'Card text is truncated or has batched triggers; call orchestrator_eval (and orchestrator_eval_read as needed) before deciding with orchestrator_eval_decide—do not ignore from the card alone.')
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }

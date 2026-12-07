@@ -236,7 +236,7 @@ describe('momoKind policy and loopback bridge', () => {
       await momoThreadContext.read(commands, ingested[0]!, 'thread', undefined, config, { includeBody: false })
       expect(seenContextQueries).toEqual(['', '0'])
 
-      const card = await candidateCard({
+      const linkHost = {
         commands,
         lifetime: new AbortController().signal,
         links: { get: () => undefined, set: () => {} } as never,
@@ -247,7 +247,9 @@ describe('momoKind policy and loopback bridge', () => {
           threads: { get: () => undefined } as never,
           tickets: { get: () => undefined } as never,
         },
-      }, {
+      }
+      // Untruncated single-trigger transcript card permits card-level orchestrator_route(ignore).
+      const card = await candidateCard(linkHost, {
         evalId: 'eval-1',
         thread: emptyThread('transcript:s1'),
         triggers: [ingested[0]!],
@@ -255,8 +257,38 @@ describe('momoKind policy and loopback bridge', () => {
         policyVersion: 'v1',
         tickets: [],
       })
+      expect(card).not.toHaveProperty('chars')
+      expect(card).not.toHaveProperty('read')
       expect(String(card.next_action)).toContain('orchestrator_route(ignore)')
       expect(String(card.next_action)).toContain('orchestrator_eval')
+
+      // Truncated transcript card (>600 chars, carries chars/read) must require orchestrator_eval and forbid card-only ignore.
+      const longTranscript = { ...ingested[0]!, id: 'momo:m1-long', text: '长录音讨论内容，后面还有关键承诺与行动项。'.repeat(40) }
+      const truncatedCard = await candidateCard(linkHost, {
+        evalId: 'eval-2',
+        thread: emptyThread('transcript:s1'),
+        triggers: [longTranscript],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(truncatedCard).toMatchObject({ chars: longTranscript.text.length, read: 'trigger/momo:m1-long' })
+      expect(String(truncatedCard.next_action)).not.toContain('orchestrator_route(ignore)')
+      expect(String(truncatedCard.next_action)).toContain('orchestrator_eval')
+      expect(String(truncatedCard.next_action)).toContain('do not ignore from the card alone')
+
+      // Batched transcript card (multiple triggers) also requires orchestrator_eval rather than card-only ignore.
+      const batchedCard = await candidateCard(linkHost, {
+        evalId: 'eval-3',
+        thread: emptyThread('transcript:s1'),
+        triggers: [{ ...ingested[0]!, id: 'momo:m1-prev' }, ingested[0]!],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(batchedCard).toHaveProperty('batch')
+      expect(String(batchedCard.next_action)).not.toContain('orchestrator_route(ignore)')
+      expect(String(batchedCard.next_action)).toContain('orchestrator_eval')
 
       const sent = await sendMomo({ commands }, {
         id: 'reply-1',
