@@ -221,9 +221,12 @@ def enqueue(store, data, now, manual=False):
                 if not has_source:
                     return None, False
 
+        last_dream_at = float(last.get("at") or 0.0)
+        window_start = last_dream_at if (last_dream_at > 0 and last_dream_at < now) else max(0.0, float(now) - review.DREAM_INTERVAL)
         payload = {"daily": True, "signature": stamp, "source_revision": store.revision,
                    "chat_cursor": cursor, "chat_through": through if chat else None,
-                   "recording_queue": digest(canonical([j["id"] for j in jobs]))}
+                   "recording_queue": digest(canonical([j["id"] for j in jobs])),
+                   "window_start": window_start, "window_end": float(now)}
         if manual:
             payload["manual_requested_at"] = now
         job = review.enqueue(store, "dream", payload)
@@ -357,27 +360,46 @@ def prompt(store, job):
     page = store.db.execute("SELECT MIN(page) FROM daily_review_pages WHERE review_id=? AND page>?",
                             (snapshot, payload.get("resume_after", 0))).fetchone()[0]
     evidence = read_page(store, job["id"], page or 1)
-    if not evidence["has_more_batches"] and payload.get("continuation_of"):
+    if not evidence["has_more_batches"]:
         import time as _time
         from life_pulse import compute_proactive_engagement_feedback
         from morning_briefing import compute_health_rhythm_digest, recent_recordings_digest
         now_ts = _time.time()
+        win_start = float(payload.get("window_start") or (now_ts - review.DREAM_INTERVAL))
+        win_end = float(payload.get("window_end") or now_ts)
         synth_rhythm = compute_health_rhythm_digest(store, now_ts)
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
         synth_acoustics = _acoustic_timeline_summary(store, now_ts)
         synth_proactive_fb = compute_proactive_engagement_feedback(store.directory.parent, now_ts=now_ts)
-        if synth_rhythm or synth_recs or synth_acoustics or synth_proactive_fb:
-            evidence["final_synthesis_context"] = {
-                "health_rhythm": synth_rhythm,
-                "recent_recordings_30h": synth_recs,
-                **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
-                **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
-            }
+        synth_people = review.build_people_roster(store, store.directory.parent, days=14, now=now_ts)
+        synth_hygiene = review.audit_vault_hygiene(memory_home(store.directory.parent), now=now_ts, stale_days=14)
+        evidence["final_synthesis_context"] = {
+            "review_window": {
+                "since": win_start,
+                "until": win_end,
+                "since_local": _time.strftime("%Y-%m-%d %H:%M", _time.localtime(win_start)),
+                "until_local": _time.strftime("%Y-%m-%d %H:%M", _time.localtime(win_end)),
+            },
+            "people_roster": {
+                "missing_profiles": synth_people["missing_profiles"],
+                "stale_active_profiles": synth_people["stale_active_profiles"],
+                "unlinked_voiceprints": synth_people["unlinked_voiceprints"],
+            },
+            "vault_hygiene": synth_hygiene,
+            **({"health_rhythm": synth_rhythm} if synth_rhythm else {}),
+            **({"recent_recordings_30h": synth_recs} if synth_recs else {}),
+            **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
+            **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
+        }
     instruction = ("逐页处理本批证据。确认本页需要的写入均已成功，或确实无需写入后，再用 read_daily_evidence "
                    "传 review_id、page=next_page 和 completed_page=当前页码。最后一页用最终回执确认。")
-    scope = "读完本批所有证据后，执行当天的全局整理。\n" + review.DREAM_INSTRUCTION
+    scope = "读完本批所有证据后，按时间窗执行自主 Dream 四阶段全局整理（Orient → Gather → Consolidate → Prune & Index）。\n" + review.DREAM_INSTRUCTION
     if evidence["has_more_batches"]:
-        scope = "本批只核对当前证据、订正归属、更新涉及的记忆和笔记。全局整理和晨报留给末批。"
+        scope = (
+            "本批为分页证据摄取阶段：快速识别并跳过纯外放音乐/短视频噪音（如 `bgm_dominant=true` / `media_likely=true`）；"
+            "对真实对话与事件，按需同步更新当日 `journal/`、涉及的 `people/<姓名>.md`（已确认声纹或高频协作人，避免把所有信息只堆在日志里）与 `projects/`。"
+            "跨日全局人物补全、`MEMORY.md` 陈旧清理、断链修复与晨报留给末批自主整理。"
+        )
     if job["attempt"]:
         instruction += "这是中断后的续跑。先核对之前已落盘的写入与目标笔记；保留已完成的修改。"
         _, targets = previous_writes(store, job)

@@ -835,7 +835,11 @@ class MemoryReviewTests(unittest.TestCase):
         system_prompt,tool_specs,execute_tool=gateway._build_memory_review_session(session)
         self.assertIn('empty',system_prompt)
         self.assertEqual(
-            {'memory','notebook','relabel_speakers','list_recordings','read_recording','search_recordings','phone_context','session_search','read_daily_evidence','search_memory','read_memory_evidence'},
+            {
+                'memory', 'notebook', 'relabel_speakers', 'list_recordings', 'read_recording',
+                'search_recordings', 'phone_context', 'session_search', 'read_daily_evidence',
+                'search_memory', 'read_memory_evidence', 'list_connector_activity', 'list_people_roster',
+            },
             {t['name'] for t in tool_specs},
         )
 
@@ -1169,6 +1173,192 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         recalled_paths = [r.get("path") for r in recalled if r.get("kind") == "note"]
         self.assertIn("topics/active.md", recalled_paths)
         self.assertNotIn("archive/old-proj.md", recalled_paths)
+
+    def test_autonomous_time_window_dream_tools_radars_hygiene_and_auto_link(self):
+        import datetime as _dt
+        import time as _time
+        from context_store import ContextStore, digest
+        from connectors import list_connector_activity_in_window
+        import daily_review
+        from momo_memory import MoMoMemory
+
+        now_ts = _dt.datetime(2026, 12, 7, 16, 0, 0).timestamp()
+        ctx_dir = self.gateway.data / "context"
+        store = ContextStore(ctx_dir)
+        self.addCleanup(store.close)
+
+        # 1. Seed three recordings with out-of-order UUIDs and distinct timestamps & speakers.
+        def _add_rec(lib_id: str, rec_at: float, spans: list[tuple[str, str]]):
+            span_objs = [
+                {"id": str(uuid.uuid4()), "text": f"[{spk}] {txt}", "recorded_at": rec_at + i * 10}
+                for i, (spk, txt) in enumerate(spans)
+            ]
+            joined = "\n".join(s["text"] for s in span_objs)
+            return store.sync_source({
+                "library_id": lib_id,
+                "session_id": str(uuid.uuid4()),
+                "device_id": str(uuid.uuid4()),
+                "generation": 1,
+                "version": 1,
+                "deleted": False,
+                "recorded_at": rec_at,
+                "spans": span_objs,
+                "text_sha256": digest(joined),
+            })
+
+        _add_rec("00000000-0000-0000-0000-000000000001", now_ts - 20 * 86400, [("我", "上个月旧录音")])
+        rec_mid = _add_rec("ffffffff-ffff-ffff-ffff-ffffffffffff", now_ts - 3 * 86400, [("盛立", "讨论新版评估流程"), ("我", "好的")])
+        rec_new = _add_rec("55555555-5555-5555-5555-555555555555", now_ts - 3600, [("子然", "今天确认界面细节"), ("明樟", "下午对一下排期")])
+
+        # list_sources_in_window must order newest-first (NOT by UUID id) and report speakers.
+        win_all = store.list_sources_in_window(limit=10)
+        self.assertEqual([it["id"] for it in win_all["items"][:2]], [rec_new["source_id"], rec_mid["source_id"]])
+        spk_names = [s["name"] for s in win_all["items"][0]["speakers"]]
+        self.assertIn("子然", spk_names)
+        self.assertIn("明樟", spk_names)
+
+        win_7d = store.list_sources_in_window(since="2026-12-01", until="2026-12-07", limit=10)
+        self.assertEqual(len(win_7d["items"]), 2)
+
+        # 2. Seed confirmed voiceprints (unlinked) and connector messages (Feishu).
+        from connectors import ensure_connector_tables
+        ensure_connector_tables(store.db)
+        with store.write():
+            for vid, name, is_owner in (
+                ("vp-owner", "我", 1),
+                ("vp-sl", "盛立", 0),
+                ("vp-zr", "子然", 0),
+                ("vp-hy", "haoyu", 0),
+                ("vp-mz", "明樟", 0),
+            ):
+                store.db.execute(
+                    """INSERT INTO voice_profiles(id, name, is_owner, aliases, memory_file, created_at, updated_at)
+                       VALUES(?, ?, ?, '[]', NULL, ?, ?)""",
+                    (vid, name, is_owner, now_ts - 5 * 86400, now_ts - 5 * 86400),
+                )
+            conn_rows = [
+                ("盛立", "飞书私聊 (盛立)", 1, "发你一份方案评审稿"),
+                ("周子然", "项目设计群", 1, "图标切图已更新"),
+                ("明樟", "技术研发群", 2, "新版本链路已压测通过"),
+                ("路人甲", "偶发群", 2, "仅出现一次不建档"),
+                ("旧同事", "历史群", 25, "很久以前的旧消息"),
+            ]
+            for d_ago in (2, 5, 8):
+                for seq_i in range(6):
+                    conn_rows.append(("Estrella Ma", "产品周会群", d_ago, f"访谈讨论第 {d_ago}-{seq_i} 条"))
+            for idx, (sender, title, days_ago, body) in enumerate(conn_rows):
+                ts = now_ts - days_ago * 86400
+                store.db.execute(
+                    """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
+                       VALUES(?, 'feishu', 'message', ?, ?, ?, 'chat', ?, ?, ?, ?)""",
+                    (
+                        f"feishu:msg:{idx}",
+                        f"thread:{title}",
+                        title,
+                        sender,
+                        body,
+                        ts,
+                        ts,
+                        json.dumps({"sender_name": sender, "chat_name": title}, ensure_ascii=False),
+                    ),
+                )
+
+        # list_connector_activity_in_window filters by time window and sender substring.
+        conn_sl = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", sender="盛立", now=now_ts)
+        self.assertEqual(conn_sl["total_threads"], 1)
+        self.assertEqual(conn_sl["threads"][0]["message_count"], 1)
+        self.assertEqual(conn_sl["threads"][0]["title"], "飞书私聊 (盛立)")
+        conn_recent = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", now=now_ts)
+        self.assertNotIn("历史群", [t["title"] for t in conn_recent["threads"]])
+
+        # 3. Seed an existing stale people/明樟.md (20 days old), a stale MEMORY.md (<80% usage!), and a broken link.
+        mem = MoMoMemory(self.gateway.data)
+        mem.write_notebook("person", "# 明樟 · 技术负责人\n\n旧版记录。\n", path="people/明樟.md", mode="replace")
+        mz_file = self.gateway.data / "memories" / "people" / "明樟.md"
+        old_mtime = now_ts - 20 * 86400
+        import os as _os
+        _os.utime(mz_file, (old_mtime, old_mtime))
+        mem.write_notebook("project", "# 示例项目\n\n最新内容。\n", path="projects/demo/overview.md", mode="replace")
+        with mem.store() as mstore:
+            mstore.add("memory", "**【过期旧事项】**（2026-11-10复核）：这条超过14天且引用了已移动路径 `projects/overview.md`。")
+            mstore.add("memory", "**【近期主线】**（2026-12-06）：正在推进最新规划。")
+
+        # 4. Verify build_people_roster catches missing voiceprints (merging 周子然 -> 子然), recurring collaborator, stale active profile, and unlinked voiceprints.
+        roster = review.build_people_roster(store, self.gateway.data, days=14, now=now_ts)
+        missing_names = [p["name"] for p in roster["missing_profiles"]]
+        self.assertIn("盛立", missing_names)
+        self.assertIn("子然", missing_names)
+        self.assertNotIn("周子然", missing_names)
+        self.assertIn("haoyu", missing_names)
+        self.assertIn("Estrella Ma", missing_names)
+        self.assertNotIn("路人甲", missing_names)
+        zr_entry = next(p for p in roster["missing_profiles"] if p["name"] == "子然")
+        self.assertIn("周子然", zr_entry["aliases"])
+        self.assertGreaterEqual(zr_entry["connector_messages"], 1)
+        stale_paths = [p["path"] for p in roster["stale_active_profiles"]]
+        self.assertIn("people/明樟.md", stale_paths)
+        self.assertIn("明樟", [u["name"] for u in roster["unlinked_voiceprints"]])
+
+        # 5. Verify audit_vault_hygiene flags stale MEMORY.md entries even below 80% AND broken internal links with suggestion.
+        hygiene = review.audit_vault_hygiene(self.gateway.data, now=now_ts, stale_days=14)
+        self.assertLess(hygiene["memory_usage_pct"], 80)
+        self.assertTrue(hygiene["needs_pruning"])
+        self.assertEqual(len(hygiene["stale_memory_entries"]), 1)
+        self.assertIn("过期旧事项", hygiene["stale_memory_entries"][0]["title"])
+        self.assertEqual(hygiene["stale_memory_entries"][0]["latest_date"], "2026-11-10")
+        self.assertEqual(len(hygiene["broken_links"]), 1)
+        self.assertEqual(hygiene["broken_links"][0]["broken_path"], "projects/overview.md")
+        self.assertEqual(hygiene["broken_links"][0]["suggested_target"], "projects/demo/overview.md")
+
+        # 6. Verify Dream session exposes new tools, injects radars/window, and auto-links voiceprints on write & move.
+        sys_prompt, tool_specs, run_tool = self.gateway._build_memory_review_session("momo-review-autonomous")
+        tool_names = {s["name"] for s in tool_specs}
+        self.assertIn("list_connector_activity", tool_names)
+        self.assertIn("list_people_roster", tool_names)
+        self.assertIn("Primary Consolidation Window:", sys_prompt)
+        self.assertIn("People Roster & Coverage Radar", sys_prompt)
+        self.assertIn("Vault Hygiene Audit", sys_prompt)
+        self.assertIn("盛立", sys_prompt)
+        self.assertIn("people/明樟.md", sys_prompt)
+
+        # Tool calls through Dream session work end-to-end and auto-link voice_profiles.memory_file.
+        roster_res = json.loads(run_tool("list_people_roster", {"days": 14}))
+        self.assertIn("missing_profiles", roster_res)
+        conn_res = json.loads(run_tool("list_connector_activity", {"since": "2026-12-01", "sender": "盛立"}))
+        self.assertEqual(conn_res["total_threads"], 1)
+
+        write_res = json.loads(run_tool("notebook", {
+            "action": "write",
+            "path": "people/郑皓予.md",
+            "content": "# 郑皓予（haoyu）\n\n核心协作同事。\n",
+            "mode": "replace",
+        }))
+        self.assertTrue(write_res["success"])
+        self.assertIn("haoyu", write_res.get("linked_voiceprints", []))
+        vp_row = store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()
+        self.assertEqual(vp_row["memory_file"], "people/郑皓予.md")
+
+        move_res = json.loads(run_tool("notebook", {
+            "action": "move",
+            "path": "people/郑皓予.md",
+            "to_path": "people/核心团队/郑皓予.md",
+        }))
+        self.assertTrue(move_res["success"])
+        vp_moved = store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()
+        self.assertEqual(vp_moved["memory_file"], "people/核心团队/郑皓予.md")
+
+        # 7. Verify single-batch Dream prompt also gets final_synthesis_context (with review_window, people_roster, vault_hygiene).
+        job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
+        self.assertTrue(created)
+        with store.write():
+            store.db.execute("UPDATE memory_reviews SET state='running', first_attempt=? WHERE id=?", (now_ts, job["id"]))
+        prompt_text = daily_review.prompt(store, job)
+        ev = json.loads(prompt_text.split("DAILY_EVIDENCE=")[-1])
+        self.assertFalse(ev["has_more_batches"])
+        self.assertIn("final_synthesis_context", ev)
+        self.assertIn("review_window", ev["final_synthesis_context"])
+        self.assertIn("people_roster", ev["final_synthesis_context"])
+        self.assertIn("vault_hygiene", ev["final_synthesis_context"])
 
 
 if __name__ == "__main__":

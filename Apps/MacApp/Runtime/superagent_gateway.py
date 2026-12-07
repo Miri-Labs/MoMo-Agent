@@ -90,6 +90,7 @@ _EVIDENCE_READS = frozenset({
     "search_memory", "read_memory_evidence",
     "read_recording", "list_recordings", "search_recordings", "phone_context",
     "session_search", "read_memory_notebook", "list_memory_notebooks", "read_daily_evidence",
+    "list_connector_activity", "list_people_roster",
 })
 
 
@@ -3110,64 +3111,122 @@ class SuperAgentGateway:
 
         recent_rec_lines: list[str] = []
         recent_conn_lines: list[str] = []
+        people_radar_summary = ""
+        vault_hygiene_summary = ""
+        dream_window_line = ""
+        now_ts = time.time()
         ctx_dir = self.data / "context"
         if ctx_dir.exists():
             store = ContextStore(ctx_dir)
             try:
-                src_page = store.list_sources("", 12, summarize=False, include_organization=False)
+                last_dream = memory_review.state(store, "dream", {}) or {}
+                last_dream_at = float(last_dream.get("at") or 0.0)
+                win_start = last_dream_at if (last_dream_at > 0 and last_dream_at < now_ts) else max(0.0, now_ts - memory_review.DREAM_INTERVAL)
+                dream_window_line = (
+                    f"Primary Consolidation Window: {time.strftime('%Y-%m-%d %H:%M', time.localtime(win_start))} → "
+                    f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(now_ts))} "
+                    "(use `list_recordings(since, until)`, `list_connector_activity(since, until)`, `session_search(since, until)`, "
+                    "and `list_people_roster(days=14)` to explore autonomously)."
+                )
+                src_page = store.list_sources_in_window(limit=12)
                 for item in (src_page.get("items") or [])[:12]:
-                    rec_ts = item.get("recorded_at")
-                    dt_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(rec_ts))) if rec_ts else "unknown-time"
+                    dt_str = item.get("recorded_at_local") or "unknown-time"
+                    spks = ", ".join(f"{s['name']}:{s['spans']}" for s in (item.get("speakers") or [])[:5])
+                    spk_part = f" speakers=[{spks}]" if spks else ""
                     preview = str(item.get("preview") or "").replace("\n", " ")[:120]
                     recent_rec_lines.append(
-                        f"- source_id=`{item['id']}` rev=`{item['revision']}` time=`{dt_str}` chars={item.get('total_characters', 0)} preview: {preview}"
+                        f"- source_id=`{item['id']}` rev=`{item['revision']}` time=`{dt_str}` chars={item.get('total_characters', 0)}{spk_part} preview: {preview}"
                     )
                 with suppress(Exception):
                     from connectors import recent_connector_digest
-                    for citem in recent_connector_digest(store, hours=72.0, limit=12):
+                    for citem in recent_connector_digest(store, hours=72.0, limit=16):
                         c_dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(citem["occurred_at"])))
                         c_prev = " ".join(str(citem.get("preview") or "").split())[: (240 if citem.get("awaiting_reply") else 100)]
                         c_tag = " [待回复]" if citem.get("awaiting_reply") else ""
                         recent_conn_lines.append(
                             f"- [{citem['connector']}/{citem['channel']}]{c_tag} `{citem['id']}` time=`{c_dt}` {citem['title']} — {c_prev}"
                         )
+                with suppress(Exception):
+                    roster = memory_review.build_people_roster(store, self.data, days=14, now=now_ts)
+                    radar_lines: list[str] = []
+                    if roster["missing_profiles"]:
+                        radar_lines.append("Missing `people/<name>.md` dossiers (create for confirmed voiceprints & recurring collaborators, or unify with existing alias page):")
+                        for p in roster["missing_profiles"][:12]:
+                            tag = "已建声纹·必建档" if p["priority"] == "voiceprint_confirmed" else "高频协作人"
+                            alias_str = f" aliases={p['aliases']}" if p.get("aliases") else ""
+                            radar_lines.append(
+                                f"  - [{tag}] {p['name']}{alias_str} (rec={p['recording_spans']} spans/{p['recording_days']}d, "
+                                f"connector={p['connector_messages']} msgs/{p['connector_days']}d, latest={p['latest_day'] or 'n/a'})"
+                            )
+                    if roster["stale_active_profiles"]:
+                        radar_lines.append("Stale `people/*.md` dossiers with recent activity (refresh via `mode='replace'`):")
+                        for p in roster["stale_active_profiles"][:10]:
+                            radar_lines.append(
+                                f"  - `{p['path']}` (last updated {p['updated_day']}, {p['age_days']}d ago; "
+                                f"recent rec={p['recording_spans']} spans, connector={p['connector_messages']} msgs, names={p['observed_names']})"
+                            )
+                    if radar_lines:
+                        people_radar_summary = "People Roster & Coverage Radar (last 14d; call `list_people_roster` for full details):\n" + "\n".join(radar_lines)
             except Exception:
                 pass
             finally:
                 store.close()
+        with suppress(Exception):
+            hygiene = memory_review.audit_vault_hygiene(notebook_home, now=now_ts, stale_days=14)
+            hyg_lines: list[str] = []
+            if hygiene["stale_memory_entries"]:
+                hyg_lines.append(
+                    f"Stale `MEMORY.md` entries (>={hygiene['stale_days_threshold']}d old; audit every Dream — demote finished/historical details to notebook pages or `archive/` and remove/refresh):"
+                )
+                for se in hygiene["stale_memory_entries"][:10]:
+                    hyg_lines.append(f"  - ({se['age_days']}d, {se['latest_date']}) {se['title']}")
+            if hygiene["broken_links"]:
+                hyg_lines.append("Broken internal Markdown references (fix with `memory` or `notebook`):")
+                for bl in hygiene["broken_links"][:10]:
+                    sugg = f" -> `{bl['suggested_target']}`" if bl.get("suggested_target") else ""
+                    hyg_lines.append(f"  - in `{bl['in_file']}`: missing `{bl['broken_path']}`{sugg}")
+            if hyg_lines:
+                vault_hygiene_summary = (
+                    f"Vault Hygiene Audit (MEMORY.md={hygiene['memory_usage_pct']}%, {hygiene['memory_entry_count']} entries; USER.md={hygiene['user_usage_pct']}%):\n"
+                    + "\n".join(hyg_lines)
+                )
         recent_recordings_summary = (
-            "Recent Recordings Snapshot (use `read_recording` or `list_recordings` for full spans & speaker tags):\n"
+            "Recent Recordings Snapshot (newest-first; use `list_recordings(since, until)` or `read_recording` for full spans):\n"
             + "\n".join(recent_rec_lines)
             if recent_rec_lines
             else "Recent Recordings Snapshot: (No recordings synced yet.)"
         )
         recent_connectors_summary = (
-            "Recent External Connector Snapshot (Feishu & Email, use `search_memory(kind='connector')` + `read_memory_evidence` for full text):\n"
+            "Recent External Connector Snapshot (Feishu & Email, use `list_connector_activity(since, until, sender)` or `search_memory(kind='connector')` + `read_memory_evidence` for full text):\n"
             + "\n".join(recent_conn_lines)
             if recent_conn_lines
             else ""
         )
-        now_ts = time.time()
         day_hour = read_day_start_hour(self.data)
         logical_day = logical_local_date(now_ts, day_hour).isoformat()
         local_now_str = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(now_ts))
 
         system_prompt = (
-            "You are performing MoMo Agent's idle-time Dream & memory consolidation for a single principal (the user).\n"
+            "You are performing MoMo Agent's autonomous idle-time Dream & memory consolidation agent for a single principal (the user).\n"
             "Write durable understanding for future conversations — memory is not a transcript, transaction log, or work ledger. "
             "Speech-to-text can produce fluent mishearings, and missing reminders/records do not prove offline tasks remain undone; "
             "verify uncertain details against primary sources before committing them to memory or a briefing.\n"
             f"Current Local Time: {local_now_str} (Logical Day: {logical_day}, day boundary: {day_hour:02d}:00).\n"
-            "Use:\n"
+            + (f"{dream_window_line}\n" if dream_window_line else "")
+            + "Use:\n"
             "- `memory` to curate compact core `MEMORY.md` (`target='memory'`) or `USER.md` (`target='user'`);\n"
             "- `notebook` to freely read, write, move, or remove pure Markdown (`.md`) notes anywhere in the multi-level `memories/` vault "
-            "(`BRIEFING.md`, `PROACTIVE_PREFERENCES.md`, `projects/<project>/<doc>.md`, `journal/YYYY-MM/YYYY-MM-DD.md`, `people/<group>/<name>.md`, or custom folders);\n"
-            "- `relabel_speakers` to propose evidence-based speaker labels for user consent; pending means no transcript or voiceprint change;\n"
-            "- `search_memory` for ranked cross-source recall; provide focused alternative_queries for synonyms and missing aspects, "
-            "then `read_memory_evidence` with id and revision to check the full source. Search hypotheses are not facts.\n"
-            "- `list_recordings`, `read_recording`, `search_recordings`, `phone_context`, and `session_search` to gather grounded evidence.\n"
+            "(`BRIEFING.md`, `PROACTIVE_PREFERENCES.md`, `projects/<project>/<doc>.md`, `journal/YYYY-MM/YYYY-MM-DD.md`, `people/<name>.md`, or custom folders);\n"
+            "- `list_people_roster` to inspect confirmed voiceprints, active recording speakers, Feishu/Email collaborators, missing `people/*.md` dossiers, and stale profiles;\n"
+            "- `list_connector_activity` to explore Feishu chats/docs and Emails across any `[since, until]` time window or for a specific person (`sender`);\n"
+            "- `list_recordings` (with optional `since`/`until` time window) & `read_recording` & `search_recordings` to inspect recordings newest-first;\n"
+            "- `session_search` (with optional `since`/`until` time window) & `phone_context` & `search_memory` + `read_memory_evidence` for cross-source verification;\n"
+            "- `relabel_speakers` to propose evidence-based speaker labels for user consent; pending means no transcript or voiceprint change.\n"
             "Never claim `outcome: \"updated\"` unless at least one `memory`, `notebook` (write/remove/move), or `relabel_speakers` call confirmed a persisted change (`success: true`, `changed: true`).\n\n"
-            f"{memory_context}\n\n{notebook_summary}\n\n{recent_recordings_summary}"
+            f"{memory_context}\n\n{notebook_summary}"
+            + (f"\n\n{people_radar_summary}" if people_radar_summary else "")
+            + (f"\n\n{vault_hygiene_summary}" if vault_hygiene_summary else "")
+            + f"\n\n{recent_recordings_summary}"
             + (f"\n\n{recent_connectors_summary}" if recent_connectors_summary else "")
         )
         tool_specs = [
@@ -3269,12 +3328,53 @@ class SuperAgentGateway:
             },
             {
                 "name": "list_recordings",
-                "description": "List synchronized phone transcripts with source_id, source_revision, local timestamps, and previews.",
+                "description": (
+                    "List synchronized phone transcripts newest-first with source_id, source_revision, local timestamps, "
+                    "speaker counts, and previews. Pass optional `since` / `until` (YYYY-MM-DD, ISO-8601, or Unix timestamp) "
+                    "to explore a specific time window."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "after": {"type": "string", "description": "Pagination cursor source_id (optional)."},
+                        "since": {"type": "string", "description": "Optional start of time window (e.g. '2026-12-01' or ISO-8601)."},
+                        "until": {"type": "string", "description": "Optional end of time window (e.g. '2026-12-07' or ISO-8601)."},
+                        "after": {"type": "string", "description": "Legacy pagination cursor source_id (optional)."},
                         "limit": {"type": "integer", "description": "Max recordings to return (1..50, default 20)."},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "list_connector_activity",
+                "description": (
+                    "Browse synchronized Feishu messages/docs and Emails grouped by thread over a `[since, until]` time window, "
+                    "optionally filtered by `connector` ('feishu'|'email'|'all') or `sender` name (e.g. '盛立', '郑明樟'). "
+                    "Use `read_memory_evidence(id=latest_id)` to read full message/doc content."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "since": {"type": "string", "description": "Start of time window (YYYY-MM-DD or ISO-8601; default 48h ago)."},
+                        "until": {"type": "string", "description": "End of time window (YYYY-MM-DD or ISO-8601; default now)."},
+                        "connector": {"type": "string", "enum": ["all", "feishu", "email"], "description": "Optional connector filter."},
+                        "sender": {"type": "string", "description": "Optional participant/sender name substring filter."},
+                        "limit": {"type": "integer", "description": "Max threads to return (1..50, default 25)."},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "list_people_roster",
+                "description": (
+                    "Return the People Radar across confirmed voiceprints (`voice_profiles`), recent recording speakers, "
+                    "Feishu/Email collaborators, existing `people/*.md` dossiers, missing people profiles, and stale active profiles."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "description": "Lookback window in days (1..60, default 14)."},
                     },
                     "required": [],
                     "additionalProperties": False,
@@ -3333,13 +3433,18 @@ class SuperAgentGateway:
             },
             {
                 "name": "session_search",
-                "description": "Search recent MoMo conversation messages for context when consolidating memories.",
+                "description": (
+                    "Search or list MoMo conversation messages for context when consolidating memories. "
+                    "Pass `query` for ranked keyword recall, or pass `since`/`until` (YYYY-MM-DD or ISO-8601) with empty query to browse messages in a time window."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Words to rank in user/assistant messages (empty returns latest messages)."},
+                        "query": {"type": "string", "description": "Words to rank in user/assistant messages (empty returns messages in window or latest)."},
+                        "since": {"type": "string", "description": "Optional start of time window (YYYY-MM-DD or ISO-8601)."},
+                        "until": {"type": "string", "description": "Optional end of time window (YYYY-MM-DD or ISO-8601)."},
                         "alternative_queries": copy.deepcopy(SEARCH_SCHEMA["parameters"]["properties"]["alternative_queries"]),
-                        "limit": {"type": "integer", "description": "Maximum matching messages to return (1..30, default 10)."},
+                        "limit": {"type": "integer", "description": "Maximum matching messages to return (1..30, default 15)."},
                     },
                     "required": [],
                     "additionalProperties": False,
@@ -3437,6 +3542,23 @@ class SuperAgentGateway:
                         res = {"success": False, "error": f"Unknown notebook action: {action}"}
                 except Exception as exc:
                     res = {"success": False, "error": str(exc)}
+                if action in {"write", "move"} and isinstance(res, dict) and res.get("success") is True:
+                    written_path = str(res.get("path") or "")
+                    if written_path.startswith("people/") and (self.data / "context").exists():
+                        with suppress(Exception):
+                            vp_store = ContextStore(self.data / "context")
+                            try:
+                                linked_vps = memory_review.auto_link_voiceprint_memory_file(
+                                    vp_store,
+                                    written_path,
+                                    title=args.get("title") or res.get("title"),
+                                    content=str(args.get("content") or "") if action == "write" else None,
+                                    from_path=res.get("from_path") if action == "move" else None,
+                                )
+                                if linked_vps:
+                                    res["linked_voiceprints"] = linked_vps
+                            finally:
+                                vp_store.close()
                 result_json = json.dumps(res, ensure_ascii=False)
                 if action in {"write", "remove", "move"}:
                     memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
@@ -3471,12 +3593,54 @@ class SuperAgentGateway:
                 store = ContextStore(ctx_dir)
                 try:
                     lim = max(1, min(int(args.get("limit") or 20), 50))
-                    res = store.list_sources(str(args.get("after") or ""), lim)
-                    for item in res.get("items") or []:
-                        item.pop("windows", None)
-                        rec_at = item.get("recorded_at")
-                        if rec_at:
-                            item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
+                    after = str(args.get("after") or "").strip()
+                    if after and not args.get("since") and not args.get("until"):
+                        res = store.list_sources(after, lim)
+                        for item in res.get("items") or []:
+                            item.pop("windows", None)
+                            rec_at = item.get("recorded_at")
+                            if rec_at:
+                                item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
+                    else:
+                        res = store.list_sources_in_window(
+                            since=args.get("since"),
+                            until=args.get("until"),
+                            limit=lim,
+                        )
+                    return json.dumps(res, ensure_ascii=False)
+                except Exception as exc:
+                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
+                finally:
+                    store.close()
+
+            if clean_name == "list_connector_activity":
+                ctx_dir = self.data / "context"
+                store = ContextStore(ctx_dir)
+                try:
+                    from connectors import list_connector_activity_in_window
+                    res = list_connector_activity_in_window(
+                        store,
+                        since=args.get("since"),
+                        until=args.get("until"),
+                        connector=args.get("connector"),
+                        sender=args.get("sender"),
+                        limit=int(args.get("limit") or 25),
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+                except Exception as exc:
+                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
+                finally:
+                    store.close()
+
+            if clean_name == "list_people_roster":
+                ctx_dir = self.data / "context"
+                store = ContextStore(ctx_dir)
+                try:
+                    res = memory_review.build_people_roster(
+                        store,
+                        self.data,
+                        days=int(args.get("days") or 14),
+                    )
                     return json.dumps(res, ensure_ascii=False)
                 except Exception as exc:
                     return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -3533,26 +3697,50 @@ class SuperAgentGateway:
                     store.close()
 
             if clean_name == "session_search":
+                from context_store import parse_time_bound
                 conv_path = self.data / "runtime/conversation.sqlite"
                 if not conv_path.exists():
                     return json.dumps({"messages": []}, ensure_ascii=False)
                 q = str(args.get("query") or "").strip()
-                lim = max(1, min(int(args.get("limit") or 10), 30))
+                lim = max(1, min(int(args.get("limit") or 15), 30))
+                since_ts = parse_time_bound(args.get("since"), is_end=False)
+                until_ts = parse_time_bound(args.get("until"), is_end=True)
                 if q:
                     try:
                         result = MemorySearch(self.data).search(q, args.get("alternative_queries"), kind="chat", limit=lim)
-                        return json.dumps({"messages": [{**m, "content": m["text"]} for m in result["matches"]],
+                        matches = [{**m, "content": m["text"]} for m in result["matches"]]
+                        if since_ts is not None:
+                            matches = [m for m in matches if float(m.get("created_at") or 0) >= since_ts]
+                        if until_ts is not None:
+                            matches = [m for m in matches if float(m.get("created_at") or 0) <= until_ts]
+                        return json.dumps({"messages": matches,
                                            "method": result["method"], "has_more": result["has_more"]}, ensure_ascii=False)
                     except (ValueError, OSError, sqlite3.Error) as error:
                         return json.dumps({"error": str(error)}, ensure_ascii=False)
+                clauses = []
+                params: list = []
+                if since_ts is not None:
+                    clauses.append("created_at >= ?")
+                    params.append(since_ts)
+                if until_ts is not None:
+                    clauses.append("created_at <= ?")
+                    params.append(until_ts)
+                where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                params.append(lim)
                 with closing(memory_review.readonly(conv_path)) as db:
                     rows = db.execute(
                         f"SELECT seq,role,substr(content, 1, 1200) AS content,created_at "
                         f"FROM ({memory_review.eligible_chat_messages(db)}) "
-                        "WHERE content LIKE ? ORDER BY seq DESC LIMIT ?",
-                        (f"%{q}%", lim),
+                        f"{where_sql} ORDER BY seq DESC LIMIT ?",
+                        params,
                     ).fetchall()
-                return json.dumps({"messages": [dict(r) for r in reversed(rows)]}, ensure_ascii=False)
+                msgs_out = []
+                for r in reversed(rows):
+                    d = dict(r)
+                    if d.get("created_at"):
+                        d["created_at_local"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(d["created_at"])))
+                    msgs_out.append(d)
+                return json.dumps({"messages": msgs_out}, ensure_ascii=False)
 
             return json.dumps({"error": f"Unknown tool: {clean_name}"}, ensure_ascii=False)
 
@@ -5416,6 +5604,19 @@ class SuperAgentGateway:
                         to_slug=args.get("to_slug"),
                         overwrite=bool(args.get("overwrite", False)),
                     )
+                    if res.get("success") and str(res.get("path") or "").startswith("people/") and (self.data / "context").exists():
+                        with suppress(Exception):
+                            from context_store import ContextStore
+                            import memory_review as _mr
+                            vp_store = ContextStore(self.data / "context")
+                            try:
+                                linked = _mr.auto_link_voiceprint_memory_file(
+                                    vp_store, str(res["path"]), from_path=res.get("from_path")
+                                )
+                                if linked:
+                                    res["linked_voiceprints"] = linked
+                            finally:
+                                vp_store.close()
                     return web.json_response({"ok": bool(res.get("success")), **res})
                 if op == "update_core_memory":
                     with mem.store() as mem_store:
@@ -5439,6 +5640,22 @@ class SuperAgentGateway:
                     mode=str(args.get("mode") or "replace"),
                     path=raw_write_path,
                 )
+                if res.get("success") and str(res.get("path") or "").startswith("people/") and (self.data / "context").exists():
+                    with suppress(Exception):
+                        from context_store import ContextStore
+                        import memory_review as _mr
+                        vp_store = ContextStore(self.data / "context")
+                        try:
+                            linked = _mr.auto_link_voiceprint_memory_file(
+                                vp_store,
+                                str(res["path"]),
+                                title=args.get("title") or res.get("title"),
+                                content=str(args.get("content") or ""),
+                            )
+                            if linked:
+                                res["linked_voiceprints"] = linked
+                        finally:
+                            vp_store.close()
                 return web.json_response({"ok": bool(res.get("success")), **res})
             if op in ("list_recordings", "read_recording", "relabel_recording_speakers", "exclude_recording_speaker"):
                 from context_store import ContextStore
@@ -5451,12 +5668,20 @@ class SuperAgentGateway:
                         return web.json_response({"ok": True, **res})
                     if op == "list_recordings":
                         lim = max(1, min(int(args.get("limit") or 20), 50))
-                        res = cstore.list_sources(str(args.get("after") or ""), lim)
-                        for item in res.get("items") or []:
-                            item.pop("windows", None)
-                            rec_at = item.get("recorded_at")
-                            if rec_at:
-                                item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
+                        after = str(args.get("after") or "").strip()
+                        if after and not args.get("since") and not args.get("until"):
+                            res = cstore.list_sources(after, lim)
+                            for item in res.get("items") or []:
+                                item.pop("windows", None)
+                                rec_at = item.get("recorded_at")
+                                if rec_at:
+                                    item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
+                        else:
+                            res = cstore.list_sources_in_window(
+                                since=args.get("since"),
+                                until=args.get("until"),
+                                limit=lim,
+                            )
                         return web.json_response({"ok": True, **res})
                     if op == "read_recording":
                         res = cstore.read_source(

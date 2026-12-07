@@ -541,6 +541,36 @@ def main() -> int:
           and "private struct PhoneTabConnectingOverlay: View" in phone_root,
           "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts")
 
+    # 24. Autonomous time-windowed Dream Agent (4-phase loop, People Roster radar, Vault Hygiene audit, newest-first time-windowed retrieval, voiceprint auto-linking)
+    context_store_py = read("Apps/MacApp/Context/context_store.py")
+    connectors_py = read("Apps/MacApp/Context/connectors.py")
+    memory_review_py = read("Apps/MacApp/Context/memory_review.py")
+    daily_review_py = read("Apps/MacApp/Context/daily_review.py")
+    gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    check("def list_sources_in_window(" in context_store_py and "def parse_time_bound(" in context_store_py,
+          "context_store.py: must provide newest-first time-windowed list_sources_in_window with parse_time_bound")
+    check("def list_connector_activity_in_window(" in connectors_py,
+          "connectors.py: must provide time-windowed/sender-filtered list_connector_activity_in_window")
+    check("def build_people_roster(" in memory_review_py
+          and "def audit_vault_hygiene(" in memory_review_py
+          and "def auto_link_voiceprint_memory_file(" in memory_review_py
+          and "Phase 1 · Orient" in memory_review_py
+          and "Phase 4 · Prune, Index & Briefing" in memory_review_py,
+          "memory_review.py: must implement People Roster radar, Vault Hygiene audit, voiceprint auto-link, and 4-phase Dream playbook")
+    check('"window_start": window_start' in daily_review_py
+          and '"people_roster": {' in daily_review_py
+          and '"vault_hygiene": synth_hygiene' in daily_review_py
+          and 'if not evidence["has_more_batches"]:' in daily_review_py,
+          "daily_review.py: must persist review window and attach final_synthesis_context (including people_roster & vault_hygiene) on both single-batch and multi-batch final Dreams")
+    check('"list_connector_activity"' in gateway_py
+          and '"list_people_roster"' in gateway_py
+          and "store.list_sources_in_window(" in gateway_py
+          and "cstore.list_sources_in_window(" in gateway_py
+          and "auto_link_voiceprint_memory_file(" in gateway_py
+          and "People Roster & Coverage Radar" in gateway_py
+          and "Vault Hygiene Audit" in gateway_py,
+          "superagent_gateway.py: must expose time-windowed Dream/chat retrieval tools, inject People/Hygiene radars, and auto-link voice_profiles on people/*.md writes")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
