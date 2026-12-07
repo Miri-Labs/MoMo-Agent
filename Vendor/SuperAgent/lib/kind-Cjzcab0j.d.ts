@@ -4,6 +4,7 @@ import { z } from "zod";
 import { DatabaseSync } from "node:sqlite";
 import { MessageId } from "@deepseek-ai/dsh-llm";
 import { Agent } from "@deepseek-ai/dsh-agent";
+import "@deepseek-ai/dsh-session";
 //#region src/infra/commands.d.ts
 interface Tally {
   skipped: number;
@@ -887,12 +888,16 @@ interface ContextPart {
   body: Record<string, unknown>;
   status?: string;
 }
+interface ContextReadOptions {
+  /** When false (initial `admissionContext` window load), Sources may omit expensive extra `body` fields that are discarded. */
+  includeBody?: boolean;
+}
 /** Bounded thread context reader used by assessments to inspect messages and images around a trigger. */
 interface ThreadContext<C> {
   /** The ID of the Trigger's own message among the messages of its Thread. */
   messageId(trigger: Trigger): string;
   /** Reads a page of thread messages (`thread`, first page when `cursor` is omitted), the topic root (`root`), or the replied-to message (`parent`). */
-  read(commands: Commands, trigger: Trigger, part: ContextPartName, cursor: string | undefined, config: C): Promise<ContextPart>;
+  read(commands: Commands, trigger: Trigger, part: ContextPartName, cursor: string | undefined, config: C, options?: ContextReadOptions): Promise<ContextPart>;
   /** Extracts image keys from message text that `image` can read; omitted for kinds without image support. */
   images?(text: string): string[];
   /** Reads one image of a message in the Trigger's Thread as an attachment for `agent`. */
@@ -903,7 +908,7 @@ interface ThreadContext<C> {
 }
 interface TriggerContext {
   readonly messageId: string;
-  read(commands: Commands, part: ContextPartName, cursor?: string): Promise<ContextPart>;
+  read(commands: Commands, part: ContextPartName, cursor?: string, options?: ContextReadOptions): Promise<ContextPart>;
   images(text: string): string[];
   /** @throws for a kind without image support. */
   image(agent: Agent, commands: Commands, message: {

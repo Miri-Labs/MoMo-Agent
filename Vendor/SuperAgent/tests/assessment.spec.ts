@@ -181,3 +181,60 @@ it('lets the main Session read on from the cursor its loaded window ends with, a
   const other = await s2.assessor.context('issue-3', signal) as { batch: Record<string, unknown>[] }
   expect(other.batch).toEqual([expect.objectContaining({ trigger_id: 'long', chars: long.text.length, read: 'trigger/long' })])
 })
+
+it('collapses distant out-of-window stubs into omitted counts while keeping nearby stubs readable', async () => {
+  const bodies = Array.from({ length: 45 }, (_, i) => `passage ${i}: discussion content ${i}.`)
+  const s = setup('inferred', bodies)
+  const trigger = { ...issue(1), id: 'c25', text: bodies[25]!, url: 'https://github.com/acme/widgets/issues/1#c25', meta: { number: 1,
+    kind: 'comment' } }
+  s.engine.receive(trigger); s.engine.evaluateDue()
+  const result = await s.assessor.context('c25', signal) as { thread: { messages: Record<string, unknown>[] } }
+  const omitted = result.thread.messages.filter(item => typeof item.omitted === 'number')
+  expect(omitted.length).toBeGreaterThanOrEqual(2)
+  const totalOmitted = omitted.reduce((sum, item) => sum + Number(item.omitted), 0)
+  // Issue body + 45 comments = 46 messages total; first 5 + 11 window (21..31) + 3 nearby stubs on each side = 22 shown; remaining 24 collapsed.
+  expect(totalOmitted).toBe(24)
+  expect(result.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c17' && 'preview' in item)).toBe(true)
+  expect(result.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c33' && 'preview' in item)).toBe(true)
+  expect(result.thread.messages.some(item => item.id === 'https://github.com/acme/widgets/issues/1#c10')).toBe(false)
+})
+
+it('limits momo transcript admission context to page 1 with includeBody=false and caps trigger text at 2400 chars', async () => {
+  const calls: { cursor?: string; includeBody?: boolean }[] = []
+  const context = {
+    messageId: 'transcript:s1:r9',
+    read: async (_commands: Commands, _part: string, cursor?: string, options?: { includeBody?: boolean }) => {
+      calls.push({ cursor, includeBody: options?.includeBody })
+      return {
+        messages: [
+          { id: 'rec-s1-p20', from: 'owner', at: '2026-12-07T04:00:00Z', text: 'earlier passage' },
+          { id: 'transcript:s1:r9', from: 'owner', at: '2026-12-07T04:05:00Z', text: 'latest passage' },
+        ],
+        next: 'before:20',
+        body: { source_id: 's1' },
+      }
+    },
+    images: () => [],
+    image: async () => { throw new Error('No images') },
+  }
+  const s = setup('inferred', undefined, () => context)
+  const hugeText = '录音转写正文。'.repeat(600)
+  const trigger = {
+    ...issue(1),
+    id: 'momo:transcript:s1:r9',
+    source: 'momo',
+    threads: [{ source: 'momo', id: 'transcript:s1:s0' }],
+    actor: { source: 'momo', id: 'recorder' },
+    text: hugeText,
+    meta: { stream: 'transcripts', messageId: 'transcript:s1:r9', sourceId: 's1' },
+  }
+  s.engine.receive(trigger); s.engine.evaluateDue()
+  const result = await s.assessor.context('momo:transcript:s1:r9', signal) as {
+    text: string; chars?: number; thread: { next_cursor?: string; loaded_messages: number }
+  }
+  expect(calls).toEqual([{ cursor: undefined, includeBody: false }])
+  expect(result.thread.loaded_messages).toBe(2)
+  expect(result.thread.next_cursor).toBe('before:20')
+  expect(result.chars).toBe(hugeText.length)
+  expect(result.text.length).toBe(2401)
+})

@@ -958,6 +958,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     return (await response.json())["count"]
                 self.assertEqual(await notify_commit(), 1)
                 self.assertEqual(await notify_commit(), 0)
+                polled3_a = await (
+                    await client.get(f"/momo/internal/superagent/triggers?after={polled2['next_cursor']}", headers=bridge_headers)
+                ).json()
 
                 # An older audio window can finish after a newer one. A shared timestamp is also valid.
                 earlier = {"id": str(uuid.uuid4()), "recorded_at": 1761897590, "text": "定下来统一改成 0.80"}
@@ -972,9 +975,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await notify_commit(), 1)
                 self.assertEqual(await notify_commit(), 0)
                 polled3 = await (
-                    await client.get(f"/momo/internal/superagent/triggers?after={polled2['next_cursor']}", headers=bridge_headers)
+                    await client.get(f"/momo/internal/superagent/triggers?after={polled3_a['next_cursor']}", headers=bridge_headers)
                 ).json()
-                events = [event for event in polled3["events"] if event.get("source_id")]
+                events = [event for event in (*polled3_a["events"], *polled3["events"]) if event.get("source_id")]
                 self.assertEqual([event["source_id"] for event in events], [synced_stream["source_id"]] * 2)
                 self.assertIn("billing.py", events[0]["text"])
                 self.assertIn("0.80", events[1]["text"])
@@ -2149,6 +2152,298 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         None,
                     )
                 )
+
+    async def test_live_transcript_windowed_coalescing_wake_fast_path_and_origin_scoping(self) -> None:
+        import time
+        from aiohttp.test_utils import TestClient, TestServer
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        self.assertIn("orchestrator_route", MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"])
+        self.assertIn("orchestrator_route", MOMO_PROMPT_CONFIG["overrides"]["runtime/admission"]["text"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19836)
+            gateway = SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env={
+                    "MOMO_TRANSCRIPT_SILENCE_SECONDS": "90",
+                    "MOMO_TRANSCRIPT_MIN_SILENCE_CHARS": "120",
+                    "MOMO_TRANSCRIPT_MAX_WINDOW_SECONDS": "300",
+                    "MOMO_TRANSCRIPT_MAX_BUFFER_CHARS": "2000",
+                    "MOMO_TRANSCRIPT_BUFFER_TICK_SECONDS": "0.05",
+                },
+                manage_dsh=False,
+            )
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge_headers = {"X-MoMo-Bridge": gateway.bridge_secret}
+                t0 = time.time()
+
+                # 1. Live ambient chunks stay buffered (no watermark advance) until silence >= 90s with >= 120 chars.
+                live_sess = str(uuid.uuid4())
+                chunk1 = make_source_payload(
+                    "实时会议",
+                    ["我们在讨论 MoMo Agent 仓库的日志和性能指标，第一分钟先对齐一下背景和当前现象。"],
+                    session_id=live_sess,
+                )
+                chunk1["spans"][0]["recorded_at"] = t0 - 5.0
+                cstore = ContextStore(data / "context")
+                try:
+                    synced_live = cstore.sync_source(chunk1)
+                finally:
+                    cstore.close()
+                sid = synced_live["source_id"]
+
+                # Third-person mention of "MoMo Agent 仓库" must NOT trigger wake-word fast-path.
+                self.assertFalse(gateway._has_explicit_momo_wake("我们在讨论 MoMo Agent 仓库的日志"))
+                self.assertTrue(gateway._has_explicit_momo_wake("嘿 MoMo，帮我记个待办"))
+                self.assertTrue(gateway._has_explicit_momo_wake("MoMo 帮我查一下明天行程"))
+                self.assertEqual(gateway.ingest_context_sources(sid, now=t0), [])
+                self.assertIn(sid, gateway._pending_transcript_sources)
+                self.assertIsNone(
+                    gateway.bridge.db.execute("SELECT 1 FROM source_watermarks WHERE source_id=?", (sid,)).fetchone()
+                )
+
+                # Short snippet (< 120 chars) does NOT flush at 95s silence, but DOES flush at 300s max window.
+                self.assertEqual(gateway.flush_pending_transcripts(now=t0 + 95.0), [])
+                self.assertIn(sid, gateway._pending_transcript_sources)
+                flushed_max_win = gateway.flush_pending_transcripts(now=t0 + 305.0)
+                self.assertEqual(len(flushed_max_win), 1)
+                self.assertNotIn(sid, gateway._pending_transcript_sources)
+
+                # 2. Next live speech >= 120 chars flushes automatically via silence timer (even with no second ingest).
+                t1 = t0 + 400.0
+                chunk2 = dict(chunk1)
+                chunk2["version"] = 2
+                chunk2["spans"] = [
+                    *chunk1["spans"],
+                    {
+                        "id": str(uuid.uuid4()),
+                        "recorded_at": t1 - 2.0,
+                        "text": (
+                            "这一段我们完整地把需求边界、接口字段、上线节奏和压测验收标准都过一遍，确保大家对每个模块的交付范围和负责人没有歧义，"
+                            "后续可以直接按这个口径推进开发与联调工作，同时把遗留的监控告警阈值、灰度回滚步骤和值班排期也一起补齐确认，避免上线后出现漏报或无人跟进的情况。"
+                        ),
+                    },
+                ]
+                chunk2["text_sha256"] = digest("\n".join(s["text"] for s in chunk2["spans"]))
+                cstore = ContextStore(data / "context")
+                try:
+                    cstore.sync_source(chunk2)
+                finally:
+                    cstore.close()
+                self.assertEqual(gateway.ingest_context_sources(sid, now=t1), [])
+                self.assertEqual(gateway.flush_pending_transcripts(now=t1 + 60.0), [])
+                flushed_silence = gateway.flush_pending_transcripts(now=t1 + 92.0)
+                self.assertEqual(len(flushed_silence), 1)
+
+                # 3. Real background flush loop flushes buffered speech without any second ingest call.
+                gateway.base_env["MOMO_TRANSCRIPT_SILENCE_SECONDS"] = "0.08"
+                gateway.base_env["MOMO_TRANSCRIPT_MIN_SILENCE_CHARS"] = "10"
+                t_bg = time.time()
+                chunk_bg = dict(chunk2)
+                chunk_bg["version"] = 3
+                chunk_bg["spans"] = [
+                    *chunk2["spans"],
+                    {"id": str(uuid.uuid4()), "recorded_at": t_bg - 1.0, "text": "后台定时器的静默刷盘测试，确保录音停下后自动出队。"},
+                ]
+                chunk_bg["text_sha256"] = digest("\n".join(s["text"] for s in chunk_bg["spans"]))
+                cstore = ContextStore(data / "context")
+                try:
+                    cstore.sync_source(chunk_bg)
+                finally:
+                    cstore.close()
+                self.assertEqual(gateway.ingest_context_sources(sid, now=t_bg), [])
+                self.assertIn(sid, gateway._pending_transcript_sources)
+                for _ in range(30):
+                    if sid not in gateway._pending_transcript_sources:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertNotIn(sid, gateway._pending_transcript_sources)
+                gateway.base_env["MOMO_TRANSCRIPT_SILENCE_SECONDS"] = "90"
+                gateway.base_env["MOMO_TRANSCRIPT_MIN_SILENCE_CHARS"] = "120"
+
+                # 4. Buffer reaching >= 2000 chars flushes immediately without waiting for silence or 300s.
+                t2 = t1 + 120.0
+                chunk3 = dict(chunk_bg)
+                chunk3["version"] = 4
+                chunk3["spans"] = [
+                    *chunk_bg["spans"],
+                    {"id": str(uuid.uuid4()), "recorded_at": t2 - 1.0, "text": "连续讨论详情记录。" * 230},
+                ]
+                chunk3["text_sha256"] = digest("\n".join(s["text"] for s in chunk3["spans"]))
+                cstore = ContextStore(data / "context")
+                try:
+                    cstore.sync_source(chunk3)
+                finally:
+                    cstore.close()
+                self.assertEqual(len(gateway.ingest_context_sources(sid, now=t2)), 1)
+
+                # 5. Explicit wake-word address flushes immediately on live stream.
+                t3 = t2 + 20.0
+                chunk4 = dict(chunk3)
+                chunk4["version"] = 5
+                chunk4["spans"] = [
+                    *chunk3["spans"],
+                    {"id": str(uuid.uuid4()), "recorded_at": t3 - 1.0, "text": "嘿 MoMo，帮我记个待办：明早发版本说明。"},
+                ]
+                chunk4["text_sha256"] = digest("\n".join(s["text"] for s in chunk4["spans"]))
+                cstore = ContextStore(data / "context")
+                try:
+                    cstore.sync_source(chunk4)
+                finally:
+                    cstore.close()
+                self.assertEqual(len(gateway.ingest_context_sources(sid, now=t3)), 1)
+
+                # 6. origin="mac_audio_transcription" forwards source_id without scanning unrelated sources.
+                other_hist = make_source_payload("无关历史录音", ["历史待同步内容不应被其他来源的 mac_audio_transcription 顺带扫描。"])
+                cstore = ContextStore(data / "context")
+                try:
+                    synced_other = cstore.sync_source(other_hist)
+                finally:
+                    cstore.close()
+                mac_resp = await (
+                    await client.post(
+                        "/momo/v1/proactive/ingest",
+                        headers=auth,
+                        json={"origin": "mac_audio_transcription", "source_id": sid},
+                    )
+                ).json()
+                self.assertEqual(mac_resp["count"], 0)
+                self.assertIsNone(
+                    gateway.bridge.db.execute(
+                        "SELECT 1 FROM source_watermarks WHERE source_id=?",
+                        (synced_other["source_id"],),
+                    ).fetchone()
+                )
+
+                # 7. handle_internal_triggers coalesces as few as 2 unpolled triggers on the same thread (min_group_size=2).
+                pair_sid = "lib/pair-coalesce"
+                for idx in range(2):
+                    gateway.bridge.enqueue_trigger(
+                        trigger_id=f"momo:transcript:{pair_sid}:r{idx}",
+                        kind="transcripts",
+                        thread_id=f"transcript:{pair_sid}:s0",
+                        message_id=f"transcript:{pair_sid}:r{idx}",
+                        source_id=pair_sid,
+                        title="双条合并",
+                        addressed=False,
+                        observed=True,
+                        text=f"[MoMo 同步录音转写 | source_id={pair_sid} | 标题=双条合并]\n[12:0{idx}:00] 第 {idx} 段短转写",
+                    )
+                polled = await (
+                    await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge_headers)
+                ).json()
+                pair_events = [e for e in polled["events"] if e.get("source_id") == pair_sid]
+                self.assertEqual(len(pair_events), 1)
+                self.assertIn("第 0 段短转写", pair_events[0]["text"])
+                self.assertIn("第 1 段短转写", pair_events[0]["text"])
+
+    async def test_transcript_thread_context_tail_window_backward_cursor_and_include_body(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19837)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable), base_env={}, manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge_headers = {"X-MoMo-Bridge": gateway.bridge_secret}
+
+                # Create a 30+ passage recording so target_idx >= 25 (triggers the old index-19 splice bug).
+                sess_id = str(uuid.uuid4())
+                long_spans = [
+                    f"第 {i:03d} 句连续会议讨论，补充说明模块 {i} 的上下文细节与接口边界条件。"
+                    for i in range(420)
+                ]
+                long_spans.append("最终确认：把灰度发布开关 default_rollout_pct 设为 25%。")
+                payload = make_source_payload("超长连续录音", long_spans, session_id=sess_id)
+                payload["ended_at"] = 1761910000.0
+                cstore = ContextStore(data / "context")
+                try:
+                    synced = cstore.sync_source(payload)
+                finally:
+                    cstore.close()
+                sid = synced["source_id"]
+
+                # Append one more span to also verify [近期前文参考] is capped to <= 300 chars and omits proactive_feedback.
+                gateway._cached_tickets = [
+                    {
+                        "id": "tkt_ctx_check",
+                        "title": "灰度开关确认",
+                        "state": "open",
+                        "threads": [f"momo:transcript:{sid}:s0"],
+                    }
+                ]
+                await client.post("/momo/v1/proactive/ingest", headers=auth, json={})
+                polled1 = await (
+                    await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge_headers)
+                ).json()
+                trig = next(e for e in polled1["events"] if e.get("source_id") == sid)
+
+                # Verify include_body=0 skips heavy life_context / recent_tickets / proactive_feedback computation.
+                with patch("life_context.build_life_context_pack") as mock_life:
+                    ctx_light = await (
+                        await client.get(
+                            f"/momo/internal/superagent/context?thread_id={trig['thread_id']}&message_id={trig['id']}&source_id={sid}&include_body=0",
+                            headers=bridge_headers,
+                        )
+                    ).json()
+                    mock_life.assert_not_called()
+                self.assertEqual(ctx_light["body"], {"source_id": sid})
+                msgs = ctx_light["messages"]
+                # Chronological tail window of 8 passages ending at target_idx (not passages[:19] + [target]).
+                self.assertEqual(len(msgs), 8)
+                self.assertEqual(msgs[-1]["id"], trig["id"])
+                self.assertIn("default_rollout_pct", msgs[-1]["text"])
+                # Must NOT concatenate the trigger envelope header into the passage text.
+                self.assertNotIn("[MoMo 同步录音转写 |", msgs[-1]["text"])
+                # Preceding passage indices must be consecutive (no jump from p18 to p25+).
+                prior_nums = [int(m["id"].rsplit("-p", 1)[1]) for m in msgs[:-1]]
+                self.assertEqual(prior_nums, list(range(prior_nums[0], prior_nums[0] + len(prior_nums))))
+                self.assertGreater(prior_nums[0], 10)
+                self.assertEqual(ctx_light["next"], f"before:{prior_nums[0]}")
+
+                # Backward cursor pagination returns earlier passages in chronological order and exposes messages in body.
+                ctx_prev = await (
+                    await client.get(
+                        f"/momo/internal/superagent/context?thread_id={trig['thread_id']}&message_id={trig['id']}&source_id={sid}&cursor={ctx_light['next']}&limit=6",
+                        headers=bridge_headers,
+                    )
+                ).json()
+                prev_nums = [int(m["id"].rsplit("-p", 1)[1]) for m in ctx_prev["messages"]]
+                self.assertEqual(prev_nums, list(range(prior_nums[0] - 6, prior_nums[0])))
+                self.assertEqual(ctx_prev["next"], f"before:{prior_nums[0] - 6}")
+                self.assertEqual(ctx_prev["body"]["recent_tickets"][0]["id"], "tkt_ctx_check")
+                self.assertEqual(len(ctx_prev["body"]["messages"]), 6)
+
+                # Incremental append caps [近期前文参考] at <= 300 chars and does not repeat proactive feedback.
+                last_ts = float(payload["spans"][-1]["recorded_at"])
+                payload2 = dict(payload)
+                payload2["version"] = 2
+                payload2["ended_at"] = last_ts + 15.0
+                payload2["spans"] = [
+                    *payload["spans"],
+                    {"id": str(uuid.uuid4()), "recorded_at": last_ts + 15.0, "text": "顺手记一下：观察半小时无报错再放量到 50%。"},
+                ]
+                payload2["text_sha256"] = digest("\n".join(s["text"] for s in payload2["spans"]))
+                cstore = ContextStore(data / "context")
+                try:
+                    cstore.sync_source(payload2)
+                finally:
+                    cstore.close()
+                await client.post("/momo/v1/proactive/ingest", headers=auth, json={})
+                polled2 = await (
+                    await client.get(f"/momo/internal/superagent/triggers?after={polled1['next_cursor']}", headers=bridge_headers)
+                ).json()
+                ev2 = polled2["events"][0]
+                self.assertIn("[近期前文参考]", ev2["text"])
+                prior_section = ev2["text"].split("[近期前文参考]\n", 1)[1].split("\n[本次新增转写]", 1)[0]
+                self.assertLessEqual(len(prior_section), 300)
+                self.assertNotIn("近期互动反馈", ev2["text"])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,14 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import { momoMemoryPromptBlock, orchestratorContextCap, selectBalancedCompactionRange } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -45,6 +46,7 @@ type RegisteredTool = { name: string; output: { render: (args: unknown, result: 
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
 let sections: Map<string, Section>
+let promptContexts: Map<string, Section[]>
 let skillNames: Map<string, Set<string>>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
@@ -158,6 +160,7 @@ beforeEach(async () => {
   agents = new Map()
   tools = new Map()
   sections = new Map()
+  promptContexts = new Map()
   skillNames = new Map()
   guards = new Map()
   restricts = new Map()
@@ -189,7 +192,10 @@ beforeEach(async () => {
         names.add(name)
         return () => names.delete(name)
       } })
-      agentCtx.reflect.provide('systemPrompt', { section: (spec: Section) => { sections.set(sessionId, spec); return () => {} } })
+      agentCtx.reflect.provide('systemPrompt', {
+        section: (spec: Section) => { sections.set(sessionId, spec); return () => {} },
+        context: (spec: Section) => { promptContexts.set(sessionId, [...promptContexts.get(sessionId) ?? [], spec]); return () => {} },
+      })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.
         remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
@@ -1875,4 +1881,153 @@ it('exposes terminal orchestrator turn/end errors on GET state across idle trans
   expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: { turn: 3, code: 'AUTH', status: 401 } })
   ctx.emit('agent/disposed', { agent: master as never } as never)
   expect((await api('GET', 'state')).body).toMatchObject({ orchestratorError: null })
+})
+
+it('injects MoMo memory via tail systemPrompt.context (excluding BRIEFING.md on master, sorting deterministically by path) so surface-0 stays byte-stable', async () => {
+  const prevDataDir = process.env.MOMO_DATA_DIR
+  const dataDir = mkdtempSync(join(tmpdir(), 'momo-memory-ctx-'))
+  try {
+    const memDir = join(dataDir, 'memories')
+    mkdirSync(join(memDir, 'projects'), { recursive: true })
+    writeFileSync(join(memDir, 'USER.md'), '# User\nPrefers concise updates.\n')
+    writeFileSync(join(memDir, 'MEMORY.md'), '# Memory\nActive workstreams.\n')
+    writeFileSync(join(memDir, 'BRIEFING.md'), '# Morning Briefing v1\nInitial summary.\n')
+    const alpha = join(memDir, 'projects/alpha.md')
+    const zeta = join(memDir, 'projects/zeta.md')
+    writeFileSync(alpha, '# Alpha Project\nDetails.\n')
+    writeFileSync(zeta, '# Zeta Project\nDetails.\n')
+    // Make zeta newer than alpha so mtime ordering would flip them; deterministic path sort must keep alpha before zeta.
+    utimesSync(alpha, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'))
+    utimesSync(zeta, new Date('2026-12-01T00:00:00Z'), new Date('2026-12-01T00:00:00Z'))
+    process.env.MOMO_DATA_DIR = dataDir
+
+    const masterSectionBefore = sections.get(runtime.masterId)!.text({})
+    const masterMemContexts = promptContexts.get(runtime.masterId)?.filter(item => item.name === 'momo-memory') ?? []
+    expect(masterMemContexts).toHaveLength(1)
+    const masterCtxSpec = masterMemContexts[0]!
+    const masterMemBefore = masterCtxSpec.text({})
+    expect(masterSectionBefore).not.toContain('USER.md')
+    expect(masterSectionBefore).not.toContain('BRIEFING.md')
+    expect(masterMemBefore).toContain('USER.md')
+    expect(masterMemBefore).toContain('MEMORY.md')
+    expect(masterMemBefore).not.toContain('### BRIEFING.md')
+    expect(masterMemBefore).not.toContain('Morning Briefing v1')
+    expect(masterMemBefore.indexOf('projects/alpha.md')).toBeLessThan(masterMemBefore.indexOf('projects/zeta.md'))
+
+    // Real dsh-system-prompt render keeps system surface-0 isolated from tail contextSections (zero duplication).
+    const assembly = {
+      sections: [{ name: 'dsh-superagent-policy', text: masterSectionBefore, interpolate: false }],
+      contexts: [{ name: masterCtxSpec.name, text: masterMemBefore, interpolate: false }],
+      tools: [],
+      variables: {},
+    }
+    expect(renderPrompt(assembly)).toBe(masterSectionBefore)
+    expect(renderContextSections(assembly)).toEqual([{ name: 'momo-memory', text: masterMemBefore }])
+
+    // Mutate BRIEFING.md and flip file mtimes: surface-0 section AND orchestrator memory context stay byte-identical.
+    writeFileSync(join(memDir, 'BRIEFING.md'), '# Morning Briefing v2\nCompletely rewritten 10 minutes later.\n')
+    utimesSync(alpha, new Date('2026-12-05T00:00:00Z'), new Date('2026-12-05T00:00:00Z'))
+    utimesSync(zeta, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'))
+    expect(sections.get(runtime.masterId)!.text({})).toBe(masterSectionBefore)
+    expect(masterCtxSpec!.text({})).toBe(masterMemBefore)
+
+    // Worker sessions still receive BRIEFING.md via their tail momo-memory context, while surface-0 stays clean.
+    const { sessionId: workerSessionId } = await acceptedTicket()
+    const workerSection = sections.get(workerSessionId)!.text({})
+    const workerCtxSpec = promptContexts.get(workerSessionId)?.find(item => item.name === 'momo-memory')
+    expect(workerSection).not.toContain('BRIEFING.md')
+    expect(workerCtxSpec).toBeDefined()
+    expect(workerCtxSpec!.text({})).toContain('### BRIEFING.md')
+    expect(workerCtxSpec!.text({})).toContain('Morning Briefing v2')
+    expect(momoMemoryPromptBlock({ includeBriefing: false })).not.toContain('### BRIEFING.md')
+    expect(momoMemoryPromptBlock({ includeBriefing: true })).toContain('Morning Briefing v2')
+  } finally {
+    if (prevDataDir === undefined) delete process.env.MOMO_DATA_DIR
+    else process.env.MOMO_DATA_DIR = prevDataDir
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+it('enforces the orchestrator-only 120K context cap without shrinking worker sessions or splitting tool pairs', async () => {
+  expect(orchestratorContextCap(1_000_000, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
+  expect(orchestratorContextCap(128_000, {})).toEqual({ cap: 89_600, retainTokens: 22_400 })
+  expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '80000' })).toEqual({ cap: 80_000, retainTokens: 20_000 })
+
+  // Tool-call/result pairs must never be split when selecting a compaction range.
+  const eventsBySeq = new Map<number, { type: string; data?: unknown }>([
+    [1, { type: 'system/message' }],
+    [2, { type: 'user/message' }],
+    [3, { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call' }] } } }],
+    [4, { type: 'tool/result' }],
+    [5, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'done' }] } } }],
+    [6, { type: 'user/message' }],
+  ])
+  const fakeSession = {
+    surface: { nodes: [1, 2, 3, 4, 5, 6] as never[] },
+    eventAt: (seq: number) => eventsBySeq.get(seq),
+  }
+  // Retaining 24K covers seq 6 (10K) + seq 5 (10K) + seq 4 (10K = tool/result): must back up before seq 3 (assistant tool-call).
+  const range = selectBalancedCompactionRange(
+    fakeSession as never,
+    [
+      { seq: 1 as never, tokens: 10_000 },
+      { seq: 2 as never, tokens: 60_000 },
+      { seq: 3 as never, tokens: 30_000 },
+      { seq: 4 as never, tokens: 10_000 },
+      { seq: 5 as never, tokens: 10_000 },
+      { seq: 6 as never, tokens: 10_000 },
+    ],
+    24_000,
+  )
+  expect(range).toEqual({ start: 2, end: 2 })
+
+  // Pre-step hook compacts master when >= 120K on a 1M model, and never installs on worker sessions.
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  const compactRegion = vi.fn(async () => ({}))
+  const measure = vi.fn(() => ({
+    totalTokens: 130_000,
+    nodes: [
+      { seq: 1, tokens: 10_000 },
+      { seq: 2, tokens: 90_000 },
+      { seq: 3, tokens: 30_000 },
+    ],
+  }))
+  ctx.reflect.provide('tokenMeter', { measure })
+  ctx.reflect.provide('agentPresets', { serviceFor: (_agent: unknown, name: string) => name === 'compaction' ? { compactRegion } : undefined })
+  ;(services.llm as Record<string, unknown>).resolveModelInfo = vi.fn(async () => ({ context: { contextWindow: 1_000_000 } }))
+
+  const master = agents.get(runtime.masterId)! as unknown as {
+    ctx: Context
+    session: { requestHeader: () => unknown; surface?: { nodes: number[] }; eventAt?: (seq: number) => { type: string } | undefined }
+  }
+  master.session.requestHeader = () => ({ config: { provider: 'google', model: 'gemini-4-hydrogen' } })
+  master.session.surface = { nodes: [1, 2, 3] }
+  master.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
+
+  const stepSignal = new AbortController().signal
+  await master.ctx.waterfall(
+    'agent/pre-step',
+    { agent: master as never, messages: [], turn: 1, step: 1, signal: stepSignal, modelSelection: { provider: 'google', model: 'gemini-4-hydrogen' } },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  expect(compactRegion).toHaveBeenCalledTimes(1)
+  expect(compactRegion).toHaveBeenCalledWith(2, 2, master, stepSignal)
+
+  // Worker session with 500K tokens on the same 1M model must NOT trigger the orchestrator 120K cap.
+  compactRegion.mockClear()
+  measure.mockReturnValue({
+    totalTokens: 500_000,
+    nodes: [{ seq: 1, tokens: 10_000 }, { seq: 2, tokens: 460_000 }, { seq: 3, tokens: 30_000 }],
+  })
+  const { sessionId: workerSessionId } = await acceptedTicket()
+  const worker = agents.get(workerSessionId)! as unknown as typeof master
+  worker.session.requestHeader = () => ({ config: { provider: 'google', model: 'gemini-4-hydrogen' } })
+  worker.session.surface = { nodes: [1, 2, 3] }
+  worker.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
+  await worker.ctx.waterfall(
+    'agent/pre-step',
+    { agent: worker as never, messages: [], turn: 1, step: 1, signal: stepSignal, modelSelection: { provider: 'google', model: 'gemini-4-hydrogen' } },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  expect(compactRegion).not.toHaveBeenCalled()
 })

@@ -161,7 +161,7 @@ export function momoLink(address: Record<string, string>): ChannelLink {
 
 export const momoThreadContext: ThreadContext<MomoConfig> = {
   messageId: trigger => String(trigger.meta.messageId ?? trigger.id),
-  async read(commands, trigger, part: ContextPartName, cursor: string | undefined, config: MomoConfig): Promise<ContextPart> {
+  async read(commands, trigger, part: ContextPartName, cursor: string | undefined, config: MomoConfig, options): Promise<ContextPart> {
     const url = new URL('/momo/internal/superagent/context', config.bridgeUrl)
     url.searchParams.set('thread_id', trigger.threads[0]?.id ?? '')
     url.searchParams.set('message_id', String(trigger.meta.messageId ?? trigger.id))
@@ -169,6 +169,7 @@ export const momoThreadContext: ThreadContext<MomoConfig> = {
     url.searchParams.set('limit', String(config.readPageSize))
     if (trigger.meta.sourceId) url.searchParams.set('source_id', String(trigger.meta.sourceId))
     if (cursor) url.searchParams.set('cursor', cursor)
+    if (options?.includeBody === false) url.searchParams.set('include_body', '0')
     const headers = await bridgeHeaders(commands.deployment.stateDir)
     const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) })
     if (!response.ok) {

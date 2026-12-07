@@ -163,7 +163,7 @@ function momoLink(address) {
 }
 const momoThreadContext = {
 	messageId: (trigger) => String(trigger.meta.messageId ?? trigger.id),
-	async read(commands, trigger, part, cursor, config) {
+	async read(commands, trigger, part, cursor, config, options) {
 		const url = new URL("/momo/internal/superagent/context", config.bridgeUrl);
 		url.searchParams.set("thread_id", trigger.threads[0]?.id ?? "");
 		url.searchParams.set("message_id", String(trigger.meta.messageId ?? trigger.id));
@@ -171,6 +171,7 @@ const momoThreadContext = {
 		url.searchParams.set("limit", String(config.readPageSize));
 		if (trigger.meta.sourceId) url.searchParams.set("source_id", String(trigger.meta.sourceId));
 		if (cursor) url.searchParams.set("cursor", cursor);
+		if (options?.includeBody === false) url.searchParams.set("include_body", "0");
 		const headers = await bridgeHeaders(commands.deployment.stateDir);
 		const response = await fetch(url, {
 			headers,

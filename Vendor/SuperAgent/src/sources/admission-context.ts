@@ -27,7 +27,7 @@ export async function admissionContext(context: TriggerContext, commands: Comman
   let status: string | undefined
   let more = true
   for (let page = 0; more && page < maxPages; page++) {
-    const result = await context.read(commands, 'thread', next)
+    const result = await context.read(commands, 'thread', next, { includeBody: false })
     for (const message of result.messages) if (!seen.has(message.id)) {
       seen.add(message.id); messages.push(message)
     }

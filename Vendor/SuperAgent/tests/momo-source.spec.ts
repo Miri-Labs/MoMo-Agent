@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { Setup } from '../src/app/setup.ts'
+import { candidateCard } from '../src/app/links.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
@@ -156,6 +157,7 @@ describe('momoKind policy and loopback bridge', () => {
 
     const outboundReceived: unknown[] = []
     const seenHeaders: string[] = []
+    const seenContextQueries: string[] = []
     const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
       seenHeaders.push(String(req.headers['x-momo-bridge'] ?? ''))
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -172,6 +174,7 @@ describe('momoKind policy and loopback bridge', () => {
         return
       }
       if (req.method === 'GET' && url.pathname === '/momo/internal/superagent/context') {
+        seenContextQueries.push(url.searchParams.get('include_body') ?? '')
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
           messages: [
@@ -230,6 +233,30 @@ describe('momoKind policy and loopback bridge', () => {
       const contextPage = await momoThreadContext.read(commands, ingested[0]!, 'thread', undefined, config)
       expect(contextPage.messages).toHaveLength(2)
       expect(contextPage.body).toEqual({ source_id: 's1' })
+      await momoThreadContext.read(commands, ingested[0]!, 'thread', undefined, config, { includeBody: false })
+      expect(seenContextQueries).toEqual(['', '0'])
+
+      const card = await candidateCard({
+        commands,
+        lifetime: new AbortController().signal,
+        links: { get: () => undefined, set: () => {} } as never,
+        sources: { find: () => ({ threads: [] }), repliesTo: () => undefined } as never,
+        store: {
+          settings: () => SettingsSchema.parse({ sources: { github: { enabled: false, config: {} }, momo: { enabled: true, config: {} } } }),
+          triggers: { get: () => undefined, disposition: () => undefined } as never,
+          threads: { get: () => undefined } as never,
+          tickets: { get: () => undefined } as never,
+        },
+      }, {
+        evalId: 'eval-1',
+        thread: emptyThread('transcript:s1'),
+        triggers: [ingested[0]!],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(String(card.next_action)).toContain('orchestrator_route(ignore)')
+      expect(String(card.next_action)).toContain('orchestrator_eval')
 
       const sent = await sendMomo({ commands }, {
         id: 'reply-1',

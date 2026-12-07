@@ -3,7 +3,7 @@ import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as run
 import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-C3KAqERt.js";
 import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-DZfozmN4.js";
 import { Service } from "@deepseek-ai/cordis";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { randomUUID } from "node:crypto";
@@ -2555,7 +2555,7 @@ var SourceRegistry = class {
 		const { config } = this.resolve(kind, settings.sources[kind.kind]);
 		return {
 			messageId: context.messageId(trigger),
-			read: (commands, part, cursor) => context.read(commands, trigger, part, cursor, config),
+			read: (commands, part, cursor, options) => context.read(commands, trigger, part, cursor, config, options),
 			images: (text) => context.images?.(text) ?? [],
 			image: async (agent, commands, message, key, stateDir, signal) => {
 				if (!context.image) throw new Error(`The ${kind.kind} Source has no images`);
@@ -2894,7 +2894,7 @@ async function admissionContext(context, commands, maxPages) {
 	let status;
 	let more = true;
 	for (let page = 0; more && page < maxPages; page++) {
-		const result = await context.read(commands, "thread", next);
+		const result = await context.read(commands, "thread", next, { includeBody: false });
 		for (const message of result.messages) if (!seen.has(message.id)) {
 			seen.add(message.id);
 			messages.push(message);
@@ -3609,7 +3609,7 @@ async function candidateCard(host, candidate) {
 		...relatedTickets(candidate.tickets),
 		...delivered.length ? { delivered_to: delivered } : {},
 		...referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {},
-		next_action: isCreatorRequest(primary) ? CREATOR_NEXT_ACTION : candidate.strength === "explicit" ? "Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore." : primary.source === "momo" && primary.meta.stream === "transcripts" ? "Read the recording with orchestrator_eval, follow up with orchestrator_eval_read as needed, then use orchestrator_eval_decide." : "Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide."
+		next_action: isCreatorRequest(primary) ? CREATOR_NEXT_ACTION : candidate.strength === "explicit" ? "Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore." : primary.source === "momo" && primary.meta.stream === "transcripts" ? "Ignore obvious ambient chatter, noise, or already-covered topics with orchestrator_route(ignore) from the card; otherwise assess with orchestrator_eval, orchestrator_eval_read as needed, and orchestrator_eval_decide." : "Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide."
 	};
 }
 //#endregion
@@ -4713,9 +4713,12 @@ const AssessmentSchema = z.object({
 });
 /** Character limits in the initial thread window: for the trigger itself, its two nearest neighbours, other window messages, and stub previews. */
 const TRIGGER_CHARS$1 = 4e3;
+const MOMO_TRIGGER_CHARS = 2400;
 const NEAR_CHARS = 1200;
 const WINDOW_CHARS = 400;
 const STUB_CHARS = 50;
+/** Maximum adjacent out-of-window stubs kept on each side of the trigger window; farther runs collapse into `{ omitted: N }`. */
+const MAX_NEARBY_STUBS = 3;
 const FINISHED = "This assessment has finished: it was decided, timed out or restarted";
 const EXPLICIT = "This is an explicit request, which is routed instead of assessed: use orchestrator_route with its trigger_id and kind accept, attach, stop or ignore";
 /** Message returned when assessing a Trigger whose Source provides no thread context. */
@@ -4858,7 +4861,8 @@ var MasterAssessor = class {
 						timeout
 					]);
 					const commands = this.host.commands.withSignal(signal);
-					const context = await admissionContext(thread, commands, this.host.deployment.admissionContextMaxPages.get());
+					const maxPages = trigger.source === "momo" && trigger.meta.stream === "transcripts" ? 1 : this.host.deployment.admissionContextMaxPages.get();
+					const context = await admissionContext(thread, commands, maxPages);
 					if (!current()) return;
 					reads.context = context;
 					if (context.next) reads.cache.cursors.add(context.next);
@@ -4904,33 +4908,65 @@ var MasterAssessor = class {
 		const thread = context ? (() => {
 			const shown = new Map(context.window.entries.map((entry) => [entry.message.id, entry]));
 			const at = context.messages.findIndex((message) => message.id === source?.messageId);
-			const messages = context.messages.map((message, index) => {
+			const keepStub = (index) => {
+				if (at < 0) return index < 8;
+				const distanceFromWindow = Math.abs(index - at) - 5;
+				return distanceFromWindow > 0 && distanceFromWindow <= MAX_NEARBY_STUBS;
+			};
+			const messages = [];
+			let omitted = 0;
+			const flushOmitted = () => {
+				if (omitted > 0) {
+					messages.push({ omitted });
+					omitted = 0;
+				}
+			};
+			context.messages.forEach((message, index) => {
 				const author = {
 					id: message.id,
 					from: message.from,
 					...message.bot ? { bot: true } : {}
 				};
-				if (message.deleted) return {
-					...author,
-					deleted: true
-				};
-				if (!shown.has(message.id)) return {
-					...author,
-					preview: message.text.replace(/\s+/g, " ").slice(0, STUB_CHARS)
-				};
-				if (index === at) return {
-					...author,
-					at: message.at,
-					trigger: true
-				};
+				if (!shown.has(message.id)) {
+					if (!keepStub(index)) {
+						omitted += 1;
+						return;
+					}
+					flushOmitted();
+					messages.push(message.deleted ? {
+						...author,
+						deleted: true
+					} : {
+						...author,
+						preview: message.text.replace(/\s+/g, " ").slice(0, STUB_CHARS)
+					});
+					return;
+				}
+				flushOmitted();
+				if (message.deleted) {
+					messages.push({
+						...author,
+						deleted: true
+					});
+					return;
+				}
+				if (index === at) {
+					messages.push({
+						...author,
+						at: message.at,
+						trigger: true
+					});
+					return;
+				}
 				const near = at >= 0 && Math.abs(index - at) <= 2;
-				return {
+				messages.push({
 					...author,
 					at: message.at,
 					...cut(message.text, near ? NEAR_CHARS : WINDOW_CHARS),
 					...imageIds(message.id, message.text)
-				};
+				});
 			});
+			flushOmitted();
 			return {
 				complete: context.complete,
 				loaded_messages: context.messages.length,
@@ -4944,6 +4980,7 @@ var MasterAssessor = class {
 		};
 		const settings = this.host.settings();
 		const others = candidate.triggers.filter((item) => item.id !== trigger.id);
+		const triggerLimit = trigger.source === "momo" && trigger.meta.stream === "transcripts" ? MOMO_TRIGGER_CHARS : TRIGGER_CHARS$1;
 		return {
 			trigger_id: trigger.id,
 			strength: candidate.strength,
@@ -4954,7 +4991,7 @@ var MasterAssessor = class {
 				thread: threadKey(trigger.threads[0]),
 				...trigger.url ? { url: trigger.url } : {}
 			},
-			...cut(trigger.text, TRIGGER_CHARS$1),
+			...cut(trigger.text, triggerLimit),
 			...imageIds(source?.messageId ?? "", trigger.text),
 			...others.length ? { batch: others.map((item) => {
 				const text = cut(item.text, WINDOW_CHARS);
@@ -9495,7 +9532,67 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
 * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
 * job wait its timeout; the router preset ends both after 5 seconds.
 */
-function momoMemoryPromptBlock() {
+/** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and verbatim retention tail. */
+const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 12e4;
+const ORCHESTRATOR_RETAIN_TOKENS = 24e3;
+/**
+* Compute the effective orchestrator context compaction cap and verbatim retention tail for a model's context window.
+* Keeps long-context models (e.g. 1M Gemini) below 120K while scaling safely for smaller windows (e.g. 128K -> 89,600).
+*/
+function orchestratorContextCap(contextWindow, env = process.env) {
+	const raw = env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS?.trim();
+	const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+	const configured = Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS;
+	const cap = typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0 ? Math.min(configured, Math.floor(contextWindow * .7)) : configured;
+	return {
+		cap,
+		retainTokens: Math.min(ORCHESTRATOR_RETAIN_TOKENS, Math.floor(cap * .25))
+	};
+}
+/**
+* Select the oldest tool-pairing-balanced surface span to summarize while keeping `retainTokens` verbatim at the tail.
+* Mirrors `@deepseek-ai/dsh-compaction-basic`'s `selectCompactableRange` + tool-pairing invariant so surface node 0
+* (`system/message`) is never compacted and no assistant tool-call/result pair is ever split.
+*/
+function selectBalancedCompactionRange(session, pricedNodes, retainTokens) {
+	const surfaceNodes = session.surface?.nodes;
+	if (!surfaceNodes || !session.eventAt || pricedNodes.length === 0 || surfaceNodes.length !== pricedNodes.length) return null;
+	if (surfaceNodes.some((seq, index) => seq !== pricedNodes[index]?.seq)) return null;
+	const firstIdx = session.eventAt(surfaceNodes[0])?.type === "system/message" ? 1 : 0;
+	if (surfaceNodes.length <= firstIdx + 1) return null;
+	const balancedBefore = new Array(surfaceNodes.length + 1).fill(false);
+	let openToolCalls = 0;
+	balancedBefore[0] = true;
+	for (let i = 0; i < surfaceNodes.length; i++) {
+		const event = session.eventAt(surfaceNodes[i]);
+		if (event?.type === "assistant/message") {
+			const content = event.data?.message?.content;
+			if (Array.isArray(content)) openToolCalls += content.filter((block) => block?.type === "tool-call").length;
+		} else if (event?.type === "tool/result") openToolCalls -= 1;
+		if (openToolCalls < 0) return null;
+		balancedBefore[i + 1] = openToolCalls === 0;
+	}
+	let accumulated = 0;
+	let keepFromIdx = pricedNodes.length;
+	for (let i = pricedNodes.length - 1; i >= 0; i--) {
+		accumulated += pricedNodes[i].tokens;
+		keepFromIdx = i;
+		if (accumulated >= retainTokens) break;
+	}
+	if (keepFromIdx <= firstIdx) return null;
+	while (keepFromIdx > firstIdx && !balancedBefore[keepFromIdx]) keepFromIdx -= 1;
+	if (keepFromIdx <= firstIdx) return null;
+	return {
+		start: surfaceNodes[firstIdx],
+		end: surfaceNodes[keepFromIdx - 1]
+	};
+}
+/**
+* Build the MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
+* Excludes frequently refreshed `BRIEFING.md` on the Orchestrator (still readable on demand) and sorts
+* vault entries deterministically by path so unrelated note touches never reshuffle the snapshot.
+*/
+function momoMemoryPromptBlock(options = {}) {
 	const dataDir = process.env.MOMO_DATA_DIR?.trim();
 	if (!dataDir) return "";
 	const memDir = existsSync(join(dataDir, "memories")) ? join(dataDir, "memories") : join(dataDir, "hermes/memories");
@@ -9515,14 +9612,16 @@ function momoMemoryPromptBlock() {
 	if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`);
 	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 1800);
 	if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`);
-	const briefingMd = readMd("BRIEFING.md", 2400);
-	if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`);
+	if (options.includeBriefing) {
+		const briefingMd = readMd("BRIEFING.md", 2400);
+		if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`);
+	}
 	const vaultCandidates = [];
 	const collectVaultMd = (relDir, depth) => {
 		if (depth > 6 || vaultCandidates.length >= 240) return;
 		try {
 			const absDir = relDir ? join(memDir, relDir) : memDir;
-			const entries = readdirSync(absDir, { withFileTypes: true }).filter((e) => !e.name.startsWith("."));
+			const entries = readdirSync(absDir, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name));
 			for (const entry of entries) {
 				if (vaultCandidates.length >= 240) break;
 				const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
@@ -9534,26 +9633,23 @@ function momoMemoryPromptBlock() {
 						"BRIEFING.MD",
 						"PROACTIVE_PREFERENCES.MD"
 					].includes(entry.name.toUpperCase())) continue;
-					const absFile = join(memDir, relPath);
-					const mtimeMs = statSync(absFile).mtimeMs;
 					const title = (readMd(relPath, 240).split("\n")[0] ?? entry.name).replace(/^#+\s*/, "").trim();
 					vaultCandidates.push({
 						relPath,
-						title,
-						mtimeMs
+						title
 					});
 				}
 			}
 		} catch {}
 	};
 	collectVaultMd("", 0);
-	vaultCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+	vaultCandidates.sort((a, b) => a.relPath.localeCompare(b.relPath));
 	const notesIndex = vaultCandidates.slice(0, 80).map((item) => `- \`${item.relPath}\` — ${item.title}`);
-	if (notesIndex.length > 0) sections.push(`### Markdown 记忆库近期活跃索引（按更新时间排序，最多 80 条，完整内容通过 search_memory 检索）\n${notesIndex.join("\n")}`);
+	if (notesIndex.length > 0) sections.push(`### Markdown 记忆库活跃索引（按路径排序，最多 80 条，完整内容通过 search_memory 检索）\n${notesIndex.join("\n")}`);
 	sections.push("### 全维 Life Context 融会贯通与动态检索\n回答问题、规划任务或评估录音/态势时，把用户的核心画像（家庭成员、宠物、常驻城市与办公/居住空间、作息运动与个人偏好）、跨日记忆、实时态势（`situation`）和历史原音视为有机整体加以利用，而不是只盯着当前单句字面意思。遇到人名、昵称、宠物（及同音别称如“皮皮/屁屁”）、生活习惯或过往主线时，主动使用 `search_memory`（支持最多 3 个 `alternative_queries` 覆盖同义词/别称）检索全部 Markdown 笔记、历史录音与聊天，再用 `read_memory_evidence(id, revision)` 核对原文并按 `next_offset` 续读（主控亦可通过 `\"$DSH_SUPERAGENT_MOMO_CLI\" search-memory` 与 `situation` 快速查证）。懂他的生活全貌是为了判断更准、配合更默契，对外与对内表达保持自然克制，不生硬背诵记忆。");
 	sections.push("### 记忆订正、说话人声纹回写与多级目录自由组织工作流\n当用户指出某段记忆/日志总结有误，告知说话人归属，或要求整理记忆目录结构时：\n1. 若涉及录音事实或说话人，立即使用 `search_recordings` / `read_recording` 找到对应录音 `source_id` 及精确的 `span_ids`；\n2. 若用户仅排除一个人，调用 exclude_recording_speaker，按明确范围传片段或带时区的起始日期，并保留未知身份。有依据时调用 `relabel_recording_speakers` 创建标注建议；系统在聊天请求用户同意，只有 applied 回执才表示录音标签已修正，pending 不修改声纹库（若原标签已是具名人或“我”仅局部串轨，必须传精确 `span_ids` + `scope=\"selection\"` 避免误改同场其他发言；若原标签是整组匿名 `[说话人 N]` 可用 `scope=\"cluster\"`）；\n3. 按新证据排查受影响的笔记并用 `read_memory_notebook` / `write_memory_notebook` / `move_memory_notebook` / `remove_memory_notebook` / `update_core_memory` 同步订正所有受影响的笔记与 `BRIEFING.md` / `MEMORY.md` / `USER.md`，顺手清除正文中残留的调试字样或冗长免责套话。\n4. **多级目录自由有机组织与断舍离**：`memories/` 支持任意自然的目录结构，不为单篇短文硬套死板分类。优先用 `mode=\"replace\"` 重整结构、确保首行有清晰的 `# 一级标题`，主动合并重叠碎片、用 `move_memory_notebook` 归整、用 `remove_memory_notebook` 删除过时/冗余活页。");
 	sections.push("### 立体生活理解与事实边界\n不仅关注工作项目，也主动从跨日原音转录、聊天与 `phone_context`/位置快照中沉淀用户的真实生活图景（家庭与同住关系、宠物名字/品种/习性、常驻城市与家/办公地点、通勤与生活节律），把稳定事实精简更新进 `USER.md` / `MEMORY.md` 及自然组织的活页。注意区分真实家庭对话与手机/电脑外放的短视频旁白、赛事直播或同事家事；结合精度与跨日规律理解位置，夜间不机械等于家、日程只是计划、听到声音不证明同地、匿名编号不跨录音混同。不以认全路人为目标：仅在改善当前真实任务（`importance=\"task\"`）或跨日重要家人/熟人（`importance=\"recurring\"` 且附 `supporting_source_ids` 与具体 `benefit`）时提交声纹标注候选，滚动 24 小时最多由统一投递器询问一人一次。");
-	return sections.length > 0 ? `\n\n## MoMo 共享长期记忆与 Dream Markdown 活页笔记本\n${sections.join("\n\n")}` : "";
+	return sections.length > 0 ? `## MoMo 共享长期记忆与 Dream Markdown 活页笔记本\n${sections.join("\n\n")}` : "";
 }
 function noWait({ name, arguments: input }, routed) {
 	const args = input ?? {};
@@ -9815,9 +9911,16 @@ var Sessions = class {
 				const composed = host.prompts.compose(version.config, master ? "orchestrator" : "worker", current ? host.environment(current) : void 0);
 				const mandate = current ? mandateInstructions(current.mandate, host.store.settings().policy.rules) : "";
 				const guidance = creator ? `\n${CREATOR_GUIDANCE}` : "";
-				return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${mandate}${guidance}${momoMemoryPromptBlock()}`;
+				return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${mandate}${guidance}`;
 			},
 			...master ? { complete: true } : {}
+		}));
+		if (typeof agent.ctx.systemPrompt.context === "function") binding.disposers.push(agent.ctx.systemPrompt.context({
+			name: "momo-memory",
+			order: 300,
+			interpolate: false,
+			required: true,
+			text: () => momoMemoryPromptBlock({ includeBriefing: !master })
 		}));
 		const skillScope = agent.ctx.inject(["skills"], (scope) => {
 			if (creator) {
@@ -9850,8 +9953,41 @@ var Sessions = class {
 			"job_output",
 			"job_list",
 			"job_kill"
-		] }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))));
+		] }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installOrchestratorContextCap(agent));
 		else binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+	}
+	/**
+	* Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
+	* summarize cleanly back to ~24K instead of crossing 200K pricing cliffs; Worker sessions keep their full model window.
+	*/
+	installOrchestratorContextCap(agent) {
+		return agent.ctx.on("agent/pre-step", async ({ signal, modelSelection }, next) => {
+			const decision = await next();
+			if (decision.kind === "reject" || signal.aborted) return decision;
+			try {
+				await this.compactOrchestratorIfOverCap(agent, signal, modelSelection);
+			} catch (error) {
+				this.ctx.logger.warn("dsh-superagent orchestrator context-cap compaction failed: %s; continuing the turn", String(error));
+			}
+			return decision;
+		}, { prepend: true });
+	}
+	async compactOrchestratorIfOverCap(agent, signal, modelSelection) {
+		const header = agent.session.requestHeader();
+		const provider = modelSelection?.provider ?? header?.config?.provider;
+		const model = modelSelection?.model ?? header?.config?.model;
+		if (!provider || !model) return;
+		const meter = this.ctx.get("tokenMeter");
+		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
+		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return;
+		let contextWindow = agent.session.requestContext?.()?.contextWindow;
+		if (contextWindow === void 0) contextWindow = (await this.ctx.get("llm")?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow;
+		const { cap, retainTokens } = orchestratorContextCap(contextWindow);
+		const measurement = meter.measure(agent.session, header);
+		if (measurement.totalTokens < cap) return;
+		const range = selectBalancedCompactionRange(agent.session, measurement.nodes, retainTokens);
+		if (!range) return;
+		await compaction.compactRegion(range.start, range.end, agent, signal);
 	}
 	/**
 	* Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection

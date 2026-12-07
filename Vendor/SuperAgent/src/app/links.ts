@@ -72,6 +72,6 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     next_action: isCreatorRequest(primary) ? CREATOR_NEXT_ACTION
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
-      : primary.source === 'momo' && primary.meta.stream === 'transcripts' ? 'Read the recording with orchestrator_eval, follow up with orchestrator_eval_read as needed, then use orchestrator_eval_decide.'
+      : primary.source === 'momo' && primary.meta.stream === 'transcripts' ? 'Ignore obvious ambient chatter, noise, or already-covered topics with orchestrator_route(ignore) from the card; otherwise assess with orchestrator_eval, orchestrator_eval_read as needed, and orchestrator_eval_decide.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }
