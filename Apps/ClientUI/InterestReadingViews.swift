@@ -161,7 +161,7 @@ struct InterestReadingSectionView: View {
                                             .controlSize(.mini)
                                             .scaleEffect(0.75)
                                     }
-                                    Text(isGenerating ? "策展中…" : (items.isEmpty ? "发现阅读" : "换一批"))
+                                    Text(isGenerating ? String(localized: "策展中…") : (items.isEmpty ? String(localized: "发现阅读") : String(localized: "换一批")))
                                         .font(.system(size: 12, weight: .regular))
                                         .foregroundStyle(MoMoPalette.muted)
                                 }
@@ -195,7 +195,7 @@ struct InterestReadingSectionView: View {
                         }
                         .padding(.vertical, 8)
                     } else if showsRefreshWhenEmpty {
-                        Text(store.hasLoaded ? "今天暂时没有足够匹配的精选文章，或已被全部收起。" : "点击右上角「发现阅读」，MoMo 会结合你近期的真实脉络挑选 2–4 篇延伸阅读。")
+                        Text(store.hasLoaded ? String(localized: "今天暂时没有足够匹配的精选文章，或已被全部收起。") : String(localized: "点击右上角「发现阅读」，MoMo 会结合你近期的真实脉络挑选 2–4 篇延伸阅读。"))
                             #if os(iOS)
                             .font(.system(size: 14))
                             .lineSpacing(4)
@@ -299,10 +299,10 @@ struct InterestReadingCardView: View, Equatable {
             parts.append(item.source)
         }
         if let mins = item.minutes, mins > 0 {
-            parts.append("\(mins) 分钟")
+            parts.append(String(localized: "\(mins) 分钟"))
         }
         if item.opened {
-            parts.append("已读")
+            parts.append(String(localized: "已读"))
         }
         return parts.joined(separator: " · ")
     }

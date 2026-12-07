@@ -140,14 +140,14 @@ struct RemoteMemoryView: View {
                 if visibleTree.isEmpty {
                     ContentUnavailableView {
                         Label(
-                            vaultTree.isEmpty ? "还没有记忆" : "没有匹配的笔记",
+                            vaultTree.isEmpty ? String(localized: "还没有记忆") : String(localized: "没有匹配的笔记"),
                             systemImage: vaultTree.isEmpty ? "brain" : "magnifyingglass"
                         )
                     } description: {
                         Text(
                             vaultTree.isEmpty
-                                ? (sync.isSyncing || projection.isLoading ? "正在读取记忆…" : "下拉即可同步记忆。")
-                                : "试试其他关键词。"
+                                ? (sync.isSyncing || projection.isLoading ? String(localized: "正在读取记忆…") : String(localized: "下拉即可同步记忆。"))
+                                : String(localized: "试试其他关键词。")
                         )
                     }
                     .accessibilityIdentifier("remote.memoryEmpty")
@@ -246,7 +246,7 @@ struct RemoteMemoryView: View {
         .toolbar {
             if !showsSingleFlatCoreOnly && !vaultTree.allFolderIDs.isEmpty && trimmedQuery.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(allFoldersExpanded ? "全部折叠" : "全部展开",
+                    Button(allFoldersExpanded ? String(localized: "全部折叠") : String(localized: "全部展开"),
                            systemImage: allFoldersExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical") {
                         toggleAllFolders()
                     }
@@ -256,15 +256,15 @@ struct RemoteMemoryView: View {
         .navigationDestination(item: $notebookTarget) { id in
             RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: id)
         }
-        .alert(forgetting?.kind == "person" ? "删除该人物档案？" : "忘记这条记忆？", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
+        .alert(forgetting?.kind == "person" ? String(localized: "删除该人物档案？") : String(localized: "忘记这条记忆？"), isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
             if let memory = forgetting {
-                Button(memory.kind == "person" ? "删除" : "忘记", role: .destructive) { Task { await sync.forget(memory) }; forgetting = nil }
+                Button(memory.kind == "person" ? String(localized: "删除") : String(localized: "忘记"), role: .destructive) { Task { await sync.forget(memory) }; forgetting = nil }
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text(forgetting?.kind == "person"
-                 ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
-                 : "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。")
+                 ? String(localized: "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。")
+                 : String(localized: "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。"))
         }
         .task { await sync.refreshMemories(minimumInterval: 10) }
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery)) {
@@ -338,7 +338,7 @@ struct RemoteMemoryView: View {
                 MemoryCardDigest.copyToPasteboard(memory.text)
             }
             Divider()
-            Button(memory.kind == "person" ? "删除该人物" : "忘记这条记忆", role: .destructive) {
+            Button(memory.kind == "person" ? String(localized: "删除该人物") : String(localized: "忘记这条记忆"), role: .destructive) {
                 forgetting = memory
             }
         }
@@ -465,7 +465,7 @@ private struct VaultFolderHeaderRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(node.name)，\(node.totalItemCount) 篇")
-        .accessibilityHint(isExpanded ? "点击折叠文件夹" : "点击展开文件夹")
+        .accessibilityHint(isExpanded ? String(localized: "点击折叠文件夹") : String(localized: "点击展开文件夹"))
         .accessibilityIdentifier("remote.memoryFolder.\(node.id)")
     }
 }
@@ -518,7 +518,7 @@ private struct RemoteMemoryDetail: View {
             instructionFieldFocused = false
             withAnimation(.easeInOut(duration: 0.16)) {
                 showingInstructionBar = false
-                instructionReceipt = "已交给 MoMo 修改记忆与说话人，完成后自动同步"
+                instructionReceipt = String(localized: "已交给 MoMo 修改记忆与说话人，完成后自动同步")
             }
             submittingInstruction = false
             Task {
@@ -622,7 +622,7 @@ private struct RemoteMemoryDetail: View {
                             Label("分享", systemImage: "square.and.arrow.up")
                         }
                         Divider()
-                        Button(memory.kind == "person" ? "删除该人物" : "忘记这条记忆", systemImage: "trash", role: .destructive) {
+                        Button(memory.kind == "person" ? String(localized: "删除该人物") : String(localized: "忘记这条记忆"), systemImage: "trash", role: .destructive) {
                             confirmingForget = true
                         }
                         .accessibilityIdentifier("remote.forgetMemory")
@@ -635,9 +635,9 @@ private struct RemoteMemoryDetail: View {
                 }
             }
         }
-        .alert(memory?.kind == "person" ? "删除该人物档案？" : "忘记这条记忆？", isPresented: $confirmingForget) {
+        .alert(memory?.kind == "person" ? String(localized: "删除该人物档案？") : String(localized: "忘记这条记忆？"), isPresented: $confirmingForget) {
             if let memory {
-                Button(memory.kind == "person" ? "删除" : "忘记", role: .destructive) {
+                Button(memory.kind == "person" ? String(localized: "删除") : String(localized: "忘记"), role: .destructive) {
                     forgetInFlight = true
                     Task { await sync.forget(memory); forgetInFlight = false }
                 }
@@ -645,8 +645,8 @@ private struct RemoteMemoryDetail: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text(memory?.kind == "person"
-                 ? "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。"
-                 : "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。")
+                 ? String(localized: "删除人物笔记和 Mac 上明确关联的非本人声纹。未关联的声纹保留。")
+                 : String(localized: "连接 Mac 后删除这条记忆。原始录音与聊天记录仍保留。"))
         }
         .onChange(of: memory == nil) { _, missing in if missing { dismiss() } }
     }
