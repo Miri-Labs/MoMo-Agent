@@ -339,6 +339,59 @@ struct ReconciliationTests {
         #expect(try store.inbox.pendingItems().isEmpty)
     }
 
+    @Test func reconcileResponseUpdateUsesIndexAndCountSkipsDiskValidationAndPrunesExcess() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let receiver = UUID(), store = try archive(fixture, receiver: receiver)
+        let envelope = try fixture.envelope()
+        _ = try await store.commitReceivedChunk(fixture.deliver(envelope, to: store))
+
+        // 1. Verify UPDATE reconcile_requests WHERE response_id=? uses the dedicated index (never a full table scan).
+        let plan = try await store.explainMarkReconcileResponseSubmittedPlan()
+        #expect(plan.contains("reconcile_requests_response_id"), "Expected index lookup on response_id, got: \(plan)")
+
+        // 2. Insert 10 distinct reconcile requests for the same source device; mark 5 submitted, leave 5 pending.
+        var submittedResponses: [ReconcileResponse] = []
+        var pendingResponses: [ReconcileResponse] = []
+        for idx in 0..<10 {
+            let req = try ReconcileRequest(
+                sourceDeviceID: fixture.deviceID,
+                receiverDeviceID: receiver,
+                libraryInstanceID: store.libraryInstanceID,
+                items: [try ReconcileChunkIdentity(envelope: envelope)]
+            )
+            let resp = try await store.receiveReconcileRequest(req)
+            if idx < 5 {
+                try await store.markReconcileResponseSubmitted(messageID: resp.messageID)
+                submittedResponses.append(resp)
+            } else {
+                pendingResponses.append(resp)
+            }
+        }
+        #expect(try await store.pendingReconcileResponseCount(sourceDeviceID: fixture.deviceID) == 5)
+        #expect(try await store.pendingReconcileResponseCount(sourceDeviceID: UUID()) == 0)
+        #expect(try await store.pendingReconcileResponseCount(sourceDeviceID: nil) == 5)
+
+        // 3. pendingReconcileResponseCount must stay purely index-read without mutating chunks even if audio is missing.
+        let lease = try await store.acquireAudioLease(chunkID: envelope.manifest.chunkID)
+        await store.releaseAudioLease(id: lease.id)
+        try FileManager.default.removeItem(at: lease.audioURL)
+        #expect(try await store.pendingReconcileResponseCount(sourceDeviceID: fixture.deviceID) == 5)
+
+        // 4. Prune keeping newest 2 per (source_device, pending) -> 3 pending + 3 submitted removed (6 total).
+        let deleted = try await store.pruneReconcileRequests(keepPerSourcePerState: 2, batchLimit: 100)
+        #expect(deleted == 6)
+        #expect(try await store.pendingReconcileResponseCount(sourceDeviceID: fixture.deviceID) == 2)
+        // Newest submitted response survives and can still be requeued; oldest submitted was pruned.
+        let newestSubmitted = try #require(submittedResponses.last)
+        let oldestSubmitted = try #require(submittedResponses.first)
+        #expect(try await store.requeueReconcileResponse(newestSubmitted) == .requeued)
+        #expect(try await store.requeueReconcileResponse(oldestSubmitted) == .unknown)
+
+        // 5. Reclaiming freelist pages completes cleanly without throwing.
+        _ = try await store.reclaimFreelistStorage(incrementalPagesPerStep: 128, allowFullVacuum: false)
+    }
+
     private func archive(_ fixture: Fixture, receiver: UUID) throws -> ArchiveStore {
         try ArchiveStore(rootURL: fixture.root.appendingPathComponent("Library"), receiverDeviceID: receiver)
     }
@@ -366,5 +419,13 @@ private extension ArchiveStore {
 
     func setReconciliationExpiryPending(chunkID: UUID) throws {
         try database.execute("UPDATE chunks SET retention='expiry_pending' WHERE id=?", [.text(chunkID.uuidString)])
+    }
+
+    func explainMarkReconcileResponseSubmittedPlan() throws -> String {
+        let rows = try database.rows(
+            "EXPLAIN QUERY PLAN UPDATE reconcile_requests SET pending=0 WHERE response_id=?",
+            [.text(UUID().uuidString)]
+        )
+        return rows.compactMap { $0.string(3) }.joined(separator: " | ")
     }
 }

@@ -505,6 +505,8 @@ final class PhoneRuntime {
                         if reclaimed.count < 128 { break }
                         await Task.yield()
                     }
+                    _ = try? await self.archive.pruneReconcileRequests(keepPerSourcePerState: 64, batchLimit: 2_000)
+                    _ = try? await self.archive.reclaimFreelistStorage()
                     self.lastAudioMaintenance = Date()
                     if self.obsoleteArtifactsRemoved { self.audioMaintenanceFailure = nil }
                     if changed { await self.library.refresh() }

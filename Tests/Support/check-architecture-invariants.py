@@ -497,6 +497,17 @@ def main() -> int:
           and "wakeIfBackedOff()" in phone_remote_view
           and "wakeIfBackedOff()" in phone_root,
           "PhoneMacConnectionManager & views: must bound foreground retry backoff at 20s and wake immediately on explicit user send")
+    archive_sqlite = read("Packages/MoMoAgentKit/Sources/MoMoArchive/SQLite.swift")
+    archive_reconcile = read("Packages/MoMoAgentKit/Sources/MoMoArchive/Reconciliation.swift")
+    phone_receive = read("Apps/iPhoneApp/Application/Receiving/PhoneReceiveCoordinator.swift")
+    check("reconcile_requests_response_id ON reconcile_requests(response_id)" in archive_sqlite
+          and "sessions_source_deleted ON sessions(source_device, deleted, id)" in archive_sqlite
+          and "receipt_outbox_sent_chunk ON receipt_outbox(sent, chunk_id)" in archive_sqlite
+          and "func pruneExcessReconcileRequests(" in archive_sqlite
+          and "func pendingReconcileResponseCount(" in archive_reconcile
+          and "archive.pendingReconcileResponseCount(" in phone_receive
+          and "reclaimFreelistStorage()" in phone_runtime,
+          "MoMoArchive & PhoneReceiveCoordinator: must index reconcile_requests(response_id), prune stale reconcile rows, use index-only pendingReconcileResponseCount in recovery, and reclaim freelist pages")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

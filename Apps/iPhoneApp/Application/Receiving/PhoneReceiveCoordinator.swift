@@ -763,8 +763,8 @@ final class PhoneReceiveCoordinator {
         do {
             let receipts = try await archive.pendingReceiptCount(sourceDeviceID: selectedWatchWatermark?.sourceDeviceID)
             let deletions = try await archive.pendingDeletions().count
-            let responses = try await archive.pendingReconcileResponses(limit: 1,
-                sourceDeviceID: selectedWatchWatermark?.sourceDeviceID).count
+            let responses = try await archive.pendingReconcileResponseCount(
+                sourceDeviceID: selectedWatchWatermark?.sourceDeviceID)
             pending = receipts + deletions + responses + (pendingInboxRecovery ? 1 : 0)
         } catch { onFailure(String(localized: "同步待办尚未读取：\(error.localizedDescription)")) }
         // A failed read leaves the work state unknown, not empty. Keep one bounded recovery task.
