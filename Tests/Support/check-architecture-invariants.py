@@ -450,6 +450,37 @@ def main() -> int:
         check(f'"{route}"' in diag, f"TailnetDiagnostics.swift: missing route observability for {route}")
         check(f"'{route}'" in access or f'"{route}"' in access, f"access_server.py: missing phone-link.log route observability for {route}")
 
+    # 22. Pre-connection lag elimination & cold-start chat scroll anchoring invariants
+    m_record_chat = re.search(r"func recordChat\([\s\S]{0,3500}?\n    \}", diag)
+    check(bool(m_record_chat and "queue.sync" not in m_record_chat.group(0) and "queue.async" in m_record_chat.group(0)),
+          "TailnetDiagnostics.swift: recordChat must use non-blocking queue.async instead of queue.sync on MainActor")
+    check("recordParsedStatus(" in diag and "recordParsedStatus(" in embedded_tailnet,
+          "EmbeddedTailnet & TailnetDiagnostics: must pass pre-parsed status summary instead of double-parsing statusJSON")
+    check("statusRefreshTask" in embedded_tailnet and "readinessPollTask" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must single-flight refreshStatus and share one readinessPollTask across concurrent waiters")
+    check('"context-meta.json"' in phone_ctx_sync
+          and "private actor ContextDiskWriter" in phone_ctx_sync
+          and "private actor MemoryCacheWriter" in phone_ctx_sync,
+          "PhoneContextSync.swift: must persist tiny metadata to context-meta.json and write multi-MB caches off MainActor")
+    rec_summaries = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift")
+    check("strippedLegacyWindow" in rec_summaries
+          and "rawData.count > 256 * 1024" not in rec_summaries
+          and "private actor SummaryDiskWriter" in rec_summaries,
+          "PhoneRecordingSummaries.swift: must only compact legacy terminal windows and write recording-summaries.json off MainActor")
+    m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1000}?recordConnectionFailure", remote_store)
+    check(bool(m_sub_failed and "self.flushPendingPersistence()" not in m_sub_failed.group(0)),
+          "RemoteTaskStore.swift: ConversationSubscription failure callback must not call blocking flushPendingPersistence() mid-typing")
+    check("localBridgesSnapshot" in remote_store,
+          "RemoteTaskStore.swift: applyConversationSnapshot must preserve olderMessagesBefore when local history bridges contiguously")
+    check("guard agent.connectionManager.state == .ready else { return }" in phone_remote_view,
+          "PhoneRemoteView.swift: chat .task must wait until connectionManager.state == .ready before firing ancillary refreshes")
+    chat_js = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    chat_renderer = read("Apps/ClientUI/ChatRendererView.swift")
+    check("function armEntryGuard(" in chat_js and "function applyEntryGuardNow(" in chat_js and "syncEntryScroll" in chat_js,
+          "chat.js: must guard cold-start entry scroll placement against non-user stale scrollY=0 events and sync native scrollView")
+    check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "syncNativeEntryScroll(" in chat_renderer,
+          "ChatRendererView.swift: must reset nativeEntryPlaced on recovery, reset sentScroll on reloadDocument, and sync native UIScrollView on cold start")
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

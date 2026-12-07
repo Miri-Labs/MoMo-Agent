@@ -420,7 +420,7 @@ final class PhoneRemoteAgent {
             network?.resume()
         }
         guard self.store === store else { throw CancellationError() }
-        if active, store.canContactServer { store.foreground(); sync?.foreground() }
+        if active, store.canContactServer { store.foreground() }
         let tailnetCold = connection.network == "tailscale" && tailnet.state != "Running"
         let timeout = connectionManager.probeTimeout(for: trigger, tailnetCold: tailnetCold)
         let confirmationsBeforeProbe = connectionManager.confirmations
@@ -871,6 +871,9 @@ final class PhoneRemoteAgent {
         tailnet.diagnostics.recordLink("recovery", "authenticated", details: connectionManager.traceIDs)
         if !ancillaryStarted {
             ancillaryStarted = true
+            if active, store?.canContactServer == true {
+                context?.foreground()
+            }
             deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground(); notifications.foreground()
             lifeIllustrations.startPolling()
             contextDelivery.request()
@@ -1014,6 +1017,7 @@ final class PhoneRemoteAgent {
         ancillaryStarted = false
         context?.stopPolling(); deviceTelemetry?.background(); health?.background(); sources?.background(); notifications.background()
         lifeIllustrations.stopPolling()
+        tailnet.diagnostics.flushAsync()
         replyContinuation.leavingForeground()
         if lifeIllustrations.settings.enabled || lifeIllustrations.isRefreshing {
             do { try context?.requestIllustrationRefresh() }

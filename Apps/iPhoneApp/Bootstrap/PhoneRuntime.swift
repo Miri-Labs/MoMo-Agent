@@ -386,7 +386,9 @@ final class PhoneRuntime {
         if !library.hasLoadedOnce {
             await library.refresh(inspectFiles: false)
         }
-        lifeIllustrations.requestRefresh(minimumInterval: 30)
+        if remoteAgent.connectionManager.permitsForegroundTransfers {
+            lifeIllustrations.requestRefresh(minimumInterval: 30)
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(6))
@@ -406,7 +408,9 @@ final class PhoneRuntime {
                 await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
                 uploader.requestUpload()
             } else {
-                lifeIllustrations.requestRefresh(minimumInterval: 30)
+                if remoteAgent.connectionManager.permitsForegroundTransfers {
+                    lifeIllustrations.requestRefresh(minimumInterval: 30)
+                }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))

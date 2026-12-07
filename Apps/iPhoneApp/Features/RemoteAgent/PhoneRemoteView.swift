@@ -241,6 +241,7 @@ private struct RemoteConversationView: View {
             if agent.notifications.focusedTarget?.messageID == nil { composerScroll.requestLatest() }
         }
         .task {
+            guard agent.connectionManager.state == .ready else { return }
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
             async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
             await memories

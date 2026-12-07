@@ -313,6 +313,35 @@ import XCTest
         let snapshots = await wire.snapshots
         XCTAssertEqual(snapshots, 2)
     }
+
+    func testSnapshotRecoverySkipsOlderPagesWhenCompleteHistoryBridgesSnapshot() async throws {
+        let (wire, store, file, client) = try fixture()
+        await wire.seed(205)
+        store.foreground()
+        try await eventually { store.messages.count == 205 }
+        try await eventually {
+            let reqs = await wire.requests
+            return reqs.filter { $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true }.count == 2
+        }
+        store.background()
+        let beforeRequestsInitial = await wire.requests.filter {
+            $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
+        }.count
+        // Simulate a reconnect snapshot (no eventCursor) when local journal already has complete contiguous history 1..205.
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        saved.removeValue(forKey: "eventCursor")
+        try JSONSerialization.data(withJSONObject: saved).write(to: file)
+        let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        restored.foreground(); defer { restored.background() }
+        try await eventually { await wire.snapshots == 2 && restored.connectionState == .ready }
+        try await Task.sleep(for: .milliseconds(80))
+        let beforeRequestsAfter = await wire.requests.filter {
+            $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
+        }.count
+        XCTAssertEqual(beforeRequestsAfter, beforeRequestsInitial,
+                       "Reconnect snapshot must not re-download all historical pages when local messages already bridge contiguously")
+        XCTAssertEqual(restored.messages.count, 205)
+    }
     func testIdleStreamTimesOutAndCancelsTransport() async throws {
         let (wire, _, _, client) = try fixture()
         do {
