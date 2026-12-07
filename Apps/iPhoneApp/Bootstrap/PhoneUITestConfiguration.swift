@@ -18,6 +18,8 @@ struct PhoneUITestConfiguration {
     var playerInteractionFixture = false
     var lifeIllustrationsFixture = false
     var singleLocatedIllustrationFixture = false
+    /// README showcase: remote fixture plus transcript windows read from Documents/momo-showcase-timeline.json.
+    var showcaseFixture = false
     var documentChange: DocumentChange? = nil
     var useSilentAudio = false
     var padSpeechForPlayback = false
@@ -49,8 +51,9 @@ struct PhoneUITestConfiguration {
         result.timelineTurnsFixture = timelineFixture == "turns"
         result.playerInteractionFixture = timelineFixture == "player"
         result.recordingReferenceFixture = timelineFixture == "recording-reference"
-        result.remoteFixture = timelineFixture == "remote" || timelineFixture == "chat" || result.recordingReferenceFixture
-        result.timelineFixture = result.lifeIllustrationsFixture || timelineFixture == "1" || result.timelineScrollFixture || result.timelineTurnsFixture || result.playerInteractionFixture || timelineFixture == "remote" || result.recordingReferenceFixture
+        result.showcaseFixture = timelineFixture == "showcase"
+        result.remoteFixture = timelineFixture == "remote" || timelineFixture == "chat" || result.recordingReferenceFixture || result.showcaseFixture
+        result.timelineFixture = result.lifeIllustrationsFixture || timelineFixture == "1" || result.timelineScrollFixture || result.timelineTurnsFixture || result.playerInteractionFixture || timelineFixture == "remote" || result.recordingReferenceFixture || result.showcaseFixture
         result.useSilentAudio = fixture == "silence"
         result.padSpeechForPlayback = fixture == "speech-playback"
         result.showStatusFailure = environment["MOMO_UI_TEST_STATUS_FAILURE"] == "1"
@@ -122,7 +125,23 @@ struct PhoneUITestConfiguration {
             (illustrationBase + 14.3 * 3600, "坐在台灯旁喝茶，翻看画册。"),
             (illustrationBase + 15.2 * 3600, "明天再继续，今晚先休息。")
         ]
-        let inputs: [(Double, String)] = playerInteractionFixture ? [(base, "播放器交互测试")] : lifeIllustrationsFixture ? illustrationInputs : remoteFixture ? [(base, "下周五给小林发方案。方案需要包含手机采集和 Mac 执行的分工。聚餐还没有定，先不要安排。")] : timelineScrollFixture ? (8...19).map {
+        // Each showcase window: hours after today's start (negative day_offset for earlier days) and speaker turns.
+        struct ShowcaseWindow: Decodable { let hour: Double; let dayOffset: Int?; let turns: [String] }
+        var showcaseTurns: [[String]] = []
+        var showcaseInputs: [(Double, String)] = []
+        if showcaseFixture {
+            let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let windows = try decoder.decode([ShowcaseWindow].self,
+                from: Data(contentsOf: documents.appendingPathComponent("momo-showcase-timeline.json")))
+            for window in windows where !window.turns.isEmpty {
+                let day = todayDay.adding(days: window.dayOffset ?? 0)
+                showcaseInputs.append((day.startDate().timeIntervalSince1970 + window.hour * 3_600, window.turns.joined()))
+                showcaseTurns.append(window.turns)
+            }
+        }
+        let inputs: [(Double, String)] = showcaseFixture ? showcaseInputs : playerInteractionFixture ? [(base, "播放器交互测试")] : lifeIllustrationsFixture ? illustrationInputs : remoteFixture ? [(base, "下周五给小林发方案。方案需要包含手机采集和 Mac 执行的分工。聚餐还没有定，先不要安排。")] : timelineScrollFixture ? (8...19).map {
             (todayDay.date().timeIntervalSince1970 + Double($0) * 3_600,
              "第 \($0) 时的测试录音，用于验证时间轴顺序和阅读位置。")
         } + [(todayDay.adding(days: -1).date().timeIntervalSince1970 + 23 * 3_600,
@@ -148,7 +167,16 @@ struct PhoneUITestConfiguration {
                 sourceDeviceID: runID, endFrame: audio.length, reason: .stopped))
             let claimed = try await archive.claimAnalysisJob(configurationHash: fingerprint ?? "timeline-ui")
             guard let ticket = claimed else { throw FixtureError.invalidAudio }
-            if recordingReferenceFixture {
+            if showcaseFixture {
+                let turns = showcaseTurns[index]
+                let spans = try turns.indices.map { turn in
+                    let start = audio.length * Int64(turn) / Int64(turns.count)
+                    let end = audio.length * Int64(turn + 1) / Int64(turns.count)
+                    return TranscriptSpan(chunkID: ticket.chunkID, frames: try FrameRange(start: start, count: end - start),
+                        text: turns[turn], startsNewSpeakerTurn: turn > 0)
+                }
+                _ = try await archive.commitTranscript(ticket: ticket, spans: spans)
+            } else if recordingReferenceFixture {
                 let spans = try (0..<500).map { index in
                     let start = audio.length * Int64(index) / 500
                     let end = audio.length * Int64(index + 1) / 500
