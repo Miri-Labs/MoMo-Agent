@@ -3455,8 +3455,7 @@ class SuperAgentGateway:
         if session_id.startswith("momo-review-"):
             tool_specs.append({
                 "name": "read_daily_evidence",
-                "description": "Fetch the next page. After finishing the previous page and verifying all writes, "
-                               "pass its number as completed_page to persist progress. Omit it when rereading.",
+                "description": "Fetch the next page ONLY while next_page is not null. Pass the finished page number as completed_page to persist progress (omit it when rereading). Do NOT call read_daily_evidence once next_page is null — finish writing and return the final JSON receipt directly.",
                 "parameters": {"type": "object", "properties": {"review_id": {"type": "string"}, "page": {"type": "integer"},
                     "completed_page": {"type": "integer", "minimum": 1}},
                                "required": ["review_id", "page"], "additionalProperties": False},

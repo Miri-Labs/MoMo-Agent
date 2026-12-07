@@ -560,8 +560,13 @@ def main() -> int:
     check('"window_start": window_start' in daily_review_py
           and '"people_roster": {' in daily_review_py
           and '"vault_hygiene": synth_hygiene' in daily_review_py
-          and 'if not evidence["has_more_batches"]:' in daily_review_py,
-          "daily_review.py: must persist review window and attach final_synthesis_context (including people_roster & vault_hygiene) on both single-batch and multi-batch final Dreams")
+          and 'if not evidence["has_more_batches"]:' in daily_review_py
+          and "def _build_autonomous_source_digest(" in daily_review_py
+          and 'batch.get("mode") == "autonomous_source_digest"' in daily_review_py,
+          "daily_review.py: must persist review window, condense large recordings into autonomous_source_digest with read_offset pointers, and attach final_synthesis_context on both single-batch and multi-batch final Dreams")
+    transcript_ingestion_py = read("Apps/MacApp/Context/transcript_ingestion.py")
+    check('speaker_role != "unattributed"' in transcript_ingestion_py,
+          "transcript_ingestion.py: anonymous speaker cluster renumbering must not invalidate already-reviewed span hashes")
     check('"list_connector_activity"' in gateway_py
           and '"list_people_roster"' in gateway_py
           and "store.list_sources_in_window(" in gateway_py

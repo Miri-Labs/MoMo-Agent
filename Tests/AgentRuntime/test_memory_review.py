@@ -147,7 +147,8 @@ class MemoryReviewTests(unittest.TestCase):
         from superagent_gateway import SuperAgentGateway
         from unittest.mock import Mock
         self.source("示例记录" * 45000)
-        self.source("另一场录音")
+        for i in range(5):
+            self.source(f"另一场录音 {i}")
         self.message(1, "chat evidence")
         review.set_state(self.store, "v2_migrated", True)
         admissions = []
@@ -178,7 +179,8 @@ class MemoryReviewTests(unittest.TestCase):
             item = json.loads(daily_review.prompt(self.store, job).split("DAILY_EVIDENCE=")[-1])
             if not pages:
                 self.assertEqual(item["evidence"]["messages"][0]["text"], "chat evidence")
-                self.assertGreater(item["total_pages"], 20)
+                # Large recording condenses into 1 autonomous_source_digest page (+ 1 chat + 5 short recordings = 7 pages, 2 batches).
+                self.assertEqual(item["total_pages"], 7)
                 self.source("later arrival")
                 self.message(2, "later chat")
             first = item["page"]
@@ -198,7 +200,8 @@ class MemoryReviewTests(unittest.TestCase):
                 break
             wake(start)
         self.assertEqual(pages, list(range(1, item["total_pages"] + 1)))
-        self.assertEqual(len(sources), 2)
+        self.assertEqual(len(sources), 6)
+        self.assertGreater(len(admissions), 1)
         completed_batches = len(admissions)
         self.assertEqual(review.state(self.store, "chat_cursor"), [2, 0])
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0], 1)
@@ -1359,6 +1362,114 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("review_window", ev["final_synthesis_context"])
         self.assertIn("people_roster", ev["final_synthesis_context"])
         self.assertIn("vault_hygiene", ev["final_synthesis_context"])
+
+    def test_large_recording_collapses_into_autonomous_digest_and_anonymous_renumber_is_stable(self):
+        import datetime as _dt
+        from context_store import ContextStore, digest
+        import daily_review
+        import transcript_ingestion as ti
+
+        now_ts = _dt.datetime(2026, 12, 7, 18, 0, 0).timestamp()
+        ctx_dir = self.gateway.data / "context"
+        store = ContextStore(ctx_dir)
+        self.addCleanup(store.close)
+
+        # Build a large all-day recording (> AUTONOMOUS_DIGEST_PAGE_THRESHOLD raw 32KB batches = 450 spans across 5 hours).
+        lib_id = str(uuid.uuid4())
+        sess_id = str(uuid.uuid4())
+        dev_id = str(uuid.uuid4())
+        spans = []
+        base_ts = now_ts - 5 * 3600
+        for i in range(450):
+            spk = "盛立" if i % 5 == 0 else ("我" if i % 5 == 1 else "说话人 12")
+            spans.append({
+                "id": str(uuid.uuid4()),
+                "text": f"[{spk}] 第 {i} 段讨论记录：关于新版自动整理与人物关系维护的关键细节推进。",
+                "recorded_at": base_ts + i * 38,
+            })
+        joined = "\n".join(s["text"] for s in spans)
+        res = store.sync_source({
+            "library_id": lib_id,
+            "session_id": sess_id,
+            "device_id": dev_id,
+            "generation": 1,
+            "version": 1,
+            "deleted": False,
+            "recorded_at": base_ts,
+            "spans": spans,
+            "text_sha256": digest(joined),
+        })
+        src_id = res["source_id"]
+        src_job = store.db.execute("SELECT * FROM jobs WHERE source_id=? AND state='pending'", (src_id,)).fetchone()
+        raw_batch_count = len(list(ti.batches(store, src_job)))
+        self.assertGreater(raw_batch_count, daily_review.AUTONOMOUS_DIGEST_PAGE_THRESHOLD)
+
+        # Enqueue Dream: MUST collapse all raw pages into 1 single autonomous_source_digest page!
+        job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
+        self.assertTrue(created)
+        pages = store.db.execute(
+            "SELECT page, evidence FROM daily_review_pages WHERE review_id=? ORDER BY page", (job["id"],)
+        ).fetchall()
+        self.assertEqual(len(pages), 1)
+        digest_ev = json.loads(pages[0]["evidence"])
+        self.assertEqual(digest_ev["mode"], "autonomous_source_digest")
+        self.assertEqual(digest_ev["raw_page_count"], raw_batch_count)
+        self.assertEqual(digest_ev["unread_span_count"], 450)
+        self.assertTrue(digest_ev["chapters"])
+        self.assertIn("盛立", [s["name"] for s in digest_ev["speakers"]])
+
+        # Verify chapter read_offset points accurately into store.read_source!
+        mid_chap = digest_ev["chapters"][len(digest_ev["chapters"]) // 2]
+        read_res = store.read_source(src_id, digest_ev["source_revision"], offset=mid_chap["read_offset"], limit=2000)
+        self.assertTrue(read_res["spans"])
+        self.assertIn("讨论记录", read_res["text"])
+
+        # Prompt runs in ONE single batch (has_more_batches=False) with full final_synthesis_context!
+        with store.write():
+            store.db.execute("UPDATE memory_reviews SET state='running', first_attempt=? WHERE id=?", (now_ts, job["id"]))
+        prompt_text = daily_review.prompt(store, job)
+        ev = json.loads(prompt_text.split("DAILY_EVIDENCE=")[-1])
+        self.assertFalse(ev["has_more_batches"])
+        self.assertIn("final_synthesis_context", ev)
+        self.assertIn("当 `next_page` 为 `null` 时", prompt_text)
+
+        # Finish Dream -> source job is marked done with ALL 450 compact span hashes acknowledged.
+        review.finish(store, job, {"outcome": "no_change", "reason": "verified"}, self.gateway.data)
+        done_job = store.db.execute("SELECT state, input FROM jobs WHERE id=?", (src_job["id"],)).fetchone()
+        self.assertEqual(done_job["state"], "done")
+        ack = json.loads(done_job["input"])
+        self.assertEqual(len(ack["passages"]), 450)
+        self.assertEqual(ack["remaining_parts"], 0)
+
+        # Re-clustering anonymous speaker `说话人 12` -> `说话人 99` MUST NOT re-queue already-reviewed spans;
+        # confirming ONE span `[说话人 12]` -> `[子然]` MUST re-queue ONLY that span!
+        renumbered = []
+        target_sid = None
+        for sp in spans:
+            if "[说话人 12]" in sp["text"]:
+                if target_sid is None:
+                    target_sid = sp["id"]
+                    renumbered.append({**sp, "text": sp["text"].replace("[说话人 12]", "[子然]")})
+                else:
+                    renumbered.append({**sp, "text": sp["text"].replace("[说话人 12]", "[说话人 99]")})
+            else:
+                renumbered.append(sp)
+        joined2 = "\n".join(s["text"] for s in renumbered)
+        store.sync_source({
+            "library_id": lib_id,
+            "session_id": sess_id,
+            "device_id": dev_id,
+            "generation": 1,
+            "version": 2,
+            "deleted": False,
+            "recorded_at": base_ts,
+            "spans": renumbered,
+            "text_sha256": digest(joined2),
+        })
+        new_job = store.db.execute("SELECT * FROM jobs WHERE source_id=? AND state='pending'", (src_id,)).fetchone()
+        new_parts = [p for b in ti.batches(store, new_job) for p in b["passages"]]
+        self.assertEqual(len(new_parts), 1)
+        self.assertEqual(new_parts[0]["span_id"], target_sid)
 
 
 if __name__ == "__main__":
