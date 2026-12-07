@@ -5094,7 +5094,7 @@ const joins = /* @__PURE__ */ new WeakMap();
 function childrenEnd(subagents, agent) {
 	let join = joins.get(agent);
 	if (!join) {
-		join = subagents.waitForChildren(agent).finally(() => {
+		join = (typeof subagents.waitForTreeWork === "function" ? subagents.waitForTreeWork(agent) : typeof subagents.waitForChildren === "function" ? subagents.waitForChildren(agent) : Promise.resolve(false)).finally(() => {
 			joins.delete(agent);
 		});
 		joins.set(agent, join);
@@ -5196,14 +5196,28 @@ async function collectJob(ctx, sessionId, job, signal) {
 async function stopSubagents(ctx, agent, keepInbox = false) {
 	const subagents = subagentsOf(ctx);
 	if (!subagents) return;
-	const live = (await subagents.listChildren(agent.id)).map((child) => child.id).filter((id) => ctx.agents.get(id));
-	if (!live.length) return;
-	try {
-		await until(subagents.drainChildren(agent, live), void 0, DRAIN_LIMIT_MS);
-	} finally {
-		if (agent.status !== "idle") cancelled.add(agent);
-		agent.cancel({ kind: "user" }, { keepInbox });
-		await until(agent.whenIdle(), void 0, DRAIN_LIMIT_MS);
+	if (typeof subagents.listChildren === "function" && typeof subagents.drainChildren === "function") {
+		const live = (await subagents.listChildren(agent.id)).map((child) => child.id).filter((id) => ctx.agents.get(id));
+		if (!live.length) return;
+		try {
+			await until(subagents.drainChildren(agent, live), void 0, DRAIN_LIMIT_MS);
+		} finally {
+			if (agent.status !== "idle") cancelled.add(agent);
+			agent.cancel({ kind: "user" }, { keepInbox });
+			await until(agent.whenIdle(), void 0, DRAIN_LIMIT_MS);
+		}
+		return;
+	}
+	if (typeof subagents.drainDescendants === "function") {
+		const listed = typeof subagents.listDescendants === "function" ? await subagents.listDescendants(agent.id).catch(() => []) : [];
+		if (!(Array.isArray(listed) ? listed : "children" in listed && Array.isArray(listed.children) ? listed.children : []).map((c) => c.sessionId ?? c.id).filter((id) => Boolean(id && ctx.agents.get(id))).length) return;
+		try {
+			await until(subagents.drainDescendants([agent]), void 0, DRAIN_LIMIT_MS);
+		} finally {
+			if (agent.status !== "idle") cancelled.add(agent);
+			agent.cancel({ kind: "user" }, { keepInbox });
+			await until(agent.whenIdle(), void 0, DRAIN_LIMIT_MS);
+		}
 	}
 }
 /**
