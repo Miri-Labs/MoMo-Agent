@@ -115,7 +115,14 @@ struct PhoneRootView: View {
             Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
                 NavigationStack {
                     if let sync = runtime.remoteAgent.context {
-                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, notebookTarget: $notebookTarget) { card in
+                        RemoteMemoryView(
+                            sync: sync,
+                            taskStore: runtime.remoteAgent.store,
+                            notebookTarget: $notebookTarget,
+                            allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
+                                agent?.connectionManager.state == .ready
+                            }
+                        ) { card in
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)
@@ -166,9 +173,7 @@ struct PhoneRootView: View {
             }
         }
         .overlay(alignment: .top) {
-            if selectedTab != .chat {
-                PhoneTabConnectingOverlay(agent: runtime.remoteAgent)
-            }
+            PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)
         }
         .overlay {
             PhoneTabBarEdgeTouchOverlay(
@@ -213,11 +218,13 @@ private struct PhoneTodayTabHost: View {
 
     var body: some View {
         if agent.connection != nil {
-            let memories = agent.context?.memories ?? []
             TodayMagazineView(
                 store: agent.interestReading,
-                fallbackBriefing: DreamBriefingDocument.resolve(from: memories),
+                fallbackBriefing: agent.context?.cachedFallbackBriefing,
                 canDispatchAction: agent.store != nil,
+                allowsAutoRefresh: { [weak agent] in
+                    agent?.connectionManager.state == .ready
+                },
                 onSelectActionCard: { card in
                     onOpenChat()
                     if let store = agent.store {
@@ -234,7 +241,7 @@ private struct PhoneTodayTabHost: View {
                     onFocusComposer()
                 },
                 onOpenMemoryURL: { url in
-                    if let matched = DreamMemoryLinkResolver.resolve(url: url, in: memories) {
+                    if let matched = DreamMemoryLinkResolver.resolve(url: url, in: agent.context?.memories ?? []) {
                         onOpenMemory(matched.id)
                     } else {
                         Task {
@@ -268,40 +275,41 @@ private struct PhoneTodayTabHost: View {
 }
 
 /// Leaf overlay isolating `connectionManager.state` transitions from `PhoneRootView`'s 4-tab hierarchy.
+/// Uses lightweight monochrome capsule chrome instead of a root-level live Liquid Glass backdrop so tab
+/// transitions stay smooth even while connecting.
 private struct PhoneTabConnectingOverlay: View {
     let agent: PhoneRemoteAgent
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let isVisible: Bool
 
-    var body: some View {
-        if agent.connection != nil,
-           agent.connectionManager.state == .checking,
-           !agent.connectionManager.isProbingLiveSession {
-            connectingPill
-                .padding(.top, 8)
-                .allowsHitTesting(false)
-                .accessibilityIdentifier("remote.connectingBanner")
-        }
+    private var shouldShow: Bool {
+        isVisible
+            && agent.connection != nil
+            && agent.connectionManager.state == .checking
+            && !agent.connectionManager.isProbingLiveSession
     }
 
-    @ViewBuilder private var connectingPill: some View {
-        let label = HStack(spacing: 6) {
-            ProgressView().controlSize(.small)
-            Text("正在连接中")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        if reduceTransparency {
-            label
-                .background(MoMoPalette.paper, in: Capsule())
+    var body: some View {
+        Group {
+            if shouldShow {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text("正在连接中")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(MoMoPalette.paper.opacity(0.96), in: Capsule())
                 .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
-        } else if #available(iOS 26, *) {
-            label.glassEffect(.regular, in: .capsule)
-        } else {
-            label.background(.regularMaterial, in: Capsule())
-                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                .padding(.top, 8)
+                .accessibilityIdentifier("remote.connectingBanner")
+            }
         }
+        .allowsHitTesting(false)
     }
 }
 

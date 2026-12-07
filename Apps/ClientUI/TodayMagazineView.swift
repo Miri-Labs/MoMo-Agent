@@ -236,6 +236,7 @@ struct TodayMagazineView: View {
     let store: InterestReadingStore
     let fallbackBriefing: DreamBriefingDocument?
     var canDispatchAction: Bool = true
+    var allowsAutoRefresh: () -> Bool = { true }
     var onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil
     var onDispatchTodo: ((TodayTodoItem) -> Void)? = nil
     var onOpenMemoryURL: ((URL) -> Void)? = nil
@@ -254,6 +255,7 @@ struct TodayMagazineView: View {
         store: InterestReadingStore,
         fallbackBriefing: DreamBriefingDocument?,
         canDispatchAction: Bool = true,
+        allowsAutoRefresh: @escaping () -> Bool = { true },
         onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil,
         onDispatchTodo: ((TodayTodoItem) -> Void)? = nil,
         onOpenMemoryURL: ((URL) -> Void)? = nil,
@@ -262,6 +264,7 @@ struct TodayMagazineView: View {
         self.store = store
         self.fallbackBriefing = fallbackBriefing
         self.canDispatchAction = canDispatchAction
+        self.allowsAutoRefresh = allowsAutoRefresh
         self.onSelectActionCard = onSelectActionCard
         self.onDispatchTodo = onDispatchTodo
         self.onOpenMemoryURL = onOpenMemoryURL
@@ -460,6 +463,7 @@ struct TodayMagazineView: View {
             handleURL(url)
         })
         .task {
+            guard allowsAutoRefresh() else { return }
             await store.refresh(minimumInterval: 30)
             if !store.day.isEmpty && pagedDay != store.day && pager.isPagerSettled {
                 pagedDay = store.day

@@ -87,6 +87,7 @@ private struct WordmarkShimmerSweep: View {
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
+        .drawingGroup()
         .scaleEffect(x: 2.4, y: 1.4)
         .offset(x: sweeping ? travel : -travel)
         .onAppear {
@@ -200,33 +201,39 @@ private struct ConnectingOrbitRing: View {
 
     var body: some View {
         ZStack {
-            Circle()
-                .stroke(MoMoPalette.ink.opacity(0.11), lineWidth: lineWidth)
-            Circle()
-                .trim(from: 0.0, to: 0.27)
-                .stroke(
-                    AngularGradient(
-                        stops: [
-                            .init(color: MoMoPalette.ink.opacity(0.0), location: 0.0),
-                            .init(color: MoMoPalette.ink.opacity(0.20), location: 0.14),
-                            .init(color: MoMoPalette.ink.opacity(0.68), location: 0.26),
-                            .init(color: MoMoPalette.ink.opacity(0.68), location: 0.30),
-                            .init(color: MoMoPalette.ink.opacity(0.0), location: 0.31),
-                        ],
-                        center: .center
-                    ),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
+            // Render the animated track + sweep onto an offscreen Metal layer once and rotate on the Render Server.
+            if visible {
+                ZStack {
+                    Circle()
+                        .stroke(MoMoPalette.ink.opacity(0.11), lineWidth: lineWidth)
+                    Circle()
+                        .trim(from: 0.0, to: 0.27)
+                        .stroke(
+                            AngularGradient(
+                                stops: [
+                                    .init(color: MoMoPalette.ink.opacity(0.0), location: 0.0),
+                                    .init(color: MoMoPalette.ink.opacity(0.20), location: 0.14),
+                                    .init(color: MoMoPalette.ink.opacity(0.68), location: 0.26),
+                                    .init(color: MoMoPalette.ink.opacity(0.68), location: 0.30),
+                                    .init(color: MoMoPalette.ink.opacity(0.0), location: 0.31),
+                                ],
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                }
+                .drawingGroup()
                 .rotationEffect(.degrees(spinning ? 360 : 0))
+                .transition(.opacity.combined(with: .scale(scale: 0.88)))
+            }
         }
         .frame(width: diameter, height: diameter)
         .offset(y: -size * 0.06)
-        .scaleEffect(visible ? 1.0 : 0.88)
-        .opacity(visible ? 1.0 : 0.0)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible)
-        .onAppear { syncSpin(animating) }
-        .onChange(of: animating) { _, active in syncSpin(active) }
-        .onDisappear { spinning = false }
+        .onAppear { syncSpin(visible && animating) }
+        .onChange(of: animating) { _, active in syncSpin(visible && active) }
+        .onChange(of: visible) { _, shown in syncSpin(shown && animating) }
+        .onDisappear { syncSpin(false) }
     }
 
     private func syncSpin(_ shouldSpin: Bool) {

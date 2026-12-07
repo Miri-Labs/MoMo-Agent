@@ -271,6 +271,7 @@ private final class ReproHTTPServer: @unchecked Sendable {
     var assistantID = UUID()
     var instanceID = UUID()
     var messagesPayload: [[String: Any]] = []
+    var memoriesPayload: [[String: Any]] = []
     private var holdNextCapabilitiesFlag = false
     private var pendingCapabilities: [(@Sendable () -> Void)] = []
     private var activeConnections: [NWConnection] = []
@@ -481,7 +482,17 @@ private final class ReproHTTPServer: @unchecked Sendable {
             conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
             return
         }
-        if path == "/context/v1/memories" || path == "/context/v1/sources" {
+        if path == "/context/v1/memories" {
+            let (ws, items) = lock.withLock { (workspaceID.uuidString, memoriesPayload) }
+            sendJSON(on: conn, status: 200, object: [
+                "workspace_id": ws,
+                "revision": 1,
+                "items": items,
+                "next_cursor": NSNull()
+            ])
+            return
+        }
+        if path == "/context/v1/sources" {
             sendJSON(on: conn, status: 200, object: ["revision": 1, "items": [], "next_cursor": NSNull()])
             return
         }
@@ -537,6 +548,71 @@ private final class ReproHTTPServer: @unchecked Sendable {
 }
 
 @MainActor
+private final class MainThreadFrameProbe: NSObject {
+    private var displayLink: CADisplayLink?
+    private var observer: CFRunLoopObserver?
+    private var lastFrameTS: CFTimeInterval = 0
+    private var turnStartTS: CFTimeInterval = 0
+    private var startCPU: UInt64 = 0
+    var frameDeltasMs: [Double] = []
+    var busyTurnsMs: [Double] = []
+
+    func start() {
+        lastFrameTS = 0
+        frameDeltasMs.removeAll()
+        busyTurnsMs.removeAll()
+        startCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+
+        let activities: CFRunLoopActivity = [.beforeTimers, .afterWaiting, .beforeWaiting]
+        let obs = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, activities.rawValue, true, 0) { [weak self] _, activity in
+            guard let self else { return }
+            let t = CFAbsoluteTimeGetCurrent()
+            if activity.contains(.beforeTimers) || activity.contains(.afterWaiting) {
+                if self.turnStartTS == 0 { self.turnStartTS = t }
+            } else if activity.contains(.beforeWaiting), self.turnStartTS > 0 {
+                self.busyTurnsMs.append((t - self.turnStartTS) * 1000.0)
+                self.turnStartTS = 0
+            }
+        }
+        if let obs {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+            observer = obs
+        }
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        if lastFrameTS > 0 {
+            frameDeltasMs.append((link.timestamp - lastFrameTS) * 1000.0)
+        }
+        lastFrameTS = link.timestamp
+    }
+
+    func stopAndReset() -> (maxFrameMs: Double, drops33: Int, drops100: Int, maxTurnMs: Double, turns16: Int, frameCount: Int, cpuMs: Double) {
+        let cpuNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startCPU
+        displayLink?.invalidate()
+        displayLink = nil
+        if let obs = observer {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+            observer = nil
+        }
+        let maxFrame = frameDeltasMs.max() ?? 0
+        let d33 = frameDeltasMs.filter { $0 > 33.4 }.count
+        let d100 = frameDeltasMs.filter { $0 > 100.0 }.count
+        let maxTurn = busyTurnsMs.max() ?? 0
+        let t16 = busyTurnsMs.filter { $0 > 16.7 }.count
+        let count = frameDeltasMs.count
+        frameDeltasMs.removeAll()
+        busyTurnsMs.removeAll()
+        turnStartTS = 0
+        lastFrameTS = 0
+        return (maxFrame, d33, d100, maxTurn, t16, count, Double(cpuNs) / 1_000_000.0)
+    }
+}
+
+@MainActor
 final class ChatComposerAndTodayTabTests: XCTestCase {
     private func activeWindow() throws -> (window: UIWindow, originalRoot: UIViewController?) {
         let scene = UIApplication.shared.connectedScenes
@@ -568,7 +644,9 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         let controls = try ControlInbox(directory: root.appendingPathComponent("controls"))
         let identity = ReceiverIdentity(messageID: archive.libraryInstanceID, receiverDeviceID: deviceID, libraryInstanceID: archive.libraryInstanceID)
         let receiver = PhoneReceiveCoordinator(archive: archive, controls: controls, identity: identity)
-        let agent = try PhoneRemoteAgent(directory: root.appendingPathComponent("remote"), archive: archive, deviceID: deviceID)
+        let remoteDir = root.appendingPathComponent("remote")
+        let agent = try PhoneRemoteAgent(directory: remoteDir, archive: archive, deviceID: deviceID)
+        agent.advanceSetup(.completed)
         let connJSON = """
         {"workspace_id":"\(workspaceID.uuidString)","assistant_id":"\(assistantID.uuidString)","instance_id":"\(instanceID.uuidString)","base_url":"http://127.0.0.1:\(server.port)","data_url":"http://127.0.0.1:\(server.port)/context"}
         """
@@ -693,7 +771,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             window.rootViewController = origRoot
             cleanup(root: root, server: server, instanceID: instanceID)
         }
-        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime))
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()
@@ -744,7 +822,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             window.rootViewController = origRoot
             cleanup(root: root, server: server, instanceID: instanceID)
         }
-        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime))
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()
@@ -868,7 +946,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             if runtime.remoteAgent.connectionManager.state == .checking { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime))
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()
@@ -903,6 +981,205 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         server.releaseHeldCapabilities()
         await fgTask.value
     }
+
+    func testConnectingTabSwitchesSkipAncillaryRefreshesAndStayResponsive() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...24 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "这是第 \(i) 条历史对话消息，用于验证连接中切换页面时的列表与 WebView 响应性。",
+                "created_at": now - Double(30 - i) * 60
+            ])
+        }
+        var sampleMemories: [[String: Any]] = [[
+            "id": "mem-briefing",
+            "kind": "briefing",
+            "basis": "explicit",
+            "status": "current",
+            "revision": 1,
+            "evidence": [],
+            "path": "BRIEFING.md",
+            "text": "# 晨间简报 · 2026-12-08\n\n## 状态与节律\n今日简报已缓存，离线或连接中仍可直接查看。\n\n## 卡片：核对连接体验\n确认切换标签页不阻塞主线程。\n"
+        ]]
+        for i in 0..<150 {
+            sampleMemories.append([
+                "id": "mem-\(i)",
+                "kind": "note",
+                "basis": "explicit",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/project-\(i % 10)/note-\(i).md",
+                "text": "# 笔记 \(i)\n" + String(repeating: "- 记录项目讨论、上下文、承诺与近期动作。\n", count: 16)
+            ])
+        }
+
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        server.memoriesPayload = sampleMemories
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(350))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+
+        // Warm Today briefing, memories (including BRIEFING.md fallback), and recent messages while active in .ready
+        await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0)
+        await runtime.remoteAgent.context?.refreshMemories(minimumInterval: 0)
+        for _ in 0..<40 {
+            if runtime.remoteAgent.context?.cachedFallbackBriefing != nil,
+               (runtime.remoteAgent.store?.messages.count ?? 0) == sampleMessages.count {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(
+            runtime.remoteAgent.context?.cachedFallbackBriefing,
+            "contextFailure=\(String(describing: runtime.remoteAgent.context?.failure)) memories=\(runtime.remoteAgent.context?.memories.count ?? -1) paths=\(server.requestedPaths)"
+        )
+        XCTAssertEqual(runtime.remoteAgent.store?.messages.count, sampleMessages.count)
+
+        let probe = MainThreadFrameProbe()
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host), "Missing UITabBarController")
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window), "Missing UITabBar")
+
+        // Mount & warm all tabs in .ready first
+        await switchTabs([1, 2, 3, 0], tbc: tbc, tabBar: tabBar, window: window, probe: nil)
+
+        // Transition into genuine foreground .checking with held /capabilities
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+        server.setHoldNextCapabilities(true)
+        runtime.remoteAgent.connectionManager.reset()
+        let fgTask = Task { await runtime.foreground() }
+        for _ in 0..<80 {
+            if runtime.remoteAgent.connectionManager.state == .checking { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let requestedCountBeforeCheckingSwitches = server.requestedPaths.count
+        var visitedSelections: [Int] = []
+        var chatVisibleStates: [Bool] = []
+        var spinnerSeenDuringChecking = false
+
+        await switchTabs([1, 2, 3, 0, 1, 0], tbc: tbc, tabBar: tabBar, window: window, probe: probe) { target in
+            visitedSelections.append(tbc.selectedIndex)
+            chatVisibleStates.append(runtime.remoteAgent.notifications.chatVisible)
+            if self.findSubview(ofType: UIActivityIndicatorView.self, in: host.view) != nil {
+                spinnerSeenDuringChecking = true
+            }
+            XCTAssertEqual(tbc.selectedIndex, target, "Expected tab switch to land on tab \(target) while .checking")
+        }
+        let warmSwitchStats = probe.stopAndReset()
+
+        XCTAssertEqual(visitedSelections, [1, 2, 3, 0, 1, 0])
+        XCTAssertEqual(chatVisibleStates, [false, false, false, true, false, true],
+                       "chatVisible must gate avatar/watch activity off when leaving Chat tab during .checking")
+        XCTAssertFalse(spinnerSeenDuringChecking,
+                       "Connecting overlay and Today/Memory views must not mount UIActivityIndicatorView spinners while .checking")
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+
+        let pathsDuringCheckingSwitches = Array(server.requestedPaths.dropFirst(requestedCountBeforeCheckingSwitches))
+        for forbiddenPath in [
+            "/momo/v1/briefing/edition",
+            "/context/v1/memories",
+            "/context/v1/status",
+            "/context/v1/sources",
+            "/context/v1/audio/chunks"
+        ] {
+            XCTAssertFalse(
+                pathsDuringCheckingSwitches.contains { $0.contains(forbiddenPath) },
+                "Tab switch while .checking must skip unguarded ancillary refresh \(forbiddenPath); got \(pathsDuringCheckingSwitches)"
+            )
+        }
+
+        // Verify cached Today content remains backed by cached data & Today remains idle without >16.7ms turns
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 { tbc.selectedTab = tbc.tabs[1] }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(
+            runtime.remoteAgent.interestReading.currentEdition != nil || runtime.remoteAgent.context?.cachedFallbackBriefing != nil,
+            "Expected cached Today edition or cachedFallbackBriefing before offline .checking switch"
+        )
+        XCTAssertNotNil(findSubview(ofType: UIScrollView.self, in: tbc.view),
+                        "Expected Today tab scroll container to render cached content while .checking")
+
+        probe.start()
+        try await Task.sleep(for: .milliseconds(600))
+        let idleTodayStats = probe.stopAndReset()
+        XCTAssertEqual(idleTodayStats.turns16, 0, "Idle Today tab while .checking should have 0 main-thread turns >16.7ms, got maxTurn=\(idleTodayStats.maxTurnMs)ms")
+        XCTAssertLessThan(warmSwitchStats.maxTurnMs, 200.0, "Warm tab switches while .checking exceeded main-thread responsiveness budget")
+        XCTAssertEqual(warmSwitchStats.drops100, 0, "Warm tab switches while .checking dropped >=100ms frame(s)")
+
+        if #available(iOS 18.0, *), !tbc.tabs.isEmpty { tbc.selectedTab = tbc.tabs[0] }
+        server.releaseHeldCapabilities()
+        await fgTask.value
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+    }
+
+    private func switchTabs(
+        _ sequence: [Int],
+        tbc: UITabBarController,
+        tabBar: UITabBar,
+        window: UIWindow,
+        probe: MainThreadFrameProbe?,
+        onSettled: ((Int) -> Void)? = nil
+    ) async {
+        let rawControls = Self.findControls(in: tabBar).sorted { $0.convert($0.bounds, to: window).minX < $1.convert($1.bounds, to: window).minX }
+        var slotControls: [UIControl] = []
+        for ctrl in rawControls where ctrl.isUserInteractionEnabled && !ctrl.isHidden && ctrl.alpha > 0.01 {
+            let frame = ctrl.convert(ctrl.bounds, to: window)
+            guard frame.width > 12, frame.height > 12 else { continue }
+            if let last = slotControls.last, abs(last.convert(last.bounds, to: window).midX - frame.midX) < 12 {
+                continue
+            }
+            slotControls.append(ctrl)
+        }
+        probe?.start()
+        for target in sequence {
+            if #available(iOS 18.0, *), target < tbc.tabs.count {
+                tbc.selectedTab = tbc.tabs[target]
+            }
+            if target < slotControls.count {
+                slotControls[target].sendActions(for: .touchUpInside)
+            }
+            try? await Task.sleep(for: .milliseconds(220))
+            onSettled?(target)
+        }
+    }
+
+    private static func findControls(in root: UIView) -> [UIControl] {
+        var found: [UIControl] = []
+        if let c = root as? UIControl { found.append(c) }
+        for child in root.subviews { found.append(contentsOf: findControls(in: child)) }
+        return found
+    }
+
     private func findViewController<T: UIViewController>(ofType type: T.Type, in root: UIViewController) -> T? {
         if let match = root as? T { return match }
         for child in root.children {
