@@ -2939,5 +2939,35 @@ class ActionDisclosurePromptContractTests(unittest.TestCase):
         self.assertIn("绝对静默结案，不调用 `orchestrator_reply`", replies_ov)
 
 
+class BenchmarkContributeSkillContractTests(unittest.TestCase):
+    def test_prompt_config_registers_benchmark_contribute_skill_with_privacy_gate_and_confirmation(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        skills = MOMO_PROMPT_CONFIG["skills"]
+        self.assertIn("benchmark-contribute", skills)
+        skill_text = skills["benchmark-contribute"]
+        momo_skill = skills["momo"]
+        orch_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"]
+
+        # Skill targets the public benchmark repo and supports universal PALE Runtime 1.6.0 apps.
+        self.assertIn("Miri-Labs/MoMo-Personal-Agent-Benchmark", skill_text)
+        self.assertIn("scripts/contribute_case.py", skill_text)
+        self.assertIn("pii_audit.py", skill_text)
+        self.assertIn("--blocklist-file", skill_text)
+        self.assertIn("--momo-memories-dir", skill_text)
+        self.assertIn("--confirm-reviewed", skill_text)
+        for app_name in ("notes", "tasks", "mail", "calendar", "messages", "contacts", "files"):
+            self.assertIn(app_name, skill_text)
+
+        # Mandatory pre-push human preview and confirmation gate via momo-choices.
+        self.assertIn("momo-choices", skill_text)
+        self.assertIn("严禁执行 `git push`、`gh repo fork` 或 `gh pr create`", skill_text)
+
+        # Wired into both MoMo skill index and Orchestrator explicit dispatch routing.
+        self.assertIn("benchmark-contribute", momo_skill)
+        self.assertIn("benchmark-contribute", orch_ov)
+        self.assertIn("momo-choices", orch_ov)
+
+
 if __name__ == "__main__":
     unittest.main()
