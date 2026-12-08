@@ -1129,8 +1129,8 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(600))
         let idleTodayStats = probe.stopAndReset()
         XCTAssertEqual(idleTodayStats.turns16, 0, "Idle Today tab while .checking should have 0 main-thread turns >16.7ms, got maxTurn=\(idleTodayStats.maxTurnMs)ms")
-        XCTAssertLessThan(warmSwitchStats.maxTurnMs, 200.0, "Warm tab switches while .checking exceeded main-thread responsiveness budget")
-        XCTAssertEqual(warmSwitchStats.drops100, 0, "Warm tab switches while .checking dropped >=100ms frame(s)")
+        XCTAssertLessThan(warmSwitchStats.maxTurnMs, 200.0, "Warm tab switches while .checking exceeded main-thread responsiveness budget (maxTurn=\(warmSwitchStats.maxTurnMs)ms maxFrame=\(warmSwitchStats.maxFrameMs)ms drops100=\(warmSwitchStats.drops100) cpu=\(warmSwitchStats.cpuMs)ms)")
+        XCTAssertEqual(warmSwitchStats.drops100, 0, "Warm tab switches while .checking dropped >=100ms frame(s) (maxFrame=\(warmSwitchStats.maxFrameMs)ms maxTurn=\(warmSwitchStats.maxTurnMs)ms drops33=\(warmSwitchStats.drops33) frames=\(warmSwitchStats.frameCount) cpu=\(warmSwitchStats.cpuMs)ms)")
 
         if #available(iOS 18.0, *), !tbc.tabs.isEmpty { tbc.selectedTab = tbc.tabs[0] }
         server.releaseHeldCapabilities()
@@ -1337,6 +1337,32 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         window.endEditing(true)
         server.releaseHeldCapabilities()
         await fgTask.value
+    }
+
+    func testComposerEditingStatePausesAvatarDuringTypingAndResumesAfterBlurSettle() async throws {
+        let controller = NativeComposerController()
+        let editingState = ComposerEditingState()
+        controller.editingState = editingState
+        XCTAssertFalse(editingState.isEditing)
+
+        // Focus flips isEditing asynchronously (zero synchronous SwiftUI work inside textViewDidBeginEditing).
+        controller.handleFocusChange(true, onCompose: {})
+        XCTAssertFalse(editingState.isEditing)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(editingState.isEditing, "Avatar WKWebView must pause while keyboard/IME is active")
+
+        // Rapid blur -> re-focus within 250ms keeps Avatar paused without waking WebKit DisplayLink.
+        controller.handleFocusChange(false, onCompose: {})
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(editingState.isEditing, "Rapid collapse/expand must not bounce Avatar active mid-transition")
+        controller.handleFocusChange(true, onCompose: {})
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(editingState.isEditing)
+
+        // Settled blur resumes Avatar cleanly after the 250ms settle window.
+        controller.handleFocusChange(false, onCompose: {})
+        try await Task.sleep(for: .milliseconds(320))
+        XCTAssertFalse(editingState.isEditing, "Avatar must resume once keyboard dismissal settles")
     }
 
     private func switchTabs(

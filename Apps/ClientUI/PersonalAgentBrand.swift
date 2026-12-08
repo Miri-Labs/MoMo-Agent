@@ -280,7 +280,7 @@ struct PersonalAgentActor: View {
             PersonalAgentWebSurface(dark: colorScheme == .dark, reduceMotion: reduceMotion,
                                     active: active && scenePhase == .active, greeting: greeting,
                                     playful: playful, expression: expression, conversationID: conversationID,
-                                    lowPower: lowPower, availability: { loaded = $0 })
+                                    lowPower: lowPower || size <= 96, availability: { loaded = $0 })
                 // Extra transparent viewport lets the SVG jump without clipping its ears.
                 .frame(width: size * 1.5, height: size * 1.5)
                 .opacity(loaded ? 1 : 0)

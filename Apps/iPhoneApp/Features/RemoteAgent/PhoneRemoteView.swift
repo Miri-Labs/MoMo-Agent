@@ -23,10 +23,6 @@ struct PhoneRemoteView: View {
     @State private var showingDesktop = false
     @State private var reconnecting = false
 
-    private var activeTasksSnapshot: AgentActiveTasksSnapshot {
-        AgentActiveTasksSnapshot(store: agent.store)
-    }
-
     var body: some View {
         Group {
             if let store = agent.store {
@@ -78,16 +74,51 @@ struct PhoneRemoteView: View {
         HStack(spacing: 10) {
             headerButton("设置", icon: "gearshape", id: "remote.settings", action: openSettings)
             Spacer()
-            tasksHeaderButton
+            PhoneTasksHeaderButton(store: agent.store, reduceTransparency: reduceTransparency) {
+                showingTasks = true
+            }
             headerButton("电脑桌面", icon: "desktopcomputer", id: "remote.desktop") { showingDesktop = true }
         }.padding(.horizontal, 16).frame(height: 72)
     }
 
-    private var tasksHeaderButton: some View {
-        let badge = activeTasksSnapshot.badgeText
-        return Button {
-            showingTasks = true
-        } label: {
+    private func headerButton(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            headerSymbol(icon)
+        }.buttonStyle(.plain).accessibilityLabel(LocalizedStringKey(title)).accessibilityIdentifier(id)
+    }
+
+    @ViewBuilder private func headerSymbol(_ icon: String) -> some View {
+        let symbol = Image(systemName: icon).font(.system(size: 20, weight: .regular))
+            .foregroundStyle(MoMoPalette.ink).frame(width: 44, height: 44).contentShape(Circle())
+        if reduceTransparency {
+            symbol
+                .background(MoMoPalette.paper, in: Circle())
+                .overlay { Circle().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+        } else if #available(iOS 26, *) {
+            symbol.glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            symbol.background(.regularMaterial, in: Circle())
+                .overlay { Circle().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+        }
+    }
+}
+
+@MainActor @Observable
+private final class ConversationViewportState {
+    var frame: CGRect = .zero
+}
+
+/// Leaf button isolating `AgentActiveTasksSnapshot` (`tasks`/`sharedRuns`/`backgroundWork`)
+/// from `PhoneRemoteView` so background task updates never re-diff the conversation or composer.
+private struct PhoneTasksHeaderButton: View {
+    let store: RemoteTaskStore?
+    let reduceTransparency: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let snapshot = AgentActiveTasksSnapshot(store: store)
+        let badge = snapshot.badgeText
+        Button(action: action) {
             if let badge {
                 tasksBadgeCapsule(badge)
             } else {
@@ -95,7 +126,7 @@ struct PhoneRemoteView: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(activeTasksSnapshot.count > 0 ? LocalizedStringKey("正在进行的任务，\(activeTasksSnapshot.count) 项") : LocalizedStringKey("正在进行的任务"))
+        .accessibilityLabel(snapshot.count > 0 ? LocalizedStringKey("正在进行的任务，\(snapshot.count) 项") : LocalizedStringKey("正在进行的任务"))
         .accessibilityIdentifier("remote.tasks")
     }
 
@@ -126,12 +157,6 @@ struct PhoneRemoteView: View {
         }
     }
 
-    private func headerButton(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            headerSymbol(icon)
-        }.buttonStyle(.plain).accessibilityLabel(LocalizedStringKey(title)).accessibilityIdentifier(id)
-    }
-
     @ViewBuilder private func headerSymbol(_ icon: String) -> some View {
         let symbol = Image(systemName: icon).font(.system(size: 20, weight: .regular))
             .foregroundStyle(MoMoPalette.ink).frame(width: 44, height: 44).contentShape(Circle())
@@ -146,11 +171,6 @@ struct PhoneRemoteView: View {
                 .overlay { Circle().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
         }
     }
-}
-
-@MainActor @Observable
-private final class ConversationViewportState {
-    var frame: CGRect = .zero
 }
 
 private struct RemoteConversationView: View {
@@ -172,6 +192,7 @@ private struct RemoteConversationView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var parentOpenURL
     @State private var composerScroll = ComposerScroll()
+    @State private var composerEditingState = ComposerEditingState()
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
@@ -284,6 +305,7 @@ private struct RemoteConversationView: View {
         .safeAreaInset(edge: .bottom) {
             PhoneComposerHost(
                 store: store,
+                editingState: composerEditingState,
                 focusRequestToken: composerFocusToken,
                 voiceInputEnabled: chatIsVisible && previewAttachment == nil,
                 dictate: dictate,
@@ -306,6 +328,7 @@ private struct RemoteConversationView: View {
         RemoteIdentityHeader(
             isEmpty: isEmpty,
             active: active,
+            editingState: composerEditingState,
             store: store,
             agent: agent,
             library: library,
@@ -348,6 +371,7 @@ private struct PhoneTaskRecoveryHost: View {
 private struct RemoteIdentityHeader: View {
     let isEmpty: Bool
     let active: Bool
+    let editingState: ComposerEditingState
     let store: RemoteTaskStore
     let agent: PhoneRemoteAgent
     let library: LibraryModel?
@@ -367,8 +391,12 @@ private struct RemoteIdentityHeader: View {
     }
 
     var body: some View {
+        // Pause the Avatar WKWebView while the keyboard/IME is active so 30fps WebKit
+        // RemoteLayerTree commits and WKContentView._updateChangedSelection never contend
+        // with ComposerUITextView / third-party IME IPC on the Main Thread.
+        let avatarActive = active && !editingState.isEditing
         VStack(spacing: 6) {
-            RemoteAvatar(size: isEmpty ? 144 : 84, active: active, expression: avatarExpression,
+            RemoteAvatar(size: isEmpty ? 144 : 84, active: avatarActive, expression: avatarExpression,
                 library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
             PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14, shimmering: isConnectingToMac && active)
                 .accessibilityIdentifier("personalAgent.name")
@@ -649,6 +677,7 @@ private struct PhoneTaskControlsHost: View {
 
 private struct PhoneComposerHost: View {
     let store: RemoteTaskStore
+    let editingState: ComposerEditingState
     var focusRequestToken: UInt64 = 0
     let voiceInputEnabled: Bool
     let dictate: (@Sendable ([Float]) async throws -> String)?
@@ -668,6 +697,7 @@ private struct PhoneComposerHost: View {
             onCompose: onCompose,
             onPreviewAttachment: onPreviewAttachment,
             onError: onError,
+            editingState: editingState,
             dictate: dictate,
             stopPlayback: stopPlayback,
             voiceInputEnabled: voiceInputEnabled

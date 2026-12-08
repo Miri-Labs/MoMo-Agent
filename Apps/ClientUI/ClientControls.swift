@@ -50,6 +50,7 @@ struct ClientComposer: View {
     var onPreviewAttachment: ((AgentAttachment) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
     #if !os(macOS)
+    var editingState: ComposerEditingState? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var voiceInputEnabled = true
@@ -131,7 +132,10 @@ struct ClientComposer: View {
                 onCompose()
             }
             #else
-            .onDisappear { nativeController.cancelPendingComposeScroll() }
+            .onDisappear {
+                nativeController.cancelPendingComposeScroll()
+                nativeController.resetEditingState()
+            }
             #endif
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
@@ -186,10 +190,14 @@ struct ClientComposer: View {
             .onChange(of: scenePhase) { if scenePhase == .background { voice.cancel() } }
             .onDisappear { cameraRequest?.cancel(); voice.cancel() }
             .onAppear {
+                nativeController.editingState = editingState
                 // The capture runtime lives as long as the app, so the hooks hold it directly.
                 let earphone = earphone
                 voice.sessionWillActivate = { await earphone?.yieldAudioSession() }
                 voice.sessionDidDeactivate = { earphone?.reclaimAudioSession() }
+            }
+            .onChange(of: editingState.map(ObjectIdentifier.init)) { _, _ in
+                nativeController.editingState = editingState
             }
             #endif
     }

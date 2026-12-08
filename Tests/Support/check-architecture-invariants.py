@@ -469,7 +469,7 @@ def main() -> int:
           and "rawData.count > 256 * 1024" not in rec_summaries
           and "private actor SummaryDiskWriter" in rec_summaries,
           "PhoneRecordingSummaries.swift: must only compact legacy terminal windows and write recording-summaries.json off MainActor")
-    m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1000}?recordConnectionFailure", remote_store)
+    m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1400}?recordConnectionFailure", remote_store)
     check(bool(m_sub_failed and "self.flushPendingPersistence()" not in m_sub_failed.group(0)),
           "RemoteTaskStore.swift: ConversationSubscription failure callback must not call blocking flushPendingPersistence() mid-typing")
     check("localBridgesSnapshot" in remote_store,
@@ -727,6 +727,53 @@ def main() -> int:
     check(
         "actor.setLowPower(appearance.lowPower || expression === 'connecting');" in avatar_html,
         "agent-avatar.html: must enable low-power 15fps breathing cadence when expression === 'connecting'",
+    )
+
+    remote_task_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift")
+    check(
+        "final class DraftWriter" in remote_task_store
+        and "persistDraftInBackground()" in remote_task_store
+        and "private func resolveTaskActivity()" in remote_task_store
+        and "public private(set) var isEmpty" in remote_task_store,
+        "RemoteTaskStore.swift: must persist typing drafts via tiny DraftWriter sidecar (not multi-MB tasks.json), cache O(N) waitingForReply/hasActiveTask, and store isEmpty",
+    )
+
+    phone_remote_view = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteView.swift")
+    check(
+        "private struct PhoneTasksHeaderButton: View" in phone_remote_view
+        and "let avatarActive = active && !editingState.isEditing" in phone_remote_view,
+        "PhoneRemoteView.swift: must isolate PhoneTasksHeaderButton from PhoneRemoteView and pause Avatar WKWebView while ComposerEditingState.isEditing",
+    )
+
+    chat_renderer = read("Apps/ClientUI/ChatRendererView.swift")
+    check(
+        "let payloadRenderChanged = sent.map { !payload.isSameSessionRenderEquivalent(to: $0) } ?? true" in chat_renderer
+        and "let needsFullPayload = (tailPatch == nil && payloadRenderChanged)" in chat_renderer,
+        "ChatRendererView.swift: scrollRequest updates must check isSameSessionRenderEquivalent before triggering full JSON payload re-encode",
+    )
+
+    chat_js = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    check(
+        "function handleViewportResize()" in chat_js and "syncBubbleRegions(140)" in chat_js,
+        "chat.js: must coalesce bubble-region IPC on viewport/keyboard resize instead of posting every animation frame",
+    )
+
+    archive_sqlite = read("Packages/MoMoAgentKit/Sources/MoMoArchive/SQLite.swift")
+    mac_audio_store = read("Packages/MoMoAgentKit/Sources/MoMoArchive/MacAudioUploadStore.swift")
+    check(
+        "transcription_jobs_incomplete" in archive_sqlite
+        and "mac_audio_uploads_actionable" in archive_sqlite
+        and "WITH candidates(chunk_id) AS MATERIALIZED" in mac_audio_store
+        and "CROSS JOIN chunks c ON c.id = cand.chunk_id" in mac_audio_store
+        and "FROM transcription_jobs j" in mac_audio_store,
+        "SQLite.swift / MacAudioUploadStore.swift: must maintain partial indexes and CROSS JOIN index-driven upload queries without scanning 40k+ completed chunks",
+    )
+
+    rec_summaries = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift")
+    check(
+        "archive.timelineRevisionToken()" in rec_summaries
+        and "idlePollStreak" in rec_summaries,
+        "PhoneRecordingSummaries.swift: must gate validTimelineSummaryRevisions behind timelineRevisionToken() and apply adaptive poll backoff",
     )
 
     if FAILURES:

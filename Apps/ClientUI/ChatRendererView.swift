@@ -744,10 +744,11 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         guard payload != sent || pendingScroll != sentScroll else { return }
         let scroll = pendingScroll
         let requestChanged = scroll != sentScroll
-        let tailPatch: ChatRenderSnapshot.Message? = (!requestChanged && didRender && sent != nil)
+        let payloadRenderChanged = sent.map { !payload.isSameSessionRenderEquivalent(to: $0) } ?? true
+        let tailPatch: ChatRenderSnapshot.Message? = (!requestChanged && payloadRenderChanged && didRender && sent != nil)
             ? Self.streamingTailPatch(from: sent!, to: payload)
             : nil
-        let needsFullPayload = (tailPatch == nil && payload != sent)
+        let needsFullPayload = (tailPatch == nil && payloadRenderChanged)
         let document = documentID
         sending = true
         lastFlushTime = .now
