@@ -831,6 +831,55 @@ def main() -> int:
         "RecordingReconciliation.swift: .expired for already-removed chunks must release receipt holds instead of looping preferPending reconciliation",
     )
 
+    # 28. iOS tab-switch WebKit IPC, Today toolbar/pager isolation, and Library O(1) illustration lookup invariants
+    check(
+        "final class TabSwitchPreservingWebContainer<" in brand_swift
+        and "tabContainerView.insertSubview(webView, at: 0)" in brand_swift
+        and "isFraudulentWebsiteWarningEnabled = false" in brand_swift
+        and "decidePolicyFor action: WKNavigationAction) async ->" not in brand_swift,
+        "PersonalAgentBrand.swift: must wrap iOS WKWebView in TabSwitchPreservingWebContainer scoped to UITabBarController.view, disable SafeBrowsing for local files, and avoid async decidePolicyFor",
+    )
+    check(
+        "TabSwitchPreservingWebContainer(webView: makeWebView(context: context))" in chat_renderer_swift
+        and "isFraudulentWebsiteWarningEnabled = false" in chat_renderer_swift,
+        "ChatRendererView.swift: must wrap iOS Chat WKWebView in TabSwitchPreservingWebContainer and disable SafeBrowsing for local files",
+    )
+    interest_store_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")
+    check(
+        "public private(set) var editionSummaryByDay: [String: TodayEditionSummary]" in interest_store_swift
+        and "if currentEdition != resolved" in interest_store_swift
+        and "availableDays != nextAvailableDays" in interest_store_swift,
+        "InterestReadingStore.swift: must maintain O(1) editionSummaryByDay index and diff-guard @Observable writes in applyEdition",
+    )
+    check(
+        "private struct TodayEditionSwitcherBar: View" in today_view_swift
+        and "private struct TodayRefreshMenuButton: View" in today_view_swift
+        and "store.editionSummaryByDay" in today_view_swift
+        and "var isTabSelected: Bool = true" in today_view_swift
+        and "syncPagerToActiveDayIfNeeded" in today_view_swift
+        and "private var summaryByDay:" not in today_view_swift,
+        "TodayMagazineView.swift: must isolate TodayEditionSwitcherBar/TodayRefreshMenuButton toolbar leaves, use O(1) editionSummaryByDay, and gate horizontal pager scrollTo behind isTabSelected + alignment",
+    )
+    interest_views_swift = read("Apps/ClientUI/InterestReadingViews.swift")
+    check(
+        "private struct InterestReadingRefreshButton: View" in interest_views_swift
+        and "self.isRefreshing = store.isRefreshing" not in interest_views_swift,
+        "InterestReadingViews.swift: must isolate store.isRefreshing into leaf InterestReadingRefreshButton",
+    )
+    library_view_swift = read("Apps/iPhoneApp/Features/Library/LibraryView.swift")
+    check(
+        "illustrations.readyItems(forDay: dayKey(day))" in library_view_swift
+        and "(illustrations?.items ?? []).filter" not in library_view_swift
+        and "var isTabSelected: Bool = true" in library_view_swift
+        and "syncPagerToSelectedDayIfNeeded" in library_view_swift,
+        "LibraryView.swift: must use O(1) illustrations.readyItems(forDay:) and gate horizontal pager scrollTo behind isTabSelected + alignment",
+    )
+    check(
+        "isTabSelected: selectedTab == .today" in root_view_swift
+        and "isTabSelected: selectedTab == .transcripts" in root_view_swift,
+        "PhoneRootView.swift: must pass isTabSelected to Today and Transcripts tabs",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

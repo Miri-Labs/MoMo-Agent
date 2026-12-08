@@ -108,6 +108,7 @@ struct PhoneRootView: View {
                 NavigationStack {
                     PhoneTodayTabHost(
                         agent: runtime.remoteAgent,
+                        isTabSelected: selectedTab == .today,
                         onOpenChat: { selectedTab = .chat },
                         onFocusComposer: {
                             todoFocusTask?.cancel()
@@ -139,7 +140,8 @@ struct PhoneRootView: View {
                         discussSources: { sources, window in discuss(sources, window: window) },
                         requestWatchStatus: runtime.requestWatchStatus,
                         onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
-                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) })
+                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) },
+                        isTabSelected: selectedTab == .transcripts)
                 }
             }
             Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
@@ -242,6 +244,7 @@ struct PhoneRootView: View {
 /// Leaf host isolating `context.memories` observations from `PhoneRootView`'s 4-tab hierarchy.
 private struct PhoneTodayTabHost: View {
     let agent: PhoneRemoteAgent
+    let isTabSelected: Bool
     let onOpenChat: () -> Void
     let onFocusComposer: () -> Void
     let onOpenMemory: (String?) -> Void
@@ -252,6 +255,7 @@ private struct PhoneTodayTabHost: View {
                 store: agent.interestReading,
                 fallbackBriefing: agent.context?.cachedFallbackBriefing,
                 canDispatchAction: agent.store != nil,
+                isTabSelected: isTabSelected,
                 allowsAutoRefresh: { [weak agent] in
                     agent?.connectionManager.state == .ready
                 },

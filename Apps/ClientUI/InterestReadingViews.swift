@@ -113,7 +113,6 @@ struct InterestReadingSectionView: View {
     var showsRefresh: Bool = true
     var showsRefreshWhenEmpty: Bool = true
     var isGenerating: Bool = false
-    var isRefreshing: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
@@ -128,7 +127,6 @@ struct InterestReadingSectionView: View {
         self.showsRefresh = showsRefresh
         self.showsRefreshWhenEmpty = showsRefreshWhenEmpty
         self.isGenerating = store.isGenerating
-        self.isRefreshing = store.isRefreshing
         _ = showsTopDivider
     }
 
@@ -152,25 +150,7 @@ struct InterestReadingSectionView: View {
                         Spacer(minLength: 8)
 
                         if showsRefresh && store.isConfigured {
-                            Button {
-                                Task { await store.triggerServerRefresh() }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if isGenerating || isRefreshing {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .scaleEffect(0.75)
-                                    }
-                                    Text(isGenerating ? String(localized: "策展中…") : (items.isEmpty ? String(localized: "发现阅读") : String(localized: "换一批")))
-                                        .font(.system(size: 12, weight: .regular))
-                                        .foregroundStyle(MoMoPalette.muted)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isGenerating || isRefreshing)
-                            .help("根据最新脉络重新发现延伸阅读")
-                            .accessibilityIdentifier("briefing.interestReading.refresh")
+                            InterestReadingRefreshButton(store: store, hasItems: !items.isEmpty)
                         }
                     }
 
@@ -255,6 +235,36 @@ struct InterestReadingSectionView: View {
         #else
         return 24
         #endif
+    }
+}
+
+/// Leaf button isolating `store.isRefreshing` from `TodayEditionPageView` and `InterestReadingSectionView`.
+private struct InterestReadingRefreshButton: View {
+    let store: InterestReadingStore
+    let hasItems: Bool
+
+    var body: some View {
+        let isGenerating = store.isGenerating
+        let isBusy = isGenerating || store.isRefreshing
+        Button {
+            Task { await store.triggerServerRefresh() }
+        } label: {
+            HStack(spacing: 5) {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                }
+                Text(isGenerating ? String(localized: "策展中…") : (hasItems ? String(localized: "换一批") : String(localized: "发现阅读")))
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(MoMoPalette.muted)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .help("根据最新脉络重新发现延伸阅读")
+        .accessibilityIdentifier("briefing.interestReading.refresh")
     }
 }
 
