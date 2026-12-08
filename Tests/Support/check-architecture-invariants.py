@@ -491,7 +491,7 @@ def main() -> int:
           and "rawData.count > 256 * 1024" not in rec_summaries
           and "private actor SummaryDiskWriter" in rec_summaries,
           "PhoneRecordingSummaries.swift: must only compact legacy terminal windows and write recording-summaries.json off MainActor")
-    m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1000}?recordConnectionFailure", remote_store)
+    m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1400}?recordConnectionFailure", remote_store)
     check(bool(m_sub_failed and "self.flushPendingPersistence()" not in m_sub_failed.group(0)),
           "RemoteTaskStore.swift: ConversationSubscription failure callback must not call blocking flushPendingPersistence() mid-typing")
     check("localBridgesSnapshot" in remote_store,
@@ -644,24 +644,24 @@ def main() -> int:
         "Vendor/SuperAgent/cordis.patch.yml: dsh-superagent-router-preset must isolate toolResultPruner: true, omit tool-result-pruner, and avoid hardcoding retainTokens",
     )
 
-    # 26. Connecting-state tab-switch responsiveness & anti-storm invariants
+    # 26. Connecting-state tab-switch & keyboard responsiveness + anti-storm invariants
     brand_swift = read("Apps/ClientUI/PersonalAgentBrand.swift")
     orbit_idx = brand_swift.find("private struct ConnectingOrbitRing:")
     orbit_block = brand_swift[orbit_idx:] if orbit_idx != -1 else ""
     check(
         orbit_idx != -1
         and "if visible {" in orbit_block
-        and ".drawingGroup()" in orbit_block
-        and orbit_block.find(".drawingGroup()") < orbit_block.find(".rotationEffect("),
-        "PersonalAgentBrand.swift: ConnectingOrbitRing must mount only if visible and wrap conic stroke in .drawingGroup() before .rotationEffect(",
+        and "ConnectingOrbitLayerView(" in orbit_block
+        and 'CABasicAnimation(keyPath: "transform.rotation.z")' in orbit_block,
+        "PersonalAgentBrand.swift: ConnectingOrbitRing must mount only if visible and drive iOS orbit rotation on Render Server via CABasicAnimation",
     )
     shimmer_idx = brand_swift.find("private struct WordmarkShimmerSweep:")
     shimmer_block = brand_swift[shimmer_idx:orbit_idx] if (shimmer_idx != -1 and orbit_idx > shimmer_idx) else ""
     check(
         shimmer_idx != -1
-        and ".drawingGroup()" in shimmer_block
-        and shimmer_block.find(".drawingGroup()") < shimmer_block.find(".scaleEffect("),
-        "PersonalAgentBrand.swift: WordmarkShimmerSweep must cache its linear gradient via .drawingGroup() before .scaleEffect(",
+        and "WordmarkShimmerLayerView(" in shimmer_block
+        and 'CABasicAnimation(keyPath: "transform.translation.x")' in shimmer_block,
+        "PersonalAgentBrand.swift: WordmarkShimmerSweep must drive iOS shimmer sweep on Render Server via CABasicAnimation",
     )
 
     context_sync_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
@@ -680,8 +680,34 @@ def main() -> int:
         and "agent.context?.cachedFallbackBriefing" in remote_view_swift
         and "DreamBriefingDocument.resolve(" not in remote_view_swift
         and "ConnectingHeaderSublabel" in remote_view_swift
-        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):],
-        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, use cachedFallbackBriefing, and mount ConnectingHeaderSublabel only when visible",
+        and "ConnectingWaveDotsLayerView(" in remote_view_swift
+        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):]
+        and ".scrollDismissesKeyboard(.interactively)" not in remote_view_swift
+        and "PhoneConversationViewportObserver(" in remote_view_swift,
+        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, drive wave dots via CALayer, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
+    )
+
+    # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
+    chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
+    dismiss_idx = chat_renderer_swift.find("func dismissKeyboardOnDrag(")
+    dismiss_block = chat_renderer_swift[dismiss_idx:dismiss_idx + 900] if dismiss_idx != -1 else ""
+    check(
+        "web.scrollView.keyboardDismissMode = .none" in chat_renderer_swift
+        and "web.scrollView.keyboardDismissMode = .interactive" not in chat_renderer_swift
+        and "didDismissKeyboardForCurrentDrag" in dismiss_block
+        and "case .changed:" in dismiss_block
+        and "resignFirstResponder" in dismiss_block
+        and "lastAppliedDark" in chat_renderer_swift,
+        "ChatRendererView.swift: must keep WKWebView.scrollView.keyboardDismissMode = .none, use single-shot .changed-only resignFirstResponder in dismissKeyboardOnDrag, and diff-guard configureBackground via lastAppliedDark",
+    )
+    composer_surface_swift = read("Apps/ClientUI/ComposerSurface.swift")
+    client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
+    check(
+        "func handleFocusChange(" in composer_surface_swift
+        and "nativeController.handleFocusChange(isFocused, onCompose: onCompose)" in client_controls_swift
+        and "@State private var nativeFocused" not in client_controls_swift
+        and "@State private var focusComposeTask" not in client_controls_swift,
+        "ComposerSurface & ClientControls: must own focus/scroll timer in NativeComposerController without mutating SwiftUI @State during textViewDidBeginEditing/EndEditing",
     )
 
     root_view_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
@@ -692,8 +718,9 @@ def main() -> int:
         and overlay_idx != -1
         and ".glassEffect(" not in overlay_block
         and "agent.context?.cachedFallbackBriefing" in root_view_swift
-        and root_view_swift.count("allowsAutoRefresh:") >= 2,
-        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, and pass allowsAutoRefresh to Today/Memory",
+        and root_view_swift.count("allowsAutoRefresh:") >= 2
+        and "!isKeyboardVisible" in root_view_swift,
+        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
     )
 
     today_view_swift = read("Apps/ClientUI/TodayMagazineView.swift")
@@ -706,8 +733,9 @@ def main() -> int:
     memory_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/RemoteMemoryView.swift")
     check(
         "var allowsAutoRefresh: () -> Bool = { true }" in memory_view_swift
-        and ".task {\n            guard allowsAutoRefresh() else { return }" in memory_view_swift,
-        "RemoteMemoryView.swift: .task auto-refresh must be gated by allowsAutoRefresh()",
+        and ".task {\n            guard allowsAutoRefresh() else { return }" in memory_view_swift
+        and ".scrollDismissesKeyboard(.interactively)" not in memory_view_swift,
+        "RemoteMemoryView.swift: .task auto-refresh must be gated by allowsAutoRefresh() and avoid .scrollDismissesKeyboard(.interactively)",
     )
 
     runtime_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift")
@@ -721,6 +749,53 @@ def main() -> int:
     check(
         "actor.setLowPower(appearance.lowPower || expression === 'connecting');" in avatar_html,
         "agent-avatar.html: must enable low-power 15fps breathing cadence when expression === 'connecting'",
+    )
+
+    remote_task_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift")
+    check(
+        "final class DraftWriter" in remote_task_store
+        and "persistDraftInBackground()" in remote_task_store
+        and "private func resolveTaskActivity()" in remote_task_store
+        and "public private(set) var isEmpty" in remote_task_store,
+        "RemoteTaskStore.swift: must persist typing drafts via tiny DraftWriter sidecar (not multi-MB tasks.json), cache O(N) waitingForReply/hasActiveTask, and store isEmpty",
+    )
+
+    phone_remote_view = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteView.swift")
+    check(
+        "private struct PhoneTasksHeaderButton: View" in phone_remote_view
+        and "let avatarActive = active && !editingState.isEditing" in phone_remote_view,
+        "PhoneRemoteView.swift: must isolate PhoneTasksHeaderButton from PhoneRemoteView and pause Avatar WKWebView while ComposerEditingState.isEditing",
+    )
+
+    chat_renderer = read("Apps/ClientUI/ChatRendererView.swift")
+    check(
+        "let payloadRenderChanged = sent.map { !payload.isSameSessionRenderEquivalent(to: $0) } ?? true" in chat_renderer
+        and "let needsFullPayload = (tailPatch == nil && payloadRenderChanged)" in chat_renderer,
+        "ChatRendererView.swift: scrollRequest updates must check isSameSessionRenderEquivalent before triggering full JSON payload re-encode",
+    )
+
+    chat_js = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    check(
+        "function handleViewportResize()" in chat_js and "syncBubbleRegions(140)" in chat_js,
+        "chat.js: must coalesce bubble-region IPC on viewport/keyboard resize instead of posting every animation frame",
+    )
+
+    archive_sqlite = read("Packages/MoMoAgentKit/Sources/MoMoArchive/SQLite.swift")
+    mac_audio_store = read("Packages/MoMoAgentKit/Sources/MoMoArchive/MacAudioUploadStore.swift")
+    check(
+        "transcription_jobs_incomplete" in archive_sqlite
+        and "mac_audio_uploads_actionable" in archive_sqlite
+        and "WITH candidates(chunk_id) AS MATERIALIZED" in mac_audio_store
+        and "CROSS JOIN chunks c ON c.id = cand.chunk_id" in mac_audio_store
+        and "FROM transcription_jobs j" in mac_audio_store,
+        "SQLite.swift / MacAudioUploadStore.swift: must maintain partial indexes and CROSS JOIN index-driven upload queries without scanning 40k+ completed chunks",
+    )
+
+    rec_summaries = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift")
+    check(
+        "archive.timelineRevisionToken()" in rec_summaries
+        and "idlePollStreak" in rec_summaries,
+        "PhoneRecordingSummaries.swift: must gate validTimelineSummaryRevisions behind timelineRevisionToken() and apply adaptive poll backoff",
     )
 
     # 27. Watch recording continuity & reconciliation receipt-hold anti-storm invariants

@@ -192,7 +192,7 @@ struct ChatRendererView: View {
             .scrollBounceBehavior(.always, axes: .vertical)
             #if os(iOS)
             .safeAreaPadding(.top, renderingFailed ? 0 : headerInset)
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
             #endif
             #if os(macOS)
             .overlay(alignment: .top) {
@@ -364,7 +364,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
             warm.web.configuration.userContentController.removeScriptMessageHandler(forName: "chat")
             warm.web.configuration.userContentController.add(context.coordinator, name: "chat")
             warm.web.chatCoordinator = context.coordinator
-            configureBackground(warm.web)
+            configureBackground(warm.web, coordinator: context.coordinator)
             warm.web.navigationDelegate = context.coordinator
             context.coordinator.adoptWarm(warm)
             return warm.web
@@ -383,7 +383,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         } else {
             web.scrollView.contentInsetAdjustmentBehavior = .never
         }
-        web.scrollView.keyboardDismissMode = .interactive
+        web.scrollView.keyboardDismissMode = .none
         web.scrollView.alwaysBounceVertical = true
         let dismissKeyboard = UIPanGestureRecognizer(target: context.coordinator, action: #selector(ChatWebCoordinator.dismissKeyboardOnDrag(_:)))
         dismissKeyboard.delegate = context.coordinator
@@ -396,7 +396,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         #else
         web.chatCoordinator = context.coordinator
         #endif
-        configureBackground(web)
+        configureBackground(web, coordinator: context.coordinator)
         web.navigationDelegate = context.coordinator
         context.coordinator.webView = web
         if let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web") {
@@ -409,7 +409,9 @@ private struct ChatWebSurface: ChatWebRepresentable {
     }
 
     private func updateWebView(_ web: WKWebView, context: Context) {
-        configureBackground(web)
+        if context.coordinator.lastAppliedDark != dark {
+            configureBackground(web, coordinator: context.coordinator)
+        }
         context.coordinator.failed = failed
         context.coordinator.rendered = rendered
         context.coordinator.recovering = recovering
@@ -425,9 +427,10 @@ private struct ChatWebSurface: ChatWebRepresentable {
         if active { context.coordinator.setActive(true) }
     }
 
-    private func configureBackground(_ web: WKWebView) {
+    private func configureBackground(_ web: WKWebView, coordinator: ChatWebCoordinator? = nil) {
         // WebKit's first document paint precedes the bridge payload. Match the native canvas
         // immediately, including the overscroll area and prefers-color-scheme evaluation.
+        coordinator?.lastAppliedDark = dark
         #if os(iOS)
         web.overrideUserInterfaceStyle = dark ? .dark : .light
         web.tintColor = .systemBlue
@@ -470,9 +473,23 @@ private struct ChatWebSurface: ChatWebRepresentable {
 #if os(iOS)
 extension ChatWebCoordinator: UIGestureRecognizerDelegate {
     @objc func dismissKeyboardOnDrag(_ gesture: UIPanGestureRecognizer) {
-        guard activeBubbleSelectionView == nil else { return }
-        let delta = gesture.translation(in: webView)
-        if delta.y > 12, delta.y > abs(delta.x) { webView?.window?.endEditing(true) }
+        switch gesture.state {
+        case .began:
+            didDismissKeyboardForCurrentDrag = false
+        case .changed:
+            guard !didDismissKeyboardForCurrentDrag, activeBubbleSelectionView == nil else { return }
+            let delta = gesture.translation(in: webView)
+            guard delta.y > 16, delta.y > abs(delta.x) * 1.15 else { return }
+            didDismissKeyboardForCurrentDrag = true
+            // Resign only the active first responder once per downward drag without firing on
+            // .ended or competing with UIScrollView.keyboardDismissMode = .interactive (which
+            // desyncs out-of-process keyboard extensions like WeType on iOS 26/27).
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        case .ended, .cancelled, .failed:
+            didDismissKeyboardForCurrentDrag = false
+        default:
+            break
+        }
     }
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard activeBubbleSelectionView == nil else { return false }
@@ -539,6 +556,10 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     #else
     fileprivate var pendingMacCopyText: String?
     fileprivate var pendingMacCodeText: String?
+    #endif
+    fileprivate var lastAppliedDark: Bool?
+    #if os(iOS)
+    fileprivate var didDismissKeyboardForCurrentDrag = false
     #endif
     private var active = true
     private var needsReload = false
@@ -723,10 +744,11 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         guard payload != sent || pendingScroll != sentScroll else { return }
         let scroll = pendingScroll
         let requestChanged = scroll != sentScroll
-        let tailPatch: ChatRenderSnapshot.Message? = (!requestChanged && didRender && sent != nil)
+        let payloadRenderChanged = sent.map { !payload.isSameSessionRenderEquivalent(to: $0) } ?? true
+        let tailPatch: ChatRenderSnapshot.Message? = (!requestChanged && payloadRenderChanged && didRender && sent != nil)
             ? Self.streamingTailPatch(from: sent!, to: payload)
             : nil
-        let needsFullPayload = (tailPatch == nil && payload != sent)
+        let needsFullPayload = (tailPatch == nil && payloadRenderChanged)
         let document = documentID
         sending = true
         lastFlushTime = .now
