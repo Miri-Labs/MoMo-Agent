@@ -1142,6 +1142,203 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
     }
 
+    func testChatKeyboardDismissAndConnectingFocusHygiene() async throws {
+        final class SyntheticPanGestureRecognizer: UIPanGestureRecognizer {
+            var simulatedState: UIGestureRecognizer.State = .possible
+            var simulatedTranslation: CGPoint = .zero
+            override var state: UIGestureRecognizer.State {
+                get { simulatedState }
+                set { simulatedState = newValue }
+            }
+            override func translation(in view: UIView?) -> CGPoint {
+                simulatedTranslation
+            }
+        }
+
+        func collectSubviews<T: UIView>(ofType type: T.Type, in root: UIView) -> [T] {
+            var result: [T] = []
+            if let match = root as? T { result.append(match) }
+            for sub in root.subviews {
+                result.append(contentsOf: collectSubviews(ofType: type, in: sub))
+            }
+            return result
+        }
+
+        func hasLayerAnimation(named key: String, in root: CALayer) -> Bool {
+            if root.animation(forKey: key) != nil { return true }
+            for sub in root.sublayers ?? [] {
+                if hasLayerAnimation(named: key, in: sub) { return true }
+            }
+            return false
+        }
+
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...24 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "这是第 \(i) 条对话消息，用于验证聊天页键盘收起展开与连接态输入稳定性。",
+                "created_at": now - Double(30 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.endEditing(true)
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready,
+               (runtime.remoteAgent.store?.messages.count ?? 0) == sampleMessages.count {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await Task.sleep(for: .milliseconds(350))
+
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
+        let chatWeb = try XCTUnwrap(
+            collectSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled),
+            "Expected interactive ChatWKWebView"
+        )
+        // 1. WKWebView.scrollView must not use .interactive dismiss alongside custom downward pan dismissal.
+        XCTAssertEqual(chatWeb.scrollView.keyboardDismissMode, .none)
+
+        let pan = try XCTUnwrap(chatWeb.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer }.first)
+        let coordinator = try XCTUnwrap(pan.delegate as? ChatWebCoordinator)
+
+        // 2. Single-shot downward drag dismissal: ignores small jitter, fires once on .changed, never fires on .ended.
+        let syntheticPan = SyntheticPanGestureRecognizer()
+        XCTAssertTrue(composer.becomeFirstResponder())
+        XCTAssertTrue(composer.isFirstResponder)
+
+        syntheticPan.simulatedState = .began
+        syntheticPan.simulatedTranslation = .zero
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, ".began must not dismiss")
+
+        syntheticPan.simulatedState = .changed
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 10)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, "Sub-threshold drag must not dismiss")
+
+        syntheticPan.simulatedTranslation = CGPoint(x: 2, y: 24)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertFalse(composer.isFirstResponder, "Downward drag past threshold must dismiss composer once")
+
+        // If user immediately re-focuses before the drag finishes, subsequent .changed / .ended must NOT kill focus!
+        XCTAssertTrue(composer.becomeFirstResponder())
+        XCTAssertTrue(composer.isFirstResponder)
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 48)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, "Subsequent .changed frame in same drag must not dismiss again")
+
+        syntheticPan.simulatedState = .ended
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 80)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, ".ended must never dismiss a newly focused composer")
+
+        // Next fresh drag resets cleanly and dismisses once again.
+        syntheticPan.simulatedState = .began
+        syntheticPan.simulatedTranslation = .zero
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        syntheticPan.simulatedState = .changed
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 26)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertFalse(composer.isFirstResponder, "New drag gesture must dismiss again")
+        syntheticPan.simulatedState = .ended
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+
+        // 3. PhoneTabBarEdgeTouchOverlay yields while keyboard is visible and resumes when hidden.
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window))
+        let tabBarFrame = tabBar.convert(tabBar.bounds, to: window)
+        let bottomEdgePoint = CGPoint(x: 74, y: window.bounds.maxY - 6)
+        let edgeOverlay = try XCTUnwrap(
+            collectSubviews(ofType: UIView.self, in: window).first {
+                String(describing: type(of: $0)).contains("PhoneTabBarEdgeTouchView")
+            }
+        )
+        XCTAssertTrue(edgeOverlay.hitTest(edgeOverlay.convert(bottomEdgePoint, from: window), with: nil) === edgeOverlay)
+        XCTAssertTrue(composer.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(
+            edgeOverlay.hitTest(edgeOverlay.convert(bottomEdgePoint, from: window), with: nil),
+            "Tab-bar edge overlay must yield while keyboard is visible"
+        )
+        window.endEditing(true)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(
+            edgeOverlay.hitTest(edgeOverlay.convert(bottomEdgePoint, from: window), with: nil) === edgeOverlay,
+            "Tab-bar edge overlay must resume after keyboard hides (tabBarFrame=\(tabBarFrame))"
+        )
+
+        // 4. Connecting state (.checking) mounts Render-Server CABasicAnimation layers and keeps focus/resign fast.
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+        server.setHoldNextCapabilities(true)
+        runtime.remoteAgent.connectionManager.reset()
+        runtime.remoteAgent.connectionManager.activeRouteKind = .tailnet
+        let fgTask = Task { await runtime.foreground() }
+        for _ in 0..<80 {
+            if runtime.remoteAgent.connectionManager.state == .checking { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+        try await Task.sleep(for: .milliseconds(350))
+        defer {
+            window.endEditing(true)
+            server.releaseHeldCapabilities()
+            _ = fgTask
+        }
+
+        XCTAssertTrue(hasLayerAnimation(named: "orbitSpin", in: host.view.layer), "Expected Render-Server orbitSpin CAAnimation")
+        XCTAssertTrue(hasLayerAnimation(named: "shimmerSweep", in: host.view.layer), "Expected Render-Server shimmerSweep CAAnimation")
+        XCTAssertTrue(hasLayerAnimation(named: "wavePulse", in: host.view.layer), "Expected Render-Server wavePulse CAAnimation")
+
+        let probe = MainThreadFrameProbe()
+        var warmResignTurns: [Double] = []
+        for cycle in 1...4 {
+            XCTAssertTrue(composer.becomeFirstResponder())
+            XCTAssertTrue(composer.isFirstResponder)
+            try await Task.sleep(for: .milliseconds(350))
+
+            probe.start()
+            window.endEditing(true)
+            XCTAssertFalse(composer.isFirstResponder)
+            try await Task.sleep(for: .milliseconds(350))
+            let resignStats = probe.stopAndReset()
+            if cycle >= 2 {
+                warmResignTurns.append(resignStats.maxTurnMs)
+            }
+        }
+        let maxWarmResignTurn = warmResignTurns.max() ?? 0
+        XCTAssertLessThan(
+            maxWarmResignTurn,
+            45.0,
+            "Connecting-state keyboard resign should stay responsive without SwiftUI repeatForever churn (turns=\(warmResignTurns))"
+        )
+
+        window.endEditing(true)
+        server.releaseHeldCapabilities()
+        await fgTask.value
+    }
+
     private func switchTabs(
         _ sequence: [Int],
         tbc: UITabBarController,

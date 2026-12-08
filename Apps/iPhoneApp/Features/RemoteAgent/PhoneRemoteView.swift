@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MoMoAgentClient
 import MoMoArchive
 
@@ -246,9 +247,10 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewportState.frame = $0 }
+        .background {
+            PhoneConversationViewportObserver(store: store, viewportState: viewportState)
+        }
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
-        .scrollDismissesKeyboard(.interactively)
         .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
@@ -410,41 +412,103 @@ private struct ConnectingWaveDots: View {
     let active: Bool
 
     var body: some View {
-        HStack(spacing: 2.5) {
-            ForEach(0..<3, id: \.self) { index in
-                ConnectingWaveDot(active: active, delay: Double(index) * 0.21)
-            }
-        }
-        .offset(y: 1)
+        ConnectingWaveDotsLayerView(active: active)
+            .frame(width: 14, height: 5)
+            .offset(y: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
-private struct ConnectingWaveDot: View {
+private struct ConnectingWaveDotsLayerView: UIViewRepresentable {
     let active: Bool
-    let delay: Double
-    @State private var lit = false
 
-    var body: some View {
-        Circle()
-            .fill(MoMoPalette.muted)
-            .frame(width: 3, height: 3)
-            .scaleEffect(lit ? 1.08 : 0.85)
-            .opacity(lit ? 0.92 : 0.25)
-            .onAppear { sync(active) }
-            .onChange(of: active) { _, on in sync(on) }
-            .onDisappear { lit = false }
+    func makeUIView(context: Context) -> WaveDotsUIView {
+        WaveDotsUIView()
     }
 
-    private func sync(_ on: Bool) {
-        if on {
-            guard !lit else { return }
-            withAnimation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true).delay(delay)) {
-                lit = true
+    func updateUIView(_ view: WaveDotsUIView, context: Context) {
+        view.setAnimating(active)
+    }
+
+    @MainActor
+    final class WaveDotsUIView: UIView {
+        private let dots: [CALayer] = (0..<3).map { _ in
+            let dot = CALayer()
+            dot.bounds = CGRect(x: 0, y: 0, width: 3, height: 3)
+            dot.cornerRadius = 1.5
+            dot.opacity = 0.25
+            return dot
+        }
+        private var animating = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            for dot in dots { layer.addSublayer(dot) }
+            applyColor()
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: WaveDotsUIView, _) in
+                self.applyColor()
             }
-        } else {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { lit = false }
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        private func applyColor() {
+            let color = (UIColor(named: "PhoneMuted") ?? .secondaryLabel).resolvedColor(with: traitCollection).cgColor
+            for dot in dots { dot.backgroundColor = color }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let midY = bounds.midY
+            for (index, dot) in dots.enumerated() {
+                dot.position = CGPoint(x: 1.5 + CGFloat(index) * 5.5, y: midY)
+            }
+            CATransaction.commit()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyColor()
+            syncAnimation()
+        }
+
+        func setAnimating(_ next: Bool) {
+            guard animating != next else { return }
+            animating = next
+            syncAnimation()
+        }
+
+        private func syncAnimation() {
+            if animating && window != nil {
+                for (index, dot) in dots.enumerated() {
+                    guard dot.animation(forKey: "wavePulse") == nil else { continue }
+                    let opacity = CABasicAnimation(keyPath: "opacity")
+                    opacity.fromValue = 0.25
+                    opacity.toValue = 0.92
+                    let scale = CABasicAnimation(keyPath: "transform.scale")
+                    scale.fromValue = 0.85
+                    scale.toValue = 1.08
+                    let group = CAAnimationGroup()
+                    group.animations = [opacity, scale]
+                    group.duration = 0.72
+                    group.autoreverses = true
+                    group.repeatCount = .infinity
+                    group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    group.timeOffset = Double(index) * 0.21
+                    group.isRemovedOnCompletion = false
+                    dot.add(group, forKey: "wavePulse")
+                }
+            } else {
+                for dot in dots {
+                    dot.removeAnimation(forKey: "wavePulse")
+                    dot.opacity = 0.25
+                }
+            }
         }
     }
 }
@@ -540,13 +604,29 @@ private struct PhoneHomeSuggestionsHost: View {
     }
 }
 
+/// Measures `RemoteConversationView`'s global frame ONLY while pending task controls exist,
+/// avoiding redundant geometry callbacks on every keyboard expand/collapse during normal chat.
+private struct PhoneConversationViewportObserver: View {
+    let store: RemoteTaskStore
+    let viewportState: ConversationViewportState
+
+    var body: some View {
+        if PhoneTaskControlsHost.hasPendingControls(in: store) {
+            Color.clear
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    viewportState.frame = $0
+                }
+        }
+    }
+}
+
 private struct PhoneTaskControlsHost: View {
     let store: RemoteTaskStore
     let viewportState: ConversationViewportState
     let onControlVisibility: (AgentRun, AgentControl, Bool) -> Void
     let openDesktop: () -> Void
 
-    private var hasPendingControls: Bool {
+    static func hasPendingControls(in store: RemoteTaskStore) -> Bool {
         store.sharedRuns.contains {
             !$0.isTerminal && ($0.pendingControls?.isEmpty == false ||
                 ["computer", "computer_human"].contains($0.waitReason ?? ""))
@@ -556,7 +636,7 @@ private struct PhoneTaskControlsHost: View {
     }
 
     var body: some View {
-        if hasPendingControls {
+        if Self.hasPendingControls(in: store) {
             RemoteTaskControlsView(
                 store: store,
                 viewport: viewportState.frame,

@@ -622,24 +622,24 @@ def main() -> int:
         "Vendor/SuperAgent/cordis.patch.yml: dsh-superagent-router-preset must isolate toolResultPruner: true, omit tool-result-pruner, and avoid hardcoding retainTokens",
     )
 
-    # 26. Connecting-state tab-switch responsiveness & anti-storm invariants
+    # 26. Connecting-state tab-switch & keyboard responsiveness + anti-storm invariants
     brand_swift = read("Apps/ClientUI/PersonalAgentBrand.swift")
     orbit_idx = brand_swift.find("private struct ConnectingOrbitRing:")
     orbit_block = brand_swift[orbit_idx:] if orbit_idx != -1 else ""
     check(
         orbit_idx != -1
         and "if visible {" in orbit_block
-        and ".drawingGroup()" in orbit_block
-        and orbit_block.find(".drawingGroup()") < orbit_block.find(".rotationEffect("),
-        "PersonalAgentBrand.swift: ConnectingOrbitRing must mount only if visible and wrap conic stroke in .drawingGroup() before .rotationEffect(",
+        and "ConnectingOrbitLayerView(" in orbit_block
+        and 'CABasicAnimation(keyPath: "transform.rotation.z")' in orbit_block,
+        "PersonalAgentBrand.swift: ConnectingOrbitRing must mount only if visible and drive iOS orbit rotation on Render Server via CABasicAnimation",
     )
     shimmer_idx = brand_swift.find("private struct WordmarkShimmerSweep:")
     shimmer_block = brand_swift[shimmer_idx:orbit_idx] if (shimmer_idx != -1 and orbit_idx > shimmer_idx) else ""
     check(
         shimmer_idx != -1
-        and ".drawingGroup()" in shimmer_block
-        and shimmer_block.find(".drawingGroup()") < shimmer_block.find(".scaleEffect("),
-        "PersonalAgentBrand.swift: WordmarkShimmerSweep must cache its linear gradient via .drawingGroup() before .scaleEffect(",
+        and "WordmarkShimmerLayerView(" in shimmer_block
+        and 'CABasicAnimation(keyPath: "transform.translation.x")' in shimmer_block,
+        "PersonalAgentBrand.swift: WordmarkShimmerSweep must drive iOS shimmer sweep on Render Server via CABasicAnimation",
     )
 
     context_sync_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
@@ -658,8 +658,34 @@ def main() -> int:
         and "agent.context?.cachedFallbackBriefing" in remote_view_swift
         and "DreamBriefingDocument.resolve(" not in remote_view_swift
         and "ConnectingHeaderSublabel" in remote_view_swift
-        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):],
-        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, use cachedFallbackBriefing, and mount ConnectingHeaderSublabel only when visible",
+        and "ConnectingWaveDotsLayerView(" in remote_view_swift
+        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):]
+        and ".scrollDismissesKeyboard(.interactively)" not in remote_view_swift
+        and "PhoneConversationViewportObserver(" in remote_view_swift,
+        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, drive wave dots via CALayer, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
+    )
+
+    # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
+    chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
+    dismiss_idx = chat_renderer_swift.find("func dismissKeyboardOnDrag(")
+    dismiss_block = chat_renderer_swift[dismiss_idx:dismiss_idx + 900] if dismiss_idx != -1 else ""
+    check(
+        "web.scrollView.keyboardDismissMode = .none" in chat_renderer_swift
+        and "web.scrollView.keyboardDismissMode = .interactive" not in chat_renderer_swift
+        and "didDismissKeyboardForCurrentDrag" in dismiss_block
+        and "case .changed:" in dismiss_block
+        and "resignFirstResponder" in dismiss_block
+        and "lastAppliedDark" in chat_renderer_swift,
+        "ChatRendererView.swift: must keep WKWebView.scrollView.keyboardDismissMode = .none, use single-shot .changed-only resignFirstResponder in dismissKeyboardOnDrag, and diff-guard configureBackground via lastAppliedDark",
+    )
+    composer_surface_swift = read("Apps/ClientUI/ComposerSurface.swift")
+    client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
+    check(
+        "func handleFocusChange(" in composer_surface_swift
+        and "nativeController.handleFocusChange(isFocused, onCompose: onCompose)" in client_controls_swift
+        and "@State private var nativeFocused" not in client_controls_swift
+        and "@State private var focusComposeTask" not in client_controls_swift,
+        "ComposerSurface & ClientControls: must own focus/scroll timer in NativeComposerController without mutating SwiftUI @State during textViewDidBeginEditing/EndEditing",
     )
 
     root_view_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
@@ -670,8 +696,9 @@ def main() -> int:
         and overlay_idx != -1
         and ".glassEffect(" not in overlay_block
         and "agent.context?.cachedFallbackBriefing" in root_view_swift
-        and root_view_swift.count("allowsAutoRefresh:") >= 2,
-        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, and pass allowsAutoRefresh to Today/Memory",
+        and root_view_swift.count("allowsAutoRefresh:") >= 2
+        and "!isKeyboardVisible" in root_view_swift,
+        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
     )
 
     today_view_swift = read("Apps/ClientUI/TodayMagazineView.swift")
@@ -684,8 +711,9 @@ def main() -> int:
     memory_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/RemoteMemoryView.swift")
     check(
         "var allowsAutoRefresh: () -> Bool = { true }" in memory_view_swift
-        and ".task {\n            guard allowsAutoRefresh() else { return }" in memory_view_swift,
-        "RemoteMemoryView.swift: .task auto-refresh must be gated by allowsAutoRefresh()",
+        and ".task {\n            guard allowsAutoRefresh() else { return }" in memory_view_swift
+        and ".scrollDismissesKeyboard(.interactively)" not in memory_view_swift,
+        "RemoteMemoryView.swift: .task auto-refresh must be gated by allowsAutoRefresh() and avoid .scrollDismissesKeyboard(.interactively)",
     )
 
     runtime_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift")

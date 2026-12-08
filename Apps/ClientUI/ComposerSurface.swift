@@ -185,6 +185,8 @@ import UIKit
 final class NativeComposerController {
     weak var textView: ComposerUITextView?
     private var pendingFocus: (active: Bool, moveCaretToEnd: Bool) = (false, false)
+    private(set) var isFocused = false
+    private var focusComposeTask: Task<Void, Never>?
 
     func attach(_ view: ComposerUITextView) {
         textView = view
@@ -216,8 +218,27 @@ final class NativeComposerController {
 
     func blur() {
         pendingFocus = (false, false)
+        cancelPendingComposeScroll()
         guard let textView, textView.isFirstResponder else { return }
         textView.resignFirstResponder()
+    }
+
+    func handleFocusChange(_ focused: Bool, onCompose: @escaping () -> Void) {
+        isFocused = focused
+        cancelPendingComposeScroll()
+        guard focused else { return }
+        // Wait until the iOS keyboard presentation settles before asking WKWebView to scroll,
+        // without mutating SwiftUI @State inside textViewDidBeginEditing / textViewDidEndEditing.
+        focusComposeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self, self.isFocused, self.textView?.isFirstResponder == true else { return }
+            onCompose()
+        }
+    }
+
+    func cancelPendingComposeScroll() {
+        focusComposeTask?.cancel()
+        focusComposeTask = nil
     }
 
     /// Commits any in-flight IME marked text (e.g. Chinese Pinyin) right before sending so the
