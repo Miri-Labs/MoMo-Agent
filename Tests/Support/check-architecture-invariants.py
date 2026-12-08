@@ -363,9 +363,10 @@ def main() -> int:
     client_controls = read("Apps/ClientUI/ClientControls.swift")
     composer_surface = read("Apps/ClientUI/ComposerSurface.swift")
     check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
+          and "@State private var nativeFocused" not in client_controls
           and "NativeComposerTextView(" in client_controls
           and "store?.hasDraftContent" in client_controls,
-          "ClientControls.swift: must use NativeComposerTextView on iOS, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
+          "ClientControls.swift: must use NativeComposerTextView on iOS, avoid @State nativeFocused rebuilds inside becomeFirstResponder, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
     check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
           and "markedTextRange == nil" in composer_surface
@@ -375,8 +376,12 @@ def main() -> int:
           and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
-          and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface,
-          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange/draftScopeID guards, vertical tap clamping, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
+          and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface
+          and "isScrollEnabled = true" in composer_surface
+          and "isScrollEnabled = shouldScroll" not in composer_surface
+          and "supportsAdaptiveImageGlyph = false" in composer_surface
+          and "private func scheduleFocus(" in composer_surface,
+          "ComposerSurface.swift: iOS composer must keep isScrollEnabled=true without TextKit 2 mode flips, disable adaptive image glyphs, defer programmatic focus off SwiftUI transactions, guard Chinese IME markedTextRange/draftScopeID, clamp vertical taps, and bound horizontal sizeThatFits/intrinsicContentSize")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
