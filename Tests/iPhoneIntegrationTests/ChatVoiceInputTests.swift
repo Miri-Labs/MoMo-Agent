@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import CoreMotion
 import Security
 import Network
 import XCTest
@@ -1868,6 +1869,199 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(stats.drops100, 0, "Today vertical scroll while loading dropped >100ms frames: maxFrameMs=\(stats.maxFrameMs) drops100=\(stats.drops100)")
         XCTAssertLessThan(stats.maxTurnMs, 45.0, "Today vertical scroll while loading had main-thread turn stall \(stats.maxTurnMs)ms (maxFrameMs=\(stats.maxFrameMs), drops33=\(stats.drops33))")
         XCTAssertLessThan(stats.drops33, 3, "Today vertical scroll while loading had \(stats.drops33) >33ms frame drops (maxFrameMs=\(stats.maxFrameMs))")
+    }
+
+    func testChatKeyboardDockedContainerEliminatesSafeAreaInsetAndRecoversZombieSessions() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...16 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "消息 \(i) 用于验证原生 UIKit keyboardLayoutGuide 聊天键盘架构。",
+                "created_at": now - Double(20 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.endEditing(true)
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host))
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window))
+        let chatWeb = try XCTUnwrap(
+            Self.findAllSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled)
+        )
+        XCTAssertFalse(chatWeb.canBecomeFirstResponder, "Read-only ChatWKWebView must never steal first responder from ComposerUITextView")
+
+        // 1. Verify responder chain routes directly through native UIKit ChatKeyboardDockedViewController
+        //    with ZERO dead NavigationStackHostingController / UIKitNavigationController wrappers.
+        let chainNames = sequence(first: composer as UIResponder) { $0.next }
+            .prefix(20)
+            .map { String(describing: type(of: $0)) }
+        XCTAssertTrue(
+            chainNames.contains { $0.contains("ChatKeyboardDockedViewController") },
+            "Expected ChatKeyboardDockedViewController in composer responder chain: \(chainNames)"
+        )
+        XCTAssertFalse(
+            chainNames.contains { $0.contains("NavigationStackHostingController") || $0.contains("UIKitNavigationController") },
+            "Chat tab must not wrap PhoneRemoteView in an empty NavigationStack: \(chainNames)"
+        )
+
+        // 2. Baseline geometry: composer sits cleanly above floating TabBar (no gap, no overlap).
+        let tabBarFrame = tabBar.convert(tabBar.bounds, to: window)
+        let baselineFrame = composer.convert(composer.bounds, to: window)
+        XCTAssertLessThanOrEqual(baselineFrame.maxY, tabBarFrame.minY, "Composer must rest above UITabBar at baseline")
+        XCTAssertGreaterThan(baselineFrame.maxY, tabBarFrame.minY - 40, "Baseline composer should sit snugly above UITabBar (composer=\(baselineFrame), tabBar=\(tabBarFrame))")
+
+        // 3. Focus lifts composer via UIKit view.keyboardLayoutGuide; tab switch resigns cleanly;
+        //    returning to Chat lands back at exact baseline (never stranded with a blank white gap).
+        XCTAssertTrue(composer.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(500))
+        let focusedFrame = composer.convert(composer.bounds, to: window)
+        XCTAssertTrue(composer.isFirstResponder)
+        XCTAssertLessThan(focusedFrame.maxY, baselineFrame.maxY - 120, "Keyboard layout guide must lift composer above keyboard (focused=\(focusedFrame), baseline=\(baselineFrame))")
+
+        // Edge touch overlay must yield while composer is first responder.
+        let edgeOverlay = try XCTUnwrap(
+            Self.findAllSubviews(ofType: UIView.self, in: window).first {
+                String(describing: type(of: $0)).contains("PhoneTabBarEdgeTouchView")
+            }
+        )
+        let bottomEdge = CGPoint(x: 74, y: window.bounds.maxY - 6)
+        XCTAssertNil(edgeOverlay.hitTest(edgeOverlay.convert(bottomEdge, from: window), with: nil))
+
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 { tbc.selectedTab = tbc.tabs[1] }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(composer.isFirstResponder, "Leaving Chat tab must cleanly resign composer before detachment")
+
+        if #available(iOS 18.0, *), tbc.tabs.count > 0 { tbc.selectedTab = tbc.tabs[0] }
+        try await Task.sleep(for: .milliseconds(250))
+        let returnedFrame = composer.convert(composer.bounds, to: window)
+        XCTAssertEqual(returnedFrame.maxY, baselineFrame.maxY, accuracy: 2.0, "Returning to Chat must restore exact baseline without stale blank gap")
+
+        // Re-focus and verify IME commit works cleanly after tab round-trip.
+        XCTAssertTrue(composer.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(200))
+        composer.setMarkedText("jiagou", selectedRange: NSRange(location: 6, length: 0))
+        composer.insertText("架构重构验证")
+        XCTAssertEqual(composer.text, "架构重构验证")
+        XCTAssertEqual(runtime.remoteAgent.store?.draft, "架构重构验证")
+
+        // Background notification cleanly resigns active first responder before another app claims 3rd-party IME.
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(composer.isFirstResponder, "didEnterBackground must resign active composer cleanly")
+
+        // 4. Deterministic unit verification of NativeComposerController self-healing paths:
+        let isolatedTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        let testVC = UIViewController()
+        testVC.view.addSubview(isolatedTV)
+        window.rootViewController = testVC
+        window.makeKeyAndVisible()
+
+        let ctrl = NativeComposerController()
+        ctrl.hardwareKeyboardProvider = { false }
+        ctrl.activeAppStateProvider = { true }
+        ctrl.tapRecoveryMinFocusAge = .zero
+        ctrl.recoveryCooldown = .milliseconds(80)
+        ctrl.resetReFocusDelay = .milliseconds(30)
+        ctrl.autoRecoveryWatchdogDelay = .seconds(10)
+        ctrl.attach(isolatedTV)
+
+        XCTAssertTrue(isolatedTV.becomeFirstResponder())
+        ctrl.handleFocusChange(true, onCompose: {})
+        // Simulate 3rd-party IME collapsed to 73pt globe-only dock bar; tapping composer triggers bounded reset.
+        ctrl.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 73, width: window.bounds.width, height: 73),
+            isDidHide: false
+        )
+        XCTAssertFalse(ctrl.hasHealthySoftwareKeyboard)
+        ctrl.handleComposerTap(isolatedTV)
+        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Tap while collapsed to 73pt dock bar must trigger session reset")
+        XCTAssertFalse(isolatedTV.isFirstResponder, "Session reset resigns stale responder first")
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(isolatedTV.isFirstResponder, "Session reset re-focuses composer cleanly")
+
+        // Cooldown prevents thrashing on rapid repeated taps.
+        ctrl.handleComposerTap(isolatedTV)
+        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Cooldown must prevent rapid reset thrashing")
+
+        // Hardware keyboard suppresses software-height recovery.
+        try await Task.sleep(for: .milliseconds(100))
+        ctrl.hardwareKeyboardProvider = { true }
+        ctrl.handleComposerTap(isolatedTV)
+        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Hardware keyboard must never trigger software-keyboard reset")
+
+        // Stale didHide from a prior resign before the keyboard presents in the current focus
+        // must NEVER prematurely resign a newly focused composer.
+        ctrl.hardwareKeyboardProvider = { false }
+        ctrl.handleFocusChange(true, onCompose: {})
+        ctrl.handleKeyboardNotification(
+            name: "didHide",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY, width: window.bounds.width, height: 0),
+            isDidHide: true
+        )
+        XCTAssertEqual(ctrl.zombieResignCount, 0, "Stale didHide before presentation must not kill fresh focus")
+        XCTAssertTrue(isolatedTV.isFirstResponder)
+
+        // Silent keyboard vanish AFTER presentation (didHide while still first responder) resigns zombie responder.
+        ctrl.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 329, width: window.bounds.width, height: 329),
+            isDidHide: false
+        )
+        try await Task.sleep(for: .milliseconds(320))
+        ctrl.handleKeyboardNotification(
+            name: "didHide",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY, width: window.bounds.width, height: 0),
+            isDidHide: true
+        )
+        XCTAssertEqual(ctrl.zombieResignCount, 1, "Silent keyboardDidHide after presentation must resign zombie first responder")
+        XCTAssertFalse(isolatedTV.isFirstResponder)
+    }
+
+    func testPhoneSourcesReaderOffMainMotionCallbackNeverTrapsSwift6Isolation() async throws {
+        final class BackgroundMotionManagerFake: CMMotionActivityManager, @unchecked Sendable {
+            override func queryActivityStarting(
+                from start: Date,
+                to end: Date,
+                to queue: OperationQueue,
+                withHandler handler: @escaping CMMotionActivityQueryHandler
+            ) {
+                queue.addOperation {
+                    XCTAssertFalse(Thread.isMainThread, "Motion query callback must execute on background utility OperationQueue")
+                    handler([], nil)
+                }
+            }
+        }
+        let bgQueue = OperationQueue()
+        bgQueue.name = "test.phone-sources.motion"
+        bgQueue.maxConcurrentOperationCount = 1
+        bgQueue.qualityOfService = .utility
+
+        let fake = BackgroundMotionManagerFake()
+        let now = Date()
+        let records = try await PhoneSourcesReader.queryMergedMotionRecords(
+            using: fake,
+            queue: bgQueue,
+            from: now.addingTimeInterval(-3600),
+            to: now
+        )
+        XCTAssertEqual(records.count, 0)
     }
 
     private func switchTabs(

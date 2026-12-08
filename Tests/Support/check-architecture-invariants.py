@@ -690,7 +690,7 @@ def main() -> int:
     # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
     chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
     dismiss_idx = chat_renderer_swift.find("func dismissKeyboardOnDrag(")
-    dismiss_block = chat_renderer_swift[dismiss_idx:dismiss_idx + 900] if dismiss_idx != -1 else ""
+    dismiss_block = chat_renderer_swift[dismiss_idx:dismiss_idx + 1200] if dismiss_idx != -1 else ""
     check(
         "web.scrollView.keyboardDismissMode = .none" in chat_renderer_swift
         and "web.scrollView.keyboardDismissMode = .interactive" not in chat_renderer_swift
@@ -932,6 +932,54 @@ def main() -> int:
         and "func checkHomeDERPHealthOnce(" in embedded_tailnet
         and '"brownout-break-derp"' in embedded_tailnet,
         "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
+    )
+
+    # 30. Native UIKit ChatKeyboardDockedContainer, 3rd-party IME recovery, off-main Swift 6 callbacks, and WC cancel hygiene
+    desktop_kb_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneDesktopKeyboard.swift")
+    wc_transport_swift = read("Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift")
+    check(
+        "final class ChatKeyboardDockedViewController<" in composer_surface_swift
+        and "view.safeAreaLayoutGuide.bottomAnchor" in composer_surface_swift
+        and "keyboardWillChangeFrameNotification" in composer_surface_swift
+        and "contentHost.safeAreaRegions = [.container]" in composer_surface_swift
+        and "composerHost.safeAreaRegions = []" in composer_surface_swift
+        and "override func viewWillDisappear(" in composer_surface_swift
+        and "didEnterBackgroundNotification" in composer_surface_swift
+        and "func handleComposerTap(" in composer_surface_swift
+        and "sawKeyboardPresentInCurrentFocus" in composer_surface_swift
+        and "zombieResign" in composer_surface_swift,
+        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
+    )
+    check(
+        "ChatKeyboardDockedContainer(composerController: composerController)" in phone_remote_view
+        and ".safeAreaInset(edge: .bottom)" not in phone_remote_view,
+        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
+    )
+    check(
+        "override var canBecomeFirstResponder: Bool { false }" in chat_renderer_swift
+        and "var onDismissKeyboard: (() -> Void)? = nil" in chat_renderer_swift,
+        "ChatRendererView.swift: read-only ChatWKWebView must refuse firstResponder and route drag dismissal through targeted onDismissKeyboard",
+    )
+    check(
+        "hasActiveTextInputFirstResponder" in root_view_swift
+        and "Tab(String(localized: \"聊天\"), systemImage: \"bubble.left.and.bubble.right\", value: .chat) {\n                // Mount PhoneRemoteView directly" in root_view_swift,
+        "PhoneRootView.swift: must mount PhoneRemoteView directly without empty NavigationStack wrapper and yield PhoneTabBarEdgeTouchOverlay whenever any text input is firstResponder",
+    )
+    check(
+        "func setKeyboardActive(" in desktop_kb_swift
+        and "didEnterBackgroundNotification" in desktop_kb_swift,
+        "PhoneDesktopKeyboard.swift: must defer becomeFirstResponder off SwiftUI updates and resign on background",
+    )
+    check(
+        "nonisolated static func queryMergedMotionRecords(" in phone_sources_reader
+        and "private nonisolated static func queryCalendarRecords(" in phone_sources_reader
+        and "private nonisolated static func queryRemindersRecords(" in phone_sources_reader
+        and "private nonisolated static func writeVisits(" in phone_sources_reader,
+        "PhoneSourcesReader.swift: off-main Objective-C callback wrappers (CoreMotion, EventKit, visits disk I/O) must be nonisolated static so Swift 6 never traps on @MainActor executor checks",
+    )
+    check(
+        "Self.cancelQueue.async" in wc_transport_swift,
+        "WatchConnectivityTransport.swift: confirmControlDelivery must cancel outstandingUserInfoTransfers off MainActor to avoid 0x8BADF00D watchdog stalls",
     )
 
     if FAILURES:
