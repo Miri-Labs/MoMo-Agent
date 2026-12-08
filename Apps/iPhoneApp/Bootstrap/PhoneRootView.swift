@@ -88,21 +88,22 @@ struct PhoneRootView: View {
     private var mainTabs: some View {
         TabView(selection: $selectedTab) {
             Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
-                NavigationStack {
-                    PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
-                        library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
-                        openLibrary: { selectedTab = .transcripts },
-                        openToday: { selectedTab = .today },
-                        openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                        dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
-                            guard let agent else { throw ChatVoiceFailure.unavailable }
-                            return try await agent.dictateAudio(samples: samples)
-                        } : nil,
-                        stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
-                        chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
-                        composerFocusToken: composerFocusToken)
-                        .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
-                }
+                // Mount PhoneRemoteView directly without an empty NavigationStack wrapper so the
+                // chat composer responder chain stays flat and native UIKit keyboardLayoutGuide
+                // coordinates directly with UITabBarController.
+                PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
+                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
+                    openLibrary: { selectedTab = .transcripts },
+                    openToday: { selectedTab = .today },
+                    openMemory: { id in notebookTarget = id; selectedTab = .memory },
+                    dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
+                        guard let agent else { throw ChatVoiceFailure.unavailable }
+                        return try await agent.dictateAudio(samples: samples)
+                    } : nil,
+                    stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
+                    chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
+                    composerFocusToken: composerFocusToken)
+                    .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
             }
             Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
                 NavigationStack {
@@ -428,11 +429,12 @@ private final class PhoneTabBarEdgeTouchView: UIView {
         }
         let localFrame = window.convert(endFrame, from: nil)
         let overlap = window.bounds.maxY - localFrame.minY
-        isKeyboardVisible = overlap > 40 && localFrame.height > 40
+        isKeyboardVisible = overlap > 10 && localFrame.height > 10
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isTouchForwardingEnabled, !isKeyboardVisible, !isHidden, alpha > 0.01, !tabs.isEmpty, let window,
+              !Self.hasActiveTextInputFirstResponder(in: window),
               let tabBar = resolveTabBar(in: window),
               !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window,
               !hasPresentedModal(in: window, tabBar: tabBar) else {
@@ -540,6 +542,16 @@ private final class PhoneTabBarEdgeTouchView: UIView {
                 return hasModal(in: vc)
             }
             responder = next
+        }
+        return false
+    }
+
+    private static func hasActiveTextInputFirstResponder(in root: UIView) -> Bool {
+        if (root is UITextView || root is UITextField), root.isFirstResponder {
+            return true
+        }
+        for sub in root.subviews where hasActiveTextInputFirstResponder(in: sub) {
+            return true
         }
         return false
     }

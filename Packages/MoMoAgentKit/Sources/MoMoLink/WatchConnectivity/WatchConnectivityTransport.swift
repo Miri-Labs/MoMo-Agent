@@ -273,15 +273,23 @@ private struct FileQueueDiagnostic: Encodable {
         logger.notice("Retired stalled SDK attempt; chunk=\(candidate.chunkID.uuidString, privacy: .public); original remains pending")
     }
 
+    private nonisolated static let cancelQueue = DispatchQueue(label: "com.momoagent.link.wc-cancel", qos: .utility)
+
     /// Call only after the durable store validates the peer's application acknowledgement.
     public func confirmControlDelivery(_ message: ControlMessage) throws {
         try controlSubmissions.confirmDelivery(message)
         try interactiveControls.confirmDelivery(message)
         guard session.activationState == .activated else { return }
         let expected = try WireJSON.encode(message)
-        for transfer in session.outstandingUserInfoTransfers {
-            if transfer.userInfo["protocol_version"] as? Int == 1,
-               transfer.userInfo["control"] as? Data == expected { transfer.cancel() }
+        // `WCSession.outstandingUserInfoTransfers` synchronously blocks on WatchConnectivity's
+        // internal NSOperationQueue (`waitUntilFinished`), which can hit FrontBoard's 10s
+        // `scene-update` watchdog (0x8BADF00D) if called on @MainActor during background resume.
+        nonisolated(unsafe) let activeSession = session
+        Self.cancelQueue.async {
+            for transfer in activeSession.outstandingUserInfoTransfers {
+                if transfer.userInfo["protocol_version"] as? Int == 1,
+                   transfer.userInfo["control"] as? Data == expected { transfer.cancel() }
+            }
         }
     }
 

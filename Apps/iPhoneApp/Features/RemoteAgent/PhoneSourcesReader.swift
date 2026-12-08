@@ -104,7 +104,8 @@ import MoMoAgentClient
             let status = CMMotionActivityManager.authorizationStatus()
             if status == .denied || status == .restricted { throw ReadError.denied }
             let now = Date()
-            _ = try await queryMotionSamples(from: now.addingTimeInterval(-86400), to: now)
+            nonisolated(unsafe) let manager = motion
+            _ = try await Self.queryMotionSamples(using: manager, queue: motionQueue, from: now.addingTimeInterval(-86400), to: now)
             guard CMMotionActivityManager.authorizationStatus() == .authorized else { throw ReadError.denied }
         }
     }
@@ -165,18 +166,14 @@ import MoMoAgentClient
                 return latest >= minTime && latest <= maxTime
             }
         case .calendar:
-            values = await queryCalendarRecords(from: from, to: to)
+            nonisolated(unsafe) let store = events
+            values = await Self.queryCalendarRecords(using: store, queue: eventKitQueue, from: from, to: to)
             try Task.checkCancellation()
             guard authorization(kind) == "enabled" else { throw ReadError.denied }
         case .reminders:
             // Include overdue and undated incomplete items; do not imply a seven-day due-date filter.
-            let predicate = events.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
-            let result: [PhoneSourceSnapshot.Record]? = await withCheckedContinuation { continuation in
-                events.fetchReminders(matching: predicate) { reminders in
-                    // Copy EventKit objects on their callback queue; only Sendable values cross actors.
-                    continuation.resume(returning: reminders?.map(Self.reminderRecord))
-                }
-            }
+            nonisolated(unsafe) let store = events
+            let result = await Self.queryRemindersRecords(using: store)
             try Task.checkCancellation()
             guard authorization(kind) == "enabled" else { throw ReadError.denied }
             guard let result else { throw ReadError.unavailable }
@@ -186,7 +183,8 @@ import MoMoAgentClient
             guard CMMotionActivityManager.authorizationStatus() == .authorized else { throw ReadError.denied }
             let windowEnd = to
             let windowStart = max(from, windowEnd.addingTimeInterval(-86400))
-            values = try await queryMergedMotionRecords(from: windowStart, to: windowEnd)
+            nonisolated(unsafe) let manager = motion
+            values = try await Self.queryMergedMotionRecords(using: manager, queue: motionQueue, from: windowStart, to: windowEnd)
             try Task.checkCancellation()
             guard authorization(.motion) == "enabled" else { throw ReadError.denied }
         }
@@ -197,15 +195,22 @@ import MoMoAgentClient
         return values.sorted { ($0.start ?? 0, $0.id) < ($1.start ?? 0, $1.id) }
     }
 
-    private func queryCalendarRecords(from start: Date, to end: Date) async -> [PhoneSourceSnapshot.Record] {
+    /// All Objective-C callback wrappers below MUST remain `nonisolated static` so Swift 6 never
+    /// emits `@MainActor` `_swift_task_checkIsolatedSwift` assertions inside callbacks executed on
+    /// `eventKitQueue` or `motionQueue` (which would otherwise trap with `SIGTRAP` on real devices).
+    private nonisolated static func queryCalendarRecords(
+        using store: EKEventStore,
+        queue: DispatchQueue,
+        from start: Date,
+        to end: Date
+    ) async -> [PhoneSourceSnapshot.Record] {
         // EKEventStore.events(matching:) performs synchronous XPC to calaccessd; run strictly off MainActor
         // so background calendar refreshes never stall scrolling on Today or Transcripts.
-        nonisolated(unsafe) let store = events
-        let queue = eventKitQueue
+        nonisolated(unsafe) let unsafeStore = store
         return await withCheckedContinuation { continuation in
             queue.async {
-                let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-                let records: [PhoneSourceSnapshot.Record] = store.events(matching: predicate).map { event in
+                let predicate = unsafeStore.predicateForEvents(withStart: start, end: end, calendars: nil)
+                let records: [PhoneSourceSnapshot.Record] = unsafeStore.events(matching: predicate).map { event in
                     .init(
                         id: Self.digest(event.calendarItemIdentifier + ":" + String(event.startDate.timeIntervalSince1970)),
                         title: event.title ?? "",
@@ -220,33 +225,52 @@ import MoMoAgentClient
         }
     }
 
-    private func queryMergedMotionRecords(from start: Date, to end: Date) async throws -> [PhoneSourceSnapshot.Record] {
-        let queue = motionQueue
-        let windowStart = start.timeIntervalSince1970
-        let windowEnd = end.timeIntervalSince1970
-        return try await withCheckedThrowingContinuation { continuation in
-            motion.queryActivityStarting(from: start, to: end, to: queue) { activities, error in
-                if let error {
-                    let nsError = error as NSError
-                    if nsError.domain == CMErrorDomain,
-                       nsError.code == Int(CMErrorMotionActivityNotAuthorized.rawValue) {
-                        continuation.resume(throwing: ReadError.denied)
-                    } else {
-                        continuation.resume(throwing: error)
-                    }
-                    return
-                }
-                let mapped = (activities ?? []).map(Self.rawMotionSample)
-                let merged = Self.mergeMotionSamples(mapped, windowStart: windowStart, windowEnd: windowEnd)
-                continuation.resume(returning: merged)
+    private nonisolated static func queryRemindersRecords(using store: EKEventStore) async -> [PhoneSourceSnapshot.Record]? {
+        nonisolated(unsafe) let unsafeStore = store
+        let predicate = unsafeStore.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
+        return await withCheckedContinuation { continuation in
+            unsafeStore.fetchReminders(matching: predicate) { reminders in
+                // Copy EventKit objects on their callback queue; only Sendable values cross actors.
+                continuation.resume(returning: reminders?.map(Self.reminderRecord))
             }
         }
     }
 
-    private func queryMotionSamples(from start: Date, to end: Date) async throws -> [RawMotionSample] {
-        let queue = motionQueue
+    nonisolated static func queryMergedMotionRecords(
+        using motion: CMMotionActivityManager,
+        queue: OperationQueue,
+        from start: Date,
+        to end: Date
+    ) async throws -> [PhoneSourceSnapshot.Record] {
+        let windowStart = start.timeIntervalSince1970
+        let windowEnd = end.timeIntervalSince1970
+        return try await runMotionQuery(using: motion, queue: queue, from: start, to: end) { activities in
+            let mapped = activities.map(Self.rawMotionSample)
+            return Self.mergeMotionSamples(mapped, windowStart: windowStart, windowEnd: windowEnd)
+        }
+    }
+
+    private nonisolated static func queryMotionSamples(
+        using motion: CMMotionActivityManager,
+        queue: OperationQueue,
+        from start: Date,
+        to end: Date
+    ) async throws -> [RawMotionSample] {
+        try await runMotionQuery(using: motion, queue: queue, from: start, to: end) { activities in
+            activities.map(Self.rawMotionSample)
+        }
+    }
+
+    nonisolated static func runMotionQuery<Result: Sendable>(
+        using motion: CMMotionActivityManager,
+        queue: OperationQueue,
+        from start: Date,
+        to end: Date,
+        transform: @escaping @Sendable ([CMMotionActivity]) -> Result
+    ) async throws -> Result {
+        nonisolated(unsafe) let unsafeMotion = motion
         return try await withCheckedThrowingContinuation { continuation in
-            motion.queryActivityStarting(from: start, to: end, to: queue) { activities, error in
+            unsafeMotion.queryActivityStarting(from: start, to: end, to: queue) { activities, error in
                 if let error {
                     let nsError = error as NSError
                     if nsError.domain == CMErrorDomain,
@@ -257,8 +281,7 @@ import MoMoAgentClient
                     }
                     return
                 }
-                let mapped = (activities ?? []).map(Self.rawMotionSample)
-                continuation.resume(returning: mapped)
+                continuation.resume(returning: transform(activities ?? []))
             }
         }
     }
@@ -371,9 +394,15 @@ import MoMoAgentClient
     }
     private nonisolated static func digest(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined() }
     private func saveVisits() throws {
-        let snapshot = visits
-        let destination = file
-        visitsDiskQueue.async {
+        Self.writeVisits(visits, to: file, on: visitsDiskQueue)
+    }
+
+    private nonisolated static func writeVisits(
+        _ snapshot: [PhoneSourceSnapshot.Record],
+        to destination: URL,
+        on queue: DispatchQueue
+    ) {
+        queue.async {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
