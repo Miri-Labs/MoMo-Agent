@@ -2524,4 +2524,119 @@ it('calibrates compaction retention via usage density and cold-start UTF-8 densi
   })
   await firePreStep(6, 2)
   expect(compactRegion).toHaveBeenCalledTimes(6)
+
+  // 5. Cold-start parity (`baseline.kind !== 'usage'` on pure CJK, UTF-8 densityScale = 3.0, 128K cap = 89,600, retain = 13,440):
+  // Tail selection still scales by 3.0 (effectiveHeuristicRetain = 4,480), while post-compaction convergence and retryAtTokens
+  // stay in the same unscaled unit as pre-compaction currentTokens (no 3x ~280K overshoot).
+  master.session.surface = { nodes: [1, 2, 3, 4, 5] }
+  master.session.eventAt = (seq: number) => seq === 1
+    ? { type: 'system/message', data: { message: { content: [{ type: 'text', text: '系统提示词中文内容' }] } } }
+    : seq % 2 === 0
+      ? { type: 'user/message', data: { content: [{ type: 'text', text: '今天下午三点开会讨论架构方案' }] } }
+      : { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '好的我来整理会议纪要' }] } } }
+  const coldNodes = [
+    { seq: 1, tokens: 6_000 },
+    { seq: 2, tokens: 70_000 },
+    { seq: 3, tokens: 5_000 },
+    { seq: 4, tokens: 4_000 },
+    { seq: 5, tokens: 5_000 },
+  ]
+  // 5a. Cold-start no-op (`compactRegion` returns null) at 94,000 latches at 94,000 + 13,440 = 107,440 (not ~287K).
+  currentMeasurement = {
+    totalTokens: 94_000,
+    surfaceTokens: 90_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 94_000 },
+    nodes: coldNodes,
+  }
+  compactRegion.mockResolvedValueOnce(null)
+  await firePreStep(7, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(7)
+  // Tail seq 5 (5,000) >= 4,480 -> compacts 2..4 (UTF-8 density scaling active on cold start).
+  expect(compactRegion).toHaveBeenLastCalledWith(2, 4, master, stepSignal)
+
+  // Below 107,440 stays latched; crossing 107,440 retries cleanly and clears latch when dropping below 89,600.
+  currentMeasurement = {
+    totalTokens: 107_000,
+    surfaceTokens: 103_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 107_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 83_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  await firePreStep(7, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(7)
+
+  // 5b. Crossing 107,440 unlocks immediately; dropping to 36,000 (< 89,600) clears retryAtTokens even though 32K * 3 + 4K = 100K.
+  currentMeasurement = {
+    totalTokens: 108_000,
+    surfaceTokens: 104_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 108_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 84_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 36_000,
+      surfaceTokens: 32_000,
+      surfaceDeltaTokens: 0,
+      baseline: { kind: 'estimated', tokens: 36_000 },
+      nodes: [{ seq: 1, tokens: 6_000 }, { seq: 9, tokens: 21_000 }, { seq: 5, tokens: 5_000 }],
+    }
+    return { compactionId: 'cmp-cold-converged' }
+  })
+  await firePreStep(8, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(8)
+
+  // 5c. Cold-start non-convergence (94,000 -> 92,000 >= 89,600) latches at 92,000 + 13,440 = 105,440 (not ~281K).
+  master.session.surface = { nodes: [1, 2, 3, 4, 5] }
+  currentMeasurement = {
+    totalTokens: 94_000,
+    surfaceTokens: 90_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 94_000 },
+    nodes: coldNodes,
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 92_000,
+      surfaceTokens: 88_000,
+      surfaceDeltaTokens: 0,
+      baseline: { kind: 'estimated', tokens: 92_000 },
+      nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 68_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+    }
+    return { compactionId: 'cmp-cold-non-convergent' }
+  })
+  await firePreStep(8, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(9)
+
+  // Stays latched at 105,000 (< 105,440), then retries promptly once crossing 105,440 (e.g. 106,000).
+  currentMeasurement = {
+    totalTokens: 105_000,
+    surfaceTokens: 101_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 105_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 81_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  await firePreStep(9, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(9)
+
+  currentMeasurement = {
+    totalTokens: 106_000,
+    surfaceTokens: 102_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 106_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 82_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 20_000,
+      surfaceTokens: 16_000,
+      surfaceDeltaTokens: 0,
+      baseline: { kind: 'estimated', tokens: 20_000 },
+      nodes: [{ seq: 1, tokens: 6_000 }, { seq: 10, tokens: 5_000 }, { seq: 5, tokens: 5_000 }],
+    }
+    return { compactionId: 'cmp-cold-recovered' }
+  })
+  await firePreStep(9, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(10)
 })

@@ -90,8 +90,8 @@
     },
     {
       "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/",
-      "reason": "Calibrate orchestrator compaction retention to live provider usage density (clamped [1.0, 4.0], with regex-free UTF-8 byte-density cold-start fallback), lower real-token retention target to min(16K, floor(cap * 0.15)) scaled into heuristic units (floor 2K) for CJK/non-ASCII parity across all tokenizers, and evaluate post-compaction convergence in consistent scaled real tokens so 128K CJK sessions do not falsely latch retryAtTokens on mixed-unit after.totalTokens (#264).",
-      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (runtime.spec.ts covering CJK/English density calibration, UTF-8 cold start, 128K mixed-unit convergence, real non-convergence latch, full suite + typecheck + tsdown build)."
+      "reason": "Calibrate orchestrator compaction retention to live provider usage density (clamped [1.0, 4.0], with regex-free UTF-8 byte-density cold-start fallback), lower real-token retention target to min(16K, floor(cap * 0.15)) scaled into heuristic units (floor 2K) for CJK/non-ASCII parity across all tokenizers, and evaluate post-compaction convergence in consistent scaled real tokens for usage-anchored sessions (while keeping unanchored cold-start convergence/retryAtTokens in the same unit as currentTokens) so 128K CJK sessions neither falsely latch retryAtTokens on mixed-unit after.totalTokens nor overshoot cold-start retryAtTokens (#264).",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (runtime.spec.ts covering CJK/English density calibration, UTF-8 cold start + cold-start retryAtTokens parity, 128K mixed-unit convergence, real non-convergence latch, full suite + typecheck + tsdown build)."
     }
   ]
 }

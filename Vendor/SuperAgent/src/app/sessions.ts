@@ -235,26 +235,31 @@ export function calibrateCompactionDensityScale(
   return estimateSurfaceDensityScale(session, measurement.nodes)
 }
 
+/**
+ * Re-express a `usage`-anchored measurement in consistent scaled real tokens so negative heuristic `surfaceDeltaTokens`
+ * (right after compaction/pruning before the next LLM reply) never mix real baseline tokens with `chars/4` deltas.
+ * For unanchored cold-start measurements (`baseline.kind !== 'usage'`), `totalTokens` is already pure unmixed units
+ * matching pre-compaction `currentTokens`, so return it directly instead of overshooting `retryAtTokens` by 3x.
+ */
 function estimateScaledRealTokens(
   measurement: TokenMeasurementLike,
   densityScale: number,
   estTools: number,
 ): number {
-  if (typeof measurement.surfaceTokens !== 'number' || !Number.isFinite(measurement.surfaceTokens)) {
+  if (
+    measurement.baseline?.kind !== 'usage'
+    || typeof measurement.baseline.tokens !== 'number'
+    || !Number.isFinite(measurement.baseline.tokens)
+    || typeof measurement.surfaceTokens !== 'number'
+    || !Number.isFinite(measurement.surfaceTokens)
+    || typeof measurement.surfaceDeltaTokens !== 'number'
+    || !Number.isFinite(measurement.surfaceDeltaTokens)
+  ) {
     return measurement.totalTokens
   }
   const scaledSurface = Math.round(measurement.surfaceTokens * densityScale) + estTools
-  if (
-    measurement.baseline?.kind === 'usage'
-    && typeof measurement.baseline.tokens === 'number'
-    && Number.isFinite(measurement.baseline.tokens)
-    && typeof measurement.surfaceDeltaTokens === 'number'
-    && Number.isFinite(measurement.surfaceDeltaTokens)
-  ) {
-    const scaledFromAnchor = Math.max(0, Math.round(measurement.baseline.tokens + measurement.surfaceDeltaTokens * densityScale))
-    return Math.max(scaledSurface, scaledFromAnchor)
-  }
-  return scaledSurface
+  const scaledFromAnchor = Math.max(0, Math.round(measurement.baseline.tokens + measurement.surfaceDeltaTokens * densityScale))
+  return Math.max(scaledSurface, scaledFromAnchor)
 }
 
 function isCompactionSummaryEvent(event: { type: string; data?: unknown } | undefined): boolean {
