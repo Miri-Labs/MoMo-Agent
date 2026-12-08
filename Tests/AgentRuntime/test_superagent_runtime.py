@@ -684,6 +684,74 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 messages = gateway.store.db.execute("SELECT content FROM messages WHERE run_id=? AND role='assistant'", (run_id,)).fetchall()
                 self.assertEqual([m[0] for m in messages], [answer["text"]])
 
+    async def test_attached_followup_ack_stays_started_until_verified_reply_and_idle_work_settles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19831), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "Alex 回复了吗？",
+                })).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                channel = {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}
+                idle_health = {"state": "ready", "detail": "Nothing waiting"}
+                state = {"health": {"assessment": idle_health, "relay": idle_health}}
+
+                def run_row():
+                    return gateway.bridge.db.execute("SELECT status, ticket_id FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                # Attached follow-up receives kind=acknowledgement + ticket_id: MUST stay started, NOT completed!
+                ack = {"id": "attach-ack-1", "kind": "acknowledgement", "ticket_id": "ticket-review",
+                       "text": "我去查一下 Alex 有没有回复。", "channel": channel}
+                resp = await client.post("/momo/internal/superagent/outbound", headers=bridge, json=ack)
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(run_row()["status"], "started")
+                self.assertEqual(run_row()["ticket_id"], "ticket-review")
+
+                # Even when decision is kind=ignore (routed) and ticket is idle without a real reply yet,
+                # an acknowledgement-only run MUST NOT settle to completed!
+                decision = {"kind": "ignore", "triggerIds": [trigger["id"]], "reason": [{"code": "routed", "values": {"ticket": "ticket-review"}}]}
+                open_idle_ticket = [{"id": "ticket-review", "state": "idle", "strength": "explicit"}]
+                gateway._apply_dsh_projections(state, open_idle_ticket, [decision])
+                self.assertEqual(run_row()["status"], "started")
+                self.assertFalse(gateway._has_non_ack_reply(run_id))
+
+                # Once the worker's verified reply arrives, the follow-up completes cleanly.
+                final_reply = {"id": "attach-final-1", "kind": "reply", "ticket_id": "ticket-review",
+                               "text": "Alex 已回复确认周一 1-2 点，日历已同步。", "channel": channel}
+                resp2 = await client.post("/momo/internal/superagent/outbound", headers=bridge, json=final_reply)
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(run_row()["status"], "completed")
+                self.assertTrue(gateway._has_non_ack_reply(run_id))
+
+                # Also verify steered parent run settles when ticket goes idle after steer reply.
+                orig = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "帮我改设计评审时间",
+                })).json()
+                orig_run = orig["run_id"]
+                gateway.bridge.db.execute(
+                    "UPDATE chat_runs SET status='waiting_for_input', ticket_id='ticket-2' WHERE run_id=?",
+                    (orig_run,),
+                )
+                steer = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "1 点可以，发吧",
+                    "intent": "steer", "target_run_id": orig_run, "work_id": orig["work_id"],
+                })).json()
+                steer_trig = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (steer["run_id"],)).fetchone()
+                steer_reply = {
+                    "id": "steer-answer-1", "kind": "reply", "ticket_id": "ticket-2",
+                    "text": "已发邮件提议 1-2 点，等他确认后再改日历。",
+                    "channel": {"thread": steer_trig["thread_id"], "address": {"messageId": steer_trig["message_id"]}},
+                }
+                self.assertEqual((await client.post("/momo/internal/superagent/outbound", headers=bridge, json=steer_reply)).status, 200)
+                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "idle", "strength": "explicit"}], [])
+                orig_status = gateway.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (orig_run,)).fetchone()[0]
+                self.assertEqual(orig_status, "completed")
+
     async def test_gateway_preserves_shared_conversation_and_runs_explicit_plus_proactive_flows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "Agent"

@@ -1573,7 +1573,7 @@ var Replies = class extends EnginePart {
 		const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id);
 		if (request.purpose === "answer" && !ready && !existing) throw new UserError("noAnswer");
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
-		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : void 0);
+		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
 		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
@@ -1597,6 +1597,20 @@ var Replies = class extends EnginePart {
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {
 		return this.source(ticket)?.channel ?? ticket.channels[0];
+	}
+	/**
+	* Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
+	* cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
+	*/
+	resultChannel(ticket) {
+		const origin = this.sourceChannel(ticket);
+		if (origin?.source === "momo" && origin.address.stream === "chat") for (let i = ticket.inputs.length - 1; i >= 0; i--) {
+			const input = ticket.inputs[i];
+			if (input.kind !== "trigger") continue;
+			const latest = this.repo.triggers.get(input.triggerId);
+			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && latest.channel.thread !== origin.thread) return latest.channel;
+		}
+		return origin;
 	}
 };
 //#endregion
@@ -1702,10 +1716,11 @@ var Engine = class {
 			this.tickets.attach(ticketId, trigger, note);
 			this.evals.routed(triggerId, ticketId);
 			if (replyToSender && trigger.human && trigger.channel) this.options.outbox.send({
-				id: key("attach-reply", triggerId),
+				id: key("ack", triggerId),
 				channel: trigger.channel,
 				text: replyToSender,
-				kind: "reply"
+				kind: "acknowledgement",
+				ticketId
 			});
 			this.tickets.wake(ticketId);
 			return this.repo.tickets.get(ticketId);
@@ -5993,11 +6008,25 @@ var DshExecutor = class {
 		const said = [last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "", stopped].filter(Boolean).join("\n\n");
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
+			const summary = said || before;
+			let pendingChatTriggerId;
+			if (!current.attention && summary.trim()) {
+				const latestDelivered = [...current.inputs].reverse().find((input) => {
+					if (input.kind !== "trigger" || input.deliveredTo !== idle.id) return false;
+					const trig = this.host.store.triggers.get(input.triggerId);
+					return !!trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && !!trig.channel;
+				});
+				const candidateId = latestDelivered?.kind === "trigger" ? latestDelivered.triggerId : current.origin.triggerId;
+				const trig = this.host.store.triggers.get(candidateId);
+				if (trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
+			}
 			const updated = this.host.engine.report(ticket.id, {
 				state: "waiting",
-				summary: said || before
+				summary,
+				...pendingChatTriggerId ? { answers: pendingChatTriggerId } : {}
 			});
-			if (said) this.relay(resultRelay(updated, "waiting", said));
+			if (said) this.relay(resultRelay(updated, "waiting", said, pendingChatTriggerId));
+			else if (pendingChatTriggerId) this.relay(resultRelay(updated, "waiting", summary, pendingChatTriggerId));
 			else if (!before.trim()) this.relay(resultRelay(updated, "waiting", "Worker ended without a status report. Use orchestrator_ticket_request_status to request one."));
 		});
 	}
@@ -7312,6 +7341,8 @@ var Store = class {
 		behind: (id, failures) => !!this.db.prepare(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
       WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < ? LIMIT 1`).get(id, failures),
+		/** True when a non-acknowledgement reply has already been queued or sent to `channel`'s exact message/thread. */
+		replied: (channel) => !!this.db.prepare("SELECT 1 FROM outbox WHERE value ->> '$.kind' = 'reply' AND value ->> '$.channel.source' = ? AND value ->> '$.channel.thread' = ? AND COALESCE(value ->> '$.channel.address.messageId', '') = ? LIMIT 1").get(channel.source, channel.thread, String(channel.address.messageId ?? "")),
 		/**
 		* Records a new pending message receipt; an already-recorded message ID keeps its original receipt.
 		* @returns Whether the message ID was newly recorded.
@@ -11039,7 +11070,7 @@ function route(host, item, decided) {
 			const incoming = host.store.triggers.get(item.trigger_id);
 			if (destination && incoming && isCreatorRequest(incoming) !== isCreatorRequest(host.store.triggers.get(destination.origin.triggerId))) return { refused: "This ticket uses a different chat mode. Accept a new ticket for this request." };
 			const chatFollowup = incoming?.source === "momo" && incoming.meta.stream === "chat" && incoming.human && incoming.channel;
-			if (chatFollowup && !item.acknowledgement?.trim()) return { refused: "MoMo chat attach needs acknowledgement: answer the person’s immediate question or tell them exactly what you will check." };
+			if (chatFollowup && !item.acknowledgement?.trim()) return { refused: "MoMo chat attach needs acknowledgement: tell the person concisely what you will check or handle on this ticket (sent as an acknowledgement while the worker runs, not a final reply)." };
 			return {
 				reason: "Attached: the ticket follows the trigger's thread and receives the trigger",
 				ticketId: host.quietly(() => host.engine.attach(item.ticket_id, item.trigger_id, item.note ?? void 0, chatFollowup ? item.acknowledgement.trim() : void 0)).id
@@ -11208,7 +11239,7 @@ function mainTools(host, agent) {
 		}),
 		tool({
 			name: "orchestrator_reply",
-			description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: 100 words.`,
+			description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. Never use purpose=answer to send a deferred-action promise (e.g., "I will check...") without an active ticket; use orchestrator_route(accept or attach) with acknowledgement instead. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: 100 words.`,
 			schema: z.object({
 				trigger_id: z.string().optional().describe("The original human question, for an answer only."),
 				ticket_id: z.string().optional(),
