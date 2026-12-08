@@ -482,7 +482,7 @@ DREAM_INSTRUCTION = """
   - `people/<姓名>.md`：为已建声纹的家人/熟人及跨日高频协作人建立并刷新档案（角色关系、共同推进事项、约定与协作动态演变，合并中英文/拼音别名，写入时会自动挂接声纹；偶遇路人仍不建档；有长期价值的未确认说话人用 `relabel_recording_speakers`/`relabel_speakers` 提交建议，仅 `applied` 后视为已确认）。
   - `USER.md` & `MEMORY.md`：维护立体个人生活画像（**家庭与同住成员**、宠物、常驻地与个人节律）及高信噪比活跃主线；每次整理都顺手审视过时、已完结或断链条目，下沉历史细节至对应活页或 `archive/` 并从 `MEMORY.md` 移除（使用率 ≥80% 或出现 `CORE MEMORY COMPACTION REQUIRED` 时压回 65% 以下），优先 `mode='replace'` 重写而非文末堆叠。
   - `journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）、`PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback`）。
-- **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音与日程更新当日 `BRIEFING.md`。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
+- **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音、日志、日程与待回应外部实质来信等全源动态更新当日 `BRIEFING.md`，仅写 `## 状态与节律` 与 `## 昨日原音与推进脉络`（按密度写 2–5 条，不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`）。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
 
 
 def prompt(job, dream_instruction=DREAM_INSTRUCTION):

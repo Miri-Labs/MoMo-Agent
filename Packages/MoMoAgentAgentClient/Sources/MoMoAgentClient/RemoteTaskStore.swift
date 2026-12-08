@@ -71,6 +71,7 @@ public final class RemoteTaskStore {
     public private(set) var nextConnectionAttempt: Date?
     @ObservationIgnored public var onAuthenticationRequired: (() -> Void)?
     @ObservationIgnored public var onRunSettled: (() -> Void)?
+    @ObservationIgnored public var onAssistantMessage: (() -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
     @ObservationIgnored public var onConnectionDiagnostic: ((StaticString, ConnectionState, Error?, Date?) -> Void)?
     @ObservationIgnored private var connectionFailures = 0
@@ -1871,6 +1872,10 @@ public final class RemoteTaskStore {
             if value.kind == "run.updated", let run = value.run, run.isTerminal,
                oldRuns.first(where: { $0.runID == run.runID })?.isTerminal != true {
                 onRunSettled?()
+            }
+            if value.kind == "message.created", let message = value.message, message.role == "assistant",
+               initialMessagesSynced {
+                onAssistantMessage?()
             }
         } catch {
             messages = oldMessages; sharedRuns = oldRuns; tasks = oldTasks; backgroundWork = oldWork

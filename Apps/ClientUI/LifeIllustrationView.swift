@@ -302,6 +302,142 @@ enum LifeIllustrationStickerPalette {
             9
         )
     }
+
+    static func activeGlassTint(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.08)
+    }
+}
+
+/// Groups sibling Liquid Glass controls so their refractive edges blend organically on iOS 26 / macOS 26.
+struct LifeIllustrationGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 10
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        if #available(iOS 26, macOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+private struct LifeIllustrationLiquidGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    let tint: Color?
+    let fallbackRegularMaterial: Bool
+    let fallbackFillOpacity: Double
+    let fallbackShadowRadius: CGFloat
+    let fallbackShadowY: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(MoMoPalette.paper, in: shape)
+                .overlay {
+                    shape.strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
+                }
+                .shadow(
+                    color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme),
+                    radius: fallbackShadowRadius,
+                    y: fallbackShadowY
+                )
+        } else if #available(iOS 26, macOS 26, *) {
+            if let tint {
+                if interactive {
+                    content.glassEffect(.regular.tint(tint).interactive(), in: shape)
+                } else {
+                    content.glassEffect(.regular.tint(tint), in: shape)
+                }
+            } else {
+                if interactive {
+                    content.glassEffect(.regular.interactive(), in: shape)
+                } else {
+                    content.glassEffect(.regular, in: shape)
+                }
+            }
+        } else {
+            content
+                .background {
+                    shape
+                        .fill(fallbackRegularMaterial ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.ultraThinMaterial))
+                        .overlay {
+                            shape.fill(LifeIllustrationStickerPalette.glassTint(for: colorScheme).opacity(fallbackFillOpacity))
+                        }
+                        .overlay {
+                            shape.strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
+                        }
+                        .shadow(
+                            color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme),
+                            radius: fallbackShadowRadius,
+                            y: fallbackShadowY
+                        )
+                }
+        }
+    }
+}
+
+extension View {
+    func lifeIllustrationGlassCircle(interactive: Bool = true, tint: Color? = nil) -> some View {
+        modifier(
+            LifeIllustrationLiquidGlassModifier(
+                shape: Circle(),
+                interactive: interactive,
+                tint: tint,
+                fallbackRegularMaterial: false,
+                fallbackFillOpacity: 1.0,
+                fallbackShadowRadius: 10,
+                fallbackShadowY: 2
+            )
+        )
+    }
+
+    func lifeIllustrationGlassCapsule(interactive: Bool = true, tint: Color? = nil) -> some View {
+        modifier(
+            LifeIllustrationLiquidGlassModifier(
+                shape: Capsule(),
+                interactive: interactive,
+                tint: tint,
+                fallbackRegularMaterial: false,
+                fallbackFillOpacity: 1.0,
+                fallbackShadowRadius: 12,
+                fallbackShadowY: 3
+            )
+        )
+    }
+
+    func lifeIllustrationGlassRoundedRect(
+        cornerRadius: CGFloat,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(
+            LifeIllustrationLiquidGlassModifier(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                interactive: interactive,
+                tint: tint,
+                fallbackRegularMaterial: true,
+                fallbackFillOpacity: 1.0,
+                fallbackShadowRadius: 20,
+                fallbackShadowY: 6
+            )
+        )
+    }
+
+    @ViewBuilder
+    func lifeIllustrationGlassEffectID(_ id: String, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self.matchedGeometryEffect(id: id, in: namespace)
+        }
+    }
 }
 
 /// Renders a tight-cropped die-cut sticker directly without any rectangular frame,
@@ -590,25 +726,17 @@ struct LifeIllustrationStickerStage: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Minimal zoom-reset pill when zoomed in
+                // Minimal Liquid Glass zoom-reset pill when zoomed in
                 if isZoomed {
                     VStack {
                         Spacer()
-                        Button {
+                        lifeIllustrationPillButton(
+                            title: "还原大小",
+                            systemImage: "arrow.down.right.and.arrow.up.left",
+                            active: false
+                        ) {
                             resetZoom()
-                        } label: {
-                            Label("还原大小", systemImage: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(MoMoPalette.ink)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
-                                }
-                                .shadow(color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme), radius: 10, y: 3)
                         }
-                        .buttonStyle(.plain)
                         .padding(.bottom, 28)
                         .accessibilityIdentifier("lifeIllustration.viewer.resetZoom")
                     }
@@ -1237,46 +1365,60 @@ struct LifeIllustrationStickerStage: View {
                     .accessibilityIdentifier("lifeIllustration.viewer.summary")
             }
 
-            // Quiet action row: Fan Spread + View Transcript
-            HStack(spacing: 12) {
-                if items.count > 1 {
+            // Symmetrical Liquid Glass action row: [ Share ] [ Fan Spread ] [ Transcript ]
+            let shareURL = store.imageURL(for: item, thumbnail: false) ?? store.imageURL(for: item)
+            let sideMinWidth: CGFloat = {
+                #if os(iOS)
+                items.count > 1 ? 78 : 96
+                #else
+                items.count > 1 ? 68 : 84
+                #endif
+            }()
+
+            LifeIllustrationGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    if let shareURL {
+                        ShareLink(item: shareURL) {
+                            pillLabel(title: "分享", systemImage: "square.and.arrow.up")
+                                .frame(minWidth: sideMinWidth)
+                                .lifeIllustrationGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("分享")
+                        #if os(macOS)
+                        .help("分享贴纸")
+                        #endif
+                        .accessibilityIdentifier("lifeIllustration.viewer.share")
+                    }
+
+                    if items.count > 1 {
+                        Button {
+                            toggleFan()
+                        } label: {
+                            pillLabel(
+                                title: isFanned ? "收拢叠放" : "轻扇展开",
+                                systemImage: isFanned ? "rectangle.stack" : "square.grid.2x2"
+                            )
+                            .lifeIllustrationGlassCapsule(
+                                interactive: true,
+                                tint: isFanned ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("lifeIllustration.stack.fan")
+                    }
+
                     Button {
-                        toggleFan()
+                        onShowSource(item)
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: isFanned ? "rectangle.stack" : "square.grid.2x2")
-                                .font(.system(size: 11.5, weight: .medium))
-                            Text(isFanned ? "收拢叠放" : "轻扇展开")
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-                        .foregroundStyle(MoMoPalette.ink.opacity(0.85))
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7)
-                        .background(LifeIllustrationStickerPalette.subtlePillFill(for: colorScheme), in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.5)
-                        }
+                        pillLabel(title: "转录", systemImage: "text.alignleft")
+                            .frame(minWidth: sideMinWidth)
+                            .lifeIllustrationGlassCapsule(interactive: true)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("lifeIllustration.stack.fan")
+                    .accessibilityLabel("查看转录")
+                    .accessibilityIdentifier("lifeIllustration.viewer.source")
                 }
-
-                Button {
-                    onShowSource(item)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "text.alignleft")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Text("查看转录")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .foregroundStyle(MoMoPalette.muted)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("lifeIllustration.viewer.source")
             }
             .padding(.top, 2)
 
@@ -1334,48 +1476,77 @@ struct LifeIllustrationStickerStage: View {
 
     #if os(macOS)
     private func macSideNavigationArrows(width: CGFloat) -> some View {
-        HStack {
-            Button {
-                stepBy(-1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.ink.opacity(0.75))
-                    .frame(width: 34, height: 34)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay {
-                        Circle().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
-                    }
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.leftArrow, modifiers: [])
-            .help("上一张")
-            .accessibilityLabel("上一幅")
-            .accessibilityIdentifier("lifeIllustration.viewer.previous")
+        LifeIllustrationGlassContainer(spacing: 12) {
+            HStack {
+                Button {
+                    stepBy(-1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.82))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                        .lifeIllustrationGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.leftArrow, modifiers: [])
+                .help("上一张")
+                .accessibilityLabel("上一幅")
+                .accessibilityIdentifier("lifeIllustration.viewer.previous")
 
-            Spacer()
+                Spacer()
 
-            Button {
-                stepBy(1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.ink.opacity(0.75))
-                    .frame(width: 34, height: 34)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay {
-                        Circle().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
-                    }
+                Button {
+                    stepBy(1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.82))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                        .lifeIllustrationGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.rightArrow, modifiers: [])
+                .help("下一张")
+                .accessibilityLabel("下一幅")
+                .accessibilityIdentifier("lifeIllustration.viewer.next")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.rightArrow, modifiers: [])
-            .help("下一张")
-            .accessibilityLabel("下一幅")
-            .accessibilityIdentifier("lifeIllustration.viewer.next")
         }
         .padding(.horizontal, max(20, min(64, width * 0.08)))
     }
     #endif
+
+    private func pillLabel(title: LocalizedStringKey, systemImage: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(MoMoPalette.ink)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .contentShape(Capsule())
+    }
+
+    @ViewBuilder
+    private func lifeIllustrationPillButton(
+        title: LocalizedStringKey,
+        systemImage: String,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            pillLabel(title: title, systemImage: systemImage)
+                .lifeIllustrationGlassCapsule(
+                    interactive: true,
+                    tint: active ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                )
+        }
+        .buttonStyle(.plain)
+    }
 
     private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
         a + (b - a) * t

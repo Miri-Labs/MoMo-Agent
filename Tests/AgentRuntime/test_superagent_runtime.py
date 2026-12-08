@@ -2816,6 +2816,60 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([m["id"] for m in ctx_pulse["messages"]], ["pulse:2026-12-07:p1"])
                 self.assertNotIn("next", ctx_pulse)
 
+    def test_momo_prompts_expose_today_todo_maintenance_tools(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        momo_skill = MOMO_PROMPT_CONFIG["skills"]["momo"]
+        for tool_name in (
+            "list_today_todos",
+            "create_today_todo",
+            "update_today_todo",
+            "complete_today_todo",
+            "dismiss_today_todo",
+            "renew_today_todo",
+            "refresh_today_todos",
+            "today-todos",
+        ):
+            self.assertIn(tool_name, momo_skill)
+        self.assertIn("list_today_todos", MOMO_PROMPT_CONFIG["scope"])
+        self.assertIn("create_today_todo", MOMO_PROMPT_CONFIG["scope"])
+        self.assertIn("list_today_todos", MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"])
+        self.assertIn("update_today_todo", MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"])
+        self.assertIn("complete_today_todo", MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"])
+
+
+class ActionDisclosurePromptContractTests(unittest.TestCase):
+    def test_prompt_config_requires_clear_disclosure_for_visible_mutations_while_preserving_deposited(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        comm = MOMO_PROMPT_CONFIG["communication"]
+        scope = MOMO_PROMPT_CONFIG["scope"]
+        delivery = MOMO_PROMPT_CONFIG["delivery"]
+        worker_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"]
+        work_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"]
+        orch_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"]
+        replies_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/replies"]["text"]
+
+        # General Action Disclosure applies across all user-visible mutations (not just reminders).
+        self.assertIn("行动知会原则", comm)
+        self.assertIn("对象完整标题/名称", comm)
+        self.assertIn("备忘录", comm)
+        self.assertIn("本地分支", comm)
+        self.assertNotIn("已经帮你加进提醒事项咯", comm)
+
+        # Silent [deposited] remains a first-class outcome ONLY when no user-visible state changed.
+        self.assertIn("即使同轮也顺手更新了 `memories/` 活页，也严禁静默 `dropped` / `[deposited]`", scope)
+        self.assertIn("仅当未对任何用户可见状态或外部对象做变更", scope)
+        self.assertIn("[deposited]", scope)
+
+        # Worker & Orchestrator handoff rules enforce concrete disclosure without path leaks.
+        self.assertIn("严禁报 `dropped` / `[deposited]`", worker_ov)
+        self.assertIn("具体动作 + 完整对象标题/名称", work_ov)
+        self.assertIn("对象完整标题/名称", delivery)
+        self.assertIn("绝不压缩成“把这件事加进了提醒”", orch_ov)
+        self.assertIn("行动知会硬规则（通用，不限工具类型）", replies_ov)
+        self.assertIn("绝对静默结案，不调用 `orchestrator_reply`", replies_ov)
+
 
 if __name__ == "__main__":
     unittest.main()

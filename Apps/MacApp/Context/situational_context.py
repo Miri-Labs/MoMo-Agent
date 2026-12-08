@@ -1,8 +1,11 @@
 """Synthesize a unified, factual Jarvis situational context snapshot across devices, mobility, body, and schedule."""
 from __future__ import annotations
 
+from contextlib import closing
 import datetime as _dt
 import json
+from pathlib import Path
+import sqlite3
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -208,6 +211,83 @@ def _build_concise_summary(
             break
         out.append(seg)
     return " · ".join(out)[:239]
+
+
+def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dict]:
+    """Read open MoMo Today todos (including pending rollovers) read-only without creating or mutating SQLite."""
+    if data_dir is None:
+        return []
+    base = Path(data_dir)
+    db_path = base / "runtime" / "interest_reading.sqlite"
+    if not db_path.is_file():
+        return []
+    try:
+        from interest_reading import (
+            InterestReadingStore,
+            TODO_ROLLOVER_AGING_DAYS,
+            _EPHEMERAL_DUE_RE,
+            logical_today_day,
+        )
+
+        active_day = logical_today_day(base, now=now_ts)
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "today_todos" not in tables:
+                return []
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(today_todos)").fetchall()}
+            has_status = "status" in cols
+            has_origin_day = "origin_day" in cols
+            has_reset_day = "carried_reset_day" in cols
+            has_hint = "completion_hint" in cols
+            status_expr = "status" if has_status else "CASE WHEN origin='manual' OR completed=1 THEN 'confirmed' ELSE 'suggested' END AS status"
+            origin_day_expr = "origin_day" if has_origin_day else "day AS origin_day"
+            reset_day_expr = "carried_reset_day" if has_reset_day else "'' AS carried_reset_day"
+            hint_expr = "completion_hint" if has_hint else "'' AS completion_hint"
+            rollover_cond = "(origin = 'manual' OR status = 'confirmed')" if has_status else "origin = 'manual'"
+            rows = conn.execute(
+                f"""SELECT id, day, category, title, detail, due, source, {status_expr}, completed,
+                           origin, {origin_day_expr}, {reset_day_expr}, {hint_expr}
+                    FROM today_todos
+                    WHERE dismissed = 0
+                      AND completed = 0
+                      AND (day = ? OR (day < ? AND {rollover_cond}))
+                    ORDER BY CASE category WHEN 'work' THEN 0 ELSE 1 END,
+                             sort_order ASC,
+                             created_at ASC
+                    LIMIT ?""",
+                (active_day, active_day, max(1, int(limit))),
+            ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            row_day = str(r["day"])
+            origin_day = str(r["origin_day"] or "").strip() or row_day
+            reset_day = str(r["carried_reset_day"] or "").strip()
+            effective_day = active_day if row_day < active_day else row_day
+            raw_due = str(r["due"] or "").strip()
+            effective_due = "" if (row_day < active_day and raw_due and _EPHEMERAL_DUE_RE.match(raw_due)) else raw_due
+            carried_days = InterestReadingStore._compute_carried_days(effective_day, origin_day, reset_day)
+            out.append({
+                "id": str(r["id"]),
+                "day": effective_day,
+                "category": str(r["category"]),
+                "title": str(r["title"]),
+                "detail": str(r["detail"] or ""),
+                "due": effective_due,
+                "source": str(r["source"] or ""),
+                "status": str(r["status"] or "confirmed"),
+                "origin": str(r["origin"] or "auto"),
+                "origin_day": origin_day,
+                "carried_days": carried_days,
+                "is_aging_backlog": carried_days > TODO_ROLLOVER_AGING_DAYS,
+                "completion_hint": str(r["completion_hint"] or "") if row_day == active_day else "",
+            })
+        return out
+    except Exception:
+        return []
 
 
 def read_situational_context(store, data_dir=None, now: float | None = None) -> dict:
@@ -520,12 +600,15 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
                 "overdue": bool(due_ts is not None and due_ts < now_ts),
             })
 
+    today_todos = _load_open_today_todos(data_dir, now_ts, limit=16)
+
     schedule = {
         "calendar_state": enabled_cal["state"] if enabled_cal else (calendar_docs[0]["state"] if calendar_docs else "not_synced"),
         "reminders_state": enabled_rem["state"] if enabled_rem else (reminder_docs[0]["state"] if reminder_docs else "not_synced"),
         "upcoming_events": upcoming_events,
         "extended_events": extended_events,
         "due_reminders": due_reminders,
+        "today_todos": today_todos,
     }
 
     # 6. Ambient Acoustics (recent 45 min of AudioSet AST / SoundAnalysis tags across BOTH speech & silent chunks)

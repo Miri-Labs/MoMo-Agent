@@ -9120,7 +9120,7 @@ var Passes = class {
 };
 //#endregion
 //#region src/app/tools/momo-pim.ts
-/** Built-in MoMo PIM tools for Apple Reminders (待办), Calendar (日历), and Notes (备忘录) on the user's Mac. */
+/** Built-in MoMo personal tools for Today Todo List (今日待办), Apple Reminders, Calendar, Notes, and shared memory on the user's Mac. */
 function loopbackBridge() {
 	const bridge = process.env.MOMO_COMPUTER_BRIDGE, data = process.env.MOMO_DATA_DIR;
 	if (!bridge || !data) return void 0;
@@ -9592,6 +9592,89 @@ function momoPimTools(host, ticketId) {
 			description: "Delete an Apple Note by note_id.",
 			schema: z.object({ note_id: z.string().min(1).max(500) }).strict(),
 			execute: (args, signal) => call("delete_note", args, signal)
+		},
+		{
+			name: "list_today_todos",
+			description: "Read MoMo's Today Todo List (Work & Life items shown on the iPhone/Mac Today tab, including carried-over and aging backlog items). Always call before creating, updating, completing, renewing, or dismissing a Today todo to avoid duplicates and locate exact todo_id.",
+			schema: z.object({
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Optional YYYY-MM-DD day; defaults to MoMo logical today."),
+				category: z.enum([
+					"all",
+					"work",
+					"life"
+				]).default("all"),
+				include_completed: z.boolean().default(true),
+				include_dismissed: z.boolean().default(false)
+			}).strict(),
+			execute: (args, signal) => call("list_today_todos", args, signal)
+		},
+		{
+			name: "create_today_todo",
+			description: "Add an actionable Work or Life item to MoMo's Today Todo List (shown on the Today tab across Mac & iPhone; requires zero macOS permissions). Deduplicates open items by normalized title; confirmed items persist across refreshes and roll over across days.",
+			schema: z.object({
+				title: z.string().trim().min(1).max(120).describe("Concise verb-first todo title."),
+				category: z.enum(["work", "life"]).default("work"),
+				detail: z.string().max(180).default("").describe("Optional concise context or acceptance note."),
+				due: z.string().max(40).default("").describe("Optional explicit time anchor (e.g. \"今天\", \"今天 15:00\", \"本周五\"); leave \"\" if unscheduled."),
+				source: z.string().max(32).default("MoMo").describe("Short natural source label such as \"MoMo\", \"近期对话\", \"昨日录音\", \"飞书\"."),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Optional YYYY-MM-DD day; defaults to MoMo logical today."),
+				status: z.enum(["confirmed", "suggested"]).default("confirmed")
+			}).strict(),
+			execute: (args, signal) => call("create_today_todo", args, signal)
+		},
+		{
+			name: "update_today_todo",
+			description: "Update an existing item in MoMo's Today Todo List by todo_id (title, detail, due — pass \"\" to clear, category, source, status, completed, completion_hint — pass \"\" to clear, or day). Editing content promotes a suggested item to confirmed unless status=\"suggested\" is explicitly passed.",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				title: z.string().trim().min(1).max(120).optional(),
+				detail: z.string().max(180).optional(),
+				due: z.string().max(40).optional(),
+				category: z.enum(["work", "life"]).optional(),
+				source: z.string().max(32).optional(),
+				status: z.enum(["confirmed", "suggested"]).optional(),
+				completed: z.boolean().optional(),
+				completion_hint: z.string().max(24).optional().describe("Gentle hint when background evidence suggests the user may already have finished this offline (never silently auto-complete without confirmation)."),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("update_today_todo", args, signal)
+		},
+		{
+			name: "complete_today_todo",
+			description: "Mark a MoMo Today Todo completed (completed=true) or reopen it (completed=false) by todo_id.",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				completed: z.boolean().default(true),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("complete_today_todo", args, signal)
+		},
+		{
+			name: "dismiss_today_todo",
+			description: "Remove/dismiss a MoMo Today Todo by todo_id (also records negative feedback so auto-extraction will not re-suggest it).",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("dismiss_today_todo", args, signal)
+		},
+		{
+			name: "renew_today_todo",
+			description: "Bring an aging carried-over Today Todo (carried_days > 3, in \"之前未完成\") back into today's active focus (resets carried_days to 0 and confirms it).",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("renew_today_todo", args, signal)
+		},
+		{
+			name: "refresh_today_todos",
+			description: "Trigger holistic re-extraction (\"重新梳理\") of MoMo's Today Todo List from recent recordings, connectors, calendar, reminders, and notes while preserving confirmed, manual, completed, and dismissed items.",
+			schema: z.object({
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+				wait: z.boolean().default(false).describe("Set true to wait briefly (up to 18s) for refreshed items before returning.")
+			}).strict(),
+			execute: (args, signal) => call("refresh_today_todos", args, signal)
 		},
 		...momoMemoryTools(call, { readOnly: false })
 	];

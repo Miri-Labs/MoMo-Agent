@@ -209,6 +209,80 @@ final class ChatVoiceInputTests: XCTestCase {
         XCTAssertEqual(composerView.contentOffset.x, 0, accuracy: 0.5)
     }
 
+    func testTodayTodoDispatchKeepsScrollModeStableAndDefersFocusCleanly() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+
+        let driver = TodayDispatchRegressionDriver()
+        let host = UIHostingController(rootView: TodayDispatchRegressionProbe(store: store, driver: driver))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow
+        let previousRoot: UIViewController?
+        if let existing = scene?.windows.first {
+            window = existing
+            previousRoot = existing.rootViewController
+            existing.rootViewController = host
+            existing.makeKeyAndVisible()
+        } else if let scene {
+            window = UIWindow(windowScene: scene)
+            previousRoot = nil
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+            previousRoot = nil
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+        }
+        defer {
+            if let previousRoot { window.rootViewController = previousRoot }
+        }
+
+        try await Task.sleep(for: .milliseconds(250))
+        let initialComposer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: window))
+        XCTAssertTrue(initialComposer.isScrollEnabled, "ComposerUITextView must keep isScrollEnabled=true from init to avoid TextKit 2 mode flips on long Today drafts")
+        XCTAssertFalse(initialComposer.bounces, "Single-line composer must not bounce vertically")
+        if #available(iOS 18.0, *) {
+            XCTAssertFalse(initialComposer.supportsAdaptiveImageGlyph, "Plain-text chat composer must disable adaptive image glyphs")
+        }
+
+        // Switch to Today tab and dispatch a >5-line todo draft back to Chat
+        driver.selectToday?()
+        try await Task.sleep(for: .milliseconds(200))
+
+        let longTodoPrompt = "帮我推进这项待办：「梳理客户反馈重点并同步团队」（结合昨日会议记录整理优先级、负责人与本周推进节点，核对尚未回复的外部跟进事项，补充下周验收清单与风险边界，再整理一版可直接发群的简短同步结论形成行动清单）"
+        driver.dispatchTodo?(longTodoPrompt)
+
+        // Immediately after synchronous dispatch, deferred focus must not have synchronously fired inside the tab-switch transaction.
+        XCTAssertFalse(initialComposer.isFirstResponder, "Programmatic focus must defer past the tab-switch transaction")
+        try await Task.sleep(for: .milliseconds(450))
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: window))
+        XCTAssertTrue(composer.isScrollEnabled, "isScrollEnabled must remain true after importing a >5-line Today todo")
+        XCTAssertFalse(composer.bounces, "Composer must keep bounces=false permanently so layoutSubviews never mutates scroll mode")
+        XCTAssertTrue(composer.showsVerticalScrollIndicator)
+        XCTAssertEqual(composer.text, longTodoPrompt)
+        XCTAssertGreaterThan(composer.bounds.height, 80)
+        XCTAssertGreaterThan(composer.contentSize.height, composer.bounds.height, "Overflowing >5-line draft must remain vertically scrollable")
+        XCTAssertLessThan(composer.bounds.width, window.bounds.width - 80)
+        XCTAssertEqual(composer.contentOffset.x, 0, accuracy: 0.5)
+        XCTAssertTrue(composer.isFirstResponder, "Deferred Today todo dispatch must focus composer after transition settles")
+        XCTAssertEqual(composer.selectedRange.location, (longTodoPrompt as NSString).length, "Caret must land at the end of the prefilled Today todo")
+
+        // Clearing draft back to empty must still keep isScrollEnabled=true and reset vertical offset cleanly
+        store.setDraft("")
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(composer.isScrollEnabled, "Clearing draft must not toggle isScrollEnabled back to false")
+        XCTAssertFalse(composer.bounces, "Cleared composer must not bounce vertically")
+        XCTAssertEqual(composer.contentOffset.y, 0, accuracy: 0.5)
+        _ = composer.resignFirstResponder()
+    }
+
     private func findSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {
         if let match = root as? T { return match }
         for child in root.subviews {
@@ -259,6 +333,59 @@ private struct StatefulComposerProbe: View {
             prompt: "发消息给 MoMo",
             send: {}
         )
+    }
+}
+
+@MainActor
+private final class TodayDispatchRegressionDriver {
+    var selectToday: (() -> Void)?
+    var dispatchTodo: ((String) -> Void)?
+}
+
+private enum RegressionProbeTab: Hashable { case chat, today }
+
+private struct TodayDispatchRegressionProbe: View {
+    let store: RemoteTaskStore
+    let driver: TodayDispatchRegressionDriver
+    @State private var selectedTab: RegressionProbeTab = .chat
+    @State private var composerFocusToken: UInt64 = 0
+    @State private var todoFocusTask: Task<Void, Never>?
+
+    var body: some View {
+        TabView(selection: $selectedTab) {
+            Tab("聊天", systemImage: "bubble.left.and.bubble.right", value: .chat) {
+                NavigationStack {
+                    Color.clear
+                        .safeAreaInset(edge: .bottom) {
+                            ClientComposer(
+                                text: Binding(get: { store.draft }, set: { store.setDraft($0) }),
+                                store: store,
+                                prompt: "发消息给 MoMo",
+                                focusRequestToken: composerFocusToken,
+                                send: {}
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                        }
+                }
+            }
+            Tab("今日", systemImage: "sun.horizon", value: .today) {
+                NavigationStack { Text("今日待办") }
+            }
+        }
+        .onAppear {
+            driver.selectToday = { selectedTab = .today }
+            driver.dispatchTodo = { draft in
+                store.setDraft(draft)
+                selectedTab = .chat
+                todoFocusTask?.cancel()
+                todoFocusTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(220))
+                    guard !Task.isCancelled, selectedTab == .chat else { return }
+                    composerFocusToken &+= 1
+                }
+            }
+        }
     }
 }
 

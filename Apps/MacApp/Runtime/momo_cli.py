@@ -453,6 +453,97 @@ def _cmd_relabel_speakers(data: Path, args: argparse.Namespace) -> dict:
         store.close()
 
 
+def _cmd_today_todos(data: Path, args: argparse.Namespace) -> dict:
+    import interest_reading
+
+    store = interest_reading.InterestReadingStore(data)
+    act = args.action
+    day = (getattr(args, "day", None) or "").strip() or None
+
+    if act == "list":
+        return store.list_today_todos(
+            day,
+            category=getattr(args, "category", "all") or "all",
+            include_completed=not bool(getattr(args, "open_only", False)),
+            include_dismissed=bool(getattr(args, "include_dismissed", False)),
+        )
+    if act == "add":
+        title = (getattr(args, "title", None) or "").strip()
+        if not title:
+            raise ValueError("--title is required for action=add")
+        return store.create_today_todo(
+            day,
+            category=getattr(args, "category", None) or "work",
+            title=title,
+            detail=getattr(args, "detail", "") or "",
+            due=getattr(args, "due", "") or "",
+            source=getattr(args, "source", "") or "MoMo",
+            status=getattr(args, "status", None) or "confirmed",
+        )
+    if act == "update":
+        todo_id = (getattr(args, "todo_id", None) or "").strip()
+        if not todo_id:
+            raise ValueError("--todo-id is required for action=update")
+        kwargs: dict = {}
+        if day is not None:
+            kwargs["day"] = day
+        for field in ("title", "detail", "due", "category", "source", "status", "completion_hint"):
+            val = getattr(args, field, None)
+            if val is not None:
+                kwargs[field] = val
+        completed_raw = getattr(args, "completed", None)
+        if completed_raw is not None:
+            kwargs["completed"] = str(completed_raw).strip().lower() in ("1", "true", "yes", "on")
+        updated = store.update_today_todo(todo_id, **kwargs)
+        if updated is None:
+            return {"ok": False, "error": "Todo not found"}
+        return {"ok": True, "item": updated}
+    if act == "complete":
+        todo_id = (getattr(args, "todo_id", None) or "").strip()
+        if not todo_id:
+            raise ValueError("--todo-id is required for action=complete")
+        target_day = day or interest_reading.logical_today_day(data)
+        updated = store.toggle_todo(target_day, todo_id, not bool(getattr(args, "reopen", False)))
+        if updated is None:
+            return {"ok": False, "error": "Todo not found"}
+        return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
+    if act == "dismiss":
+        todo_id = (getattr(args, "todo_id", None) or "").strip()
+        if not todo_id:
+            raise ValueError("--todo-id is required for action=dismiss")
+        target_day = day or interest_reading.logical_today_day(data)
+        ok = store.dismiss_todo(target_day, todo_id)
+        if not ok:
+            return {"ok": False, "error": "Todo not found"}
+        return {"ok": True, "dismissed": True, "id": todo_id}
+    if act == "renew":
+        todo_id = (getattr(args, "todo_id", None) or "").strip()
+        if not todo_id:
+            raise ValueError("--todo-id is required for action=renew")
+        target_day = day or interest_reading.logical_today_day(data)
+        updated = store.renew_todo(target_day, todo_id)
+        if updated is None:
+            return {"ok": False, "error": "Todo not found"}
+        return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
+    if act == "refresh":
+        conn = json.loads((data / "connection.json").read_text(encoding="utf-8"))
+        api_key = (data / "api-key").read_text(encoding="utf-8").strip()
+        url = f"{conn['base_url'].rstrip('/')}/momo/v1/briefing/todos/refresh"
+        payload: dict = {"wait": bool(getattr(args, "wait", False))}
+        if day:
+            payload["day"] = day
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    raise ValueError(f"Unknown today-todos action: {act}")
+
+
 def _cmd_pim(data: Path, args: argparse.Namespace) -> dict:
     from apple_pim import ApplePIM
 
@@ -939,6 +1030,23 @@ def main() -> int:
     pim_cmd.add_argument("op")
     pim_cmd.add_argument("--args-json", default="{}")
 
+    todos_cmd = sub.add_parser("today-todos", help="List and maintain MoMo Today Todo List (Work & Life)")
+    todos_cmd.add_argument("action", choices=("list", "add", "update", "complete", "dismiss", "renew", "refresh"))
+    todos_cmd.add_argument("--day", default=None, help="Target YYYY-MM-DD day (defaults to logical today)")
+    todos_cmd.add_argument("--todo-id", default=None, help="Todo ID for update/complete/dismiss/renew")
+    todos_cmd.add_argument("--category", default=None, help="work, life, or all (for list)")
+    todos_cmd.add_argument("--title", default=None, help="Todo title")
+    todos_cmd.add_argument("--detail", default=None, help="Optional detail note")
+    todos_cmd.add_argument("--due", default=None, help="Optional due anchor (e.g. 今天, 本周五)")
+    todos_cmd.add_argument("--source", default=None, help="Short source label (default MoMo)")
+    todos_cmd.add_argument("--status", choices=("confirmed", "suggested"), default=None)
+    todos_cmd.add_argument("--completed", default=None, help="For action=update: true|false")
+    todos_cmd.add_argument("--completion-hint", dest="completion_hint", default=None, help="Gentle completion hint (<=24 chars)")
+    todos_cmd.add_argument("--open-only", action="store_true", help="For action=list: exclude completed todos")
+    todos_cmd.add_argument("--include-dismissed", action="store_true", help="For action=list: include dismissed todos")
+    todos_cmd.add_argument("--reopen", action="store_true", help="For action=complete: mark incomplete instead of completed")
+    todos_cmd.add_argument("--wait", action="store_true", help="For action=refresh: wait for re-extraction")
+
     brief_cmd = sub.add_parser("briefing", help="Inspect holistic morning briefing evidence or trigger live regeneration")
     brief_cmd.add_argument("--regenerate", action="store_true", help="Regenerate today's holistic Morning Briefing via gateway")
 
@@ -975,6 +1083,7 @@ def main() -> int:
         "web-search": _cmd_web_search,
         "web-extract": _cmd_web_extract,
         "pim": _cmd_pim,
+        "today-todos": _cmd_today_todos,
         "briefing": _cmd_briefing,
         "dream": _cmd_dream,
         "connectors": _cmd_connectors,

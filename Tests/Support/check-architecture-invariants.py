@@ -363,9 +363,10 @@ def main() -> int:
     client_controls = read("Apps/ClientUI/ClientControls.swift")
     composer_surface = read("Apps/ClientUI/ComposerSurface.swift")
     check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
+          and "@State private var nativeFocused" not in client_controls
           and "NativeComposerTextView(" in client_controls
           and "store?.hasDraftContent" in client_controls,
-          "ClientControls.swift: must use NativeComposerTextView on iOS, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
+          "ClientControls.swift: must use NativeComposerTextView on iOS, avoid @State nativeFocused rebuilds inside becomeFirstResponder, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
     check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
           and "markedTextRange == nil" in composer_surface
@@ -375,8 +376,12 @@ def main() -> int:
           and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
-          and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface,
-          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange/draftScopeID guards, vertical tap clamping, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
+          and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface
+          and "isScrollEnabled = true" in composer_surface
+          and "isScrollEnabled = shouldScroll" not in composer_surface
+          and "supportsAdaptiveImageGlyph = false" in composer_surface
+          and "private func scheduleFocus(" in composer_surface,
+          "ComposerSurface.swift: iOS composer must keep isScrollEnabled=true without TextKit 2 mode flips, disable adaptive image glyphs, defer programmatic focus off SwiftUI transactions, guard Chinese IME markedTextRange/draftScopeID, clamp vertical taps, and bound horizontal sizeThatFits/intrinsicContentSize")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
@@ -424,6 +429,23 @@ def main() -> int:
           and "test_superagent_runtime.py" in runner_py
           and "pnpm --dir Vendor/SuperAgent test" in ci_yml,
           "ci.yml & run-agent-runtime-tests.py: CI must run unified AgentRuntime tests (including superagent_runtime) and Vendor/SuperAgent checks")
+
+    # 20. Cross-source Today visible pulse contract & general Action Disclosure contract
+    mb_py = read("Apps/MacApp/Context/morning_briefing.py")
+    mr_py = read("Apps/MacApp/Context/memory_review.py")
+    sa_rt = read("Apps/MacApp/Runtime/superagent_runtime.py")
+    check("2–5 条" in mb_py
+          and "不再输出 `## 今日焦点与必办` 或 `## 卡片：`" in mb_py
+          and "## 今日焦点与必办\\n" not in mb_py
+          and "## 卡片：<简短行动标题" not in mb_py
+          and "无论来自哪一个外部渠道" in mb_py
+          and "2–5 条" in mr_py
+          and "不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`" in mr_py,
+          "morning_briefing.py & memory_review.py: Today briefing prompt must stay source-agnostic (2-5 visible pulse items) and omit UI-stripped ## 今日焦点与必办 / ## 卡片： sections")
+    check("行动知会原则" in sa_rt
+          and "仅当未对任何用户可见状态或外部对象做变更" in sa_rt
+          and "行动知会硬规则（通用，不限工具类型）" in sa_rt,
+          "superagent_runtime.py: MOMO_PROMPT_CONFIG must enforce general Action Disclosure across user-visible mutations while preserving [deposited] silent memory updates")
 
     # 21. Today reading cover OCR filtering/backfill/prefetch & Health/Telemetry poison-pill recovery
     ir_store_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")

@@ -464,6 +464,66 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotNil(store2.coverImageURL(for: item), "Throttled refresh must retry missing cover images")
     }
 
+    @MainActor
+    func testMarkStaleBypassesMinimumIntervalToReflectMoMoTodoEditsImmediately() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initial = TodayTodoItem(
+            id: "td_initial_1",
+            day: "2026-12-08",
+            category: .work,
+            title: "既有工作待办",
+            status: .confirmed,
+            completed: false,
+            origin: "manual"
+        )
+        let transport = TodaySyncMockTransport(
+            initialTodos: [initial],
+            embedSummariesInEdition: true,
+            availableDays: ["2026-12-08"]
+        )
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "workspace-stale-test")
+
+        await store.refresh(minimumInterval: 0)
+        XCTAssertEqual(store.todos.map(\.id), ["td_initial_1"])
+
+        // Server-side MoMo agent adds a new todo and completes the first one.
+        let completedFirst = TodayTodoItem(
+            id: "td_initial_1",
+            day: "2026-12-08",
+            category: .work,
+            title: "既有工作待办",
+            status: .confirmed,
+            completed: true,
+            origin: "manual"
+        )
+        let agentAdded = TodayTodoItem(
+            id: "tda_momo_2",
+            day: "2026-12-08",
+            category: .life,
+            title: "晚上去取顺丰快递",
+            source: "MoMo",
+            status: .confirmed,
+            completed: false,
+            origin: "momo"
+        )
+        await transport.setServerTodos([completedFirst, agentAdded])
+
+        // Without markStale(), throttled refresh skips network round-trip.
+        await store.refresh(minimumInterval: 60)
+        XCTAssertEqual(store.todos.map(\.id), ["td_initial_1"])
+        XCTAssertFalse(store.todos[0].completed)
+
+        // After markStale() (fired on run settled / assistant reply), throttled refresh fetches immediately.
+        store.markStale()
+        await store.refresh(minimumInterval: 60)
+        XCTAssertEqual(Set(store.todos.map(\.id)), Set(["td_initial_1", "tda_momo_2"]))
+        XCTAssertEqual(store.todos.first(where: { $0.id == "td_initial_1" })?.completed, true)
+    }
+
     // MARK: - Helpers
 
     private func makeTestJPEGData() -> Data {
@@ -574,6 +634,10 @@ private actor TodaySyncMockTransport: AgentTransport {
 
     func removeServerTodo(id: String) {
         todos.removeAll { $0.id == id }
+    }
+
+    func setServerTodos(_ items: [TodayTodoItem]) {
+        todos = items
     }
 
     func rollOverServerTodo(id: String, toDay: String, carriedDays: Int) {

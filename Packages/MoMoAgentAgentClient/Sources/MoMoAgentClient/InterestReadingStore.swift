@@ -290,6 +290,13 @@ public final class InterestReadingStore {
         return localImageURLs[filename]
     }
 
+    /// Marks cached Today edition freshness stale so the next tab appearance or refresh fetches immediately
+    /// without issuing an eager network request while the user is on another tab.
+    public func markStale() {
+        refreshedAt = .distantPast
+        editionFetchedAt.removeAll()
+    }
+
     public func refresh(minimumInterval: TimeInterval = 0) async {
         if let existing = refreshTask {
             await existing.value

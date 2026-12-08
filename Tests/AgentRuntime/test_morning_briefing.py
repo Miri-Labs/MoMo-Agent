@@ -335,6 +335,60 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("awaiting_reply", prompt)
         self.assertIn("客户端离线识别的发布口径", prompt)
 
+    def test_briefing_prompt_enforces_cross_source_visible_pulse_contract(self) -> None:
+        import connectors
+
+        store = ContextStore(self.data / "context")
+        try:
+            connectors._upsert_connector_item(
+                store,
+                item_id="email:msg:synthetic-contract-1",
+                connector="email",
+                item_type="email_message",
+                thread_id="thread:synthetic-contract-1",
+                title="Re: 供应商保密条款第 4 条确认",
+                sender="法务顾问 <counsel@example.com>",
+                channel="邮件 · 法务顾问",
+                content="请今天确认脱敏保留期是 30 天还是 90 天，明天终审签字。",
+                occurred_at=self.now_ts - 3 * 3600,
+                metadata={
+                    "is_self": False,
+                    "awaiting_reply": True,
+                    "policy_action": "allow",
+                },
+            )
+        finally:
+            store.close()
+
+        chat_db = ProductStore(self.data / "runtime/conversation.sqlite", {"assistant_id": "test"})
+        try:
+            bundle = morning_briefing.build_holistic_briefing_pack(self.data, chat_db.db, now=self.now_ts)
+        finally:
+            chat_db.db.close()
+
+        self.assertTrue(bundle["has_rich_context"])
+        self.assertIn("外部沟通", bundle["fallback"])
+
+        for daytime, expected_heading in (
+            (False, "## 昨日原音与推进脉络"),
+            (True, "## 今日脉络与最新进展"),
+        ):
+            prompt = morning_briefing.build_morning_briefing_prompt(
+                "2026-11-17",
+                bundle,
+                daytime_update=daytime,
+                local_time="15:30" if daytime else None,
+            )
+            self.assertIn(expected_heading, prompt)
+            self.assertNotIn(f"``{expected_heading}", prompt)
+            self.assertIn("2–5 条", prompt)
+            self.assertIn("不再输出 `## 今日焦点与必办` 或 `## 卡片：`", prompt)
+            self.assertNotIn("## 今日焦点与必办\n", prompt)
+            self.assertNotIn("## 卡片：<", prompt)
+            self.assertIn("无论来自哪一个外部渠道", prompt)
+            self.assertIn("供应商保密条款第 4 条确认", prompt)
+            self.assertNotIn("<核心业务/生活脉络2（如有）>", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
