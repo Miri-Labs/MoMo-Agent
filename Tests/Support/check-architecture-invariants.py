@@ -911,19 +911,24 @@ def main() -> int:
     admit_block = watch_runtime_swift[admit_idx:admit_end] if admit_idx != -1 and admit_end != -1 else ""
     sealed_idx = watch_runtime_swift.find("if hasSealedChunk {")
     sealed_block = watch_runtime_swift[sealed_idx:sealed_idx + 300] if sealed_idx != -1 else ""
+    compact_idx = watch_runtime_swift.find("store.compactStorageIfNeeded()")
+    compact_context = watch_runtime_swift[max(0, compact_idx - 350):compact_idx + 100] if compact_idx != -1 else ""
     check(
         admit_idx != -1
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
         and "pendingAudioSubmissionTimes.removeAll()" in admit_block
+        and "pendingChunkPage(after: previous, through: end, limit: 64)" in admit_block
         and sealed_idx != -1
         and "requestReconciliation(flushAudio: false)" in sealed_block
         and "requestReconciliation(flushAudio: true)" not in sealed_block
         and "reconciliationGraceInterval" in watch_runtime_swift
         and "pendingAudioSubmissionTimes" in watch_runtime_swift
         and "lastHistoricalAuditPageAt" not in watch_runtime_swift
-        and "compactStorageIfNeeded()" in watch_runtime_swift,
-        "WatchRuntime.swift: must preserve 5-minute unattended battery batching (hasSealedChunk flushAudio: false), guard periodic reconcileRequest with per-chunk submission grace timestamps, eliminate historical audit polling, and compact Watch SQLite storage",
+        and compact_idx != -1
+        and "worker == nil" in compact_context
+        and "captureState.activity != .recording" in compact_context,
+        "WatchRuntime.swift: must preserve 5-minute unattended battery batching (hasSealedChunk flushAudio: false), guard periodic reconcileRequest with per-chunk submission grace timestamps, eliminate historical audit polling, and run SQLite compaction strictly while capture is idle",
     )
     check(
         "actor VisionTitleCardClassifier" in interest_store_swift

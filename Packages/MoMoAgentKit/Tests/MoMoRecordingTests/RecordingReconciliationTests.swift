@@ -676,6 +676,25 @@ import MoMoContracts
         #expect(try await upgraded.reconciliationRoundIsComplete())
         let verifyDB = try RecordingDatabase(url: dbURL)
         #expect(try verifyDB.rows("PRAGMA auto_vacuum") { sqlite3_column_int64($0, 0) }.first == 2)
+
+        // Case 3: Stranded in-flight request_id IS NOT NULL on an incremental DB whose chunks were all confirmed
+        // and removed via direct Receipts (while the ReconcileResponse was lost).
+        let more = try await addChunks(3, startingAt: 40, fixture: fixture, store: upgraded)
+        let strandedRequest = try #require(await upgraded.nextReconciliationRequest(sourceDeviceID: source, beginNewRound: true))
+        for chunk in more {
+            let receipt = try Receipt(receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID,
+                chunkID: chunk.envelope.manifest.chunkID, audioSHA256: chunk.envelope.manifest.audioSHA256,
+                manifestSHA256: chunk.envelope.manifestSHA256)
+            _ = try await upgraded.applyReceipt(receipt)
+        }
+        #expect(try await upgraded.cleanupAcknowledgedChunks().count == 3)
+        #expect(try await !upgraded.reconciliationRoundIsComplete())
+
+        _ = try await upgraded.compactStorageIfNeeded()
+        #expect(try await upgraded.reconciliationRoundIsComplete(),
+                "Stranded request_id whose chunks are all removed must close so the next recording does not replay an obsolete request")
+        let lateReply = try response(strandedRequest) { _ in .unknown }
+        #expect(try await upgraded.applyReconciliationResponse(lateReply).ignored)
     }
 
     @Test func staleHighAudioBatchCursorClampsToMaxRowIDAndPreservesFiveMinuteBatching() async throws {

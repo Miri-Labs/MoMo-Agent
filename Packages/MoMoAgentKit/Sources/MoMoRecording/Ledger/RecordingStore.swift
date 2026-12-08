@@ -775,7 +775,7 @@ public actor RecordingStore {
             }
         }
         if !cleaned.isEmpty {
-            try pruneHistoricalLedger(batchLimit: max(1, min(limit, 512)))
+            try pruneHistoricalLedger(batchLimit: max(1, min(limit, 64)))
         }
         return cleaned
     }

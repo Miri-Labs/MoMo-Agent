@@ -536,6 +536,43 @@ extension RecordingStore {
                 if pruned == 0 { break }
             }
         }
+        // Close any stranded round (whether cursor < high_water with request_id NULL, or an in-flight
+        // request_id whose chunks have all already reached terminal removed/deleted states via direct Receipts).
+        if let round = try reconciliationRound() {
+            if let requestID = round.requestID {
+                let hasNonTerminalInRound = try !database.rows("""
+                    SELECT 1 FROM chunks
+                    WHERE rowid>? AND rowid<=?
+                      AND state NOT IN ('removed','deleted')
+                    LIMIT 1
+                    """, [.integer(round.cursor), .integer(round.highWater)]) { _ in true }.isEmpty
+                if !hasNonTerminalInRound {
+                    try database.transaction {
+                        try database.execute("UPDATE reconciliation_requests SET processed=1 WHERE id=?", [.text(requestID.uuidString)])
+                        try database.execute(
+                            "UPDATE reconciliation_round SET cursor=high_water, request_id=NULL WHERE id=1 AND request_id=?",
+                            [.text(requestID.uuidString)]
+                        )
+                    }
+                }
+            } else if round.cursor < round.highWater {
+                let hasUnresolvedInRound = try !database.rows("""
+                    SELECT 1 FROM chunks
+                    WHERE rowid>? AND rowid<=?
+                      AND state NOT IN ('acknowledged','removed','deleted')
+                    LIMIT 1
+                    """, [.integer(round.cursor), .integer(round.highWater)]) { _ in true }.isEmpty
+                if !hasUnresolvedInRound {
+                    try database.transaction {
+                        try database.execute(
+                            "UPDATE reconciliation_round SET cursor=high_water WHERE id=1 AND request_id IS NULL AND cursor=? AND high_water=?",
+                            [.integer(round.cursor), .integer(round.highWater)]
+                        )
+                    }
+                }
+            }
+        }
+
         let autoVacuum = try database.rows("PRAGMA auto_vacuum") { sqlite3_column_int64($0, 0) }.first ?? 0
         let freelistCount = try database.rows("PRAGMA freelist_count") { sqlite3_column_int64($0, 0) }.first ?? 0
         let pageSize = try database.rows("PRAGMA page_size") { sqlite3_column_int64($0, 0) }.first ?? 4096
@@ -551,25 +588,6 @@ extension RecordingStore {
             }
             try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return false
-        }
-
-        // Close any stranded round (e.g. after direct receipts drained remaining chunks) whose
-        // remaining (cursor, high_water] interval no longer contains unresolved chunks.
-        if let round = try reconciliationRound(), round.requestID == nil, round.cursor < round.highWater {
-            let hasUnresolvedInRound = try !database.rows("""
-                SELECT 1 FROM chunks
-                WHERE rowid>? AND rowid<=?
-                  AND state NOT IN ('acknowledged','removed','deleted')
-                LIMIT 1
-                """, [.integer(round.cursor), .integer(round.highWater)]) { _ in true }.isEmpty
-            if !hasUnresolvedInRound {
-                try database.transaction {
-                    try database.execute(
-                        "UPDATE reconciliation_round SET cursor=high_water WHERE id=1 AND request_id IS NULL AND cursor=? AND high_water=?",
-                        [.integer(round.cursor), .integer(round.highWater)]
-                    )
-                }
-            }
         }
 
         // Legacy auto_vacuum=NONE database: perform a single cursor-preserving VACUUM to switch
@@ -623,6 +641,11 @@ extension RecordingStore {
 
         try database.execute("PRAGMA auto_vacuum = INCREMENTAL")
         try database.execute("VACUUM")
+        defer {
+            queueIndex = nil
+            queueDataVersion = nil
+            database.acknowledgeChunkChanges()
+        }
 
         try database.transaction {
             try remapControlCursor("audio_batch", table: "chunks", keyColumn: "id", anchor: audioBatchAnchor, present: positions["audio_batch"] != nil)
@@ -642,9 +665,6 @@ extension RecordingStore {
             }
         }
 
-        queueIndex = nil
-        queueDataVersion = nil
-        database.acknowledgeChunkChanges()
         try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return true
     }

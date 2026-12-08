@@ -1561,6 +1561,8 @@ final class WatchRuntime {
                     _ = try await store.cleanupAcknowledgedChunks()
                     let compactionUptime = ProcessInfo.processInfo.systemUptime
                     if archiveState == .ready, localBulkSyncTask == nil,
+                       worker == nil, startup == nil, !finalizing,
+                       captureState.activity != .recording, captureState.activity != .starting,
                        compactionUptime - lastStorageCompactionAt >= Self.storageCompactionInterval {
                         lastStorageCompactionAt = compactionUptime
                         if (try? await store.compactStorageIfNeeded()) == true {
@@ -1825,7 +1827,7 @@ final class WatchRuntime {
                 pendingAudioSubmissionTimes.removeAll()
             } else if let previous, end > previous {
                 let now = ProcessInfo.processInfo.systemUptime
-                for entry in try await store.pendingChunkBatch(after: previous, through: end, limit: 4) {
+                for entry in try await store.pendingChunkPage(after: previous, through: end, limit: 64) {
                     let id = entry.chunk.envelope.manifest.chunkID
                     if pendingAudioSubmissionTimes[id] == nil {
                         pendingAudioSubmissionTimes[id] = now
