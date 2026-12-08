@@ -525,6 +525,7 @@ final class NativeComposerController {
     private var focusComposeTask: Task<Void, Never>?
     private var editingStateTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
+    private var sessionResetTask: Task<Void, Never>?
     private var didAutoRecoverThisFocus = false
     private var sawKeyboardPresentInCurrentFocus = false
     private var lastRecoveryAt: ContinuousClock.Instant?
@@ -573,6 +574,7 @@ final class NativeComposerController {
         cancelPendingFocus()
         cancelPendingComposeScroll()
         cancelRecoveryTask()
+        cancelSessionReset()
         textView = nil
         isFocused = false
         sawKeyboardPresentInCurrentFocus = false
@@ -582,6 +584,7 @@ final class NativeComposerController {
 
     func focus(moveCaretToEnd: Bool = false) {
         focusGeneration &+= 1
+        cancelSessionReset()
         guard let textView else {
             pendingFocus = (true, moveCaretToEnd)
             return
@@ -603,7 +606,7 @@ final class NativeComposerController {
         cancelPendingFocus()
         cancelPendingComposeScroll()
         cancelRecoveryTask()
-        isPerformingSessionReset = false
+        cancelSessionReset()
         guard let textView, textView.isFirstResponder else { return }
         KeyboardDiagnosticsLog.record("blur", details: "reason=\(reason) overlap=\(Int(lastKeyboardOverlap))")
         textView.resignFirstResponder()
@@ -620,12 +623,20 @@ final class NativeComposerController {
         cancelPendingComposeScroll()
         cancelRecoveryTask()
         if focused {
+            let resumingFromReset = isPerformingSessionReset
             lastFocusBeganAt = .now
-            didAutoRecoverThisFocus = false
+            didAutoRecoverThisFocus = resumingFromReset
             sawKeyboardPresentInCurrentFocus = false
             let lang = textView?.textInputMode?.primaryLanguage ?? "nil"
-            KeyboardDiagnosticsLog.record("beginEditing", details: "overlap=\(Int(lastKeyboardOverlap)) lang=\(lang) hw=\(hardwareKeyboardProvider())")
-            armPostFocusHealthWatchdog()
+            KeyboardDiagnosticsLog.record(
+                "beginEditing",
+                details: "overlap=\(Int(lastKeyboardOverlap)) lang=\(lang) hw=\(hardwareKeyboardProvider()) fromReset=\(resumingFromReset)"
+            )
+            // Bound automatic recovery to at most once per user-initiated focus so a persistently
+            // broken 3rd-party IME or unrecognized hardware keyboard never oscillates in a loop.
+            if !resumingFromReset {
+                armPostFocusHealthWatchdog()
+            }
         } else {
             lastFocusBeganAt = nil
             sawKeyboardPresentInCurrentFocus = false
@@ -685,6 +696,12 @@ final class NativeComposerController {
     private func cancelRecoveryTask() {
         recoveryTask?.cancel()
         recoveryTask = nil
+    }
+
+    private func cancelSessionReset() {
+        sessionResetTask?.cancel()
+        sessionResetTask = nil
+        isPerformingSessionReset = false
     }
 
     func resetEditingState() {
@@ -840,15 +857,24 @@ final class NativeComposerController {
 
     private func performBoundedSessionReset(on textView: ComposerUITextView) {
         recoveryAttemptCount += 1
+        lastRecoveryAt = .now
         focusGeneration &+= 1
         let gen = focusGeneration
+        sessionResetTask?.cancel()
+        sessionResetTask = nil
         isPerformingSessionReset = true
         textView.resignFirstResponder()
         let delay = resetReFocusDelay
-        Task { @MainActor [weak self, weak textView] in
-            defer { self?.isPerformingSessionReset = false }
-            try? await Task.sleep(for: delay)
-            guard let self, let textView,
+        sessionResetTask = Task { @MainActor [weak self, weak textView] in
+            defer {
+                if let self, self.focusGeneration == gen {
+                    self.isPerformingSessionReset = false
+                    self.sessionResetTask = nil
+                }
+            }
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled,
+                  let self, let textView,
                   self.focusGeneration == gen,
                   textView.window != nil,
                   self.activeAppStateProvider(),
@@ -1056,12 +1082,12 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         if contentOffset.x != 0 {
             contentOffset.x = 0
         }
+        recalculateHeightIfNeeded()
         let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + inset.top + inset.bottom)
-        let canScrollVertically = lastReportedHeight >= maxHeight - 0.5 && contentSize.height > bounds.height + 0.5
+        let canScrollVertically = textStorage.length > 0 && lastReportedHeight >= maxHeight - 0.5 && contentSize.height > bounds.height + 0.5
         if !canScrollVertically, contentOffset.y != 0 {
             contentOffset.y = 0
         }
-        recalculateHeightIfNeeded()
     }
 
     func updatePlaceholderVisibility() {
@@ -1217,6 +1243,9 @@ struct NativeComposerTextView: UIViewRepresentable {
         view.text = external
         coordinator.lastSyncedText = external
         view.updatePlaceholderVisibility()
+        if external.isEmpty, view.contentOffset != .zero {
+            view.setContentOffset(.zero, animated: false)
+        }
         view.setNeedsLayout()
         let hasText = !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if hasText != coordinator.lastHasText {

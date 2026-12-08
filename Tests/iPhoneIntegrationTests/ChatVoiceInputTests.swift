@@ -1879,7 +1879,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
                 "id": "m-\(i)",
                 "seq": i,
                 "role": i.isMultiple(of: 2) ? "assistant" : "user",
-                "content": "消息 \(i) 用于验证原生 UIKit keyboardLayoutGuide 聊天键盘架构。",
+                "content": "消息 \(i) 用于验证原生 UIKit composerBottomConstraint 聊天键盘架构。",
                 "created_at": now - Double(20 - i) * 60
             ])
         }
@@ -1926,13 +1926,13 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertLessThanOrEqual(baselineFrame.maxY, tabBarFrame.minY, "Composer must rest above UITabBar at baseline")
         XCTAssertGreaterThan(baselineFrame.maxY, tabBarFrame.minY - 40, "Baseline composer should sit snugly above UITabBar (composer=\(baselineFrame), tabBar=\(tabBarFrame))")
 
-        // 3. Focus lifts composer via UIKit view.keyboardLayoutGuide; tab switch resigns cleanly;
+        // 3. Focus lifts composer via UIKit composerBottomConstraint; tab switch resigns cleanly;
         //    returning to Chat lands back at exact baseline (never stranded with a blank white gap).
         XCTAssertTrue(composer.becomeFirstResponder())
         try await Task.sleep(for: .milliseconds(500))
         let focusedFrame = composer.convert(composer.bounds, to: window)
         XCTAssertTrue(composer.isFirstResponder)
-        XCTAssertLessThan(focusedFrame.maxY, baselineFrame.maxY - 120, "Keyboard layout guide must lift composer above keyboard (focused=\(focusedFrame), baseline=\(baselineFrame))")
+        XCTAssertLessThan(focusedFrame.maxY, baselineFrame.maxY - 120, "Explicit composerBottomConstraint must lift composer above keyboard (focused=\(focusedFrame), baseline=\(baselineFrame))")
 
         // Edge touch overlay must yield while composer is first responder.
         let edgeOverlay = try XCTUnwrap(
@@ -1964,6 +1964,9 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(composer.isFirstResponder, "didEnterBackground must resign active composer cleanly")
+
+        runtime.leavingForeground()
+        await runtime.background()
 
         // 4. Deterministic unit verification of NativeComposerController self-healing paths:
         let isolatedTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
@@ -2032,6 +2035,51 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         )
         XCTAssertEqual(ctrl.zombieResignCount, 1, "Silent keyboardDidHide after presentation must resign zombie first responder")
         XCTAssertFalse(isolatedTV.isFirstResponder)
+        ctrl.detach(isolatedTV)
+
+        // 5. Watchdog auto-recovery must stay bounded to AT MOST 1 attempt per user focus even when
+        //    keyboard overlap remains < 120pt well past watchdog + confirm + reset + cooldown.
+        final class FocusBridgeDelegate: NSObject, UITextViewDelegate {
+            let onFocus: (Bool) -> Void
+            init(onFocus: @escaping (Bool) -> Void) { self.onFocus = onFocus }
+            func textViewDidBeginEditing(_ textView: UITextView) { onFocus(true) }
+            func textViewDidEndEditing(_ textView: UITextView) { onFocus(false) }
+        }
+        let watchdogTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        // Collapsed 1pt custom inputView keeps real UIKit keyboard overlap < 120pt natively across
+        // becomeFirstResponder() / resignFirstResponder() so the watchdog exercises the real reset path.
+        watchdogTV.inputView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let watchdogVC = UIViewController()
+        watchdogVC.view.addSubview(watchdogTV)
+        window.rootViewController = watchdogVC
+        window.makeKeyAndVisible()
+
+        let watchdogCtrl = NativeComposerController()
+        watchdogCtrl.hardwareKeyboardProvider = { false }
+        watchdogCtrl.activeAppStateProvider = { true }
+        watchdogCtrl.autoRecoveryWatchdogDelay = .milliseconds(60)
+        watchdogCtrl.autoRecoveryConfirmDelay = .milliseconds(40)
+        watchdogCtrl.resetReFocusDelay = .milliseconds(25)
+        watchdogCtrl.recoveryCooldown = .milliseconds(80)
+        let bridge = FocusBridgeDelegate { focused in
+            watchdogCtrl.handleFocusChange(focused, onCompose: {})
+        }
+        watchdogTV.delegate = bridge
+        watchdogCtrl.attach(watchdogTV)
+
+        XCTAssertTrue(watchdogTV.becomeFirstResponder())
+        // Wait well past autoRecoveryWatchdogDelay + autoRecoveryConfirmDelay + resetReFocusDelay + recoveryCooldown
+        // (> 2 full cycles) while overlap stays < 120pt.
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertEqual(
+            watchdogCtrl.recoveryAttemptCount,
+            1,
+            "Watchdog auto-recovery must fire at most once per user focus and never oscillate in a resign/re-focus loop"
+        )
+        XCTAssertTrue(watchdogTV.isFirstResponder, "Composer should remain focused after its single bounded watchdog reset")
+        watchdogCtrl.detach(watchdogTV)
+        watchdogTV.delegate = nil
+        _ = bridge
     }
 
     func testPhoneSourcesReaderOffMainMotionCallbackNeverTrapsSwift6Isolation() async throws {
