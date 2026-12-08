@@ -585,6 +585,79 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(invalidated.triggered, "No-op Today refresh must not trigger redundant @Observable invalidations")
     }
 
+    @MainActor
+    func testPerDayAndPerImageObservationIsolationAndScrollDeferral() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpegData = makeTestJPEGData()
+        let itemA = InterestReadingItem(
+            id: "ir_iso_a",
+            day: "2026-12-08",
+            title: "文章 A",
+            source: "Source A",
+            url: "https://example.com/a",
+            hook: "Hook A",
+            reason: "Reason A",
+            topicSlug: "tech",
+            imageFile: "iso-a.jpg"
+        )
+        let itemB = InterestReadingItem(
+            id: "ir_iso_b",
+            day: "2026-12-08",
+            title: "文章 B",
+            source: "Source B",
+            url: "https://example.com/b",
+            hook: "Hook B",
+            reason: "Reason B",
+            topicSlug: "tech",
+            imageFile: "iso-b.jpg"
+        )
+        let transport = TodaySyncMockTransport(
+            initialTodos: [],
+            initialReadingItems: [itemA, itemB],
+            imageBytesByFilename: ["iso-a.jpg": jpegData, "iso-b.jpg": jpegData],
+            embedSummariesInEdition: true,
+            availableDays: ["2026-12-08", "2026-12-07"]
+        )
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "workspace-slot-isolation")
+
+        // While vertical scrolling is active, image Vision classification pauses cleanly until scroll settles.
+        store.setVerticalScrolling(true)
+        await store.refresh(minimumInterval: 0)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertNil(store.coverImageURL(for: itemA), "Cover Vision/publish must wait while vertical scrolling is active")
+
+        // Track Today's EditionSlot only: prefetching 2026-12-07 must NEVER invalidate 2026-12-08's slot.
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var hit = false
+            func mark() { lock.withLock { hit = true } }
+            var value: Bool { lock.withLock { hit } }
+        }
+        let todayEditionInvalidated = Flag()
+        withObservationTracking {
+            _ = store.cachedEdition(for: "2026-12-08")
+        } onChange: {
+            todayEditionInvalidated.mark()
+        }
+
+        store.setVerticalScrolling(false)
+        for _ in 0..<60 {
+            if store.coverImageURL(for: itemA) != nil && store.coverImageURL(for: itemB) != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(store.coverImageURL(for: itemA), "Cover A must resolve once vertical scrolling settles")
+        XCTAssertNotNil(store.coverImageURL(for: itemB), "Cover B must resolve once vertical scrolling settles")
+
+        // Trigger selecting/fetching neighbor day 2026-12-07 and confirm 2026-12-08's EditionSlot was not invalidated.
+        await store.selectDay("2026-12-07")
+        XCTAssertNotNil(store.cachedEdition(for: "2026-12-07"))
+        XCTAssertFalse(todayEditionInvalidated.value, "Mutating 2026-12-07 EditionSlot must never invalidate 2026-12-08 EditionSlot")
+    }
+
     // MARK: - Helpers
 
     private func makeTestJPEGData() -> Data {

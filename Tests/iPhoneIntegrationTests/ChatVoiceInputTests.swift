@@ -406,6 +406,8 @@ private final class ReproHTTPServer: @unchecked Sendable {
     var todayEditionDayCount = 1
     var todayEditionTodoCount = 1
     var todayEditionReadingCount = 0
+    var todayEditionIncludeImages = false
+    var briefingImagePayload: Data = Data()
     private var activeConnections: [NWConnection] = []
     private var _requestedPaths: [String] = []
     var requestedPaths: [String] { lock.withLock { _requestedPaths } }
@@ -521,7 +523,9 @@ private final class ReproHTTPServer: @unchecked Sendable {
                 let firstLine = lines.first ?? ""
                 let parts = firstLine.split(separator: " ")
                 let pathWithQuery = parts.count >= 2 ? String(parts[1]) : "/"
-                let path = pathWithQuery.split(separator: "?").first.map(String.init) ?? "/"
+                let split = pathWithQuery.split(separator: "?", maxSplits: 1)
+                let path = split.first.map(String.init) ?? "/"
+                let query = split.count > 1 ? String(split[1]) : ""
                 let contentLength = lines.dropFirst().compactMap { line -> Int? in
                     let kv = line.split(separator: ":", maxSplits: 1)
                     guard kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" else { return nil }
@@ -531,7 +535,7 @@ private final class ReproHTTPServer: @unchecked Sendable {
                 let neededEnd = bodyStart + contentLength
                 guard buf.count >= neededEnd else { break }
                 buf.removeSubrange(..<neededEnd)
-                self.route(path: path, on: conn)
+                self.route(path: path, query: query, on: conn)
                 if path.hasSuffix("/events") { return }
             }
             if isComplete || error != nil {
@@ -542,7 +546,7 @@ private final class ReproHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func route(path: String, on conn: NWConnection) {
+    private func route(path: String, query: String = "", on conn: NWConnection) {
         lock.withLock { _requestedPaths.append(path) }
         if lock.withLock({ holdNextCapabilitiesFlag }),
            path == "/v1/capabilities"
@@ -643,11 +647,27 @@ private final class ReproHTTPServer: @unchecked Sendable {
             sendJSON(on: conn, status: 200, object: ["revision": 1, "items": [], "next_cursor": NSNull()])
             return
         }
+        if path.hasPrefix("/momo/v1/briefing/reading/image/") {
+            let body = lock.withLock { briefingImagePayload }
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(body.count)\r\n\r\n"
+            var payload = Data(header.utf8)
+            payload.append(body)
+            conn.send(content: payload, completion: .contentProcessed { _ in })
+            return
+        }
         if path == "/momo/v1/briefing/edition" {
+            let requestedDay: String? = query
+                .split(separator: "&")
+                .compactMap { pair -> String? in
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    guard kv.count == 2, kv[0] == "day" else { return nil }
+                    return String(kv[1]).removingPercentEncoding
+                }
+                .first
             let respond: @Sendable () -> Void = { [weak self] in
                 guard let self else { return }
-                let (dayCount, todoCount, readingCount) = self.lock.withLock {
-                    (self.todayEditionDayCount, self.todayEditionTodoCount, self.todayEditionReadingCount)
+                let (dayCount, todoCount, readingCount, includeImages) = self.lock.withLock {
+                    (self.todayEditionDayCount, self.todayEditionTodoCount, self.todayEditionReadingCount, self.todayEditionIncludeImages)
                 }
                 let now = Int(Date().timeIntervalSince1970)
                 let formatter = DateFormatter()
@@ -669,10 +689,10 @@ private final class ReproHTTPServer: @unchecked Sendable {
                         "generated_at": now - offset * 86400
                     ])
                 }
-                let latestDay = days.first ?? "2026-12-08"
+                let latestDay = requestedDay ?? days.first ?? "2026-12-08"
                 let todos: [[String: Any]] = (0..<max(1, todoCount)).map { idx in
                     [
-                        "id": "t-\(idx)",
+                        "id": "t-\(latestDay)-\(idx)",
                         "day": latestDay,
                         "title": "待办事项 \(idx)：核对推进节奏与核心边界",
                         "detail": "确认上下游依赖与验证指标，避免阻塞下一阶段发布。",
@@ -682,18 +702,22 @@ private final class ReproHTTPServer: @unchecked Sendable {
                     ]
                 }
                 let readingItems: [[String: Any]] = (0..<max(0, readingCount)).map { idx in
-                    [
-                        "id": "r-\(idx)",
+                    var dict: [String: Any] = [
+                        "id": "r-\(latestDay)-\(idx)",
                         "day": latestDay,
                         "title": "延伸阅读文章 \(idx)：深入理解移动系统性能与并发架构",
                         "source": "Engineering Weekly",
-                        "url": "https://example.com/article-\(idx)",
-                        "hook": "为什么移动端的布局反馈环会导致主线程卡死",
+                        "url": "https://example.com/article-\(latestDay)-\(idx)",
+                        "hook": "为什么移动端的布局反馈环与主线程图片分类会导致滑动掉帧（\(latestDay) #\(idx)）",
                         "reason": "与你近期关注的 iOS / watchOS 稳定性排查高度相关",
                         "topic_slug": "systems-\(idx)",
                         "minutes": 6,
                         "opened": false
                     ]
+                    if includeImages {
+                        dict["image_file"] = "cover-\(latestDay)-\(idx).jpg"
+                    }
+                    return dict
                 }
                 let markdown = """
                 # 晨间简报 · \(latestDay)
@@ -1732,6 +1756,118 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(warmStats.drops100, 0, "Warm Today-loading tab switches had \(warmStats.drops100) >100ms frame drops (maxFrame=\(warmStats.maxFrameMs)ms)")
         XCTAssertTrue(burstStallsOver300.isEmpty, "Burst Today-loading tab switches had >300ms watchdog stalls: \(burstStallsOver300)")
         XCTAssertLessThan(burstMaxStall, 150.0, "Burst Today-loading tab switches stalled main thread \(burstMaxStall)ms")
+    }
+
+    func testTodayVerticalScrollWhileLoadingStaysSmooth() async throws {
+        // Generate a realistic 1280x800 JPEG photograph (non-title-card) to exercise cover download,
+        // Vision OCR classification, downsampled decode, and vertical scrolling concurrently.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 1280, height: 800))
+        let syntheticPhoto = renderer.image { ctx in
+            let colors = [UIColor(red: 0.18, green: 0.34, blue: 0.48, alpha: 1).cgColor,
+                          UIColor(red: 0.86, green: 0.54, blue: 0.32, alpha: 1).cgColor] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+                ctx.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 1280, y: 800), options: [])
+            }
+            UIColor.white.withAlphaComponent(0.25).setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 240, y: 180, width: 420, height: 420))
+        }
+        let jpegData = try XCTUnwrap(syntheticPhoto.jpegData(compressionQuality: 0.85))
+
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        server.todayEditionDayCount = 28
+        server.todayEditionTodoCount = 11
+        server.todayEditionReadingCount = 4
+        server.todayEditionIncludeImages = true
+        server.briefingImagePayload = jpegData
+
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(350))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host))
+        // Switch to Today tab first and wait for initial layout to populate the vertical ScrollView.
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 {
+            tbc.selectedTab = tbc.tabs[1]
+        }
+        for _ in 0..<60 {
+            if !runtime.remoteAgent.interestReading.items.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+
+        // Trigger a fresh Today reload + adjacent-day prefetch + memory sync while actively scrolling vertically!
+        server.setHoldBriefingEdition(true)
+        runtime.remoteAgent.interestReading.markStale()
+        let reloadTask = Task {
+            async let today: Void = runtime.remoteAgent.interestReading.refresh(minimumInterval: 0)
+            async let mems: Void = runtime.remoteAgent.context?.refreshMemories(minimumInterval: 0) ?? ()
+            await today
+            await mems
+        }
+
+        let probe = MainThreadFrameProbe()
+        probe.start()
+
+        // Find the active Today vertical UIScrollView (tallest contentSize.height among visible scroll views)
+        let scrollViews = Self.findAllSubviews(ofType: UIScrollView.self, in: host.view)
+        let verticalScroll = try XCTUnwrap(
+            scrollViews
+                .filter { $0.window != nil && !$0.isHidden && $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height + 50 }
+                .max { $0.contentSize.height < $1.contentSize.height },
+            "Expected scrollable Today vertical UIScrollView (found=\(scrollViews.map { "\($0.bounds.size)/\($0.contentSize)" }))"
+        )
+
+        var maxHeightJump: CGFloat = 0
+        var prevContentHeight = verticalScroll.contentSize.height
+        // Programmatic setContentOffset does not synthesize UIScrollView gesture phases;
+        // mirror SwiftUI's onScrollPhaseChange(.interacting -> .idle) during the active drag window.
+        runtime.remoteAgent.interestReading.setVerticalScrolling(true)
+        defer { runtime.remoteAgent.interestReading.setVerticalScrolling(false) }
+        let totalSteps = 120 // ~1.9s of continuous 60Hz vertical dragging during active load + prefetch + OCR
+        for step in 0..<totalSteps {
+            if step == 12 {
+                server.releaseHeldBriefingEditions()
+            }
+            let maxY = max(0, verticalScroll.contentSize.height - verticalScroll.bounds.height)
+            let progress = Double(step) / Double(max(1, totalSteps - 1))
+            let wave = progress < 0.5 ? (progress * 2.0) : ((1.0 - progress) * 2.0)
+            let targetY = CGFloat(wave) * maxY
+            verticalScroll.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
+            verticalScroll.layoutIfNeeded()
+            let curHeight = verticalScroll.contentSize.height
+            let delta = abs(curHeight - prevContentHeight)
+            if delta > maxHeightJump { maxHeightJump = delta }
+            prevContentHeight = curHeight
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        await reloadTask.value
+        let stats = probe.stopAndReset()
+        runtime.remoteAgent.interestReading.setVerticalScrolling(false)
+        // Confirm deferred neighbor-day prefetch still warms cleanly once scrolling settles.
+        try await Task.sleep(for: .milliseconds(350))
+        runtime.leavingForeground()
+        await runtime.background()
+
+        fputs("[REPRO_TODAY_SCROLL] maxFrameMs=\(stats.maxFrameMs) maxTurnMs=\(stats.maxTurnMs) drops33=\(stats.drops33) drops100=\(stats.drops100) cpuMs=\(stats.cpuMs) maxHeightJump=\(maxHeightJump) contentH=\(verticalScroll.contentSize.height)\n", stderr)
+        XCTAssertLessThan(maxHeightJump, 1.0, "Today vertical scroll content height jumped \(maxHeightJump)pt during refresh/image arrival")
+        XCTAssertEqual(stats.drops100, 0, "Today vertical scroll while loading dropped >100ms frames: maxFrameMs=\(stats.maxFrameMs) drops100=\(stats.drops100)")
+        XCTAssertLessThan(stats.maxTurnMs, 45.0, "Today vertical scroll while loading had main-thread turn stall \(stats.maxTurnMs)ms (maxFrameMs=\(stats.maxFrameMs), drops33=\(stats.drops33))")
+        XCTAssertLessThan(stats.drops33, 3, "Today vertical scroll while loading had \(stats.drops33) >33ms frame drops (maxFrameMs=\(stats.maxFrameMs))")
     }
 
     private func switchTabs(
