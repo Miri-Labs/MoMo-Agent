@@ -900,26 +900,30 @@ def main() -> int:
         and "allowHistoricalAudit" not in reconcile_swift
         and "retentionInterval: TimeInterval = 86_400" in reconcile_swift
         and "func compactStorageIfNeeded(" in reconcile_swift
+        and "if admitted > maxRowID" in reconcile_swift
         and "PRAGMA auto_vacuum = INCREMENTAL" in recording_db_swift
-        and "PRAGMA incremental_vacuum(" in reconcile_swift,
-        "RecordingReconciliation.swift / RecordingDatabase.swift: must eliminate full-history removed-chunk audits, tighten retention to 24h, and enable incremental SQLite compaction",
+        and "PRAGMA incremental_vacuum(" in reconcile_swift
+        and "SELECT r.rowid,r.application FROM receipts r\n                JOIN chunks c ON c.id=r.chunk_id" in recording_store_swift,
+        "RecordingReconciliation.swift / RecordingStore.swift / RecordingDatabase.swift: must eliminate full-history removed-chunk audits, join chunks in receipt outbox queries, tighten retention to 24h, clamp audio_batch across VACUUM, and enable incremental SQLite compaction",
     )
     admit_idx = watch_runtime_swift.find("private func admitAudioBatch(")
-    admit_block = watch_runtime_swift[admit_idx:admit_idx + 800] if admit_idx != -1 else ""
+    admit_end = watch_runtime_swift.find("private func submitFileBatch(", admit_idx) if admit_idx != -1 else -1
+    admit_block = watch_runtime_swift[admit_idx:admit_end] if admit_idx != -1 and admit_end != -1 else ""
     sealed_idx = watch_runtime_swift.find("if hasSealedChunk {")
     sealed_block = watch_runtime_swift[sealed_idx:sealed_idx + 300] if sealed_idx != -1 else ""
     check(
         admit_idx != -1
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
+        and "pendingAudioSubmissionTimes.removeAll()" in admit_block
         and sealed_idx != -1
         and "requestReconciliation(flushAudio: false)" in sealed_block
         and "requestReconciliation(flushAudio: true)" not in sealed_block
         and "reconciliationGraceInterval" in watch_runtime_swift
-        and "oldestPendingAudioSubmissionAt" in watch_runtime_swift
+        and "pendingAudioSubmissionTimes" in watch_runtime_swift
         and "lastHistoricalAuditPageAt" not in watch_runtime_swift
         and "compactStorageIfNeeded()" in watch_runtime_swift,
-        "WatchRuntime.swift: must preserve 5-minute unattended battery batching (hasSealedChunk flushAudio: false), guard periodic reconcileRequest with a grace window after audio admission, eliminate historical audit polling, and compact Watch SQLite storage",
+        "WatchRuntime.swift: must preserve 5-minute unattended battery batching (hasSealedChunk flushAudio: false), guard periodic reconcileRequest with per-chunk submission grace timestamps, eliminate historical audit polling, and compact Watch SQLite storage",
     )
     check(
         "actor VisionTitleCardClassifier" in interest_store_swift

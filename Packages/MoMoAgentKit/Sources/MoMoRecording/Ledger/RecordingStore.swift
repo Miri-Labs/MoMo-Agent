@@ -146,7 +146,12 @@ public actor RecordingStore {
                 try db.execute("DELETE FROM reconciliation_receipt_holds")
                 try db.execute("DELETE FROM reconciliation_file_actions WHERE action='retry'")
                 try db.execute("DELETE FROM control_positions WHERE kind IN ('history_audit_cursor','history_audit_high_water')")
-                try db.execute("UPDATE reconciliation_round SET full_history=0 WHERE id=1 AND full_history!=0")
+                try db.execute("""
+                    UPDATE reconciliation_round
+                    SET full_history=0,
+                        cursor=CASE WHEN request_id IS NULL THEN high_water ELSE cursor END
+                    WHERE id=1 AND full_history!=0
+                    """)
             }
         }
         self.database = db
@@ -317,7 +322,16 @@ public actor RecordingStore {
         let query: String
         switch kind {
         case .capture: query = "SELECT rowid,payload FROM capture_events WHERE session_id NOT IN (SELECT session_id FROM deletions) AND id NOT IN (SELECT id FROM control_deliveries) AND rowid>? ORDER BY rowid LIMIT ?"
-        case .receipt: query = "SELECT rowid,application FROM receipts WHERE delivered=0 AND rowid>? AND COALESCE(application_id,json_extract(CAST(application AS TEXT),'$.messageID')) NOT IN (SELECT id FROM control_deliveries) ORDER BY rowid LIMIT ?"
+        case .receipt:
+            query = """
+                SELECT r.rowid,r.application FROM receipts r
+                JOIN chunks c ON c.id=r.chunk_id
+                WHERE r.delivered=0 AND r.rowid>?
+                  AND c.state IN ('acknowledged','removed')
+                  AND c.session_id NOT IN (SELECT session_id FROM deletions)
+                  AND COALESCE(r.application_id,json_extract(CAST(r.application AS TEXT),'$.messageID')) NOT IN (SELECT id FROM control_deliveries)
+                ORDER BY r.rowid LIMIT ?
+                """
         case .deletion: query = "SELECT rowid,application FROM deletion_applications WHERE completed=1 AND rowid>? AND json_extract(CAST(application AS TEXT),'$.messageID') NOT IN (SELECT id FROM control_deliveries) ORDER BY rowid LIMIT ?"
         }
         return try database.rows(query, [.integer(sequence), .integer(Int64(min(32, max(0, limit))))]) { row in
@@ -526,7 +540,13 @@ public actor RecordingStore {
 
     /// Retained after transmission for receipt-application replay; this does not add another acknowledgment layer.
     public func pendingReceiptApplications() throws -> [ReceiptApplied] {
-        try database.rows("SELECT application FROM receipts ORDER BY rowid") { try decode(ReceiptApplied.self, RecordingDatabase.data($0, 0)) }
+        try database.rows("""
+            SELECT r.application FROM receipts r
+            JOIN chunks c ON c.id=r.chunk_id
+            WHERE c.state IN ('acknowledged','removed')
+              AND c.session_id NOT IN (SELECT session_id FROM deletions)
+            ORDER BY r.rowid
+            """) { try decode(ReceiptApplied.self, RecordingDatabase.data($0, 0)) }
     }
 
     /// Reuse only a durable, still-authoritative receipt for an acknowledged or removed chunk.

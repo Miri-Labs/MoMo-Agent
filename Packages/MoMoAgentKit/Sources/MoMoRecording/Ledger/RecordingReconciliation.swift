@@ -208,9 +208,17 @@ extension RecordingStore {
 
     /// Admission survives restart; a released batch keeps draining while newer chunks wait.
     public func audioTransferBatchEnd(now: Date = Date(), force: Bool = false) throws -> Int64 {
-        let admitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
+        let maxRowID = try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks", read: { sqlite3_column_int64($0, 0) }).first ?? 0
+        var admitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
             sqlite3_column_int64($0, 0)
         }).first ?? 0
+        if admitted > maxRowID {
+            admitted = maxRowID
+            try database.execute(
+                "INSERT INTO control_positions(kind,position) VALUES('audio_batch',?) ON CONFLICT(kind) DO UPDATE SET position=excluded.position",
+                [.integer(admitted)]
+            )
+        }
         guard let first = try pendingChunkBatch(after: admitted, limit: 1).first else { return admitted }
         let manifest = first.chunk.envelope.manifest
         let duration = Double(manifest.frames.count) / manifest.timebaseHz
@@ -232,7 +240,7 @@ extension RecordingStore {
             }
         }
         guard force || ended || marked || now >= deadline || now.timeIntervalSince(manifest.sealedAt) < -5 else { return admitted }
-        let end = try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks", read: { sqlite3_column_int64($0, 0) }).first ?? 0
+        let end = maxRowID
         try database.transaction {
             try database.execute("INSERT INTO control_positions(kind,position) VALUES('audio_batch',?) ON CONFLICT(kind) DO UPDATE SET position=excluded.position", [.integer(end)])
             if marked { try database.execute("DELETE FROM control_positions WHERE kind='audio_mark'") }
@@ -241,9 +249,11 @@ extension RecordingStore {
     }
 
     public func nextAudioBatchDelay(now: Date = Date()) throws -> TimeInterval? {
-        let admitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
+        let maxRowID = try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks", read: { sqlite3_column_int64($0, 0) }).first ?? 0
+        let rawAdmitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
             sqlite3_column_int64($0, 0)
         }).first ?? 0
+        let admitted = min(rawAdmitted, maxRowID)
         guard let first = try pendingChunkBatch(after: admitted, limit: 1).first else { return nil }
         let manifest = first.chunk.envelope.manifest
         let duration = Double(manifest.frames.count) / manifest.timebaseHz
@@ -496,7 +506,11 @@ extension RecordingStore {
                 DELETE FROM control_deliveries
                 WHERE id NOT IN (SELECT id FROM capture_events)
                   AND id NOT IN (SELECT application_id FROM receipts WHERE application_id IS NOT NULL)
-                  AND id NOT IN (SELECT json_extract(CAST(application AS TEXT), '$.messageID') FROM deletion_applications)
+                  AND id NOT IN (
+                      SELECT json_extract(CAST(application AS TEXT), '$.messageID')
+                      FROM deletion_applications
+                      WHERE json_extract(CAST(application AS TEXT), '$.messageID') IS NOT NULL
+                  )
                   AND rowid NOT IN (SELECT rowid FROM control_deliveries ORDER BY rowid DESC LIMIT ?)
                 """, [.integer(Int64(retainedProcessedRequests))])
 
@@ -537,6 +551,25 @@ extension RecordingStore {
             }
             try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return false
+        }
+
+        // Close any stranded round (e.g. after direct receipts drained remaining chunks) whose
+        // remaining (cursor, high_water] interval no longer contains unresolved chunks.
+        if let round = try reconciliationRound(), round.requestID == nil, round.cursor < round.highWater {
+            let hasUnresolvedInRound = try !database.rows("""
+                SELECT 1 FROM chunks
+                WHERE rowid>? AND rowid<=?
+                  AND state NOT IN ('acknowledged','removed','deleted')
+                LIMIT 1
+                """, [.integer(round.cursor), .integer(round.highWater)]) { _ in true }.isEmpty
+            if !hasUnresolvedInRound {
+                try database.transaction {
+                    try database.execute(
+                        "UPDATE reconciliation_round SET cursor=high_water WHERE id=1 AND request_id IS NULL AND cursor=? AND high_water=?",
+                        [.integer(round.cursor), .integer(round.highWater)]
+                    )
+                }
+            }
         }
 
         // Legacy auto_vacuum=NONE database: perform a single cursor-preserving VACUUM to switch
