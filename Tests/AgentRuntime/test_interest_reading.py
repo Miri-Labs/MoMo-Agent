@@ -829,6 +829,211 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertIn("拉回今日", fb_block)
         self.assertIn("准备季度复盘材料", fb_block)
 
+    async def test_momo_internal_pim_bridge_and_cli_maintain_today_todos_end_to_end(self) -> None:
+        import momo_cli
+
+        self.gateway.bridge_secret = "test-bridge-secret"
+        bridge_headers = {"x-momo-bridge": "test-bridge-secret"}
+        api_headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
+
+        # Seed a yesterday briefing so we also prove today's todo-only edition surfaces first!
+        store = ir.InterestReadingStore(self.data_dir)
+        store.save_briefing_edition("2026-12-07", "# 晨间简报 · 2026-12-07\n\n昨日内容", now=1_796_500_000.0)
+
+        # 1. Create a work todo via internal SuperAgent PIM bridge
+        create_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={
+                "op": "create_today_todo",
+                "args": {
+                    "day": "2026-12-08",
+                    "category": "work",
+                    "title": "向 Haoyu 确认发布窗口",
+                    "detail": "先核对测试报告结论",
+                    "due": "今天 16:00",
+                    "source": "近期对话",
+                },
+            },
+        )
+        self.assertEqual(create_resp.status, 200)
+        created = await create_resp.json()
+        self.assertTrue(created["ok"])
+        self.assertTrue(created["created"])
+        self.assertFalse(created["deduplicated"])
+        todo_id = created["item"]["id"]
+        self.assertEqual(created["item"]["status"], "confirmed")
+        self.assertEqual(created["item"]["origin"], "momo")
+        # Creating a todo must NOT populate todo_editions (which would suppress scheduled morning extraction)
+        self.assertFalse(store.has_todos_for_day("2026-12-08"))
+
+        # 2. Normalized-title deduplication against open items
+        dup_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={
+                "op": "create_today_todo",
+                "args": {
+                    "day": "2026-12-08",
+                    "category": "work",
+                    "title": "向Haoyu确认发布窗口！",
+                },
+            },
+        )
+        self.assertEqual(dup_resp.status, 200)
+        dup_body = await dup_resp.json()
+        self.assertTrue(dup_body["ok"])
+        self.assertFalse(dup_body["created"])
+        self.assertTrue(dup_body["deduplicated"])
+        self.assertEqual(dup_body["item"]["id"], todo_id)
+
+        # 3. Todo-only day appears as the default latest Today edition on iPhone/Mac!
+        edition_resp = await self.client.get("/momo/v1/briefing/edition", headers=api_headers)
+        self.assertEqual(edition_resp.status, 200)
+        edition = await edition_resp.json()
+        self.assertEqual(edition["day"], "2026-12-08")
+        self.assertIn("2026-12-08", edition["available_days"])
+        self.assertEqual([t["id"] for t in edition["todos"]], [todo_id])
+
+        # 4. Update title, due, category, and gentle completion_hint via bridge
+        upd_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={
+                "op": "update_today_todo",
+                "args": {
+                    "todo_id": todo_id,
+                    "due": "明天 10:00",
+                    "detail": "带上回归测试指标",
+                    "completion_hint": "飞书似已回复",
+                },
+            },
+        )
+        self.assertEqual(upd_resp.status, 200)
+        upd_body = await upd_resp.json()
+        self.assertTrue(upd_body["ok"])
+        self.assertEqual(upd_body["item"]["due"], "明天 10:00")
+        self.assertEqual(upd_body["item"]["completion_hint"], "飞书似已回复")
+
+        # 5. Complete via bridge (clears completion_hint and records completed feedback)
+        comp_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={"op": "complete_today_todo", "args": {"day": "2026-12-08", "todo_id": todo_id, "completed": True}},
+        )
+        self.assertEqual(comp_resp.status, 200)
+        comp_body = await comp_resp.json()
+        self.assertTrue(comp_body["ok"])
+        self.assertTrue(comp_body["item"]["completed"])
+        self.assertEqual(comp_body["item"]["completion_hint"], "")
+
+        # 6. Aging backlog item can be renewed via bridge & listed with is_aging_backlog flag
+        old_item = store.add_manual_todo("2026-12-01", "life", "预约宠物年度体检", now=1_796_000_000.0)
+        list_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={"op": "list_today_todos", "args": {"day": "2026-12-08", "include_completed": True}},
+        )
+        self.assertEqual(list_resp.status, 200)
+        listed = await list_resp.json()
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["counts"]["aging_backlog"], 1)
+        by_id = {it["id"]: it for it in listed["todos"]}
+        self.assertTrue(by_id[old_item["id"]]["is_aging_backlog"])
+        self.assertEqual(by_id[old_item["id"]]["carried_days"], 7)
+
+        renew_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={"op": "renew_today_todo", "args": {"day": "2026-12-08", "todo_id": old_item["id"]}},
+        )
+        self.assertEqual(renew_resp.status, 200)
+        renewed = await renew_resp.json()
+        self.assertTrue(renewed["ok"])
+        self.assertEqual(renewed["item"]["carried_days"], 0)
+        self.assertFalse(renewed["item"]["is_aging_backlog"])
+
+        # 7. Dismiss via bridge & verify unknown id returns ok=False
+        dis_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={"op": "dismiss_today_todo", "args": {"day": "2026-12-08", "todo_id": old_item["id"]}},
+        )
+        self.assertEqual(dis_resp.status, 200)
+        self.assertTrue((await dis_resp.json())["dismissed"])
+
+        missing_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={"op": "update_today_todo", "args": {"todo_id": "td_does_not_exist", "title": "x"}},
+        )
+        self.assertEqual(missing_resp.status, 200)
+        self.assertFalse((await missing_resp.json())["ok"])
+
+        # 8. Refresh via bridge schedules background extraction and returns current list
+        scheduled_days: list[str] = []
+        self.gateway._schedule_today_todos = lambda d, force=False: scheduled_days.append(f"{d}:{force}") or None
+        ref_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={"op": "refresh_today_todos", "args": {"day": "2026-12-08", "wait": False}},
+        )
+        self.assertEqual(ref_resp.status, 200)
+        self.assertEqual(scheduled_days, ["2026-12-08:True"])
+
+        # 9. Isolated Dream memory sessions remain barred from mutating Today todos
+        dream_resp = await self.client.post(
+            "/momo/internal/superagent/pim",
+            headers=bridge_headers,
+            json={
+                "memory_session_id": "momo-review-123",
+                "read_only": False,
+                "op": "create_today_todo",
+                "args": {"category": "work", "title": "不应允许 Dream 写入"},
+            },
+        )
+        self.assertEqual(dream_resp.status, 409)
+
+        # 10. CLI `today-todos` subcommand works cleanly against the same store
+        import argparse
+        cli_add = momo_cli._cmd_today_todos(
+            self.data_dir,
+            argparse.Namespace(
+                action="add", day="2026-12-08", category="life", title="晚上去取快递",
+                detail="丰巢柜", due="今晚", source="MoMo", status="confirmed",
+            ),
+        )
+        self.assertTrue(cli_add["ok"] and cli_add["created"])
+        cli_id = cli_add["item"]["id"]
+        cli_upd = momo_cli._cmd_today_todos(
+            self.data_dir,
+            argparse.Namespace(
+                action="update", day=None, todo_id=cli_id, title=None, detail="南门丰巢柜",
+                due=None, category=None, source=None, status=None, completed="true", completion_hint=None,
+            ),
+        )
+        self.assertTrue(cli_upd["ok"] and cli_upd["item"]["completed"])
+        self.assertEqual(cli_upd["item"]["detail"], "南门丰巢柜")
+        cli_list = momo_cli._cmd_today_todos(
+            self.data_dir,
+            argparse.Namespace(action="list", day="2026-12-08", category="life", open_only=False, include_dismissed=False),
+        )
+        self.assertIn(cli_id, [t["id"] for t in cli_list["todos"]])
+
+        # 11. Editing an unconfirmed auto suggestion promotes it to confirmed so save_auto_todos preserves it
+        autos = store.save_auto_todos(
+            "2026-12-08",
+            [{"category": "work", "title": "梳理季度复盘提纲", "source": "项目笔记"}],
+            now=time.time(),
+        )
+        auto_item = next(t for t in autos if t["title"] == "梳理季度复盘提纲")
+        self.assertEqual(auto_item["status"], "suggested")
+        promoted = store.update_today_todo(auto_item["id"], due="周五前")
+        self.assertIsNotNone(promoted)
+        self.assertEqual(promoted["status"], "confirmed")
+        after_auto = store.save_auto_todos("2026-12-08", [], now=time.time())
+        self.assertIn(auto_item["id"], [t["id"] for t in after_auto])
+
 
 class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
     def test_natural_day_boundary_prevents_premature_overnight_rollover(self) -> None:

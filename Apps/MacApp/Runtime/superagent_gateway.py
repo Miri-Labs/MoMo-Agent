@@ -161,6 +161,13 @@ _MEMORY_WRITE_OPS = frozenset({
     "update_core_memory", "exclude_recording_speaker", "relabel_recording_speakers",
     "read_daily_evidence",
 })
+_TODAY_TODO_READ_OPS = frozenset({
+    "list_today_todos",
+})
+_TODAY_TODO_WRITE_OPS = frozenset({
+    "create_today_todo", "update_today_todo", "complete_today_todo",
+    "dismiss_today_todo", "renew_today_todo", "refresh_today_todos",
+})
 
 
 def search_recording_evidence(data, args):
@@ -5769,12 +5776,115 @@ class SuperAgentGateway:
                 res = await asyncio.to_thread(self._run_memory_tool_op, op, args)
                 ok = bool(res.get("success", True)) and "error" not in res
                 return web.json_response({"ok": ok, **res})
+            if op in (_TODAY_TODO_READ_OPS | _TODAY_TODO_WRITE_OPS):
+                res = await self._run_today_todo_tool_op(op, args)
+                return web.json_response(res)
             result = await self.pim.call(op, args)
             return web.json_response(result)
         except PermissionError as error:
             return web.json_response({"error": str(error)}, status=409)
         except (ValueError, RuntimeError, OSError, TimeoutError, sqlite3.Error) as error:
             return web.json_response({"error": str(error)}, status=400)
+
+    async def _run_today_todo_tool_op(self, op: str, args: dict) -> dict:
+        import interest_reading
+
+        store = interest_reading.InterestReadingStore(self.data)
+        if op == "list_today_todos":
+            day = str(args.get("day") or "").strip() or None
+            category = str(args.get("category") or "all").strip().lower()
+            include_completed = bool(args.get("include_completed", True))
+            include_dismissed = bool(args.get("include_dismissed", False))
+            return await asyncio.to_thread(
+                store.list_today_todos,
+                day,
+                category=category,
+                include_completed=include_completed,
+                include_dismissed=include_dismissed,
+            )
+
+        if op == "create_today_todo":
+            day = str(args.get("day") or "").strip() or None
+            category = str(args.get("category") or "work").strip().lower()
+            title = str(args.get("title") or "")
+            detail = str(args.get("detail") or "")
+            due = str(args.get("due") or "")
+            source = str(args.get("source") or "MoMo")
+            status = str(args.get("status") or "confirmed").strip().lower()
+            return await asyncio.to_thread(
+                store.create_today_todo,
+                day,
+                category=category,
+                title=title,
+                detail=detail,
+                due=due,
+                source=source,
+                status=status,
+            )
+
+        if op == "update_today_todo":
+            todo_id = str(args.get("todo_id") or "").strip()
+            if not todo_id:
+                raise ValueError("todo_id is required")
+            kwargs: dict = {}
+            for key in ("day", "title", "detail", "due", "category", "source", "status", "completed", "completion_hint"):
+                if key in args and args[key] is not None:
+                    kwargs[key] = args[key]
+            updated = await asyncio.to_thread(store.update_today_todo, todo_id, **kwargs)
+            if updated is None:
+                return {"ok": False, "error": "Todo not found"}
+            return {"ok": True, "item": updated}
+
+        if op == "complete_today_todo":
+            todo_id = str(args.get("todo_id") or "").strip()
+            if not todo_id:
+                raise ValueError("todo_id is required")
+            day = str(args.get("day") or interest_reading.logical_today_day(self.data)).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise ValueError("Invalid day format (expected YYYY-MM-DD)")
+            completed = bool(args.get("completed", True))
+            updated = await asyncio.to_thread(store.toggle_todo, day, todo_id, completed)
+            if updated is None:
+                return {"ok": False, "error": "Todo not found"}
+            return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
+
+        if op == "dismiss_today_todo":
+            todo_id = str(args.get("todo_id") or "").strip()
+            if not todo_id:
+                raise ValueError("todo_id is required")
+            day = str(args.get("day") or interest_reading.logical_today_day(self.data)).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise ValueError("Invalid day format (expected YYYY-MM-DD)")
+            ok = await asyncio.to_thread(store.dismiss_todo, day, todo_id)
+            if not ok:
+                return {"ok": False, "error": "Todo not found"}
+            return {"ok": True, "dismissed": True, "id": todo_id}
+
+        if op == "renew_today_todo":
+            todo_id = str(args.get("todo_id") or "").strip()
+            if not todo_id:
+                raise ValueError("todo_id is required")
+            day = str(args.get("day") or interest_reading.logical_today_day(self.data)).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise ValueError("Invalid day format (expected YYYY-MM-DD)")
+            updated = await asyncio.to_thread(store.renew_todo, day, todo_id)
+            if updated is None:
+                return {"ok": False, "error": "Todo not found"}
+            return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
+
+        if op == "refresh_today_todos":
+            day = str(args.get("day") or interest_reading.logical_today_day(self.data)).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise ValueError("Invalid day format (expected YYYY-MM-DD)")
+            wait_sync = bool(args.get("wait", False))
+            task = self._schedule_today_todos(day, force=True)
+            if wait_sync and task is not None:
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=18.0)
+            listed = await asyncio.to_thread(store.list_today_todos, day)
+            return {**listed, "todos_generating": self._is_today_todos_running()}
+
+        raise ValueError(f"Unknown Today todo operation: {op}")
 
     async def handle_internal_context(self, request: web.Request) -> web.Response:
         if refused := self._check_bridge_secret(request):

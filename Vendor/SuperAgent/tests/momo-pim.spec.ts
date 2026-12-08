@@ -27,9 +27,16 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true })
 })
 
-it('registers all Reminders/Calendar/Notes, Recording & Dream Notebook tools only in a loopback MoMo host', () => {
+it('registers all Today Todo, Reminders/Calendar/Notes, Recording & Dream Notebook tools only in a loopback MoMo host', () => {
   const names = momoPimTools(host, ticket.id).map(t => t.name)
-  expect(names).toHaveLength(36)
+  expect(names).toHaveLength(43)
+  expect(names).toContain('list_today_todos')
+  expect(names).toContain('create_today_todo')
+  expect(names).toContain('update_today_todo')
+  expect(names).toContain('complete_today_todo')
+  expect(names).toContain('dismiss_today_todo')
+  expect(names).toContain('renew_today_todo')
+  expect(names).toContain('refresh_today_todos')
   expect(names).toContain('list_connector_activity')
   expect(names).toContain('list_people_roster')
   expect(names).toContain('phone_context')
@@ -144,6 +151,7 @@ it('scopes isolated memory sessions to read/write memory tools and subagents to 
   expect(coordNames).toContain('read_daily_evidence')
   expect(coordNames).not.toContain('create_reminder')
   expect(coordNames).not.toContain('create_calendar_event')
+  expect(coordNames).not.toContain('create_today_todo')
   expect(subNames).toContain('list_recordings')
   expect(subNames).toContain('list_connector_activity')
   expect(subNames).toContain('list_people_roster')
@@ -157,5 +165,76 @@ it('scopes isolated memory sessions to read/write memory tools and subagents to 
     read_only: true,
     op: 'list_people_roster',
     args: { days: 14 },
+  })
+})
+
+it('validates and dispatches MoMo Today Todo tools through the authenticated bridge', async () => {
+  const receipt = { ok: true, created: true, deduplicated: false, item: { id: 'tda_1', category: 'work', title: '和 Haoyu 对齐排期' } }
+  const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => receipt })
+  vi.stubGlobal('fetch', fetch)
+  const tools = momoPimTools(host, ticket.id)
+  const listTodos = tools.find(t => t.name === 'list_today_todos')!
+  const createTodo = tools.find(t => t.name === 'create_today_todo')!
+  const updateTodo = tools.find(t => t.name === 'update_today_todo')!
+  const completeTodo = tools.find(t => t.name === 'complete_today_todo')!
+  const dismissTodo = tools.find(t => t.name === 'dismiss_today_todo')!
+  const renewTodo = tools.find(t => t.name === 'renew_today_todo')!
+  const refreshTodos = tools.find(t => t.name === 'refresh_today_todos')!
+
+  expect(listTodos.schema.safeParse({ day: 'not-a-date' }).success).toBe(false)
+  expect(createTodo.schema.safeParse({ title: '   ' }).success).toBe(false)
+  expect(createTodo.schema.safeParse({ title: '买猫粮', category: 'other' }).success).toBe(false)
+  expect(createTodo.schema.safeParse({ title: '买猫粮', ticket_id: 'forged' }).success).toBe(false)
+  expect(updateTodo.schema.safeParse({ todo_id: 'tda_1', completion_hint: 'x'.repeat(25) }).success).toBe(false)
+
+  await createTodo.execute(
+    createTodo.schema.parse({ title: '和 Haoyu 对齐排期', category: 'work', due: '今天 16:00' }),
+    new AbortController().signal,
+  )
+  expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({
+    ticket_id: 'ticket-pim-1',
+    assignment_id: 'run-pim-1',
+    op: 'create_today_todo',
+    args: {
+      title: '和 Haoyu 对齐排期',
+      category: 'work',
+      detail: '',
+      due: '今天 16:00',
+      source: 'MoMo',
+      status: 'confirmed',
+    },
+  })
+
+  await updateTodo.execute(
+    updateTodo.schema.parse({ todo_id: 'tda_1', due: '明天', completion_hint: '飞书似已确认' }),
+    new AbortController().signal,
+  )
+  expect(JSON.parse(fetch.mock.calls[1]![1].body)).toMatchObject({
+    op: 'update_today_todo',
+    args: { todo_id: 'tda_1', due: '明天', completion_hint: '飞书似已确认' },
+  })
+
+  await completeTodo.execute(completeTodo.schema.parse({ todo_id: 'tda_1' }), new AbortController().signal)
+  expect(JSON.parse(fetch.mock.calls[2]![1].body)).toMatchObject({
+    op: 'complete_today_todo',
+    args: { todo_id: 'tda_1', completed: true },
+  })
+
+  await dismissTodo.execute(dismissTodo.schema.parse({ todo_id: 'tda_1' }), new AbortController().signal)
+  expect(JSON.parse(fetch.mock.calls[3]![1].body)).toMatchObject({
+    op: 'dismiss_today_todo',
+    args: { todo_id: 'tda_1' },
+  })
+
+  await renewTodo.execute(renewTodo.schema.parse({ todo_id: 'tda_1' }), new AbortController().signal)
+  expect(JSON.parse(fetch.mock.calls[4]![1].body)).toMatchObject({
+    op: 'renew_today_todo',
+    args: { todo_id: 'tda_1' },
+  })
+
+  await refreshTodos.execute(refreshTodos.schema.parse({ wait: true }), new AbortController().signal)
+  expect(JSON.parse(fetch.mock.calls[5]![1].body)).toMatchObject({
+    op: 'refresh_today_todos',
+    args: { wait: true },
   })
 })

@@ -267,6 +267,7 @@ def ambient_situation_digest(
             or (body.get("today_activity") or {}).get("steps") is not None
             or sched.get("upcoming_events")
             or sched.get("due_reminders")
+            or sched.get("today_todos")
             or devs.get("phone")
             or devs.get("watch")
             or fresh_acoustics
@@ -364,6 +365,25 @@ def ambient_situation_digest(
                     ]
                 }
                 if sched.get("due_reminders")
+                else {}
+            ),
+            **(
+                {
+                    "today_todos": [
+                        {
+                            "id": td["id"],
+                            "category": td["category"],
+                            "title": td["title"],
+                            **({"due": td["due"]} if td.get("due") else {}),
+                            "status": td.get("status") or "confirmed",
+                            **({"carried_days": td["carried_days"]} if (td.get("carried_days") or 0) > 0 else {}),
+                            **({"is_aging_backlog": True} if td.get("is_aging_backlog") else {}),
+                            **({"completion_hint": td["completion_hint"]} if td.get("completion_hint") else {}),
+                        }
+                        for td in (sched.get("today_todos") or [])[:10]
+                    ]
+                }
+                if sched.get("today_todos")
                 else {}
             ),
         }

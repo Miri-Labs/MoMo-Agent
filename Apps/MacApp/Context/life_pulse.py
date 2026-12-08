@@ -1106,6 +1106,25 @@ def format_pulse_brief(
     else:
         lines.append("- 暂无未完成待办提醒快照")
 
+    today_todos = schedule.get("today_todos") or []
+    if today_todos:
+        lines.append("")
+        lines.append("[MoMo 今日待办（工作 / 生活看板，可用 list_today_todos / create_today_todo / update_today_todo / complete_today_todo / dismiss_today_todo / renew_today_todo 维护）]")
+        for td in today_todos[:12]:
+            cat_cn = "工作" if td.get("category") == "work" else "生活"
+            tags: list[str] = [cat_cn]
+            if td.get("due"):
+                tags.append(str(td["due"]))
+            carried = int(td.get("carried_days") or 0)
+            if carried > 0:
+                tags.append(f"已顺延{carried}天" + ("·之前未完成" if td.get("is_aging_backlog") else ""))
+            if td.get("status") == "suggested":
+                tags.append("待确认建议")
+            if td.get("completion_hint"):
+                tags.append(f"提示:{td['completion_hint']}")
+            detail_part = f" — {td['detail']}" if td.get("detail") else ""
+            lines.append(f"- [id={td['id']} | {' · '.join(tags)}] {td['title']}{detail_part}")
+
     if rec_digest["session_count"] > 0:
         lines.append("")
         lines.append("[今日与近几小时录音动态]")
@@ -1156,6 +1175,9 @@ def format_pulse_brief(
         for rem in reminders[:5]:
             if rem.get("title"):
                 recall_seeds.append(str(rem["title"]))
+        for td in today_todos[:6]:
+            if td.get("title"):
+                recall_seeds.append(str(td["title"]))
         conn_items = situation.get("recent_connectors") or []
         if conn_items:
             lines.append("")

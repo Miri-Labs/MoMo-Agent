@@ -2816,6 +2816,27 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([m["id"] for m in ctx_pulse["messages"]], ["pulse:2026-12-07:p1"])
                 self.assertNotIn("next", ctx_pulse)
 
+    def test_momo_prompts_expose_today_todo_maintenance_tools(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        momo_skill = MOMO_PROMPT_CONFIG["skills"]["momo"]
+        for tool_name in (
+            "list_today_todos",
+            "create_today_todo",
+            "update_today_todo",
+            "complete_today_todo",
+            "dismiss_today_todo",
+            "renew_today_todo",
+            "refresh_today_todos",
+            "today-todos",
+        ):
+            self.assertIn(tool_name, momo_skill)
+        self.assertIn("list_today_todos", MOMO_PROMPT_CONFIG["scope"])
+        self.assertIn("create_today_todo", MOMO_PROMPT_CONFIG["scope"])
+        self.assertIn("list_today_todos", MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"])
+        self.assertIn("update_today_todo", MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"])
+        self.assertIn("complete_today_todo", MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"])
+
 
 class ActionDisclosurePromptContractTests(unittest.TestCase):
     def test_prompt_config_requires_clear_disclosure_for_visible_mutations_while_preserving_deposited(self) -> None:
