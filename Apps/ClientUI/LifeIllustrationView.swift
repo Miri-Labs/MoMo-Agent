@@ -721,18 +721,13 @@ struct LifeIllustrationStickerStage: View {
                 if isZoomed {
                     VStack {
                         Spacer()
-                        Button {
+                        lifeIllustrationPillButton(
+                            title: "还原大小",
+                            systemImage: "arrow.down.right.and.arrow.up.left",
+                            active: false
+                        ) {
                             resetZoom()
-                        } label: {
-                            Label("还原大小", systemImage: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.ink)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 10)
-                                .contentShape(Capsule())
-                                .lifeIllustrationGlassCapsule(interactive: true)
                         }
-                        .buttonStyle(.plain)
                         .padding(.bottom, 28)
                         .accessibilityIdentifier("lifeIllustration.viewer.resetZoom")
                     }
@@ -1365,44 +1360,23 @@ struct LifeIllustrationStickerStage: View {
             LifeIllustrationGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     if items.count > 1 {
-                        Button {
+                        lifeIllustrationPillButton(
+                            title: isFanned ? "收拢叠放" : "轻扇展开",
+                            systemImage: isFanned ? "rectangle.stack" : "square.grid.2x2",
+                            active: isFanned
+                        ) {
                             toggleFan()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: isFanned ? "rectangle.stack" : "square.grid.2x2")
-                                    .font(.system(size: 12, weight: .medium))
-                                Text(isFanned ? "收拢叠放" : "轻扇展开")
-                                    .font(.system(size: 13, weight: .medium))
-                            }
-                            .foregroundStyle(MoMoPalette.ink)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 9)
-                            .contentShape(Capsule())
-                            .lifeIllustrationGlassCapsule(
-                                interactive: true,
-                                tint: isFanned ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
-                            )
                         }
-                        .buttonStyle(.plain)
                         .accessibilityIdentifier("lifeIllustration.stack.fan")
                     }
 
-                    Button {
+                    lifeIllustrationPillButton(
+                        title: "查看转录",
+                        systemImage: "text.alignleft",
+                        active: false
+                    ) {
                         onShowSource(item)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "text.alignleft")
-                                .font(.system(size: 12, weight: .medium))
-                            Text("查看转录")
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .foregroundStyle(MoMoPalette.ink.opacity(0.84))
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 9)
-                        .contentShape(Capsule())
-                        .lifeIllustrationGlassCapsule(interactive: true)
                     }
-                    .buttonStyle(.plain)
                     .accessibilityIdentifier("lifeIllustration.viewer.source")
                 }
             }
@@ -1502,6 +1476,54 @@ struct LifeIllustrationStickerStage: View {
         .padding(.horizontal, max(20, min(64, width * 0.08)))
     }
     #endif
+
+    @ViewBuilder
+    private func lifeIllustrationPillButton(
+        title: LocalizedStringKey,
+        systemImage: String,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+        }
+        if #available(iOS 26, macOS 26, *) {
+            if active {
+                Button(action: action) {
+                    label
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.glassProminent)
+                .tint(MoMoPalette.ink)
+                .foregroundStyle(MoMoPalette.canvas)
+            } else {
+                Button(action: action) {
+                    label
+                        .foregroundStyle(MoMoPalette.ink)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.glass)
+            }
+        } else {
+            Button(action: action) {
+                label
+                    .foregroundStyle(MoMoPalette.ink)
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 9)
+                    .contentShape(Capsule())
+                    .lifeIllustrationGlassCapsule(
+                        interactive: true,
+                        tint: active ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+    }
 
     private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
         a + (b - a) * t
