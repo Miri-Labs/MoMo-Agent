@@ -82,10 +82,10 @@ struct LifeIllustrationJourneyMapView: View {
             let safeTop = geometry.safeAreaInsets.top
             let safeBottom = geometry.safeAreaInsets.bottom
             #if os(iOS)
-            let topChromeHeight: CGFloat = 56
+            let topChromeHeight: CGFloat = 60
             let floatingCardReserve: CGFloat = 204
             #else
-            let topChromeHeight: CGFloat = 60
+            let topChromeHeight: CGFloat = 58
             let floatingCardReserve: CGFloat = 176
             #endif
             let mapInsets = EdgeInsets(
@@ -142,15 +142,21 @@ struct LifeIllustrationJourneyMapView: View {
                 )
                 .background(alignment: .top) {
                     if effectiveMode == .map {
+                        let scrimOpacity: Double = {
+                            if #available(iOS 26, macOS 26, *) {
+                                return colorScheme == .dark ? 0.24 : 0.16
+                            }
+                            return 0.42
+                        }()
                         LinearGradient(
                             colors: [
-                                (colorScheme == .dark ? Color.black : LifeIllustrationStickerPalette.canvas(for: .light)).opacity(0.42),
+                                (colorScheme == .dark ? Color.black : LifeIllustrationStickerPalette.canvas(for: .light)).opacity(scrimOpacity),
                                 .clear
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(height: safeTop + topChromeHeight + 28)
+                        .frame(height: safeTop + topChromeHeight + 24)
                         .offset(y: -safeTop)
                         .allowsHitTesting(false)
                     }
@@ -160,13 +166,14 @@ struct LifeIllustrationJourneyMapView: View {
             }
             .overlay(alignment: .topTrailing) {
                 if effectiveMode == .map && !projection.mapLoaded && !projection.mapFailed {
-                    ProgressView("载入地图")
-                        .labelStyle(.iconOnly)
+                    ProgressView()
+                        .labelsHidden()
                         .controlSize(.small)
-                        .padding(10)
-                        .background(floatingGlassCircle)
+                        .frame(width: 36, height: 36)
+                        .lifeIllustrationGlassCircle(interactive: false)
                         .padding(.top, topChromeHeight + 10)
                         .padding(.trailing, 16)
+                        .accessibilityLabel("载入地图")
                         .accessibilityIdentifier("lifeIllustration.map.loading")
                 }
             }
@@ -244,109 +251,132 @@ struct LifeIllustrationJourneyMapView: View {
         hasGeographic: Bool,
         effectiveMode: LifeIllustrationDisplayMode
     ) -> some View {
-        ZStack {
-            HStack(spacing: 8) {
-                Button(action: closeExperience) {
-                    #if os(iOS)
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .frame(width: glassButtonSize, height: glassButtonSize)
-                        .background(floatingGlassCircle)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                    #else
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .frame(width: glassButtonSize, height: glassButtonSize)
-                        .background(floatingGlassCircle)
-                        .contentShape(Circle())
-                    #endif
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                #if os(iOS)
-                .accessibilityLabel("关闭")
-                #else
-                .accessibilityLabel("返回")
-                .help("返回")
-                #endif
-                .accessibilityIdentifier(effectiveMode == .map ? "lifeIllustration.map.close" : "lifeIllustration.viewer.close")
-
-                Spacer(minLength: 8)
-
-                if let featured {
-                    HStack(spacing: 8) {
-                        if let url = store.imageURL(for: featured, thumbnail: false) {
-                            ShareLink(item: url) {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.ink)
-                                    .frame(width: glassButtonSize, height: glassButtonSize)
-                                    .background(floatingGlassCircle)
-                                    #if os(iOS)
-                                    .frame(minWidth: 40, minHeight: 44)
-                                    #endif
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("分享")
-                            #if os(macOS)
-                            .help("分享贴纸")
-                            #endif
-                            .accessibilityIdentifier("lifeIllustration.viewer.share")
-                        }
-
-                        Menu {
-                            Button("查看转录", systemImage: "text.alignleft") {
-                                closeExperience()
-                                showSource(featured)
-                            }
-                            Button("删除", systemImage: "trash", role: .destructive) {
-                                delete(featured)
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.ink)
-                                .frame(width: glassButtonSize, height: glassButtonSize)
-                                .background(floatingGlassCircle)
-                                #if os(iOS)
-                                .frame(minWidth: 40, minHeight: 44)
-                                #endif
-                                .contentShape(Circle())
-                        }
-                        #if os(macOS)
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
+        LifeIllustrationGlassContainer(spacing: 10) {
+            ZStack {
+                HStack(spacing: 8) {
+                    Button(action: closeExperience) {
+                        #if os(iOS)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.ink)
+                            .frame(width: glassButtonSize, height: glassButtonSize)
+                            .contentShape(Circle())
+                            .lifeIllustrationGlassCircle(interactive: true)
+                        #else
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.ink)
+                            .frame(width: glassButtonSize, height: glassButtonSize)
+                            .contentShape(Circle())
+                            .lifeIllustrationGlassCircle(interactive: true)
                         #endif
-                        .accessibilityLabel("更多")
-                        .accessibilityIdentifier("lifeIllustration.viewer.more")
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
+                    #if os(iOS)
+                    .accessibilityLabel("关闭")
+                    #else
+                    .accessibilityLabel("返回")
+                    .help("返回")
+                    #endif
+                    .accessibilityIdentifier(effectiveMode == .map ? "lifeIllustration.map.close" : "lifeIllustration.viewer.close")
+
+                    Spacer(minLength: 8)
+
+                    if let featured {
+                        trailingActionChrome(for: featured)
                     }
                 }
-            }
 
-            // Mathematically centered peer view switcher (or quiet day title when no map coordinates exist)
-            if hasGeographic {
-                peerModeToggle(effectiveMode: effectiveMode, snapshot: snapshot)
-            } else {
-                Text(dayTitle(day: snapshot.day))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .lineLimit(1)
-                    .allowsHitTesting(false)
+                // Mathematically centered peer view switcher (or quiet day title when no map coordinates exist)
+                if hasGeographic {
+                    peerModeToggle(effectiveMode: effectiveMode, snapshot: snapshot)
+                } else {
+                    Text(dayTitle(day: snapshot.day))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                }
             }
         }
         #if os(iOS)
         .padding(.horizontal, 14)
         .padding(.top, 6)
-        .frame(height: 52)
+        .frame(height: 56)
         #else
         .padding(.horizontal, 20)
         .padding(.top, 12)
-        .frame(height: 56)
+        .frame(height: 54)
         #endif
+    }
+
+    @ViewBuilder
+    private func trailingActionChrome(for featured: LifeIllustration) -> some View {
+        if let url = store.imageURL(for: featured, thumbnail: false) {
+            HStack(spacing: 0) {
+                ShareLink(item: url) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: trailingIconSize, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .frame(width: groupedTrailingSlotWidth, height: glassButtonSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("分享")
+                #if os(macOS)
+                .help("分享贴纸")
+                #endif
+                .accessibilityIdentifier("lifeIllustration.viewer.share")
+
+                Menu {
+                    Button("查看转录", systemImage: "text.alignleft") {
+                        closeExperience()
+                        showSource(featured)
+                    }
+                    Button("删除", systemImage: "trash", role: .destructive) {
+                        delete(featured)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: trailingIconSize, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .frame(width: groupedTrailingSlotWidth, height: glassButtonSize)
+                        .contentShape(Rectangle())
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                #endif
+                .accessibilityLabel("更多")
+                .accessibilityIdentifier("lifeIllustration.viewer.more")
+            }
+            .padding(.horizontal, 4)
+            .lifeIllustrationGlassCapsule(interactive: true)
+        } else {
+            Menu {
+                Button("查看转录", systemImage: "text.alignleft") {
+                    closeExperience()
+                    showSource(featured)
+                }
+                Button("删除", systemImage: "trash", role: .destructive) {
+                    delete(featured)
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: trailingIconSize, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .frame(width: glassButtonSize, height: glassButtonSize)
+                    .contentShape(Circle())
+                    .lifeIllustrationGlassCircle(interactive: true)
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            #endif
+            .accessibilityLabel("更多")
+            .accessibilityIdentifier("lifeIllustration.viewer.more")
+        }
     }
 
     private func peerModeToggle(effectiveMode: LifeIllustrationDisplayMode, snapshot: JourneyDaySnapshot) -> some View {
@@ -380,18 +410,9 @@ struct LifeIllustrationJourneyMapView: View {
             .keyboardShortcut("2", modifiers: .command)
             #endif
         }
-        .padding(3)
-        .background {
-            Capsule()
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    Capsule().fill(LifeIllustrationStickerPalette.glassTint(for: colorScheme))
-                }
-                .overlay {
-                    Capsule().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
-                }
-                .shadow(color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme), radius: 12, y: 3)
-        }
+        .padding(4)
+        .frame(height: glassButtonSize)
+        .lifeIllustrationGlassCapsule(interactive: true)
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.32, dampingFraction: 0.84), value: effectiveMode)
     }
 
@@ -409,20 +430,20 @@ struct LifeIllustrationJourneyMapView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
                 Text(title)
-                    .font(.system(size: 13, weight: active ? .semibold : .medium))
+                    .font(.system(size: 13.5, weight: active ? .semibold : .medium))
             }
-            .foregroundStyle(active ? MoMoPalette.ink : MoMoPalette.muted)
+            .foregroundStyle(active ? MoMoPalette.ink : MoMoPalette.ink.opacity(colorScheme == .dark ? 0.68 : 0.56))
             .padding(.horizontal, 13)
-            .padding(.vertical, 7)
+            .frame(maxHeight: .infinity)
             .background {
                 if active {
                     Capsule()
-                        .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.92))
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.18) : Color.white.opacity(0.82))
                         .shadow(
-                            color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08),
-                            radius: 4,
+                            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.06),
+                            radius: 3,
                             y: 1
                         )
                         .matchedGeometryEffect(id: "peerModeThumb", in: modePillNamespace)
@@ -435,23 +456,27 @@ struct LifeIllustrationJourneyMapView: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private var floatingGlassCircle: some View {
-        Circle()
-            .fill(.ultraThinMaterial)
-            .overlay {
-                Circle().fill(LifeIllustrationStickerPalette.glassTint(for: colorScheme))
-            }
-            .overlay {
-                Circle().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
-            }
-            .shadow(color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme), radius: 10, y: 2)
-    }
-
     private var glassButtonSize: CGFloat {
         #if os(iOS)
-        36
+        44
+        #else
+        32
+        #endif
+    }
+
+    private var groupedTrailingSlotWidth: CGFloat {
+        #if os(iOS)
+        40
         #else
         30
+        #endif
+    }
+
+    private var trailingIconSize: CGFloat {
+        #if os(iOS)
+        15
+        #else
+        13.5
         #endif
     }
 
@@ -611,6 +636,7 @@ struct LifeIllustrationJourneyMapView: View {
                 #if os(macOS)
                 .help("切换到贴纸视图")
                 #endif
+                .id("card-\(item.id)")
                 .accessibilityIdentifier("lifeIllustration.map.card.\(item.id)")
                 .contextMenu {
                     Button("查看贴纸", systemImage: "sparkles.rectangle.stack") { switchMode(to: .stickers) }
@@ -667,19 +693,7 @@ struct LifeIllustrationJourneyMapView: View {
             .padding(.top, 13)
             .padding(.bottom, 12)
             .frame(maxWidth: narrow ? .infinity : 476)
-            .background {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(.regularMaterial)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(JourneyPalette.cardFill(for: colorScheme).opacity(0.66))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(JourneyPalette.cardBorder(for: colorScheme, selected: false), lineWidth: 0.7)
-                    }
-                    .shadow(color: JourneyPalette.cardShadow(for: colorScheme), radius: 20, y: 6)
-            }
+            .lifeIllustrationGlassRoundedRect(cornerRadius: 26, interactive: false)
             .offset(x: cardDragX)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 12)
@@ -718,7 +732,7 @@ struct LifeIllustrationJourneyMapView: View {
         Button(action: action) {
             Image(systemName: previous ? "chevron.left" : "chevron.right")
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(disabled ? JourneyPalette.cardMuted(for: colorScheme).opacity(0.35) : JourneyPalette.cardInk(for: colorScheme))
+                .foregroundStyle(disabled ? JourneyPalette.cardMuted(for: colorScheme).opacity(colorScheme == .dark ? 0.50 : 0.38) : JourneyPalette.cardInk(for: colorScheme))
                 .frame(width: stepperControlSize, height: stepperControlSize)
                 .contentShape(Rectangle())
         }
@@ -773,7 +787,7 @@ struct LifeIllustrationJourneyMapView: View {
                     .foregroundStyle(
                         projection.cameraCustomized
                             ? JourneyPalette.cardInk(for: colorScheme)
-                            : JourneyPalette.cardMuted(for: colorScheme).opacity(0.42)
+                            : JourneyPalette.cardMuted(for: colorScheme).opacity(colorScheme == .dark ? 0.52 : 0.42)
                     )
                     .frame(width: mapControlSize, height: mapControlSize)
                     .contentShape(Rectangle())
@@ -783,19 +797,8 @@ struct LifeIllustrationJourneyMapView: View {
             .accessibilityLabel("适应全天行程")
             .accessibilityIdentifier("lifeIllustration.map.fitAll")
         }
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(LifeIllustrationStickerPalette.glassTint(for: colorScheme))
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
-                }
-                .shadow(color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme), radius: 12, y: 3)
-        }
+        .padding(.vertical, 4)
+        .lifeIllustrationGlassCapsule(interactive: true)
     }
 
     // MARK: - Helpers & State Actions
