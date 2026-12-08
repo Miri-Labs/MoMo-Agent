@@ -243,8 +243,9 @@ final class WatchAudioSession {
 
     static func microphoneIsOccupied(_ error: any Error) -> Bool {
         let native = error as NSError
-        guard native.domain == NSOSStatusErrorDomain else { return false }
-        switch AVAudioSession.ErrorCode(rawValue: native.code) {
+        guard native.domain == NSOSStatusErrorDomain,
+              let rawValue = AVAudioSession.ErrorCode.RawValue(exactly: native.code) else { return false }
+        switch AVAudioSession.ErrorCode(rawValue: rawValue) {
         case .insufficientPriority,
              .cannotInterruptOthers,
              .siriIsRecording,
