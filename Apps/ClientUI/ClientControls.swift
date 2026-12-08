@@ -3314,7 +3314,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
         pattern: #"^\*\*【?([^】*\n]{1,28})】?\*\*\s*(?:[：:·•—–-]\s*|\s+)(.+)$"#
     )
     private static let pulseBoldInnerColonRegex = try? NSRegularExpression(
-        pattern: #"^\*\*【?([^】*\n:：]{1,28})[：:]】?\*\*\s*(.+)$"#
+        pattern: #"^\*\*【?([^】*\n:：]{1,28})(?:[：:]】?|】?[：:])\*\*\s*(.+)$"#
     )
     private static let pulsePlainColonLeadRegex = try? NSRegularExpression(
         pattern: #"^([^\s：:]{2,14})[：:]\s*(.+)$"#
@@ -3336,7 +3336,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
     }
 
     private static func cleanPulseLead(_ raw: String) -> String {
-        cleanPulseProse(raw).trimmingCharacters(in: CharacterSet(charactersIn: ":：·•—–- "))
+        cleanPulseProse(raw).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":：·•—–-")))
     }
 
     private static func parsePulseLine(_ trimmed: String, index: Int) -> TodayPulseItem? {

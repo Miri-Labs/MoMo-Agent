@@ -367,7 +367,7 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
             chat_db.db.close()
 
         self.assertTrue(bundle["has_rich_context"])
-        self.assertTrue(bundle["fallback"])
+        self.assertIn("外部沟通", bundle["fallback"])
 
         for daytime, expected_heading in (
             (False, "## 昨日原音与推进脉络"),
@@ -380,6 +380,7 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
                 local_time="15:30" if daytime else None,
             )
             self.assertIn(expected_heading, prompt)
+            self.assertNotIn(f"``{expected_heading}", prompt)
             self.assertIn("2–5 条", prompt)
             self.assertIn("不再输出 `## 今日焦点与必办` 或 `## 卡片：`", prompt)
             self.assertNotIn("## 今日焦点与必办\n", prompt)
