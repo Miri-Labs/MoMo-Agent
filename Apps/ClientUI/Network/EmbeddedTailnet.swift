@@ -19,6 +19,19 @@ final class EmbeddedTailnet {
     private(set) var controlPlaneWarning: String?
     @ObservationIgnored private var consecutiveControlPlaneIssues = 0
     @ObservationIgnored private var lastControlPlaneWakeAt: ContinuousClock.Instant?
+    @ObservationIgnored private var currentSelfRelay: String?
+    @ObservationIgnored private var homeDERPMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var homeDERPPolicy = HomeDERPHealthPolicy()
+    @ObservationIgnored private var cachedDERPMap: (regions: [String: [String]], fetchedAt: ContinuousClock.Instant)?
+    #if os(macOS)
+    @ObservationIgnored var enableHomeDERPMonitor = true
+    #else
+    @ObservationIgnored var enableHomeDERPMonitor = false
+    #endif
+    @ObservationIgnored var homeDERPInitialDelay: Duration = .seconds(15)
+    @ObservationIgnored var homeDERPCheckInterval: Duration = .seconds(45)
+    @ObservationIgnored var homeDERPMapLoader: (@Sendable () async -> [String: [String]])?
+    @ObservationIgnored var homeDERPHostProber: (@Sendable (String, Bool) async -> Bool)?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let hostname: String
     @ObservationIgnored private let controlURL: String
@@ -302,6 +315,7 @@ final class EmbeddedTailnet {
             diagnostics.recordLink("node", "created")
             ensureNodeUp(created, attempt: attempt)
             ensureWatchRunning(attempt: attempt)
+            ensureHomeDERPMonitorRunning(attempt: attempt)
             startPathMonitor(attempt: attempt)
             await refreshStatus()
         } catch {
@@ -364,6 +378,7 @@ final class EmbeddedTailnet {
         let healthLines: [String]
         let routeSummary: [[String: String]]
         let hasTarget: Bool
+        let selfRelay: String?
     }
 
     nonisolated private static func parseStatusJSON(_ data: Data, targetPeer: String?) throws -> ParsedTailnetStatus {
@@ -373,6 +388,9 @@ final class EmbeddedTailnet {
             .flatMap { $0["TailscaleIPs"] as? [String] ?? [] })
         let backendState = status["BackendState"] as? String ?? "starting"
         let resolvedAddress = (status["TailscaleIPs"] as? [String] ?? []).first(where: TailnetEndpoint.isAddress)
+        let selfNode = status["Self"] as? [String: Any]
+        let rawRelay = (selfNode?["Relay"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let selfRelay = (rawRelay?.isEmpty == false) ? rawRelay : nil
         let health = status["Health"] as? [String] ?? []
         let hasPacError = health.contains { $0.localizedCaseInsensitiveContains("PAC") }
         let hasControlPlaneIssue = health.contains { line in
@@ -400,7 +418,8 @@ final class EmbeddedTailnet {
             controlPlaneIssue: hasControlPlaneIssue,
             healthLines: health,
             routeSummary: routeSummary,
-            hasTarget: targetPeer != nil
+            hasTarget: targetPeer != nil,
+            selfRelay: selfRelay
         )
     }
 
@@ -444,6 +463,7 @@ final class EmbeddedTailnet {
                 }.value
                 guard attempt == self.generation else { return }
                 self.mappedAddresses = parsed.mappedAddresses
+                self.currentSelfRelay = parsed.selfRelay
                 self.lastHealthPacError = parsed.pacError
                 self.diagnostics.recordParsedStatus(
                     backendState: parsed.backendState,
@@ -852,6 +872,203 @@ final class EmbeddedTailnet {
         }
     }
 
+    private func ensureHomeDERPMonitorRunning(attempt: UUID) {
+        guard enableHomeDERPMonitor, homeDERPMonitorTask == nil, node != nil else { return }
+        homeDERPMonitorTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            if self.homeDERPInitialDelay > .zero {
+                do { try await Task.sleep(for: self.homeDERPInitialDelay) } catch { return }
+            }
+            while !Task.isCancelled {
+                guard self.generation == attempt else { return }
+                await self.checkHomeDERPHealthOnce(attempt: attempt)
+                guard !Task.isCancelled, self.generation == attempt else { return }
+                let delay = max(.milliseconds(200), self.homeDERPCheckInterval)
+                do { try await Task.sleep(for: delay) } catch { return }
+            }
+        }
+    }
+
+    /// Detects silent Home DERP packet-loss brownouts where the long-lived DERP TCP socket stays
+    /// `ESTABLISHED` with `Status.Health == []` (so `applyControlPlaneHealth` never triggers),
+    /// and invokes `node.wake(breakDERP: true)` to clear `autoDirectCache` and rotate to a healthy path.
+    func checkHomeDERPHealthOnce(attempt: UUID? = nil) async {
+        let expectedGen = attempt ?? generation
+        guard generation == expectedGen,
+              state == "Running",
+              controlPlaneHealthy,
+              let node,
+              let region = currentSelfRelay, !region.isEmpty else {
+            return
+        }
+        let regions = await loadDERPRegions(attempt: expectedGen)
+        guard !Task.isCancelled, generation == expectedGen,
+              let rawHosts = regions[region], !rawHosts.isEmpty else {
+            return
+        }
+        let hosts = Array(rawHosts.prefix(4))
+        let settings = proxySettings
+        let primaryBypassProxy = (settings.mode == .auto || settings.mode == .direct)
+        let prober = homeDERPHostProber ?? { host, bypassProxy in
+            await Self.probeDERPHost(host, bypassProxy: bypassProxy, proxySettings: settings)
+        }
+        let results: [String: Bool] = await withTaskGroup(of: (String, Bool).self) { group in
+            for host in hosts {
+                group.addTask {
+                    let ok = await prober(host, primaryBypassProxy)
+                    return (host, ok)
+                }
+            }
+            var map: [String: Bool] = [:]
+            for await (host, ok) in group {
+                map[host] = ok
+            }
+            return map
+        }
+        guard !Task.isCancelled, generation == expectedGen, self.node === node else { return }
+
+        var hasExternalConnectivity = results.values.contains(true)
+        if !hasExternalConnectivity {
+            // Confirm host still has external network (via system proxy in .auto mode or controlplane)
+            // before breaking DERP so an offline Mac never thrashes its Tailscale sockets.
+            if settings.mode == .auto, let firstHost = hosts.first {
+                hasExternalConnectivity = await prober(firstHost, false)
+            }
+            if !hasExternalConnectivity {
+                let controlHost = URL(string: controlURL)?.host ?? "controlplane.tailscale.com"
+                hasExternalConnectivity = await prober(controlHost, settings.mode == .direct)
+            }
+        }
+        guard !Task.isCancelled, generation == expectedGen, self.node === node else { return }
+
+        let evaluation = homeDERPPolicy.recordProbe(
+            region: region,
+            hostReachability: results,
+            hasExternalConnectivity: hasExternalConnectivity
+        )
+        guard evaluation.shouldWakeBreakDERP else { return }
+        diagnostics.recordLink(
+            "homeDERP",
+            "brownout-break-derp",
+            details: [
+                "region": region,
+                "reason": evaluation.reason,
+                "failed": evaluation.failedHosts.joined(separator: ","),
+                "total": String(hosts.count)
+            ]
+        )
+        await node.wake(breakDERP: true)
+    }
+
+    private func loadDERPRegions(attempt: UUID) async -> [String: [String]] {
+        if let cached = cachedDERPMap, cached.fetchedAt.duration(to: .now) < .seconds(6 * 3600) {
+            return cached.regions
+        }
+        let loader = homeDERPMapLoader ?? { [controlURL, proxySettings] in
+            await Self.fetchDERPMap(controlURL: controlURL, proxySettings: proxySettings)
+        }
+        let fetched = await loader()
+        guard !Task.isCancelled, generation == attempt, !fetched.isEmpty else {
+            return cachedDERPMap?.regions ?? [:]
+        }
+        cachedDERPMap = (fetched, .now)
+        return fetched
+    }
+
+    nonisolated private static func makeExternalProbeSession(
+        bypassProxy: Bool,
+        proxySettings: TailnetProxySettings,
+        timeout: TimeInterval
+    ) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout + 0.5
+        config.waitsForConnectivity = false
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if bypassProxy {
+            config.connectionProxyDictionary = [:]
+            config.proxyConfigurations = []
+        } else if proxySettings.mode == .manual,
+                  let comps = URLComponents(string: proxySettings.address),
+                  let host = comps.host, let port = comps.port {
+            #if os(macOS)
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: true,
+                kCFNetworkProxiesHTTPProxy as String: host,
+                kCFNetworkProxiesHTTPPort as String: port,
+                kCFNetworkProxiesHTTPSEnable as String: true,
+                kCFNetworkProxiesHTTPSProxy as String: host,
+                kCFNetworkProxiesHTTPSPort as String: port
+            ]
+            #endif
+        }
+        return URLSession(configuration: config)
+    }
+
+    nonisolated private static func fetchDERPMap(
+        controlURL: String,
+        proxySettings: TailnetProxySettings
+    ) async -> [String: [String]] {
+        let base = URL(string: controlURL) ?? URL(string: kDefaultControlURL)!
+        let url = base.appendingPathComponent("derpmap/default")
+        let session = makeExternalProbeSession(
+            bypassProxy: proxySettings.mode == .direct,
+            proxySettings: proxySettings,
+            timeout: 5
+        )
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let regions = json["Regions"] as? [String: [String: Any]] else {
+            return [:]
+        }
+        var parsed: [String: [String]] = [:]
+        for region in regions.values {
+            guard let code = (region["RegionCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !code.isEmpty,
+                  let nodes = region["Nodes"] as? [[String: Any]] else { continue }
+            let hosts = nodes.compactMap { node -> String? in
+                let host = (node["HostName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (host?.isEmpty == false) ? host : nil
+            }
+            if !hosts.isEmpty {
+                parsed[code] = hosts
+            }
+        }
+        return parsed
+    }
+
+    nonisolated private static func probeDERPHost(
+        _ host: String,
+        bypassProxy: Bool,
+        proxySettings: TailnetProxySettings
+    ) async -> Bool {
+        guard !host.isEmpty, let url = URL(string: "https://\(host)/generate_204") else { return false }
+        let session = makeExternalProbeSession(
+            bypassProxy: bypassProxy,
+            proxySettings: proxySettings,
+            timeout: 2.5
+        )
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 2.5
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else {
+            return false
+        }
+        // DERP returns 204; controlplane root/generate_204 may return 200-404 while proving TLS + TCP health.
+        return (200..<500).contains(http.statusCode)
+    }
+
     private func startPathMonitor(attempt: UUID) {
         guard !usesExternalPathMonitor, pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
@@ -898,6 +1115,7 @@ final class EmbeddedTailnet {
             // (Wi-Fi Assist / multipath), and tearing down a healthy DERP TCP stream causes 15-30s stalls.
             let primaryChanged = previousPrimary != nil && previousPrimary != primaryInterface
             if primaryChanged || path.status == .unsatisfied {
+                self.homeDERPPolicy.reset()
                 self.needsProxyCheck = true
                 self.needsWake = true
                 self.wakeBreakDERP = true
@@ -1076,6 +1294,7 @@ final class EmbeddedTailnet {
         }
         invalidateCachedSessions(finishTasks: false, cancelProxyCheck: false)
         guard let existing = node else { return }
+        homeDERPPolicy.reset()
         recovery.requestWake(.breakDERP)
         recovery.peerWarmupNeeded = true
         lastPeerWarmupAt = nil
@@ -1463,7 +1682,8 @@ final class EmbeddedTailnet {
                         try Self.parseStatusJSON(data, targetPeer: targetPeer)
                     }.value
                     guard !Task.isCancelled, self.generation == attempt, self.proxyCheckID == checkID else { return }
-                    self.mappedAddresses = parsed.mappedAddresses
+        self.mappedAddresses = parsed.mappedAddresses
+                    self.currentSelfRelay = parsed.selfRelay
                     self.lastHealthPacError = parsed.pacError
                     self.diagnostics.recordParsedStatus(
                         backendState: parsed.backendState,
@@ -1509,6 +1729,8 @@ final class EmbeddedTailnet {
         if let closing { await closing.value; return }
         diagnostics.recordLink("node", "closing")
         generation = UUID(); watch?.cancel(); watch = nil; up?.cancel(); up = nil
+        homeDERPMonitorTask?.cancel(); homeDERPMonitorTask = nil
+        homeDERPPolicy.reset(); currentSelfRelay = nil
         pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil; lastPrimaryInterface = nil
         needsRestart = false; localProxyDead = false; needsProxyCheck = false
         needsWake = false; wakeBreakDERP = false; clientProxy = nil; interactiveConsecutiveTimeouts = 0
@@ -1546,6 +1768,108 @@ final class EmbeddedTailnet {
         await close(); message = nil
     }
 
+}
+
+/// Deterministic anti-thrashing state machine for detecting silent Home DERP packet-loss brownouts
+/// when `tsnet`'s TCP socket stays `ESTABLISHED` with empty `Status.Health`.
+struct HomeDERPHealthPolicy: Sendable {
+    struct Evaluation: Equatable, Sendable {
+        let shouldWakeBreakDERP: Bool
+        let reason: String
+        let failedHosts: [String]
+    }
+
+    private(set) var trackedRegion: String?
+    private var hostFailureStreaks: [String: Int] = [:]
+    private var handledDegradedHosts: Set<String> = []
+    private var lastWakeAt: ContinuousClock.Instant?
+    private var wholeRegionWakeCount = 0
+
+    let consecutiveFailureThreshold: Int
+    let partialWakeCooldown: Duration
+    let wholeRegionBackoff: [Duration]
+
+    init(
+        consecutiveFailureThreshold: Int = 2,
+        partialWakeCooldown: Duration = .seconds(90),
+        wholeRegionBackoff: [Duration] = [.seconds(90), .seconds(300), .seconds(600)]
+    ) {
+        self.consecutiveFailureThreshold = max(1, consecutiveFailureThreshold)
+        self.partialWakeCooldown = partialWakeCooldown
+        self.wholeRegionBackoff = wholeRegionBackoff
+    }
+
+    mutating func reset() {
+        trackedRegion = nil
+        hostFailureStreaks.removeAll()
+        handledDegradedHosts.removeAll()
+        wholeRegionWakeCount = 0
+    }
+
+    mutating func recordProbe(
+        region: String,
+        hostReachability: [String: Bool],
+        hasExternalConnectivity: Bool,
+        now: ContinuousClock.Instant = .now
+    ) -> Evaluation {
+        let normalizedRegion = region.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedRegion.isEmpty, !hostReachability.isEmpty else {
+            return Evaluation(shouldWakeBreakDERP: false, reason: "empty", failedHosts: [])
+        }
+        if trackedRegion != normalizedRegion {
+            trackedRegion = normalizedRegion
+            hostFailureStreaks.removeAll()
+            handledDegradedHosts.removeAll()
+            wholeRegionWakeCount = 0
+        }
+
+        var confirmedFailed: Set<String> = []
+        for (host, ok) in hostReachability {
+            if ok {
+                hostFailureStreaks[host] = 0
+                handledDegradedHosts.remove(host)
+            } else {
+                let streak = (hostFailureStreaks[host] ?? 0) + 1
+                hostFailureStreaks[host] = streak
+                if streak >= consecutiveFailureThreshold {
+                    confirmedFailed.insert(host)
+                }
+            }
+        }
+        if confirmedFailed.isEmpty {
+            wholeRegionWakeCount = 0
+            return Evaluation(shouldWakeBreakDERP: false, reason: "healthy", failedHosts: [])
+        }
+
+        let sortedFailed = confirmedFailed.sorted()
+        let isWholeRegionOutage = confirmedFailed.count == hostReachability.count
+        if isWholeRegionOutage {
+            guard hasExternalConnectivity else {
+                return Evaluation(shouldWakeBreakDERP: false, reason: "offline", failedHosts: sortedFailed)
+            }
+            let backoffIndex = min(wholeRegionWakeCount, max(0, wholeRegionBackoff.count - 1))
+            let requiredCooldown = wholeRegionBackoff.isEmpty ? partialWakeCooldown : wholeRegionBackoff[backoffIndex]
+            if let lastWakeAt, lastWakeAt.duration(to: now) < requiredCooldown {
+                return Evaluation(shouldWakeBreakDERP: false, reason: "cooldown", failedHosts: sortedFailed)
+            }
+            lastWakeAt = now
+            wholeRegionWakeCount += 1
+            handledDegradedHosts.formUnion(confirmedFailed)
+            return Evaluation(shouldWakeBreakDERP: true, reason: "region-outage", failedHosts: sortedFailed)
+        }
+
+        let newlyDegraded = confirmedFailed.subtracting(handledDegradedHosts)
+        guard !newlyDegraded.isEmpty else {
+            return Evaluation(shouldWakeBreakDERP: false, reason: "already-handled", failedHosts: sortedFailed)
+        }
+        if let lastWakeAt, lastWakeAt.duration(to: now) < partialWakeCooldown {
+            return Evaluation(shouldWakeBreakDERP: false, reason: "cooldown", failedHosts: sortedFailed)
+        }
+        lastWakeAt = now
+        wholeRegionWakeCount = 0
+        handledDegradedHosts.formUnion(confirmedFailed)
+        return Evaluation(shouldWakeBreakDERP: true, reason: "partial-brownout", failedHosts: sortedFailed)
+    }
 }
 
 enum TailnetError: LocalizedError, TransientTransportError {

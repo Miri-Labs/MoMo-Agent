@@ -880,6 +880,60 @@ def main() -> int:
         "PhoneRootView.swift: must pass isTabSelected to Today and Transcripts tabs",
     )
 
+    # 29. Watch battery endurance (preserving HKWorkoutSession keep-alive), Today vertical scroll smoothness,
+    #     and Mac Home DERP silent brownout auto-recovery invariants
+    watch_continuity_swift = read("Apps/WatchApp/Platform/WatchContinuitySession.swift")
+    check(
+        "configuration.activityType = .mindAndBody" in watch_continuity_swift
+        and "configuration.locationType = .indoor" in watch_continuity_swift
+        and "HKWorkoutSession(" in watch_continuity_swift
+        and "associatedWorkoutBuilder(" not in watch_continuity_swift
+        and "HKLiveWorkoutDataSource(" not in watch_continuity_swift,
+        "WatchContinuitySession.swift: must preserve indoor .mindAndBody HKWorkoutSession keep-alive without HKLiveWorkoutBuilder/HR collection wakeups",
+    )
+    check(
+        "history_audit_cursor" in reconcile_swift
+        and "saveHistoryAuditProgress(" in reconcile_swift
+        and "loadHistoryAuditProgress()" in reconcile_swift,
+        "RecordingReconciliation.swift: must persist historical audit cursor across pending preemptions so full-history audit never resets to 0",
+    )
+    admit_idx = watch_runtime_swift.find("private func admitAudioBatch(")
+    admit_block = watch_runtime_swift[admit_idx:admit_idx + 700] if admit_idx != -1 else ""
+    check(
+        admit_idx != -1
+        and "transport.isReachable" not in admit_block
+        and "hasLocalSyncEndpoint" not in admit_block
+        and "lastHistoricalAuditPageAt" in watch_runtime_swift,
+        "WatchRuntime.swift: admitAudioBatch must preserve 5-minute unattended battery batching (no transport.isReachable/hasLocalSyncEndpoint flush) and pace historical audit pages while recording on battery",
+    )
+    check(
+        "actor VisionTitleCardClassifier" in interest_store_swift
+        and "kCGImageSourceThumbnailMaxPixelSize: 512" in interest_store_swift
+        and "final class EditionSlot" in interest_store_swift
+        and "final class CoverImageSlot" in interest_store_swift
+        and "func setVerticalScrolling(" in interest_store_swift,
+        "InterestReadingStore.swift: must serialize Vision OCR on <=512px thumbnails, isolate per-day/per-image Observation slots, and pause background prefetch/OCR during vertical scroll",
+    )
+    check(
+        "private struct InterestReadingCardHost: View" in interest_views_swift
+        and ".lineLimit(2, reservesSpace: true)" in interest_views_swift
+        and ".frame(width: 12, height: 12)" in interest_views_swift,
+        "InterestReadingViews.swift: must isolate per-card cover observation, reserve 2-line title space, and fix mini ProgressView frame to prevent mid-scroll height jumps",
+    )
+    phone_sources_reader = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneSourcesReader.swift")
+    check(
+        "eventKitQueue" in phone_sources_reader
+        and "motionQueue" in phone_sources_reader
+        and "to: .main)" not in phone_sources_reader,
+        "PhoneSourcesReader.swift: must execute synchronous EventKit calendar reads and CoreMotion queries strictly off MainActor",
+    )
+    check(
+        "struct HomeDERPHealthPolicy" in embedded_tailnet
+        and "func checkHomeDERPHealthOnce(" in embedded_tailnet
+        and '"brownout-break-derp"' in embedded_tailnet,
+        "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
