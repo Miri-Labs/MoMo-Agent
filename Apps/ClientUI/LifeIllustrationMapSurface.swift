@@ -24,6 +24,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
     var command: JourneyMapCommand? = nil
     var featuredItem: LifeIllustration? = nil
     var artworkURLs: [String: URL] = [:]
+    var cameraInsets: EdgeInsets? = nil
     var onSelectStop: (IllustrationJourneyStop) -> Void = { _ in }
     let project: (JourneyProjection) -> Void
 
@@ -165,7 +166,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         private weak var currentMap: MKMapView?
         private var stopAnnotations: [String: JourneyStopAnnotation] = [:]
         private var lastRenderedLatitudeDelta: Double = 0
-        private var recentDirectTap: (stopID: String, time: TimeInterval)?
+        private var pendingMapSelectToIgnore: (stopID: String, time: TimeInterval)?
         private var task: Task<Void, Never>?
         private var fallbackRevealTask: Task<Void, Never>?
         private var graceTask: Task<Void, Never>?
@@ -412,7 +413,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         }
 
         private func handleDirectTap(stopID: String) {
-            recentDirectTap = (stopID, ProcessInfo.processInfo.systemUptime)
+            pendingMapSelectToIgnore = (stopID, ProcessInfo.processInfo.systemUptime)
             selectStop(id: stopID)
         }
 
@@ -447,13 +448,38 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             case .revealStop(let id):
                 guard let coordinate = stopAnnotations[id]?.coordinate else { return }
                 let point = map.convert(coordinate, toPointTo: map)
-                guard !map.bounds.insetBy(dx: 72, dy: 110).contains(point) else { return }
+                let safeRect = visibleSafeRect(in: map)
+                guard !safeRect.contains(point) else { return }
                 cameraCustomized = true
-                map.setCenter(coordinate, animated: animateCamera)
+                let shiftedPoint = CGPoint(
+                    x: point.x + (map.bounds.midX - safeRect.midX),
+                    y: point.y + (map.bounds.midY - safeRect.midY)
+                )
+                let targetCenter = map.convert(shiftedPoint, toCoordinateFrom: map)
+                map.setCenter(targetCenter, animated: animateCamera)
                 publishMapState()
             case .fitAll:
                 fitAll(map, animated: animateCamera)
             }
+        }
+
+        private func visibleSafeRect(in map: MKMapView) -> CGRect {
+            let insets = parent.cameraInsets
+            let top = min(insets?.top ?? 110, map.bounds.height * 0.36)
+            let bottom = min(insets?.bottom ?? 110, map.bounds.height * 0.42)
+            let left = min(insets?.leading ?? 72, map.bounds.width * 0.25)
+            let right = min(insets?.trailing ?? 72, map.bounds.width * 0.25)
+            #if os(iOS)
+            let minY = top
+            #else
+            let minY = map.isFlipped ? top : bottom
+            #endif
+            return CGRect(
+                x: left,
+                y: minY,
+                width: max(40, map.bounds.width - left - right),
+                height: max(40, map.bounds.height - top - bottom)
+            )
         }
 
         private func fitAll(_ map: MKMapView, animated: Bool) {
@@ -467,10 +493,21 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             guard !rect.isNull else { return }
             let minimum = 650 * MKMapPointsPerMeterAtLatitude(MKMapPoint(x: rect.midX, y: rect.midY).coordinate.latitude)
             rect = rect.insetBy(dx: -max(0, (minimum - rect.width) / 2), dy: -max(0, (minimum - rect.height) / 2))
+            let insets = parent.cameraInsets
             #if os(iOS)
-            let padding = UIEdgeInsets(top: min(92, map.bounds.height * 0.3), left: 48, bottom: 40, right: 66)
+            let padding = UIEdgeInsets(
+                top: min(insets?.top ?? 92, map.bounds.height * 0.36),
+                left: min(insets?.leading ?? 48, map.bounds.width * 0.25),
+                bottom: min(insets?.bottom ?? 40, map.bounds.height * 0.42),
+                right: min(insets?.trailing ?? 66, map.bounds.width * 0.25)
+            )
             #else
-            let padding = NSEdgeInsets(top: min(92, map.bounds.height * 0.3), left: 62, bottom: 36, right: 64)
+            let padding = NSEdgeInsets(
+                top: min(insets?.top ?? 92, map.bounds.height * 0.36),
+                left: min(insets?.leading ?? 62, map.bounds.width * 0.25),
+                bottom: min(insets?.bottom ?? 36, map.bounds.height * 0.42),
+                right: min(insets?.trailing ?? 64, map.bounds.width * 0.25)
+            )
             #endif
             cameraCustomized = false
             map.setVisibleMapRect(rect, edgePadding: padding, animated: animated)
@@ -522,10 +559,10 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 mapView.deselectAnnotation(annotation, animated: false)
             }
             guard let stopAnnotation = view.annotation as? JourneyStopAnnotation else { return }
-            if let recent = recentDirectTap,
-               recent.stopID == stopAnnotation.stopID,
-               ProcessInfo.processInfo.systemUptime - recent.time < 0.45 {
-                recentDirectTap = nil
+            if let pending = pendingMapSelectToIgnore,
+               pending.stopID == stopAnnotation.stopID,
+               ProcessInfo.processInfo.systemUptime - pending.time < 1.5 {
+                pendingMapSelectToIgnore = nil
                 return
             }
             selectStop(id: stopAnnotation.stopID)

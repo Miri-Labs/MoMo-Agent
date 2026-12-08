@@ -301,6 +301,7 @@ struct ClientComposer: View {
                         inputID: inputID,
                         leadingPadding: store == nil ? 16 : 4,
                         controller: nativeController,
+                        draftScopeID: store.map(ObjectIdentifier.init),
                         externalRevision: store?.draftExternalRevision ?? fallbackExternalRevision,
                         readExternalText: { store?.draft ?? text },
                         onCommitText: { committed in
@@ -389,8 +390,8 @@ struct ClientComposer: View {
         Menu {
             Button("拍照", systemImage: "camera") { openCamera() }
                 .accessibilityIdentifier("assistant.attachments.camera")
-            Button("照片图库", systemImage: "photo.on.rectangle") { nativeController.blur(); showingPhotos = true }
-            Button("选择文件", systemImage: "doc") { nativeController.blur(); showingFiles = true }
+            Button("照片图库", systemImage: "photo.on.rectangle") { _ = flushComposerDraft(blur: true); showingPhotos = true }
+            Button("选择文件", systemImage: "doc") { _ = flushComposerDraft(blur: true); showingFiles = true }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 18, weight: .medium))
@@ -407,21 +408,28 @@ struct ClientComposer: View {
     }
 
     #if !os(macOS)
+    private func flushComposerDraft(blur: Bool) -> String {
+        let committed = nativeController.commitPendingText()
+        if let store {
+            if store.draft != committed {
+                store.setDraft(committed, fromUserTyping: true)
+            }
+        } else if text != committed {
+            text = committed
+        }
+        if blur {
+            nativeController.blur()
+        }
+        return committed
+    }
+
     private var voiceButton: some View {
         Button {
             guard let dictate else {
                 voice.failure = ChatVoiceFailure.unavailable.localizedDescription
                 return
             }
-            let committedBeforeVoice = nativeController.commitPendingText()
-            if let store {
-                if store.draft != committedBeforeVoice {
-                    store.setDraft(committedBeforeVoice, fromUserTyping: true)
-                }
-            } else if text != committedBeforeVoice {
-                text = committedBeforeVoice
-            }
-            nativeController.blur()
+            _ = flushComposerDraft(blur: true)
             onCompose()
             voice.start(recognize: dictate,
                         stopPlayback: stopPlayback) { result in
@@ -447,7 +455,7 @@ struct ClientComposer: View {
 
     private func openCamera() {
         guard cameraRequest == nil, !importingAttachments, attachments.count < 4 else { return }
-        nativeController.blur()
+        _ = flushComposerDraft(blur: true)
         cameraRequest = Task {
             defer { cameraRequest = nil }
             let failure = await ChatCameraPicker.authorizationFailure()
@@ -512,14 +520,7 @@ struct ClientComposer: View {
         .keyboardShortcut(.return, modifiers: .command)
         #else
         Button {
-            let finalText = nativeController.commitPendingText()
-            if let store {
-                if store.draft != finalText {
-                    store.setDraft(finalText, fromUserTyping: true)
-                }
-            } else if text != finalText {
-                text = finalText
-            }
+            let finalText = flushComposerDraft(blur: false)
             send()
             let remaining = store?.draft ?? text
             nativeHasText = !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

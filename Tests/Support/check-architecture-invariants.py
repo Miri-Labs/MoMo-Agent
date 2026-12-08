@@ -369,12 +369,14 @@ def main() -> int:
     check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
           and "markedTextRange == nil" in composer_surface
+          and "draftScopeID" in composer_surface
+          and "func closestPosition(to point: CGPoint)" in composer_surface
           and "recalculateHeightIfNeeded" in composer_surface
           and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
           and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface,
-          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange guard, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
+          "ComposerSurface.swift: iOS composer must use native UITextView with Chinese IME markedTextRange/draftScopeID guards, vertical tap clamping, height-delta gating, and bounded horizontal sizeThatFits/intrinsicContentSize")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
@@ -546,8 +548,9 @@ def main() -> int:
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root
-          and "private struct PhoneTabConnectingOverlay: View" in phone_root,
-          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts")
+          and "private struct PhoneTabConnectingOverlay: View" in phone_root
+          and "private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable" in phone_root,
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts and cover floating TabBar edge margins")
 
     # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
     context_store_py = read("Apps/MacApp/Context/context_store.py")
@@ -617,6 +620,85 @@ def main() -> int:
         and "dsh-compaction-tool-result-pruner" not in router_block
         and "retainTokens:" not in router_block,
         "Vendor/SuperAgent/cordis.patch.yml: dsh-superagent-router-preset must isolate toolResultPruner: true, omit tool-result-pruner, and avoid hardcoding retainTokens",
+    )
+
+    # 26. Connecting-state tab-switch responsiveness & anti-storm invariants
+    brand_swift = read("Apps/ClientUI/PersonalAgentBrand.swift")
+    orbit_idx = brand_swift.find("private struct ConnectingOrbitRing:")
+    orbit_block = brand_swift[orbit_idx:] if orbit_idx != -1 else ""
+    check(
+        orbit_idx != -1
+        and "if visible {" in orbit_block
+        and ".drawingGroup()" in orbit_block
+        and orbit_block.find(".drawingGroup()") < orbit_block.find(".rotationEffect("),
+        "PersonalAgentBrand.swift: ConnectingOrbitRing must mount only if visible and wrap conic stroke in .drawingGroup() before .rotationEffect(",
+    )
+    shimmer_idx = brand_swift.find("private struct WordmarkShimmerSweep:")
+    shimmer_block = brand_swift[shimmer_idx:orbit_idx] if (shimmer_idx != -1 and orbit_idx > shimmer_idx) else ""
+    check(
+        shimmer_idx != -1
+        and ".drawingGroup()" in shimmer_block
+        and shimmer_block.find(".drawingGroup()") < shimmer_block.find(".scaleEffect("),
+        "PersonalAgentBrand.swift: WordmarkShimmerSweep must cache its linear gradient via .drawingGroup() before .scaleEffect(",
+    )
+
+    context_sync_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
+    check(
+        "private(set) var cachedFallbackBriefing: DreamBriefingDocument?" in context_sync_swift
+        and "cachedFallbackBriefing = resolved" in context_sync_swift,
+        "PhoneContextSync.swift: must precompute cachedFallbackBriefing off SwiftUI body inside setMemories",
+    )
+
+    remote_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteView.swift")
+    check(
+        "private struct PhoneTaskRecoveryHost:" in remote_view_swift
+        and "PersonalAgentSlot(size: size, active: active" in remote_view_swift
+        and "PersonalAgentSlot(size: size, active: true" not in remote_view_swift
+        and "RemoteWatchBadgeHost(active: active" in remote_view_swift
+        and "agent.context?.cachedFallbackBriefing" in remote_view_swift
+        and "DreamBriefingDocument.resolve(" not in remote_view_swift
+        and "ConnectingHeaderSublabel" in remote_view_swift
+        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):],
+        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, use cachedFallbackBriefing, and mount ConnectingHeaderSublabel only when visible",
+    )
+
+    root_view_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
+    overlay_idx = root_view_swift.find("private struct PhoneTabConnectingOverlay:")
+    overlay_block = root_view_swift[overlay_idx:overlay_idx + 1200] if overlay_idx != -1 else ""
+    check(
+        "PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)" in root_view_swift
+        and overlay_idx != -1
+        and ".glassEffect(" not in overlay_block
+        and "agent.context?.cachedFallbackBriefing" in root_view_swift
+        and root_view_swift.count("allowsAutoRefresh:") >= 2,
+        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, and pass allowsAutoRefresh to Today/Memory",
+    )
+
+    today_view_swift = read("Apps/ClientUI/TodayMagazineView.swift")
+    check(
+        "var allowsAutoRefresh: () -> Bool = { true }" in today_view_swift
+        and ".task {\n            guard allowsAutoRefresh() else { return }" in today_view_swift,
+        "TodayMagazineView.swift: .task auto-refresh must be gated by allowsAutoRefresh()",
+    )
+
+    memory_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/RemoteMemoryView.swift")
+    check(
+        "var allowsAutoRefresh: () -> Bool = { true }" in memory_view_swift
+        and ".task {\n            guard allowsAutoRefresh() else { return }" in memory_view_swift,
+        "RemoteMemoryView.swift: .task auto-refresh must be gated by allowsAutoRefresh()",
+    )
+
+    runtime_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift")
+    check(
+        runtime_swift.count("remoteAgent.connectionManager.permitsForegroundTransfers") >= 3
+        and runtime_swift.count("self.remoteAgent.connectionManager.permitsForegroundTransfers") >= 2,
+        "PhoneRuntime.swift: must gate foreground syncRemoteTranscriptsFromMac / lifeIllustrations behind permitsForegroundTransfers",
+    )
+
+    avatar_html = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/agent-avatar.html")
+    check(
+        "actor.setLowPower(appearance.lowPower || expression === 'connecting');" in avatar_html,
+        "agent-avatar.html: must enable low-power 15fps breathing cadence when expression === 'connecting'",
     )
 
     if FAILURES:
