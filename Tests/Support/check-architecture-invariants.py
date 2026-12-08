@@ -822,13 +822,17 @@ def main() -> int:
     )
 
     reconcile_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingReconciliation.swift")
+    recording_store_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStore.swift")
+    recording_db_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingDatabase.swift")
     expired_idx = reconcile_swift.find("case .expired:")
-    expired_block = reconcile_swift[expired_idx:expired_idx + 450] if expired_idx != -1 else ""
+    expired_block = reconcile_swift[expired_idx:expired_idx + 400] if expired_idx != -1 else ""
     check(
         expired_idx != -1
-        and "if chunk.state == .removed" in expired_block
-        and "releaseReceiptHold(chunkID: result.chunkID)" in expired_block,
-        "RecordingReconciliation.swift: .expired for already-removed chunks must release receipt holds instead of looping preferPending reconciliation",
+        and "if chunk.state == .removed { continue }" in expired_block
+        and "state NOT IN ('acknowledged','removed','deleted')" in reconcile_swift
+        and "reconciliation_receipt_holds" not in reconcile_swift
+        and "receiptNeedsReconciliation" not in recording_store_swift,
+        "RecordingReconciliation.swift / RecordingStore.swift: reconciliation must stay strictly pending-only, treat removed chunks as terminal, and never re-introduce circular receipt holds",
     )
 
     # 28. iOS tab-switch WebKit IPC, Today toolbar/pager isolation, and Library O(1) illustration lookup invariants
@@ -892,19 +896,30 @@ def main() -> int:
         "WatchContinuitySession.swift: must preserve indoor .mindAndBody HKWorkoutSession keep-alive without HKLiveWorkoutBuilder/HR collection wakeups",
     )
     check(
-        "history_audit_cursor" in reconcile_swift
-        and "saveHistoryAuditProgress(" in reconcile_swift
-        and "loadHistoryAuditProgress()" in reconcile_swift,
-        "RecordingReconciliation.swift: must persist historical audit cursor across pending preemptions so full-history audit never resets to 0",
+        "history_audit_cursor" not in reconcile_swift
+        and "allowHistoricalAudit" not in reconcile_swift
+        and "retentionInterval: TimeInterval = 86_400" in reconcile_swift
+        and "func compactStorageIfNeeded(" in reconcile_swift
+        and "PRAGMA auto_vacuum = INCREMENTAL" in recording_db_swift
+        and "PRAGMA incremental_vacuum(" in reconcile_swift,
+        "RecordingReconciliation.swift / RecordingDatabase.swift: must eliminate full-history removed-chunk audits, tighten retention to 24h, and enable incremental SQLite compaction",
     )
     admit_idx = watch_runtime_swift.find("private func admitAudioBatch(")
-    admit_block = watch_runtime_swift[admit_idx:admit_idx + 700] if admit_idx != -1 else ""
+    admit_block = watch_runtime_swift[admit_idx:admit_idx + 800] if admit_idx != -1 else ""
+    sealed_idx = watch_runtime_swift.find("if hasSealedChunk {")
+    sealed_block = watch_runtime_swift[sealed_idx:sealed_idx + 300] if sealed_idx != -1 else ""
     check(
         admit_idx != -1
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
-        and "lastHistoricalAuditPageAt" in watch_runtime_swift,
-        "WatchRuntime.swift: admitAudioBatch must preserve 5-minute unattended battery batching (no transport.isReachable/hasLocalSyncEndpoint flush) and pace historical audit pages while recording on battery",
+        and sealed_idx != -1
+        and "requestReconciliation(flushAudio: false)" in sealed_block
+        and "requestReconciliation(flushAudio: true)" not in sealed_block
+        and "reconciliationGraceInterval" in watch_runtime_swift
+        and "oldestPendingAudioSubmissionAt" in watch_runtime_swift
+        and "lastHistoricalAuditPageAt" not in watch_runtime_swift
+        and "compactStorageIfNeeded()" in watch_runtime_swift,
+        "WatchRuntime.swift: must preserve 5-minute unattended battery batching (hasSealedChunk flushAudio: false), guard periodic reconcileRequest with a grace window after audio admission, eliminate historical audit polling, and compact Watch SQLite storage",
     )
     check(
         "actor VisionTitleCardClassifier" in interest_store_swift
