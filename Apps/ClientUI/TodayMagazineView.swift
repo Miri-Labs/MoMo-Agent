@@ -358,6 +358,11 @@ struct TodayMagazineView: View {
                             .padding(.bottom, 52)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .onScrollPhaseChange { _, newPhase in
+                            if pageDay == activeDay {
+                                store.setVerticalScrolling(newPhase != .idle)
+                            }
+                        }
                         .refreshable {
                             let needsMemoryFallback = store.currentEdition?.briefingMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
                             let backgroundRefresh = onRefreshRequested.map { action in
@@ -400,7 +405,11 @@ struct TodayMagazineView: View {
                 let layoutChanged = abs(oldSnap.viewportWidth - newSnap.viewportWidth) > 0.5
                     || abs(oldSnap.contentWidth - newSnap.contentWidth) > 0.5
                 if layoutChanged, newSnap.viewportWidth > 0, newSnap.contentWidth >= newSnap.viewportWidth {
-                    syncPagerToActiveDayIfNeeded(in: days)
+                    // Defer scrollTo outside the active onScrollGeometryChange transaction so SwiftUI
+                    // never logs "tried to update multiple times per frame" or stalls layout mid-scroll.
+                    Task { @MainActor in
+                        syncPagerToActiveDayIfNeeded(in: chronologicalDays)
+                    }
                 }
                 updatePagerStuckState()
             }
@@ -414,7 +423,11 @@ struct TodayMagazineView: View {
                     }
                 } else {
                     isPagerStuck = false
+                    store.setVerticalScrolling(false)
                 }
+            }
+            .onDisappear {
+                store.setVerticalScrolling(false)
             }
             .task(id: isPagerStuck) {
                 guard isPagerStuck, isTabSelected else { return }
@@ -882,18 +895,14 @@ private struct TodayEditionPageView: View {
         return nil
     }
 
-    private var isLiveStoreDay: Bool {
-        isActivePage && store.currentEdition?.day == day
-    }
-
     private var pageTodos: [TodayTodoItem] {
-        if isLiveStoreDay { return store.todos }
-        return edition?.todos ?? []
+        if let edition { return edition.todos }
+        return isActivePage && store.day == day ? store.todos : []
     }
 
     private var pageReadingItems: [InterestReadingItem] {
-        if isLiveStoreDay { return store.items }
-        return edition?.reading.items ?? []
+        if let edition { return edition.reading.items }
+        return isActivePage && store.day == day ? store.items : []
     }
 
     private var showTodosSection: Bool {
@@ -999,6 +1008,7 @@ private struct TodayEditionPageView: View {
                             onDispatchTodo?(item)
                         }
                     )
+                    .equatable()
                     .padding(.bottom, sectionGap)
                 }
 
@@ -1011,6 +1021,7 @@ private struct TodayEditionPageView: View {
                         showsRefresh: isActivePage && isTodayEdition,
                         showsRefreshWhenEmpty: isActivePage && isTodayEdition
                     )
+                    .equatable()
                 }
             }
         }
@@ -1262,7 +1273,20 @@ private struct TodayPulseSectionView: View, Equatable {
 
 // MARK: - Work & Life Todo Board (Pure Direct 1-Tap — Zero "确认", Zero Secondary Menus, Zero Sources)
 
-private struct TodayTodoBoardSection: View {
+private struct TodayDeferredSyncBadge: View {
+    let store: InterestReadingStore
+
+    var body: some View {
+        if store.hasDeferredTodoSync {
+            Text("待同步")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(MoMoPalette.muted.opacity(0.65))
+                .accessibilityIdentifier("today.todos.pendingSync")
+        }
+    }
+}
+
+private struct TodayTodoBoardSection: View, Equatable {
     let todos: [TodayTodoItem]
     let store: InterestReadingStore
     let isEditable: Bool
@@ -1272,6 +1296,13 @@ private struct TodayTodoBoardSection: View {
 
     @State private var showAgingBacklog = false
 
+    nonisolated static func == (lhs: TodayTodoBoardSection, rhs: TodayTodoBoardSection) -> Bool {
+        lhs.todos == rhs.todos
+            && lhs.isEditable == rhs.isEditable
+            && lhs.isGenerating == rhs.isGenerating
+            && lhs.canDispatch == rhs.canDispatch
+    }
+
     private var activeTodos: [TodayTodoItem] { todos.filter { !$0.isAgingBacklog } }
     private var workTodos: [TodayTodoItem] { activeTodos.filter { $0.category == .work } }
     private var lifeTodos: [TodayTodoItem] { activeTodos.filter { $0.category == .life } }
@@ -1280,7 +1311,7 @@ private struct TodayTodoBoardSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 Text("今日待办")
                     #if os(iOS)
                     .font(.system(size: 14, weight: .medium))
@@ -1296,12 +1327,7 @@ private struct TodayTodoBoardSection: View {
                         .foregroundStyle(MoMoPalette.muted.opacity(0.65))
                 }
 
-                if store.hasDeferredTodoSync {
-                    Text("待同步")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                        .accessibilityIdentifier("today.todos.pendingSync")
-                }
+                TodayDeferredSyncBadge(store: store)
 
                 Spacer(minLength: 8)
 
@@ -1314,11 +1340,13 @@ private struct TodayTodoBoardSection: View {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .scaleEffect(0.75)
+                                    .frame(width: 12, height: 12)
                             }
                             Text(isGenerating ? String(localized: "梳理中…") : (todos.isEmpty ? String(localized: "梳理") : String(localized: "重新梳理")))
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(MoMoPalette.muted)
                         }
+                        .frame(height: 18)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1326,6 +1354,7 @@ private struct TodayTodoBoardSection: View {
                     .accessibilityIdentifier("today.todos.refresh")
                 }
             }
+            .frame(minHeight: 18)
             .padding(.bottom, 10)
 
             Rectangle()

@@ -12,6 +12,15 @@ import MoMoAgentClient
     private let location = CLLocationManager()
     private let geocoder = CLGeocoder()
     private let motion = CMMotionActivityManager()
+    private nonisolated let eventKitQueue = DispatchQueue(label: "com.momoagent.phone-sources.eventkit", qos: .utility)
+    private nonisolated let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.momoagent.phone-sources.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .utility
+        return q
+    }()
+    private nonisolated let visitsDiskQueue = DispatchQueue(label: "com.momoagent.phone-sources.visits-disk", qos: .utility)
     private let file: URL
     private var visits: [PhoneSourceSnapshot.Record] = []
     private var enabled = false
@@ -156,12 +165,9 @@ import MoMoAgentClient
                 return latest >= minTime && latest <= maxTime
             }
         case .calendar:
-            let predicate = events.predicateForEvents(withStart: from, end: to, calendars: nil)
-            values = events.events(matching: predicate).map { event in
-                .init(id: Self.digest(event.calendarItemIdentifier + ":" + String(event.startDate.timeIntervalSince1970)),
-                      title: event.title ?? "", sourceName: event.calendar.title,
-                      start: event.startDate.timeIntervalSince1970, end: event.endDate.timeIntervalSince1970, allDay: event.isAllDay)
-            }
+            values = await queryCalendarRecords(from: from, to: to)
+            try Task.checkCancellation()
+            guard authorization(kind) == "enabled" else { throw ReadError.denied }
         case .reminders:
             // Include overdue and undated incomplete items; do not imply a seven-day due-date filter.
             let predicate = events.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
@@ -180,10 +186,9 @@ import MoMoAgentClient
             guard CMMotionActivityManager.authorizationStatus() == .authorized else { throw ReadError.denied }
             let windowEnd = to
             let windowStart = max(from, windowEnd.addingTimeInterval(-86400))
-            let rawSamples = try await queryMotionSamples(from: windowStart, to: windowEnd)
+            values = try await queryMergedMotionRecords(from: windowStart, to: windowEnd)
             try Task.checkCancellation()
             guard authorization(.motion) == "enabled" else { throw ReadError.denied }
-            values = Self.mergeMotionSamples(rawSamples, windowStart: windowStart.timeIntervalSince1970, windowEnd: windowEnd.timeIntervalSince1970)
         }
         // Refuse an oversized snapshot rather than silently dropping user data.
         guard values.count <= 2000, values.allSatisfy({ ($0.title?.utf8.count ?? 0) <= 8192 && $0.sourceName.utf8.count <= 1024 }) else {
@@ -192,9 +197,56 @@ import MoMoAgentClient
         return values.sorted { ($0.start ?? 0, $0.id) < ($1.start ?? 0, $1.id) }
     }
 
+    private func queryCalendarRecords(from start: Date, to end: Date) async -> [PhoneSourceSnapshot.Record] {
+        // EKEventStore.events(matching:) performs synchronous XPC to calaccessd; run strictly off MainActor
+        // so background calendar refreshes never stall scrolling on Today or Transcripts.
+        nonisolated(unsafe) let store = events
+        let queue = eventKitQueue
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+                let records: [PhoneSourceSnapshot.Record] = store.events(matching: predicate).map { event in
+                    .init(
+                        id: Self.digest(event.calendarItemIdentifier + ":" + String(event.startDate.timeIntervalSince1970)),
+                        title: event.title ?? "",
+                        sourceName: event.calendar.title,
+                        start: event.startDate.timeIntervalSince1970,
+                        end: event.endDate.timeIntervalSince1970,
+                        allDay: event.isAllDay
+                    )
+                }
+                continuation.resume(returning: records)
+            }
+        }
+    }
+
+    private func queryMergedMotionRecords(from start: Date, to end: Date) async throws -> [PhoneSourceSnapshot.Record] {
+        let queue = motionQueue
+        let windowStart = start.timeIntervalSince1970
+        let windowEnd = end.timeIntervalSince1970
+        return try await withCheckedThrowingContinuation { continuation in
+            motion.queryActivityStarting(from: start, to: end, to: queue) { activities, error in
+                if let error {
+                    let nsError = error as NSError
+                    if nsError.domain == CMErrorDomain,
+                       nsError.code == Int(CMErrorMotionActivityNotAuthorized.rawValue) {
+                        continuation.resume(throwing: ReadError.denied)
+                    } else {
+                        continuation.resume(throwing: error)
+                    }
+                    return
+                }
+                let mapped = (activities ?? []).map(Self.rawMotionSample)
+                let merged = Self.mergeMotionSamples(mapped, windowStart: windowStart, windowEnd: windowEnd)
+                continuation.resume(returning: merged)
+            }
+        }
+    }
+
     private func queryMotionSamples(from start: Date, to end: Date) async throws -> [RawMotionSample] {
-        try await withCheckedThrowingContinuation { continuation in
-            motion.queryActivityStarting(from: start, to: end, to: .main) { activities, error in
+        let queue = motionQueue
+        return try await withCheckedThrowingContinuation { continuation in
+            motion.queryActivityStarting(from: start, to: end, to: queue) { activities, error in
                 if let error {
                     let nsError = error as NSError
                     if nsError.domain == CMErrorDomain,
@@ -319,7 +371,13 @@ import MoMoAgentClient
     }
     private nonisolated static func digest(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined() }
     private func saveVisits() throws {
-        try JSONEncoder().encode(visits).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let snapshot = visits
+        let destination = file
+        visitsDiskQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+        }
     }
     private func pruneVisits() {
         let cutoff = Date.now.addingTimeInterval(-7 * 86400).timeIntervalSince1970

@@ -26,12 +26,12 @@ private final class InterestReadingImageCache: @unchecked Sendable {
     }
 
     /// Loads, downsamples, and pre-decompresses the image strictly off the main thread.
-    func loadImage(for url: URL, maxPixelSize: CGFloat = 1000) async -> PlatformImage? {
+    func loadImage(for url: URL, maxPixelSize: CGFloat = 800) async -> PlatformImage? {
         let key = url.path as NSString
         if let hit = cache.object(forKey: key) {
             return hit
         }
-        let decoded = await Task.detached(priority: .userInitiated) { () -> (PlatformImage, Int)? in
+        let decoded = await Task.detached(priority: .utility) { () -> (PlatformImage, Int)? in
             Self.decodeDownsampled(at: url, maxPixelSize: maxPixelSize)
         }.value
         guard let (image, cost) = decoded else { return nil }
@@ -107,13 +107,20 @@ private enum EditorialNeutralPlate {
 
 // MARK: - Main Section View ("与你关心有关")
 
-struct InterestReadingSectionView: View {
+struct InterestReadingSectionView: View, Equatable {
     let items: [InterestReadingItem]
     let store: InterestReadingStore
     var showsRefresh: Bool = true
     var showsRefreshWhenEmpty: Bool = true
     var isGenerating: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    nonisolated static func == (lhs: InterestReadingSectionView, rhs: InterestReadingSectionView) -> Bool {
+        lhs.items == rhs.items
+            && lhs.showsRefresh == rhs.showsRefresh
+            && lhs.showsRefreshWhenEmpty == rhs.showsRefreshWhenEmpty
+            && lhs.isGenerating == rhs.isGenerating
+    }
 
     init(
         store: InterestReadingStore,
@@ -138,7 +145,7 @@ struct InterestReadingSectionView: View {
         if shouldRender {
             VStack(alignment: .leading, spacing: sectionSpacing) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
                         Text("与你关心有关")
                             #if os(iOS)
                             .font(.system(size: 14, weight: .medium))
@@ -153,6 +160,7 @@ struct InterestReadingSectionView: View {
                             InterestReadingRefreshButton(store: store, hasItems: !items.isEmpty)
                         }
                     }
+                    .frame(minHeight: 18)
 
                     Rectangle()
                         .fill(MoMoPalette.borderSubtle)
@@ -199,26 +207,14 @@ struct InterestReadingSectionView: View {
                         alignment: .leading,
                         spacing: 32
                     ) {
-                        ForEach(items) { item in
-                            InterestReadingCardView(
-                                item: item,
-                                coverURL: store.coverImageURL(for: item),
-                                onOpen: { store.markOpened(item) },
-                                onDismiss: { store.dismiss(item) }
-                            )
-                            .equatable()
-                        }
+                    ForEach(items) { item in
+                        InterestReadingCardHost(item: item, store: store)
+                    }
                     }
                     #else
-                    LazyVStack(alignment: .leading, spacing: 34) {
+                    VStack(alignment: .leading, spacing: 34) {
                         ForEach(items) { item in
-                            InterestReadingCardView(
-                                item: item,
-                                coverURL: store.coverImageURL(for: item),
-                                onOpen: { store.markOpened(item) },
-                                onDismiss: { store.dismiss(item) }
-                            )
-                            .equatable()
+                            InterestReadingCardHost(item: item, store: store)
                         }
                     }
                     #endif
@@ -254,17 +250,36 @@ private struct InterestReadingRefreshButton: View {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.75)
+                        .frame(width: 12, height: 12)
                 }
                 Text(isGenerating ? String(localized: "策展中…") : (hasItems ? String(localized: "换一批") : String(localized: "发现阅读")))
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(MoMoPalette.muted)
             }
+            .frame(height: 18)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isBusy)
         .help("根据最新脉络重新发现延伸阅读")
         .accessibilityIdentifier("briefing.interestReading.refresh")
+    }
+}
+
+/// Leaf host isolating each card's per-filename cover image slot from `InterestReadingSectionView`
+/// so a single arriving cover photo only updates that card without re-evaluating sibling cards.
+private struct InterestReadingCardHost: View {
+    let item: InterestReadingItem
+    let store: InterestReadingStore
+
+    var body: some View {
+        InterestReadingCardView(
+            item: item,
+            coverURL: store.coverImageURL(for: item),
+            onOpen: { store.markOpened(item) },
+            onDismiss: { store.dismiss(item) }
+        )
+        .equatable()
     }
 }
 
@@ -380,7 +395,7 @@ struct InterestReadingCardView: View, Equatable {
                         #endif
                         .foregroundStyle(MoMoPalette.ink)
                         .opacity(isHovered ? 0.78 : 1.0)
-                        .lineLimit(2)
+                        .lineLimit(2, reservesSpace: true)
                         .fixedSize(horizontal: false, vertical: true)
 
                     if !item.reason.isEmpty {
@@ -422,7 +437,7 @@ struct InterestReadingCardView: View, Equatable {
                 loadedImage = hit
                 return
             }
-            let decoded = await InterestReadingImageCache.shared.loadImage(for: url, maxPixelSize: 1000)
+            let decoded = await InterestReadingImageCache.shared.loadImage(for: url, maxPixelSize: 800)
             guard !Task.isCancelled else { return }
             loadedImage = decoded
         }
