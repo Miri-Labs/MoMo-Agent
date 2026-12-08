@@ -179,17 +179,28 @@ struct MacComposerAdaptiveLayout: Layout {
 #else
 import UIKit
 
+/// Isolated editing flag observed ONLY by `RemoteIdentityHeader` so pausing the Avatar WKWebView
+/// while the keyboard is up never re-evaluates `RemoteConversationView`, `PhoneTranscriptHost`,
+/// or `ClientComposer`.
+@MainActor @Observable
+final class ComposerEditingState {
+    var isEditing = false
+}
+
 /// Direct UIKit responder handle for the iOS chat composer so tap-to-focus, blur, and IME commit
 /// never stall behind SwiftUI `@FocusState` attribute-graph propagation.
 @MainActor
 final class NativeComposerController {
     weak var textView: ComposerUITextView?
+    weak var editingState: ComposerEditingState?
     /// Non-`@Observable` focus mirror so `UITextViewDelegate.textViewDidBeginEditing` /
     /// `textViewDidEndEditing` never mutate SwiftUI `@State` synchronously inside
     /// `becomeFirstResponder()` / `resignFirstResponder()`.
-    var isFocused: Bool = false
+    private(set) var isFocused = false
     private var pendingFocus: (active: Bool, moveCaretToEnd: Bool) = (false, false)
     private var focusGeneration: UInt64 = 0
+    private var focusComposeTask: Task<Void, Never>?
+    private var editingStateTask: Task<Void, Never>?
 
     func attach(_ view: ComposerUITextView) {
         textView = view
@@ -227,8 +238,48 @@ final class NativeComposerController {
 
     func blur() {
         cancelPendingFocus()
+        cancelPendingComposeScroll()
         guard let textView, textView.isFirstResponder else { return }
         textView.resignFirstResponder()
+    }
+
+    func handleFocusChange(_ focused: Bool, onCompose: @escaping () -> Void) {
+        isFocused = focused
+        cancelPendingComposeScroll()
+        editingStateTask?.cancel()
+        editingStateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !focused {
+                // Brief settle delay before resuming the Avatar WKWebView on keyboard dismiss so
+                // rapid collapse/expand cycles never wake WebKit DisplayLink mid-transition.
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, !self.isFocused else { return }
+            }
+            if self.editingState?.isEditing != focused {
+                self.editingState?.isEditing = focused
+            }
+        }
+        guard focused else { return }
+        // Wait until the iOS keyboard presentation settles before asking WKWebView to scroll,
+        // without mutating SwiftUI @State inside textViewDidBeginEditing / textViewDidEndEditing.
+        focusComposeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self, self.isFocused, self.textView?.isFirstResponder == true else { return }
+            onCompose()
+        }
+    }
+
+    func cancelPendingComposeScroll() {
+        focusComposeTask?.cancel()
+        focusComposeTask = nil
+    }
+
+    func resetEditingState() {
+        editingStateTask?.cancel()
+        editingStateTask = nil
+        if editingState?.isEditing == true {
+            editingState?.isEditing = false
+        }
     }
 
     /// Commits any in-flight IME marked text (e.g. Chinese Pinyin) right before sending so the

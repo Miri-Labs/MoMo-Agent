@@ -50,6 +50,7 @@ struct ClientComposer: View {
     var onPreviewAttachment: ((AgentAttachment) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
     #if !os(macOS)
+    var editingState: ComposerEditingState? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var voiceInputEnabled = true
@@ -57,7 +58,6 @@ struct ClientComposer: View {
     let send: () -> Void
     @State private var showingFiles = false
     @State private var importingAttachments = false
-    @State private var focusComposeTask: Task<Void, Never>?
     #if os(macOS)
     @FocusState private var focused: Bool
     @State private var attachHovered = false
@@ -128,19 +128,16 @@ struct ClientComposer: View {
             }
             #if os(macOS)
             .onChange(of: focused) { wasFocused, nowFocused in
-                focusComposeTask?.cancel()
-                focusComposeTask = nil
                 guard !wasFocused, nowFocused else { return }
                 onCompose()
             }
-            #endif
+            #else
             .onDisappear {
-                focusComposeTask?.cancel()
-                focusComposeTask = nil
-                #if !os(macOS)
                 nativeController.cancelPendingFocus()
-                #endif
+                nativeController.cancelPendingComposeScroll()
+                nativeController.resetEditingState()
             }
+            #endif
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
@@ -194,10 +191,14 @@ struct ClientComposer: View {
             .onChange(of: scenePhase) { if scenePhase == .background { voice.cancel() } }
             .onDisappear { cameraRequest?.cancel(); voice.cancel() }
             .onAppear {
+                nativeController.editingState = editingState
                 // The capture runtime lives as long as the app, so the hooks hold it directly.
                 let earphone = earphone
                 voice.sessionWillActivate = { await earphone?.yieldAudioSession() }
                 voice.sessionDidDeactivate = { earphone?.reclaimAudioSession() }
+            }
+            .onChange(of: editingState.map(ObjectIdentifier.init)) { _, _ in
+                nativeController.editingState = editingState
             }
             #endif
     }
@@ -320,16 +321,7 @@ struct ClientComposer: View {
                             if nativeHasText != hasText { nativeHasText = hasText }
                         },
                         onFocusChange: { isFocused in
-                            nativeController.isFocused = isFocused
-                            focusComposeTask?.cancel()
-                            focusComposeTask = nil
-                            guard isFocused else { return }
-                            // Wait until the iOS keyboard animation completes (~250ms) before WKWebView scrolls.
-                            focusComposeTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(280))
-                                guard !Task.isCancelled, nativeController.isFocused else { return }
-                                onCompose()
-                            }
+                            nativeController.handleFocusChange(isFocused, onCompose: onCompose)
                         },
                         onHeightChange: { height in
                             if abs(nativeInputHeight - height) > 0.5 {
