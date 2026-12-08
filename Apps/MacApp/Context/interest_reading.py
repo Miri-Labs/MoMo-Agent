@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -123,6 +124,7 @@ _VISION_OCR_INIT_FAILED = False
 
 VALID_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"opened", "saved", "dismissed"})
 VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
+VALID_TODO_STATUSES: frozenset[str] = frozenset({"confirmed", "suggested"})
 VALID_TODO_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"confirmed", "completed", "dismissed", "manual_added", "delegated", "renewed"})
 TODO_FEEDBACK_DAYS = 21
 TODO_ROLLOVER_AGING_DAYS = 3
@@ -722,6 +724,11 @@ class InterestReadingStore:
                 "SELECT day, status, generated_at, items_json FROM reading_editions WHERE status IN ('ready', 'empty') ORDER BY day DESC LIMIT ?",
                 (clamped_limit,),
             ).fetchall()
+            todo_rows = active_conn.execute(
+                "SELECT day, COUNT(*) AS cnt, MAX(COALESCE(completed_at, created_at)) AS latest_at "
+                "FROM today_todos WHERE dismissed=0 GROUP BY day ORDER BY day DESC LIMIT ?",
+                (clamped_limit,),
+            ).fetchall()
 
         reading_days: dict[str, tuple[int, float]] = {}
         for r in rows:
@@ -744,15 +751,27 @@ class InterestReadingStore:
                 visible_count += 1
             reading_days[d] = (visible_count, float(r["generated_at"] or 0.0))
 
-        all_days = sorted(set(resolved_briefings.keys()) | set(reading_days.keys()), reverse=True)[:clamped_limit]
+        todo_days: dict[str, tuple[int, float]] = {
+            str(r["day"]): (int(r["cnt"] or 0), float(r["latest_at"] or 0.0))
+            for r in todo_rows
+            if int(r["cnt"] or 0) > 0
+        }
+
+        all_days = sorted(
+            set(resolved_briefings.keys()) | set(reading_days.keys()) | set(todo_days.keys()),
+            reverse=True,
+        )[:clamped_limit]
         out: list[dict[str, Any]] = []
         for d in all_days:
             b = resolved_briefings.get(d)
             rc = reading_days.get(d)
+            td = todo_days.get(d)
             reading_count = rc[0] if rc else 0
-            if b is None and reading_count == 0:
+            todo_count = td[0] if td else 0
+            if b is None and reading_count == 0 and todo_count == 0:
                 continue
-            gen_at = max(b[1] if b else 0.0, rc[1] if rc else 0.0)
+            primary_gen_at = max(b[1] if b else 0.0, rc[1] if rc else 0.0)
+            gen_at = primary_gen_at if primary_gen_at > 0 else (td[1] if td else 0.0)
             out.append({
                 "day": d,
                 "has_briefing": b is not None,
@@ -1451,6 +1470,309 @@ class InterestReadingStore:
                 )
             conn.commit()
             return True
+
+    @staticmethod
+    def _annotate_todo_for_agent(item: dict[str, Any]) -> dict[str, Any]:
+        annotated = dict(item)
+        annotated["is_aging_backlog"] = bool(
+            not annotated.get("completed")
+            and int(annotated.get("carried_days") or 0) > TODO_ROLLOVER_AGING_DAYS
+        )
+        return annotated
+
+    def list_today_todos(
+        self,
+        day: str | None = None,
+        *,
+        category: str | None = None,
+        include_completed: bool = True,
+        include_dismissed: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """List Today todos for `day` (defaulting to logical today) after idempotent carry-over rollover."""
+        ts = time.time() if now is None else float(now)
+        active_today = logical_today_day(self.data_dir, now=ts)
+        target_day = str(day or "").strip() or active_today
+        if self._parse_iso_day(target_day) is None:
+            raise ValueError(f"Invalid day format (expected YYYY-MM-DD): {target_day!r}")
+        cat = str(category or "").strip().lower()
+        if cat in ("", "all"):
+            cat_filter: str | None = None
+        elif cat in VALID_TODO_CATEGORIES:
+            cat_filter = cat
+        else:
+            raise ValueError(f"Unsupported todo category: {category!r}")
+
+        with closing(self._connect()) as conn:
+            if target_day >= active_today:
+                self.rollover_pending_todos(target_day, conn=conn)
+            raw_todos = self.load_todos(target_day, include_dismissed=include_dismissed, conn=conn)
+
+        annotated = [self._annotate_todo_for_agent(it) for it in raw_todos]
+        visible = [it for it in annotated if not it.get("dismissed")]
+        counts = {
+            "total": len(visible),
+            "open": sum(1 for it in visible if not it.get("completed")),
+            "completed": sum(1 for it in visible if it.get("completed")),
+            "work_open": sum(1 for it in visible if not it.get("completed") and it.get("category") == "work"),
+            "life_open": sum(1 for it in visible if not it.get("completed") and it.get("category") == "life"),
+            "aging_backlog": sum(1 for it in visible if it.get("is_aging_backlog")),
+        }
+
+        filtered: list[dict[str, Any]] = []
+        for it in annotated:
+            if cat_filter is not None and it.get("category") != cat_filter:
+                continue
+            if not include_completed and it.get("completed") and not it.get("dismissed"):
+                continue
+            filtered.append(it)
+
+        return {
+            "ok": True,
+            "day": target_day,
+            "todos": filtered,
+            "counts": counts,
+        }
+
+    def create_today_todo(
+        self,
+        day: str | None = None,
+        *,
+        category: str = "work",
+        title: str,
+        detail: str = "",
+        due: str = "",
+        source: str = "MoMo",
+        status: str = "confirmed",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Create a Today todo on behalf of MoMo with normalized-title dedup against open items."""
+        ts = time.time() if now is None else float(now)
+        active_today = logical_today_day(self.data_dir, now=ts)
+        target_day = str(day or "").strip() or active_today
+        if self._parse_iso_day(target_day) is None:
+            raise ValueError(f"Invalid day format (expected YYYY-MM-DD): {target_day!r}")
+        cat = str(category or "").strip().lower()
+        if cat not in VALID_TODO_CATEGORIES:
+            raise ValueError(f"Unsupported todo category: {category!r}")
+        clean_title = _clean_single_line(title)[:120]
+        if not clean_title:
+            raise ValueError("Todo title cannot be empty")
+        clean_status = str(status or "confirmed").strip().lower()
+        if clean_status not in VALID_TODO_STATUSES:
+            raise ValueError(f"Unsupported todo status: {status!r}")
+        clean_detail = _clean_single_line(detail)[:180]
+        clean_due = _clean_single_line(due)[:40]
+        clean_source = _clean_single_line(source)[:32] or "MoMo"
+        origin = "momo" if clean_status == "confirmed" else "auto"
+        norm_key = self._normalize_todo_key(clean_title)
+
+        with closing(self._connect()) as conn:
+            if target_day >= active_today:
+                self.rollover_pending_todos(target_day, conn=conn)
+            existing_rows = conn.execute(
+                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                   FROM today_todos
+                   WHERE day=? AND dismissed=0 AND completed=0""",
+                (target_day,),
+            ).fetchall()
+            for r in existing_rows:
+                if norm_key and self._normalize_todo_key(str(r["title"])) == norm_key:
+                    return {
+                        "ok": True,
+                        "created": False,
+                        "deduplicated": True,
+                        "item": self._annotate_todo_for_agent(self._serialize_todo_row(r)),
+                    }
+
+            max_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",
+                (target_day, cat),
+            ).fetchone()[0]
+            tid = "tda_" + hashlib.sha256(
+                f"{target_day}|{cat}|{clean_title}|{ts}|{secrets.token_hex(4)}".encode("utf-8")
+            ).hexdigest()[:16]
+            conn.execute(
+                """INSERT INTO today_todos
+                   (id, day, category, title, detail, due, source, status, completed, completed_at,
+                    dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint,
+                    sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, '', '', '', ?, ?)""",
+                (tid, target_day, cat, clean_title, clean_detail, clean_due, clean_source, clean_status, origin, target_day, int(max_order) + 1, ts),
+            )
+            created_row = conn.execute(
+                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                   FROM today_todos WHERE id=?""",
+                (tid,),
+            ).fetchone()
+            conn.commit()
+        return {
+            "ok": True,
+            "created": True,
+            "deduplicated": False,
+            "item": self._annotate_todo_for_agent(self._serialize_todo_row(created_row)),
+        }
+
+    def update_today_todo(
+        self,
+        item_id: str,
+        *,
+        day: str | None = None,
+        title: str | None = None,
+        detail: str | None = None,
+        due: str | None = None,
+        category: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+        completed: bool | None = None,
+        completion_hint: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Update fields of an existing Today todo by `item_id`."""
+        ts = time.time() if now is None else float(now)
+        clean_id = str(item_id or "").strip()
+        if not clean_id:
+            return None
+        if day is not None:
+            clean_day = str(day).strip()
+            if self._parse_iso_day(clean_day) is None:
+                raise ValueError(f"Invalid day format (expected YYYY-MM-DD): {day!r}")
+        else:
+            clean_day = None
+        if category is not None:
+            clean_cat = str(category).strip().lower()
+            if clean_cat not in VALID_TODO_CATEGORIES:
+                raise ValueError(f"Unsupported todo category: {category!r}")
+        else:
+            clean_cat = None
+        if status is not None:
+            clean_status = str(status).strip().lower()
+            if clean_status not in VALID_TODO_STATUSES:
+                raise ValueError(f"Unsupported todo status: {status!r}")
+        else:
+            clean_status = None
+        if title is not None:
+            clean_title = _clean_single_line(title)[:120]
+            if not clean_title:
+                raise ValueError("Todo title cannot be empty")
+        else:
+            clean_title = None
+        clean_detail = _clean_single_line(detail)[:180] if detail is not None else None
+        clean_due = _clean_single_line(due)[:40] if due is not None else None
+        clean_source = _clean_single_line(source)[:32] if source is not None else None
+        clean_hint = _clean_single_line(completion_hint)[:24] if completion_hint is not None else None
+
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """SELECT id, day, category, title, detail, due, source, status, completed, completed_at,
+                          dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                   FROM today_todos WHERE id=?""",
+                (clean_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            prev_day = str(row["day"])
+            prev_completed = bool(row["completed"])
+            prev_status = str(row["status"] or "suggested")
+            origin_day = str(row["origin_day"] or "").strip() or prev_day
+
+            next_day = clean_day if clean_day is not None else prev_day
+            next_cat = clean_cat if clean_cat is not None else str(row["category"])
+            next_title = clean_title if clean_title is not None else str(row["title"])
+            next_detail = clean_detail if clean_detail is not None else str(row["detail"] or "")
+            next_due = clean_due if clean_due is not None else str(row["due"] or "")
+            next_source = clean_source if clean_source is not None else str(row["source"] or "")
+            next_completed = prev_completed if completed is None else bool(completed)
+            if next_completed:
+                next_completed_at = float(row["completed_at"]) if (prev_completed and row["completed_at"] is not None) else ts
+            else:
+                next_completed_at = None
+
+            edited_content = any(x is not None for x in (clean_day, clean_cat, clean_title, clean_detail, clean_due))
+            if next_completed:
+                next_status = "confirmed"
+            elif clean_status is not None:
+                next_status = clean_status
+            elif edited_content:
+                next_status = "confirmed"
+            else:
+                next_status = prev_status
+
+            if next_completed:
+                next_hint = ""
+            elif clean_hint is not None:
+                next_hint = clean_hint
+            else:
+                next_hint = str(row["completion_hint"] or "")
+
+            next_dismissed = int(row["dismissed"] or 0)
+            if clean_status == "confirmed" or completed is not None or edited_content:
+                next_dismissed = 0
+
+            conn.execute(
+                """UPDATE today_todos
+                   SET day=?,
+                       origin_day=?,
+                       category=?,
+                       title=?,
+                       detail=?,
+                       due=?,
+                       source=?,
+                       status=?,
+                       completed=?,
+                       completed_at=?,
+                       dismissed=?,
+                       completion_hint=?
+                   WHERE id=?""",
+                (
+                    next_day,
+                    origin_day,
+                    next_cat,
+                    next_title,
+                    next_detail,
+                    next_due,
+                    next_source,
+                    next_status,
+                    1 if next_completed else 0,
+                    next_completed_at,
+                    next_dismissed,
+                    next_hint,
+                    clean_id,
+                ),
+            )
+            if next_completed and not prev_completed:
+                self._record_todo_feedback_conn(
+                    conn,
+                    day=next_day,
+                    item_id=clean_id,
+                    category=next_cat,
+                    title=next_title,
+                    source=next_source,
+                    action="completed",
+                    now=ts,
+                )
+            elif next_status == "confirmed" and prev_status != "confirmed" and not next_completed:
+                self._record_todo_feedback_conn(
+                    conn,
+                    day=next_day,
+                    item_id=clean_id,
+                    category=next_cat,
+                    title=next_title,
+                    source=next_source,
+                    action="confirmed",
+                    now=ts,
+                )
+            updated = conn.execute(
+                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                   FROM today_todos WHERE id=?""",
+                (clean_id,),
+            ).fetchone()
+            conn.commit()
+        return self._annotate_todo_for_agent(self._serialize_todo_row(updated)) if updated is not None else None
 
     def save_edition(
         self,

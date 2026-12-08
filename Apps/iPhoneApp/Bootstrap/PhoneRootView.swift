@@ -83,6 +83,7 @@ struct PhoneRootView: View {
                 NavigationStack {
                     PhoneTodayTabHost(
                         agent: runtime.remoteAgent,
+                        isActive: selectedTab == .today,
                         onOpenChat: { selectedTab = .chat },
                         onFocusComposer: {
                             Task { @MainActor in
@@ -212,6 +213,7 @@ struct PhoneRootView: View {
 /// Leaf host isolating `context.memories` observations from `PhoneRootView`'s 4-tab hierarchy.
 private struct PhoneTodayTabHost: View {
     let agent: PhoneRemoteAgent
+    let isActive: Bool
     let onOpenChat: () -> Void
     let onFocusComposer: () -> Void
     let onOpenMemory: (String?) -> Void
@@ -255,6 +257,10 @@ private struct PhoneTodayTabHost: View {
                     await agent.context?.refreshMemories()
                 }
             )
+            .task(id: isActive) {
+                guard isActive, agent.connectionManager.state == .ready else { return }
+                await agent.interestReading.refresh(minimumInterval: 30)
+            }
         } else {
             ContentUnavailableView {
                 Label("尚未连接 Mac", systemImage: "sun.horizon")
