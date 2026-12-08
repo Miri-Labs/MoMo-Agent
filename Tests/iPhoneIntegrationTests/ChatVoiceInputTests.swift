@@ -256,7 +256,7 @@ final class ChatVoiceInputTests: XCTestCase {
         driver.selectToday?()
         try await Task.sleep(for: .milliseconds(200))
 
-        let longTodoPrompt = "帮我推进这项待办：「梳理客户反馈重点并同步团队」（结合昨日会议记录整理优先级、负责人与本周推进节点，并核对尚未回复的跟进事项形成行动清单）"
+        let longTodoPrompt = "帮我推进这项待办：「梳理客户反馈重点并同步团队」（结合昨日会议记录整理优先级、负责人与本周推进节点，核对尚未回复的外部跟进事项，补充下周验收清单与风险边界，再整理一版可直接发群的简短同步结论形成行动清单）"
         driver.dispatchTodo?(longTodoPrompt)
 
         // Immediately after synchronous dispatch, deferred focus must not have synchronously fired inside the tab-switch transaction.
