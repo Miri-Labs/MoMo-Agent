@@ -143,9 +143,14 @@ extension RecordingStore {
                 if chunk.state != .removed { try retainForReconciliation(chunkID: result.chunkID, action: "conflict") }
                 outcome.conflictingChunkIDs.append(result.chunkID)
             case .expired:
-                try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
-                if chunk.state != .removed { try retainForReconciliation(chunkID: result.chunkID, action: "expired") }
-                outcome.unavailableChunkIDs.append(result.chunkID)
+                if chunk.state == .removed {
+                    // Already delivered and cleaned up on Watch; receiver expiration/Mac reclaim is terminal.
+                    try releaseReceiptHold(chunkID: result.chunkID)
+                } else {
+                    try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
+                    try retainForReconciliation(chunkID: result.chunkID, action: "expired")
+                    outcome.unavailableChunkIDs.append(result.chunkID)
+                }
             case .deleted: break
             }
         }
@@ -263,6 +268,13 @@ extension RecordingStore {
         try database.transaction {
             try database.execute("INSERT INTO reconciliation_receipt_holds(chunk_id,request_id) VALUES(?,?) ON CONFLICT(chunk_id) DO UPDATE SET request_id=excluded.request_id", [.text(chunkID.uuidString), .text(requestID.uuidString)])
             try database.execute("UPDATE chunks SET state='ready' WHERE id=? AND state='acknowledged'", [.text(chunkID.uuidString)])
+        }
+    }
+
+    private func releaseReceiptHold(chunkID: UUID) throws {
+        try database.transaction {
+            try database.execute("DELETE FROM reconciliation_receipt_holds WHERE chunk_id=?", [.text(chunkID.uuidString)])
+            try database.execute("DELETE FROM reconciliation_file_actions WHERE chunk_id=?", [.text(chunkID.uuidString)])
         }
     }
 

@@ -946,7 +946,8 @@ final class WatchRuntime {
                 if deferredInterruptionResume == captureState.generation {
                     deferredInterruptionResume = nil
                     await recoverCapture(generation: captureState.generation,
-                                         recoverInterruptedSession: audioSession.microphoneGate.interruptionActive)
+                                         recoverInterruptedSession: audioSession.microphoneGate.interruptionActive,
+                                         preferImmediate: true)
                 }
                 throw CancellationError()
             }
@@ -1177,7 +1178,7 @@ final class WatchRuntime {
             // Only an ended interruption may get here; setActive still owns admission.
             if finalizing || startupFailureCleanup || startup != nil || worker != nil { return }
             deferredInterruptionResume = nil
-            await recoverCapture(generation: captureState.generation)
+            await recoverCapture(generation: captureState.generation, preferImmediate: true)
         case .routeChanged(let reason, let builtIn):
             // Activation/deactivation and headphone OUTPUT changes also emit notifications.
             // A still-valid built-in input must not cancel the first start or pause a live recording.
@@ -1228,7 +1229,8 @@ final class WatchRuntime {
             deferredInterruptionResume = nil
             if (recover || deferred), !audioInterruptionActive {
                 await recoverCapture(generation: generation,
-                                     recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive)
+                                     recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive,
+                                     preferImmediate: deferred)
             } else if !audioInterruptionActive {
                 failure = code == .encoderStalled ? String(localized: "录音处理未能继续，已保留封口原音。请重试录音。") : String(localized: "录音已中断，请继续录音。")
             }
@@ -1238,13 +1240,19 @@ final class WatchRuntime {
         }
     }
 
-    private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false) async {
+    private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false,
+                                preferImmediate: Bool = false) async {
         guard !requiresStartTap, captureState.generation == generation, captureState.intent == .recording,
               captureState.activity == .interrupted,
               !audioInterruptionActive, (recoverInterruptedSession || !audioSession.microphoneGate.interruptionActive),
               !finalizing, !startupFailureCleanup, startup == nil, worker == nil else { return }
-        await captureRecovery.request { [weak self] in
+        await captureRecovery.request(preferImmediate: preferImmediate) { [weak self] in
             guard let self, !self.requiresStartTap, self.captureState.generation == generation,
+                  self.captureState.intent == .recording, self.captureState.activity == .interrupted,
+                  !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
+                  !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
+            if self.shouldUseContinuitySession { await self.continuitySession.ensureActive() }
+            guard !self.requiresStartTap, self.captureState.generation == generation,
                   self.captureState.intent == .recording, self.captureState.activity == .interrupted,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }

@@ -42,11 +42,11 @@ final class WatchContinuitySession: NSObject, WatchContinuityManaging {
         defer { starting = false }
 
         if !authorizationRequested {
-            authorizationRequested = true
             let shareTypes: Set<HKSampleType> = [HKObjectType.workoutType()]
             let readTypes: Set<HKObjectType> = [HKQuantityType(.heartRate)]
             do {
                 try await healthStore.requestAuthorization(toShare: shareTypes, read: readTypes)
+                authorizationRequested = true
             } catch {
                 logger.warning("HealthKit authorization failed (continuing audio-only): \(error.localizedDescription, privacy: .public)")
                 return

@@ -723,6 +723,39 @@ def main() -> int:
         "agent-avatar.html: must enable low-power 15fps breathing cadence when expression === 'connecting'",
     )
 
+    # 27. Watch recording continuity & reconciliation receipt-hold anti-storm invariants
+    watch_audio_swift = read("Apps/WatchApp/Platform/WatchAudioSession.swift")
+    occupied_idx = watch_audio_swift.find("static func microphoneIsOccupied(")
+    occupied_block = watch_audio_swift[occupied_idx:occupied_idx + 500] if occupied_idx != -1 else ""
+    check(
+        occupied_idx != -1
+        and ".insufficientPriority" in occupied_block
+        and ".cannotInterruptOthers" in occupied_block
+        and ".siriIsRecording" in occupied_block
+        and ".isBusy" in occupied_block,
+        "WatchAudioSession.swift: microphoneIsOccupied must include cannotInterruptOthers/siriIsRecording/isBusy alongside insufficientPriority",
+    )
+
+    watch_runtime_swift = read("Apps/WatchApp/Application/WatchRuntime.swift")
+    recover_idx = watch_runtime_swift.find("private func recoverCapture(")
+    recover_block = watch_runtime_swift[recover_idx:recover_idx + 1400] if recover_idx != -1 else ""
+    check(
+        "preferImmediate: true" in watch_runtime_swift
+        and recover_idx != -1
+        and "continuitySession.ensureActive()" in recover_block,
+        "WatchRuntime.swift: interruptionEnded must seize immediate recovery window and recoverCapture must ensure WatchContinuitySession is active",
+    )
+
+    reconcile_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingReconciliation.swift")
+    expired_idx = reconcile_swift.find("case .expired:")
+    expired_block = reconcile_swift[expired_idx:expired_idx + 450] if expired_idx != -1 else ""
+    check(
+        expired_idx != -1
+        and "if chunk.state == .removed" in expired_block
+        and "releaseReceiptHold(chunkID: result.chunkID)" in expired_block,
+        "RecordingReconciliation.swift: .expired for already-removed chunks must release receipt holds instead of looping preferPending reconciliation",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

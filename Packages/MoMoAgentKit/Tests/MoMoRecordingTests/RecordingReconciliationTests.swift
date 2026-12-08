@@ -595,6 +595,104 @@ import MoMoContracts
         #expect(try await store.controlBatch(kind: .receipt, after: 0, limit: 32).isEmpty)
     }
 
+    @Test func expiredResponseForRemovedChunksReleasesStaleHoldsAndPreventsPreferPendingStorm() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let store = try await boundStore(fixture)
+        let source = fixture.envelope.manifest.sourceDeviceID
+        let chunks = try await addChunks(20, fixture: fixture, store: store)
+        for chunk in chunks {
+            let receipt = try Receipt(
+                receiverDeviceID: fixture.receiverID,
+                libraryInstanceID: fixture.libraryID,
+                chunkID: chunk.envelope.manifest.chunkID,
+                audioSHA256: chunk.envelope.manifest.audioSHA256,
+                manifestSHA256: chunk.envelope.manifestSHA256
+            )
+            let applied = try await store.applyReceipt(receipt)
+            try await store.markControlPreserved(
+                .receiptApplied(applied),
+                receiverDeviceID: fixture.receiverID,
+                libraryInstanceID: fixture.libraryID
+            )
+        }
+        #expect(try await store.cleanupAcknowledgedChunks().count == 20)
+
+        // Seed pre-existing stale holds (matching production Watches already stuck on Mac-reclaimed chunks).
+        let staleRequestID = UUID()
+        let database = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        for chunk in chunks {
+            try database.execute(
+                "INSERT OR REPLACE INTO reconciliation_receipt_holds(chunk_id, request_id) VALUES(?, ?)",
+                [.text(chunk.envelope.manifest.chunkID.uuidString), .text(staleRequestID.uuidString)]
+            )
+        }
+
+        let now = fixture.envelope.manifest.sealedAt.addingTimeInterval(30 * 86_400)
+        var pages = 0
+        var beginNewRound = true
+        while let request = try await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: beginNewRound,
+            preferPending: true,
+            allowHistoricalAudit: false,
+            now: now
+        ) {
+            beginNewRound = false
+            pages += 1
+            let outcome = try await store.applyReconciliationResponse(response(request) { _ in .expired }, now: now)
+            #expect(outcome.unavailableChunkIDs.isEmpty, "Expired Mac-reclaimed audio for already-removed chunks must not surface as unavailable.")
+            if pages > 4 { break }
+        }
+        #expect(pages == 2, "The single draining pass must clear all 20 stale holds in 2 pages.")
+
+        // Once cleared, routine pending reconciliation must return nil (no re-scan loop!) and jump directly to fresh ready chunks.
+        #expect(try await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: true,
+            preferPending: true,
+            allowHistoricalAudit: false,
+            now: now.addingTimeInterval(60)
+        ) == nil)
+        let fresh = try await addChunks(1, startingAt: 20, fixture: fixture, store: store)
+        let freshRequest = try #require(await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: true,
+            preferPending: true,
+            allowHistoricalAudit: false,
+            now: now.addingTimeInterval(90)
+        ))
+        #expect(freshRequest.items.map(\.chunkID) == fresh.map(\.envelope.manifest.chunkID))
+        let freshReceipt = try Receipt(
+            receiverDeviceID: fixture.receiverID,
+            libraryInstanceID: fixture.libraryID,
+            chunkID: fresh[0].envelope.manifest.chunkID,
+            audioSHA256: fresh[0].envelope.manifest.audioSHA256,
+            manifestSHA256: fresh[0].envelope.manifestSHA256
+        )
+        _ = try await store.applyReconciliationResponse(
+            response(freshRequest) { _ in .received(freshReceipt) },
+            now: now.addingTimeInterval(90)
+        )
+
+        // Released holds must no longer pin removed historical chunks from ledger pruning.
+        let ended = try CaptureEpochEnded(
+            sessionID: fixture.envelope.manifest.sessionID,
+            epochID: fixture.envelope.manifest.epochID,
+            sourceDeviceID: source,
+            endFrame: Int64(21 * 160),
+            reason: .stopped
+        )
+        try await store.recordEpochEnded(ended)
+        try await store.markControlPreserved(.epochEnded(ended), receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
+        let pruned = try await store.pruneHistoricalLedger(
+            now: now,
+            retentionInterval: 14 * 86_400,
+            minimumRetainedChunks: 4
+        )
+        #expect(pruned > 0)
+    }
+
     private func response(_ request: ReconcileRequest, state: (ReconcileChunkIdentity) throws -> ReconcileItemState) throws -> ReconcileResponse {
         try ReconcileResponse(requestID: request.messageID, requestSHA256: request.requestSHA256,
             sourceDeviceID: request.sourceDeviceID, receiverDeviceID: request.receiverDeviceID, libraryInstanceID: request.libraryInstanceID,
