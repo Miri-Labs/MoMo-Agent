@@ -228,15 +228,18 @@ final class NativeComposerController {
             textView.unmarkText()
         }
         textView.updatePlaceholderVisibility()
-        textView.recalculateHeightIfNeeded(asyncDispatch: true)
+        textView.setNeedsLayout()
         return textView.text ?? ""
     }
 
     private func applyFocus(to textView: ComposerUITextView, moveCaretToEnd: Bool) {
-        if !textView.isFirstResponder {
+        let wasFirstResponder = textView.isFirstResponder
+        if !wasFirstResponder {
             textView.becomeFirstResponder()
         }
-        if moveCaretToEnd {
+        // Only move the caret to the end on a fresh focus entry (e.g. voice merge or Todo dispatch);
+        // never override user-placed selection or active IME composition while already editing.
+        if moveCaretToEnd, !wasFirstResponder, textView.markedTextRange == nil {
             let end = ((textView.text ?? "") as NSString).length
             textView.selectedRange = NSRange(location: end, length: 0)
             textView.scrollRangeToVisible(textView.selectedRange)
@@ -265,7 +268,6 @@ final class ComposerUITextView: UITextView {
         }
     }
     private(set) var lastReportedHeight: CGFloat = 44
-    private var lastMeasuredWidth: CGFloat = 0
 
     override var intrinsicContentSize: CGSize {
         // Never advertise unwrapped single-line text width to UIKit / SwiftUI auto-sizing;
@@ -293,7 +295,9 @@ final class ComposerUITextView: UITextView {
         textColor = ink
         tintColor = ink
         allowsEditingTextAttributes = false
-        isScrollEnabled = false
+        // Keep TextKit updating contentSize. With bouncing disabled, only overflow scrolls.
+        isScrollEnabled = true
+        bounces = false
         showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = true
         alwaysBounceVertical = false
@@ -318,8 +322,10 @@ final class ComposerUITextView: UITextView {
 
     private func applyInsets() {
         let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
-        let verticalInset = max(10, floor((minBoxHeight - lineHeight) / 2))
-        textContainerInset = UIEdgeInsets(top: verticalInset, left: leadingInset, bottom: verticalInset, right: 4)
+        let verticalSpace = max(0, minBoxHeight - lineHeight)
+        let topInset = max(8, floor(verticalSpace / 2))
+        let bottomInset = max(8, verticalSpace - topInset)
+        textContainerInset = UIEdgeInsets(top: topInset, left: leadingInset, bottom: bottomInset, right: 4)
     }
 
     override func didMoveToWindow() {
@@ -327,6 +333,29 @@ final class ComposerUITextView: UITextView {
         if window != nil {
             onWindowAttached?()
         }
+    }
+
+    private func clampedLinePoint(for point: CGPoint) -> CGPoint {
+        guard textStorage.length > 0 else { return point }
+        let firstCaret = caretRect(for: beginningOfDocument)
+        let lastCaret = caretRect(for: endOfDocument)
+        guard !firstCaret.isNull, !lastCaret.isNull,
+              firstCaret.height > 0, lastCaret.height > 0 else {
+            return point
+        }
+        // Keep taps inside top/bottom pill padding aligned horizontally with the first/last line
+        // so tapping between Chinese characters in the lower third never snaps to the end.
+        let minY = firstCaret.midY
+        let maxY = max(minY, lastCaret.midY)
+        return CGPoint(x: point.x, y: min(max(point.y, minY), maxY))
+    }
+
+    override func closestPosition(to point: CGPoint) -> UITextPosition? {
+        super.closestPosition(to: clampedLinePoint(for: point))
+    }
+
+    override func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
+        super.closestPosition(to: clampedLinePoint(for: point), within: range)
     }
 
     override func layoutSubviews() {
@@ -338,14 +367,16 @@ final class ComposerUITextView: UITextView {
         if contentOffset.x != 0 {
             contentOffset.x = 0
         }
-        if bounds.width > 1, abs(bounds.width - lastMeasuredWidth) > 0.5 {
-            lastMeasuredWidth = bounds.width
-            recalculateHeightIfNeeded(asyncDispatch: true)
+        let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + inset.top + inset.bottom)
+        let canScrollVertically = lastReportedHeight >= maxHeight - 0.5 && contentSize.height > bounds.height + 0.5
+        if !canScrollVertically, contentOffset.y != 0 {
+            contentOffset.y = 0
         }
+        recalculateHeightIfNeeded()
     }
 
     func updatePlaceholderVisibility() {
-        let shouldHide = !(text ?? "").isEmpty
+        let shouldHide = textStorage.length > 0
         if placeholderLabel.isHidden != shouldHide {
             placeholderLabel.isHidden = shouldHide
         }
@@ -359,29 +390,18 @@ final class ComposerUITextView: UITextView {
         return min(maxHeight, max(minBoxHeight, ceil(fitting)))
     }
 
-    func recalculateHeightIfNeeded(asyncDispatch: Bool = false) {
-        let width = bounds.width > 1 ? bounds.width : lastMeasuredWidth
-        guard width > 1 else { return }
+    // Reuse TextKit's completed layout, including marked text and trailing newlines.
+    private func recalculateHeightIfNeeded() {
+        guard bounds.width > 1, contentSize.height > 0 else { return }
         let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
         let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
-        let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let fitting = contentSize.height
         let clamped = min(maxHeight, max(minBoxHeight, ceil(fitting)))
-        let shouldScroll = fitting > maxHeight + 1.0
-        if isScrollEnabled != shouldScroll {
-            isScrollEnabled = shouldScroll
-        }
-        if contentOffset.x != 0 {
-            contentOffset.x = 0
-        }
         guard abs(clamped - lastReportedHeight) > 0.5 else { return }
         lastReportedHeight = clamped
-        if asyncDispatch {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.onHeightChange?(clamped)
-            }
-        } else {
-            onHeightChange?(clamped)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lastReportedHeight == clamped else { return }
+            self.onHeightChange?(clamped)
         }
     }
 }
@@ -394,6 +414,7 @@ struct NativeComposerTextView: UIViewRepresentable {
     let inputID: String
     let leadingPadding: CGFloat
     let controller: NativeComposerController
+    var draftScopeID: ObjectIdentifier? = nil
     let externalRevision: UInt64
     let readExternalText: () -> String
     let onCommitText: (String) -> Void
@@ -439,6 +460,7 @@ struct NativeComposerTextView: UIViewRepresentable {
         let initial = readExternalText()
         view.text = initial
         context.coordinator.lastSyncedText = initial
+        context.coordinator.lastDraftScopeID = draftScopeID
         context.coordinator.lastExternalRevision = externalRevision
         let initialHasText = !initial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         context.coordinator.lastHasText = initialHasText
@@ -457,7 +479,7 @@ struct NativeComposerTextView: UIViewRepresentable {
         context.coordinator.onHasTextChange = onHasTextChange
         context.coordinator.onFocusChange = onFocusChange
         view.onHeightChange = onHeightChange
-        if view.leadingInset != leadingPadding {
+        if abs(view.leadingInset - leadingPadding) > 0.5 {
             view.leadingInset = leadingPadding
         }
         if view.accessibilityIdentifier != inputID {
@@ -469,23 +491,47 @@ struct NativeComposerTextView: UIViewRepresentable {
         }
         controller.attach(view)
 
-        guard externalRevision != context.coordinator.lastExternalRevision else { return }
+        let scopeChanged = draftScopeID != context.coordinator.lastDraftScopeID
+        let revisionChanged = externalRevision != context.coordinator.lastExternalRevision
+        guard scopeChanged || revisionChanged else { return }
+        context.coordinator.lastDraftScopeID = draftScopeID
         context.coordinator.lastExternalRevision = externalRevision
+
         let external = readExternalText()
-        if view.text != external {
-            if view.markedTextRange != nil, external.isEmpty {
-                view.unmarkText()
+        if scopeChanged && !revisionChanged {
+            let current = view.text ?? ""
+            if current.isEmpty && !external.isEmpty {
+                applyExternalText(external, to: view, coordinator: context.coordinator)
+            } else if view.markedTextRange == nil && !current.isEmpty && external.isEmpty {
+                context.coordinator.lastSyncedText = current
+                onCommitText(current)
             }
-            view.text = external
-            context.coordinator.lastSyncedText = external
-            view.updatePlaceholderVisibility()
-            view.recalculateHeightIfNeeded(asyncDispatch: true)
-            let hasText = !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if hasText != context.coordinator.lastHasText {
-                context.coordinator.lastHasText = hasText
-                DispatchQueue.main.async { [onHasTextChange] in
-                    onHasTextChange(hasText)
-                }
+            return
+        }
+
+        // Preserve active Chinese Pinyin composition if the external revision was triggered without
+        // actually changing the committed draft text (e.g. attaching a file mid-syllable).
+        if view.markedTextRange != nil, !external.isEmpty, external == context.coordinator.lastSyncedText {
+            return
+        }
+        if view.text != external {
+            applyExternalText(external, to: view, coordinator: context.coordinator)
+        }
+    }
+
+    private func applyExternalText(_ external: String, to view: ComposerUITextView, coordinator: Coordinator) {
+        if view.markedTextRange != nil {
+            view.unmarkText()
+        }
+        view.text = external
+        coordinator.lastSyncedText = external
+        view.updatePlaceholderVisibility()
+        view.setNeedsLayout()
+        let hasText = !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasText != coordinator.lastHasText {
+            coordinator.lastHasText = hasText
+            DispatchQueue.main.async { [onHasTextChange] in
+                onHasTextChange(hasText)
             }
         }
     }
@@ -496,6 +542,7 @@ struct NativeComposerTextView: UIViewRepresentable {
         var onHasTextChange: (Bool) -> Void
         var onFocusChange: (Bool) -> Void
         var lastSyncedText: String = ""
+        var lastDraftScopeID: ObjectIdentifier?
         var lastExternalRevision: UInt64 = 0
         var lastHasText: Bool = false
 
@@ -514,29 +561,47 @@ struct NativeComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            if textView.markedTextRange != nil {
+                textView.unmarkText()
+            }
             let current = textView.text ?? ""
             if current != lastSyncedText {
                 lastSyncedText = current
                 onCommitText(current)
             }
+            (textView as? ComposerUITextView)?.updatePlaceholderVisibility()
+            updateHasText(hasContent(current))
             onFocusChange(false)
         }
 
         func textViewDidChange(_ textView: UITextView) {
             guard let composer = textView as? ComposerUITextView else { return }
-            let current = composer.text ?? ""
             composer.updatePlaceholderVisibility()
-            composer.recalculateHeightIfNeeded(asyncDispatch: false)
-            let hasText = !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if hasText != lastHasText {
-                lastHasText = hasText
-                onHasTextChange(hasText)
+            composer.setNeedsLayout()
+            // A nonblank marked range already enables Send. Avoid bridging the entire
+            // draft to String for each intermediate syllable in a long message.
+            if let marked = composer.markedTextRange,
+               let composing = composer.text(in: marked), hasContent(composing) {
+                updateHasText(true)
+                return
             }
-            // Never push intermediate marked text (e.g. Chinese Pinyin syllables) into SwiftUI or store.
+            let current = composer.text ?? ""
+            updateHasText(hasContent(current))
             guard composer.markedTextRange == nil else { return }
             if current != lastSyncedText {
                 lastSyncedText = current
                 onCommitText(current)
+            }
+        }
+
+        private func hasContent(_ text: String) -> Bool {
+            text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        }
+
+        private func updateHasText(_ hasText: Bool) {
+            if hasText != lastHasText {
+                lastHasText = hasText
+                onHasTextChange(hasText)
             }
         }
     }

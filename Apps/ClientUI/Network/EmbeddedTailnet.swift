@@ -108,6 +108,11 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var proxyCheck: Task<Void, Never>?
     @ObservationIgnored private var proxyCheckID: UUID?
     @ObservationIgnored private var proxyCheckWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored private var statusRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var observedTargetPeer: String?
+    @ObservationIgnored private var readinessPollTask: Task<Void, Never>?
+    @ObservationIgnored private var readinessPollID: UUID?
+    @ObservationIgnored private var readinessWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var sessionGeneration = UUID()
     @ObservationIgnored private var lastRecoveryRestart: ContinuousClock.Instant?
     @ObservationIgnored private var lastLocalProxyRebuild: ContinuousClock.Instant?
@@ -356,9 +361,12 @@ final class EmbeddedTailnet {
         let mappedAddresses: Set<String>
         let pacError: Bool
         let controlPlaneIssue: Bool
+        let healthLines: [String]
+        let routeSummary: [[String: String]]
+        let hasTarget: Bool
     }
 
-    nonisolated private static func parseStatusJSON(_ data: Data) throws -> ParsedTailnetStatus {
+    nonisolated private static func parseStatusJSON(_ data: Data, targetPeer: String?) throws -> ParsedTailnetStatus {
         let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         let peers = status["Peer"] as? [String: [String: Any]]
         let mapped = Set((peers ?? [:]).values.filter { $0["InNetworkMap"] as? Bool == true }
@@ -382,13 +390,17 @@ final class EmbeddedTailnet {
         } else {
             resolvedAuthURL = nil
         }
+        let routeSummary = TailnetDiagnostics.routeSummary(status, target: targetPeer)
         return ParsedTailnetStatus(
             backendState: backendState,
             address: resolvedAddress,
             authURL: resolvedAuthURL,
             mappedAddresses: mapped,
             pacError: hasPacError,
-            controlPlaneIssue: hasControlPlaneIssue
+            controlPlaneIssue: hasControlPlaneIssue,
+            healthLines: health,
+            routeSummary: routeSummary,
+            hasTarget: targetPeer != nil
         )
     }
 
@@ -417,34 +429,120 @@ final class EmbeddedTailnet {
 
     func refreshStatus(ignoreFailedRestartGate: Bool = false) async {
         guard let node, ignoreFailedRestartGate || !(needsRestart && state == "failed") else { return }
+        if let inFlight = statusRefreshTask {
+            await inFlight.value
+            return
+        }
         let attempt = generation
-        do {
-            let data = try await node.statusJSON()
-            let parsed = try await Task.detached(priority: .utility) {
-                try Self.parseStatusJSON(data)
-            }.value
-            guard attempt == generation else { return }
-            mappedAddresses = parsed.mappedAddresses
-            lastHealthPacError = parsed.pacError
-            diagnostics.recordStatus(data)
-            if state != parsed.backendState { state = parsed.backendState }
-            if address != parsed.address { address = parsed.address }
-            if authURL != parsed.authURL { authURL = parsed.authURL }
-            applyControlPlaneHealth(parsed, node: node)
-            if state == "Running", !needsRestart, message != nil { message = nil }
-            if state == "NeedsMachineAuth" {
-                let approvalMessage = String(localized: "请在 Tailscale 管理页面允许这台设备加入。")
-                if message != approvalMessage { message = approvalMessage }
-            }
-        } catch {
-            if attempt == generation {
-                diagnostics.recordLink("node", "status-failed", error: error)
-                if state != "failed" { state = "failed" }
-                let failedMessage = String(localized: "无法读取连接状态，请重试。")
-                if message != failedMessage { message = failedMessage }
-                needsRestart = true
+        let targetPeer = observedTargetPeer
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await node.statusJSON()
+                let parsed = try await Task.detached(priority: .utility) {
+                    try Self.parseStatusJSON(data, targetPeer: targetPeer)
+                }.value
+                guard attempt == self.generation else { return }
+                self.mappedAddresses = parsed.mappedAddresses
+                self.lastHealthPacError = parsed.pacError
+                self.diagnostics.recordParsedStatus(
+                    backendState: parsed.backendState,
+                    healthLines: parsed.healthLines,
+                    summary: parsed.routeSummary,
+                    hasTarget: parsed.hasTarget
+                )
+                if self.state != parsed.backendState { self.state = parsed.backendState }
+                if self.address != parsed.address { self.address = parsed.address }
+                if self.authURL != parsed.authURL { self.authURL = parsed.authURL }
+                self.applyControlPlaneHealth(parsed, node: node)
+                if self.state == "Running", !self.needsRestart, self.message != nil { self.message = nil }
+                if self.state == "NeedsMachineAuth" {
+                    let approvalMessage = String(localized: "请在 Tailscale 管理页面允许这台设备加入。")
+                    if self.message != approvalMessage { self.message = approvalMessage }
+                }
+            } catch {
+                if attempt == self.generation {
+                    self.diagnostics.recordLink("node", "status-failed", error: error)
+                    if self.state != "failed" { self.state = "failed" }
+                    let failedMessage = String(localized: "无法读取连接状态，请重试。")
+                    if self.message != failedMessage { self.message = failedMessage }
+                    self.needsRestart = true
+                }
             }
         }
+        statusRefreshTask = task
+        await task.value
+        if statusRefreshTask == task {
+            statusRefreshTask = nil
+        }
+    }
+
+    private func resumeAllReadinessWaiters() {
+        guard !readinessWaiters.isEmpty else { return }
+        let waiters = Array(readinessWaiters.values)
+        readinessWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func cancelReadinessWaiter(_ id: UUID) {
+        if let waiter = readinessWaiters.removeValue(forKey: id) {
+            waiter.resume()
+        }
+    }
+
+    private func startReadinessPollIfNeeded(attempt: UUID) {
+        guard readinessPollTask == nil, generation == attempt else { return }
+        let pollID = UUID()
+        readinessPollID = pollID
+        let intervals: [Duration] = [.milliseconds(200), .milliseconds(350), .milliseconds(500)]
+        readinessPollTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.readinessPollID == pollID {
+                    self.readinessPollTask = nil
+                    self.readinessPollID = nil
+                    self.resumeAllReadinessWaiters()
+                }
+            }
+            var step = 0
+            while !Task.isCancelled {
+                guard let self, self.generation == attempt, !self.readinessWaiters.isEmpty else { return }
+                let delay = intervals[min(step, intervals.count - 1)]
+                step += 1
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled, self.generation == attempt else { return }
+                if self.readinessWaiters.isEmpty { return }
+                await self.refreshStatus()
+                guard !Task.isCancelled, self.generation == attempt else { return }
+                self.resumeAllReadinessWaiters()
+                await Task.yield()
+            }
+        }
+    }
+
+    private func awaitNextStatusPoll(maxWait: Duration, attempt: UUID) async throws {
+        guard maxWait > .zero else { return }
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        let deadlineTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: maxWait)
+            self?.cancelReadinessWaiter(waiterID)
+        }
+        defer { deadlineTimer.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || self.generation != attempt {
+                    continuation.resume()
+                } else {
+                    self.readinessWaiters[waiterID] = continuation
+                    self.startReadinessPollIfNeeded(attempt: attempt)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelReadinessWaiter(waiterID)
+            }
+        }
+        try Task.checkCancellation()
     }
 
     /// Triggers Tailscale's `/localapi/v0/login-interactive` directly over tsnet's in-memory
@@ -519,8 +617,9 @@ final class EmbeddedTailnet {
             let startupDeadline = overallDeadline.map { min($0, defaultDeadline) } ?? defaultDeadline
             while Self.startupStates.contains(state), ContinuousClock.now < startupDeadline {
                 if let node { ensureNodeUp(node, attempt: attempt) }
-                try await Task.sleep(for: .milliseconds(200))
-                await refreshStatus()
+                let remaining = ContinuousClock.now.duration(to: startupDeadline)
+                guard remaining > .zero else { break }
+                try await awaitNextStatusPoll(maxWait: remaining, attempt: attempt)
                 guard attempt == generation else { throw CancellationError() }
             }
         }
@@ -538,6 +637,7 @@ final class EmbeddedTailnet {
         }
         let isSelfAddress = peer != nil && peer == address
         if let peer, !isSelfAddress {
+            observedTargetPeer = peer
             diagnostics.observePeer(peer)
         }
         // Running describes the local node. Its first netmap can still omit the
@@ -558,8 +658,9 @@ final class EmbeddedTailnet {
                         diagnostics.recordLink("peerMap", state == "Running" ? "timed-out" : "node-not-running")
                         throw URLError(.notConnectedToInternet)
                     }
-                    try await Task.sleep(for: .milliseconds(200))
-                    await refreshStatus()
+                    let remaining = ContinuousClock.now.duration(to: deadline)
+                    guard remaining > .zero else { continue }
+                    try await awaitNextStatusPoll(maxWait: remaining, attempt: attempt)
                 }
                 guard attempt == generation else { throw CancellationError() }
             }
@@ -624,7 +725,13 @@ final class EmbeddedTailnet {
                 bodyIdleTimeoutMs: bodyIdleTimeoutMs
             )
         } catch {
-            let mapped = Self.mapTailscaleError(error)
+            var mapped = Self.mapTailscaleError(error)
+            // When Swift's task is NOT cancelled, a CancellationError / URLError(.cancelled) came from
+            // Go's internal http2/tsnet dial layer (e.g. a wedged node aborting at 10s), never from
+            // caller cancellation. Remap it to link loss so lane reset, wake, and node-rebuild escalation engage.
+            if !Task.isCancelled && AgentTransportFailure.isCancelled(mapped) {
+                mapped = URLError(.networkConnectionLost)
+            }
             if !AgentTransportFailure.isCancelled(mapped) {
                 diagnostics.recordFailure(mapped, request: request)
                 if !freshProbe { failedDirectRequest(mapped, lane: lane) }
@@ -736,7 +843,9 @@ final class EmbeddedTailnet {
         watch = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.generation == attempt else { return }
-                await self.refreshStatus()
+                if self.readinessPollTask == nil {
+                    await self.refreshStatus()
+                }
                 let interval: Duration = self.state == "Running" ? .seconds(6) : .seconds(2)
                 do { try await Task.sleep(for: interval) } catch { return }
             }
@@ -867,6 +976,9 @@ final class EmbeddedTailnet {
         watch?.cancel(); watch = nil
         peerWarmup?.cancel(); peerWarmup = nil; peerWarmupID = nil
         resumeAllPeerWarmupWaiters()
+        if usesDirectInMemoryStream {
+            pendingLaneResets = Set(TailnetLane.allCases)
+        }
         invalidateCachedSessions(finishTasks: false)
         if node != nil {
             needsProxyCheck = true
@@ -890,12 +1002,20 @@ final class EmbeddedTailnet {
 
     /// Verify and rebind any iOS-reclaimed local bridge listener (in <1ms without restarting tsnet)
     /// and wake magicsock before foreground chat/context streams open.
-    func ensureForegroundReady(peer: String? = nil) async {
-        diagnostics.recordLink("activity", "foreground-check")
+    /// Pass `breakDERP: true` after long iOS background suspensions or manual reconnects so half-open
+    /// DERP TCP sockets and stale Go h2c pools are replaced on the first probe instead of timing out twice.
+    func ensureForegroundReady(peer: String? = nil, breakDERP: Bool = false) async {
+        diagnostics.recordLink("activity", breakDERP ? "long-foreground-check" : "foreground-check")
         guard !signingOut, !signedOut, proxySettingsError == nil else { return }
         if let existing = node {
+            if breakDERP && usesDirectInMemoryStream {
+                pendingLaneResets = Set(TailnetLane.allCases)
+            }
             needsProxyCheck = true
             needsWake = true
+            if breakDERP {
+                wakeBreakDERP = true
+            }
             needsPeerWarmup = true
             lastPeerWarmupAt = nil
             if Self.startupStates.contains(state) {
@@ -1336,15 +1456,21 @@ final class EmbeddedTailnet {
                     self.diagnostics.recordLink("nodeWake", breakDERP ? "rebind-restun-break-derp" : "rebind-restun")
                 }
                 do {
+                    let targetPeer = self?.observedTargetPeer
                     let data = try await node.statusJSON()
                     guard !Task.isCancelled, let self, self.generation == attempt, self.proxyCheckID == checkID else { return }
                     let parsed = try await Task.detached(priority: .utility) {
-                        try Self.parseStatusJSON(data)
+                        try Self.parseStatusJSON(data, targetPeer: targetPeer)
                     }.value
                     guard !Task.isCancelled, self.generation == attempt, self.proxyCheckID == checkID else { return }
                     self.mappedAddresses = parsed.mappedAddresses
                     self.lastHealthPacError = parsed.pacError
-                    self.diagnostics.recordStatus(data)
+                    self.diagnostics.recordParsedStatus(
+                        backendState: parsed.backendState,
+                        healthLines: parsed.healthLines,
+                        summary: parsed.routeSummary,
+                        hasTarget: parsed.hasTarget
+                    )
                     if self.state != parsed.backendState { self.state = parsed.backendState }
                     if self.address != parsed.address { self.address = parsed.address }
                     if self.authURL != parsed.authURL { self.authURL = parsed.authURL }
@@ -1392,6 +1518,10 @@ final class EmbeddedTailnet {
         resumeAllPeerWarmupWaiters()
         proxyCheck?.cancel(); proxyCheck = nil; proxyCheckID = nil
         resumeAllProxyCheckWaiters()
+        statusRefreshTask?.cancel(); statusRefreshTask = nil
+        readinessPollTask?.cancel(); readinessPollTask = nil; readinessPollID = nil
+        resumeAllReadinessWaiters()
+        observedTargetPeer = nil
         invalidateCachedSessions(finishTasks: false)
         let pending = startup
         let old = node; node = nil; startup = nil

@@ -8,7 +8,7 @@
 
 *Local-First · Mac-as-Backend 架构 · 本地 CoreML 语音与环境感知永久免费 · 会自己生长与整理的长期记忆*
 
-[![Version](https://img.shields.io/badge/version-v0.8.31-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.33-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20模型包-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
@@ -35,7 +35,7 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 
 - **不用手动记笔记，记忆会自己生长与归档**：告别建文件夹和整理会议纪要的负担。MoMo 会在后台把每天的对话自动提炼为像 Obsidian 一样清晰的多级知识库，自动串联人物、项目与想法；每条记忆点一下就能听回当时的原音，说一句话就能同时改好笔记和说话人声纹。
 - **Mac 原生 CoreML 语音 + 双引擎环境声学感知**：在 Apple Silicon 上本地运行 `MOSS-Transcribe-Diarize 0.9B`、`ReDimNet2+`、`Silero VAD v6` 及**双引擎环境音识别**（Apple `SoundAnalysis` 零磁盘 IO + `MIT/ast-finetuned-audioset` 527 类 CoreML INT8），区分真实对话与背景音乐/电视，并捕捉雨声、咖啡馆、做饭、敲键盘、通勤、宠物等生活氛围，赋能 Dream 记忆整理、每日插画与晨间简报。
-- **懂分寸的主动式管家，只为你本人的承诺行动**：每天早上送上一份清爽的**晨间简报**；平时听到*你本人*亲口答应的待办与日程，自动帮你记进 Apple 提醒事项、日历和备忘录——依托你的个人声纹识别，绝不会把同事或旁人的话误记成你的任务。
+- **专属「今日」刊与懂分寸的主动式管家**：每天打开独立**「今日」**页，一屏看完睡眠节律、今日脉络、工作与生活待办（可一键交给对话推进）及「与你关心有关」延伸阅读；平时听到*你本人*亲口答应的事项，自动帮你记进 Apple 提醒事项、日历和备忘录——依托你的个人声纹识别，绝不会把旁人的话误记成你的任务。
 - **把每一天变成有温度的插画手账与足迹**：不只是冷冰冰的文字流水账。MoMo 会结合你当天真实走过的停留点、环境氛围与难忘片段，自动绘制温暖的模切贴纸插画与今日足迹地图，让日常回看真正成为一种享受。
 - **零额外 AI 账单，复用已有订阅随心切换**：全天候运行个人智能体，不该变成昂贵的按量计费黑洞。直接登录你已有的 **OpenAI Codex** 或 **Claude** 订阅（也支持自定义 API），在设置里一键随时切换；本地语音、声纹与环境声模型更是 **100% 免费**。
 - **Orca 级高可靠私密互联与低延迟远程桌面**：同时支持局域网直连、内置 **Tailscale** 私网与持久化 E2E 加密复用 WebSocket **Relay**，具备多路由并发竞速与自动升迁、流量感知双次容错心跳与前台活性租约、双路径静默断链自愈、`runtime_epoch` 重启自动重同步，以及零拷贝 NV12 WebRTC 低延迟远程桌面控制。
@@ -44,25 +44,26 @@ MoMo Agent 是一个纯开源项目，感谢所有我们借鉴过的项目及其
 
 ### 界面预览
 
-#### 1. 抬腕无感记录 · 主动式管家简报 · 手账足迹转录 · 随身记忆库（`watchOS` + `iOS`）
+#### 1. 抬腕无感记录 · 问 MoMo · 今日刊 · 手账转录 · 随身记忆库（`watchOS` + `iOS`）
 
 <p align="center">
-  <img src="docs/assets/watch-and-iphone-zh.png" width="100%" alt="Apple Watch 全天候采集、主动式管家、插画转录与随身多级记忆库" />
+  <img src="docs/assets/watch-and-iphone-zh.png" width="100%" alt="Apple Watch 录音界面与四台 iPhone，分别展示 MoMo 对话、今日简报与待办、插画转录时间线和记忆库。" />
 </p>
 
-- **1. Apple Watch 全天候采集**：抬腕无感录音，支持实时声波反馈、一键静音与重点标记，回手机自动高速同步。
-- **2. 主动式管家与晨间简报**：清晨自动汇总昨日进展与今日安排，随时围绕任何一段经历追问或交代事项。
-- **3. 生活插画手账与转录时间轴**：顶部呈现今日手账插画与真实足迹地图，下方按说话人清晰展示离线转写并支持跳过静音回放。
-- **4. 随身多级记忆库**：像翻阅个人知识库一样按层级查看项目、人物与日志，一键回听原音证据，或直接口述修改。
+- **记录 — Apple Watch 全天候采集**：纯粹无干扰的抬腕录音界面，带实时点阵声波反馈，回手机自动高速同步。
+- **问 MoMo — 懂上下文的对话**：一句「把早会上答应的事跟进一下」或「妈妈生日那天安排一下」，无需重新交代背景。
+- **今日 — 动态更新的每日专刊**：汇聚睡眠节律、今日脉络、工作与生活待办（一键交由 MoMo 推进）以及「与你关心有关」延伸阅读。
+- **回看 — 生活插画手账与转录时间轴**：顶部呈现当日水彩模切贴纸与足迹地图，下方按说话人清晰展示转写并支持跳过静音回放。
+- **记住 — 随身多级记忆库**：像翻阅个人知识库一样按层级查看项目、人物、专题与日志，一键回听原音证据，或直接口述修改。
 
-#### 2. Mac 自托管中枢 · 多级记忆阅读器 · 订阅模型一键切换（`macOS`）
+#### 2. Mac 自托管中枢 · 今日专刊 · 多级记忆库（`macOS`）
 
 <p align="center">
-  <img src="docs/assets/mac-agent-zh.png" width="100%" alt="MoMo Agent Mac 端：多级记忆知识库与多模型订阅切换" />
+  <img src="docs/assets/mac-agent-zh.png" width="100%" alt="Mac 上的两个 MoMo Agent 窗口：今日专刊的晨间脉络与待办，叠放在带双向链接与原音引用的多级记忆库前。" />
 </p>
 
-- **左 — 主动式管家与一句话闭环修订**：自动听懂你的口头待办并写入 Apple 提醒事项；说一句话即可同时拆分多级笔记并将说话人声纹同步回手机。
-- **右 — 多级记忆阅读器与多订阅切换**：三栏式浏览模型自主整理的多级目录树、双向关联与原音引用，并支持随时热切换 **Codex** 或 **Claude** 订阅。
+- **左 — Mac 端「今日」专刊**：杂志式排版的晨间简报、今日脉络与工作/生活待办，随着当天的录音与日程动态更新。
+- **右 — 多级记忆库与多订阅切换**：三栏式浏览模型自主整理的多级目录树、双向关联与原音引用，并支持随时热切换 **Codex** 或 **Claude** 订阅。
 
 ---
 
@@ -171,6 +172,18 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 - [x] **v0.8.x — 双引擎环境声学感知、Orca 级稳定连接与低延迟远程桌面**：`MIT/ast-finetuned-audioset` CoreML + Apple `SoundAnalysis` 双引擎环境音标签接入 Life Context / Dream / 插画；Orca/T3 级多路由与 E2E 持久化复用中继加固（`runtime_epoch` 重启自动重同步、双次容错心跳与前台活性租约、静默断链自愈、自动更优路由升迁）；以及零拷贝 NV12 WebRTC 远程桌面。
 - [ ] **AirPods 无缝音频路由**：优化佩戴 AirPods 时的通话与媒体路由自动切换体验。
 - [ ] **外部知识库与效率工具双向同步**：支持与本地外部 Obsidian 仓库、Things 3 及 Git 仓库直接双向同步。
+
+---
+
+### Star 趋势
+
+<a href="https://www.star-history.com/?repos=Miri-Labs%2FMoMo-Agent&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=Miri-Labs/MoMo-Agent&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=Miri-Labs/MoMo-Agent&type=date&legend=top-left" />
+    <img alt="MoMo Agent Star 增长趋势图" src="https://api.star-history.com/image?repos=Miri-Labs/MoMo-Agent&type=date&legend=top-left" width="100%" />
+  </picture>
+</a>
 
 ---
 

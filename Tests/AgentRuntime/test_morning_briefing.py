@@ -247,8 +247,11 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         gateway._call_configured_llm_oneshot = Mock(
             return_value="## 状态与节律\n状态平稳。\n\n## 今日焦点与必办\n- **收口白名单**：上午拍板。"
         )
-        gateway._schedule_interest_reading = Mock()
-        gateway._schedule_today_todos = Mock()
+        # Regenerate also kicks off interest reading / todos in worker threads that fetch the
+        # network and keep writing under the data dir after cleanup cancels their tasks, which
+        # races TemporaryDirectory cleanup. This test covers only the briefing endpoint.
+        gateway._schedule_interest_reading = Mock(return_value=None)
+        gateway._schedule_today_todos = Mock(return_value=None)
         client = TestClient(TestServer(gateway.create_app()))
         with patch.object(SuperAgentGateway, "_morning_briefings", new=AsyncMock()):
             await client.start_server()

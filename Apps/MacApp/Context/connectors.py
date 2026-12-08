@@ -1708,6 +1708,125 @@ def recent_connector_digest(
     return selected[:cap]
 
 
+def list_connector_activity_in_window(
+    store,
+    *,
+    since=None,
+    until=None,
+    connector: str | None = None,
+    sender: str | None = None,
+    limit: int = 25,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Thread-grouped Feishu & Email activity over an arbitrary `[since, until]` window,
+    with optional `connector` or `sender` filtering for autonomous Dream exploration."""
+    from context_store import parse_time_bound
+
+    ensure_connector_tables(store.db)
+    now_ts = time.time() if now is None else float(now)
+    since_ts = parse_time_bound(since, is_end=False)
+    until_ts = parse_time_bound(until, is_end=True)
+    if since_ts is None:
+        since_ts = (until_ts if until_ts is not None else now_ts) - 48.0 * 3600.0
+    if until_ts is None:
+        until_ts = now_ts + 300.0
+    cap = max(1, min(int(limit or 25), 50))
+    conn_filter = str(connector or "").strip().lower()
+    if conn_filter in ("", "all"):
+        conn_filter = ""
+    sender_filter = str(sender or "").strip().lower()
+
+    sql = (
+        "SELECT id, connector, item_type, thread_id, title, sender, channel, "
+        "substr(content, 1, 900) AS preview, occurred_at, metadata "
+        "FROM connector_items WHERE occurred_at>=? AND occurred_at<=?"
+    )
+    params: list[Any] = [since_ts, until_ts]
+    if conn_filter:
+        sql += " AND connector=?"
+        params.append(conn_filter)
+    sql += " ORDER BY occurred_at DESC LIMIT 3000"
+    rows = store.db.execute(sql, params).fetchall()
+
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for r in rows:
+        it = dict(r)
+        try:
+            meta = json.loads(it.get("metadata") or "{}")
+        except ValueError:
+            meta = {}
+        policy_action = str(meta.get("policy_action") or "allow").strip().lower()
+        if policy_action in ("drop", "archive_only"):
+            continue
+        if it["connector"] == "feishu" and it["item_type"] == "feishu_message":
+            sid = str(meta.get("sender_id") or it.get("sender") or "").strip().lower()
+            mtype = str(meta.get("msg_type") or "").strip().lower()
+            stype = str(meta.get("sender_type") or "").strip().lower()
+            if sid.startswith("cli_") or mtype in ("interactive", "system") or (stype and stype != "user"):
+                continue
+        it["_meta"] = meta
+        tid = str(it.get("thread_id") or "").strip()
+        gkey = (str(it["connector"]), str(it["item_type"]), tid or str(it["id"]))
+        grouped.setdefault(gkey, []).append(it)
+
+    threads: list[dict[str, Any]] = []
+    for _, msgs in grouped.items():
+        msgs.sort(key=lambda m: float(m.get("occurred_at") or 0.0))
+        participants: dict[str, int] = {}
+        for m in msgs:
+            s_name = str(m.get("sender") or "").strip()
+            if s_name and not m["_meta"].get("is_self"):
+                participants[s_name] = participants.get(s_name, 0) + 1
+        if sender_filter:
+            title_low = str(msgs[-1].get("title") or "").lower()
+            chan_low = str(msgs[-1].get("channel") or "").lower()
+            hit_sender = any(sender_filter in name.lower() for name in participants) or (
+                sender_filter in title_low or sender_filter in chan_low
+            )
+            if not hit_sender:
+                continue
+        latest = msgs[-1]
+        first = msgs[0]
+        if latest["connector"] == "feishu" and latest["item_type"] == "feishu_message":
+            clean_lines = [
+                _extract_feishu_clean_line(str(m.get("preview") or ""), str(m.get("channel") or ""))
+                for m in msgs[-6:]
+            ]
+            snippet = " | ".join(ln for ln in clean_lines if ln)[:480]
+        else:
+            snippet = " ".join(str(latest.get("preview") or "").split())[:480]
+        threads.append({
+            "connector": latest["connector"],
+            "item_type": latest["item_type"],
+            "channel": latest["channel"],
+            "title": latest["title"],
+            "thread_id": str(latest.get("thread_id") or ""),
+            "latest_id": latest["id"],
+            "item_ids": [m["id"] for m in msgs[-5:]],
+            "message_count": len(msgs),
+            "participants": [
+                {"name": name, "messages": cnt}
+                for name, cnt in sorted(participants.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+            ],
+            "first_occurred_at": float(first["occurred_at"]),
+            "occurred_at": float(latest["occurred_at"]),
+            "occurred_at_local": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(latest["occurred_at"]))),
+            "snippet": snippet,
+        })
+    threads.sort(key=lambda t: (-t["occurred_at"], -t["message_count"]))
+    return {
+        "window": {
+            "since": since_ts,
+            "until": until_ts,
+            "since_local": time.strftime("%Y-%m-%d %H:%M", time.localtime(since_ts)),
+            "until_local": time.strftime("%Y-%m-%d %H:%M", time.localtime(until_ts)),
+        },
+        "total_threads": len(threads),
+        "threads": threads[:cap],
+    }
+
+
+
 # ── Live Read-Only Agent Tools & Channel Muting ──────────────────────────────
 
 

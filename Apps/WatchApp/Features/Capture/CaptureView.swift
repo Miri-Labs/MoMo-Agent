@@ -57,6 +57,15 @@ struct CaptureView: View {
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
                 await runtime.bootstrap()
+                #if DEBUG && targetEnvironment(simulator)
+                // README screenshots: start the simulator test capture without a tap.
+                if ProcessInfo.processInfo.environment["MOMO_WATCH_TEST_AUTOSTART"] == "1",
+                   ProcessInfo.processInfo.environment["MOMO_WATCH_TEST_RUN_ID"] != nil,
+                   runtime.captureReady, !hasActiveSession {
+                    try? await runtime.start()
+                    runtime.captureMeter.seedShowcaseWaveform()
+                }
+                #endif
             }
             .containerBackground(MoMoPalette.canvas, for: .navigation)
         }

@@ -19,6 +19,26 @@ extension ArchiveStore {
         }
     }
 
+    /// Index-only count of pending reconcile responses (uses `reconcile_pending` covering index;
+    /// zero BLOB decoding, zero disk audio validation, and zero write transaction).
+    public func pendingReconcileResponseCount(sourceDeviceID: UUID? = nil) throws -> Int {
+        let sql = sourceDeviceID == nil
+            ? "SELECT COUNT(*) FROM reconcile_requests WHERE pending=1"
+            : "SELECT COUNT(*) FROM reconcile_requests WHERE pending=1 AND source_device=?"
+        let values: [SQLValue] = sourceDeviceID.map { [.text($0.uuidString)] } ?? []
+        guard let row = try database.rows(sql, values).first else { throw ArchiveError.database(11) }
+        return Int(try row.requireInt(0))
+    }
+
+    @discardableResult
+    public func pruneReconcileRequests(keepPerSourcePerState: Int = 64, batchLimit: Int = 2_000) throws -> Int {
+        try database.pruneExcessReconcileRequests(
+            keepPerSourcePerState: keepPerSourcePerState,
+            batchLimit: batchLimit,
+            maxTotal: batchLimit
+        )
+    }
+
     public func pendingReconcileResponses(limit: Int = 32, sourceDeviceID: UUID? = nil) throws -> [ReconcileResponse] {
         guard (1...32).contains(limit) else { throw ArchiveError.invalidQuery }
         let rows = try database.rows("SELECT request FROM reconcile_requests WHERE pending=1\(sourceDeviceID == nil ? "" : " AND source_device=?") ORDER BY rowid LIMIT ?",
@@ -77,6 +97,11 @@ extension ArchiveStore {
             for result in results where result.state == .missing {
                 try database.execute("UPDATE chunks SET retention='missing_unexpected' WHERE id=? AND retention='present'", [.text(result.chunkID.uuidString)])
             }
+        }
+        reconcileInsertsSincePrune += 1
+        if reconcileInsertsSincePrune >= 32 {
+            reconcileInsertsSincePrune = 0
+            _ = try? database.pruneExcessReconcileRequests(keepPerSourcePerState: 64, batchLimit: 256, maxTotal: 256)
         }
         return response
     }

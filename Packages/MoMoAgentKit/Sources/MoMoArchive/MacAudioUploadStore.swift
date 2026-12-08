@@ -269,6 +269,15 @@ extension ArchiveStore {
     /// can poll Mac's `/v1/audio/chunks/batch-status` and mark silent/done/failed chunks cleanly.
     public func uploadedUnsettledMacAudioChunks(limit: Int = 64, offset: Int = 0, now: Date = Date()) throws -> [UnsettledMacAudioChunk] {
         guard (1...256).contains(limit), offset >= 0 else { throw ArchiveError.invalidQuery }
+        let nowTimestamp = now.timeIntervalSince1970
+        let version = try currentMacUploadVersion()
+        if offset == 0,
+           let cached = cachedUnsettledMacAudioEmpty,
+           cached.dataVersion == version.dataVersion,
+           cached.revision == version.revision,
+           cached.nextRecheckAt.map({ nowTimestamp < $0 }) ?? true {
+            return []
+        }
         let rows = try database.rows("""
             SELECT u.chunk_id, c.session_id, j.state
             FROM mac_audio_uploads u
@@ -279,7 +288,23 @@ extension ArchiveStore {
               AND (j.state != 'failed' OR COALESCE(u.failed_status_recheck_at, 0) <= ?)
             ORDER BY (j.state = 'failed'), u.uploaded_at DESC, u.chunk_id ASC
             LIMIT ? OFFSET ?
-            """, [.double(now.timeIntervalSince1970), .integer(Int64(limit)), .integer(Int64(offset))])
+            """, [.double(nowTimestamp), .integer(Int64(limit)), .integer(Int64(offset))])
+        if offset == 0 {
+            if rows.isEmpty {
+                let nextRecheck = try database.rows("""
+                    SELECT MIN(u.failed_status_recheck_at)
+                    FROM mac_audio_uploads u
+                    JOIN transcription_jobs j ON j.chunk_id = u.chunk_id
+                    JOIN chunks c ON c.id = u.chunk_id
+                    JOIN sessions s ON s.id = c.session_id
+                    WHERE u.upload_state = 'uploaded' AND s.deleted = 0
+                      AND j.state = 'failed' AND u.failed_status_recheck_at IS NOT NULL
+                    """).first?.double(0)
+                cachedUnsettledMacAudioEmpty = (version.dataVersion, version.revision, nextRecheck)
+            } else {
+                cachedUnsettledMacAudioEmpty = nil
+            }
+        }
         return rows.compactMap { row in
             guard let chunkID = try? row.requireUUID(0),
                   let sessionID = try? row.requireUUID(1) else { return nil }
@@ -388,7 +413,21 @@ extension ArchiveStore {
         return updated
     }
 
+    private func currentMacUploadVersion() throws -> (dataVersion: Int64, revision: UInt64) {
+        let dataVersion = try database.rows("PRAGMA data_version").first?.integer(0) ?? 0
+        return (dataVersion, database.macUploadRevision)
+    }
+
     public func macAudioUploadCounts() throws -> MacAudioUploadCounts {
+        let version = try currentMacUploadVersion()
+        if let cached = cachedMacAudioUploadCounts,
+           cached.dataVersion == version.dataVersion,
+           cached.revision == version.revision {
+            return cached.value
+        }
+        #if DEBUG
+        macAudioUploadCountsQueryCount += 1
+        #endif
         let pending = try database.rows("""
             SELECT COUNT(*) FROM chunks c
             JOIN sessions s ON s.id = c.session_id
@@ -403,28 +442,40 @@ extension ArchiveStore {
         let uploaded = try database.rows(
             "SELECT COUNT(*) FROM mac_audio_uploads WHERE upload_state = 'uploaded'"
         ).first?.integer(0) ?? 0
-        let failed = try database.rows("""
-            SELECT COUNT(*) FROM mac_audio_uploads u
+        var failed: Int64 = 0
+        var permanentFailed: Int64 = 0
+        for row in try database.rows("""
+            SELECT u.upload_state, COUNT(*) FROM mac_audio_uploads u
             JOIN chunks c ON c.id = u.chunk_id
             JOIN sessions s ON s.id = c.session_id
-            WHERE c.retention = 'present' AND s.deleted = 0 AND u.upload_state = 'failed'
-            """).first?.integer(0) ?? 0
-        let permanentFailed = try database.rows("""
-            SELECT COUNT(*) FROM mac_audio_uploads u
-            JOIN chunks c ON c.id = u.chunk_id
-            JOIN sessions s ON s.id = c.session_id
-            WHERE c.retention = 'present' AND s.deleted = 0 AND u.upload_state = 'permanent_failed'
-            """).first?.integer(0) ?? 0
-        return MacAudioUploadCounts(
+            WHERE c.retention = 'present' AND s.deleted = 0
+              AND u.upload_state IN ('failed', 'permanent_failed')
+            GROUP BY u.upload_state
+            """) {
+            switch row.string(0) {
+            case "failed": failed = row.integer(1) ?? 0
+            case "permanent_failed": permanentFailed = row.integer(1) ?? 0
+            default: break
+            }
+        }
+        let counts = MacAudioUploadCounts(
             pending: Int(pending),
             uploaded: Int(uploaded),
             failed: Int(failed),
             permanentFailed: Int(permanentFailed)
         )
+        cachedMacAudioUploadCounts = (version.dataVersion, version.revision, counts)
+        return counts
     }
 
     /// Returns session IDs whose audio has been uploaded to Mac so Mac owns their authoritative transcripts.
     public func macAuthoritativeSessionIDs() throws -> Set<UUID> {
+        let version = try currentMacUploadVersion()
+        if let cached = cachedMacAuthoritativeSessionIDs,
+           cached.dataVersion == version.dataVersion,
+           cached.revision == version.revision {
+            return cached.value
+        }
         let rows = try database.rows("""
             SELECT DISTINCT c.session_id
             FROM chunks c
@@ -438,6 +489,7 @@ extension ArchiveStore {
                 ids.insert(uuid)
             }
         }
+        cachedMacAuthoritativeSessionIDs = (version.dataVersion, version.revision, ids)
         return ids
     }
 
@@ -490,23 +542,48 @@ extension ArchiveStore {
             let timebaseHz: Double
             let frames: FrameRange
         }
-        let anchors: [ChunkAnchor] = chunkRows.compactMap { r in
+        var anchors: [ChunkAnchor] = []
+        anchors.reserveCapacity(chunkRows.count)
+        var isMonotonic = true
+        for r in chunkRows {
             guard let cid = try? r.requireUUID(0),
                   let eid = try? r.requireUUID(1),
                   let mdata = try? r.requireData(2),
-                  let m = try? WireJSON.decode(ChunkManifest.self, from: mdata) else { return nil }
+                  let m = try? WireJSON.decode(ChunkManifest.self, from: mdata) else { continue }
             let hz = m.timebaseHz > 0 ? m.timebaseHz : Double(max(16_000, m.sampleRate))
             let start = m.wallClockAnchor.addingTimeInterval(Double(m.frames.start) / hz)
             let end = start.addingTimeInterval(Double(m.frames.count) / hz)
-            return ChunkAnchor(chunkID: cid, epochID: eid, chunkStartDate: start, chunkEndDate: end, timebaseHz: hz, frames: m.frames)
+            if let prev = anchors.last, start < prev.chunkStartDate {
+                isMonotonic = false
+            }
+            anchors.append(ChunkAnchor(chunkID: cid, epochID: eid, chunkStartDate: start, chunkEndDate: end, timebaseHz: hz, frames: m.frames))
         }
-        guard let firstAnchor = anchors.first else { return }
+        guard !anchors.isEmpty else { return }
+        if !isMonotonic {
+            anchors = anchors.enumerated().sorted { lhs, rhs in
+                lhs.element.chunkStartDate == rhs.element.chunkStartDate
+                    ? lhs.offset < rhs.offset
+                    : lhs.element.chunkStartDate < rhs.element.chunkStartDate
+            }.map(\.element)
+        }
+        let firstAnchor = anchors[0]
 
         var transcriptSpans: [TranscriptSpan] = []
         transcriptSpans.reserveCapacity(spans.count)
         var lastSpeaker: String?
         for sp in spans {
-            let anchor = anchors.last(where: { $0.chunkStartDate <= sp.recordedAt }) ?? firstAnchor
+            // Binary search for the last anchor whose `chunkStartDate <= sp.recordedAt` (O(log C)).
+            var lo = 0
+            var hi = anchors.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if anchors[mid].chunkStartDate <= sp.recordedAt {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let anchor = lo > 0 ? anchors[lo - 1] : firstAnchor
             let offsetSec = max(0.0, sp.recordedAt.timeIntervalSince(anchor.chunkStartDate))
             let durSec = max(0.2, (sp.endAt ?? sp.recordedAt.addingTimeInterval(1.5)).timeIntervalSince(sp.recordedAt))
             let hz = anchor.timebaseHz

@@ -640,9 +640,11 @@ public final class RemoteTaskStore {
             if self?.conversation?.capabilities.messageIdempotency == nil {
                 _ = try? await self?.submissionCapabilities()
             }
+            var firstIteration = true
             while !Task.isCancelled {
                 guard let self else { return }
-                self.startConversationSubscription()
+                self.startConversationSubscription(respectBackoff: !firstIteration)
+                firstIteration = false
                 await self.refresh()
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
             }
@@ -864,6 +866,7 @@ public final class RemoteTaskStore {
                       zip(page.data, page.data.dropFirst()).allSatisfy({ $0.seq < $1.seq }),
                       page.nextCursor == (page.data.last?.seq ?? messageCursor),
                       !page.hasMore || !page.data.isEmpty else { throw StoreError.invalidResponse }
+                if page.data.isEmpty { initialMessagesSynced = true; break }
                 let oldMessages = messages, oldCursor = messageCursor
                 let known = Set(messages.map(\.id))
                 messages += page.data.filter { !known.contains($0.id) }
@@ -873,11 +876,12 @@ public final class RemoteTaskStore {
                 if !page.hasMore { initialMessagesSynced = true; break }
             }
             var runs: [AgentRun] = []; var cursor = 0; var states: [String: String] = [:]
+            var latestWork: [ConversationWork] = []
             var latestNotice: ProviderServiceNotice?
             while !Task.isCancelled {
                 let snapshot = try await request { try await client.conversationRunSnapshot(after: cursor) }
                 if cursor == 0 { latestNotice = snapshot.providerNotice }
-                runs += snapshot.data; backgroundWork = snapshot.backgroundWork ?? []
+                runs += snapshot.data; latestWork = snapshot.backgroundWork ?? []
                 states.merge(snapshot.messageStates ?? [:]) { _, latest in latest }
                 if snapshot.hasMore != true { break }
                 guard let next = snapshot.nextCursor, next > cursor else { throw StoreError.invalidResponse }
@@ -885,11 +889,20 @@ public final class RemoteTaskStore {
             }
             try Task.checkCancellation()
             let previous = messages, previousRuns = sharedRuns, previousReplies = sharedRunReplies
-            for index in messages.indices { if let state = states[messages[index].id] { messages[index].deliveryState = state } }
-            sharedRuns = runs
-            if providerNotice != latestNotice { providerNotice = latestNotice }
+            let previousWork = backgroundWork, revision = displayMessagesRevision
+            if sharedRuns != runs { sharedRuns = runs }
+            applyLiveWork(latestWork, states: states, notice: latestNotice)
             pruneSharedRunReplies()
-            do { try persist(tasks: tasks, draft: draft) } catch { messages = previous; sharedRuns = previousRuns; sharedRunReplies = previousReplies; return }
+            let changed = revision != displayMessagesRevision || previousWork != backgroundWork || previousReplies != sharedRunReplies
+            // An unchanged poll must still recover a missing journal or retry a failed write.
+            if changed || failures[.storage] != nil || (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true {
+                do { try persist(tasks: tasks, draft: draft) }
+                catch {
+                    messages = previous; sharedRuns = previousRuns; sharedRunReplies = previousReplies
+                    backgroundWork = previousWork
+                    return
+                }
+            }
             failures[.synchronization] = nil
             if refreshConversationOnRecovery { failures[.discovery] = nil }
             markConnectionReady()
@@ -1248,10 +1261,14 @@ public final class RemoteTaskStore {
                         if !immediate { await self?.scheduleCheckpointSave() }
                     }
                 }
-                self?.flushPendingPersistence()
+                if let self, self.draftDirty || self.journalDirty {
+                    self.persistInBackground(tasksChanged: self.journalDirty)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.flushPendingPersistence()
+                if let self, self.draftDirty || self.journalDirty {
+                    self.persistInBackground(tasksChanged: self.journalDirty)
+                }
                 if case AgentClientError.http(401, _, _, _) = error { self?.recordConnectionFailure(error); return }
                 // Events are ephemeral on gateway restart; status remains authoritative.
                 if case AgentClientError.http(let status, _, _, _) = error, status == 404 {
@@ -1333,8 +1350,9 @@ public final class RemoteTaskStore {
         } catch { failures[.storage] = error.localizedDescription }
     }
 
-    private func startConversationSubscription() {
+    private func startConversationSubscription(respectBackoff: Bool = false) {
         if subscription?.isRunning == false { subscription = nil }
+        if respectBackoff, let deadline = nextConnectionAttempt, now() < deadline { return }
         guard subscription == nil, !serverIsThrottling, conversation?.capabilities.conversationEvents == true,
               canContactServer, connectionState != .unavailable, let owner = observationID else { return }
         subscription = ConversationSubscription(client: client, cursor: { [weak self] in self?.eventCursor },
@@ -1346,7 +1364,11 @@ public final class RemoteTaskStore {
                 try self.applyConversationEvent(value)
             }, failed: { [weak self] error in
                 guard let self, self.observationID == owner else { return }
-                self.flushPendingPersistence()
+                // Never synchronously block MainActor encoding multi-MB tasks.json mid-typing when
+                // the stream disconnects; flushPendingPersistence() stays reserved for background()/retire().
+                if self.draftDirty || self.journalDirty {
+                    self.persistInBackground(tasksChanged: self.journalDirty)
+                }
                 if !self.confirmedInCurrentForeground, !self.absorbedInitialStreamSocketFailure,
                    self.connectionState == .ready, AgentTransportFailure.isTransient(error) {
                     self.absorbedInitialStreamSocketFailure = true
@@ -1364,9 +1386,14 @@ public final class RemoteTaskStore {
     }
 
     private func mergeConversationMessages(_ incoming: [ConversationMessage], fromHistory: Bool) throws {
+        guard !incoming.isEmpty else { return }
+        // Index once per page instead of scanning the whole transcript for every row.
+        let indexByID = Dictionary(messages.enumerated().map { ($0.element.id, $0.offset) },
+                                   uniquingKeysWith: { first, _ in first })
+        let sequences = Set(messages.lazy.map(\.seq))
         for message in incoming {
             guard message.seq > 0, !message.id.isEmpty, ["user", "assistant"].contains(message.role) else { throw StoreError.invalidResponse }
-            if let index = messages.firstIndex(where: { $0.id == message.id }) {
+            if let index = indexByID[message.id] {
                 let saved = messages[index]
                 guard saved.seq == message.seq, saved.role == message.role else { throw StoreError.invalidResponse }
                 if saved.content != message.content {
@@ -1382,11 +1409,10 @@ public final class RemoteTaskStore {
                     messages[index] = message
                 }
             } else {
-                guard !messages.contains(where: { $0.seq == message.seq }) else { throw StoreError.invalidResponse }
+                guard !sequences.contains(message.seq) else { throw StoreError.invalidResponse }
             }
         }
-        let known = Set(messages.map(\.id))
-        let additions = incoming.filter { !known.contains($0.id) }
+        let additions = incoming.filter { indexByID[$0.id] == nil }
         if !additions.isEmpty { messages = (messages + additions).sorted { $0.seq < $1.seq } }
         messageCursor = max(messageCursor, incoming.map(\.seq).max() ?? 0)
     }
@@ -1458,7 +1484,19 @@ public final class RemoteTaskStore {
                 pruneSharedRunReplies()
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
-            olderMessagesBefore = value.messages.hasMore ? value.messages.data.map(\.seq).min() : nil
+            if value.messages.hasMore, let snapshotMin = value.messages.data.map(\.seq).min() {
+                let hasEarlierThanSnapshot = oldMessages.first.map { $0.seq < snapshotMin } ?? false
+                let localBridgesSnapshot = !oldMessages.isEmpty && oldMessageCursor >= snapshotMin - 1
+                if oldBefore == nil && localBridgesSnapshot && hasEarlierThanSnapshot {
+                    olderMessagesBefore = nil
+                } else if let oldBefore, localBridgesSnapshot && oldBefore < snapshotMin {
+                    olderMessagesBefore = oldBefore
+                } else {
+                    olderMessagesBefore = snapshotMin
+                }
+            } else {
+                olderMessagesBefore = nil
+            }
             eventCursor = value.cursor
             try persist(tasks: tasks, draft: draft)
         } catch {
@@ -1560,7 +1598,7 @@ public final class RemoteTaskStore {
                           !page.hasMore || page.nextCursor < before && !page.data.isEmpty else { throw StoreError.invalidResponse }
                     try self.mergeConversationMessages(page.data, fromHistory: true)
                     self.olderMessagesBefore = page.hasMore ? page.nextCursor : nil
-                    try self.persist(tasks: self.tasks, draft: self.draft)
+                    self.scheduleCheckpointSave()
                 }
             } catch {
                 guard let self, self.observationID == owner, self.lifetime == generation, !AgentTransportFailure.isCancelled(error) else { return }
@@ -1627,7 +1665,7 @@ public final class RemoteTaskStore {
             Task { @MainActor [weak self] in
                 if let error {
                     self?.failures[.storage] = error.localizedDescription
-                } else {
+                } else if self?.failures[.storage] != nil {
                     self?.failures[.storage] = nil
                 }
             }

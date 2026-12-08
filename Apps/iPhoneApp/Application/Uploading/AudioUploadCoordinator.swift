@@ -230,9 +230,10 @@ final class AudioUploadCoordinator {
                     }
                 }
                 // Only wake upload loop when a client is contactable, transcript sync is not actively
-                // occupying the link, and at least one due chunk exists.
+                // occupying the link, counts report work, and at least one due chunk exists.
                 if !self.isUploading,
                    self.syncTask == nil,
+                   (self.pendingCount > 0 || self.failedCount > 0),
                    self.speechStatusProvider() != nil,
                    let due = try? await self.archive.pendingMacAudioUploads(limit: 1),
                    !due.isEmpty {

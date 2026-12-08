@@ -15,6 +15,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
     private var latest: [String: [String: Any]] = [:]
     private var lastFailure: [String: Any]?
     private var scheduled = false
+    private var dirty = false
 
     init(directory: URL) {
         file = directory.appendingPathComponent("network-timing.json")
@@ -54,6 +55,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
             self.latest[stage] = entry
             self.link.append(entry)
             self.link = Array(self.link.suffix(160))
+            self.dirty = true
             self.scheduleWrite()
         }
     }
@@ -76,44 +78,84 @@ final class TailnetDiagnostics: @unchecked Sendable {
     }
 
     func recordChat(_ operation: StaticString, state: RemoteTaskStore.ConnectionState, error: Error?, retryAt: Date?) {
-        queue.sync {
-            // A confirmed response closes an incident, including one from a previous app launch.
-            if error == nil, !needsRestore, chat.last?["error"] == nil { return }
-            var entry: [String: Any] = ["at": Date().timeIntervalSince1970, "operation": operation.description,
-                                        "state": state.rawValue]
-            if let error {
-                let nsError = error as NSError
-                if case AgentClientError.http(let status, _, _, _) = error {
-                    entry["error"] = "HTTP"; entry["code"] = status
+        let at = Date().timeIntervalSince1970
+        let operationName = operation.description
+        let stateRaw = state.rawValue
+        let retryTimestamp = retryAt?.timeIntervalSince1970
+        let errorKind: String?
+        let errorCode: Int?
+        let errorDomain: String?
+        let errorCauses: [[String: String]]?
+        if let error {
+            let nsError = error as NSError
+            if case AgentClientError.http(let status, _, _, _) = error {
+                errorKind = "HTTP"
+                errorCode = status
+                errorDomain = nil
+                errorCauses = nil
+            } else {
+                errorKind = String(reflecting: type(of: error))
+                errorCode = nsError.code
+                errorCauses = Self.causes(error)
+                if [NSURLErrorDomain, NSPOSIXErrorDomain, NSCocoaErrorDomain, "kCFErrorDomainCFNetwork"].contains(nsError.domain) {
+                    errorDomain = nsError.domain
                 } else {
-                    entry["error"] = String(reflecting: type(of: error))
-                    entry["code"] = nsError.code
-                    entry["causes"] = Self.causes(error)
-                    if [NSURLErrorDomain, NSPOSIXErrorDomain, NSCocoaErrorDomain, "kCFErrorDomainCFNetwork"].contains(nsError.domain) {
-                        entry["domain"] = nsError.domain
-                    }
+                    errorDomain = nil
                 }
             }
+        } else {
+            errorKind = nil
+            errorCode = nil
+            errorDomain = nil
+            errorCauses = nil
+        }
+        queue.async {
+            // A confirmed response closes an incident, including one from a previous app launch.
+            if errorKind == nil, !self.needsRestore, self.chat.last?["error"] == nil { return }
+            var entry: [String: Any] = ["at": at, "operation": operationName, "state": stateRaw]
+            if let errorKind {
+                entry["error"] = errorKind
+                entry["code"] = errorCode
+                entry["causes"] = errorCauses
+                entry["domain"] = errorDomain
+            }
             // Keep the onset even if the request/route rings wrap during a long outage.
-            var evidence: [String: Any] = ["link": latest]
-            evidence["route"] = routes.last
-            evidence["lastRequestFailure"] = lastFailure
+            var evidence: [String: Any] = ["link": self.latest]
+            evidence["route"] = self.routes.last
+            evidence["lastRequestFailure"] = self.lastFailure
             entry["evidence"] = evidence
-            entry["retryAt"] = retryAt?.timeIntervalSince1970
-            if let last = chat.last, error != nil,
-               last["state"] as? String == state.rawValue, last["operation"] as? String == operation.description,
-               last["error"] as? String == entry["error"] as? String, last["code"] as? Int == entry["code"] as? Int,
-               last["domain"] as? String == entry["domain"] as? String {
+            entry["retryAt"] = retryTimestamp
+            if let last = self.chat.last, errorKind != nil,
+               last["state"] as? String == stateRaw, last["operation"] as? String == operationName,
+               last["error"] as? String == errorKind, last["code"] as? Int == errorCode,
+               last["domain"] as? String == errorDomain {
                 entry["lastAt"] = entry["at"]
                 entry["lastEvidence"] = entry["evidence"]
                 entry["evidence"] = last["evidence"]
                 entry["at"] = last["at"]
                 entry["count"] = (last["count"] as? Int ?? 1) + 1
-                chat.removeLast()
+                self.chat.removeLast()
             }
-            chat.append(entry)
-            chat = Array(chat.suffix(128))
-            write()
+            self.chat.append(entry)
+            self.chat = Array(self.chat.suffix(128))
+            self.dirty = true
+            self.scheduleWrite()
+        }
+    }
+
+    func flushAsync() {
+        queue.async {
+            guard self.dirty || self.scheduled else { return }
+            self.scheduled = false
+            self.write()
+        }
+    }
+
+    func flush() {
+        queue.sync {
+            guard self.dirty || self.scheduled else { return }
+            self.scheduled = false
+            self.write()
         }
     }
 
@@ -123,27 +165,40 @@ final class TailnetDiagnostics: @unchecked Sendable {
         queue.async {
             guard let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             let summary = Self.routeSummary(status, target: self.target)
-            let states = ["Running", "NeedsLogin", "NeedsMachineAuth", "Starting", "Stopped", "NoState", "InUseOtherUser"]
             let state = status["BackendState"] as? String ?? ""
-            let health = (status["Health"] as? [String] ?? []).map { warning -> String in
-                let text = warning.lowercased()
-                if text.contains("coordination server") { return "coordination-server" }
-                if text.contains("relay") || text.contains("derp") { return "relay" }
-                if text.contains("logged out") { return "logged-out" }
-                return "other"
-            }
-            var observation: [String: Any] = ["backend": states.contains(state) ? state : "unknown",
-                "scope": self.target == nil ? "activePeers" : "pairedPeer", "peers": summary,
-                "health": Array(Set(health)).sorted()]
-            if var previous = self.routes.last {
-                previous.removeValue(forKey: "at")
-                if NSDictionary(dictionary: previous).isEqual(to: observation) { return }
-            }
-            observation["at"] = Date().timeIntervalSince1970
-            self.routes.append(observation)
-            self.routes = Array(self.routes.suffix(48))
-            self.scheduleWrite()
+            let healthLines = status["Health"] as? [String] ?? []
+            self.recordParsedStatusLocked(backendState: state, healthLines: healthLines, summary: summary, hasTarget: self.target != nil)
         }
+    }
+
+    func recordParsedStatus(backendState: String, healthLines: [String], summary: [[String: String]], hasTarget: Bool) {
+        let at = Date().timeIntervalSince1970
+        queue.async {
+            self.recordParsedStatusLocked(backendState: backendState, healthLines: healthLines, summary: summary, hasTarget: hasTarget, at: at)
+        }
+    }
+
+    private func recordParsedStatusLocked(backendState: String, healthLines: [String], summary: [[String: String]], hasTarget: Bool, at: TimeInterval = Date().timeIntervalSince1970) {
+        let states = ["Running", "NeedsLogin", "NeedsMachineAuth", "Starting", "Stopped", "NoState", "InUseOtherUser"]
+        let health = healthLines.map { warning -> String in
+            let text = warning.lowercased()
+            if text.contains("coordination server") { return "coordination-server" }
+            if text.contains("relay") || text.contains("derp") { return "relay" }
+            if text.contains("logged out") { return "logged-out" }
+            return "other"
+        }
+        var observation: [String: Any] = ["backend": states.contains(backendState) ? backendState : "unknown",
+            "scope": hasTarget ? "pairedPeer" : "activePeers", "peers": summary,
+            "health": Array(Set(health)).sorted()]
+        if var previous = self.routes.last {
+            previous.removeValue(forKey: "at")
+            if NSDictionary(dictionary: previous).isEqual(to: observation) { return }
+        }
+        observation["at"] = at
+        self.routes.append(observation)
+        self.routes = Array(self.routes.suffix(48))
+        self.dirty = true
+        self.scheduleWrite()
     }
 
     static func routeSummary(_ status: [String: Any], target: String?) -> [[String: String]] {
@@ -211,7 +266,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         queue.async {
             self.requests.append(["at": Date().timeIntervalSince1970, "category": "desktop-video",
                                   "event": stage, "statistics": statistics])
-            self.requests = Array(self.requests.suffix(96)); self.scheduleWrite()
+            self.requests = Array(self.requests.suffix(96)); self.dirty = true; self.scheduleWrite()
         }
     }
 
@@ -227,6 +282,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
             entry["lane"] = lane?.rawValue
             self.requests.append(entry)
             self.requests = Array(self.requests.suffix(96))
+            self.dirty = true
             self.scheduleWrite()
         }
     }
@@ -243,6 +299,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
             self.lastFailure = entry
             self.requests.append(entry)
             self.requests = Array(self.requests.suffix(96))
+            self.dirty = true
             self.scheduleWrite()
         }
     }
@@ -280,6 +337,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         queue.async {
             guard let sample = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             self.requests.append(sample); self.requests = Array(self.requests.suffix(96))
+            self.dirty = true
             self.scheduleWrite()
         }
     }
@@ -306,6 +364,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
                                         attributes: [.posixPermissions: 0o700])
             try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            dirty = false
         } catch {
             Logger(subsystem: "app.momoagent", category: "network").error("Cannot save network diagnostics: \(error as NSError, privacy: .private)")
         }

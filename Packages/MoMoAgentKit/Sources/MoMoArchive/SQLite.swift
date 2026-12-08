@@ -6,6 +6,8 @@ final class ArchiveDatabase: @unchecked Sendable {
     private var handle: OpaquePointer?
     private(set) var insightRevision: UInt64 = 0
     private(set) var timelineRevision: UInt64 = 0
+    private(set) var syncDiagnosticRevision: UInt64 = 0
+    private(set) var macUploadRevision: UInt64 = 0
     private(set) var rollbackCount: UInt64 = 0
     private var insightRows: [String: Set<Int64>] = [:]
     private var insightNeedsFullScan = false
@@ -217,6 +219,12 @@ final class ArchiveDatabase: @unchecked Sendable {
 
     private func noteInsightChange(table: String, row: Int64, operation: Int32) {
         if compactingTranscriptHistory { return }
+        if ["sessions", "chunks", "receipt_outbox", "reconcile_requests", "metadata"].contains(table) {
+            syncDiagnosticRevision &+= 1
+        }
+        if ["sessions", "chunks", "transcription_jobs", "mac_audio_uploads"].contains(table) {
+            macUploadRevision &+= 1
+        }
         if ["sessions", "chunks", "epochs", "transcript_versions", "capture_events", "epoch_closures",
             "analysis_windows", "analysis_coverage", "transcription_jobs", "processing_failures", "watch_status"].contains(table) {
             timelineRevision &+= 1
@@ -259,6 +267,8 @@ final class ArchiveDatabase: @unchecked Sendable {
         insightRows.removeAll()
         insightRevision &+= 1
         timelineRevision &+= 1
+        syncDiagnosticRevision &+= 1
+        macUploadRevision &+= 1
     }
 
     private func tableColumns(_ table: String) throws -> Set<String> {
@@ -349,7 +359,16 @@ final class ArchiveDatabase: @unchecked Sendable {
             }
         }
 
+        // Prune legacy unbounded reconcile_requests rows via the existing `reconcile_pending(pending, source_device)`
+        // covering index BEFORE creating `reconcile_requests_response_id`, so upgrading a multi-GB database
+        // drops tens of thousands of obsolete rows by rowid without scanning BLOB overflow chains.
+        _ = try pruneExcessReconcileRequests(keepPerSourcePerState: 64, batchLimit: 4_000, maxTotal: nil)
+
         for indexSQL in [
+            "CREATE INDEX IF NOT EXISTS reconcile_requests_response_id ON reconcile_requests(response_id)",
+            "CREATE INDEX IF NOT EXISTS sessions_source_deleted ON sessions(source_device, deleted, id)",
+            "CREATE INDEX IF NOT EXISTS receipt_outbox_sent_chunk ON receipt_outbox(sent, chunk_id)",
+            "CREATE INDEX IF NOT EXISTS mac_audio_uploads_uploaded ON mac_audio_uploads(upload_state, uploaded_at DESC, chunk_id)",
             "CREATE INDEX IF NOT EXISTS epochs_session ON epochs(session_id)",
             "CREATE INDEX IF NOT EXISTS epochs_wall_clock ON epochs(wall_clock_anchor)",
             "CREATE INDEX IF NOT EXISTS analysis_windows_session ON analysis_windows(session_id)",
@@ -376,6 +395,42 @@ final class ArchiveDatabase: @unchecked Sendable {
         ] {
             try execute(indexSQL)
         }
+    }
+
+    func changes() -> Int {
+        guard let handle else { return 0 }
+        return Int(sqlite3_changes(handle))
+    }
+
+    @discardableResult
+    func pruneExcessReconcileRequests(keepPerSourcePerState: Int = 64, batchLimit: Int = 2_000, maxTotal: Int? = 2_000) throws -> Int {
+        let keep = max(1, keepPerSourcePerState)
+        let chunk = max(1, batchLimit)
+        let groups = try rows("SELECT DISTINCT pending, source_device FROM reconcile_requests")
+        var totalDeleted = 0
+        for group in groups {
+            if let maxTotal, totalDeleted >= maxTotal { break }
+            guard let pending = group.integer(0), let source = group.string(1) else { continue }
+            guard let cutoff = try rows(
+                "SELECT rowid FROM reconcile_requests WHERE pending=? AND source_device=? ORDER BY rowid DESC LIMIT 1 OFFSET ?",
+                [.integer(pending), .text(source), .integer(Int64(keep))]
+            ).first?.integer(0) else { continue }
+            while true {
+                let remaining = maxTotal.map { max(0, $0 - totalDeleted) } ?? chunk
+                let limit = min(chunk, remaining)
+                if limit <= 0 { break }
+                let deleted = try transaction {
+                    try execute(
+                        "DELETE FROM reconcile_requests WHERE rowid IN (SELECT rowid FROM reconcile_requests WHERE pending=? AND source_device=? AND rowid<=? LIMIT ?)",
+                        [.integer(pending), .text(source), .integer(cutoff), .integer(Int64(limit))]
+                    )
+                    return changes()
+                }
+                totalDeleted += deleted
+                if deleted < limit { break }
+            }
+        }
+        return totalDeleted
     }
 
     func execute(_ sql: String, _ values: [SQLValue] = []) throws {

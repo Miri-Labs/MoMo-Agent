@@ -40,8 +40,9 @@ final class PhoneMacConnectionManager {
         case liveness
     }
 
-    static let defaultLongSuspensionThreshold: Duration = .seconds(45)
+    static let defaultLongSuspensionThreshold: Duration = .seconds(30)
     static let defaultBackoffResetAfter: Duration = .seconds(30)
+    static let defaultMaxRetryBackoff: TimeInterval = 20.0
     static let defaultBetterRouteInterval: Duration = .seconds(60)
     static let defaultLivenessInterval: Duration = .seconds(35)
     static let defaultLivenessRetryDelay: Duration = .seconds(3)
@@ -85,6 +86,7 @@ final class PhoneMacConnectionManager {
 
     @ObservationIgnored var longSuspensionThreshold: Duration = defaultLongSuspensionThreshold
     @ObservationIgnored var backoffResetAfter: Duration = defaultBackoffResetAfter
+    @ObservationIgnored var maxRetryBackoff: TimeInterval = defaultMaxRetryBackoff
     @ObservationIgnored var betterRouteInterval: Duration = defaultBetterRouteInterval
     @ObservationIgnored var livenessInterval: Duration? = defaultLivenessInterval
     @ObservationIgnored var livenessRetryDelay: Duration = defaultLivenessRetryDelay
@@ -351,6 +353,25 @@ final class PhoneMacConnectionManager {
     func reportUnansweredRequest() {
         guard active, state == .ready else { return }
         scheduleSilentSocketCheck()
+    }
+
+    /// T3 Code user-action wakeup: when the user sends a message or triggers an explicit remote
+    /// action while foreground auto-retry is sleeping in backoff (or `.unavailable`), wake
+    /// immediately with a fresh `.manual` probe instead of waiting out the backoff timer.
+    /// Still respects explicit server `Retry-After` deadlines.
+    @discardableResult
+    func wakeIfBackedOff() -> Task<Void, Never>? {
+        guard active, attempt == nil, pathSatisfied != false else { return nil }
+        guard state == .retrying || state == .unavailable else { return nil }
+        if let serverRetryAt, serverRetryAt > .now { return nil }
+        return request(.manual)
+    }
+
+    /// Bounded foreground exponential backoff ceiling (1.5s -> 3s -> 6s -> 12s -> 20s).
+    /// Background timers are cancelled on `background()`, so capping foreground backoff at 20s
+    /// avoids multi-minute stalls when the user returns or the link recovers (T3 Code fix).
+    func retryBackoffCeiling(forFailures count: Int) -> TimeInterval {
+        min(maxRetryBackoff, 1.5 * pow(2.0, Double(min(max(count, 0), 7))))
     }
 
     private func scheduleSilentSocketCheck() {
@@ -644,8 +665,8 @@ final class PhoneMacConnectionManager {
 
     private func scheduleRetry(_ error: Error, generation: UUID) {
         guard timer == nil, pathSatisfied != false else { return }
-        // Jittered exponential backoff capped at 120s (1.5s -> 3s -> 6s -> 12s -> 24s -> 48s -> 96s -> 120s).
-        let ceiling = min(120.0, 1.5 * pow(2.0, Double(min(failures, 7))))
+        // Jittered exponential backoff capped at maxRetryBackoff (default 20s: 1.5s -> 3s -> 6s -> 12s -> 20s).
+        let ceiling = retryBackoffCeiling(forFailures: failures)
         failures += 1
         retryAttempts += 1
         var delay = Double.random(in: ceiling * 0.75...ceiling)

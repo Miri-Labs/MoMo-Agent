@@ -51,6 +51,18 @@ final class PhoneRemoteAgent {
     private(set) var desktopClientID = UUID()
     @ObservationIgnored private var voiceprintRefreshTask: Task<[VoiceprintProfile], Error>?
     @ObservationIgnored private var voiceprintCacheFile: URL { directory.appendingPathComponent("voiceprints-cache.json") }
+    @ObservationIgnored private let voiceprintCacheWriter = VoiceprintCacheWriter()
+    @ObservationIgnored private var voiceprintCacheGeneration: UInt64 = 0
+
+    private actor VoiceprintCacheWriter {
+        private var latestGeneration: UInt64 = 0
+        func write(_ profiles: [VoiceprintProfile], generation: UInt64, to url: URL) {
+            guard generation >= latestGeneration else { return }
+            latestGeneration = generation
+            guard let encoded = try? JSONEncoder().encode(profiles) else { return }
+            try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
@@ -413,14 +425,17 @@ final class PhoneRemoteAgent {
         if connection.network == "tailscale" {
             // A single data request or passive liveness check can run against the live session before waking the tunnel.
             if trigger != .requestFailure && trigger != .liveness {
-                await tailnet.ensureForegroundReady(peer: connection.baseURL.host)
+                await tailnet.ensureForegroundReady(
+                    peer: connection.baseURL.host,
+                    breakDERP: trigger == .longForeground || trigger == .manual
+                )
             }
             try Task.checkCancellation()
         } else {
             network?.resume()
         }
         guard self.store === store else { throw CancellationError() }
-        if active, store.canContactServer { store.foreground(); sync?.foreground() }
+        if active, store.canContactServer { store.foreground() }
         let tailnetCold = connection.network == "tailscale" && tailnet.state != "Running"
         let timeout = connectionManager.probeTimeout(for: trigger, tailnetCold: tailnetCold)
         let confirmationsBeforeProbe = connectionManager.confirmations
@@ -433,18 +448,20 @@ final class PhoneRemoteAgent {
             if connectionManager.confirmations != confirmationsBeforeProbe && connectionManager.state == .ready {
                 throw error
             }
+            let effectiveError: Error = (!Task.isCancelled && AgentTransportFailure.isCancelled(error))
+                ? URLError(.networkConnectionLost) : error
             if connection.network == "tailscale", !Task.isCancelled,
-               AgentTransportFailure.isSocketOrLinkFailure(error) {
-                tailnet.recordProbeFailure(error, lane: .interactive)
+               AgentTransportFailure.isSocketOrLinkFailure(effectiveError) {
+                tailnet.recordProbeFailure(effectiveError, lane: .interactive)
             }
             if !Task.isCancelled,
                trigger != .liveness,
-               AgentTransportFailure.isTransient(error),
+               AgentTransportFailure.isTransient(effectiveError),
                (routeCatalog?.routes.count ?? 0) > 1,
                await failoverToAlternateRoute(from: connection, trigger: trigger) {
                 return
             }
-            throw error
+            throw effectiveError
         }
         try Task.checkCancellation()
         guard self.store === store else { throw CancellationError() }
@@ -871,6 +888,9 @@ final class PhoneRemoteAgent {
         tailnet.diagnostics.recordLink("recovery", "authenticated", details: connectionManager.traceIDs)
         if !ancillaryStarted {
             ancillaryStarted = true
+            if active, store?.canContactServer == true {
+                context?.foreground()
+            }
             deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground(); notifications.foreground()
             lifeIllustrations.startPolling()
             contextDelivery.request()
@@ -937,8 +957,12 @@ final class PhoneRemoteAgent {
     private func storeVoiceprintProfilesCache(_ profiles: [VoiceprintProfile]) {
         cachedVoiceprintProfiles = profiles
         hasLoadedVoiceprintProfiles = true
-        if let encoded = try? JSONEncoder().encode(profiles) {
-            try? encoded.write(to: voiceprintCacheFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        voiceprintCacheGeneration &+= 1
+        let generation = voiceprintCacheGeneration
+        let targetURL = voiceprintCacheFile
+        let writer = voiceprintCacheWriter
+        Task.detached(priority: .utility) {
+            await writer.write(profiles, generation: generation, to: targetURL)
         }
     }
 
@@ -1014,6 +1038,7 @@ final class PhoneRemoteAgent {
         ancillaryStarted = false
         context?.stopPolling(); deviceTelemetry?.background(); health?.background(); sources?.background(); notifications.background()
         lifeIllustrations.stopPolling()
+        tailnet.diagnostics.flushAsync()
         replyContinuation.leavingForeground()
         if lifeIllustrations.settings.enabled || lifeIllustrations.isRefreshing {
             do { try context?.requestIllustrationRefresh() }

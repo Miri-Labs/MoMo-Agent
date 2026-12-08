@@ -463,6 +463,74 @@ final class RemoteContextSyncTests: XCTestCase {
         let sourcePrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
         XCTAssertEqual(MemoryResponse.state.syncedSourceIDs, [sourcePrefix + transcribedSession.uuidString.lowercased()])
     }
+
+    func testMetadataMutationsUseSidecarWithoutRewritingContextJSON() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        _ = try await summaryWindow(archive: archive, root: root)
+        try await sync.synchronize(includeMemories: false)
+        let contextFile = root.appendingPathComponent("context.json")
+        let metaFile = root.appendingPathComponent("context-meta.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: contextFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: metaFile.path))
+        let originalContextData = try Data(contentsOf: contextFile)
+        let originalAttrs = try FileManager.default.attributesOfItem(atPath: contextFile.path)
+        let originalInode = originalAttrs[.systemFileNumber] as? NSNumber
+
+        try sync.markSourcesChanged()
+        try sync.requestIllustrationRefresh()
+        try sync.didRefreshIllustrations(enabled: true, sourceRevision: sync.sourceChangeRevision)
+        try sync.allowSourceDeliveryRetry()
+
+        let afterAttrs = try FileManager.default.attributesOfItem(atPath: contextFile.path)
+        XCTAssertEqual(afterAttrs[.systemFileNumber] as? NSNumber, originalInode,
+                       "Metadata mutations must not atomically rewrite context.json")
+        XCTAssertEqual(try Data(contentsOf: contextFile), originalContextData)
+
+        let reopened = try PhoneContextSync(directory: root, archive: archive, deviceID: UUID(), connection: connection,
+                                            key: "fixture", configuration: configuration())
+        XCTAssertEqual(reopened.sourceChangeRevision, sync.sourceChangeRevision)
+        XCTAssertTrue(reopened.needsIllustrationRefresh)
+        XCTAssertTrue(reopened.needsDelivery)
+    }
+
+    func testRecordingSummariesSkipsCompactionWhenLargeCacheHasNoLegacyWindows() async throws {
+        let (_, root, archive, connection) = try fixture()
+        let summariesFile = root.appendingPathComponent("recording-summaries.json")
+        let dayStart = Date(timeIntervalSince1970: 1_790_000_000)
+        var items: [String: Any] = [:]
+        let longText = String(repeating: "这是一段已经整理好的历史录音总结内容。", count: 40)
+        for index in 0..<260 {
+            let start = dayStart.addingTimeInterval(Double(index * 600))
+            let rev = "rev-\(index)"
+            let windowID = TimelineWindowID(start: start, timezoneOffset: 28800)
+            let encodedWindowID = try JSONSerialization.jsonObject(with: JSONEncoder().encode(windowID))
+            items[rev] = [
+                "windowID": encodedWindowID,
+                "receipt": ["id": "sum-\(index)", "revision": rev, "state": "done", "text": longText]
+            ]
+        }
+        let encodedConnection = try JSONSerialization.jsonObject(with: JSONEncoder().encode(connection))
+        let payload: [String: Any] = [
+            "libraryID": archive.libraryInstanceID.uuidString,
+            "connection": encodedConnection,
+            "items": items
+        ]
+        let rawData = try JSONSerialization.data(withJSONObject: payload)
+        XCTAssertGreaterThan(rawData.count, 256 * 1024, "Fixture must exceed 256 KB threshold")
+        try rawData.write(to: summariesFile, options: .atomic)
+        let beforeAttrs = try FileManager.default.attributesOfItem(atPath: summariesFile.path)
+        let beforeInode = beforeAttrs[.systemFileNumber] as? NSNumber
+
+        let client = try AgentClient(baseURL: try XCTUnwrap(connection.dataURL), credential: "fixture",
+                                     assistantID: connection.assistantID, configuration: configuration())
+        let summaries = try PhoneRecordingSummaries(directory: root, archive: archive, connection: connection, client: client)
+        try await Task.sleep(for: .milliseconds(120))
+
+        let afterAttrs = try FileManager.default.attributesOfItem(atPath: summariesFile.path)
+        XCTAssertEqual(afterAttrs[.systemFileNumber] as? NSNumber, beforeInode,
+                       "Already-compacted >256 KB recording-summaries.json must not be rewritten on cold start")
+        XCTAssertEqual(summaries.cachedSummaries(for: ["rev-0"])["rev-0"], longText)
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }

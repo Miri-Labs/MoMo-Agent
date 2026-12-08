@@ -14,6 +14,24 @@
   let reduced = false, pageSuspended = false, userScrolling = false, wheelScrolling = false, wheelTimer;
   let restoring = null, restoreEpoch = 0, readingTimer = null, lastReading = null;
   let focusedRequest = null, openingChat = false, newMessageBelow = null;
+  let entryGuard = null, entryGuardEpoch = 0, entryGuardSettleDeadline = 0;
+  let lastEntryKind = 'bottom', lastEntryMessageID = null;
+  let hasUserScrolled = false, lastHeaderInset = null;
+  let internalScrollDepth = 0;
+  const nativeScrollTo = window.scrollTo.bind(window);
+  function internalScrollTo(top) {
+    internalScrollDepth += 1;
+    try { nativeScrollTo({ top, behavior: 'auto' }); }
+    finally { internalScrollDepth -= 1; }
+  }
+  window.scrollTo = function(...args) {
+    if (internalScrollDepth === 0) {
+      hasUserScrolled = true;
+      openingChat = false;
+      cancelScrollIntent();
+    }
+    return nativeScrollTo(...args);
+  };
   let jumpMotion = null;
   const jump = document.querySelector('#jump');
   let lastJumpHidden = jump.hidden, lastJumpText = jump.textContent, lastJumpHasNew = false, lastJumpAria = jump.getAttribute('aria-label') || '';
@@ -389,7 +407,10 @@
     const receiptIndex = items.findLastIndex(turn => turn.role === 'user');
     const finishing = items.some((turn,index) => core.replyFinished(turn,latest.busy && index === items.length - 1) &&
       [...(views.get(turn.id)?.pieces.values() || [])].some(piece => piece.type === 'process' && !piece.completed));
-    const anchor = finishing && !pin.pinned && !restoring && !userScrolling && !wheelScrolling ?
+    const prepending = !hydrated && items.length > 0 && root.firstElementChild && root.firstElementChild.dataset.message !== items[0].id &&
+      items.some(turn => turn.id === root.firstElementChild.dataset.message);
+    const shouldPreserveAnchor = (finishing || prepending) && !pin.pinned && !restoring && !entryGuard && !userScrolling && !wheelScrolling;
+    const anchor = shouldPreserveAnchor ?
       [...root.querySelectorAll('.md-chunk,.user-bubble,.system-action-card')].find(node => {
         const rect = node.getBoundingClientRect(); return rect.height > 0 && rect.bottom > headerInset() && rect.top < innerHeight;
       }) : null;
@@ -521,9 +542,9 @@
     });
     for (const [id,view] of views) if (!kept.has(id)) { view.node.remove(); views.delete(id); }
     cachedScrollHeight = 0;
-    if (collapsed && anchor?.isConnected) {
+    if ((collapsed || prepending) && anchor?.isConnected) {
       const top = scrollY + anchor.getBoundingClientRect().top - anchorTop;
-      window.scrollTo({top:Math.max(0,Math.min(maximumScrollTop(),top)),behavior:'auto'});
+      internalScrollTo(Math.max(0,Math.min(maximumScrollTop(),top)));
       pin.top = scrollY;
     }
     syncResponseFooter(items.at(-1), core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState));
@@ -664,6 +685,44 @@
     working.querySelector('.working-label').textContent = seconds >= 10 ? t("仍在等待回复 · {0} 秒", seconds) : afterTool ? t("正在整理回复") : t("正在准备回复");
     if (!document.hidden && !pageSuspended) waitingTimer = setTimeout(() => updateWaiting(key,afterTool),1000);
   }
+  function entryGuardTargetTop(guard) {
+    if (!guard) return null;
+    const maximum = maximumScrollTop(true);
+    if (guard.kind === 'message') {
+      const anchor = messageAnchor(guard.messageID);
+      if (!anchor) return null;
+      return Math.max(0, Math.min(maximum, scrollY + anchor.getBoundingClientRect().top - headerInset() - 16));
+    }
+    return maximum;
+  }
+  function applyEntryGuardNow() {
+    if (!entryGuard || userScrolling || wheelScrolling) return false;
+    const top = entryGuardTargetTop(entryGuard);
+    if (top === null) return false;
+    internalScrollTo(top);
+    const maximum = maximumScrollTop();
+    pin.top = window.scrollY;
+    pin.pinned = entryGuard.kind === 'bottom' || maximum - window.scrollY <= 8;
+    if (window.scrollY > 8) {
+      post('syncEntryScroll', { top: window.scrollY, maximum, epoch: entryGuard.epoch });
+    }
+    return Math.abs(window.scrollY - top) <= 8 || maximum <= 8;
+  }
+  function armEntryGuard(kind, messageID = null) {
+    if (userScrolling || wheelScrolling) return;
+    const epoch = ++entryGuardEpoch;
+    lastEntryKind = kind;
+    lastEntryMessageID = kind === 'message' ? messageID : null;
+    entryGuardSettleDeadline = performance.now() + 600;
+    entryGuard = { kind, messageID, epoch, fontsReady: false, settledFrames: 0, attempts: 0 };
+    applyEntryGuardNow();
+    document.fonts.ready.then(() => {
+      if (!entryGuard || entryGuard.epoch !== epoch) return;
+      entryGuard.fontsReady = true;
+      follow();
+    });
+    follow();
+  }
   function follow() {
     if (frame !== null) return;
     frame = requestAnimationFrame(now => {
@@ -671,6 +730,38 @@
       cachedScrollHeight = document.documentElement.scrollHeight;
       if (restoring && !userScrolling && !wheelScrolling) {
         restoreReadingPosition();
+      } else if (entryGuard && !userScrolling && !wheelScrolling) {
+        const guard = entryGuard;
+        guard.attempts += 1;
+        const targetTop = entryGuardTargetTop(guard);
+        if (targetTop === null) {
+          entryGuard = null;
+        } else {
+          const nearTarget = Math.abs(window.scrollY - targetTop) <= 8;
+          if (!nearTarget) {
+            guard.settledFrames = 0;
+            internalScrollTo(targetTop);
+          } else if (guard.fontsReady) {
+            guard.settledFrames += 1;
+          }
+          const maximum = maximumScrollTop();
+          pin.top = window.scrollY;
+          pin.pinned = guard.kind === 'bottom' || maximum - window.scrollY <= 8;
+          if ((guard.fontsReady && guard.settledFrames >= 2) || guard.attempts >= 24) {
+            if (window.scrollY > 8) {
+              post('syncEntryScroll', { top: window.scrollY, maximum, epoch: guard.epoch });
+            }
+            entryGuard = null;
+            updateJump();
+            saveReadingPosition();
+            syncBubbleRegions();
+            return;
+          }
+          updateJump();
+          syncBubbleRegions();
+          follow();
+          return;
+        }
       } else if (pin.pinned && !userScrolling) {
         let top = maximumScrollTop();
         if (jumpMotion) {
@@ -682,7 +773,7 @@
           top = jumpMotion.from + (top - jumpMotion.from) * eased;
           if (progress === 1) jumpMotion = null;
         }
-        window.scrollTo({ top, behavior:'auto' });
+        internalScrollTo(top);
         pin.top = window.scrollY;
         if (jumpMotion) { follow(); return; }
       }
@@ -708,12 +799,14 @@
       anchor ? scrollY + anchor.getBoundingClientRect().top - headerInset() - restoring.anchorOffset : restoring.top;
     // WebKit's native scroll update can apply the requested value after the DOM
     // has already clamped it. Never request a position outside this layout.
-    window.scrollTo({ top:Math.max(0,Math.min(maximum,top)), behavior:'auto' });
+    internalScrollTo(Math.max(0,Math.min(maximum,top)));
     pin.pinned = restoring.following;
     pin.top = scrollY;
   }
   function cancelScrollIntent() {
     restoring = null; restoreEpoch++;
+    entryGuard = null; entryGuardEpoch++; entryGuardSettleDeadline = 0;
+    post('cancelEntryScroll', { epoch: entryGuardEpoch });
     if (jumpMotion) {
       jumpMotion = null;
       pin.top = scrollY;
@@ -725,11 +818,15 @@
     const row = [...root.children].find(node => JSON.parse(node.dataset.sourceIds || '[]').includes(id));
     return row && ([...row.querySelectorAll('[data-source-message]')].find(node => node.dataset.sourceMessage === id) || row);
   }
-  function showMessage(id) {
+  function showMessage(id, guardEntry = false) {
     const anchor = messageAnchor(id);
     if (!anchor) return false;
     cancelScrollIntent(); pin.pinned = false;
-    window.scrollTo({ top:Math.max(0,Math.min(maximumScrollTop(),scrollY + anchor.getBoundingClientRect().top - headerInset() - 16)), behavior:'auto' });
+    if (guardEntry) {
+      armEntryGuard('message', id);
+      return true;
+    }
+    internalScrollTo(Math.max(0,Math.min(maximumScrollTop(),scrollY + anchor.getBoundingClientRect().top - headerInset() - 16)));
     pin.top = scrollY;
     if (maximumScrollTop() - scrollY <= 8) pin.pinned = true;
     scheduleReadingPosition();
@@ -743,16 +840,17 @@
   function openChat() {
     // A tab return (or a recreated WebView with a session bookmark) resumes
     // reading. A notification or the explicit jump button has its own intent.
-    if (!latest || latest.focus || !pin.pinned) return;
+    if (!latest || latest.focus || (!pin.pinned && !entryGuard)) return;
     openingChat = true; lastReading = null;
     cancelScrollIntent();
     pin.pinned = true;
     applyChatEntry();
-    follow();
+    if (!entryGuard && pin.pinned) armEntryGuard('bottom');
+    else follow();
   }
   function applyChatEntry() {
     if (!openingChat) return;
-    if (latest.firstUnreadMessageID && showMessage(latest.firstUnreadMessageID)) {
+    if (latest.firstUnreadMessageID && showMessage(latest.firstUnreadMessageID, true)) {
       openingChat = false;
     } else if (latest.chatEntryReady !== false && latest.messages.length && !latest.firstUnreadMessageID) {
       openingChat = false;
@@ -793,7 +891,7 @@
   }
   function saveReadingPosition() {
     clearTimeout(readingTimer); readingTimer = null;
-    if (!latest || session === 'new' || restoring || jumpMotion || openingChat) return;
+    if (!latest || session === 'new' || restoring || jumpMotion || openingChat || entryGuard) return;
     const top = scrollY;
     // Preserve the last settled position during native overscroll. Do not turn
     // an out-of-bounds visible offset into a seemingly valid persisted anchor.
@@ -838,11 +936,15 @@
       cachedScrollHeight = 0;
       previousTurnCount = -1; referenceNowMs = Date.now();
     }
-    if (snapshot.sessionID !== session) {
+    const sessionChanged = snapshot.sessionID !== session;
+    if (sessionChanged) {
       jumpMotion = null;
       lastBubbleRegionsSig = null;
       saveReadingPosition();
       newMessageBelow = null; openingChat = false;
+      entryGuard = null; entryGuardEpoch++; entryGuardSettleDeadline = 0;
+      lastEntryKind = 'bottom'; lastEntryMessageID = null;
+      hasUserScrolled = false; lastHeaderInset = null;
       session = snapshot.sessionID; views.clear(); root.replaceChildren(); pin.reset(); first = true; focusedRequest = null;
       previousTurnCount = -1; referenceNowMs = Date.now();
       previousBusy = false; previousStopped = false; previousActivity = 'idle';
@@ -862,16 +964,31 @@
     if (!pin.pinned && latest?.sessionID === session && lastIncoming &&
         !latest.messages.some(message => message.id === lastIncoming.id)) newMessageBelow = lastIncoming.id;
     latest = snapshot; reduced = !!snapshot.appearance.reduceMotion;
+    const nextInset = headerInset();
+    const insetChanged = lastHeaderInset !== null && Math.abs(lastHeaderInset - nextInset) > 0.5;
+    lastHeaderInset = nextInset;
     document.documentElement.dataset.dark = String(snapshot.appearance.dark);
     document.documentElement.dataset.reduceMotion = String(reduced);
     document.documentElement.dataset.largeType = String(snapshot.appearance.scale > 1.4);
     const isDesktop = !!snapshot.appearance.desktopHeader;
     document.documentElement.toggleAttribute('data-desktop', isDesktop);
-    document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && headerInset() > 0);
-    document.documentElement.style.setProperty('--header-inset', headerInset() + 'px');
+    document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && nextInset > 0);
+    document.documentElement.style.setProperty('--header-inset', nextInset + 'px');
     document.documentElement.style.setProperty('--scale',Math.max(.8,Math.min(3.2,snapshot.appearance.scale)));
+    const wasFirst = first;
     renderTurns(first); first = false;
-    if (snapshot.focus) focusNotification(snapshot.focus); else applyChatEntry();
+    if (snapshot.focus) {
+      focusNotification(snapshot.focus);
+    } else {
+      applyChatEntry();
+      if (!restoring && !entryGuard) {
+        if (pin.pinned && (wasFirst || (insetChanged && !hasUserScrolled))) {
+          armEntryGuard('bottom');
+        } else if (insetChanged && !hasUserScrolled && lastEntryMessageID) {
+          armEntryGuard('message', lastEntryMessageID);
+        }
+      }
+    }
   }
   function collectBubbleRegions() {
     if (!latest) return [];
@@ -1120,9 +1237,18 @@
     }
     follow();
   }
-  jump.addEventListener('click',() => scrollToBottom(true));
+  jump.addEventListener('click',() => { hasUserScrolled = true; scrollToBottom(true); });
   window.addEventListener('scroll',() => {
     if (restoring || jumpMotion) return;
+    if (entryGuard) {
+      if (!userScrolling && !wheelScrolling) follow();
+      return;
+    }
+    if (!hasUserScrolled && !userScrolling && !wheelScrolling &&
+        window.scrollY <= 1 && pin.top > 100 && performance.now() < entryGuardSettleDeadline) {
+      armEntryGuard(lastEntryKind, lastEntryMessageID);
+      return;
+    }
     // Native scroll updates can return to an older offset before settling at the
     // requested bottom. Observe both directions so reaching that bottom restores
     // following; upward movement away from it still releases the reading position.
@@ -1131,9 +1257,9 @@
     scheduleReadingPosition();
   },{ passive:true });
   window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
-  window.addEventListener('wheel',() => { openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
-  window.addEventListener('touchstart',() => { openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
-  window.addEventListener('keydown',() => { openingChat = false; cancelScrollIntent(); });
+  window.addEventListener('wheel',() => { hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('touchstart',() => { hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
+  window.addEventListener('keydown',() => { hasUserScrolled = true; openingChat = false; cancelScrollIntent(); });
   const finishTouch = () => { userScrolling = false; };
   window.addEventListener('touchend',finishTouch,{ passive:true });
   window.addEventListener('touchcancel',finishTouch,{ passive:true });

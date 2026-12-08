@@ -662,7 +662,7 @@ final class ChatRendererTests: XCTestCase {
             let stopped = try await web.evaluateJavaScript("document.querySelector('#agent').dataset.avatarActive === 'false'")
             XCTAssertEqual(stopped as? Bool, true)
         }
-        XCTAssertEqual(shapes.count, 8)
+        XCTAssertEqual(shapes.count, 9)
         host.rootView = content(.settled, dark: true)
         host.view.layoutIfNeeded()
         var darkEyes = ""
@@ -815,6 +815,7 @@ final class ChatRendererTests: XCTestCase {
         let previous = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
         let session = UUID()
+        let composerScroll = ComposerScroll()
         let messages = (0..<40).map { index in
             AgentChatMessage(id: "m\(index)", turnID: "t\(index)", role: "assistant",
                 blocks: [.init(id: "b\(index)", content: .text("消息 \(index)"))], state: .complete)
@@ -828,7 +829,7 @@ final class ChatRendererTests: XCTestCase {
             snapshot.chatEntryReady = ready
             return TabView(selection: .constant(tab)) {
                 Tab("聊天", systemImage: "bubble.left.and.bubble.right", value: TabID.chat) {
-                    ChatRendererView(snapshot: snapshot, isChatVisible: visible && tab == .chat,
+                    ChatRendererView(snapshot: snapshot, composerScroll: composerScroll, isChatVisible: visible && tab == .chat,
                         isChatSelected: tab == .chat, onReadingPosition: { bookmark = $0 })
                 }
                 Tab("转录", systemImage: "doc.text", value: TabID.transcripts) { Text("转录") }
@@ -877,6 +878,132 @@ final class ChatRendererTests: XCTestCase {
         try await waitFor("scrollY === 100 && !document.querySelector('#jump').hidden")
         _ = try await web.evaluateJavaScript("document.querySelector('#jump').click(); true")
         try await waitFor(atBottom)
+
+        _ = try await web.evaluateJavaScript("window.scrollTo(0,100); true")
+        try await waitFor("scrollY === 100 && !document.querySelector('#jump').hidden")
+        composerScroll.requestLatest()
+        try await waitFor(atBottom)
+    }
+
+    func testColdStartWithPhoneHeaderViewportStaysAtEntryEvenOnStaleZeroScrollAndPrepend() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let session = UUID()
+        let messages = (0..<220).map { index in
+            AgentChatMessage(id: "m\(index)", turnID: "t\(index)", role: index % 2 == 0 ? "user" : "assistant",
+                blocks: [.init(id: "b\(index)", content: .text("第 \(index) 条冷启动测试消息，用来复现长会话进入顶部问题。"))], state: .complete)
+        }
+        var bookmark: ChatReadingPosition?
+        func makeRoot(slice: [AgentChatMessage], unread: String? = nil, ready: Bool = false) -> some View {
+            var snapshot = ChatRenderSnapshot(sessionID: session, messages: slice, busy: false, readingPosition: bookmark)
+            snapshot.firstUnreadMessageID = unread
+            snapshot.chatEntryReady = ready
+            return TabView(selection: .constant(0)) {
+                Tab("聊天", systemImage: "bubble.left.and.bubble.right", value: 0) {
+                    VStack(spacing: 0) {
+                        PhoneHeaderViewport { inset in
+                            ChatRendererView(snapshot: snapshot, isChatVisible: true, isChatSelected: true,
+                                             headerInset: inset, onReadingPosition: { bookmark = $0 })
+                        }
+                        .phoneScrollHeader { Color.clear.frame(height: 98) }
+                    }
+                    .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 60) }
+                }
+            }.environment(\.scenePhase, .active)
+        }
+
+        // Case 1: Cold start with 220 messages and a delayed native scrollY=0 racing right after initial render/openChat.
+        let host = UIHostingController(rootView: makeRoot(slice: messages, unread: nil, ready: false))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        host.view.layoutIfNeeded()
+
+        func findWeb(_ view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap(findWeb).first
+        }
+        var web: WKWebView?
+        for _ in 0..<80 {
+            if let found = findWeb(host.view),
+               (try? await found.evaluateJavaScript("typeof window.MoMoChat === 'object'")) as? Bool == true {
+                web = found
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let chatWeb = try XCTUnwrap(web)
+        // Simulate UIKit's UIScrollView delivering a stale native contentOffset=0 right as cold start settles
+        // (before any user touch/wheel gesture has occurred), followed by a banner/viewport resize.
+        for _ in 0..<40 {
+            if (try? await chatWeb.evaluateJavaScript("document.querySelectorAll('.turn').length === 220")) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        // Wait briefly for native UIScrollView entry sync so cold start is genuinely positioned at bottom (not stuck at native y=0).
+        for _ in 0..<20 {
+            if chatWeb.scrollView.contentOffset.y > 1000 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let geomBefore = try await chatWeb.evaluateJavaScript("JSON.stringify({scrollY, innerHeight, scrollHeight: document.documentElement.scrollHeight, headerInset: getComputedStyle(document.documentElement).getPropertyValue('--header-inset'), jumpHidden: document.querySelector('#jump').hidden})")
+        print("[ColdStartDiag] before stale-zero: \(String(describing: geomBefore)) nativeOffset=\(chatWeb.scrollView.contentOffset) inset=\(chatWeb.scrollView.adjustedContentInset) bounds=\(chatWeb.bounds)")
+        XCTAssertGreaterThan(chatWeb.scrollView.contentOffset.y, 1000,
+                             "Cold start must sync native UIScrollView.contentOffset to bottom instead of leaving viewport at y=0")
+        // Inject the exact non-user native UIScrollView reset to top (no touchstart/wheel, no JS window.scrollTo) right after openChat.
+        _ = try await chatWeb.evaluateJavaScript("window.MoMoChat.openChat(); true")
+        chatWeb.scrollView.setContentOffset(.zero, animated: false)
+        try await Task.sleep(for: .milliseconds(450))
+        let geomAfter = try await chatWeb.evaluateJavaScript("JSON.stringify({scrollY, innerHeight, scrollHeight: document.documentElement.scrollHeight, jumpHidden: document.querySelector('#jump').hidden})")
+        print("[ColdStartDiag] after stale-zero: \(String(describing: geomAfter)) nativeOffset=\(chatWeb.scrollView.contentOffset) inset=\(chatWeb.scrollView.adjustedContentInset)")
+        let stillNearBottom = (try? await chatWeb.evaluateJavaScript("scrollY > 1000 && Math.abs(scrollY + innerHeight - document.documentElement.scrollHeight) <= 16")) as? Bool ?? false
+        XCTAssertTrue(stillNearBottom, "Cold start must recover back to bottom if WebKit fires a non-user scrollY=0 before user interaction: \(String(describing: geomAfter))")
+        XCTAssertGreaterThan(chatWeb.scrollView.contentOffset.y, 1000,
+                             "Native UIScrollView must also recover back to bottom after non-user stale zero offset")
+
+        // Case 2: Cold start with firstUnreadMessageID near bottom (e.g. m217) must also survive a stale non-user native scrollY=0.
+        let unreadHost = UIHostingController(rootView: makeRoot(slice: messages, unread: "m217", ready: true))
+        window.rootViewController = unreadHost
+        unreadHost.view.layoutIfNeeded()
+        var unreadWeb: WKWebView?
+        for _ in 0..<80 {
+            if let found = findWeb(unreadHost.view),
+               (try? await found.evaluateJavaScript("document.querySelectorAll('.turn').length === 220")) as? Bool == true {
+                unreadWeb = found
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let uWeb = try XCTUnwrap(unreadWeb)
+        _ = try await uWeb.evaluateJavaScript("window.MoMoChat.openChat(); true")
+        uWeb.scrollView.setContentOffset(.zero, animated: false)
+        try await Task.sleep(for: .milliseconds(450))
+        let unreadGeom = try await uWeb.evaluateJavaScript("JSON.stringify({scrollY, innerHeight, scrollHeight: document.documentElement.scrollHeight, m217Top: document.querySelector('[data-source-message=m217]')?.getBoundingClientRect().top})")
+        print("[ColdStartDiag] unread after stale-zero: \(String(describing: unreadGeom)) nativeOffset=\(uWeb.scrollView.contentOffset)")
+        let unreadVisible = (try? await uWeb.evaluateJavaScript("scrollY > 1000 && document.querySelector('[data-source-message=m217]').getBoundingClientRect().top < innerHeight && document.querySelector('[data-source-message=m217]').getBoundingClientRect().bottom > 0")) as? Bool ?? false
+        XCTAssertTrue(unreadVisible, "Cold start with unread message must not get stuck at scrollY=0: \(String(describing: unreadGeom))")
+        XCTAssertGreaterThan(uWeb.scrollView.contentOffset.y, 1000,
+                             "Native UIScrollView must also stay anchored near unread message instead of y=0")
+
+        // Case 3: Prepending older messages while scrolled up reading must keep the visible anchor in place (not push viewport to message #0).
+        let newerOnly = Array(messages.suffix(120))
+        let prependRenderer = try RendererHarness()
+        defer { prependRenderer.close() }
+        try await prependRenderer.ready()
+        prependRenderer.render(newerOnly, sessionID: session)
+        try await prependRenderer.wait("document.querySelectorAll('.turn').length === 120 && scrollY > 500")
+        _ = try await prependRenderer.web.evaluateJavaScript("""
+        (() => {
+          const target = document.querySelector('[data-source-message=m151]');
+          window.scrollTo(0, scrollY + target.getBoundingClientRect().top - 120);
+          return true;
+        })()
+        """)
+        try await prependRenderer.wait("Math.abs(document.querySelector('[data-source-message=m151]').getBoundingClientRect().top - 120) < 3 && !document.querySelector('#jump').hidden")
+        prependRenderer.render(messages, sessionID: session)
+        try await prependRenderer.wait("document.querySelectorAll('.turn').length === 220")
+        let m151Top = try await prependRenderer.web.evaluateJavaScript("document.querySelector('[data-source-message=m151]').getBoundingClientRect().top") as? Double ?? -9999
+        XCTAssertEqual(m151Top, 120, accuracy: 4, "Prepending older messages while reading must preserve viewport anchor instead of jumping up")
     }
 
     func testReadingPositionRestoresOnlyItsSessionAcrossRendererRecreation() async throws {

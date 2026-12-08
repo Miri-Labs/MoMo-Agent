@@ -1,5 +1,6 @@
 import SwiftUI
 import MoMoAgentClient
+import MoMoContracts
 #if os(macOS)
 import AppKit
 #else
@@ -14,9 +15,9 @@ enum TodayTodoPromptBuilder {
         let title = todo.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = todo.detail.trimmingCharacters(in: .whitespacesAndNewlines)
         if detail.isEmpty {
-            return "帮我推进这项待办：「\(title)」"
+            return String(localized: "帮我推进这项待办：「\(title)」")
         }
-        return "帮我推进这项待办：「\(title)」（\(detail)）"
+        return String(localized: "帮我推进这项待办：「\(title)」（\(detail)）")
     }
 }
 
@@ -53,6 +54,18 @@ private enum TodayDateFormatter {
         return f
     }()
 
+    /// Non-Chinese interface languages use locale-aware formats ("Dec 7", "Monday", "December 7").
+    nonisolated private static func localizedFormatter(template: String) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = AppLanguage.current.locale
+        f.setLocalizedDateFormatFromTemplate(template)
+        return f
+    }
+
+    private static let localizedMonthDayFormatter = localizedFormatter(template: "MMMd")
+    private static let localizedWeekdayFormatter = localizedFormatter(template: "EEEE")
+    private static let localizedLongMonthDayFormatter = localizedFormatter(template: "MMMMd")
+
     private static let timeHMFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -73,11 +86,12 @@ private enum TodayDateFormatter {
             cachedTodayKey = todayKey
             labelCache.removeAll(keepingCapacity: true)
         }
-        if let hit = labelCache[day] {
+        let cacheKey = "\(AppLanguage.current.rawValue)|\(day)"
+        if let hit = labelCache[cacheKey] {
             return hit
         }
         let built = computeLabels(for: day)
-        labelCache[day] = built
+        labelCache[cacheKey] = built
         return built
     }
 
@@ -87,16 +101,34 @@ private enum TodayDateFormatter {
 
     private static func computeLabels(for day: String) -> DayLabels {
         guard let date = isoFormatter.date(from: day) else {
+            let todayTitle = String(localized: "今日")
             return DayLabels(
-                pickerLabel: day.isEmpty ? "今日" : day,
+                pickerLabel: day.isEmpty ? todayTitle : day,
                 weekdayLabel: "",
-                serifDateTitle: day.isEmpty ? "今日" : day,
+                serifDateTitle: day.isEmpty ? todayTitle : day,
                 isToday: day.isEmpty
             )
         }
         let cal = Calendar.current
         let isToday = cal.isDateInToday(date)
         let isYesterday = cal.isDateInYesterday(date)
+        guard AppLanguage.current == .chinese else {
+            let md = localizedMonthDayFormatter.string(from: date)
+            let picker: String
+            if isToday {
+                picker = String(localized: "今天 · \(md)")
+            } else if isYesterday {
+                picker = String(localized: "昨天 · \(md)")
+            } else {
+                picker = md
+            }
+            return DayLabels(
+                pickerLabel: picker,
+                weekdayLabel: localizedWeekdayFormatter.string(from: date),
+                serifDateTitle: localizedLongMonthDayFormatter.string(from: date),
+                isToday: isToday
+            )
+        }
         let md = cnMonthDayFormatter.string(from: date)
         let picker: String
         if isToday {
@@ -204,6 +236,7 @@ struct TodayMagazineView: View {
     let store: InterestReadingStore
     let fallbackBriefing: DreamBriefingDocument?
     var canDispatchAction: Bool = true
+    var allowsAutoRefresh: () -> Bool = { true }
     var onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil
     var onDispatchTodo: ((TodayTodoItem) -> Void)? = nil
     var onOpenMemoryURL: ((URL) -> Void)? = nil
@@ -222,6 +255,7 @@ struct TodayMagazineView: View {
         store: InterestReadingStore,
         fallbackBriefing: DreamBriefingDocument?,
         canDispatchAction: Bool = true,
+        allowsAutoRefresh: @escaping () -> Bool = { true },
         onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil,
         onDispatchTodo: ((TodayTodoItem) -> Void)? = nil,
         onOpenMemoryURL: ((URL) -> Void)? = nil,
@@ -230,6 +264,7 @@ struct TodayMagazineView: View {
         self.store = store
         self.fallbackBriefing = fallbackBriefing
         self.canDispatchAction = canDispatchAction
+        self.allowsAutoRefresh = allowsAutoRefresh
         self.onSelectActionCard = onSelectActionCard
         self.onDispatchTodo = onDispatchTodo
         self.onOpenMemoryURL = onOpenMemoryURL
@@ -428,6 +463,7 @@ struct TodayMagazineView: View {
             handleURL(url)
         })
         .task {
+            guard allowsAutoRefresh() else { return }
             await store.refresh(minimumInterval: 30)
             if !store.day.isEmpty && pagedDay != store.day && pager.isPagerSettled {
                 pagedDay = store.day
@@ -548,7 +584,7 @@ struct TodayMagazineView: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.mini)
-                        Text(store.isRegeneratingBriefing ? "正在更新…" : "读取中…")
+                        Text(store.isRegeneratingBriefing ? String(localized: "正在更新…") : String(localized: "读取中…"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(MoMoPalette.muted)
                     }
@@ -606,7 +642,7 @@ struct TodayMagazineView: View {
                         let info = summaryByDay[day]
                         let badge: String = {
                             guard let info, info.readingCount > 0 else { return "" }
-                            return " · \(info.readingCount) 篇阅读"
+                            return " · " + String(localized: "\(info.readingCount) 篇阅读")
                         }()
                         let label = TodayDateFormatter.labels(for: day).pickerLabel
                         Button {
@@ -834,14 +870,14 @@ private struct TodayEditionPageView: View {
     private var updatedLabel: String {
         if isTodayEdition {
             if isActivePage && (store.isRegeneratingBriefing || store.isTodosGenerating) {
-                return "更新中"
+                return String(localized: "更新中")
             }
             if let ts = edition?.updatedAt ?? edition?.briefingGeneratedAt, ts > 0 {
-                return "更新于 \(TodayDateFormatter.updatedClockLabel(for: ts))"
+                return String(localized: "更新于 \(TodayDateFormatter.updatedClockLabel(for: ts))")
             }
             return ""
         }
-        return "往期"
+        return String(localized: "往期")
     }
 
     var body: some View {
@@ -980,7 +1016,7 @@ private struct TodayEditionPageView: View {
                         if store.isRegeneratingBriefing {
                             ProgressView().controlSize(.small)
                         }
-                        Text(store.isRegeneratingBriefing ? "正在生成今日刊…" : "立即生成今日刊")
+                        Text(store.isRegeneratingBriefing ? String(localized: "正在生成今日刊…") : String(localized: "立即生成今日刊"))
                             #if os(iOS)
                             .font(.system(size: 14, weight: .medium))
                             #else
@@ -1223,7 +1259,7 @@ private struct TodayTodoBoardSection: View {
                                     .controlSize(.mini)
                                     .scaleEffect(0.75)
                             }
-                            Text(isGenerating ? "梳理中…" : (todos.isEmpty ? "梳理" : "重新梳理"))
+                            Text(isGenerating ? String(localized: "梳理中…") : (todos.isEmpty ? String(localized: "梳理") : String(localized: "重新梳理")))
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(MoMoPalette.muted)
                         }
@@ -1258,7 +1294,7 @@ private struct TodayTodoBoardSection: View {
                 #if os(macOS)
                 VStack(alignment: .leading, spacing: 0) {
                     TodayMacTodoBandView(
-                        title: "工作",
+                        title: String(localized: "工作"),
                         category: .work,
                         items: workTodos,
                         isEditable: isEditable,
@@ -1274,7 +1310,7 @@ private struct TodayTodoBoardSection: View {
                         .accessibilityHidden(true)
 
                     TodayMacTodoBandView(
-                        title: "生活",
+                        title: String(localized: "生活"),
                         category: .life,
                         items: lifeTodos,
                         isEditable: isEditable,
@@ -1297,7 +1333,7 @@ private struct TodayTodoBoardSection: View {
                 #else
                 VStack(alignment: .leading, spacing: 28) {
                     TodayMobileTodoBandView(
-                        title: "工作",
+                        title: String(localized: "工作"),
                         category: .work,
                         items: workTodos,
                         isEditable: isEditable,
@@ -1307,7 +1343,7 @@ private struct TodayTodoBoardSection: View {
                     )
 
                     TodayMobileTodoBandView(
-                        title: "生活",
+                        title: String(localized: "生活"),
                         category: .life,
                         items: lifeTodos,
                         isEditable: isEditable,
@@ -1332,6 +1368,17 @@ private struct TodayTodoBoardSection: View {
             }
         }
         .accessibilityIdentifier("today.todos.section")
+    }
+}
+
+private enum TodayTodoEmptyText {
+    static func text(for category: TodayTodoCategory, isEditable: Bool) -> String {
+        switch (category, isEditable) {
+        case (.work, true): String(localized: "暂无工作待办")
+        case (.work, false): String(localized: "无工作待办")
+        case (.life, true): String(localized: "暂无生活待办")
+        case (.life, false): String(localized: "无生活待办")
+        }
     }
 }
 
@@ -1383,7 +1430,7 @@ private struct TodayMacTodoBandView: View {
             // 564pt Fluid Single-Flow Todo Stream
             VStack(alignment: .leading, spacing: 0) {
                 if items.isEmpty {
-                    Text(isEditable ? "暂无\(title)待办" : "无\(title)待办")
+                    Text(TodayTodoEmptyText.text(for: category, isEditable: isEditable))
                         .font(.system(size: 13))
                         .foregroundStyle(MoMoPalette.muted.opacity(0.6))
                         .padding(.vertical, 12)
@@ -1562,7 +1609,7 @@ private struct TodayMacTodoRowView: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(item.completed ? "取消完成：\(item.title)" : "标记完成：\(item.title)")
+            .accessibilityLabel(item.completed ? String(localized: "取消完成：\(item.title)") : String(localized: "标记完成：\(item.title)"))
             .accessibilityIdentifier("today.todos.toggle.\(item.id)")
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1578,7 +1625,7 @@ private struct TodayMacTodoRowView: View, Equatable {
 
                     HStack(alignment: .center, spacing: 6) {
                         if showsCategoryTag {
-                            Text(item.category == .work ? "工作" : "生活")
+                            Text(item.category == .work ? String(localized: "工作") : String(localized: "生活"))
                                 .font(.system(size: 11, weight: .regular))
                                 .foregroundStyle(MoMoPalette.muted.opacity(0.65))
                                 .lineLimit(1)
@@ -1779,7 +1826,7 @@ private struct TodayMobileTodoBandView: View {
                 .accessibilityHidden(true)
 
             if items.isEmpty {
-                Text(isEditable ? "暂无\(title)待办" : "无\(title)待办")
+                Text(TodayTodoEmptyText.text(for: category, isEditable: isEditable))
                     .font(.system(size: 13.5))
                     .foregroundStyle(MoMoPalette.muted.opacity(0.6))
                     .padding(.vertical, 14)
@@ -1940,7 +1987,7 @@ private struct TodayMobileTodoRowView: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(item.completed ? "取消完成：\(item.title)" : "标记完成：\(item.title)")
+            .accessibilityLabel(item.completed ? String(localized: "取消完成：\(item.title)") : String(localized: "标记完成：\(item.title)"))
             .accessibilityIdentifier("today.todos.toggle.\(item.id)")
 
             VStack(alignment: .leading, spacing: 4) {
@@ -1992,7 +2039,7 @@ private struct TodayMobileTodoRowView: View, Equatable {
                 if hasMetadataRow {
                     HStack(alignment: .center, spacing: 8) {
                         if showsCategoryTag {
-                            Text(item.category == .work ? "工作" : "生活")
+                            Text(item.category == .work ? String(localized: "工作") : String(localized: "生活"))
                                 .font(.system(size: 11.5, weight: .regular))
                                 .foregroundStyle(MoMoPalette.muted.opacity(0.7))
                         }

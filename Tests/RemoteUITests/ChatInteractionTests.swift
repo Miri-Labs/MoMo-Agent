@@ -367,4 +367,94 @@ import UIKit
     private func capture(_ app: XCUIApplication, _ name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
     }
+
+    func testTodayTabBottomAndLeftEdgeTapSwitchesToChat() async throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "5F12C378-A804-4E20-A46D-213FE37495AB"
+        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "chat"
+        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+
+        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) {
+            app.buttons["welcome.skip"].tap()
+            if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
+        }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 8) { app.buttons["onboarding.finish"].tap() }
+
+        let tabBar = app.tabBars.firstMatch
+        XCTAssertTrue(tabBar.waitForExistence(timeout: 15), app.debugDescription)
+        let todayTab = tabBar.buttons["今日"].firstMatch
+        let chatTab = tabBar.buttons["聊天"].firstMatch
+        let input = app.textViews["remote.input"]
+
+        todayTab.tap()
+        XCTAssertTrue(app.staticTexts["今日脉络"].waitForExistence(timeout: 10), app.debugDescription)
+
+        // Tap bottom margin beneath "聊天" label (below floating capsule, inside tabBar frame).
+        tabBar.coordinate(withNormalizedOffset: CGVector(dx: 0.14, dy: 0.85)).tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 6), "Bottom-edge tap beneath 聊天 tab must switch from Today to Chat")
+
+        // Switch back to Today and tap left edge beside the pill.
+        todayTab.tap()
+        XCTAssertTrue(app.staticTexts["今日脉络"].waitForExistence(timeout: 8))
+        tabBar.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.40)).tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 6), "Left-edge tap beside 聊天 pill must switch from Today to Chat")
+        XCTAssertTrue(chatTab.exists)
+    }
+
+    func testChinesePinyinMiddleInsertionAcrossLowerThirdOfComposerPill() async throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "5F12C378-A804-4E20-A46D-213FE37495AB"
+        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "chat"
+        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+
+        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) {
+            app.buttons["welcome.skip"].tap()
+            if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
+        }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 8) { app.buttons["onboarding.finish"].tap() }
+
+        let tabBar = app.tabBars.firstMatch
+        XCTAssertTrue(tabBar.waitForExistence(timeout: 15))
+        tabBar.buttons["今日"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["今日脉络"].waitForExistence(timeout: 8))
+        tabBar.buttons["聊天"].firstMatch.tap()
+
+        let input = app.textViews["remote.input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        let kb = app.keyboards.firstMatch
+        XCTAssertTrue(kb.waitForExistence(timeout: 8))
+        let spaceKey = kb.keys["空格"].exists ? kb.keys["空格"] : kb.keys["space"]
+        let delKey = kb.keys["delete"]
+
+        func clearInput() {
+            let cur = input.value as? String ?? ""
+            if !cur.isEmpty && cur != "发消息给 MoMo" {
+                input.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+                for _ in 0..<(cur.count + 4) { if delKey.exists { delKey.tap() } }
+            }
+        }
+        func typePinyin(_ keys: [String], pick: String) {
+            for k in keys { kb.keys[k].tap() }
+            let candidate = app.staticTexts[pick].firstMatch
+            if candidate.waitForExistence(timeout: 2) && candidate.isHittable { candidate.tap() }
+            else if spaceKey.exists { spaceKey.tap() }
+        }
+
+        clearInput()
+        let w = max(1.0, input.frame.width)
+        for dy in [CGFloat(0.50), CGFloat(0.72), CGFloat(0.86)] {
+            typePinyin(["n", "i", "h", "a", "o"], pick: "你好")
+            input.coordinate(withNormalizedOffset: CGVector(dx: 19.0 / w, dy: dy)).tap()
+            typePinyin(["h", "e", "n"], pick: "很")
+            XCTAssertEqual(input.value as? String, "你很好", "Expected middle insertion at dy=\(dy), got \(String(describing: input.value))")
+            clearInput()
+        }
+    }
 }

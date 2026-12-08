@@ -574,4 +574,41 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(manager.state, .authenticationRequired, "Must not strand in .retrying when automatic retry is gated off")
         canContactServer = true
     }
+
+    func testForegroundRetryBackoffStaysBoundedAndUserActionWakesFromBackoff() async throws {
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        var shouldFail = true
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { trigger in
+                starts.append(trigger)
+                if shouldFail { throw URLError(.timedOut) }
+            },
+            onFailure: { _ in },
+            onRestored: {}
+        )
+        manager.livenessInterval = nil
+        manager.maxRetryBackoff = PhoneMacConnectionManager.defaultMaxRetryBackoff
+        defer { manager.background() }
+
+        // Bounded foreground retry backoff: 1.5 -> 3 -> 6 -> 12 -> 20s (never drifting to 120s).
+        XCTAssertEqual(manager.retryBackoffCeiling(forFailures: 0), 1.5, accuracy: 0.001)
+        XCTAssertEqual(manager.retryBackoffCeiling(forFailures: 3), 12.0, accuracy: 0.001)
+        XCTAssertEqual(manager.retryBackoffCeiling(forFailures: 4), 20.0, accuracy: 0.001)
+        XCTAssertEqual(manager.retryBackoffCeiling(forFailures: 7), 20.0, accuracy: 0.001)
+
+        // When backed off in `.retrying`, an explicit user action (`wakeIfBackedOff`) breaks out immediately.
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.foreground))).value
+        XCTAssertEqual(manager.state, .retrying)
+
+        shouldFail = false
+        let woken = try XCTUnwrap(manager.wakeIfBackedOff())
+        await woken.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(starts, [.foreground, .manual])
+
+        // Already `.ready`: wakeIfBackedOff is a no-op.
+        XCTAssertNil(manager.wakeIfBackedOff())
+    }
 }

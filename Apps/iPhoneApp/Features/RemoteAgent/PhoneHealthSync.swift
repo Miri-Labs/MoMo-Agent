@@ -4,7 +4,7 @@ import MoMoAgentClient
 
 @MainActor @Observable
 final class PhoneHealthSync {
-    private struct State: Codable {
+    private struct State: Codable, Sendable {
         let workspaceID: UUID
         var enabled = false
         var revision: Int64 = 0
@@ -12,10 +12,17 @@ final class PhoneHealthSync {
         var lastSynced: Date?
         var hasReadableData = false
     }
+    private actor HealthDiskWriter {
+        func write(_ state: State, to url: URL) throws {
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let reader: any PhoneHealthReading
+    @ObservationIgnored private let diskWriter = HealthDiskWriter()
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
     @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
@@ -35,7 +42,6 @@ final class PhoneHealthSync {
         if FileManager.default.fileExists(atPath: file.path) {
             state = try JSONDecoder().decode(State.self, from: Data(contentsOf: file))
             guard state.workspaceID == connection.workspaceID else { throw AgentClientError.invalidInput }
-            try? commit(state)
         } else { state = State(workspaceID: connection.workspaceID) }
     }
 
@@ -55,7 +61,7 @@ final class PhoneHealthSync {
         isSyncing = true
         do {
             try await reader.authorize()
-            var next = state; next.enabled = true; try commit(next)
+            var next = state; next.enabled = true; try await commit(next)
             failure = nil
         } catch { failure = String(localized: "健康授权未完成，请重试。") }
         isSyncing = false
@@ -68,7 +74,7 @@ final class PhoneHealthSync {
         do {
             try await reader.authorize()
             if !state.enabled {
-                var next = state; next.enabled = true; try commit(next)
+                var next = state; next.enabled = true; try await commit(next)
             }
             failure = nil
         } catch { failure = String(localized: "健康授权未完成，请重试。") }
@@ -90,14 +96,14 @@ final class PhoneHealthSync {
         do {
             var next = state; next.enabled = false; next.revision += 1; next.hasReadableData = false
             next.pending = snapshot(revision: next.revision, state: "disabled", observations: [])
-            try commit(next)
+            try await commit(next)
             do {
                 try await deliverPending()
             } catch let AgentClientError.http(code, _, _, _) where code == 409 {
                 var bumped = state
                 bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
                 bumped.pending = snapshot(revision: bumped.revision, state: "disabled", observations: [])
-                try commit(bumped)
+                try await commit(bumped)
                 try await deliverPending()
             }
             failure = nil
@@ -117,7 +123,7 @@ final class PhoneHealthSync {
                     var bumped = state
                     bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
                     bumped.pending = snapshot(revision: bumped.revision, state: "disabled", observations: [])
-                    try commit(bumped)
+                    try await commit(bumped)
                     try await deliverPending()
                 }
             } else if state.pending != nil {
@@ -130,7 +136,7 @@ final class PhoneHealthSync {
                     if code == 409 {
                         recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
                     }
-                    try commit(recovered)
+                    try await commit(recovered)
                 }
             }
             if state.enabled {
@@ -155,7 +161,7 @@ final class PhoneHealthSync {
                     workouts: result.workouts,
                     activitySummaries: result.activitySummaries
                 )
-                try commit(next)
+                try await commit(next)
                 do {
                     try await deliverPending()
                 } catch let AgentClientError.http(code, _, _, _) where code == 409 {
@@ -173,7 +179,7 @@ final class PhoneHealthSync {
                         workouts: result.workouts,
                         activitySummaries: result.activitySummaries
                     )
-                    try commit(bumped)
+                    try await commit(bumped)
                     try await deliverPending()
                 }
                 failure = status == "temporarily_unavailable" ? String(localized: "暂时无法读取健康数据，请解锁手机后重试。") : nil
@@ -205,10 +211,10 @@ final class PhoneHealthSync {
             || !pending.sleepSessions.isEmpty
             || !pending.workouts.isEmpty
             || !pending.activitySummaries.isEmpty
-        try commit(next)
+        try await commit(next)
     }
-    private func commit(_ next: State) throws {
-        try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    private func commit(_ next: State) async throws {
+        try await diskWriter.write(next, to: file)
         state = next
     }
 }

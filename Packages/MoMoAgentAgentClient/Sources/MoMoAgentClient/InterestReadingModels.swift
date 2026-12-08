@@ -196,7 +196,7 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
     /// Whisper-quiet rollover age tag ("昨日" / "N天前"), nil for same-day or renewed items.
     public var carriedLabel: String? {
         guard carriedDays > 0 else { return nil }
-        return carriedDays == 1 ? "昨日" : "\(carriedDays)天前"
+        return carriedDays == 1 ? String(localized: "昨日") : String(localized: "\(carriedDays)天前")
     }
 
     private enum CodingKeys: String, CodingKey {

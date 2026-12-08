@@ -125,7 +125,7 @@ final class PhoneReceiveCoordinator {
             coalescedChangedTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.onChanged()
-                try? await self.archive.writeSyncDiagnostic(minimumInterval: 120)
+                try? await self.archive.writeSyncDiagnostic(minimumInterval: 180, skipIfUnchanged: true)
                 self.coalescedChangedTask = nil
                 if self.pendingCoalescedChanged {
                     self.pendingCoalescedChanged = false
@@ -145,7 +145,7 @@ final class PhoneReceiveCoordinator {
             self.pendingCoalescedChanged = false
             self.lastChangedNotificationUptime = Double(DispatchTime.now().uptimeNanoseconds) * 1e-9
             await self.onChanged()
-            try? await self.archive.writeSyncDiagnostic(minimumInterval: 120)
+            try? await self.archive.writeSyncDiagnostic(minimumInterval: 180, skipIfUnchanged: true)
         }
     }
 
@@ -763,8 +763,8 @@ final class PhoneReceiveCoordinator {
         do {
             let receipts = try await archive.pendingReceiptCount(sourceDeviceID: selectedWatchWatermark?.sourceDeviceID)
             let deletions = try await archive.pendingDeletions().count
-            let responses = try await archive.pendingReconcileResponses(limit: 1,
-                sourceDeviceID: selectedWatchWatermark?.sourceDeviceID).count
+            let responses = try await archive.pendingReconcileResponseCount(
+                sourceDeviceID: selectedWatchWatermark?.sourceDeviceID)
             pending = receipts + deletions + responses + (pendingInboxRecovery ? 1 : 0)
         } catch { onFailure(String(localized: "同步待办尚未读取：\(error.localizedDescription)")) }
         // A failed read leaves the work state unknown, not empty. Keep one bounded recovery task.
@@ -802,7 +802,7 @@ final class PhoneReceiveCoordinator {
     }
 
     func publishStatus(refreshObservation: Bool = false) async {
-        do { try await archive.writeSyncDiagnostic() }
+        do { try await archive.writeSyncDiagnostic(minimumInterval: 180, skipIfUnchanged: !refreshObservation) }
         catch { logger.notice("Receive diagnostic deferred: \(String(describing: error), privacy: .public)") }
         guard active, let transport, transport.peerState == .available else { return }
         do {

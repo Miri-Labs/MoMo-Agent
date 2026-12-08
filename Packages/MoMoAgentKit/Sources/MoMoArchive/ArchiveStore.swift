@@ -79,11 +79,16 @@ public actor ArchiveStore {
     var speakerObservationEvidenceCache: [UUID: [UUID: (byteCount: Int, checksum: UInt64, evidence: SpeakerEvidence?)]] = [:]
     var speakerObservationSessionOrder: [UUID] = []
     var lastSyncDiagnosticAt: Date?
+    var lastSyncDiagnosticState: (dataVersion: Int64, revision: UInt64)?
+    var cachedMacAudioUploadCounts: (dataVersion: Int64, revision: UInt64, value: MacAudioUploadCounts)?
+    var cachedMacAuthoritativeSessionIDs: (dataVersion: Int64, revision: UInt64, value: Set<UUID>)?
+    var cachedUnsettledMacAudioEmpty: (dataVersion: Int64, revision: UInt64, nextRecheckAt: Double?)?
     var cachedEarliestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var cachedLatestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var insightCatalogCache: InsightCatalogCache?
     var hasPendingFileDeletions = false
     var compactedBytesPendingVacuum: Int64 = 0
+    var reconcileInsertsSincePrune = 0
     var verifiedRecordingFilesCache: [UUID: VerifiedRecordingFilesEntry] = [:]
     var verifiedDirectoryIdentityCache: [UUID: VerifiedDirectoryIdentityEntry] = [:]
     var verifiedManifestProjectionStamps: [UUID: VerifiedManifestProjectionStamp] = [:]
@@ -98,6 +103,8 @@ public actor ArchiveStore {
     var transcriptReadDecodeCount = 0
     var audioContentValidationCount = 0
     var playbackPreviewStampReadCount = 0
+    var macAudioUploadCountsQueryCount = 0
+    var syncDiagnosticWriteCount = 0
     #endif
     #if DEBUG && os(macOS)
     var receiveBoundaryObserver: (@Sendable (ArchiveReceiveBoundary) -> Void)?
@@ -470,9 +477,68 @@ public actor ArchiveStore {
     }
 
     public func pendingReceiptCount(sourceDeviceID: UUID? = nil) throws -> Int {
-        let source = sourceDeviceID.map { SQLValue.text($0.uuidString) } ?? .null
-        guard let row = try database.rows("SELECT COUNT(*) FROM receipt_outbox r JOIN chunks c ON c.id=r.chunk_id JOIN sessions s ON s.id=c.session_id WHERE r.sent=0 AND s.deleted=0 AND c.retention='present' AND (? IS NULL OR s.source_device=?)", [source, source]).first else { throw ArchiveError.database(11) }
+        let sql: String
+        let values: [SQLValue]
+        if let sourceDeviceID {
+            sql = """
+                SELECT COUNT(*) FROM sessions s
+                JOIN chunks c ON c.session_id=s.id AND c.retention='present'
+                JOIN receipt_outbox r ON r.chunk_id=c.id AND r.sent=0
+                WHERE s.source_device=? AND s.deleted=0
+                """
+            values = [.text(sourceDeviceID.uuidString)]
+        } else {
+            sql = """
+                SELECT COUNT(*) FROM receipt_outbox r
+                JOIN chunks c ON c.id=r.chunk_id
+                JOIN sessions s ON s.id=c.session_id
+                WHERE r.sent=0 AND s.deleted=0 AND c.retention='present'
+                """
+            values = []
+        }
+        guard let row = try database.rows(sql, values).first else { throw ArchiveError.database(11) }
         return Int(try row.requireInt(0))
+    }
+
+    /// Reclaims freelist pages left behind after pruning large tables (such as legacy `reconcile_requests`).
+    /// Prefers bounded `PRAGMA incremental_vacuum` chunks with cooperative yields; upgrades legacy
+    /// `auto_vacuum=0` databases via a single guarded `VACUUM` when substantial reclaimable space exists.
+    @discardableResult
+    public func reclaimFreelistStorage(incrementalPagesPerStep: Int = 2_048, allowFullVacuum: Bool = true) async throws -> Int64 {
+        let pageSize = try database.rows("PRAGMA page_size").first?.integer(0) ?? 4_096
+        let pages = try database.rows("PRAGMA page_count").first?.integer(0) ?? 0
+        let initialFree = try database.rows("PRAGMA freelist_count").first?.integer(0) ?? 0
+        guard initialFree > 0 else { return 0 }
+        let autoVacuum = try database.rows("PRAGMA auto_vacuum").first?.integer(0) ?? 0
+        if autoVacuum == 2 {
+            let step = max(128, min(incrementalPagesPerStep, 4_096))
+            var remaining = initialFree
+            var steps = 0
+            while remaining > 256, steps < 512 {
+                try Task.checkCancellation()
+                try database.execute("PRAGMA incremental_vacuum(\(step))")
+                steps += 1
+                let nextFree = try database.rows("PRAGMA freelist_count").first?.integer(0) ?? 0
+                if nextFree >= remaining { break }
+                remaining = nextFree
+                await Task.yield()
+            }
+            try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            let afterFree = try database.rows("PRAGMA freelist_count").first?.integer(0) ?? 0
+            return max(0, (initialFree - afterFree) * pageSize)
+        }
+        guard allowFullVacuum else { return 0 }
+        let reclaimableBytes = initialFree * pageSize
+        guard reclaimableBytes >= 32 * 1024 * 1024, initialFree > pages / 4 else { return 0 }
+        let capacity = try rootURL.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity ?? 0
+        guard Int64(capacity) > pages * pageSize * 2 + 256 * 1024 * 1024 else { return 0 }
+        try Task.checkCancellation()
+        try database.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        try database.execute("VACUUM")
+        database.invalidateRowLocationsAfterVacuum()
+        try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        let afterFree = try database.rows("PRAGMA freelist_count").first?.integer(0) ?? 0
+        return max(0, (initialFree - afterFree) * pageSize)
     }
 
     /// Hash only one bounded page and release the archive between files for foreground reads.

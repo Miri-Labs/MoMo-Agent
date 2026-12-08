@@ -10,6 +10,7 @@ final class PhoneContextSync {
     let recordingSummaries: PhoneRecordingSummaries?
     private(set) var summaryStorageFailure: String?
     private(set) var memories: [ContextMemory] = []
+    private(set) var cachedFallbackBriefing: DreamBriefingDocument?
     @ObservationIgnored private var notebookRevision: Int64?
     private(set) var lastSynced: Date?
     private(set) var failure: String?
@@ -40,7 +41,12 @@ final class PhoneContextSync {
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private let metaFile: URL
     @ObservationIgnored private let memoryFile: URL
+    @ObservationIgnored private let diskWriter = ContextDiskWriter()
+    @ObservationIgnored private let memoryWriter = MemoryCacheWriter()
+    @ObservationIgnored private var hasPersistedStateFile = false
+    @ObservationIgnored private var statePersistGeneration: UInt64 = 0
     @ObservationIgnored private var state: State
     @ObservationIgnored private var inFlight: Task<Void, Error>?
     @ObservationIgnored private var syncRequested = false
@@ -58,19 +64,19 @@ final class PhoneContextSync {
     @ObservationIgnored private var lastLiveMemorySyncAt = Date.distantPast
     @ObservationIgnored private var lastReviewStatusAt = Date.distantPast
 
-    private struct Source: Codable {
+    private struct Source: Codable, Sendable {
         var envelope: SourceEnvelope
         var receipt: SourceReceipt?
         var coverage: CoverageStamp?
         var deliveryFailure: String?
     }
-    private struct CoverageStamp: Codable, Equatable {
+    private struct CoverageStamp: Codable, Equatable, Sendable {
         let chunks: Int
         let transcriptionState: String
         let audioState: String
         let fingerprint: String?
     }
-    private struct State: Codable {
+    private struct State: Codable, Sendable {
         let libraryID: UUID
         let connection: AgentConnection
         var sources: [String: Source] = [:]
@@ -85,7 +91,20 @@ final class PhoneContextSync {
         var memoryBackend: String?
         var examinedChangeRevision: Int64?
     }
-    private struct MemoryCache: Codable {
+    /// Small sidecar file for fast sync-revision and illustration-refresh metadata so updating a
+    /// revision or flag never re-encodes the multi-MB historical transcript `context.json` on MainActor.
+    private struct Meta: Codable, Sendable {
+        let libraryID: UUID
+        let instanceID: UUID
+        let workspaceID: UUID
+        var lastSourcesSent: Date?
+        var sourceChangeRevision: Int64?
+        var deliveredChangeRevision: Int64?
+        var examinedChangeRevision: Int64?
+        var illustrationRefreshPending: Bool?
+        var illustrationDownloadIncomplete: Bool?
+    }
+    private struct MemoryCache: Codable, Sendable {
         let libraryID: UUID
         let instanceID: UUID
         let workspaceID: UUID?
@@ -93,31 +112,60 @@ final class PhoneContextSync {
         let revision: Int64?
         let lastSynced: Date?
     }
+    private actor ContextDiskWriter {
+        func write(_ state: State, to url: URL) throws {
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+    private actor MemoryCacheWriter {
+        func write(_ cache: MemoryCache, to url: URL) throws {
+            let data = try JSONEncoder().encode(cache)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
     init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil) throws {
         guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
         client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
         self.archive = archive; self.deviceID = deviceID; file = directory.appendingPathComponent("context.json")
+        metaFile = directory.appendingPathComponent("context-meta.json")
         memoryFile = directory.appendingPathComponent("memories-cache.json")
         if FileManager.default.fileExists(atPath: file.path) {
             state = try JSONDecoder().decode(State.self, from: Data(contentsOf: file))
             guard state.libraryID == archive.libraryInstanceID, state.connection.hasSameIdentity(as: connection) else { throw SyncError.identity }
+            hasPersistedStateFile = true
         } else { state = State(libraryID: archive.libraryInstanceID, connection: connection) }
+        if FileManager.default.fileExists(atPath: metaFile.path) {
+            let meta = try JSONDecoder().decode(Meta.self, from: Data(contentsOf: metaFile))
+            guard meta.libraryID == state.libraryID,
+                  meta.instanceID == connection.instanceID,
+                  meta.workspaceID == connection.workspaceID else { throw SyncError.identity }
+            state.lastSourcesSent = meta.lastSourcesSent
+            state.sourceChangeRevision = meta.sourceChangeRevision
+            state.deliveredChangeRevision = meta.deliveredChangeRevision
+            state.examinedChangeRevision = meta.examinedChangeRevision
+            state.illustrationRefreshPending = meta.illustrationRefreshPending
+            state.illustrationDownloadIncomplete = meta.illustrationDownloadIncomplete
+        }
         // Migrate the marker used by older phone builds for the same Mac notebook.
         if state.memoryBackend == "Hermes" { state.memoryBackend = "SuperAgent" }
-        memories = state.memoryBackend == "SuperAgent" ? state.memories : []; lastSynced = state.memoryBackend == "SuperAgent" ? state.lastSynced : nil
+        var resolvedMemories = state.memoryBackend == "SuperAgent" ? state.memories : []
+        lastSynced = state.memoryBackend == "SuperAgent" ? state.lastSynced : nil
         if FileManager.default.fileExists(atPath: memoryFile.path) {
             do {
                 let cached = try JSONDecoder().decode(MemoryCache.self, from: Data(contentsOf: memoryFile))
                 guard cached.libraryID == state.libraryID, cached.instanceID == connection.instanceID else { throw SyncError.identity }
                 if let workspace = cached.workspaceID {
                     guard workspace == connection.workspaceID else { throw SyncError.identity }
-                    memories = cached.memories; lastSynced = cached.lastSynced; notebookRevision = cached.revision
+                    resolvedMemories = cached.memories; lastSynced = cached.lastSynced; notebookRevision = cached.revision
                 } else {
                     // Unverified caches from the split-cache build must be refreshed before display.
                     failure = String(localized: "笔记需要重新同步。")
                 }
             } catch SyncError.identity { throw SyncError.identity }
-            catch { failure = String(localized: "笔记缓存暂时无法读取，原数据已保留。") }
+            catch {
+                failure = String(localized: "笔记缓存暂时无法读取，原数据已保留。")
+            }
         }
         sourceDeliveryFailure = state.sources.values.compactMap(\.deliveryFailure).first
         do { recordingSummaries = try PhoneRecordingSummaries(directory: directory, archive: archive, connection: connection, client: client) }
@@ -125,6 +173,7 @@ final class PhoneContextSync {
             recordingSummaries = nil
             summaryStorageFailure = String(localized: "录音总结缓存暂时无法读取，原数据已保留。")
         }
+        setMemories(resolvedMemories)
     }
     var sources: [SourceReference] {
         state.sources.values.filter { !$0.envelope.deleted }.flatMap { source in
@@ -172,19 +221,19 @@ final class PhoneContextSync {
         updated.sourceChangeRevision = (updated.sourceChangeRevision ?? 0) + 1
         updated.illustrationRefreshPending = true
         updated.illustrationDownloadIncomplete = true
-        try commit(updated)
+        try commitMeta(updated)
     }
     func requestIllustrationRefresh() throws {
         var updated = state; updated.illustrationRefreshPending = true
         updated.illustrationDownloadIncomplete = true
-        try commit(updated)
+        try commitMeta(updated)
     }
     func didRefreshIllustrations(enabled: Bool, sourceRevision: Int64) throws {
         var updated = state
         // Keep observing future Mac results while generation is enabled, including work not admitted yet.
         updated.illustrationRefreshPending = enabled || sourceRevision != sourceChangeRevision
         updated.illustrationDownloadIncomplete = sourceRevision != sourceChangeRevision
-        try commit(updated)
+        try commitMeta(updated)
     }
     func cancelSynchronization() {
         sourceGeneration = UUID(); inFlight?.cancel(); inFlight = nil; isUploadingSources = false
@@ -309,10 +358,22 @@ final class PhoneContextSync {
     }
 
     func allowSourceDeliveryRetry() throws {
+        let hadSourceFailures = state.sources.values.contains { $0.deliveryFailure != nil }
         var updated = state
-        for id in updated.sources.keys { updated.sources[id]?.deliveryFailure = nil }
         updated.examinedChangeRevision = nil
-        try commit(updated)
+        if hadSourceFailures {
+            for id in updated.sources.keys { updated.sources[id]?.deliveryFailure = nil }
+            try commitMeta(updated)
+            stateNeedsPersistence = true
+            let snapshot = state
+            let writer = diskWriter
+            let stateFile = file
+            Task.detached(priority: .utility) {
+                try? await writer.write(snapshot, to: stateFile)
+            }
+        } else {
+            try commitMeta(updated)
+        }
     }
 
     private func synchronizeSources() async throws {
@@ -465,7 +526,7 @@ final class PhoneContextSync {
                 saved.deliveryFailure = nil
                 saved.envelope.pendingTranscriptionRanges = pending
                 saved.coverage = coverage
-                var updated = state; updated.sources[id] = saved; try commit(updated, persist: checkpoint)
+                var updated = state; updated.sources[id] = saved; try await commitAsync(updated, persist: checkpoint)
             }
             return saved
         }
@@ -473,7 +534,7 @@ final class PhoneContextSync {
             let source = Source(envelope: SourceEnvelope(library: archive.libraryInstanceID, session: recording.sessionID,
                 device: deviceID, generation: recording.generation, version: 0, recordedAt: recording.recordedAt,
                 spans: [], pendingTranscriptionRanges: pending), coverage: coverage)
-            var updated = state; updated.sources[id] = source; try commit(updated, persist: checkpoint)
+            var updated = state; updated.sources[id] = source; try await commitAsync(updated, persist: checkpoint)
             return source
         }
         let snapshot = try await archive.transcriptSnapshot(sessionID: recording.sessionID)
@@ -496,7 +557,7 @@ final class PhoneContextSync {
         if let newer = state.sources[id], newer.envelope.generation > document.generation ||
             (newer.envelope.generation == document.generation && newer.envelope.version > document.version) { return newer }
         if let saved = state.sources[id], saved.envelope == source.envelope { return saved }
-        var updated = state; updated.sources[id] = source; try commit(updated, persist: checkpoint)
+        var updated = state; updated.sources[id] = source; try await commitAsync(updated, persist: checkpoint)
         return source
     }
     private func deliver(_ source: Source, checkpoint: Bool = true) async throws {
@@ -507,7 +568,7 @@ final class PhoneContextSync {
         if updated.sources[source.envelope.sessionId]?.envelope == source.envelope {
             updated.sources[source.envelope.sessionId]?.receipt = receipt
             updated.sources[source.envelope.sessionId]?.deliveryFailure = nil
-            try commit(updated, persist: checkpoint)
+            try await commitAsync(updated, persist: checkpoint)
         }
     }
     private func sourceFailureMessage(_ error: Error) -> String {
@@ -590,7 +651,7 @@ final class PhoneContextSync {
                 catch is CancellationError { throw CancellationError() }
                 catch { if firstError == nil { firstError = error } }
             }
-            try checkpointSources()
+            try await checkpointSources()
             cursor = page.nextCursor
         } while cursor != nil
         for id in Array(state.sources.keys).sorted() {
@@ -599,12 +660,12 @@ final class PhoneContextSync {
             catch ArchiveError.sessionDeleted {
                 guard state.sources[id]?.envelope == source.envelope else { continue }
                 var updated = state; updated.sources[id] = Source(envelope: source.envelope.tombstone())
-                try commit(updated, persist: false)
+                try await commitAsync(updated, persist: false)
             }
             catch is CancellationError { throw CancellationError() }
             catch { if firstError == nil { firstError = error } }
         }
-        try checkpointSources()
+        try await checkpointSources()
         let pendingIDs = state.sources.keys.sorted {
             let lhs = state.sources[$0]?.envelope.recordedAt ?? 0
             let rhs = state.sources[$1]?.envelope.recordedAt ?? 0
@@ -617,12 +678,12 @@ final class PhoneContextSync {
             do {
                 try await deliver(source, checkpoint: false)
                 delivered += 1
-                if delivered % 10 == 0 { try checkpointSources() }
+                if delivered % 10 == 0 { try await checkpointSources() }
             }
             catch let AgentClientError.http(409, "revision_conflict", message, _) {
                 if try await recoverRevisionConflict(id: id, staleSource: source, message: message) {
                     delivered += 1
-                    if delivered % 10 == 0 { try checkpointSources() }
+                    if delivered % 10 == 0 { try await checkpointSources() }
                     continue
                 }
                 hadDeferredProjection = true
@@ -630,21 +691,21 @@ final class PhoneContextSync {
             catch is CancellationError { throw CancellationError() }
             catch {
                 if AgentTransportFailure.isCancelled(error) { throw error }
-                if case AgentClientError.http(401, _, _, _) = error { try checkpointSources(); throw error }
+                if case AgentClientError.http(401, _, _, _) = error { try await checkpointSources(); throw error }
                 if AgentTransportFailure.isTransient(error) || AgentTransportFailure.isConfigurationFailure(error) {
-                    try checkpointSources(); throw error
+                    try await checkpointSources(); throw error
                 }
                 if Self.isOversizedSource(error), state.sources[id]?.envelope == source.envelope {
                     var updated = state; updated.sources[id]?.deliveryFailure = error.localizedDescription
-                    try commit(updated, persist: false)
+                    try await commitAsync(updated, persist: false)
                     delivered += 1
-                    if delivered % 10 == 0 { try checkpointSources() }
+                    if delivered % 10 == 0 { try await checkpointSources() }
                     continue
                 }
                 if firstError == nil { firstError = error }
             }
         }
-        try checkpointSources()
+        try await checkpointSources()
         if let firstError { throw firstError }
         if !hadDeferredProjection {
             var updated = state
@@ -653,7 +714,10 @@ final class PhoneContextSync {
                 updated.lastSourcesSent = Date()
                 updated.deliveredChangeRevision = changeRevision
             }
-            try commit(updated)
+            if !hasPersistedStateFile {
+                try await commitAsync(updated)
+            }
+            try commitMeta(updated)
         }
     }
     private static func isOversizedSource(_ error: Error) -> Bool {
@@ -667,7 +731,7 @@ final class PhoneContextSync {
         if staleSource.envelope.deleted, message?.localizedStandardContains("deleted") == true {
             var updated = state
             updated.sources.removeValue(forKey: id)
-            try commit(updated, persist: false)
+            try await commitAsync(updated, persist: false)
             return true
         }
         do {
@@ -682,7 +746,7 @@ final class PhoneContextSync {
             if message?.localizedStandardContains("stale or deleted") == true {
                 var updated = state
                 updated.sources.removeValue(forKey: id)
-                try commit(updated, persist: false)
+                try await commitAsync(updated, persist: false)
                 return true
             }
             return false
@@ -690,12 +754,12 @@ final class PhoneContextSync {
             if message?.localizedStandardContains("deleted") == true {
                 var updated = state
                 updated.sources.removeValue(forKey: id)
-                try commit(updated, persist: false)
+                try await commitAsync(updated, persist: false)
                 return true
             }
             let tombstone = Source(envelope: staleSource.envelope.tombstone())
             var updated = state; updated.sources[id] = tombstone
-            try commit(updated, persist: false)
+            try await commitAsync(updated, persist: false)
             try await deliver(tombstone, checkpoint: false)
             return true
         } catch ArchiveError.missingTranscript, ArchiveError.projectionConflict {
@@ -703,8 +767,8 @@ final class PhoneContextSync {
         }
     }
 
-    private func checkpointSources() throws {
-        if stateNeedsPersistence { try commit(state) }
+    private func checkpointSources() async throws {
+        if stateNeedsPersistence { try await commitAsync(state) }
     }
 
     private func downloadMemories(owner: UUID) async throws {
@@ -721,20 +785,68 @@ final class PhoneContextSync {
         let cached = MemoryCache(libraryID: state.libraryID, instanceID: state.connection.instanceID,
                                  workspaceID: state.connection.workspaceID,
                                  memories: items, revision: revision, lastSynced: syncedAt)
-        try JSONEncoder().encode(cached).write(to: memoryFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        if memories != items { memories = items }
+        try await memoryWriter.write(cached, to: memoryFile)
+        try Task.checkCancellation()
+        guard memoryGeneration == owner else { throw CancellationError() }
+        setMemories(items)
         notebookRevision = revision
         lastSynced = cached.lastSynced
         lastLiveMemorySyncAt = syncedAt
     }
-    private func commit(_ updated: State, persist: Bool = true) throws {
-        try Task.checkCancellation()
-        if persist {
-            // Keep the legacy notebook checkpoint for rollback; new reads use memoryFile.
-            try JSONEncoder().encode(updated).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+
+    private func setMemories(_ items: [ContextMemory]) {
+        if memories != items {
+            memories = items
+            let resolved = DreamBriefingDocument.resolve(from: items)
+            if cachedFallbackBriefing != resolved {
+                cachedFallbackBriefing = resolved
+            }
+        } else if cachedFallbackBriefing == nil, !items.isEmpty {
+            let resolved = DreamBriefingDocument.resolve(from: items)
+            if resolved != nil {
+                cachedFallbackBriefing = resolved
+            }
         }
+    }
+
+    private func commitMeta(_ updated: State) throws {
+        try Task.checkCancellation()
+        let meta = Meta(
+            libraryID: updated.libraryID,
+            instanceID: updated.connection.instanceID,
+            workspaceID: updated.connection.workspaceID,
+            lastSourcesSent: updated.lastSourcesSent,
+            sourceChangeRevision: updated.sourceChangeRevision,
+            deliveredChangeRevision: updated.deliveredChangeRevision,
+            examinedChangeRevision: updated.examinedChangeRevision,
+            illustrationRefreshPending: updated.illustrationRefreshPending,
+            illustrationDownloadIncomplete: updated.illustrationDownloadIncomplete
+        )
+        try JSONEncoder().encode(meta).write(to: metaFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         state = updated
-        stateNeedsPersistence = !persist
+    }
+
+    private func commitAsync(_ updated: State, persist: Bool = true) async throws {
+        try Task.checkCancellation()
+        state = updated
+        if !persist {
+            stateNeedsPersistence = true
+            return
+        }
+        statePersistGeneration &+= 1
+        let gen = statePersistGeneration
+        stateNeedsPersistence = false
+        let snapshot = updated
+        do {
+            // Keep the legacy notebook checkpoint for rollback; new reads use memoryFile.
+            try await diskWriter.write(snapshot, to: file)
+            hasPersistedStateFile = true
+        } catch {
+            if statePersistGeneration == gen {
+                stateNeedsPersistence = true
+            }
+            throw error
+        }
     }
     enum SyncError: LocalizedError {
         case unavailable, identity, missingSourceTime, sourceChanged, invalidPagination

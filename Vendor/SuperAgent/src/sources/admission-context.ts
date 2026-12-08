@@ -27,9 +27,17 @@ export async function admissionContext(context: TriggerContext, commands: Comman
   let status: string | undefined
   let more = true
   for (let page = 0; more && page < maxPages; page++) {
-    const result = await context.read(commands, 'thread', next)
+    const requestCursor = next
+    const result = await context.read(commands, 'thread', requestCursor, { includeBody: false })
+    const batch: ContextMessage[] = []
     for (const message of result.messages) if (!seen.has(message.id)) {
-      seen.add(message.id); messages.push(message)
+      seen.add(message.id); batch.push(message)
+    }
+    if (requestCursor?.startsWith('before:')) {
+      // Backward cursor pages return older messages preceding already-loaded newer ones: prepend to preserve chronology.
+      messages.unshift(...batch)
+    } else {
+      messages.push(...batch)
     }
     status ??= result.status
     next = result.next

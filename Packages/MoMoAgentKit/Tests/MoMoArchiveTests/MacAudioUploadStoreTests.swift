@@ -291,4 +291,73 @@ struct MacAudioUploadStoreTests {
         #expect(afterReset.map(\.chunkID) == [chunkID])
         #expect(afterReset.first?.wasFailed == false)
     }
+
+    @Test func uploadCountsCacheHitsOnSteadyStateAndInvalidatesOnMutation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let t0 = Date(timeIntervalSince1970: 1_797_000_000)
+
+        let chunkID = UUID()
+        let env = try fixture.envelope(chunkID: chunkID, startFrame: 0, frameCount: 16_000, sequence: 0, sealedAt: t0)
+        _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+
+        let first = try await store.macAudioUploadCounts()
+        let second = try await store.macAudioUploadCounts()
+        #expect(first == second)
+        #expect(first.pending == 1 && first.uploaded == 0)
+        #expect(await store.macAudioUploadCountsQueryCount == 1, "Repeated steady-state polls must hit revision cache")
+
+        try await store.markMacAudioChunkFailed(chunkID: chunkID, error: "HTTP 503", permanent: false, now: t0)
+        let afterFail = try await store.macAudioUploadCounts()
+        #expect(afterFail.pending == 0 && afterFail.failed == 1)
+        #expect(await store.macAudioUploadCountsQueryCount == 2)
+
+        try await store.markMacAudioChunkUploaded(chunkID: chunkID, remoteSHA256: env.manifest.audioSHA256, remoteSourceID: "lib/s")
+        let afterUpload = try await store.macAudioUploadCounts()
+        #expect(afterUpload.uploaded == 1 && afterUpload.failed == 0)
+        #expect(await store.macAudioUploadCountsQueryCount == 3)
+        #expect(try await store.macAuthoritativeSessionIDs() == [fixture.sessionID])
+    }
+
+    @Test func binarySearchRemoteTranscriptSpanMappingMatchesExactChunkBoundaries() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let baseAnchor = Date(timeIntervalSince1970: 1_790_000_000)
+
+        var chunkIDs: [UUID] = []
+        for idx in 0..<4 {
+            let cid = UUID()
+            chunkIDs.append(cid)
+            let env = try fixture.envelope(
+                chunkID: cid,
+                startFrame: Int64(idx * 16_000),
+                frameCount: 16_000,
+                sequence: Int64(idx),
+                sealedAt: baseAnchor.addingTimeInterval(Double(idx + 1))
+            )
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+            try await store.markMacAudioChunkUploaded(chunkID: cid, remoteSHA256: env.manifest.audioSHA256, remoteSourceID: "lib/s")
+        }
+
+        let sBefore = UUID(), sExact1 = UUID(), sMid2 = UUID(), sAfter = UUID()
+        try await store.cacheMacRemoteTranscript(
+            sessionID: fixture.sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: sBefore, text: "早于首块", recordedAt: baseAnchor.addingTimeInterval(-0.5), endAt: baseAnchor.addingTimeInterval(0.2)),
+                MacRemoteTranscriptSpanInput(id: sExact1, text: "恰好第二块边界", recordedAt: baseAnchor.addingTimeInterval(1.0), endAt: baseAnchor.addingTimeInterval(1.5)),
+                MacRemoteTranscriptSpanInput(id: sMid2, text: "第三块中间", recordedAt: baseAnchor.addingTimeInterval(2.4), endAt: baseAnchor.addingTimeInterval(2.8)),
+                MacRemoteTranscriptSpanInput(id: sAfter, text: "末尾之后", recordedAt: baseAnchor.addingTimeInterval(9.0), endAt: baseAnchor.addingTimeInterval(9.5)),
+            ],
+            macGeneration: 0,
+            macVersion: 1
+        )
+        let doc = try await store.readTranscript(sessionID: fixture.sessionID)
+        let byID = Dictionary(uniqueKeysWithValues: doc.spans.map { ($0.id, $0.chunkID) })
+        #expect(byID[sBefore] == chunkIDs[0])
+        #expect(byID[sExact1] == chunkIDs[1])
+        #expect(byID[sMid2] == chunkIDs[2])
+        #expect(byID[sAfter] == chunkIDs[3])
+    }
 }
