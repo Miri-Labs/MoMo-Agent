@@ -69,7 +69,6 @@ struct ClientComposer: View {
     #else
     @Environment(\.scenePhase) private var scenePhase
     @State private var nativeController = NativeComposerController()
-    @State private var nativeFocused = false
     @State private var nativeHasText = false
     @State private var nativeInputHeight: CGFloat = 44
     @State private var fallbackExternalRevision: UInt64 = 0
@@ -135,7 +134,13 @@ struct ClientComposer: View {
                 onCompose()
             }
             #endif
-            .onDisappear { focusComposeTask?.cancel(); focusComposeTask = nil }
+            .onDisappear {
+                focusComposeTask?.cancel()
+                focusComposeTask = nil
+                #if !os(macOS)
+                nativeController.cancelPendingFocus()
+                #endif
+            }
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
@@ -315,14 +320,14 @@ struct ClientComposer: View {
                             if nativeHasText != hasText { nativeHasText = hasText }
                         },
                         onFocusChange: { isFocused in
-                            nativeFocused = isFocused
+                            nativeController.isFocused = isFocused
                             focusComposeTask?.cancel()
                             focusComposeTask = nil
                             guard isFocused else { return }
                             // Wait until the iOS keyboard animation completes (~250ms) before WKWebView scrolls.
                             focusComposeTask = Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(280))
-                                guard !Task.isCancelled, nativeFocused else { return }
+                                guard !Task.isCancelled, nativeController.isFocused else { return }
                                 onCompose()
                             }
                         },
@@ -3313,6 +3318,9 @@ struct DreamBriefingDocument: Equatable, Sendable {
     private static let pulseBoldLeadRegex = try? NSRegularExpression(
         pattern: #"^\*\*【?([^】*\n]{1,28})】?\*\*\s*(?:[：:·•—–-]\s*|\s+)(.+)$"#
     )
+    private static let pulseBoldInnerColonRegex = try? NSRegularExpression(
+        pattern: #"^\*\*【?([^】*\n:：]{1,28})(?:[：:]】?|】?[：:])\*\*\s*(.+)$"#
+    )
     private static let pulsePlainColonLeadRegex = try? NSRegularExpression(
         pattern: #"^([^\s：:]{2,14})[：:]\s*(.+)$"#
     )
@@ -3332,6 +3340,10 @@ struct DreamBriefingDocument: Equatable, Sendable {
         return s
     }
 
+    private static func cleanPulseLead(_ raw: String) -> String {
+        cleanPulseProse(raw).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":：·•—–-")))
+    }
+
     private static func parsePulseLine(_ trimmed: String, index: Int) -> TodayPulseItem? {
         guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { return nil }
         let withoutBullet: String
@@ -3347,21 +3359,22 @@ struct DreamBriefingDocument: Equatable, Sendable {
         guard !withoutBullet.isEmpty else { return nil }
 
         let nsRange = NSRange(withoutBullet.startIndex..., in: withoutBullet)
-        if let regex = pulseBoldLeadRegex,
-           let match = regex.firstMatch(in: withoutBullet, range: nsRange),
-           let leadRange = Range(match.range(at: 1), in: withoutBullet),
-           let bodyRange = Range(match.range(at: 2), in: withoutBullet) {
-            let lead = cleanPulseProse(String(withoutBullet[leadRange]))
-            let body = cleanPulseProse(String(withoutBullet[bodyRange]))
-            if !body.isEmpty {
-                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead.isEmpty ? nil : lead, body: body)
+        for regex in [pulseBoldLeadRegex, pulseBoldInnerColonRegex].compactMap({ $0 }) {
+            if let match = regex.firstMatch(in: withoutBullet, range: nsRange),
+               let leadRange = Range(match.range(at: 1), in: withoutBullet),
+               let bodyRange = Range(match.range(at: 2), in: withoutBullet) {
+                let lead = cleanPulseLead(String(withoutBullet[leadRange]))
+                let body = cleanPulseProse(String(withoutBullet[bodyRange]))
+                if !body.isEmpty {
+                    return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead.isEmpty ? nil : lead, body: body)
+                }
             }
         }
         if let regex = pulsePlainColonLeadRegex,
            let match = regex.firstMatch(in: withoutBullet, range: nsRange),
            let leadRange = Range(match.range(at: 1), in: withoutBullet),
            let bodyRange = Range(match.range(at: 2), in: withoutBullet) {
-            let lead = cleanPulseProse(String(withoutBullet[leadRange]))
+            let lead = cleanPulseLead(String(withoutBullet[leadRange]))
             let body = cleanPulseProse(String(withoutBullet[bodyRange]))
             if !lead.isEmpty && !body.isEmpty {
                 return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: body)
