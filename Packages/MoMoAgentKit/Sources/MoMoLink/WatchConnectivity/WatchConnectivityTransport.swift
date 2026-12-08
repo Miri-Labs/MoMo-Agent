@@ -159,7 +159,16 @@ private struct FileQueueDiagnostic: Encodable {
         try saveAttempts(next)
         controlSubmissions = LinkControlSubmissionState()
         interactiveControls = LinkControlSubmissionState(maximumOutstandingCount: 16)
-        for transfer in session.outstandingUserInfoTransfers where transfer.userInfo["control"] is Data { transfer.cancel() }
+        let session = self.session
+        let activeGeneration = fileAttempts.controlGeneration
+        Self.cancelQueue.async {
+            for transfer in session.outstandingUserInfoTransfers where transfer.userInfo["control"] is Data {
+                let generation = (transfer.userInfo["control_generation"] as? String).flatMap(UUID.init(uuidString:))
+                if generation != activeGeneration {
+                    transfer.cancel()
+                }
+            }
+        }
     }
     public func allowControlReplay(_ message: ControlMessage) throws {
         try controlSubmissions.allowReplay(message)
@@ -675,7 +684,8 @@ private struct FileQueueDiagnostic: Encodable {
         lastDiagnosticsAt = now
         let snapshot = FileQueueDiagnostic(observedAt: Date(), activated: session.activationState == .activated,
             reachable: session.isReachable, peerAvailable: peerState == .available,
-            hasPendingContent: session.hasContentPending, outstandingControls: session.outstandingUserInfoTransfers.count,
+            hasPendingContent: session.hasContentPending,
+            outstandingControls: controlSubmissions.outstandingCount + interactiveControls.outstandingCount,
             outstandingFiles: transfers.count, audioBlockChunkID: audioBlockChunkID,
             audioBlockRetryAfter: max(0, audioBlockRetryAt - now),
             audioBlockOffset: audioBlockOffset, audioBlockPhase: audioBlockPhase,

@@ -89,8 +89,8 @@ struct PhoneRootView: View {
         TabView(selection: $selectedTab) {
             Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
                 // Mount PhoneRemoteView directly without an empty NavigationStack wrapper so the
-                // chat composer responder chain stays flat and native UIKit keyboardLayoutGuide
-                // coordinates directly with UITabBarController.
+                // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
+                // explicit composerBottomConstraint coordinates directly with UITabBarController.
                 PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
                     library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
                     openLibrary: { selectedTab = .transcripts },
@@ -434,10 +434,8 @@ private final class PhoneTabBarEdgeTouchView: UIView {
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isTouchForwardingEnabled, !isKeyboardVisible, !isHidden, alpha > 0.01, !tabs.isEmpty, let window,
-              !Self.hasActiveTextInputFirstResponder(in: window),
               let tabBar = resolveTabBar(in: window),
-              !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window,
-              !hasPresentedModal(in: window, tabBar: tabBar) else {
+              !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window else {
             return nil
         }
         let barFrame = tabBar.convert(tabBar.bounds, to: self)
@@ -449,6 +447,10 @@ private final class PhoneTabBarEdgeTouchView: UIView {
         }
         let barBand = CGRect(x: 0, y: barFrame.minY, width: bounds.width, height: bounds.maxY - barFrame.minY)
         guard barBand.contains(point) else { return nil }
+        guard !Self.hasActiveTextInputFirstResponder(in: window),
+              !hasPresentedModal(in: window, tabBar: tabBar) else {
+            return nil
+        }
 
         let pointInBar = tabBar.convert(point, from: self)
         if let nativeHit = tabBar.hitTest(pointInBar, with: event),
