@@ -192,6 +192,7 @@ private struct RemoteConversationView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var parentOpenURL
     @State private var composerScroll = ComposerScroll()
+    @State private var composerController = NativeComposerController()
     @State private var composerEditingState = ComposerEditingState()
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
@@ -205,58 +206,94 @@ private struct RemoteConversationView: View {
 
     var body: some View {
         let isEmpty = store.isEmpty
-        VStack(spacing: 0) {
-            if isEmpty {
-                identityHeader(isEmpty: true, active: identityActive)
-            } else {
-                PhoneHeaderViewport { inset in
-                    PhoneTranscriptHost(
-                        store: store,
-                        agent: agent,
-                        composerScroll: composerScroll,
-                        chatIsVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
-                        chatIsSelected: chatIsSelected,
-                        headerInset: inset,
-                        openLibrary: openLibrary,
-                        onPreviewAttachment: { previewAttachment = $0 },
-                        onSentQuickReply: {
-                            composerScroll.requestLatest()
-                            sendFailure = nil
-                            agent.connectionManager.wakeIfBackedOff()
-                        },
-                        onError: { sendFailure = $0 }
-                    )
+        ChatKeyboardDockedContainer(composerController: composerController) {
+            VStack(spacing: 0) {
+                if isEmpty {
+                    identityHeader(isEmpty: true, active: identityActive)
+                } else {
+                    PhoneHeaderViewport { inset in
+                        PhoneTranscriptHost(
+                            store: store,
+                            agent: agent,
+                            composerScroll: composerScroll,
+                            chatIsVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
+                            chatIsSelected: chatIsSelected,
+                            headerInset: inset,
+                            openLibrary: openLibrary,
+                            onPreviewAttachment: { previewAttachment = $0 },
+                            onDismissKeyboard: { composerController.dismissFromTranscriptDrag() },
+                            onSentQuickReply: {
+                                composerScroll.requestLatest()
+                                sendFailure = nil
+                                agent.connectionManager.wakeIfBackedOff()
+                            },
+                            onError: { sendFailure = $0 }
+                        )
+                    }
+                    .phoneScrollHeader { identityHeader(isEmpty: false, active: identityActive) }
                 }
-                .phoneScrollHeader { identityHeader(isEmpty: false, active: identityActive) }
+                PhoneHomeSuggestionsHost(
+                    store: store,
+                    agent: agent,
+                    compact: !isEmpty,
+                    dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
+                    onSent: {
+                        sendFailure = nil
+                        composerScroll.requestLatest()
+                        agent.connectionManager.wakeIfBackedOff()
+                    },
+                    onOpenToday: openToday,
+                    onOpenNotebook: { openNotebook(nil) },
+                    onError: { sendFailure = $0 }
+                )
+                PhoneTaskControlsHost(
+                    store: store,
+                    viewportState: viewportState,
+                    onControlVisibility: agent.notifications.controlVisible,
+                    openDesktop: openDesktop
+                )
+                PhoneTaskRecoveryHost(
+                    store: store,
+                    agent: agent,
+                    reconnect: reconnect
+                )
+                if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
+                    Text(failure).foregroundStyle(.red).font(.footnote)
+                }
             }
-            PhoneHomeSuggestionsHost(
+            .background {
+                PhoneConversationViewportObserver(store: store, viewportState: viewportState)
+            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
+        } composer: {
+            PhoneComposerHost(
                 store: store,
-                agent: agent,
-                compact: !isEmpty,
-                dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
+                controller: composerController,
+                editingState: composerEditingState,
+                focusRequestToken: composerFocusToken,
+                voiceInputEnabled: chatIsVisible && previewAttachment == nil,
+                dictate: dictate,
+                stopPlayback: stopPlayback,
+                onCompose: { composerScroll.requestLatest() },
                 onSent: {
                     sendFailure = nil
                     composerScroll.requestLatest()
                     agent.connectionManager.wakeIfBackedOff()
                 },
-                onOpenToday: openToday,
-                onOpenNotebook: { openNotebook(nil) },
+                onPreviewAttachment: { previewAttachment = $0 },
                 onError: { sendFailure = $0 }
             )
-            PhoneTaskControlsHost(
-                store: store,
-                viewportState: viewportState,
-                onControlVisibility: agent.notifications.controlVisible,
-                openDesktop: openDesktop
-            )
-            PhoneTaskRecoveryHost(
-                store: store,
-                agent: agent,
-                reconnect: reconnect
-            )
-            if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
-                Text(failure).foregroundStyle(.red).font(.footnote)
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .onChange(of: chatIsVisible) { _, visible in
+            if !visible { composerController.blur(reason: "chatNotVisible") }
+        }
+        .onChange(of: previewAttachment != nil) { _, presenting in
+            if presenting { composerController.blur(reason: "previewAttachment") }
+        }
+        .onChange(of: previewingMemoryNote != nil) { _, presenting in
+            if presenting { composerController.blur(reason: "previewMemory") }
         }
         .onChange(of: agent.notifications.navigationRevision) { _, _ in
             if agent.notifications.focusedTarget?.messageID == nil { composerScroll.requestLatest() }
@@ -268,10 +305,6 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .background {
-            PhoneConversationViewportObserver(store: store, viewportState: viewportState)
-        }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
         .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
@@ -302,26 +335,6 @@ private struct RemoteConversationView: View {
             }
             return .handled
         })
-        .safeAreaInset(edge: .bottom) {
-            PhoneComposerHost(
-                store: store,
-                editingState: composerEditingState,
-                focusRequestToken: composerFocusToken,
-                voiceInputEnabled: chatIsVisible && previewAttachment == nil,
-                dictate: dictate,
-                stopPlayback: stopPlayback,
-                onCompose: { composerScroll.requestLatest() },
-                onSent: {
-                    sendFailure = nil
-                    composerScroll.requestLatest()
-                    agent.connectionManager.wakeIfBackedOff()
-                },
-                onPreviewAttachment: { previewAttachment = $0 },
-                onError: { sendFailure = $0 }
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
     }
 
     private func identityHeader(isEmpty: Bool, active: Bool) -> some View {
@@ -550,6 +563,7 @@ private struct PhoneTranscriptHost: View {
     let headerInset: CGFloat
     let openLibrary: () -> Void
     let onPreviewAttachment: (AgentAttachment?) -> Void
+    let onDismissKeyboard: () -> Void
     let onSentQuickReply: () -> Void
     let onError: (String?) -> Void
 
@@ -586,7 +600,8 @@ private struct PhoneTranscriptHost: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
-            }
+            },
+            onDismissKeyboard: onDismissKeyboard
         )
     }
 }
@@ -677,6 +692,7 @@ private struct PhoneTaskControlsHost: View {
 
 private struct PhoneComposerHost: View {
     let store: RemoteTaskStore
+    let controller: NativeComposerController
     let editingState: ComposerEditingState
     var focusRequestToken: UInt64 = 0
     let voiceInputEnabled: Bool
@@ -697,6 +713,7 @@ private struct PhoneComposerHost: View {
             onCompose: onCompose,
             onPreviewAttachment: onPreviewAttachment,
             onError: onError,
+            composerController: controller,
             editingState: editingState,
             dictate: dictate,
             stopPlayback: stopPlayback,

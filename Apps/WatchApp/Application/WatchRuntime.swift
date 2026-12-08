@@ -72,7 +72,6 @@ final class WatchRuntime {
     private(set) var inputLevel: Float = 0
     private(set) var diagnostic: CaptureDiagnostic?
     private(set) var continuityActive = false
-    private(set) var currentHeartRateBPM: Double?
     var elapsedSeconds: Double { completedSeconds + (epochID == nil ? 0 : Double(observedFrames) / 16_000) }
     private var observedFrames: Int64 {
         max(captureState.capturedFrames, progressDelivery?.latest?.frames ?? 0)
@@ -154,6 +153,7 @@ final class WatchRuntime {
     @ObservationIgnored private var localSyncBackoff = LinkRetryBackoff()
     @ObservationIgnored private var lastObservedLocalSyncEndpoint: LocalSyncEndpoint?
     @ObservationIgnored private var reconciliationRequested = true
+    @ObservationIgnored private var lastHistoricalAuditPageAt: TimeInterval = 0
     @ObservationIgnored private var lastReconciliationRoundAt: TimeInterval = -.infinity
     @ObservationIgnored private var inboxSyncFailure: String?
     @ObservationIgnored private var transportSyncFailure: String?
@@ -222,7 +222,6 @@ final class WatchRuntime {
         continuitySession.onUpdate = { [weak self] in
             guard let self else { return }
             self.continuityActive = self.continuitySession.isActive
-            self.currentHeartRateBPM = self.continuitySession.currentHeartRateBPM
         }
         let names: [Notification.Name] = [
             Notification.Name("WKInterfaceDeviceBatteryStateDidChangeNotification"),
@@ -946,7 +945,8 @@ final class WatchRuntime {
                 if deferredInterruptionResume == captureState.generation {
                     deferredInterruptionResume = nil
                     await recoverCapture(generation: captureState.generation,
-                                         recoverInterruptedSession: audioSession.microphoneGate.interruptionActive)
+                                         recoverInterruptedSession: audioSession.microphoneGate.interruptionActive,
+                                         preferImmediate: true)
                 }
                 throw CancellationError()
             }
@@ -1177,7 +1177,7 @@ final class WatchRuntime {
             // Only an ended interruption may get here; setActive still owns admission.
             if finalizing || startupFailureCleanup || startup != nil || worker != nil { return }
             deferredInterruptionResume = nil
-            await recoverCapture(generation: captureState.generation)
+            await recoverCapture(generation: captureState.generation, preferImmediate: true)
         case .routeChanged(let reason, let builtIn):
             // Activation/deactivation and headphone OUTPUT changes also emit notifications.
             // A still-valid built-in input must not cancel the first start or pause a live recording.
@@ -1228,7 +1228,8 @@ final class WatchRuntime {
             deferredInterruptionResume = nil
             if (recover || deferred), !audioInterruptionActive {
                 await recoverCapture(generation: generation,
-                                     recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive)
+                                     recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive,
+                                     preferImmediate: deferred)
             } else if !audioInterruptionActive {
                 failure = code == .encoderStalled ? String(localized: "录音处理未能继续，已保留封口原音。请重试录音。") : String(localized: "录音已中断，请继续录音。")
             }
@@ -1238,13 +1239,19 @@ final class WatchRuntime {
         }
     }
 
-    private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false) async {
+    private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false,
+                                preferImmediate: Bool = false) async {
         guard !requiresStartTap, captureState.generation == generation, captureState.intent == .recording,
               captureState.activity == .interrupted,
               !audioInterruptionActive, (recoverInterruptedSession || !audioSession.microphoneGate.interruptionActive),
               !finalizing, !startupFailureCleanup, startup == nil, worker == nil else { return }
-        await captureRecovery.request { [weak self] in
+        await captureRecovery.request(preferImmediate: preferImmediate) { [weak self] in
             guard let self, !self.requiresStartTap, self.captureState.generation == generation,
+                  self.captureState.intent == .recording, self.captureState.activity == .interrupted,
+                  !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
+                  !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
+            if self.shouldUseContinuitySession { await self.continuitySession.ensureActive() }
+            guard !self.requiresStartTap, self.captureState.generation == generation,
                   self.captureState.intent == .recording, self.captureState.activity == .interrupted,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
@@ -1656,27 +1663,36 @@ final class WatchRuntime {
         let receiver = try await store.boundReceiver()
         var channelDeferred = false
         var sentInteractiveControl = false
+        let admittedThrough = try await admitAudioBatch()
         let startingRound = try await store.reconciliationRoundIsComplete()
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let roundInterval: TimeInterval = transport.isReachable ? 30 : 120
-        if pendingChunkCount > 0, nowUptime - lastReconciliationRoundAt >= roundInterval {
+        if pendingChunkCount > 0, !waitingForAudioBatch, nowUptime - lastReconciliationRoundAt >= roundInterval {
             reconciliationRequested = true
             replayReconciliationRequest = true
             if !startingRound {
                 lastReconciliationRoundAt = nowUptime
             }
         }
-        let admittedThrough = try await admitAudioBatch()
-        if let request = try await store.nextReconciliationRequest(
+        let batteryState = WKInterfaceDevice.current().batteryState
+        let isChargingOrFull = batteryState == .charging || batteryState == .full
+        let historicalAuditInterval: TimeInterval = (isChargingOrFull || captureActivity != .recording) ? 0 : 15
+        let allowHistoricalAudit = pendingChunkCount == 0
+            && (historicalAuditInterval == 0 || nowUptime - lastHistoricalAuditPageAt >= historicalAuditInterval)
+        let shouldPollReconciliation = pendingChunkCount > 0 || reconciliationRequested || allowHistoricalAudit
+        if shouldPollReconciliation, let request = try await store.nextReconciliationRequest(
             sourceDeviceID: sourceDeviceID,
             beginNewRound: reconciliationRequested,
             through: admittedThrough,
             preferPending: true,
-            allowHistoricalAudit: pendingChunkCount == 0) {
+            allowHistoricalAudit: allowHistoricalAudit) {
             guard grantID == startingGrant else { return }
             if startingRound {
                 reconciliationRequested = false
                 lastReconciliationRoundAt = nowUptime
+            }
+            if pendingChunkCount == 0 && allowHistoricalAudit {
+                lastHistoricalAuditPageAt = nowUptime
             }
             let message = ControlMessage.reconcileRequest(request)
             if replayReconciliationRequest {
@@ -1692,10 +1708,10 @@ final class WatchRuntime {
                     _ = try budget.include(message)
                 }
             }
-        } else if reconciliationRequested && !startingRound {
+        } else if shouldPollReconciliation && reconciliationRequested && !startingRound {
             // Skipping deleted tail rows can finish the old round without starting the requested fresh one.
             reconcileAgain = true
-        } else {
+        } else if shouldPollReconciliation {
             reconciliationRequested = false
         }
         guard !channelDeferred, budget.count < maximumCount else { return }
@@ -1790,12 +1806,12 @@ final class WatchRuntime {
     }
 
     private func admitAudioBatch() async throws -> Int64 {
-        let hasLocalSyncEndpoint: Bool = {
-            guard case .phone(let payload) = phoneStatus?.payload else { return false }
-            return payload.localSync != nil
-        }()
-        let interactiveFlush = !connectivityGrant
-            && (transport.isReachable || presentationActive || statusBudget.isPeerViewing(now: ProcessInfo.processInfo.systemUptime) || hasLocalSyncEndpoint)
+        let batteryState = WKInterfaceDevice.current().batteryState
+        let isChargingOrFull = batteryState == .charging || batteryState == .full
+        let interactive = presentationActive || statusBudget.isPeerViewing(now: ProcessInfo.processInfo.systemUptime)
+        // Unattended background recording on battery keeps the 5-minute batching window intact
+        // instead of waking Bluetooth every 60s merely because the paired iPhone is reachable.
+        let interactiveFlush = !connectivityGrant && (interactive || isChargingOrFull)
         let flush = flushAudioBatch || interactiveFlush
         flushAudioBatch = false
         do {
@@ -2275,8 +2291,7 @@ final class WatchRuntime {
                prevStatus.sessionID == sessionID,
                prevStatus.epochID == epochID,
                prevStatus.activity == observedCaptureActivity,
-               prevStatus.pendingChunkCount == pendingChunkCount,
-               prevStatus.pendingBytes == pendingBytes,
+               (waitingForAudioBatch || (prevStatus.pendingChunkCount == pendingChunkCount && prevStatus.pendingBytes == pendingBytes)),
                prevStatus.batteryState == Self.currentWatchBatteryStateString(),
                loopUptime - lastPassiveRecordingStatusAt < 300 {
                 statusBudget.beganAttempt(now: loopUptime)

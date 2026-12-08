@@ -49,10 +49,28 @@ extension RecordingStore {
                 preferPending && !allowHistoricalAudit && $0.fullHistory && $0.requestID == nil
             } ?? false
             if preemptHistoricalForPending || (round.map({ $0.cursor >= $0.highWater && beginNewRound }) ?? true) {
+                if preemptHistoricalForPending, let active = round, active.cursor > 0, active.cursor < active.highWater {
+                    try saveHistoryAuditProgress(cursor: active.cursor, highWater: active.highWater)
+                }
                 let highWater = min(through, try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks") { sqlite3_column_int64($0, 0) }.first ?? 0)
                 let auditAge = round?.historyAuditedAt.map { now.timeIntervalSince1970 - $0 }
                 let fullHistory = !preferPending || (allowHistoricalAudit && (auditAge.map { $0 < 0 || $0 >= 86_400 } ?? true))
-                try database.execute("INSERT INTO reconciliation_round(id,source_id,receiver_id,library_id,high_water,cursor,request_id,full_history) VALUES(1,?,?,?,?,0,NULL,?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id,receiver_id=excluded.receiver_id,library_id=excluded.library_id,high_water=excluded.high_water,cursor=0,request_id=NULL,full_history=excluded.full_history", [.text(sourceDeviceID.uuidString), .text(receiver.deviceID.uuidString), .text(receiver.libraryInstanceID.uuidString), .integer(highWater), .integer(fullHistory ? 1 : 0)])
+                let startingCursor: Int64
+                if !preferPending {
+                    try clearHistoryAuditProgress()
+                    startingCursor = 0
+                } else if fullHistory {
+                    let saved = try loadHistoryAuditProgress()
+                    if saved.cursor > 0 && saved.cursor < highWater {
+                        startingCursor = saved.cursor
+                    } else {
+                        if saved.cursor > 0 { try clearHistoryAuditProgress() }
+                        startingCursor = 0
+                    }
+                } else {
+                    startingCursor = 0
+                }
+                try database.execute("INSERT INTO reconciliation_round(id,source_id,receiver_id,library_id,high_water,cursor,request_id,full_history) VALUES(1,?,?,?,?,?,NULL,?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id,receiver_id=excluded.receiver_id,library_id=excluded.library_id,high_water=excluded.high_water,cursor=excluded.cursor,request_id=NULL,full_history=excluded.full_history", [.text(sourceDeviceID.uuidString), .text(receiver.deviceID.uuidString), .text(receiver.libraryInstanceID.uuidString), .integer(highWater), .integer(startingCursor), .integer(fullHistory ? 1 : 0)])
                 round = try reconciliationRound()
             }
             guard let round else { throw RecordingReconciliationError.unknownRequest }
@@ -143,15 +161,24 @@ extension RecordingStore {
                 if chunk.state != .removed { try retainForReconciliation(chunkID: result.chunkID, action: "conflict") }
                 outcome.conflictingChunkIDs.append(result.chunkID)
             case .expired:
-                try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
-                if chunk.state != .removed { try retainForReconciliation(chunkID: result.chunkID, action: "expired") }
-                outcome.unavailableChunkIDs.append(result.chunkID)
+                if chunk.state == .removed {
+                    // Already delivered and cleaned up on Watch; receiver expiration/Mac reclaim is terminal.
+                    try releaseReceiptHold(chunkID: result.chunkID)
+                } else {
+                    try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
+                    try retainForReconciliation(chunkID: result.chunkID, action: "expired")
+                    outcome.unavailableChunkIDs.append(result.chunkID)
+                }
             case .deleted: break
             }
         }
         try database.transaction {
             try database.execute("UPDATE reconciliation_requests SET processed=1 WHERE id=?", [.text(response.requestID.uuidString)])
             try database.execute("UPDATE reconciliation_round SET cursor=?,request_id=NULL WHERE id=1 AND request_id=?", [.integer(saved.endSequence), .text(response.requestID.uuidString)])
+            if let updated = try reconciliationRound(), updated.fullHistory, updated.requestID == nil,
+               updated.cursor > 0, updated.cursor < updated.highWater {
+                try saveHistoryAuditProgress(cursor: updated.cursor, highWater: updated.highWater)
+            }
             try finishHistoryAuditIfComplete(at: now)
         }
         try pruneHistoricalLedger(now: now)
@@ -266,6 +293,13 @@ extension RecordingStore {
         }
     }
 
+    private func releaseReceiptHold(chunkID: UUID) throws {
+        try database.transaction {
+            try database.execute("DELETE FROM reconciliation_receipt_holds WHERE chunk_id=?", [.text(chunkID.uuidString)])
+            try database.execute("DELETE FROM reconciliation_file_actions WHERE chunk_id=?", [.text(chunkID.uuidString)])
+        }
+    }
+
     private func retainForReconciliation(chunkID: UUID, action: String) throws {
         try database.transaction {
             try database.execute("UPDATE chunks SET state='ready' WHERE id=? AND state IN ('ready','acknowledged')", [.text(chunkID.uuidString)])
@@ -313,8 +347,33 @@ extension RecordingStore {
         return row
     }
 
+    private static let historyAuditCursorKey = "history_audit_cursor"
+    private static let historyAuditHighWaterKey = "history_audit_high_water"
+
+    private func loadHistoryAuditProgress() throws -> (cursor: Int64, highWater: Int64) {
+        let cursor = try database.rows("SELECT position FROM control_positions WHERE kind=?", [.text(Self.historyAuditCursorKey)]) {
+            sqlite3_column_int64($0, 0)
+        }.first ?? 0
+        let highWater = try database.rows("SELECT position FROM control_positions WHERE kind=?", [.text(Self.historyAuditHighWaterKey)]) {
+            sqlite3_column_int64($0, 0)
+        }.first ?? 0
+        return (cursor, highWater)
+    }
+
+    private func saveHistoryAuditProgress(cursor: Int64, highWater: Int64) throws {
+        try database.execute("INSERT INTO control_positions(kind,position) VALUES(?,?) ON CONFLICT(kind) DO UPDATE SET position=excluded.position", [.text(Self.historyAuditCursorKey), .integer(cursor)])
+        try database.execute("INSERT INTO control_positions(kind,position) VALUES(?,?) ON CONFLICT(kind) DO UPDATE SET position=excluded.position", [.text(Self.historyAuditHighWaterKey), .integer(highWater)])
+    }
+
+    private func clearHistoryAuditProgress() throws {
+        try database.execute("DELETE FROM control_positions WHERE kind IN (?,?)", [.text(Self.historyAuditCursorKey), .text(Self.historyAuditHighWaterKey)])
+    }
+
     private func finishHistoryAuditIfComplete(at date: Date) throws {
-        try database.execute("UPDATE reconciliation_round SET history_audited_at=? WHERE id=1 AND full_history=1 AND request_id IS NULL AND cursor>=high_water", [.real(date.timeIntervalSince1970)])
+        if let round = try reconciliationRound(), round.fullHistory, round.requestID == nil, round.cursor >= round.highWater {
+            try database.execute("UPDATE reconciliation_round SET history_audited_at=? WHERE id=1", [.real(date.timeIntervalSince1970)])
+            try clearHistoryAuditProgress()
+        }
     }
 
     private func reconciliationRound() throws -> ReconciliationRound? {

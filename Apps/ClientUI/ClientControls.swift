@@ -50,6 +50,7 @@ struct ClientComposer: View {
     var onPreviewAttachment: ((AgentAttachment) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
     #if !os(macOS)
+    var composerController: NativeComposerController? = nil
     var editingState: ComposerEditingState? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
@@ -68,7 +69,8 @@ struct ClientComposer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #else
     @Environment(\.scenePhase) private var scenePhase
-    @State private var nativeController = NativeComposerController()
+    @State private var ownedNativeController = NativeComposerController()
+    private var nativeController: NativeComposerController { composerController ?? ownedNativeController }
     @State private var nativeHasText = false
     @State private var nativeInputHeight: CGFloat = 44
     @State private var fallbackExternalRevision: UInt64 = 0
@@ -133,8 +135,7 @@ struct ClientComposer: View {
             }
             #else
             .onDisappear {
-                nativeController.cancelPendingFocus()
-                nativeController.cancelPendingComposeScroll()
+                nativeController.blur(reason: "composerDisappear")
                 nativeController.resetEditingState()
             }
             #endif

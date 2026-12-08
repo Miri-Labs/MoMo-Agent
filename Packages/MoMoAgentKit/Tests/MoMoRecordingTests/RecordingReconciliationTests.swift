@@ -483,7 +483,7 @@ import MoMoContracts
         }, now: now.addingTimeInterval(5))
         _ = try await store.cleanupAcknowledgedChunks()
 
-        // Once pending chunks are drained, historical audit resumes cleanly.
+        // Once pending chunks are drained, historical audit resumes cleanly from page 2 instead of resetting to 0.
         let idleAudit = try #require(await store.nextReconciliationRequest(
             sourceDeviceID: source,
             beginNewRound: true,
@@ -491,7 +491,102 @@ import MoMoContracts
             allowHistoricalAudit: true,
             now: now.addingTimeInterval(10)
         ))
-        #expect(idleAudit.items.map(\.chunkID) == historical.prefix(16).map { $0.envelope.manifest.chunkID })
+        #expect(idleAudit.items.map(\.chunkID) == historical.dropFirst(16).map { $0.envelope.manifest.chunkID })
+    }
+
+    @Test func historicalAuditPreservesCursorAcrossRepeatedPendingPreemptionsAndCompletes() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let store = try await boundStore(fixture)
+        let source = fixture.envelope.manifest.sourceDeviceID
+        // 48 historical chunks = 3 full-history pages (16 each).
+        let historical = try await addChunks(48, fixture: fixture, store: store)
+        for chunk in historical {
+            let receipt = try Receipt(
+                receiverDeviceID: fixture.receiverID,
+                libraryInstanceID: fixture.libraryID,
+                chunkID: chunk.envelope.manifest.chunkID,
+                audioSHA256: chunk.envelope.manifest.audioSHA256,
+                manifestSHA256: chunk.envelope.manifestSHA256
+            )
+            _ = try await store.applyReceipt(receipt)
+        }
+        _ = try await store.cleanupAcknowledgedChunks()
+
+        let baseNow = Date()
+        var auditedHistoricalIDs: [UUID] = []
+        var nextIndex = 48
+        var stepTime = baseNow
+
+        // Interleave a brand-new sealed pending chunk after every single historical page (simulating 1-min continuous recording).
+        for page in 0..<3 {
+            let histReq = try #require(await store.nextReconciliationRequest(
+                sourceDeviceID: source,
+                beginNewRound: true,
+                preferPending: true,
+                allowHistoricalAudit: true,
+                now: stepTime
+            ))
+            #expect(histReq.items.count == 16)
+            auditedHistoricalIDs.append(contentsOf: histReq.items.map(\.chunkID))
+            _ = try await store.applyReconciliationResponse(response(histReq) { item in
+                let chunk = try #require(historical.first { $0.envelope.manifest.chunkID == item.chunkID })
+                return .received(try Receipt(
+                    receiverDeviceID: fixture.receiverID,
+                    libraryInstanceID: fixture.libraryID,
+                    chunkID: item.chunkID,
+                    audioSHA256: chunk.envelope.manifest.audioSHA256,
+                    manifestSHA256: chunk.envelope.manifestSHA256
+                ))
+            }, now: stepTime)
+
+            if page < 2 {
+                stepTime = stepTime.addingTimeInterval(60)
+                let sealed = try await addChunks(1, startingAt: nextIndex, fixture: fixture, store: store)
+                nextIndex += 1
+                let pendingReq = try #require(await store.nextReconciliationRequest(
+                    sourceDeviceID: source,
+                    beginNewRound: true,
+                    preferPending: true,
+                    allowHistoricalAudit: false,
+                    now: stepTime
+                ))
+                #expect(pendingReq.items.map(\.chunkID) == sealed.map(\.envelope.manifest.chunkID))
+                _ = try await store.applyReconciliationResponse(response(pendingReq) { item in
+                    .received(try Receipt(
+                        receiverDeviceID: fixture.receiverID,
+                        libraryInstanceID: fixture.libraryID,
+                        chunkID: item.chunkID,
+                        audioSHA256: sealed[0].envelope.manifest.audioSHA256,
+                        manifestSHA256: sealed[0].envelope.manifestSHA256
+                    ))
+                }, now: stepTime)
+                _ = try await store.cleanupAcknowledgedChunks()
+                stepTime = stepTime.addingTimeInterval(5)
+            }
+        }
+
+        // All 48 historical chunks must have been audited once in forward order without ever resetting to 0.
+        #expect(auditedHistoricalIDs == historical.map(\.envelope.manifest.chunkID))
+        // The 2 interleaved sealed chunks complete the tail, after which history_audited_at is stamped and quiet for 24h.
+        let tailReq = try await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: false,
+            preferPending: true,
+            allowHistoricalAudit: true,
+            now: stepTime.addingTimeInterval(1)
+        )
+        if let tailReq {
+            _ = try await store.applyReconciliationResponse(response(tailReq) { _ in .expired }, now: stepTime.addingTimeInterval(1))
+        }
+        let quietAfterAudit = try await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: true,
+            preferPending: true,
+            allowHistoricalAudit: true,
+            now: stepTime.addingTimeInterval(300)
+        )
+        #expect(quietAfterAudit == nil, "Completed full-history audit must stay quiet for 24 hours")
     }
 
     @Test func localSyncNeedsUploadableAudioOrAnUndeliveredReceipt() async throws {
@@ -593,6 +688,104 @@ import MoMoContracts
         )
         #expect(try await !store.hasPendingControlMessages())
         #expect(try await store.controlBatch(kind: .receipt, after: 0, limit: 32).isEmpty)
+    }
+
+    @Test func expiredResponseForRemovedChunksReleasesStaleHoldsAndPreventsPreferPendingStorm() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let store = try await boundStore(fixture)
+        let source = fixture.envelope.manifest.sourceDeviceID
+        let chunks = try await addChunks(20, fixture: fixture, store: store)
+        for chunk in chunks {
+            let receipt = try Receipt(
+                receiverDeviceID: fixture.receiverID,
+                libraryInstanceID: fixture.libraryID,
+                chunkID: chunk.envelope.manifest.chunkID,
+                audioSHA256: chunk.envelope.manifest.audioSHA256,
+                manifestSHA256: chunk.envelope.manifestSHA256
+            )
+            let applied = try await store.applyReceipt(receipt)
+            try await store.markControlPreserved(
+                .receiptApplied(applied),
+                receiverDeviceID: fixture.receiverID,
+                libraryInstanceID: fixture.libraryID
+            )
+        }
+        #expect(try await store.cleanupAcknowledgedChunks().count == 20)
+
+        // Seed pre-existing stale holds (matching production Watches already stuck on Mac-reclaimed chunks).
+        let staleRequestID = UUID()
+        let database = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        for chunk in chunks {
+            try database.execute(
+                "INSERT OR REPLACE INTO reconciliation_receipt_holds(chunk_id, request_id) VALUES(?, ?)",
+                [.text(chunk.envelope.manifest.chunkID.uuidString), .text(staleRequestID.uuidString)]
+            )
+        }
+
+        let now = fixture.envelope.manifest.sealedAt.addingTimeInterval(30 * 86_400)
+        var pages = 0
+        var beginNewRound = true
+        while let request = try await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: beginNewRound,
+            preferPending: true,
+            allowHistoricalAudit: false,
+            now: now
+        ) {
+            beginNewRound = false
+            pages += 1
+            let outcome = try await store.applyReconciliationResponse(response(request) { _ in .expired }, now: now)
+            #expect(outcome.unavailableChunkIDs.isEmpty, "Expired Mac-reclaimed audio for already-removed chunks must not surface as unavailable.")
+            if pages > 4 { break }
+        }
+        #expect(pages == 2, "The single draining pass must clear all 20 stale holds in 2 pages.")
+
+        // Once cleared, routine pending reconciliation must return nil (no re-scan loop!) and jump directly to fresh ready chunks.
+        #expect(try await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: true,
+            preferPending: true,
+            allowHistoricalAudit: false,
+            now: now.addingTimeInterval(60)
+        ) == nil)
+        let fresh = try await addChunks(1, startingAt: 20, fixture: fixture, store: store)
+        let freshRequest = try #require(await store.nextReconciliationRequest(
+            sourceDeviceID: source,
+            beginNewRound: true,
+            preferPending: true,
+            allowHistoricalAudit: false,
+            now: now.addingTimeInterval(90)
+        ))
+        #expect(freshRequest.items.map(\.chunkID) == fresh.map(\.envelope.manifest.chunkID))
+        let freshReceipt = try Receipt(
+            receiverDeviceID: fixture.receiverID,
+            libraryInstanceID: fixture.libraryID,
+            chunkID: fresh[0].envelope.manifest.chunkID,
+            audioSHA256: fresh[0].envelope.manifest.audioSHA256,
+            manifestSHA256: fresh[0].envelope.manifestSHA256
+        )
+        _ = try await store.applyReconciliationResponse(
+            response(freshRequest) { _ in .received(freshReceipt) },
+            now: now.addingTimeInterval(90)
+        )
+
+        // Released holds must no longer pin removed historical chunks from ledger pruning.
+        let ended = try CaptureEpochEnded(
+            sessionID: fixture.envelope.manifest.sessionID,
+            epochID: fixture.envelope.manifest.epochID,
+            sourceDeviceID: source,
+            endFrame: Int64(21 * 160),
+            reason: .stopped
+        )
+        try await store.recordEpochEnded(ended)
+        try await store.markControlPreserved(.epochEnded(ended), receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
+        let pruned = try await store.pruneHistoricalLedger(
+            now: now,
+            retentionInterval: 14 * 86_400,
+            minimumRetainedChunks: 4
+        )
+        #expect(pruned > 0)
     }
 
     private func response(_ request: ReconcileRequest, state: (ReconcileChunkIdentity) throws -> ReconcileItemState) throws -> ReconcileResponse {

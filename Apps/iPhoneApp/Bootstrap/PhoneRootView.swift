@@ -88,26 +88,28 @@ struct PhoneRootView: View {
     private var mainTabs: some View {
         TabView(selection: $selectedTab) {
             Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
-                NavigationStack {
-                    PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
-                        library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
-                        openLibrary: { selectedTab = .transcripts },
-                        openToday: { selectedTab = .today },
-                        openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                        dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
-                            guard let agent else { throw ChatVoiceFailure.unavailable }
-                            return try await agent.dictateAudio(samples: samples)
-                        } : nil,
-                        stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
-                        chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
-                        composerFocusToken: composerFocusToken)
-                        .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
-                }
+                // Mount PhoneRemoteView directly without an empty NavigationStack wrapper so the
+                // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
+                // explicit composerBottomConstraint coordinates directly with UITabBarController.
+                PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
+                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
+                    openLibrary: { selectedTab = .transcripts },
+                    openToday: { selectedTab = .today },
+                    openMemory: { id in notebookTarget = id; selectedTab = .memory },
+                    dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
+                        guard let agent else { throw ChatVoiceFailure.unavailable }
+                        return try await agent.dictateAudio(samples: samples)
+                    } : nil,
+                    stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
+                    chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
+                    composerFocusToken: composerFocusToken)
+                    .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
             }
             Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
                 NavigationStack {
                     PhoneTodayTabHost(
                         agent: runtime.remoteAgent,
+                        isTabSelected: selectedTab == .today,
                         onOpenChat: { selectedTab = .chat },
                         onFocusComposer: {
                             todoFocusTask?.cancel()
@@ -139,7 +141,8 @@ struct PhoneRootView: View {
                         discussSources: { sources, window in discuss(sources, window: window) },
                         requestWatchStatus: runtime.requestWatchStatus,
                         onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
-                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) })
+                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) },
+                        isTabSelected: selectedTab == .transcripts)
                 }
             }
             Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
@@ -242,6 +245,7 @@ struct PhoneRootView: View {
 /// Leaf host isolating `context.memories` observations from `PhoneRootView`'s 4-tab hierarchy.
 private struct PhoneTodayTabHost: View {
     let agent: PhoneRemoteAgent
+    let isTabSelected: Bool
     let onOpenChat: () -> Void
     let onFocusComposer: () -> Void
     let onOpenMemory: (String?) -> Void
@@ -252,6 +256,7 @@ private struct PhoneTodayTabHost: View {
                 store: agent.interestReading,
                 fallbackBriefing: agent.context?.cachedFallbackBriefing,
                 canDispatchAction: agent.store != nil,
+                isTabSelected: isTabSelected,
                 allowsAutoRefresh: { [weak agent] in
                     agent?.connectionManager.state == .ready
                 },
@@ -424,14 +429,13 @@ private final class PhoneTabBarEdgeTouchView: UIView {
         }
         let localFrame = window.convert(endFrame, from: nil)
         let overlap = window.bounds.maxY - localFrame.minY
-        isKeyboardVisible = overlap > 40 && localFrame.height > 40
+        isKeyboardVisible = overlap > 10 && localFrame.height > 10
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isTouchForwardingEnabled, !isKeyboardVisible, !isHidden, alpha > 0.01, !tabs.isEmpty, let window,
               let tabBar = resolveTabBar(in: window),
-              !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window,
-              !hasPresentedModal(in: window, tabBar: tabBar) else {
+              !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window else {
             return nil
         }
         let barFrame = tabBar.convert(tabBar.bounds, to: self)
@@ -443,6 +447,10 @@ private final class PhoneTabBarEdgeTouchView: UIView {
         }
         let barBand = CGRect(x: 0, y: barFrame.minY, width: bounds.width, height: bounds.maxY - barFrame.minY)
         guard barBand.contains(point) else { return nil }
+        guard !Self.hasActiveTextInputFirstResponder(in: window),
+              !hasPresentedModal(in: window, tabBar: tabBar) else {
+            return nil
+        }
 
         let pointInBar = tabBar.convert(point, from: self)
         if let nativeHit = tabBar.hitTest(pointInBar, with: event),
@@ -536,6 +544,16 @@ private final class PhoneTabBarEdgeTouchView: UIView {
                 return hasModal(in: vc)
             }
             responder = next
+        }
+        return false
+    }
+
+    private static func hasActiveTextInputFirstResponder(in root: UIView) -> Bool {
+        if (root is UITextView || root is UITextField), root.isFirstResponder {
+            return true
+        }
+        for sub in root.subviews where hasActiveTextInputFirstResponder(in: sub) {
+            return true
         }
         return false
     }

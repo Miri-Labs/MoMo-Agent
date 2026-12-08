@@ -33,6 +33,7 @@ struct ChatRendererView: View {
     var onAttachment: (UUID) -> Void = { _ in }
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
+    var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
@@ -61,7 +62,7 @@ struct ChatRendererView: View {
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, dismissKeyboard: onDismissKeyboard)
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -273,7 +274,11 @@ private typealias ChatWebRepresentable = NSViewRepresentable
 #else
 private typealias ChatWebRepresentable = UIViewRepresentable
 
-@MainActor fileprivate final class ChatWKWebView: WKWebView {}
+@MainActor fileprivate final class ChatWKWebView: WKWebView {
+    // The chat transcript is read-only (HTML forms/inputs are stripped by DOMPurify); never let
+    // the WKWebView steal first responder or compete with ComposerUITextView's IME session.
+    override var canBecomeFirstResponder: Bool { false }
+}
 #endif
 
 struct ChatBubbleRegion: Sendable {
@@ -337,6 +342,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let attachment: (UUID) -> Void
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
+    let dismissKeyboard: (() -> Void)?
 
     func makeCoordinator() -> ChatWebCoordinator {
         let coordinator = ChatWebCoordinator(failed: failed, open: open, regenerate: regenerate, readingPosition: readingPosition, systemAction: systemAction)
@@ -346,6 +352,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.attachment = attachment
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
+        coordinator.onDismissKeyboard = dismissKeyboard
         return coordinator
     }
 
@@ -354,9 +361,16 @@ private struct ChatWebSurface: ChatWebRepresentable {
     func updateNSView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
     static func dismantleNSView(_ web: WKWebView, coordinator: ChatWebCoordinator) { dismantleWebView(web, coordinator: coordinator) }
     #else
-    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
-    func updateUIView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
-    static func dismantleUIView(_ web: WKWebView, coordinator: ChatWebCoordinator) { dismantleWebView(web, coordinator: coordinator) }
+    func makeUIView(context: Context) -> TabSwitchPreservingWebContainer<WKWebView> {
+        TabSwitchPreservingWebContainer(webView: makeWebView(context: context))
+    }
+    func updateUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, context: Context) {
+        updateWebView(container.webView, context: context)
+    }
+    static func dismantleUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, coordinator: ChatWebCoordinator) {
+        container.dismantle()
+        dismantleWebView(container.webView, coordinator: coordinator)
+    }
     #endif
     private func makeWebView(context: Context) -> WKWebView {
         #if os(macOS)
@@ -373,6 +387,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         configuration.userContentController.add(context.coordinator, name: "chat")
         let web = ChatWKWebView(frame: .zero, configuration: configuration)
         #if os(iOS)
@@ -422,6 +437,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.attachment = attachment
         context.coordinator.retryMessage = retryMessage
         context.coordinator.quickReply = quickReply
+        context.coordinator.onDismissKeyboard = dismissKeyboard
         if !active { context.coordinator.setActive(false) }
         context.coordinator.update(.init(snapshot: snapshot, appearance: .init(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)), scrollRequest: scrollRequest)
         if active { context.coordinator.setActive(true) }
@@ -484,7 +500,11 @@ extension ChatWebCoordinator: UIGestureRecognizerDelegate {
             // Resign only the active first responder once per downward drag without firing on
             // .ended or competing with UIScrollView.keyboardDismissMode = .interactive (which
             // desyncs out-of-process keyboard extensions like WeType on iOS 26/27).
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            if let onDismissKeyboard {
+                onDismissKeyboard()
+            } else {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
         case .ended, .cancelled, .failed:
             didDismissKeyboardForCurrentDrag = false
         default:
@@ -538,6 +558,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var attachment: (UUID) -> Void = { _ in }
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
+    var onDismissKeyboard: (() -> Void)? = nil
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
     var bubbleRegions: [ChatBubbleRegion] = []
