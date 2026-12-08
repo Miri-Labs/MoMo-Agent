@@ -113,7 +113,7 @@ export class SourceRegistry implements SourceScope {
     const { config } = this.resolve(kind, settings.sources[kind.kind])
     return {
       messageId: context.messageId(trigger),
-      read: (commands, part, cursor) => context.read(commands, trigger, part, cursor, config),
+      read: (commands, part, cursor, options) => context.read(commands, trigger, part, cursor, config, options),
       images: text => context.images?.(text) ?? [],
       image: async (agent, commands, message, key, stateDir, signal) => {
         if (!context.image) throw new Error(`The ${kind.kind} Source has no images`)

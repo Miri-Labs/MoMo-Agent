@@ -13,6 +13,8 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private let diskWriter = SummaryDiskWriter()
+    @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private var saved: State
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var inFlight: Task<Void, Never>?
@@ -24,15 +26,17 @@ final class PhoneRecordingSummaries {
         return terminalStates.contains(state)
     }
 
-    private struct Item: Codable {
+    private struct Item: Codable, Sendable {
         let windowID: TimelineWindowID
         var window: TimelineWindow?
         var receipt: RemoteSummaryReceipt?
+        let strippedLegacyWindow: Bool
 
         init(window: TimelineWindow, receipt: RemoteSummaryReceipt? = nil) {
             self.windowID = window.id
             self.window = PhoneRecordingSummaries.isTerminal(receipt?.state) ? nil : window
             self.receipt = receipt
+            self.strippedLegacyWindow = false
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -54,13 +58,21 @@ final class PhoneRecordingSummaries {
                 )
             }
             self.receipt = decodedReceipt
-            self.window = PhoneRecordingSummaries.isTerminal(decodedReceipt?.state) ? nil : decodedWindow
+            let terminal = PhoneRecordingSummaries.isTerminal(decodedReceipt?.state)
+            self.window = terminal ? nil : decodedWindow
+            self.strippedLegacyWindow = terminal && decodedWindow != nil
         }
     }
-    private struct State: Codable {
+    private struct State: Codable, Sendable {
         let libraryID: UUID
         let connection: AgentConnection
         var items: [String: Item] = [:]
+    }
+    private actor SummaryDiskWriter {
+        func write(_ state: State, to url: URL) throws {
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
     private var hasActiveItems: Bool {
         saved.items.values.contains { $0.window != nil && !Self.isTerminal($0.receipt?.state) }
@@ -74,9 +86,14 @@ final class PhoneRecordingSummaries {
             guard saved.libraryID == archive.libraryInstanceID, saved.connection.hasSameIdentity(as: connection) else {
                 throw PhoneContextSync.SyncError.identity
             }
-            // Compact legacy multi-MB files that retained full TimelineWindow payloads on terminal items.
-            if rawData.count > 256 * 1024 {
-                try? commit(saved)
+            // Compact legacy multi-MB files ONLY when terminal items actually had TimelineWindow payloads stripped.
+            if saved.items.values.contains(where: \.strippedLegacyWindow) {
+                let compacted = saved
+                let writer = diskWriter
+                let targetFile = file
+                Task.detached(priority: .utility) {
+                    try? await writer.write(compacted, to: targetFile)
+                }
             }
         } else { saved = State(libraryID: archive.libraryInstanceID, connection: connection) }
     }
@@ -105,7 +122,7 @@ final class PhoneRecordingSummaries {
                 updated.items[revision] = Item(window: window)
             }
         }
-        if updated.items.keys != saved.items.keys { try commit(updated) }
+        if updated.items.keys != saved.items.keys { try await commitAsync(updated) }
         if active { refresh() }
         return saved.items.reduce(into: [:]) { result, entry in
             if valid.contains(entry.key), let receipt = entry.value.receipt,
@@ -159,7 +176,7 @@ final class PhoneRecordingSummaries {
             updated.items[revision] = nil
             dirty = true
         }
-        if dirty { try commit(updated); dirty = false }
+        if dirty { try await commitAsync(updated); dirty = false }
         let orderedRevisions = pendingWindows.keys.filter { valid.contains($0) && saved.items[$0] != nil }.sorted { lhs, rhs in
             let lStart = saved.items[lhs]?.windowID.start ?? .distantPast
             let rStart = saved.items[rhs]?.windowID.start ?? .distantPast
@@ -198,22 +215,32 @@ final class PhoneRecordingSummaries {
                     if receipt.state == "done" { anyCompleted = true }
                 }
             } catch is CancellationError {
-                if dirty { try? commit(saved) }
+                if dirty { try? await commitAsync(saved) }
                 throw CancellationError()
             } catch {
                 if case AgentClientError.http(401, _, _, _) = error {
-                    if dirty { try? commit(saved) }
+                    if dirty { try? await commitAsync(saved) }
                     throw error
                 }
                 if firstError == nil { firstError = error }
             }
         }
-        if dirty { try commit(saved) }
+        if dirty { try await commitAsync(saved) }
         if anyCompleted { onChanged?() }
         if let firstError { throw firstError }
     }
-    private func commit(_ state: State) throws {
-        try JSONEncoder().encode(state).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    private func commitAsync(_ state: State) async throws {
+        let previous = saved
+        persistGeneration &+= 1
+        let gen = persistGeneration
         saved = state
+        do {
+            try await diskWriter.write(state, to: file)
+        } catch {
+            if persistGeneration == gen {
+                saved = previous
+            }
+            throw error
+        }
     }
 }

@@ -2,7 +2,7 @@
 let requestedExpression = 'present', avatarExpression = 'present', faceTransition = null, faceRestAt = null;
 let motionStartedAt = performance.now(), motionTransition = null;
 const restMotion = () => ({ lift: 0, roll: 0, scaleX: 1, scaleY: 1 });
-const hasAvatarMotion = () => ['thinking', 'working', 'speaking', 'concerned'].includes(avatarExpression);
+const hasAvatarMotion = () => ['thinking', 'working', 'speaking', 'concerned', 'connecting'].includes(avatarExpression);
 const sampleAvatarMotion = time => {
   if (!playing) return null;
   const elapsed = Math.max(0, time - motionStartedAt), wave = period => Math.sin(elapsed / period * Math.PI * 2);
@@ -23,6 +23,11 @@ const sampleAvatarMotion = time => {
     target.scaleX = 2 - target.scaleY;
   } else if (avatarExpression === 'concerned') {
     target.roll = 12 + 2 * wave(3200);
+  } else if (avatarExpression === 'connecting') {
+    const breath = 0.5 + 0.5 * wave(3100);
+    target.lift = 4 * breath;
+    target.scaleY = .976 + .028 * breath;
+    target.scaleX = 1 + (1 - target.scaleY) * .55;
   }
   if (!motionTransition) return avatarExpression === 'present' ? null : target;
   const progress = clamp01((time - motionTransition.startedAt) / 320), t = progress * progress * (3 - 2 * progress);
@@ -57,6 +62,11 @@ const sampleAvatarFace = time => {
   if (faceRestAt !== null && time >= faceRestAt) changeAvatarFace('present', time);
   const parameters = faceParameters(time);
   if (avatarExpression === 'present' && !faceTransition) return null;
+  if (playing && avatarExpression === 'connecting' && !faceTransition) {
+    const breath = 0.5 + 0.5 * Math.sin(Math.max(0, time - motionStartedAt) / 3100 * Math.PI * 2);
+    const height = 10.5 + 4.2 * breath;
+    return parameters.map(eye => momoEyeContour({ ...eye, height }));
+  }
   return parameters.map(momoEyeContour);
 };
 const setAvatarExpression = name => {

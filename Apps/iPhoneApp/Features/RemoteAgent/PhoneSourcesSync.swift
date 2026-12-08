@@ -24,7 +24,7 @@ extension PhoneSourcesReading {
 
 @MainActor @Observable
 final class PhoneSourcesSync {
-    struct Preference: Codable {
+    struct Preference: Codable, Sendable {
         var enabled = false
         var revision: Int64 = 0
         var pending: PhoneSourceSnapshot?
@@ -32,11 +32,22 @@ final class PhoneSourcesSync {
         var count = 0
         var availability = "disabled"
     }
-    private struct State: Codable { let workspaceID: UUID; var sources: [String: Preference] = [:] }
+    private struct State: Codable, Sendable { let workspaceID: UUID; var sources: [String: Preference] = [:] }
+    private actor SourcesDiskWriter {
+        private var latestGeneration: UInt64 = 0
+        func write(_ state: State, generation: UInt64, to url: URL) throws {
+            guard generation >= latestGeneration else { return }
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            latestGeneration = generation
+        }
+    }
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let reader: any PhoneSourcesReading
+    @ObservationIgnored private let diskWriter = SourcesDiskWriter()
+    @ObservationIgnored private var writeGeneration: UInt64 = 0
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var active = false
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
@@ -120,7 +131,7 @@ final class PhoneSourcesSync {
         do {
             try await reader.authorize(kind) // Only an explicit settings action may prompt.
             var next = preference(kind); next.enabled = true
-            try commit(next, kind)
+            try await commit(next, kind)
             if kind == .visits { try reader.setVisitsEnabled(true) }
             failures[kind] = nil
         } catch { failures[kind] = String(localized: "授权未完成，可在系统设置中检查权限。") }
@@ -133,7 +144,7 @@ final class PhoneSourcesSync {
         do {
             var next = preference(kind); next.enabled = false; next.revision += 1; next.count = 0
             next.availability = "disabled"; next.pending = snapshot(kind, next.revision, "disabled")
-            try commit(next, kind) // Durable revocation replaces an unsent enabled snapshot.
+            try await commit(next, kind) // Durable revocation replaces an unsent enabled snapshot.
             if kind == .visits { try reader.setVisitsEnabled(false) }
             try await deliver(kind)
             failures[kind] = nil
@@ -158,7 +169,7 @@ final class PhoneSourcesSync {
                 // Never replay personal data after system permission has been withdrawn.
                 if currentSaved.enabled && !["enabled", "foreground_only"].contains(access) {
                     var next = currentSaved; next.revision += 1; next.pending = snapshot(kind, next.revision, access)
-                    try commit(next, kind)
+                    try await commit(next, kind)
                 }
                 if !currentSaved.enabled || !["enabled", "foreground_only"].contains(access) {
                     try await deliver(kind)
@@ -172,7 +183,7 @@ final class PhoneSourcesSync {
                         if code == 409 {
                             recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
                         }
-                        try commit(recovered, kind)
+                        try await commit(recovered, kind)
                     }
                 }
                 guard preference(kind).enabled else { failures[kind] = nil; continue }
@@ -189,7 +200,7 @@ final class PhoneSourcesSync {
                 var next = preference(kind); next.revision += 1
                 next.pending = .init(device: deviceID, kind: kind, revision: next.revision, state: status,
                                      observedAt: now, windowStart: start, windowEnd: end, records: records)
-                try commit(next, kind)
+                try await commit(next, kind)
                 do {
                     try await deliver(kind)
                 } catch let AgentClientError.http(code, _, _, _) where code == 409 {
@@ -197,7 +208,7 @@ final class PhoneSourcesSync {
                     bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
                     bumped.pending = .init(device: deviceID, kind: kind, revision: bumped.revision, state: status,
                                            observedAt: now, windowStart: start, windowEnd: end, records: records)
-                    try commit(bumped, kind)
+                    try await commit(bumped, kind)
                     try await deliver(kind)
                 }
                 if ["enabled", "foreground_only"].contains(status) {
@@ -234,18 +245,21 @@ final class PhoneSourcesSync {
         try await client.syncPhoneSource(pending)
         var next = preference(kind); next.pending = nil; next.lastSynced = Date()
         next.count = pending.records.count; next.availability = pending.state
-        try commit(next, kind)
+        try await commit(next, kind)
     }
-    private func commit(_ value: Preference, _ kind: PhoneSourceKind) throws {
-        var next = state; next.sources[kind.rawValue] = value
-        try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        state = next
+    private func commit(_ value: Preference, _ kind: PhoneSourceKind) async throws {
+        var snapshot = state
+        snapshot.sources[kind.rawValue] = value
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        try await diskWriter.write(snapshot, generation: gen, to: file)
+        state.sources[kind.rawValue] = value
     }
 }
 
 @MainActor @Observable
 final class PhoneDeviceTelemetrySync {
-    private struct State: Codable {
+    private struct State: Codable, Sendable {
         let workspaceID: UUID
         var enabled = true
         var revision: Int64 = 0
@@ -254,11 +268,22 @@ final class PhoneDeviceTelemetrySync {
         var lastPhoneBatteryState: String?
         var lastWatchBatteryState: String?
     }
+    private actor TelemetryDiskWriter {
+        private var latestGeneration: UInt64 = 0
+        func write(_ state: State, generation: UInt64, to url: URL) throws {
+            guard generation >= latestGeneration else { return }
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            latestGeneration = generation
+        }
+    }
 
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let client: AgentClient
+    @ObservationIgnored private let diskWriter = TelemetryDiskWriter()
+    @ObservationIgnored private var writeGeneration: UInt64 = 0
     @ObservationIgnored private var expectedLibraryID: UUID?
     @ObservationIgnored private var latestWatchStatus: WatchStatusObservation?
     @ObservationIgnored private var polling: Task<Void, Never>?
@@ -298,7 +323,13 @@ final class PhoneDeviceTelemetrySync {
         } else {
             let initial = State(workspaceID: connection.workspaceID, enabled: true)
             state = initial
-            try? commit(initial)
+            writeGeneration &+= 1
+            let gen = writeGeneration
+            let writer = diskWriter
+            let targetFile = file
+            Task.detached(priority: .utility) {
+                try? await writer.write(initial, generation: gen, to: targetFile)
+            }
         }
         UIDevice.current.isBatteryMonitoringEnabled = true
         let names: [Notification.Name] = [
@@ -364,7 +395,7 @@ final class PhoneDeviceTelemetrySync {
         do {
             var next = state
             next.enabled = true
-            try commit(next)
+            try await commit(next)
             failure = nil
         } catch {
             failure = String(localized: "设置未保存，请重试。")
@@ -390,7 +421,7 @@ final class PhoneDeviceTelemetrySync {
                 phone: nil,
                 watch: nil
             )
-            try commit(next)
+            try await commit(next)
             do {
                 try await deliverPending()
             } catch let AgentClientError.http(code, _, _, _) where code == 409 {
@@ -405,7 +436,7 @@ final class PhoneDeviceTelemetrySync {
                     phone: nil,
                     watch: nil
                 )
-                try commit(bumped)
+                try await commit(bumped)
                 try await deliverPending()
             }
             failure = nil
@@ -444,7 +475,7 @@ final class PhoneDeviceTelemetrySync {
                             phone: nil,
                             watch: nil
                         )
-                        try commit(bumped)
+                        try await commit(bumped)
                         try await deliverPending()
                     }
                 } else if state.pending != nil {
@@ -456,7 +487,7 @@ final class PhoneDeviceTelemetrySync {
                         if code == 409 {
                             recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
                         }
-                        try commit(recovered)
+                        try await commit(recovered)
                     }
                 }
                 if state.enabled {
@@ -474,7 +505,7 @@ final class PhoneDeviceTelemetrySync {
                         phone: phone,
                         watch: watch
                     )
-                    try commit(next)
+                    try await commit(next)
                     do {
                         try await deliverPending()
                     } catch let AgentClientError.http(code, _, _, _) where code == 409 {
@@ -489,7 +520,7 @@ final class PhoneDeviceTelemetrySync {
                             phone: phone,
                             watch: watch
                         )
-                        try commit(bumped)
+                        try await commit(bumped)
                         try await deliverPending()
                     }
                 }
@@ -524,11 +555,13 @@ final class PhoneDeviceTelemetrySync {
         next.lastSynced = Date()
         next.lastPhoneBatteryState = pending.phone?.batteryState
         next.lastWatchBatteryState = pending.watch?.batteryState
-        try commit(next)
+        try await commit(next)
     }
 
-    private func commit(_ next: State) throws {
-        try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    private func commit(_ next: State) async throws {
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        try await diskWriter.write(next, generation: gen, to: file)
         state = next
     }
 

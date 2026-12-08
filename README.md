@@ -8,7 +8,7 @@
 
 *Local-First · Mac-as-Backend Architecture · Free Local CoreML Speech & Acoustic Context · Self-Organizing Living Memory*
 
-[![Version](https://img.shields.io/badge/version-v0.8.31-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.33-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20Models-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
@@ -35,7 +35,7 @@ Your **Mac serves as your private personal backend**—running Apple Silicon Cor
 
 - **A Living Memory That Organizes Itself**: Stop filing notes by hand. MoMo quietly distills your daily conversations into an Obsidian-style multi-level knowledge vault—connecting people, projects, and ideas automatically, keeping every memory one tap away from the original voice moment, and updating both notes and speaker names when you ask in plain language.
 - **Native Apple Silicon CoreML Speech & Dual-Engine Acoustic Life Context**: Runs `MOSS-Transcribe-Diarize 0.9B`, `ReDimNet2+`, `Silero VAD v6`, and **dual-engine ambient acoustic tagging** (Apple `SoundAnalysis` + `MIT/ast-finetuned-audioset` CoreML INT8) locally on Mac—distinguishing real conversations from background music/TV and capturing rich environmental context (rain, cafe, cooking, typing, transit, pets) to ground Dream memory reviews and daily illustrations.
-- **A Proactive Butler That Only Acts for *You***: Wake up to a concise **Morning Briefing**, and let Momo turn *your* spoken commitments into Apple Reminders, Calendar events, and Notes—anchored to your voiceprint so another speaker's remarks never end up on your to-do list.
+- **A Living Today Edition & Proactive Butler**: Open the dedicated **Today** tab each morning for your sleep & rhythm pulse, structured Work & Personal to-dos (with one-tap handoff to chat), and curated **For You** reading—while MoMo turns *your* spoken commitments into Apple Reminders, Calendar events, and Notes anchored to your voiceprint.
 - **Your Day as an Illustrated Visual Journal**: Turns meaningful moments, ambient atmosphere, and real places you visited into warm kiss-cut sticker illustrations and an interactive daily footprint map—making your life log something you genuinely enjoy looking back on, not a wall of raw transcripts.
 - **$0 Extra AI Bills — Reuse the Subscription You Already Own**: An all-day personal agent shouldn't rack up surprise API bills. Sign in with **OpenAI Codex** or **Claude** (or any custom API), switch providers anytime in one click, and run unlimited local speech, speaker, and acoustic models for **$0**.
 - **Rock-Solid Private Connectivity & Low-Latency Remote Desktop**: Stay connected to your home Mac from anywhere via built-in **Tailscale** private mesh or a persistent E2E-encrypted multiplexed WebSocket **Relay**—complete with multi-route priority racing, automatic better-route promotion, 2-strike heartbeat & liveness leases, silent-socket healing, `runtime_epoch` auto-resync, and zero-copy NV12 WebRTC remote desktop control.
@@ -44,24 +44,25 @@ Your **Mac serves as your private personal backend**—running Apple Silicon Cor
 
 ### Product Preview
 
-#### 1. Wrist Capture, Proactive Butler, Illustrated Journal & Mobile Memory (`watchOS` + `iOS`)
+#### 1. Wrist Capture, Chat, Living Today, Illustrated Journal & Mobile Memory (`watchOS` + `iOS`)
 
 <p align="center">
-  <img src="docs/assets/watch-and-iphone-en.png" width="100%" alt="Apple Watch recording screen next to three iPhones showing MoMo chat, the transcript timeline, and the memory vault." />
+  <img src="docs/assets/watch-and-iphone-en.png" width="100%" alt="Apple Watch recording screen next to four iPhones showing MoMo Chat, Today briefing and to-dos, the illustrated Transcripts timeline, and the Memories vault." />
 </p>
 
-- **Capture — Apple Watch All-Day Recording**: Hands-free wrist recording with live waveform, one-tap mute & bookmark, and fast automatic sync to iPhone.
-- **Ask MoMo — Proactive Butler & Morning Briefing**: Start each day with a tailored briefing and ask Momo anything across your conversations, tasks, and schedule.
-- **Look Back — Illustrated Journal & Timeline**: Browse daily life illustrations, footprint map, and speaker-aware transcripts with silence-skipping playback.
-- **Remember — Self-Organizing Memory Vault**: Explore multi-level project, people, and journal notes on the go, jump back to original audio, or refine memories in one sentence.
+- **Capture — Apple Watch All-Day Recording**: Pure, distraction-free wrist capture with a live dot-matrix waveform and fast automatic sync to iPhone.
+- **Ask MoMo — Context-Aware Chat**: Follow up on meetings or plan personal events in one sentence—MoMo already knows your commitments, preferences, and family details.
+- **Today — Living Daily Magazine**: Your morning rhythm, Today's Pulse, Work & Personal to-dos with one-tap chat handoff, and curated **For You** reading in one editorial view.
+- **Look Back — Illustrated Journal & Timeline**: Browse daily kiss-cut sticker illustrations, footprint map, and speaker-aware transcripts with silence-skipping playback.
+- **Remember — Self-Organizing Memory Vault**: Explore multi-level project, people, topic, and journal notes on the go, jump back to original audio, or refine memories in one sentence.
 
-#### 2. Self-Hosted Mac Hub, Living Memory Reader & Flexible AI Subscriptions (`macOS`)
+#### 2. Self-Hosted Mac Hub, Today Magazine & Living Memory Vault (`macOS`)
 
 <p align="center">
-  <img src="docs/assets/mac-agent-en.png" width="100%" alt="Two MoMo Agent windows on Mac: a chat that files reminders, overlapping a linked memory vault note." />
+  <img src="docs/assets/mac-agent-en.png" width="100%" alt="Two MoMo Agent windows on Mac: the editorial Today view with morning pulse and to-dos, overlapping the multi-level Memory Vault with linked notes and backlinks." />
 </p>
 
-- **Left — Chat That Gets Things Done**: Hear your spoken commitments turn into Apple Reminders automatically, or tell Momo in one sentence to split a note and sync a speaker voiceprint back to iPhone.
+- **Left — Today on Mac**: Read your morning briefing, follow Today's Pulse in a clean editorial layout, and manage Work & Personal to-dos alongside your day's recordings.
 - **Right — Multi-Level Memory Vault**: Browse your self-organized Markdown knowledge tree, follow bidirectional links and backlinks, replay cited voice clips, and switch across **Codex** or **Claude** subscriptions anytime.
 
 ---
@@ -169,6 +170,18 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 - [x] **v0.8.x — Dual-Engine Acoustic Context, Orca-Grade Connectivity & Low-Latency Remote Desktop**: `MIT/ast-finetuned-audioset` CoreML + Apple `SoundAnalysis` ambient scene tagging wired into Life Context, Dream & Illustrations; Orca/T3-grade multi-route & persistent E2E multiplexed Relay resilience (`runtime_epoch` resync, 2-strike heartbeat/liveness lease, silent-socket healing, live route promotion); and zero-copy NV12 WebRTC remote desktop.
 - [ ] **AirPods Seamless Route Switching**: Smooth automatic audio routing when wearing AirPods.
 - [ ] **Two-Way External Vault & Workflow Sync**: Direct two-way sync with external Obsidian vaults, Things 3, and local Git repositories.
+
+---
+
+### Star History
+
+<a href="https://www.star-history.com/?repos=Miri-Labs%2FMoMo-Agent&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=Miri-Labs/MoMo-Agent&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=Miri-Labs/MoMo-Agent&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/image?repos=Miri-Labs/MoMo-Agent&type=date&legend=top-left" width="100%" />
+  </picture>
+</a>
 
 ---
 

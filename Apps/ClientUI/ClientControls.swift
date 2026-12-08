@@ -306,6 +306,7 @@ struct ClientComposer: View {
                         inputID: inputID,
                         leadingPadding: store == nil ? 16 : 4,
                         controller: nativeController,
+                        draftScopeID: store.map(ObjectIdentifier.init),
                         externalRevision: store?.draftExternalRevision ?? fallbackExternalRevision,
                         readExternalText: { store?.draft ?? text },
                         onCommitText: { committed in
@@ -394,8 +395,8 @@ struct ClientComposer: View {
         Menu {
             Button("拍照", systemImage: "camera") { openCamera() }
                 .accessibilityIdentifier("assistant.attachments.camera")
-            Button("照片图库", systemImage: "photo.on.rectangle") { nativeController.blur(); showingPhotos = true }
-            Button("选择文件", systemImage: "doc") { nativeController.blur(); showingFiles = true }
+            Button("照片图库", systemImage: "photo.on.rectangle") { _ = flushComposerDraft(blur: true); showingPhotos = true }
+            Button("选择文件", systemImage: "doc") { _ = flushComposerDraft(blur: true); showingFiles = true }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 18, weight: .medium))
@@ -412,21 +413,28 @@ struct ClientComposer: View {
     }
 
     #if !os(macOS)
+    private func flushComposerDraft(blur: Bool) -> String {
+        let committed = nativeController.commitPendingText()
+        if let store {
+            if store.draft != committed {
+                store.setDraft(committed, fromUserTyping: true)
+            }
+        } else if text != committed {
+            text = committed
+        }
+        if blur {
+            nativeController.blur()
+        }
+        return committed
+    }
+
     private var voiceButton: some View {
         Button {
             guard let dictate else {
                 voice.failure = ChatVoiceFailure.unavailable.localizedDescription
                 return
             }
-            let committedBeforeVoice = nativeController.commitPendingText()
-            if let store {
-                if store.draft != committedBeforeVoice {
-                    store.setDraft(committedBeforeVoice, fromUserTyping: true)
-                }
-            } else if text != committedBeforeVoice {
-                text = committedBeforeVoice
-            }
-            nativeController.blur()
+            _ = flushComposerDraft(blur: true)
             onCompose()
             voice.start(recognize: dictate,
                         stopPlayback: stopPlayback) { result in
@@ -452,7 +460,7 @@ struct ClientComposer: View {
 
     private func openCamera() {
         guard cameraRequest == nil, !importingAttachments, attachments.count < 4 else { return }
-        nativeController.blur()
+        _ = flushComposerDraft(blur: true)
         cameraRequest = Task {
             defer { cameraRequest = nil }
             let failure = await ChatCameraPicker.authorizationFailure()
@@ -517,14 +525,7 @@ struct ClientComposer: View {
         .keyboardShortcut(.return, modifiers: .command)
         #else
         Button {
-            let finalText = nativeController.commitPendingText()
-            if let store {
-                if store.draft != finalText {
-                    store.setDraft(finalText, fromUserTyping: true)
-                }
-            } else if text != finalText {
-                text = finalText
-            }
+            let finalText = flushComposerDraft(blur: false)
             send()
             let remaining = store?.draft ?? text
             nativeHasText = !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -813,9 +814,9 @@ struct MemoryCardDigest: Equatable, Sendable {
         self.isNotebookMarkdown = ["briefing", "project", "journal", "person", "topic", "note"].contains(memory.kind)
             || (memory.path?.lowercased().hasSuffix(".md") == true)
         if memory.status == "stale" {
-            self.statusBadge = "原文已改变"
+            self.statusBadge = String(localized: "原文已改变")
         } else if memory.basis == "inferred" {
-            self.statusBadge = "模型推断"
+            self.statusBadge = String(localized: "模型推断")
         } else {
             self.statusBadge = nil
         }
@@ -1146,18 +1147,18 @@ struct MemoryVaultTree: Equatable, Sendable {
     static func localizedFolderSegmentName(_ raw: String, depth: Int) -> String {
         if depth == 0 {
             switch raw.lowercased() {
-            case "projects", "project": return "在研项目"
-            case "journal", "journals": return "每日日志"
-            case "people", "person": return "人物档案"
-            case "topics", "topic": return "专题活页"
-            case "core": return "核心记忆"
-            case "briefing": return "晨间简报"
+            case "projects", "project": return String(localized: "在研项目")
+            case "journal", "journals": return String(localized: "每日日志")
+            case "people", "person": return String(localized: "人物档案")
+            case "topics", "topic": return String(localized: "专题活页")
+            case "core": return String(localized: "核心记忆")
+            case "briefing": return String(localized: "晨间简报")
             default: break
             }
         }
         let knownFolderNames: [String: String] = [
-            "ai-user-research": "AI访谈与用研平台",
-            "momo-agent": "MoMo智能体",
+            "ai-user-research": String(localized: "AI访谈与用研平台"),
+            "momo-agent": String(localized: "MoMo智能体"),
         ]
         if let mapped = knownFolderNames[raw.lowercased()] {
             return mapped
@@ -1577,13 +1578,13 @@ extension MemoryCardDigest {
 
     private static func badgeTitleFallback(for kind: String) -> String {
         switch kind {
-        case "briefing": return "晨间简报"
-        case "project": return "在研项目活页"
-        case "journal": return "每日生活日志"
-        case "person": return "人物脉络笔记"
-        case "topic": return "主题活页笔记"
-        case "user": return "关于你的偏好"
-        default: return "核心记忆"
+        case "briefing": return String(localized: "晨间简报")
+        case "project": return String(localized: "在研项目活页")
+        case "journal": return String(localized: "每日生活日志")
+        case "person": return String(localized: "人物脉络笔记")
+        case "topic": return String(localized: "主题活页笔记")
+        case "user": return String(localized: "关于你的偏好")
+        default: return String(localized: "核心记忆")
         }
     }
 
@@ -1626,22 +1627,22 @@ extension MemoryCardDigest {
 
     static func humanizeNotebookPath(_ relPath: String) -> String {
         let lower = relPath.lowercased()
-        if lower == "briefing.md" { return "晨间简报" }
-        if lower == "memory.md" { return "核心记忆" }
-        if lower == "user.md" { return "关于你" }
+        if lower == "briefing.md" { return String(localized: "晨间简报") }
+        if lower == "memory.md" { return String(localized: "核心记忆") }
+        if lower == "user.md" { return String(localized: "关于你") }
         let parts = relPath.split(separator: "/")
         let filename = String(parts.last ?? Substring(relPath))
         let stem = filename.replacingOccurrences(of: #"\.md$"#, with: "", options: [.regularExpression, .caseInsensitive])
         let knownTitles: [String: String] = [
-            "ai-user-research": "AI访谈与用研平台",
-            "diary-study": "日记法",
-            "recruitment-freeze": "招募冻结",
-            "ceo-communication": "CEO沟通机制",
-            "industry-interviewer": "行业主持人",
-            "emotion-understanding": "情绪理解",
-            "overview": "在研项目总览",
-            "momo-agent": "MoMo智能体",
-            "fgd": "焦点小组(FGD)",
+            "ai-user-research": String(localized: "AI访谈与用研平台"),
+            "diary-study": String(localized: "日记法"),
+            "recruitment-freeze": String(localized: "招募冻结"),
+            "ceo-communication": String(localized: "CEO沟通机制"),
+            "industry-interviewer": String(localized: "行业主持人"),
+            "emotion-understanding": String(localized: "情绪理解"),
+            "overview": String(localized: "在研项目总览"),
+            "momo-agent": String(localized: "MoMo智能体"),
+            "fgd": String(localized: "焦点小组(FGD)"),
         ]
         if let mapped = knownTitles[stem.lowercased()] {
             return mapped
@@ -1850,7 +1851,7 @@ struct MemoryCardView: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(([digest.badge.title, digest.dateBadge, digest.statusBadge, digest.title]
-            .compactMap { $0 } + digest.highlights + [childCount > 0 ? (isExpanded ? "收起子项" : "展开子项") : "查看全文"]).joined(separator: "，"))
+            .compactMap { $0 } + digest.highlights + [childCount > 0 ? (isExpanded ? String(localized: "收起子项") : String(localized: "展开子项")) : String(localized: "查看全文")]).joined(separator: String(localized: "，")))
     }
 }
 
@@ -1962,12 +1963,12 @@ struct ClientMemoryContent: View {
 
     private func folderBreadcrumbTitle(for kind: String) -> String {
         switch kind {
-        case "project": return "在研项目"
-        case "briefing": return "晨间简报"
-        case "topic": return "专题活页"
-        case "person": return "人物档案"
-        case "journal": return "每日日志"
-        default: return "核心记忆"
+        case "project": return String(localized: "在研项目")
+        case "briefing": return String(localized: "晨间简报")
+        case "topic": return String(localized: "专题活页")
+        case "person": return String(localized: "人物档案")
+        case "journal": return String(localized: "每日日志")
+        default: return String(localized: "核心记忆")
         }
     }
 
@@ -1994,8 +1995,8 @@ struct ClientMemoryContent: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(onBack == nil)
-                            .help(backLabel ?? "后退")
-                            .accessibilityLabel(backLabel ?? "返回")
+                            .help(backLabel ?? String(localized: "后退"))
+                            .accessibilityLabel(backLabel ?? String(localized: "返回"))
 
                             if onForward != nil {
                                 Button {
@@ -2081,7 +2082,7 @@ struct ClientMemoryContent: View {
                             MemoryCardDigest.copyToPasteboard(memory.text)
                             copied = true
                         } label: {
-                            Label(copied ? "已复制 Markdown" : "复制 Markdown", systemImage: "doc.on.doc")
+                            Label(copied ? String(localized: "已复制 Markdown") : String(localized: "复制 Markdown"), systemImage: "doc.on.doc")
                         }
                         #if os(macOS)
                         Button {
@@ -2097,7 +2098,7 @@ struct ClientMemoryContent: View {
                         if let onDelete {
                             Divider()
                             Button(role: .destructive, action: onDelete) {
-                                Label(memory.kind == "person" ? "删除该人物" : "忘记这条记忆", systemImage: "trash")
+                                Label(memory.kind == "person" ? String(localized: "删除该人物") : String(localized: "忘记这条记忆"), systemImage: "trash")
                             }
                         }
                     } label: {
@@ -2525,7 +2526,7 @@ struct ClientMemoryContent: View {
                 try await handler(fullPrompt)
                 instructionDraft = ""
                 setInstructionBarPresented(false)
-                instructionReceipt = "已交给 MoMo 修正记忆与说话人（可在聊天页查看进度，完成后将自动同步）"
+                instructionReceipt = String(localized: "已交给 MoMo 修正记忆与说话人（可在聊天页查看进度，完成后将自动同步）")
             } catch {
                 instructionError = error.localizedDescription
             }
@@ -2615,13 +2616,13 @@ enum DreamMemoryCategory: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .all: return "目录"
-        case .project: return "在研项目"
-        case .briefing: return "晨间简报"
-        case .topic: return "主题"
-        case .person: return "人物"
-        case .journal: return "每日日志"
-        case .core: return "核心记忆"
+        case .all: return String(localized: "目录")
+        case .project: return String(localized: "在研项目")
+        case .briefing: return String(localized: "晨间简报")
+        case .topic: return String(localized: "主题")
+        case .person: return String(localized: "人物")
+        case .journal: return String(localized: "每日日志")
+        case .core: return String(localized: "核心记忆")
         }
     }
 
@@ -2669,11 +2670,11 @@ enum DreamMemoryCategory: String, CaseIterable, Identifiable {
             return hit.folders
         }
         let specs: [(id: String, title: String, subtitle: String?, filter: (ContextMemory) -> Bool)] = [
-            ("project", "在研项目", "项目与关联专题、人物", { $0.kind == "project" }),
-            ("topic", "专题活页", "专项方法论与决策脉络", { $0.kind == "topic" }),
-            ("person", "人物档案", "协作伙伴与说话人档案", { $0.kind == "person" }),
-            ("journal", "每日日志", "按日归档的时空记录", { $0.kind == "journal" }),
-            ("core", "核心记忆", "跨会话长期锚点与偏好", { $0.kind == "memory" || $0.kind == "user" }),
+            ("project", String(localized: "在研项目"), String(localized: "项目与关联专题、人物"), { $0.kind == "project" }),
+            ("topic", String(localized: "专题活页"), String(localized: "专项方法论与决策脉络"), { $0.kind == "topic" }),
+            ("person", String(localized: "人物档案"), String(localized: "协作伙伴与说话人档案"), { $0.kind == "person" }),
+            ("journal", String(localized: "每日日志"), String(localized: "按日归档的时空记录"), { $0.kind == "journal" }),
+            ("core", String(localized: "核心记忆"), String(localized: "跨会话长期锚点与偏好"), { $0.kind == "memory" || $0.kind == "user" }),
         ]
         var folders: [DreamMemorySection] = []
         for spec in specs {
@@ -2715,18 +2716,18 @@ enum DreamMemoryCategory: String, CaseIterable, Identifiable {
 
     static func badge(for memory: ContextMemory) -> (title: String, symbol: String) {
         switch memory.kind {
-        case "briefing": return ("晨间简报", "sun.max")
-        case "project": return ("项目活页", "doc.text")
-        case "journal": return ("每日日志", "calendar")
-        case "person": return ("人物档案", "person")
-        case "topic": return ("专题活页", "doc.text")
+        case "briefing": return (String(localized: "晨间简报"), "sun.max")
+        case "project": return (String(localized: "项目活页"), "doc.text")
+        case "journal": return (String(localized: "每日日志"), "calendar")
+        case "person": return (String(localized: "人物档案"), "person")
+        case "topic": return (String(localized: "专题活页"), "doc.text")
         case "note":
             if let seg = MemoryVaultTree.directorySegments(for: memory).first {
                 return (seg, "doc.text")
             }
-            return ("知识活页", "doc.text")
-        case "user": return ("关于你", "person.crop.circle")
-        default: return ("核心记忆", "brain")
+            return (String(localized: "知识活页"), "doc.text")
+        case "user": return (String(localized: "关于你"), "person.crop.circle")
+        default: return (String(localized: "核心记忆"), "brain")
         }
     }
 
@@ -2769,12 +2770,12 @@ enum DreamMemoryCategory: String, CaseIterable, Identifiable {
         let notebooks = sortMemories(filtered.filter { ["briefing", "project", "journal", "topic", "person"].contains($0.kind) })
         let coreItems = sortMemories(filtered.filter { !["briefing", "project", "journal", "topic", "person"].contains($0.kind) })
         if notebooks.isEmpty {
-            return [DreamMemorySection(id: "core", title: "核心记忆", subtitle: nil, items: coreItems)]
+            return [DreamMemorySection(id: "core", title: String(localized: "核心记忆"), subtitle: nil, items: coreItems)]
         }
         var result: [DreamMemorySection] = [
             DreamMemorySection(
                 id: "notebook",
-                title: "手账活页",
+                title: String(localized: "手账活页"),
                 subtitle: nil,
                 items: notebooks
             )
@@ -2783,7 +2784,7 @@ enum DreamMemoryCategory: String, CaseIterable, Identifiable {
             result.append(
                 DreamMemorySection(
                     id: "core",
-                    title: "核心记忆",
+                    title: String(localized: "核心记忆"),
                     subtitle: nil,
                     items: coreItems
                 )
@@ -3935,7 +3936,7 @@ struct MemoryNotePreviewSheet: View {
                         memory = $0
                     },
                     onSelectLinkedMemory: { pushMemory($0) },
-                    backLabel: "后退",
+                    backLabel: String(localized: "后退"),
                     onBack: backAction,
                     canGoForward: !forwardStack.isEmpty,
                     onForward: forwardAction,

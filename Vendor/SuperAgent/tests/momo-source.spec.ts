@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { Setup } from '../src/app/setup.ts'
+import { candidateCard } from '../src/app/links.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
@@ -156,6 +157,7 @@ describe('momoKind policy and loopback bridge', () => {
 
     const outboundReceived: unknown[] = []
     const seenHeaders: string[] = []
+    const seenContextQueries: string[] = []
     const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
       seenHeaders.push(String(req.headers['x-momo-bridge'] ?? ''))
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -172,6 +174,7 @@ describe('momoKind policy and loopback bridge', () => {
         return
       }
       if (req.method === 'GET' && url.pathname === '/momo/internal/superagent/context') {
+        seenContextQueries.push(url.searchParams.get('include_body') ?? '')
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
           messages: [
@@ -230,6 +233,91 @@ describe('momoKind policy and loopback bridge', () => {
       const contextPage = await momoThreadContext.read(commands, ingested[0]!, 'thread', undefined, config)
       expect(contextPage.messages).toHaveLength(2)
       expect(contextPage.body).toEqual({ source_id: 's1' })
+      await momoThreadContext.read(commands, ingested[0]!, 'thread', undefined, config, { includeBody: false })
+      expect(seenContextQueries).toEqual(['', '0'])
+
+      const linkHost = {
+        commands,
+        lifetime: new AbortController().signal,
+        links: { get: () => undefined, set: () => {} } as never,
+        sources: { find: () => ({ threads: [] }), repliesTo: () => undefined } as never,
+        store: {
+          settings: () => SettingsSchema.parse({ sources: { github: { enabled: false, config: {} }, momo: { enabled: true, config: {} } } }),
+          triggers: { get: () => undefined, disposition: () => undefined } as never,
+          threads: { get: () => undefined } as never,
+          tickets: { get: () => undefined } as never,
+        },
+      }
+      // Untruncated single-trigger transcript card permits card-level orchestrator_route(ignore).
+      const card = await candidateCard(linkHost, {
+        evalId: 'eval-1',
+        thread: emptyThread('transcript:s1'),
+        triggers: [ingested[0]!],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(card).not.toHaveProperty('chars')
+      expect(card).not.toHaveProperty('read')
+      expect(String(card.next_action)).toContain('orchestrator_route(ignore)')
+      expect(String(card.next_action)).toContain('orchestrator_eval')
+
+      // Single-trigger coalesced transcript card (~1200 chars, <=2400) fits untruncated and permits card-level orchestrator_route(ignore).
+      const mediumTranscript = { ...ingested[0]!, id: 'momo:m1-medium', text: '这是一段持续录音的日常闲聊内容。'.repeat(75) }
+      expect(mediumTranscript.text.length).toBe(1200)
+      const mediumCard = await candidateCard(linkHost, {
+        evalId: 'eval-1b',
+        thread: emptyThread('transcript:s1'),
+        triggers: [mediumTranscript],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(mediumCard).not.toHaveProperty('chars')
+      expect(mediumCard).not.toHaveProperty('read')
+      expect(String(mediumCard.next_action)).toContain('orchestrator_route(ignore)')
+      expect(String(mediumCard.next_action)).toContain('orchestrator_eval')
+
+      // Truncated transcript card (>2400 chars, carries chars/read) must require orchestrator_eval and forbid card-only ignore.
+      const longTranscript = { ...ingested[0]!, id: 'momo:m1-long', text: '长录音讨论内容，后面还有关键承诺与行动项。'.repeat(130) }
+      expect(longTranscript.text.length).toBeGreaterThan(2400)
+      const truncatedCard = await candidateCard(linkHost, {
+        evalId: 'eval-2',
+        thread: emptyThread('transcript:s1'),
+        triggers: [longTranscript],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(truncatedCard).toMatchObject({ chars: longTranscript.text.length, read: 'trigger/momo:m1-long' })
+      expect(String(truncatedCard.next_action)).not.toContain('orchestrator_route(ignore)')
+      expect(String(truncatedCard.next_action)).toContain('orchestrator_eval')
+      expect(String(truncatedCard.next_action)).toContain('do not ignore from the card alone')
+
+      // Batched transcript card (multiple triggers) also requires orchestrator_eval rather than card-only ignore.
+      const batchedCard = await candidateCard(linkHost, {
+        evalId: 'eval-3',
+        thread: emptyThread('transcript:s1'),
+        triggers: [{ ...ingested[0]!, id: 'momo:m1-prev' }, ingested[0]!],
+        strength: 'inferred',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(batchedCard).toHaveProperty('batch')
+      expect(String(batchedCard.next_action)).not.toContain('orchestrator_route(ignore)')
+      expect(String(batchedCard.next_action)).toContain('orchestrator_eval')
+
+      // Non-transcript triggers (e.g. chat/life_signals) retain the 600-char inline card cap.
+      const longChat = { ...ingested[1]!, id: 'momo:m2-long', text: 'a'.repeat(800) }
+      const chatCard = await candidateCard(linkHost, {
+        evalId: 'eval-4',
+        thread: emptyThread('chat:main'),
+        triggers: [longChat],
+        strength: 'explicit',
+        policyVersion: 'v1',
+        tickets: [],
+      })
+      expect(chatCard).toMatchObject({ chars: 800, read: 'trigger/momo:m2-long' })
 
       const sent = await sendMomo({ commands }, {
         id: 'reply-1',

@@ -321,6 +321,46 @@
       "perspective": 0.2,
       "eyeMotion": "none",
       "bodyMotion": "none"
+    },
+    "connectLow": {
+      "id": "connectLow",
+      "headX": 2,
+      "headY": -7,
+      "headZ": -2.8,
+      "widthLeft": 17,
+      "widthRight": 17,
+      "heightLeft": 29,
+      "heightRight": 28,
+      "spacing": 66,
+      "positionXLeft": 0,
+      "positionXRight": 0,
+      "positionYLeft": 12,
+      "positionYRight": 9,
+      "leftAngle": 0,
+      "rightAngle": 0,
+      "perspective": 0.2,
+      "eyeMotion": "none",
+      "bodyMotion": "none"
+    },
+    "connectHigh": {
+      "id": "connectHigh",
+      "headX": 7.5,
+      "headY": 7,
+      "headZ": 2.8,
+      "widthLeft": 17,
+      "widthRight": 17,
+      "heightLeft": 29,
+      "heightRight": 28,
+      "spacing": 66,
+      "positionXLeft": 0,
+      "positionXRight": 0,
+      "positionYLeft": 12,
+      "positionYRight": 9,
+      "leftAngle": 0,
+      "rightAngle": 0,
+      "perspective": 0.2,
+      "eyeMotion": "none",
+      "bodyMotion": "none"
     }
   },
   "animations": {
@@ -482,6 +522,32 @@
           "expressionId": "attentiveRight",
           "holdMs": 0,
           "transitionMs": 1900,
+          "transition": "smooth"
+        }
+      ]
+    },
+    "connecting": {
+      "name": "Connecting",
+      "description": "A calm centered breathing nod while establishing connection to Mac.",
+      "playbackMode": "pingPong",
+      "blink": {
+        "enabled": false,
+        "initialDelayMs": 6000,
+        "minIntervalMs": 6000,
+        "maxIntervalMs": 8000,
+        "durationMs": 180
+      },
+      "steps": [
+        {
+          "expressionId": "connectLow",
+          "holdMs": 0,
+          "transitionMs": 1650,
+          "transition": "smooth"
+        },
+        {
+          "expressionId": "connectHigh",
+          "holdMs": 0,
+          "transitionMs": 1650,
           "transition": "smooth"
         }
       ]

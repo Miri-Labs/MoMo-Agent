@@ -1,23 +1,32 @@
 # README product showcase
 
-`docs/assets/watch-and-iphone-{en,zh}.png` and `docs/assets/mac-agent-{en,zh}.png` are rendered by [render.py](render.py) from the real app screenshots in [screens/](screens/).
+`docs/assets/watch-and-iphone-{en,zh}.png` and `docs/assets/mac-agent-{en,zh}.png` are rendered by [render.py](render.py) from real app screenshots in [screens/](screens/), captured against the isolated fictional demo server in [demo/](demo/).
 
 ## Style
 
 - Light `#F5F5F7` background, SF Pro / PingFang type, one headline and one short subhead.
-- Devices share one row and one caption baseline. Each caption is a short title and one gray line; no numbering or `·` lists.
-- Mac windows keep their own chrome, with colored traffic lights and a soft window shadow. The front window covers only the back window's duplicate sidebar.
-- Screenshots are placed without upscaling beyond about 1.05×. Re-capture a screen before making it larger.
+- Mobile image: Apple Watch + four iPhones (Chat, Today, Transcripts, Memories) in one row with one shared caption baseline. No numbering or `·` lists.
+- Mac image: two overlapping Retina windows (Today in front, Memory Vault behind), with native macOS traffic lights and soft window shadows. The front window hides only the back window's duplicate icon rail.
+- All source screens are captured at native Retina resolution (`1206×2622` iPhone, `416×496` Watch, `2120×1504` Mac) so rendering always downsamples cleanly without upscaling.
 
-## Sources
+## Capturing fresh screens
 
-| File | Origin |
-| --- | --- |
-| `screens/iphone-*-{en,zh}.png` | Simulator screens cropped from the 2026-11-11 README artwork (340 × 738, 0.28× of 1206 × 2622). |
-| `screens/mac-*-{en,zh}.png` | Mac window captures cropped from the same artwork (1136 × 806). |
-| `screens/watch-recording-{en,zh}.png` | Native 46 mm Watch screenshots (416 × 496). |
+The demo dataset in `demo/content.py` and `demo/images/` is 100% fictional (invented people, projects, places, and generated artwork) and never reads real user data.
 
-The English screens still contain some Chinese demo content. Replace them with fresh English captures at native resolution when a demo dataset is available, then re-run the script.
+1. Start the loopback demo server (`zh` or `en`):
+   ```sh
+   python3 docs/design/readme-showcase/demo/server.py --lang en --port 19410 --dir /tmp/momo-readme-demo-en
+   ```
+2. **iPhone (`1206×2622`)**: Build `MoMoAgent` (Debug, iOS Simulator), boot an iPhone 18 Pro simulator with `simctl status_bar ... --time 9:41 --batteryState discharging --batteryLevel 100`, and launch each tab via `demo/launch-phone.sh <udid> <demo-dir> <chat|today|transcripts|memory> <zh|en>`.
+3. **Apple Watch (`416×496`)**: Build `MoMoAgentWatch` (Debug, watchOS Simulator) and launch with `MOMO_WATCH_TEST_RUN_ID=<uuid>` and `MOMO_WATCH_TEST_AUTOSTART=1`.
+4. **Mac (`2120×1504`)**: Build `MoMoAgentMacBeta` (Beta) and run in isolated live-preview mode with `--snapshot`:
+   ```sh
+   MOMO_UI_PREVIEW=1 MOMO_PREVIEW_MEMORY_ID=n0 MOMO_PREVIEW_OPEN_DETAIL=1 \
+     "/path/to/MoMo Agent Beta.app/Contents/MacOS/MoMoAgentMac" \
+     --data-dir /tmp/momo-readme-demo-en/mac --selection memory \
+     --snapshot docs/design/readme-showcase/screens/mac-memories-en.png \
+     -AppleLanguages "(en)" -AppleLocale en_US
+   ```
 
 ## Render
 

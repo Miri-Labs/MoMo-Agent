@@ -13,9 +13,47 @@ import memory_review as review
 import transcript_ingestion as ingestion
 
 
-# Each evidence page is at most ~32 KB. A fresh model session bounds replay
-# and context growth while all batches share the original frozen snapshot.
 PAGES_PER_RUN = 4
+# Large recordings (>3 raw 32KB batches) are passed as lightweight time-window pointers
+# instead of pre-sliced pages; the Dream agent inspects them on demand via read_recording / subagent.
+AUTONOMOUS_DIGEST_PAGE_THRESHOLD = 3
+
+
+def _build_recording_window_pointer(store, source_job, source_batches):
+    """Lightweight factual pointer for a large recording; lets the agent explore via read_recording or subagent."""
+    all_parts = [p for b in source_batches for p in (b.get("passages") or [])]
+    if not all_parts:
+        return None
+    row = store.source(source_job["source_id"], source_job["source_revision"])
+    times = [float(p["recorded_at"]) for p in all_parts if isinstance(p.get("recorded_at"), (int, float))]
+    min_ts, max_ts = (min(times), max(times)) if times else (0.0, 0.0)
+    tz = _dt.datetime.fromtimestamp(max_ts).astimezone().tzinfo or _dt.timezone.utc
+    speakers: dict[str, dict] = {}
+    for p in all_parts:
+        spk = str(p.get("speaker") or "").strip() or ("我" if p.get("is_owner") else "未标注")
+        role = str(p.get("speaker_role") or "unattributed")
+        st = speakers.setdefault(spk, {"name": spk, "role": role, "spans": 0})
+        st["spans"] += 1
+        if role != "unattributed":
+            st["role"] = role
+    return {
+        "mode": "recording_window_pointer",
+        "source_id": source_job["source_id"],
+        "source_revision": source_job["source_revision"],
+        "generated_at": row["updated"],
+        "raw_page_count": len(source_batches),
+        "unread_span_count": len(all_parts),
+        "unread_text_chars": sum(len(str(p.get("text") or "")) for p in all_parts),
+        "time_window": {
+            "start_local": _dt.datetime.fromtimestamp(min_ts, tz).strftime("%Y-%m-%d %H:%M"),
+            "end_local": _dt.datetime.fromtimestamp(max_ts, tz).strftime("%Y-%m-%d %H:%M"),
+        },
+        "speakers": sorted(speakers.values(), key=lambda s: (0 if s["role"] != "unattributed" else 1, -s["spans"]))[:14],
+        "guidance": (
+            f"Large recording ({len(source_batches)} raw pages, {len(all_parts)} spans) in this window. "
+            "Use `read_recording(source_id, source_revision, offset, limit)`, `search_recordings`, or spawn a read-only `subagent` to inspect substantive segments."
+        ),
+    }
 
 
 def _health_and_activity_summary(store, now):
@@ -221,9 +259,12 @@ def enqueue(store, data, now, manual=False):
                 if not has_source:
                     return None, False
 
+        last_dream_at = float(last.get("at") or 0.0)
+        window_start = last_dream_at if (last_dream_at > 0 and last_dream_at < now) else max(0.0, float(now) - review.DREAM_INTERVAL)
         payload = {"daily": True, "signature": stamp, "source_revision": store.revision,
                    "chat_cursor": cursor, "chat_through": through if chat else None,
-                   "recording_queue": digest(canonical([j["id"] for j in jobs]))}
+                   "recording_queue": digest(canonical([j["id"] for j in jobs])),
+                   "window_start": window_start, "window_end": float(now)}
         if manual:
             payload["manual_requested_at"] = now
         job = review.enqueue(store, "dream", payload)
@@ -246,6 +287,12 @@ def enqueue(store, data, now, manual=False):
             store.db.execute("INSERT INTO daily_review_pages(review_id,page,job_id,evidence) VALUES(?,?,?,?)",
                              (job["id"], page, job_id, canonical(batch)))
 
+        # Prune orphaned pages left behind by old finished/superseded reviews.
+        store.db.execute("""DELETE FROM daily_review_pages WHERE review_id NOT IN (
+            SELECT COALESCE(json_extract(input,'$.snapshot_id'), id) FROM memory_reviews
+            WHERE state IN ('pending','running')
+        )""")
+
         while chat:
             append(None, chat)
             if not chat["remaining"]:
@@ -253,7 +300,19 @@ def enqueue(store, data, now, manual=False):
             chat = review.chat_batch(store, data, chat["cursor"], through)
         for source_job in jobs:
             job_id = source_job["id"]
-            for batch in ingestion.batches(store, source_job):
+            source_batches = list(ingestion.batches(store, source_job))
+            non_empty = [b for b in source_batches if b["passages"]]
+            if not non_empty:
+                if source_batches:
+                    store.db.execute("UPDATE jobs SET input=? WHERE id=?", (canonical(source_batches[0]), job_id))
+                    ingestion.finish_in_transaction(store, source_job, None)
+                continue
+            if len(non_empty) > AUTONOMOUS_DIGEST_PAGE_THRESHOLD:
+                pointer_page = _build_recording_window_pointer(store, source_job, non_empty)
+                if pointer_page is not None:
+                    append(job_id, pointer_page)
+                    continue
+            for batch in source_batches:
                 if batch["passages"]:
                     append(job_id, batch)
                 else:
@@ -357,27 +416,35 @@ def prompt(store, job):
     page = store.db.execute("SELECT MIN(page) FROM daily_review_pages WHERE review_id=? AND page>?",
                             (snapshot, payload.get("resume_after", 0))).fetchone()[0]
     evidence = read_page(store, job["id"], page or 1)
-    if not evidence["has_more_batches"] and payload.get("continuation_of"):
+    if not evidence["has_more_batches"]:
         import time as _time
         from life_pulse import compute_proactive_engagement_feedback
         from morning_briefing import compute_health_rhythm_digest, recent_recordings_digest
         now_ts = _time.time()
+        win_start = float(payload.get("window_start") or (now_ts - review.DREAM_INTERVAL))
+        win_end = float(payload.get("window_end") or now_ts)
         synth_rhythm = compute_health_rhythm_digest(store, now_ts)
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
         synth_acoustics = _acoustic_timeline_summary(store, now_ts)
         synth_proactive_fb = compute_proactive_engagement_feedback(store.directory.parent, now_ts=now_ts)
-        if synth_rhythm or synth_recs or synth_acoustics or synth_proactive_fb:
-            evidence["final_synthesis_context"] = {
-                "health_rhythm": synth_rhythm,
-                "recent_recordings_30h": synth_recs,
-                **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
-                **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
-            }
-    instruction = ("逐页处理本批证据。确认本页需要的写入均已成功，或确实无需写入后，再用 read_daily_evidence "
-                   "传 review_id、page=next_page 和 completed_page=当前页码。最后一页用最终回执确认。")
-    scope = "读完本批所有证据后，执行当天的全局整理。\n" + review.DREAM_INSTRUCTION
-    if evidence["has_more_batches"]:
-        scope = "本批只核对当前证据、订正归属、更新涉及的记忆和笔记。全局整理和晨报留给末批。"
+        evidence["final_synthesis_context"] = {
+            "review_window": {
+                "since": win_start,
+                "until": win_end,
+                "since_local": _time.strftime("%Y-%m-%d %H:%M", _time.localtime(win_start)),
+                "until_local": _time.strftime("%Y-%m-%d %H:%M", _time.localtime(win_end)),
+            },
+            "people": review.people_context(store, store.directory.parent, days=14, now=now_ts),
+            **({"health_rhythm": synth_rhythm} if synth_rhythm else {}),
+            **({"recent_recordings_30h": synth_recs} if synth_recs else {}),
+            **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
+            **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
+        }
+    instruction = ("逐页处理本批证据。当 `next_page` 不为 `null` 时，确认本页写入后调用 read_daily_evidence(review_id, page=next_page, completed_page=当前页码)；"
+                   "当 `next_page` 为 `null` 时不再调用 read_daily_evidence，直接返回最终 JSON 回执。")
+    scope = review.DREAM_INSTRUCTION if not evidence["has_more_batches"] else (
+        "本批为中间证据页：跳过纯背景音乐/短视频噪音，按需更新涉及的 `journal/`、`people/` 与 `projects/`；全局盘点留给末批。"
+    )
     if job["attempt"]:
         instruction += "这是中断后的续跑。先核对之前已落盘的写入与目标笔记；保留已完成的修改。"
         _, targets = previous_writes(store, job)
@@ -413,7 +480,21 @@ def finish_in_transaction(store, job, receipt):
         source_job = store.db.execute("SELECT * FROM jobs WHERE id=? AND state='pending'", (row["job_id"],)).fetchone()
         source = store.db.execute("SELECT revision,deleted FROM sources WHERE id=?", (batch["source_id"],)).fetchone()
         if source_job and source and not source["deleted"] and source["revision"] == batch["source_revision"]:
-            store.db.execute("UPDATE jobs SET input=? WHERE id=?", (row["evidence"], source_job["id"]))
+            if batch.get("mode") in ("recording_window_pointer", "autonomous_source_digest"):
+                ack_payload = {
+                    "source_id": batch["source_id"],
+                    "source_revision": batch["source_revision"],
+                    "mode": "recording_window_pointer",
+                    "passages": [
+                        {"id": p["id"], "hash": p["hash"]}
+                        for b in ingestion.batches(store, source_job)
+                        for p in (b.get("passages") or [])
+                    ],
+                    "remaining_parts": 0,
+                }
+                store.db.execute("UPDATE jobs SET input=? WHERE id=?", (canonical(ack_payload), source_job["id"]))
+            else:
+                store.db.execute("UPDATE jobs SET input=? WHERE id=?", (row["evidence"], source_job["id"]))
             ingestion.finish_in_transaction(store, source_job, {"daily_review_id": job["id"], "page": row["page"]})
     if cursor is not None:
         review.set_state(store, "chat_cursor", cursor)
@@ -424,7 +505,6 @@ def finish_in_transaction(store, job, receipt):
         continuation = str(uuid.uuid5(uuid.NAMESPACE_URL, job["id"] + ":continue"))
         payload["snapshot_id"] = snapshot
         payload.pop("resume_after", None)
-        payload.pop("manual_requested_at", None)
         payload.pop("retry_after", None)
         payload.pop("retry_of", None)
         payload["continuation_of"] = job["id"]

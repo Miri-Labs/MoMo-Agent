@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -86,10 +88,78 @@ class RepeatedToolRead(RuntimeError):
     """A tool loop stopped making progress on the current turn."""
 
 
+@dataclass(frozen=True)
+class _TranscriptWindowConfig:
+    """Bounded coalescing thresholds for live ambient transcript buffering."""
+
+    silence_seconds: float
+    min_silence_chars: int
+    max_window_seconds: float
+    max_buffer_chars: int
+    catchup_lag_seconds: float
+    tick_seconds: float
+
+    def should_flush(self, *, silence_elapsed: float, window_elapsed: float, total_chars: int) -> bool:
+        return (
+            (silence_elapsed >= self.silence_seconds and total_chars >= self.min_silence_chars)
+            or window_elapsed >= self.max_window_seconds
+            or total_chars >= self.max_buffer_chars
+        )
+
+
+def _split_transcript_trigger_text(raw_text: str) -> tuple[str, list[str], list[str], list[str]]:
+    """Split a transcript trigger into (header, new_body_lines, meta_notes, prior_context_lines)."""
+    hdr: list[str] = []
+    body_lines: list[str] = []
+    meta_notes: list[str] = []
+    prior_lines: list[str] = []
+    in_prior = False
+    saw_body = False
+    for line in raw_text.strip().splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[MoMo 同步录音转写 |") and not saw_body and not hdr:
+            hdr.append(stripped)
+            continue
+        if (
+            stripped.startswith("[⚠️")
+            or stripped.startswith("[日期参考：")
+            or stripped.startswith("[近期相关工单：")
+            or stripped.startswith("[说话人归属提醒：")
+        ):
+            meta_notes.append(stripped)
+            continue
+        if stripped == "[近期前文参考]":
+            in_prior = True
+            continue
+        if stripped == "[本次新增转写]":
+            in_prior = False
+            continue
+        if in_prior:
+            prior_lines.append(stripped)
+        else:
+            saw_body = True
+            body_lines.append(stripped)
+    return "\n".join(hdr), body_lines, meta_notes, prior_lines
+
+
 _EVIDENCE_READS = frozenset({
     "search_memory", "read_memory_evidence",
     "read_recording", "list_recordings", "search_recordings", "phone_context",
     "session_search", "read_memory_notebook", "list_memory_notebooks", "read_daily_evidence",
+    "list_connector_activity", "list_people_roster",
+})
+_MEMORY_READ_OPS = frozenset({
+    "search_memory", "read_memory_evidence", "search_recordings",
+    "list_memory_notebooks", "read_memory_notebook",
+    "list_recordings", "read_recording", "list_connector_activity",
+    "list_people_roster", "phone_context", "session_search",
+})
+_MEMORY_WRITE_OPS = frozenset({
+    "write_memory_notebook", "move_memory_notebook", "remove_memory_notebook",
+    "update_core_memory", "exclude_recording_speaker", "relabel_recording_speakers",
+    "read_daily_evidence",
 })
 
 
@@ -393,24 +463,19 @@ class BridgeStore:
                 [],
             ).append(row)
 
-        def _split_header_and_body(raw_text: str) -> tuple[str, str]:
-            lines = raw_text.strip().splitlines()
-            hdr: list[str] = []
-            idx = 0
-            while idx < len(lines):
-                stripped = lines[idx].strip()
-                if (
-                    stripped.startswith("[MoMo 同步录音转写 |")
-                    or stripped.startswith("[⚠️")
-                    or stripped.startswith("[日期参考：")
-                    or stripped.startswith("[近期相关工单：")
-                    or stripped.startswith("[说话人归属提醒：")
-                ):
-                    hdr.append(stripped)
-                    idx += 1
-                else:
-                    break
-            return "\n".join(hdr), "\n".join(lines[idx:]).strip()
+        def _render_merged(sid: str, bucket_rows: list[sqlite3.Row], bucket_lines: list[str]) -> str:
+            keep = bucket_rows[-1]
+            title = str(keep["title"] or sid)
+            keep_hdr, _, keep_meta, _ = _split_transcript_trigger_text(str(keep["text"] or ""))
+            _, _, _, first_prior = _split_transcript_trigger_text(str(bucket_rows[0]["text"] or ""))
+            hdr_block = keep_hdr or f"[MoMo 同步录音转写 | source_id={sid} | 标题={title}]"
+            merged_body = "\n".join(bucket_lines)
+            body_block = f"[本次新增转写]\n{merged_body}" if first_prior else merged_body
+            trailing = list(keep_meta)
+            if first_prior:
+                trailing.append("[近期前文参考]\n" + "\n".join(first_prior))
+            trailing_block = ("\n" + "\n".join(trailing)) if trailing else ""
+            return f"{hdr_block}\n{body_block}{trailing_block}"
 
         to_delete: list[int] = []
         to_update: list[tuple[str, int]] = []
@@ -421,18 +486,16 @@ class BridgeStore:
             bucket_lines: list[str] = []
             bucket_chars = 0
             for item in group:
-                _, body = _split_header_and_body(str(item["text"] or ""))
+                _, body_lines, _, _ = _split_transcript_trigger_text(str(item["text"] or ""))
+                body = "\n".join(body_lines).strip()
                 if not body:
                     to_delete.append(int(item["seq"]))
                     continue
                 if bucket_rows and bucket_chars + len(body) + 1 > max_chars:
-                    keep = bucket_rows[-1]
-                    title = str(keep["title"] or sid)
-                    keep_hdr, _ = _split_header_and_body(str(keep["text"] or ""))
-                    hdr_block = keep_hdr or f"[MoMo 同步录音转写 | source_id={sid} | 标题={title}]"
-                    merged = f"{hdr_block}\n" + "\n".join(bucket_lines)
-                    to_update.append((merged, int(keep["seq"])))
-                    to_delete.extend(int(r["seq"]) for r in bucket_rows[:-1])
+                    if len(bucket_rows) > 1:
+                        keep = bucket_rows[-1]
+                        to_update.append((_render_merged(sid, bucket_rows, bucket_lines), int(keep["seq"])))
+                        to_delete.extend(int(r["seq"]) for r in bucket_rows[:-1])
                     bucket_rows = []
                     bucket_lines = []
                     bucket_chars = 0
@@ -441,11 +504,7 @@ class BridgeStore:
                 bucket_chars += len(body) + 1
             if len(bucket_rows) > 1:
                 keep = bucket_rows[-1]
-                title = str(keep["title"] or sid)
-                keep_hdr, _ = _split_header_and_body(str(keep["text"] or ""))
-                hdr_block = keep_hdr or f"[MoMo 同步录音转写 | source_id={sid} | 标题={title}]"
-                merged = f"{hdr_block}\n" + "\n".join(bucket_lines)
-                to_update.append((merged, int(keep["seq"])))
+                to_update.append((_render_merged(sid, bucket_rows, bucket_lines), int(keep["seq"])))
                 to_delete.extend(int(r["seq"]) for r in bucket_rows[:-1])
         if not to_delete and not to_update:
             return 0
@@ -462,6 +521,34 @@ class SuperAgentGateway:
     """Serves MoMo's local HTTP/SSE protocol while supervising DeepSeek SuperAgent (dsh)."""
 
     TRANSCRIPT_SESSION_GAP_SECONDS = 900.0
+    TRANSCRIPT_SILENCE_FLUSH_SECONDS = 90.0
+    TRANSCRIPT_MIN_SILENCE_CHARS = 120
+    TRANSCRIPT_MAX_WINDOW_SECONDS = 300.0
+    TRANSCRIPT_MAX_BUFFER_CHARS = 2000
+    TRANSCRIPT_CATCHUP_LAG_SECONDS = 600.0
+    TRANSCRIPT_BUFFER_TICK_SECONDS = 15.0
+    # Wake-word fast-path: skips live coalescing only when the speaker directly addresses MoMo
+    # (including common Chinese ASR spellings 默默/陌陌/摸摸 paired with a wake greeting or direct command,
+    # and unpunctuated continuous Chinese ASR like "刚才那个嘿MoMo帮我查一下").
+    # Trade-off: false positives only flush early; misses add at most one coalescing window (<=300s).
+    _MOMO_WAKE_RE = re.compile(
+        r"(?i)"
+        r"(?:"
+        r"(?:^|[\s，,。！？!?；;：:、\"'“”‘’（(【\[])"
+        r"(?:(?:嘿|嗨|喂|你好|哈喽|hey|hi|ok|okay)\s*[,，]?\s*)(?:momo|默默|陌陌|摸摸)"
+        r"(?![a-z0-9_])(?!\s*(?:agent|的|地|录音|仓库|版本|系统|应用|端|服务|日志|软件|app))"
+        r"|"
+        r"(?:^|[\s，,。！？!?；;：:、\"'“”‘’（(【\[])"
+        r"(?:momo|默默|陌陌|摸摸)(?![a-z0-9_])\s*[,，!！:：]?\s*"
+        r"(?:"
+        r"帮我(?!们)|麻烦|请|记一下|记个|记录|提醒|查一下|看看|帮查|总结|安排|跟进|问一下|能帮|可以帮|帮看|帮找|帮整理|搜一下|搜索"
+        r"|(?:help\s+me|remind\s+me|(?:check|note|save|record)\b|please\s+(?:help|remind|check|note|save|record|find|search|schedule|summarize)\b)"
+        r")"
+        r"|"
+        r"(?:嘿|嗨|喂|哈喽)\s*[,，]?\s*(?:momo|默默|陌陌|摸摸)(?![a-z0-9_])\s*[,，!！:：]?\s*"
+        r"(?:帮我(?!们)|麻烦|请|记一下|记个|记录|提醒|查一下|看看|帮查|总结|安排|跟进|问一下|能帮|可以帮|帮看|帮找|帮整理|搜一下|搜索)"
+        r")"
+    )
 
     def __init__(
         self,
@@ -527,6 +614,8 @@ class SuperAgentGateway:
         self._today_todos_last_attempt: dict[str, float] = {}
         self._today_dynamic_refresh_task: asyncio.Task | None = None
         self._today_dynamic_refresh_last_attempt: dict[str, float] = {}
+        self._pending_transcript_sources: dict[str, dict[str, object]] = {}
+        self._pending_transcript_event = asyncio.Event()
         self._stopping = False
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
@@ -607,7 +696,8 @@ class SuperAgentGateway:
                 log.info("Coalesced %d backlogged transcript micro-triggers", merged)
         self._prepare_bridge_secret()
         self._tasks.append(asyncio.create_task(self.push.run()))
-        self.ingest_context_sources()  # Recover committed sources once after downtime.
+        self.ingest_context_sources(force_flush=True)  # Recover committed sources once after downtime.
+        self._tasks.append(asyncio.create_task(self._transcript_buffer_flush_loop()))
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
         if self.manage_dsh:
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
@@ -639,6 +729,10 @@ class SuperAgentGateway:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        try:
+            self.flush_pending_transcripts(force=True)
+        except Exception as exc:
+            log.warning("Shutdown pending transcript flush failed: %s", exc)
         await asyncio.to_thread(self._stop_dsh_process)
         self.bridge.close()
         self.store.db.close()
@@ -2596,13 +2690,116 @@ class SuperAgentGateway:
                 (source_id, revision, len(span_ids) - 1, now, last_recorded_at, json.dumps(span_ids)),
             )
 
-    def ingest_context_sources(self, source_id: str | None = None) -> list[str]:
+    def _read_env_float(self, name: str, default: float, *, minimum: float = 0.0) -> float:
+        raw = self.base_env.get(name) if isinstance(self.base_env, dict) else None
+        if raw is None:
+            raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return default
+        with suppress(ValueError, OverflowError):
+            val = float(str(raw).strip())
+            if math.isfinite(val) and val >= minimum:
+                return val
+        return default
+
+    def _read_env_int(self, name: str, default: int, *, minimum: int = 0) -> int:
+        raw = self.base_env.get(name) if isinstance(self.base_env, dict) else None
+        if raw is None:
+            raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return default
+        with suppress(ValueError, OverflowError):
+            parsed = float(str(raw).strip())
+            if math.isfinite(parsed):
+                val = int(parsed)
+                if val >= minimum:
+                    return val
+        return default
+
+    def _transcript_window_config(self) -> _TranscriptWindowConfig:
+        return _TranscriptWindowConfig(
+            silence_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_SILENCE_SECONDS", self.TRANSCRIPT_SILENCE_FLUSH_SECONDS, minimum=0.0
+            ),
+            min_silence_chars=self._read_env_int(
+                "MOMO_TRANSCRIPT_MIN_SILENCE_CHARS", self.TRANSCRIPT_MIN_SILENCE_CHARS, minimum=0
+            ),
+            max_window_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_MAX_WINDOW_SECONDS", self.TRANSCRIPT_MAX_WINDOW_SECONDS, minimum=1.0
+            ),
+            max_buffer_chars=self._read_env_int(
+                "MOMO_TRANSCRIPT_MAX_BUFFER_CHARS", self.TRANSCRIPT_MAX_BUFFER_CHARS, minimum=1
+            ),
+            catchup_lag_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_CATCHUP_LAG_SECONDS", self.TRANSCRIPT_CATCHUP_LAG_SECONDS, minimum=0.0
+            ),
+            tick_seconds=self._read_env_float(
+                "MOMO_TRANSCRIPT_BUFFER_TICK_SECONDS", self.TRANSCRIPT_BUFFER_TICK_SECONDS, minimum=0.05
+            ),
+        )
+
+    @classmethod
+    def _has_explicit_momo_wake(cls, text: str) -> bool:
+        return bool(text and cls._MOMO_WAKE_RE.search(text))
+
+    def flush_pending_transcripts(self, *, force: bool = False, now: float | None = None) -> list[str]:
+        if not self._pending_transcript_sources:
+            return []
+        ref_now = time.time() if now is None else float(now)
+        window_cfg = self._transcript_window_config()
+        due_sids: list[str] = []
+        for sid, buf in list(self._pending_transcript_sources.items()):
+            if force:
+                due_sids.append(sid)
+                continue
+            silence_elapsed = ref_now - float(buf.get("last_activity_at") or ref_now)
+            window_elapsed = ref_now - float(buf.get("first_seen_at") or ref_now)
+            total_chars = int(buf.get("total_chars") or 0)
+            if window_cfg.should_flush(
+                silence_elapsed=silence_elapsed,
+                window_elapsed=window_elapsed,
+                total_chars=total_chars,
+            ):
+                due_sids.append(sid)
+        emitted: list[str] = []
+        for sid in due_sids:
+            if sid not in self._pending_transcript_sources:
+                continue
+            emitted.extend(self.ingest_context_sources(sid, force_flush=force, now=ref_now))
+        return emitted
+
+    async def _transcript_buffer_flush_loop(self) -> None:
+        while not self._stopping:
+            if not self._pending_transcript_sources:
+                self._pending_transcript_event.clear()
+                if not self._pending_transcript_sources:
+                    await self._pending_transcript_event.wait()
+                    continue
+            await asyncio.sleep(self._transcript_window_config().tick_seconds)
+            if self._stopping or not self._pending_transcript_sources:
+                continue
+            try:
+                emitted = self.flush_pending_transcripts()
+                if emitted:
+                    self._trigger_wakeup.set()
+            except Exception as exc:
+                log.warning("Pending transcript buffer flush failed: %s", exc)
+
+    def ingest_context_sources(
+        self,
+        source_id: str | None = None,
+        *,
+        force_flush: bool = False,
+        now: float | None = None,
+    ) -> list[str]:
         """Scan ContextStore for newly arrived or extended voice transcripts and enqueue coherent proactive triggers."""
         mode = read_engine_config(self.data)["proactive_mode"]
         if mode == "off":
+            self._pending_transcript_sources.clear()
             return []
         context_dir = self.data / "context"
         if not (context_dir / "context.sqlite").is_file():
+            self._pending_transcript_sources.clear()
             return []
         from context_store import ContextStore
 
@@ -2614,7 +2811,10 @@ class SuperAgentGateway:
                 sources = cstore.db.execute(query + " ORDER BY updated ASC").fetchall()
             else:
                 sources = cstore.db.execute(query + " AND id=?", (source_id,)).fetchall()
-            now = time.time()
+                if not sources:
+                    self._pending_transcript_sources.pop(source_id, None)
+            now = time.time() if now is None else float(now)
+            window_cfg = self._transcript_window_config()
             day_start_hour = read_day_start_hour(self.data)
             today_day = logical_local_date(now, day_start_hour)
             upgrading = not self.bridge.db.execute("SELECT 1 FROM meta WHERE key='recording_observations_v2'").fetchone()
@@ -2630,6 +2830,7 @@ class SuperAgentGateway:
                 catch_up = bool(upgrading and watermark and logical_local_date(src["updated"], day_start_hour) == today_day)
                 unchanged = watermark is not None and watermark["revision"] == rev and not catch_up
                 if unchanged and watermark["span_ids"] is not None:
+                    self._pending_transcript_sources.pop(sid, None)
                     continue
                 prev_max = int(watermark["max_seq"]) if watermark else -1
                 prev_last_ts = float(watermark["last_recorded_at"] or 0.0) if watermark else 0.0
@@ -2637,6 +2838,7 @@ class SuperAgentGateway:
                     "SELECT payload FROM sources WHERE id=? AND revision=? AND deleted=0", (sid, rev),
                 ).fetchone()
                 if not source:
+                    self._pending_transcript_sources.pop(sid, None)
                     continue
                 payload = json.loads(source["payload"])
                 spans = cstore._apply_speaker_overrides(sid, payload.get("spans") or [])
@@ -2665,6 +2867,7 @@ class SuperAgentGateway:
 
                 if not indexed_new:
                     self._checkpoint_transcript(sid, rev, span_ids, now, max(prev_last_ts, max_span_ts))
+                    self._pending_transcript_sources.pop(sid, None)
                     continue
 
                 # Compute deterministic conversation segments across spans by natural silence gap (>15 min)
@@ -2687,6 +2890,65 @@ class SuperAgentGateway:
                         segment_groups[-1][2].append(span_item)
                     else:
                         segment_groups.append((s_id, idx, [span_item]))
+
+                # Coalesce live continuous-recording chunks before creating orchestrator triggers:
+                # hold active ambient speech until silence >= 90s (with >= 120 chars), window >= 300s,
+                # buffer >= 2000 chars, explicit wake-word address, recording end, or segment split.
+                raw_spoken_texts = [
+                    classify_transcript_span(span_item)[2]
+                    for _, span_item in indexed_new
+                    if isinstance(span_item, dict)
+                ]
+                total_new_chars = sum(len(t) for t in raw_spoken_texts if t)
+                latest_new_ts = max(
+                    (float(span_item.get("recorded_at") or 0.0) for _, span_item in indexed_new if isinstance(span_item, dict)),
+                    default=now,
+                )
+                source_lag_seconds = max(0.0, now - latest_new_ts)
+                source_ended = bool(
+                    payload.get("ended_at") is not None and not payload.get("pending_transcription_ranges")
+                )
+                wake_matched = any(self._has_explicit_momo_wake(t) for t in raw_spoken_texts if t)
+                if (
+                    total_new_chars > 0
+                    and not force_flush
+                    and not catch_up
+                    and source_lag_seconds < window_cfg.catchup_lag_seconds
+                    and not source_ended
+                    and len(segment_groups) == 1
+                    and not wake_matched
+                ):
+                    buf = self._pending_transcript_sources.get(sid)
+                    if buf is None:
+                        buf = {
+                            "first_seen_at": now,
+                            "last_activity_at": now,
+                            "last_span_count": len(indexed_new),
+                            "last_max_ts": latest_new_ts,
+                            "last_rev": rev,
+                            "total_chars": total_new_chars,
+                        }
+                    else:
+                        if (
+                            len(indexed_new) != int(buf.get("last_span_count") or 0)
+                            or rev != buf.get("last_rev")
+                            or latest_new_ts > float(buf.get("last_max_ts") or 0.0)
+                        ):
+                            buf["last_activity_at"] = now
+                            buf["last_span_count"] = len(indexed_new)
+                            buf["last_max_ts"] = latest_new_ts
+                            buf["last_rev"] = rev
+                        buf["total_chars"] = total_new_chars
+                    silence_elapsed = now - float(buf["last_activity_at"])
+                    window_elapsed = now - float(buf["first_seen_at"])
+                    if not window_cfg.should_flush(
+                        silence_elapsed=silence_elapsed,
+                        window_elapsed=window_elapsed,
+                        total_chars=total_new_chars,
+                    ):
+                        self._pending_transcript_sources[sid] = buf
+                        self._pending_transcript_event.set()
+                        continue
 
                 ended_threads = {
                     th_s
@@ -2713,17 +2975,6 @@ class SuperAgentGateway:
                         f"若本段仅是对上述已建单/已结案事项的延续或重复讨论且无新增独立诉求，请勿重复建单。]\n"
                     )
 
-                proactive_feedback_note = ""
-                try:
-                    from life_pulse import compute_proactive_engagement_feedback, format_proactive_feedback_lines
-
-                    fb = compute_proactive_engagement_feedback(self.data, now_ts=now, lookback_days=7, max_examples=3)
-                    fb_lines = format_proactive_feedback_lines(fb, max_replied=2, max_ignored=3)
-                    if fb_lines:
-                        proactive_feedback_note = "\n".join(fb_lines) + "\n"
-                except Exception:
-                    proactive_feedback_note = ""
-
                 title = payload.get("title") or sid
                 now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
 
@@ -2746,10 +2997,10 @@ class SuperAgentGateway:
                         suffix_idx += 1
                         candidate_thread = f"{base_thread}:r{suffix_idx}"
 
-                    context_prefix = ""
+                    prior_context_note = ""
                     if seg_first_idx > 0:
                         prior_lines = []
-                        for pidx in range(max(0, seg_first_idx - 18), seg_first_idx):
+                        for pidx in range(max(0, seg_first_idx - 4), seg_first_idx):
                             if seg_by_idx[pidx] != seg_idx:
                                 continue
                             pspan = spans[pidx]
@@ -2759,8 +3010,8 @@ class SuperAgentGateway:
                             if pline:
                                 prior_lines.append(pline)
                         if prior_lines:
-                            prior_joined = "\n".join(prior_lines)[-1400:]
-                            context_prefix = f"[近期前文参考]\n{prior_joined}\n[本次新增转写]\n"
+                            prior_joined = "\n".join(prior_lines)[-300:]
+                            prior_context_note = f"[近期前文参考]\n{prior_joined}"
 
                     earliest_new_ts = min((float(s.get("recorded_at") or now) for s in seg_spans), default=now)
                     latest_span_ts = max((float(s.get("recorded_at") or now) for s in seg_spans), default=now)
@@ -2795,9 +3046,16 @@ class SuperAgentGateway:
                     if catch_up:
                         event_id = f"transcript:{sid}:review2:{today_day}:s{seg_idx}"
                     trigger_id = f"momo:{event_id}"
+                    body_section = f"[本次新增转写]\n{body}" if prior_context_note else body
+                    trailing_notes = [
+                        note
+                        for note in (date_anchor_note.strip(), recent_ticket_note.strip(), prior_context_note.strip())
+                        if note
+                    ]
+                    trailing_block = ("\n" + "\n".join(trailing_notes)) if trailing_notes else ""
                     text = (
                         f"[MoMo 同步录音转写 | source_id={sid} | 标题={title} | 录音时间={rec_time_label} | 当前时间={now_str} | 同步状态={sync_status}]\n"
-                        f"{date_anchor_note}{recent_ticket_note}{proactive_feedback_note}{context_prefix}{body}"
+                        f"{body_section}{trailing_block}"
                     )
                     self.bridge.enqueue_trigger(
                         trigger_id=trigger_id,
@@ -2816,6 +3074,7 @@ class SuperAgentGateway:
                     )
                     emitted.append(trigger_id)
                 self._checkpoint_transcript(sid, rev, span_ids, now, max(prev_last_ts, max_span_ts))
+                self._pending_transcript_sources.pop(sid, None)
 
             if upgrading and source_id is None:
                 with self.bridge.db:
@@ -3009,13 +3268,54 @@ class SuperAgentGateway:
     def _is_memory_review_run(session_id: str, prompt: str) -> bool:
         return session_id.startswith(("momo-transcript-", "momo-review-")) or prompt.startswith("MOMO_MEMORY_REVIEW")
 
+    def _call_dsh_memory_review(self, session_id: str, prompt: str, stop: threading.Event | None = None) -> str:
+        """Run Dream inside the main SuperAgent (dsh) engine in an isolated memory session with native recursive subagent."""
+        res = dsh_api_request(
+            self.dsh_port,
+            "POST",
+            "/orchestrator/api/memory-review",
+            {"sessionId": session_id, "prompt": prompt},
+            timeout=350.0,
+        )
+        raw = str(res.get("output") or "").strip()
+        output = raw if "\nDAILY_EVIDENCE=" in prompt else self._finalize_memory_review_output(session_id, raw)
+        try:
+            verify_review_receipt(memory_home(self.data), session_id, output)
+            return output
+        except InvalidReviewReceipt as err:
+            if stop is not None and stop.is_set():
+                raise
+            retry = dsh_api_request(
+                self.dsh_port,
+                "POST",
+                "/orchestrator/api/memory-review",
+                {
+                    "sessionId": session_id,
+                    "prompt": (
+                        f"Receipt check failed ({err}). Keep all already-persisted writes. "
+                        "If any write is still needed, perform it now; otherwise explain why no change was needed "
+                        'and return ONLY the JSON receipt: {"memory_review":{"outcome":"updated|no_change","reason":"..."}}.'
+                    ),
+                },
+                timeout=180.0,
+            )
+            raw2 = str(retry.get("output") or "").strip()
+            output2 = raw2 if "\nDAILY_EVIDENCE=" in prompt else self._finalize_memory_review_output(session_id, raw2)
+            verify_review_receipt(memory_home(self.data), session_id, output2)
+            return output2
+
     async def _execute_direct_api_run(self, run_id: str, prompt: str, *, session_id: str = "") -> None:
         if not hasattr(self, "_active_api_runs"):
             self._active_api_runs = set()
+        if not hasattr(self, "_active_memory_sessions"):
+            self._active_memory_sessions = set()
+        if not hasattr(self, "_memory_review_heartbeats"):
+            self._memory_review_heartbeats = {}
         self._active_api_runs.add(run_id)
         stop_review = threading.Event()
+        is_mem_review = self._is_memory_review_run(session_id, prompt)
         try:
-            if self._is_memory_review_run(session_id, prompt):
+            if is_mem_review:
                 loop = asyncio.get_running_loop()
                 async with asyncio.timeout(360) as idle_timeout:
                     def heartbeat():
@@ -3025,10 +3325,16 @@ class SuperAgentGateway:
                         with self.bridge.db:
                             self.bridge.db.execute("UPDATE api_runs SET updated_at=? WHERE run_id=? AND status='started'",
                                                    (time.time(), run_id))
-                    text = await asyncio.to_thread(
-                        self._call_configured_llm_memory_review, session_id, prompt, stop_review,
-                        lambda: loop.call_soon_threadsafe(heartbeat),
-                    )
+                    hb_cb = lambda: loop.call_soon_threadsafe(heartbeat)
+                    if session_id:
+                        self._active_memory_sessions.add(session_id)
+                        self._memory_review_heartbeats[session_id] = hb_cb
+                    if getattr(self, "dsh_ready", False) and session_id.startswith(("momo-review-", "momo-transcript-")):
+                        text = await asyncio.to_thread(self._call_dsh_memory_review, session_id, prompt, stop_review)
+                    else:
+                        text = await asyncio.to_thread(
+                            self._call_configured_llm_memory_review, session_id, prompt, stop_review, hb_cb,
+                        )
             else:
                 text = await asyncio.wait_for(
                     asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
@@ -3059,6 +3365,251 @@ class SuperAgentGateway:
         finally:
             stop_review.set()
             self._active_api_runs.discard(run_id)
+            if session_id:
+                self._active_memory_sessions.discard(session_id)
+                self._memory_review_heartbeats.pop(session_id, None)
+
+    def _run_memory_tool_op(self, op: str, args: dict, *, session_id: str = "", mem_store=None) -> dict:
+        """Single unified executor for MoMo memory, recording, connector, people, phone, and chat tools."""
+        from contextlib import closing
+        from context_store import Conflict, ContextStore, parse_time_bound
+        from health_store import read_health
+        from momo_memory import MoMoMemory, execute_memory_tool
+        import memory_review
+        from phone_sources import KINDS as PHONE_SOURCE_KINDS, read_phone_sources
+
+        notebook_home = memory_home(self.data)
+        record_write = bool(session_id and session_id.startswith(("momo-review-", "momo-transcript-")))
+        if op == "memory":
+            op = "update_core_memory"
+        elif op == "relabel_speakers":
+            op = "relabel_recording_speakers"
+        elif op == "notebook":
+            act = str(args.get("action") or "list").strip().lower()
+            op = {
+                "list": "list_memory_notebooks",
+                "read": "read_memory_notebook",
+                "write": "write_memory_notebook",
+                "remove": "remove_memory_notebook",
+                "move": "move_memory_notebook",
+            }.get(act, f"unknown_notebook_{act}")
+
+        def _maybe_record(res: dict) -> dict:
+            if record_write:
+                memory_review.record_superagent_memory_write(notebook_home, session_id, json.dumps(res, ensure_ascii=False))
+            return res
+
+        def _maybe_link(res: dict, *, title=None, content=None, from_path=None) -> None:
+            written = str(res.get("path") or "")
+            if res.get("success") is True and written.startswith("people/") and (self.data / "context").exists():
+                with suppress(Exception):
+                    vp_store = ContextStore(self.data / "context")
+                    try:
+                        linked = memory_review.auto_link_voiceprint_memory_file(
+                            vp_store, written, title=title, content=content, from_path=from_path
+                        )
+                        if linked:
+                            res["linked_voiceprints"] = linked
+                    finally:
+                        vp_store.close()
+
+        if op in ("search_memory", "read_memory_evidence", "search_recordings"):
+            return search_recording_evidence(self.data, args) if op == "search_recordings" else execute_search_tool(self.data, op, args)
+
+        if op == "read_daily_evidence":
+            import daily_review
+            if session_id and session_id != "momo-review-" + str(args.get("review_id", "")):
+                return {"error": "Page belongs to another review"}
+            store = ContextStore(self.data / "context")
+            try:
+                return daily_review.read_page(store, args["review_id"], args.get("page"), args.get("completed_page"))
+            except (ValueError, Conflict) as exc:
+                return {"error": str(exc)}
+            finally:
+                store.close()
+
+        if op == "update_core_memory":
+            def _exec(ms):
+                return json.loads(execute_memory_tool(
+                    ms,
+                    action=str(args.get("action") or "").strip() or None,
+                    target=str(args.get("target") or "memory").strip().lower(),
+                    content=args.get("content"),
+                    old_text=args.get("old_text"),
+                    new_text=args.get("new_text"),
+                    operations=args.get("operations"),
+                ))
+            if mem_store is not None:
+                res = _exec(mem_store)
+            else:
+                with MoMoMemory(self.data).store() as ms:
+                    res = _exec(ms)
+            return _maybe_record(res)
+
+        if op in ("list_memory_notebooks", "read_memory_notebook", "write_memory_notebook", "remove_memory_notebook", "move_memory_notebook"):
+            mem = MoMoMemory(self.data)
+            cat = str(args.get("category") or "").strip() or None
+            slug = args.get("slug")
+            rel_path = str(args.get("path") or "").strip() or None
+            if op == "list_memory_notebooks":
+                return {"success": True, "notes": mem.list_notebook(cat, path_prefix=rel_path)}
+            if op == "read_memory_notebook":
+                lower_target = (rel_path or cat or "").lower()
+                if lower_target in ("user", "memory", "user.md", "memory.md"):
+                    is_user = lower_target.startswith("user")
+                    fname = "USER.md" if is_user else "MEMORY.md"
+                    fpath = mem.memories_dir / fname
+                    txt = fpath.read_text(encoding="utf-8").strip() if fpath.is_file() else ""
+                    return {"success": True, "category": "user" if is_user else "memory", "path": fname, "content": txt, "characters": len(txt)}
+                return mem.read_notebook(cat or (None if rel_path else "briefing"), slug, path=rel_path)
+            if op == "remove_memory_notebook":
+                try:
+                    res = mem.remove_notebook(cat, slug, path=rel_path)
+                except Exception as exc:
+                    res = {"success": False, "error": str(exc)}
+                return _maybe_record(res)
+            if op == "move_memory_notebook":
+                try:
+                    res = mem.move_notebook(
+                        cat, slug,
+                        path=str(args.get("from_path") or rel_path or "").strip() or None,
+                        to_path=str(args.get("to_path") or "").strip() or None,
+                        to_category=str(args.get("to_category") or "").strip() or None,
+                        to_slug=args.get("to_slug"),
+                        overwrite=bool(args.get("overwrite", False)),
+                    )
+                except Exception as exc:
+                    res = {"success": False, "error": str(exc)}
+                _maybe_link(res, from_path=res.get("from_path"))
+                return _maybe_record(res)
+            try:
+                res = mem.write_notebook(
+                    cat or (None if rel_path else "briefing"),
+                    str(args.get("content") or ""),
+                    slug=slug,
+                    title=args.get("title"),
+                    mode=str(args.get("mode") or "replace"),
+                    path=rel_path,
+                    deduplicate_append=record_write,
+                )
+            except Exception as exc:
+                res = {"success": False, "error": str(exc)}
+            _maybe_link(res, title=args.get("title") or res.get("title"), content=str(args.get("content") or ""))
+            return _maybe_record(res)
+
+        if op == "session_search":
+            conv_path = self.data / "runtime/conversation.sqlite"
+            if not conv_path.exists():
+                return {"messages": []}
+            q = str(args.get("query") or "").strip()
+            lim = max(1, min(int(args.get("limit") or 15), 50))
+            since_ts = parse_time_bound(args.get("since"), is_end=False)
+            until_ts = parse_time_bound(args.get("until"), is_end=True)
+            if q:
+                result = MemorySearch(self.data).search(q, args.get("alternative_queries"), kind="chat", limit=lim)
+                matches = [{**m, "content": m["text"]} for m in result["matches"]]
+                if since_ts is not None:
+                    matches = [m for m in matches if float(m.get("created_at") or 0) >= since_ts]
+                if until_ts is not None:
+                    matches = [m for m in matches if float(m.get("created_at") or 0) <= until_ts]
+                return {"messages": matches, "method": result["method"], "has_more": result["has_more"]}
+            clauses, params = [], []
+            if since_ts is not None:
+                clauses.append("created_at >= ?"); params.append(since_ts)
+            if until_ts is not None:
+                clauses.append("created_at <= ?"); params.append(until_ts)
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(lim)
+            with closing(memory_review.readonly(conv_path)) as db:
+                rows = db.execute(
+                    f"SELECT seq,role,substr(content, 1, 1200) AS content,created_at "
+                    f"FROM ({memory_review.eligible_chat_messages(db)}) {where_sql} ORDER BY seq DESC LIMIT ?",
+                    params,
+                ).fetchall()
+            out = []
+            for r in reversed(rows):
+                d = dict(r)
+                if d.get("created_at"):
+                    d["created_at_local"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(d["created_at"])))
+                out.append(d)
+            return {"messages": out}
+
+        store = ContextStore(self.data / "context")
+        try:
+            if op == "exclude_recording_speaker":
+                return store.exclude_speaker(args.get("speaker"), source_id=args.get("source_id"),
+                                             span_ids=args.get("span_ids"), recorded_from=args.get("recorded_from"))
+            if op == "relabel_recording_speakers":
+                try:
+                    res = store.relabel_speakers(
+                        str(args.get("source_id") or ""),
+                        str(args.get("target_speaker") or ""),
+                        is_owner=args.get("is_owner", False),
+                        from_speaker=args.get("from_speaker"),
+                        span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
+                        scope=str(args.get("scope") or "selection"),
+                        reason=str(args.get("reason") or ""),
+                        importance=args.get("importance", "incidental"),
+                        benefit=args.get("benefit", ""),
+                        supporting_source_ids=args.get("supporting_source_ids"),
+                    )
+                except Exception as exc:
+                    res = {"success": False, "error": str(exc)}
+                return _maybe_record(res)
+            if op == "list_recordings":
+                lim = max(1, min(int(args.get("limit") or 20), 50))
+                after = str(args.get("after") or "").strip()
+                if after and not args.get("since") and not args.get("until"):
+                    res = store.list_sources(after, lim)
+                    for item in res.get("items") or []:
+                        item.pop("windows", None)
+                        if item.get("recorded_at"):
+                            item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(item["recorded_at"])))
+                    return res
+                return store.list_sources_in_window(since=args.get("since"), until=args.get("until"), limit=lim)
+            if op == "list_connector_activity":
+                from connectors import list_connector_activity_in_window
+                return list_connector_activity_in_window(
+                    store, since=args.get("since"), until=args.get("until"),
+                    connector=args.get("connector"), sender=args.get("sender"), limit=int(args.get("limit") or 25),
+                )
+            if op == "list_people_roster":
+                return memory_review.people_context(store, self.data, days=int(args.get("days") or 14))
+            if op == "read_recording":
+                res = store.read_source(
+                    str(args.get("source_id") or ""),
+                    str(args.get("source_revision") or "") or None,
+                    int(args.get("offset") or 0),
+                    max(1, min(int(args.get("limit") or 12000), 24000)),
+                    location_offset=args.get("location_offset", 0),
+                )
+                for sp in res.get("spans") or []:
+                    if sp.get("recorded_at"):
+                        sp["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(sp["recorded_at"])))
+                    spk_label, spk_is_owner, _ = classify_transcript_span(sp)
+                    if spk_label and "speaker" not in sp:
+                        sp["speaker"] = spk_label
+                    sp["speaker_role"] = "owner" if spk_is_owner is True else ("other" if spk_is_owner is False else "unattributed")
+                return res
+            if op == "phone_context":
+                kind = str(args.get("kind") or "all").strip().lower()
+                after = args.get("after") if "after" in args else (args.get("cursor") or "")
+                if not isinstance(after, str) or kind not in (*PHONE_SOURCE_KINDS, "health", "all") or (after and kind == "all"):
+                    return {"error": "Choose one source kind for its next_cursor and pass the cursor as after."}
+                out = {}
+                for k in ("visits", "calendar", "reminders"):
+                    if kind in ("all", k):
+                        out[k] = read_phone_sources(store, k, after, limit=40)
+                if kind == "motion":
+                    out["motion"] = read_phone_sources(store, "motion", after, limit=40)
+                if kind == "health":
+                    if after and str(uuid.UUID(after)) != after:
+                        raise ValueError("Invalid health cursor")
+                    out["health"] = read_health(store, after, limit=10)
+                return out
+        finally:
+            store.close()
+        return {"error": f"Unknown tool: {op}"}
 
     def _build_memory_review_session(self, session_id: str) -> tuple[str, list[dict], object]:
         import copy
@@ -3110,21 +3661,33 @@ class SuperAgentGateway:
 
         recent_rec_lines: list[str] = []
         recent_conn_lines: list[str] = []
+        dream_window_line = ""
+        now_ts = time.time()
         ctx_dir = self.data / "context"
         if ctx_dir.exists():
             store = ContextStore(ctx_dir)
             try:
-                src_page = store.list_sources("", 12, summarize=False, include_organization=False)
+                last_dream = memory_review.state(store, "dream", {}) or {}
+                last_dream_at = float(last_dream.get("at") or 0.0)
+                win_start = last_dream_at if (last_dream_at > 0 and last_dream_at < now_ts) else max(0.0, now_ts - memory_review.DREAM_INTERVAL)
+                dream_window_line = (
+                    f"Primary Consolidation Window: {time.strftime('%Y-%m-%d %H:%M', time.localtime(win_start))} → "
+                    f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(now_ts))} "
+                    "(use `list_recordings(since, until)`, `list_connector_activity(since, until)`, `session_search(since, until)`, "
+                    "and `list_people_roster(days=14)` to explore autonomously)."
+                )
+                src_page = store.list_sources_in_window(limit=12)
                 for item in (src_page.get("items") or [])[:12]:
-                    rec_ts = item.get("recorded_at")
-                    dt_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(rec_ts))) if rec_ts else "unknown-time"
+                    dt_str = item.get("recorded_at_local") or "unknown-time"
+                    spks = ", ".join(f"{s['name']}:{s['spans']}" for s in (item.get("speakers") or [])[:5])
+                    spk_part = f" speakers=[{spks}]" if spks else ""
                     preview = str(item.get("preview") or "").replace("\n", " ")[:120]
                     recent_rec_lines.append(
-                        f"- source_id=`{item['id']}` rev=`{item['revision']}` time=`{dt_str}` chars={item.get('total_characters', 0)} preview: {preview}"
+                        f"- source_id=`{item['id']}` rev=`{item['revision']}` time=`{dt_str}` chars={item.get('total_characters', 0)}{spk_part} preview: {preview}"
                     )
                 with suppress(Exception):
                     from connectors import recent_connector_digest
-                    for citem in recent_connector_digest(store, hours=72.0, limit=12):
+                    for citem in recent_connector_digest(store, hours=72.0, limit=16):
                         c_dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(citem["occurred_at"])))
                         c_prev = " ".join(str(citem.get("preview") or "").split())[: (240 if citem.get("awaiting_reply") else 100)]
                         c_tag = " [待回复]" if citem.get("awaiting_reply") else ""
@@ -3136,38 +3699,30 @@ class SuperAgentGateway:
             finally:
                 store.close()
         recent_recordings_summary = (
-            "Recent Recordings Snapshot (use `read_recording` or `list_recordings` for full spans & speaker tags):\n"
+            "Recent Recordings Snapshot (newest-first; use `list_recordings(since, until)` or `read_recording` for full spans):\n"
             + "\n".join(recent_rec_lines)
             if recent_rec_lines
             else "Recent Recordings Snapshot: (No recordings synced yet.)"
         )
         recent_connectors_summary = (
-            "Recent External Connector Snapshot (Feishu & Email, use `search_memory(kind='connector')` + `read_memory_evidence` for full text):\n"
+            "Recent External Connector Snapshot (Feishu & Email, use `list_connector_activity(since, until, sender)` or `search_memory(kind='connector')` + `read_memory_evidence` for full text):\n"
             + "\n".join(recent_conn_lines)
             if recent_conn_lines
             else ""
         )
-        now_ts = time.time()
         day_hour = read_day_start_hour(self.data)
         logical_day = logical_local_date(now_ts, day_hour).isoformat()
         local_now_str = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(now_ts))
 
         system_prompt = (
-            "You are performing MoMo Agent's idle-time Dream & memory consolidation for a single principal (the user).\n"
+            "You are performing MoMo Agent's autonomous idle-time Dream & memory consolidation agent for a single principal (the user).\n"
             "Write durable understanding for future conversations — memory is not a transcript, transaction log, or work ledger. "
-            "Speech-to-text can produce fluent mishearings, and missing reminders/records do not prove offline tasks remain undone; "
-            "verify uncertain details against primary sources before committing them to memory or a briefing.\n"
+            "Verify uncertain details against primary sources before committing them.\n"
             f"Current Local Time: {local_now_str} (Logical Day: {logical_day}, day boundary: {day_hour:02d}:00).\n"
-            "Use:\n"
-            "- `memory` to curate compact core `MEMORY.md` (`target='memory'`) or `USER.md` (`target='user'`);\n"
-            "- `notebook` to freely read, write, move, or remove pure Markdown (`.md`) notes anywhere in the multi-level `memories/` vault "
-            "(`BRIEFING.md`, `PROACTIVE_PREFERENCES.md`, `projects/<project>/<doc>.md`, `journal/YYYY-MM/YYYY-MM-DD.md`, `people/<group>/<name>.md`, or custom folders);\n"
-            "- `relabel_speakers` to propose evidence-based speaker labels for user consent; pending means no transcript or voiceprint change;\n"
-            "- `search_memory` for ranked cross-source recall; provide focused alternative_queries for synonyms and missing aspects, "
-            "then `read_memory_evidence` with id and revision to check the full source. Search hypotheses are not facts.\n"
-            "- `list_recordings`, `read_recording`, `search_recordings`, `phone_context`, and `session_search` to gather grounded evidence.\n"
-            "Never claim `outcome: \"updated\"` unless at least one `memory`, `notebook` (write/remove/move), or `relabel_speakers` call confirmed a persisted change (`success: true`, `changed: true`).\n\n"
-            f"{memory_context}\n\n{notebook_summary}\n\n{recent_recordings_summary}"
+            + (f"{dream_window_line}\n" if dream_window_line else "")
+            + "Never claim `outcome: \"updated\"` unless at least one `memory`, `notebook` (write/remove/move), or `relabel_speakers` call confirmed a persisted change (`success: true`, `changed: true`).\n\n"
+            f"{memory_context}\n\n{notebook_summary}"
+            + f"\n\n{recent_recordings_summary}"
             + (f"\n\n{recent_connectors_summary}" if recent_connectors_summary else "")
         )
         tool_specs = [
@@ -3269,12 +3824,53 @@ class SuperAgentGateway:
             },
             {
                 "name": "list_recordings",
-                "description": "List synchronized phone transcripts with source_id, source_revision, local timestamps, and previews.",
+                "description": (
+                    "List synchronized phone transcripts newest-first with source_id, source_revision, local timestamps, "
+                    "speaker counts, and previews. Pass optional `since` / `until` (YYYY-MM-DD, ISO-8601, or Unix timestamp) "
+                    "to explore a specific time window."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "after": {"type": "string", "description": "Pagination cursor source_id (optional)."},
+                        "since": {"type": "string", "description": "Optional start of time window (e.g. '2026-12-01' or ISO-8601)."},
+                        "until": {"type": "string", "description": "Optional end of time window (e.g. '2026-12-07' or ISO-8601)."},
+                        "after": {"type": "string", "description": "Legacy pagination cursor source_id (optional)."},
                         "limit": {"type": "integer", "description": "Max recordings to return (1..50, default 20)."},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "list_connector_activity",
+                "description": (
+                    "Browse synchronized Feishu messages/docs and Emails grouped by thread over a `[since, until]` time window, "
+                    "optionally filtered by `connector` ('feishu'|'email'|'all') or `sender` name (e.g. '盛立', '郑明樟'). "
+                    "Use `read_memory_evidence(id=latest_id)` to read full message/doc content."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "since": {"type": "string", "description": "Start of time window (YYYY-MM-DD or ISO-8601; default 48h ago)."},
+                        "until": {"type": "string", "description": "End of time window (YYYY-MM-DD or ISO-8601; default now)."},
+                        "connector": {"type": "string", "enum": ["all", "feishu", "email"], "description": "Optional connector filter."},
+                        "sender": {"type": "string", "description": "Optional participant/sender name substring filter."},
+                        "limit": {"type": "integer", "description": "Max threads to return (1..50, default 25)."},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "list_people_roster",
+                "description": (
+                    "Return the People Radar across confirmed voiceprints (`voice_profiles`), recent recording speakers, "
+                    "Feishu/Email collaborators, existing `people/*.md` dossiers, missing people profiles, and stale active profiles."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "description": "Lookback window in days (1..60, default 14)."},
                     },
                     "required": [],
                     "additionalProperties": False,
@@ -3333,13 +3929,18 @@ class SuperAgentGateway:
             },
             {
                 "name": "session_search",
-                "description": "Search recent MoMo conversation messages for context when consolidating memories.",
+                "description": (
+                    "Search or list MoMo conversation messages for context when consolidating memories. "
+                    "Pass `query` for ranked keyword recall, or pass `since`/`until` (YYYY-MM-DD or ISO-8601) with empty query to browse messages in a time window."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Words to rank in user/assistant messages (empty returns latest messages)."},
+                        "query": {"type": "string", "description": "Words to rank in user/assistant messages (empty returns messages in window or latest)."},
+                        "since": {"type": "string", "description": "Optional start of time window (YYYY-MM-DD or ISO-8601)."},
+                        "until": {"type": "string", "description": "Optional end of time window (YYYY-MM-DD or ISO-8601)."},
                         "alternative_queries": copy.deepcopy(SEARCH_SCHEMA["parameters"]["properties"]["alternative_queries"]),
-                        "limit": {"type": "integer", "description": "Maximum matching messages to return (1..30, default 10)."},
+                        "limit": {"type": "integer", "description": "Maximum matching messages to return (1..30, default 15)."},
                     },
                     "required": [],
                     "additionalProperties": False,
@@ -3350,8 +3951,7 @@ class SuperAgentGateway:
         if session_id.startswith("momo-review-"):
             tool_specs.append({
                 "name": "read_daily_evidence",
-                "description": "Fetch the next page. After finishing the previous page and verifying all writes, "
-                               "pass its number as completed_page to persist progress. Omit it when rereading.",
+                "description": "Fetch the next page ONLY while next_page is not null. Pass the finished page number as completed_page to persist progress (omit it when rereading). Do NOT call read_daily_evidence once next_page is null — finish writing and return the final JSON receipt directly.",
                 "parameters": {"type": "object", "properties": {"review_id": {"type": "string"}, "page": {"type": "integer"},
                     "completed_page": {"type": "integer", "minimum": 1}},
                                "required": ["review_id", "page"], "additionalProperties": False},
@@ -3364,197 +3964,12 @@ class SuperAgentGateway:
                     args = {}
             except Exception as exc:
                 return json.dumps({"success": False, "error": f"Invalid tool JSON arguments: {exc}"}, ensure_ascii=False)
-
             clean_name = name[5:] if name.startswith("mcp__") else name
-            if clean_name in ("search_memory", "read_memory_evidence", "search_recordings"):
-                try:
-                    if clean_name == "search_recordings":
-                        result = search_recording_evidence(self.data, args)
-                    else:
-                        result = execute_search_tool(self.data, clean_name, args)
-                    return json.dumps(result, ensure_ascii=False)
-                except (ValueError, OSError, sqlite3.Error) as error:
-                    return json.dumps({"error": str(error)}, ensure_ascii=False)
-            if clean_name == "read_daily_evidence":
-                import daily_review
-                if session_id != "momo-review-" + str(args.get("review_id", "")):
-                    return json.dumps({"error": "Page belongs to another review"})
-                store = ContextStore(self.data / "context")
-                try:
-                    completed_page = args.get("completed_page")
-                    page = daily_review.read_page(store, args["review_id"], args.get("page"), completed_page)
-                    return json.dumps(page, ensure_ascii=False)
-                except (ValueError, Conflict) as exc:
-                    return json.dumps({"error": str(exc)})
-                finally:
-                    store.close()
-            if clean_name == "memory":
-                result_json = execute_memory_tool(
-                    mem_store,
-                    action=args.get("action") or None,
-                    target=args.get("target", "memory"),
-                    content=args.get("content"),
-                    old_text=args.get("old_text"),
-                    new_text=args.get("new_text"),
-                    operations=args.get("operations"),
-                )
-                memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
-                return result_json
-
-            if clean_name == "notebook":
-                action = str(args.get("action") or "list").strip().lower()
-                category = args.get("category")
-                slug = args.get("slug")
-                rel_path = args.get("path")
-                try:
-                    if action == "list":
-                        res = {"success": True, "notes": momo_mem.list_notebook(category, path_prefix=rel_path)}
-                    elif action == "read":
-                        res = momo_mem.read_notebook(category, slug, path=rel_path)
-                    elif action == "write":
-                        res = momo_mem.write_notebook(
-                            category,
-                            str(args.get("content") or ""),
-                            slug=slug,
-                            title=args.get("title"),
-                            mode=str(args.get("mode") or "replace"),
-                            path=rel_path,
-                            deduplicate_append=True,
-                        )
-                    elif action == "remove":
-                        res = momo_mem.remove_notebook(category, slug, path=rel_path)
-                    elif action == "move":
-                        res = momo_mem.move_notebook(
-                            category,
-                            slug,
-                            path=rel_path,
-                            to_path=args.get("to_path"),
-                            to_category=args.get("to_category"),
-                            to_slug=args.get("to_slug"),
-                            overwrite=bool(args.get("overwrite", False)),
-                        )
-                    else:
-                        res = {"success": False, "error": f"Unknown notebook action: {action}"}
-                except Exception as exc:
-                    res = {"success": False, "error": str(exc)}
-                result_json = json.dumps(res, ensure_ascii=False)
-                if action in {"write", "remove", "move"}:
-                    memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
-                return result_json
-
-            if clean_name == "relabel_speakers":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    res = store.relabel_speakers(
-                        str(args.get("source_id") or ""),
-                        str(args.get("target_speaker") or ""),
-                        is_owner=args.get("is_owner", False),
-                        from_speaker=args.get("from_speaker"),
-                        span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
-                        scope=str(args.get("scope") or "selection"),
-                        reason=str(args.get("reason") or ""),
-                        importance=args.get("importance", "incidental"),
-                        benefit=args.get("benefit", ""),
-                        supporting_source_ids=args.get("supporting_source_ids"),
-                    )
-                except Exception as exc:
-                    res = {"success": False, "error": str(exc)}
-                finally:
-                    store.close()
-                result_json = json.dumps(res, ensure_ascii=False)
-                memory_review.record_superagent_memory_write(notebook_home, session_id, result_json)
-                return result_json
-
-            if clean_name == "list_recordings":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    lim = max(1, min(int(args.get("limit") or 20), 50))
-                    res = store.list_sources(str(args.get("after") or ""), lim)
-                    for item in res.get("items") or []:
-                        item.pop("windows", None)
-                        rec_at = item.get("recorded_at")
-                        if rec_at:
-                            item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                    return json.dumps(res, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "read_recording":
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    res = store.read_source(
-                        str(args.get("source_id") or ""),
-                        str(args.get("source_revision") or "") or None,
-                        int(args.get("offset") or 0),
-                        max(1, min(int(args.get("limit") or 12000), 24000)),
-                        location_offset=args.get("location_offset", 0),
-                    )
-                    for sp in res.get("spans") or []:
-                        rec_at = sp.get("recorded_at")
-                        if rec_at:
-                            sp["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                        spk_label, spk_is_owner, _ = classify_transcript_span(sp)
-                        if spk_label and "speaker" not in sp:
-                            sp["speaker"] = spk_label
-                        sp["speaker_role"] = "owner" if spk_is_owner is True else ("other" if spk_is_owner is False else "unattributed")
-                    return json.dumps(res, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "phone_context":
-                kind = str(args.get("kind") or "all").strip().lower()
-                after = args.get("after", "")
-                if not isinstance(after, str) or kind not in (*PHONE_SOURCE_KINDS, "health", "all") or (after and kind == "all"):
-                    return json.dumps({"error": "Choose one source kind for its next_cursor and pass the cursor as after."})
-                ctx_dir = self.data / "context"
-                store = ContextStore(ctx_dir)
-                try:
-                    out = {}
-                    for k in ("visits", "calendar", "reminders"):
-                        if kind in ("all", k):
-                            out[k] = read_phone_sources(store, k, after, limit=40)
-                    if kind == "motion":
-                        out["motion"] = read_phone_sources(store, "motion", after, limit=40)
-                    if kind == "health":
-                        if after and str(uuid.UUID(after)) != after:
-                            raise ValueError("Invalid health cursor")
-                        out["health"] = read_health(store, after, limit=10)
-                    return json.dumps(out, ensure_ascii=False)
-                except Exception as exc:
-                    return json.dumps({"error": str(exc)}, ensure_ascii=False)
-                finally:
-                    store.close()
-
-            if clean_name == "session_search":
-                conv_path = self.data / "runtime/conversation.sqlite"
-                if not conv_path.exists():
-                    return json.dumps({"messages": []}, ensure_ascii=False)
-                q = str(args.get("query") or "").strip()
-                lim = max(1, min(int(args.get("limit") or 10), 30))
-                if q:
-                    try:
-                        result = MemorySearch(self.data).search(q, args.get("alternative_queries"), kind="chat", limit=lim)
-                        return json.dumps({"messages": [{**m, "content": m["text"]} for m in result["matches"]],
-                                           "method": result["method"], "has_more": result["has_more"]}, ensure_ascii=False)
-                    except (ValueError, OSError, sqlite3.Error) as error:
-                        return json.dumps({"error": str(error)}, ensure_ascii=False)
-                with closing(memory_review.readonly(conv_path)) as db:
-                    rows = db.execute(
-                        f"SELECT seq,role,substr(content, 1, 1200) AS content,created_at "
-                        f"FROM ({memory_review.eligible_chat_messages(db)}) "
-                        "WHERE content LIKE ? ORDER BY seq DESC LIMIT ?",
-                        (f"%{q}%", lim),
-                    ).fetchall()
-                return json.dumps({"messages": [dict(r) for r in reversed(rows)]}, ensure_ascii=False)
-
-            return json.dumps({"error": f"Unknown tool: {clean_name}"}, ensure_ascii=False)
+            try:
+                res = self._run_memory_tool_op(clean_name, args, session_id=session_id, mem_store=mem_store)
+                return json.dumps(res, ensure_ascii=False)
+            except Exception as exc:
+                return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
         return system_prompt, tool_specs, execute_tool
 
@@ -3872,7 +4287,7 @@ class SuperAgentGateway:
                         {"revision": eval_block["revision"], "value": val},
                     )
                 await asyncio.to_thread(_apply_mode)
-            if was_off and new_mode != "off" and self.ingest_context_sources():
+            if was_off and new_mode != "off" and self.ingest_context_sources(force_flush=True):
                 self._trigger_wakeup.set()
         if isinstance(body.get("rules"), list) and self.dsh_ready:
             rules_payload = body["rules"]
@@ -3903,7 +4318,11 @@ class SuperAgentGateway:
         if request.can_read_body:
             with suppress(Exception):
                 payload = await request.json()
-        source_id = payload.get("source_id") if isinstance(payload, dict) and payload.get("origin") == "source_sync" else None
+        source_id = (
+            payload.get("source_id")
+            if isinstance(payload, dict) and payload.get("origin") in ("source_sync", "mac_audio_transcription")
+            else None
+        )
         if source_id is not None and not isinstance(source_id, str):
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid source_id"}}, status=400)
         has_text = isinstance(payload, dict) and bool(str(payload.get("text") or "").strip())
@@ -4120,42 +4539,8 @@ class SuperAgentGateway:
     def _clean_trigger_excerpt(raw_text: str | None) -> str | None:
         if not raw_text:
             return None
-        kept: list[str] = []
-        in_prior = False
-        for line in raw_text.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if (
-                s.startswith("[MoMo 同步录音转写 |")
-                or s.startswith("[⚠️")
-                or s.startswith("[日期参考：")
-                or s.startswith("[近期相关工单：")
-                or s.startswith("[说话人归属提醒：")
-            ):
-                continue
-            if s == "[近期前文参考]":
-                in_prior = True
-                continue
-            if s == "[本次新增转写]":
-                in_prior = False
-                continue
-            if not in_prior:
-                kept.append(s)
-        if not kept:
-            for line in raw_text.splitlines():
-                s = line.strip()
-                if (
-                    s
-                    and not s.startswith("[MoMo 同步录音转写 |")
-                    and not s.startswith("[⚠️")
-                    and not s.startswith("[日期参考：")
-                    and not s.startswith("[近期相关工单：")
-                    and not s.startswith("[说话人归属提醒：")
-                    and s not in ("[近期前文参考]", "[本次新增转写]")
-                ):
-                    kept.append(s)
-        joined = "\n".join(kept).strip()
+        _, body_lines, _, prior_lines = _split_transcript_trigger_text(raw_text)
+        joined = "\n".join(body_lines or prior_lines).strip()
         return joined[:380] if joined else None
 
     def _ticket_origin_and_source(
@@ -5294,7 +5679,7 @@ class SuperAgentGateway:
         # A newly started watcher can poll before recorder policy and prompts have been seeded.
         if self.manage_dsh and not self.dsh_ready:
             return web.json_response({"events": [], "next_cursor": str(after)})
-        self.bridge.coalesce_unpolled_transcripts(min_group_size=4)
+        self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
         items, cursor, polled_runs = self.bridge.list_triggers(after)
         if not items and wait_ms > 0:
             self._trigger_wakeup.clear()
@@ -5302,7 +5687,7 @@ class SuperAgentGateway:
             if not items:
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._trigger_wakeup.wait(), timeout=wait_ms / 1000.0)
-                self.bridge.coalesce_unpolled_transcripts(min_group_size=4)
+                self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
                 items, cursor, polled_runs = self.bridge.list_triggers(after)
 
         if polled_runs:
@@ -5345,6 +5730,22 @@ class SuperAgentGateway:
             body = json.loads(payload)
             if not isinstance(body, dict) or not isinstance(body.get("args"), dict):
                 raise ValueError("Invalid PIM request")
+            op = str(body.get("op") or "").strip()
+            args = body["args"]
+            memory_session_id = str(body.get("memory_session_id") or "").strip()
+            if memory_session_id:
+                if not memory_session_id.startswith(("momo-review-", "momo-transcript-")):
+                    raise PermissionError("Invalid memory session")
+                if self.dsh_ready and memory_session_id not in getattr(self, "_active_memory_sessions", set()):
+                    raise PermissionError("Memory session is not active")
+                allowed_ops = _MEMORY_READ_OPS if body.get("read_only") else (_MEMORY_READ_OPS | _MEMORY_WRITE_OPS)
+                if op not in allowed_ops:
+                    raise PermissionError(f"Operation '{op}' is not allowed in this memory session")
+                if hb := getattr(self, "_memory_review_heartbeats", {}).get(memory_session_id):
+                    hb()
+                res = await asyncio.to_thread(self._run_memory_tool_op, op, args, session_id=memory_session_id)
+                ok = bool(res.get("success", True)) and "error" not in res
+                return web.json_response({"ok": ok, **res})
             ticket_id = str(body.get("ticket_id") or "").strip()
             assignment_id = body.get("assignment_id")
             if self.dsh_ready:
@@ -5364,132 +5765,10 @@ class SuperAgentGateway:
                 )
                 if not running or running.get("id") != assignment_id:
                     raise PermissionError("Ticket assignment is no longer running")
-            op = str(body.get("op") or "").strip()
-            args = body["args"]
-            if op in ("search_memory", "read_memory_evidence", "search_recordings"):
-                if op == "search_recordings":
-                    result = await asyncio.to_thread(search_recording_evidence, self.data, args)
-                else:
-                    result = await asyncio.to_thread(execute_search_tool, self.data, op, args)
-                return web.json_response({"ok": True, **result})
-            if op in (
-                "list_memory_notebooks",
-                "read_memory_notebook",
-                "write_memory_notebook",
-                "remove_memory_notebook",
-                "move_memory_notebook",
-                "update_core_memory",
-            ):
-                from momo_memory import MoMoMemory, execute_memory_tool
-
-                mem = MoMoMemory(self.data)
-                if op == "list_memory_notebooks":
-                    cat = str(args.get("category") or "").strip() or None
-                    pfx = str(args.get("path") or "").strip() or None
-                    return web.json_response({"ok": True, "notes": mem.list_notebook(cat, path_prefix=pfx)})
-                if op == "read_memory_notebook":
-                    raw_path = str(args.get("path") or "").strip() or None
-                    cat = str(args.get("category") or ("" if raw_path else "briefing")).strip()
-                    lower_target = (raw_path or cat).lower()
-                    if lower_target in ("user", "memory", "user.md", "memory.md"):
-                        is_user = lower_target.startswith("user")
-                        fname = "USER.md" if is_user else "MEMORY.md"
-                        fpath = mem.memories_dir / fname
-                        txt = fpath.read_text(encoding="utf-8").strip() if fpath.is_file() else ""
-                        return web.json_response({"ok": True, "category": "user" if is_user else "memory", "path": fname, "content": txt, "characters": len(txt)})
-                    res = mem.read_notebook(cat or None, args.get("slug"), path=raw_path)
-                    return web.json_response({"ok": bool(res.get("success")), **res})
-                if op == "remove_memory_notebook":
-                    res = mem.remove_notebook(
-                        str(args.get("category") or "").strip() or None,
-                        args.get("slug"),
-                        path=str(args.get("path") or "").strip() or None,
-                    )
-                    return web.json_response({"ok": bool(res.get("success")), **res})
-                if op == "move_memory_notebook":
-                    res = mem.move_notebook(
-                        str(args.get("category") or "").strip() or None,
-                        args.get("slug"),
-                        path=str(args.get("from_path") or args.get("path") or "").strip() or None,
-                        to_path=str(args.get("to_path") or "").strip() or None,
-                        to_category=str(args.get("to_category") or "").strip() or None,
-                        to_slug=args.get("to_slug"),
-                        overwrite=bool(args.get("overwrite", False)),
-                    )
-                    return web.json_response({"ok": bool(res.get("success")), **res})
-                if op == "update_core_memory":
-                    with mem.store() as mem_store:
-                        raw_res = execute_memory_tool(
-                            mem_store,
-                            action=str(args.get("action") or "").strip() or None,
-                            target=str(args.get("target") or "memory").strip().lower(),
-                            content=args.get("content"),
-                            old_text=args.get("old_text"),
-                            new_text=args.get("new_text"),
-                        )
-                    parsed = json.loads(raw_res)
-                    return web.json_response({"ok": bool(parsed.get("success")), **parsed})
-                raw_write_path = str(args.get("path") or "").strip() or None
-                cat_write = str(args.get("category") or ("" if raw_write_path else "briefing")).strip()
-                res = mem.write_notebook(
-                    cat_write or None,
-                    str(args.get("content") or ""),
-                    slug=args.get("slug"),
-                    title=args.get("title"),
-                    mode=str(args.get("mode") or "replace"),
-                    path=raw_write_path,
-                )
-                return web.json_response({"ok": bool(res.get("success")), **res})
-            if op in ("list_recordings", "read_recording", "relabel_recording_speakers", "exclude_recording_speaker"):
-                from context_store import ContextStore
-
-                cstore = ContextStore(self.data / "context")
-                try:
-                    if op == "exclude_recording_speaker":
-                        res = cstore.exclude_speaker(args.get("speaker"), source_id=args.get("source_id"),
-                                                     span_ids=args.get("span_ids"), recorded_from=args.get("recorded_from"))
-                        return web.json_response({"ok": True, **res})
-                    if op == "list_recordings":
-                        lim = max(1, min(int(args.get("limit") or 20), 50))
-                        res = cstore.list_sources(str(args.get("after") or ""), lim)
-                        for item in res.get("items") or []:
-                            item.pop("windows", None)
-                            rec_at = item.get("recorded_at")
-                            if rec_at:
-                                item["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                        return web.json_response({"ok": True, **res})
-                    if op == "read_recording":
-                        res = cstore.read_source(
-                            str(args.get("source_id") or ""),
-                            str(args.get("source_revision") or "") or None,
-                            int(args.get("offset") or 0),
-                            max(1, min(int(args.get("limit") or 12000), 24000)),
-                            location_offset=args.get("location_offset", 0),
-                        )
-                        for sp in res.get("spans") or []:
-                            rec_at = sp.get("recorded_at")
-                            if rec_at:
-                                sp["recorded_at_local"] = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(float(rec_at)))
-                            spk_label, spk_is_owner, _ = classify_transcript_span(sp)
-                            if spk_label and "speaker" not in sp:
-                                sp["speaker"] = spk_label
-                            sp["speaker_role"] = "owner" if spk_is_owner is True else ("other" if spk_is_owner is False else "unattributed")
-                        return web.json_response({"ok": True, **res})
-                    res = cstore.relabel_speakers(
-                        str(args.get("source_id") or ""),
-                        str(args.get("target_speaker") or ""),
-                        is_owner=args.get("is_owner", False),
-                        from_speaker=args.get("from_speaker"),
-                        span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
-                        scope=str(args.get("scope") or "selection"),
-                        reason=str(args.get("reason") or ""),
-                        importance=args.get("importance", "incidental"),
-                        benefit=args.get("benefit", ""),
-                        supporting_source_ids=args.get("supporting_source_ids"),
-                    )
-                finally:
-                    cstore.close()
-                return web.json_response({"ok": bool(res.get("success")), **res})
+            if op in (_MEMORY_READ_OPS | _MEMORY_WRITE_OPS):
+                res = await asyncio.to_thread(self._run_memory_tool_op, op, args)
+                ok = bool(res.get("success", True)) and "error" not in res
+                return web.json_response({"ok": ok, **res})
             result = await self.pim.call(op, args)
             return web.json_response(result)
         except PermissionError as error:
@@ -5504,6 +5783,7 @@ class SuperAgentGateway:
         source_id = request.query.get("source_id", "")
         message_id = request.query.get("message_id", "")
         cursor = request.query.get("cursor", "")
+        include_body = request.query.get("include_body", "1").strip().lower() not in ("0", "false", "no")
         try:
             limit = max(5, min(50, int(request.query.get("limit", "20") or 20)))
         except ValueError:
@@ -5511,36 +5791,6 @@ class SuperAgentGateway:
         from life_context import build_life_context_pack
         from life_pulse import compute_proactive_engagement_feedback
 
-        if thread_id.startswith("transcript:") or source_id:
-            raw_tid = thread_id.partition(":")[2]
-            sid = source_id or re.split(r":[ws]\d+", raw_tid, maxsplit=1)[0]
-            messages, next_cursor = self._transcript_thread_messages(
-                sid, message_id=message_id, cursor=cursor, limit=limit
-            )
-            recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
-            proactive_feedback = compute_proactive_engagement_feedback(self.data)
-            life_ctx = await asyncio.to_thread(
-                build_life_context_pack,
-                self.data,
-                texts=[m["text"] for m in messages[-6:] if m.get("text")],
-                exclude_source_ids={sid},
-                include_core_memory=False,
-                include_situation=True,
-                recall_limit=5,
-                max_recall_chars=1800,
-            )
-            payload: dict = {
-                "messages": messages,
-                "body": {
-                    "source_id": sid,
-                    **({"recent_tickets": recent_tickets} if recent_tickets else {}),
-                    **({"proactive_feedback": proactive_feedback} if proactive_feedback else {}),
-                    **({"life_context": life_ctx} if life_ctx else {}),
-                },
-            }
-            if next_cursor:
-                payload["next"] = next_cursor
-            return web.json_response(payload)
         clean_tid = thread_id.removeprefix("momo:")
         if clean_tid.startswith(("pulse:", "signal:")):
             base_tid = re.sub(r":r\d+$", "", clean_tid)
@@ -5559,28 +5809,59 @@ class SuperAgentGateway:
                 }
                 for row in reversed(sig_rows)
             ]
-            recent_tickets = self._recent_proactive_ticket_summaries(max_items=8)
-            proactive_feedback = compute_proactive_engagement_feedback(self.data)
-            life_ctx = await asyncio.to_thread(
-                build_life_context_pack,
-                self.data,
-                texts=[m["text"] for m in sig_messages[-2:] if m.get("text")],
-                include_core_memory=False,
-                include_situation=False,
-                recall_limit=4,
-                max_recall_chars=1400,
+            sig_body: dict = {"thread_id": clean_tid}
+            if include_body:
+                recent_tickets = self._recent_proactive_ticket_summaries(max_items=8)
+                proactive_feedback = compute_proactive_engagement_feedback(self.data)
+                life_ctx = await asyncio.to_thread(
+                    build_life_context_pack,
+                    self.data,
+                    texts=[m["text"] for m in sig_messages[-2:] if m.get("text")],
+                    include_core_memory=False,
+                    include_situation=False,
+                    recall_limit=4,
+                    max_recall_chars=1400,
+                )
+                if recent_tickets:
+                    sig_body["recent_tickets"] = recent_tickets
+                if proactive_feedback:
+                    sig_body["proactive_feedback"] = proactive_feedback
+                if life_ctx:
+                    sig_body["life_context"] = life_ctx
+            return web.json_response({"messages": sig_messages, "body": sig_body})
+        if clean_tid.startswith("transcript:") or source_id:
+            raw_tid = clean_tid.partition(":")[2]
+            sid = source_id or re.split(r":[ws]\d+", raw_tid, maxsplit=1)[0]
+            messages, next_cursor = self._transcript_thread_messages(
+                sid, message_id=message_id, cursor=cursor, limit=limit
             )
-            return web.json_response(
-                {
-                    "messages": sig_messages,
-                    "body": {
-                        "thread_id": clean_tid,
-                        **({"recent_tickets": recent_tickets} if recent_tickets else {}),
-                        **({"proactive_feedback": proactive_feedback} if proactive_feedback else {}),
-                        **({"life_context": life_ctx} if life_ctx else {}),
-                    },
-                }
-            )
+            body_obj: dict = {"source_id": sid}
+            if include_body:
+                if cursor:
+                    body_obj["messages"] = messages
+                else:
+                    recent_tickets = self._recent_proactive_ticket_summaries(source_id=sid, max_items=8)
+                    proactive_feedback = compute_proactive_engagement_feedback(self.data)
+                    life_ctx = await asyncio.to_thread(
+                        build_life_context_pack,
+                        self.data,
+                        texts=[m["text"] for m in messages[-6:] if m.get("text")],
+                        exclude_source_ids={sid},
+                        include_core_memory=False,
+                        include_situation=True,
+                        recall_limit=5,
+                        max_recall_chars=1800,
+                    )
+                    if recent_tickets:
+                        body_obj["recent_tickets"] = recent_tickets
+                    if proactive_feedback:
+                        body_obj["proactive_feedback"] = proactive_feedback
+                    if life_ctx:
+                        body_obj["life_context"] = life_ctx
+            payload: dict = {"messages": messages, "body": body_obj}
+            if next_cursor:
+                payload["next"] = next_cursor
+            return web.json_response(payload)
         rows = self.store.db.execute(
             "SELECT id, role, content, created_at FROM messages ORDER BY seq DESC LIMIT 30"
         ).fetchall()
@@ -5594,25 +5875,21 @@ class SuperAgentGateway:
             }
             for row in reversed(rows)
         ]
-        owner_texts = [m["text"] for m in messages if m.get("from") == "owner" and m.get("text")][-4:]
-        life_ctx = await asyncio.to_thread(
-            build_life_context_pack,
-            self.data,
-            texts=owner_texts,
-            include_core_memory=False,
-            include_situation=True,
-            recall_limit=6,
-            max_recall_chars=2000,
-        )
-        return web.json_response(
-            {
-                "messages": messages,
-                "body": {
-                    "thread_id": thread_id,
-                    **({"life_context": life_ctx} if life_ctx else {}),
-                },
-            }
-        )
+        chat_body: dict = {"thread_id": thread_id}
+        if include_body:
+            owner_texts = [m["text"] for m in messages if m.get("from") == "owner" and m.get("text")][-4:]
+            life_ctx = await asyncio.to_thread(
+                build_life_context_pack,
+                self.data,
+                texts=owner_texts,
+                include_core_memory=False,
+                include_situation=True,
+                recall_limit=6,
+                max_recall_chars=2000,
+            )
+            if life_ctx:
+                chat_body["life_context"] = life_ctx
+        return web.json_response({"messages": messages, "body": chat_body})
 
     def _transcript_thread_messages(
         self,
@@ -5704,30 +5981,42 @@ class SuperAgentGateway:
                     (message_id, f"momo:{message_id}"),
                 ).fetchone()
                 if trig_row and trig_row["text"]:
+                    _, body_lines, _, _ = _split_transcript_trigger_text(str(trig_row["text"]))
                     trig_lines = [
-                        ln.strip()
-                        for ln in str(trig_row["text"]).splitlines()
-                        if ln.strip()
-                        and (
-                            not ln.strip().startswith("[")
-                            or bool(re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", ln.strip()))
-                            or bool(re.match(r"^\[\d{2}:\d{2}:\d{2}\]", ln.strip()))
-                        )
+                        s
+                        for s in body_lines
+                        if not s.startswith("[")
+                        or bool(re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", s))
+                        or bool(re.match(r"^\[\d{2}:\d{2}:\d{2}\]", s))
                     ]
                     probe = trig_lines[-1] if trig_lines else ""
                     if probe:
+                        matched = False
                         for p_idx in range(len(passages) - 1, -1, -1):
                             if probe in passages[p_idx]["text"]:
                                 target_idx = p_idx
+                                matched = True
                                 break
+                        if not matched:
+                            stripped_probe = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", probe).strip()
+                            if len(stripped_probe) >= 8:
+                                for p_idx in range(len(passages) - 1, -1, -1):
+                                    if stripped_probe in passages[p_idx]["text"]:
+                                        target_idx = p_idx
+                                        break
                     passages[target_idx]["id"] = message_id
-                    if str(trig_row["text"]) not in passages[target_idx]["text"]:
-                        passages[target_idx]["text"] = passages[target_idx]["text"] + "\n" + str(trig_row["text"])
                 else:
                     passages[target_idx]["id"] = message_id
 
-            if len(passages) <= limit:
-                return passages, None
+            if cursor.startswith("before:"):
+                try:
+                    end_idx = max(0, min(len(passages), int(cursor.partition(":")[2])))
+                except ValueError:
+                    end_idx = len(passages)
+                start_idx = max(0, end_idx - limit)
+                page = passages[start_idx:end_idx]
+                nxt = f"before:{start_idx}" if start_idx > 0 else None
+                return page, nxt
 
             if cursor.startswith("offset:"):
                 try:
@@ -5738,11 +6027,12 @@ class SuperAgentGateway:
                 nxt = f"offset:{offset + limit}" if offset + limit < len(passages) else None
                 return page, nxt
 
-            # Keep the candidate in the initial window. The continuation starts at the
-            # first omitted passage; admissionContext deduplicates any overlapping IDs.
-            if target_idx >= limit:
-                return [*passages[:limit - 1], passages[target_idx]], f"offset:{limit - 1}"
-            return passages[:limit], f"offset:{limit}"
+            window_size = min(limit, 8)
+            end_idx = target_idx + 1
+            start_idx = max(0, end_idx - window_size)
+            page = passages[start_idx:end_idx]
+            nxt = f"before:{start_idx}" if start_idx > 0 else None
+            return page, nxt
         finally:
             cstore.close()
 

@@ -13,6 +13,7 @@ struct MacSpeechSettingsView: View {
     @State private var hotwordsText = ""
     @State private var showAdvanced = false
     @State private var loaded = false
+    @State private var saveGeneration = 0
     @State private var error: String?
 
     var body: some View {
@@ -133,13 +134,19 @@ struct MacSpeechSettingsView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup("高级", isExpanded: $showAdvanced) {
-                Stepper("原音保留 \(settings.audioRetentionDays) 天", value: Binding(
+                Picker("原音保留", selection: Binding(
                     get: { settings.audioRetentionDays },
                     set: { val in
                         settings.audioRetentionDays = val
                         Task { await save() }
                     }
-                ), in: 1...365)
+                )) {
+                    Text("7 天").tag(7)
+                    Text("30 天").tag(30)
+                    Text("90 天").tag(90)
+                    Text("1 年").tag(365)
+                    Text("永久").tag(0)
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -205,10 +212,16 @@ struct MacSpeechSettingsView: View {
         guard let probe, loaded else { return }
         error = nil
         settings.customHotwords = parsedHotwords()
+        saveGeneration += 1
+        let generation = saveGeneration
+        let snapshot = settings
         do {
-            settings = try await probe.updateSettings(settings)
+            let updated = try await probe.updateSettings(snapshot)
+            guard generation == saveGeneration else { return }
+            settings = updated
             hotwordsText = settings.customHotwords.joined(separator: ", ")
         } catch {
+            guard generation == saveGeneration else { return }
             self.error = error.localizedDescription
         }
     }

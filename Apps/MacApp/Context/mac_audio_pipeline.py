@@ -34,6 +34,8 @@ from typing import Any
 
 from voiceprint_store import VoiceprintStore
 
+AUDIO_RETENTION_PRESET_DAYS: tuple[int, ...] = (7, 30, 90, 365, 0)
+
 DEFAULT_SPEECH_SETTINGS: dict[str, Any] = {
     "enabled": True,
     "paused": False,
@@ -625,6 +627,8 @@ class MacAudioPipeline:
                 settings[row["key"]] = json.loads(row["value"])
             except Exception:
                 pass
+        if settings.get("audio_retention_days") not in AUDIO_RETENTION_PRESET_DAYS:
+            settings["audio_retention_days"] = DEFAULT_SPEECH_SETTINGS["audio_retention_days"]
         return settings
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -680,8 +684,8 @@ class MacAudioPipeline:
             updates["custom_hotwords"] = clean
         if "audio_retention_days" in patch:
             v = int(patch["audio_retention_days"])
-            if not 1 <= v <= 365:
-                raise ValueError("audio_retention_days must be between 1 and 365")
+            if v not in AUDIO_RETENTION_PRESET_DAYS:
+                raise ValueError("audio_retention_days must be one of 0 (forever), 7, 30, 90, 365")
             updates["audio_retention_days"] = v
         if "audio_max_gb" in patch:
             v = float(patch["audio_max_gb"])
@@ -2068,29 +2072,30 @@ class MacAudioPipeline:
         settings = self.read_settings()
         retention_days = int(settings.get("audio_retention_days", 30))
         max_bytes = int(float(settings.get("audio_max_gb", 10.0)) * 1024 * 1024 * 1024)
-        cutoff = time.time() - retention_days * 86400
 
         deleted_count = 0
         freed_bytes = 0
 
-        # 1. Age-based pruning (only transcribed/silent chunks)
-        old_rows = self.db.execute(
-            """
-            SELECT chunk_id, relative_path, byte_size FROM audio_chunks
-            WHERE transcription_status IN ('done', 'silent') AND recorded_at < ?
-            ORDER BY recorded_at ASC
-            """,
-            (cutoff,),
-        ).fetchall()
-        for r in old_rows:
-            p = self.store.directory / r["relative_path"]
-            if p.is_file():
-                try:
-                    p.unlink()
-                    freed_bytes += int(r["byte_size"] or 0)
-                    deleted_count += 1
-                except OSError:
-                    pass
+        # 1. Age-based pruning (only transcribed/silent chunks; 0 means keep forever)
+        if retention_days > 0:
+            cutoff = time.time() - retention_days * 86400
+            old_rows = self.db.execute(
+                """
+                SELECT chunk_id, relative_path, byte_size FROM audio_chunks
+                WHERE transcription_status IN ('done', 'silent') AND recorded_at < ?
+                ORDER BY recorded_at ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in old_rows:
+                p = self.store.directory / r["relative_path"]
+                if p.is_file():
+                    try:
+                        p.unlink()
+                        freed_bytes += int(r["byte_size"] or 0)
+                        deleted_count += 1
+                    except OSError:
+                        pass
 
         # 2. Quota-based pruning (oldest done/silent files first)
         all_done = self.db.execute(

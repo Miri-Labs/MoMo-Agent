@@ -63,4 +63,25 @@ struct ArchiveSyncDiagnosticTests {
         #expect(try ContentHash.sha256(fileAt: lease.audioURL) == envelope.manifest.audioSHA256)
         await store.releaseAudioLease(id: lease.id)
     }
+
+    @Test func skipIfUnchangedAvoidsRedundantDiagnosticFlashWritesUntilArchiveMutates() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let first = try fixture.envelope(startFrame: 0, sequence: 0)
+        _ = try await store.commitReceivedChunk(fixture.deliver(first, to: store))
+        let t0 = Date()
+        try await store.writeSyncDiagnostic(now: t0, minimumInterval: 30, skipIfUnchanged: true)
+        #expect(await store.syncDiagnosticWriteCount == 1)
+
+        // Even after minimumInterval elapses, an unchanged archive must skip rewriting the multi-MB JSON.
+        try await store.writeSyncDiagnostic(now: t0.addingTimeInterval(300), minimumInterval: 30, skipIfUnchanged: true)
+        #expect(await store.syncDiagnosticWriteCount == 1)
+
+        // Once a new chunk commits, syncDiagnosticRevision advances and the next eligible call writes.
+        let second = try fixture.envelope(startFrame: 1600, sequence: 1)
+        _ = try await store.commitReceivedChunk(fixture.deliver(second, to: store))
+        try await store.writeSyncDiagnostic(now: t0.addingTimeInterval(600), minimumInterval: 30, skipIfUnchanged: true)
+        #expect(await store.syncDiagnosticWriteCount == 2)
+    }
 }

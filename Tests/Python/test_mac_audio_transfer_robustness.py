@@ -583,6 +583,56 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         full = vp.list_profiles(compact=False)
         self.assertEqual(len(full[0]["samples"]), 3)
 
+    def test_audio_retention_presets_and_forever_skip_age_pruning(self):
+        """Retention settings accept only fixed presets (7/30/90/365/0=forever), default invalid stored rows, and 0 skips age pruning."""
+        for days in (7, 30, 90, 365, 0):
+            updated = self.pipeline.update_settings({"audio_retention_days": days})
+            self.assertEqual(updated["audio_retention_days"], days)
+        for invalid in (-1, 1, 37, 180, 999):
+            with self.assertRaises(ValueError):
+                self.pipeline.update_settings({"audio_retention_days": invalid})
+
+        # Legacy non-preset persisted row (e.g. 37) falls back cleanly to default 30 on read.
+        with self.store.write():
+            self.store.db.execute(
+                "INSERT INTO speech_settings(key, value, updated_at) VALUES('audio_retention_days', '37', 1) "
+                "ON CONFLICT(key) DO UPDATE SET value='37'"
+            )
+        self.assertEqual(self.pipeline.read_settings()["audio_retention_days"], 30)
+
+        # Ingest an old done chunk (~400 days old) and confirm 0 (forever) keeps it while 30 prunes it.
+        wav = _fake_wav(b"OLD_RETENTION_")
+        cid = str(uuid.uuid4())
+        self.pipeline.ingest_audio_chunk(
+            meta={
+                "chunk_id": cid,
+                "library_id": str(uuid.uuid4()),
+                "session_id": str(uuid.uuid4()),
+                "device_id": str(uuid.uuid4()),
+                "chunk_seq": 0,
+                "recorded_at": time.time() - 400 * 86400,
+                "duration_sec": 30.0,
+                "codec": "wav",
+                "sha256": hashlib.sha256(wav).hexdigest(),
+            },
+            audio_bytes=wav,
+        )
+        with self.store.write():
+            self.store.db.execute("UPDATE audio_chunks SET transcription_status='done' WHERE chunk_id=?", (cid,))
+        rel = self.store.db.execute("SELECT relative_path FROM audio_chunks WHERE chunk_id=?", (cid,)).fetchone()["relative_path"]
+        audio_file = self.store.directory / rel
+        self.assertTrue(audio_file.is_file())
+
+        self.pipeline.update_settings({"audio_retention_days": 0})
+        res_forever = self.pipeline.prune_expired_audio()
+        self.assertEqual(res_forever["deleted_files"], 0)
+        self.assertTrue(audio_file.is_file())
+
+        self.pipeline.update_settings({"audio_retention_days": 30})
+        res_30 = self.pipeline.prune_expired_audio()
+        self.assertEqual(res_30["deleted_files"], 1)
+        self.assertFalse(audio_file.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

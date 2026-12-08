@@ -42,6 +42,7 @@ public enum Probe {
     nonisolated(unsafe) private static var loginStarted: ContinuousClock.Instant?
     nonisolated(unsafe) private static var loginRequests = 0
     nonisolated(unsafe) private static var upCalls = 0
+    nonisolated(unsafe) private static var statusCallCount = 0
     nonisolated(unsafe) private static var resumeRunningOnUp = false
     nonisolated(unsafe) private static var mappedPeers: [String] = []
     nonisolated(unsafe) private static var directStreamOpens: [(peer: String, path: String, lane: String, resetLane: Bool)] = []
@@ -99,6 +100,9 @@ public enum Probe {
         lock.withLock { mappedPeers = peers }
     }
     public static var ups: Int { lock.withLock { upCalls } }
+    public static var statusCalls: Int { lock.withLock { statusCallCount } }
+    public static func resetStatusCalls() { lock.withLock { statusCallCount = 0 } }
+    static func recordStatusCall() { lock.withLock { statusCallCount += 1 } }
     static func recordUp() {
         lock.withLock {
             upCalls += 1
@@ -152,6 +156,7 @@ public actor TailscaleNode {
     }
     public func logout() async throws {}
     public func statusJSON() throws -> Data {
+        Probe.recordStatusCall()
         if Probe.shouldFailStatusJSON {
             throw TailscaleError.internalError("transient status read")
         }
@@ -321,9 +326,11 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         recorder.recordChat("conversationSubscription", state: .retrying, error: failure, retryAt: Date())
         recorder.recordLink("localProxy", "reachable")
         recorder.recordChat("conversationSubscription", state: .retrying, error: failure, retryAt: Date())
+        recorder.flush()
         let reopened = TailnetDiagnostics(directory: diagnosticsDir)
         reopened.recordChat("liveConnectionConfirmed", state: .ready, error: nil, retryAt: nil)
         reopened.recordChat("liveConnectionConfirmed", state: .ready, error: nil, retryAt: nil)
+        reopened.flush()
         let recorded = try Data(contentsOf: log)
         let saved = try JSONSerialization.jsonObject(with: recorded) as! [String: Any]
         let incidents = saved["chat"] as! [[String: Any]]
@@ -640,6 +647,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                      "GET must transparently recover from one pre-header failure")
         precondition(TransientPeerProtocol.lastLane == "interactive", "Lightweight UI/conversation GET must route over interactive h2c lane")
         zombieNet.diagnostics.recordChat("fixture", state: .retrying, error: URLError(.badURL), retryAt: nil)
+        zombieNet.diagnostics.flush()
         let incidentLog = try Data(contentsOf: recoveryDir.appendingPathComponent("network-timing.json"))
         let end = try JSONSerialization.jsonObject(with: incidentLog) as! [String: Any]
         let link = end["link"] as! [[String: Any]]
@@ -1005,8 +1013,56 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let cancelElapsed = cancelStart.duration(to: .now)
         precondition(cancelElapsed < .milliseconds(200), "Cancelled caller must return promptly from checkProxyIfNeeded; took \(cancelElapsed)")
         Probe.setWakeDelay(nil)
+        // Verify long foreground suspension recovery breaks half-open DERP and resets Go h2c lanes on attempt #1.
+        Probe.resetWakes()
+        Probe.resetDirectStats(failNext: 0)
+        directNet.suspendSessions()
+        await directNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(Probe.wakes.contains(true), "Long suspension ensureForegroundReady(breakDERP: true) must break half-open DERP")
+        let afterLongSuspendStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        afterLongSuspendStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == true,
+                     "First direct dial after suspendSessions/longForeground must reset stale Go h2c lane")
+        // Verify uncancelled internal CancellationError from Go FFI remaps to networkConnectionLost and resets lane.
+        Probe.resetDirectStats(failNext: 1, error: CancellationError())
+        do {
+            _ = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+            preconditionFailure("Expected internal CancellationError to throw remapped URLError(.networkConnectionLost)")
+        } catch let error as URLError where error.code == .networkConnectionLost {
+        }
+        let postInternalCancelStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        postInternalCancelStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == true,
+                     "Uncancelled internal CancellationError must arm resetLane on next dial")
+        try await verifyCoalescedReadinessPolling(directNet)
         await directNet.close()
         Probe.useHealthyProxy(true)
+    }
+
+    @MainActor private static func verifyCoalescedReadinessPolling(_ directNet: EmbeddedTailnet) async throws {
+        // Verify single-flight readiness polling coalesces concurrent pre-connection callers
+        // into one shared statusJSON() loop instead of N independent 200ms storms.
+        Probe.useHealthyProxy(true)
+        Probe.setMappedPeers([])
+        directNet.suspendSessions()
+        try await directNet.start()
+        Probe.resetStatusCalls()
+        let revealPeerTask = Task {
+            try await Task.sleep(for: .milliseconds(260))
+            Probe.setMappedPeers(["100.118.16.18"])
+        }
+        let waiters = (0..<5).map { _ in
+            Task { @MainActor in
+                _ = try await directNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
+            }
+        }
+        for waiter in waiters {
+            try await waiter.value
+        }
+        try await revealPeerTask.value
+        let coalescedCalls = Probe.statusCalls
+        precondition(coalescedCalls <= 5, "5 concurrent peerMap waiters must share one readiness poller; got \(coalescedCalls) statusJSON calls")
+        print("PASS: concurrent peerMap readiness polling coalesced (\(coalescedCalls) statusJSON calls for 5 waiters)")
     }
 }
 

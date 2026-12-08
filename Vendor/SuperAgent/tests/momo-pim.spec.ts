@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Ticket } from '../src/core/index.ts'
 import type { ExecutorToolsHost } from '../src/app/tools/executor.ts'
-import { momoPimTools } from '../src/app/tools/momo-pim.ts'
+import { momoMemorySessionTools, momoPimTools } from '../src/app/tools/momo-pim.ts'
 
 let directory: string
 let ticket: Ticket
@@ -29,7 +29,11 @@ afterEach(async () => {
 
 it('registers all Reminders/Calendar/Notes, Recording & Dream Notebook tools only in a loopback MoMo host', () => {
   const names = momoPimTools(host, ticket.id).map(t => t.name)
-  expect(names).toHaveLength(32)
+  expect(names).toHaveLength(36)
+  expect(names).toContain('list_connector_activity')
+  expect(names).toContain('list_people_roster')
+  expect(names).toContain('phone_context')
+  expect(names).toContain('session_search')
   expect(names).toContain('search_memory')
   expect(names).toContain('read_memory_evidence')
   expect(names).toContain('create_reminder')
@@ -127,4 +131,31 @@ it('requires speaker evidence without a model-controlled consent flag and pages 
   const read = tools.find(t => t.name === 'read_recording')!
   await read.execute(read.schema.parse({ source_id: 'recording', offset: 1200, location_offset: 30 }), new AbortController().signal)
   expect(JSON.parse(fetch.mock.calls[1]![1].body).args).toMatchObject({ offset: 1200, location_offset: 30 })
+})
+
+it('scopes isolated memory sessions to read/write memory tools and subagents to read-only exploration', async () => {
+  const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) })
+  vi.stubGlobal('fetch', fetch)
+  const coordNames = momoMemorySessionTools('momo-review-1', false).map(t => t.name)
+  const subNames = momoMemorySessionTools('momo-review-1', true).map(t => t.name)
+  expect(coordNames).toContain('write_memory_notebook')
+  expect(coordNames).toContain('update_core_memory')
+  expect(coordNames).toContain('list_connector_activity')
+  expect(coordNames).toContain('read_daily_evidence')
+  expect(coordNames).not.toContain('create_reminder')
+  expect(coordNames).not.toContain('create_calendar_event')
+  expect(subNames).toContain('list_recordings')
+  expect(subNames).toContain('list_connector_activity')
+  expect(subNames).toContain('list_people_roster')
+  expect(subNames).not.toContain('write_memory_notebook')
+  expect(subNames).not.toContain('update_core_memory')
+  expect(subNames).not.toContain('read_daily_evidence')
+  const roster = momoMemorySessionTools('momo-review-1', true).find(t => t.name === 'list_people_roster')!
+  await roster.execute(roster.schema.parse({}), new AbortController().signal)
+  expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({
+    memory_session_id: 'momo-review-1',
+    read_only: true,
+    op: 'list_people_roster',
+    args: { days: 14 },
+  })
 })

@@ -29,6 +29,39 @@ def _db_identity(db_path: Path):
     return None
 
 
+def parse_time_bound(value, *, is_end: bool = False) -> float | None:
+    """Parse a Unix timestamp, `YYYY-MM-DD`, or ISO-8601 datetime into epoch seconds."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        return ts if math.isfinite(ts) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        ts = float(text)
+        return ts if math.isfinite(ts) else None
+    except ValueError:
+        pass
+    local_tz = _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
+    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
+        try:
+            day = _dt.date.fromisoformat(text)
+            t = _dt.time(23, 59, 59, 999999) if is_end else _dt.time(0, 0, 0)
+            return _dt.datetime.combine(day, t, tzinfo=local_tz).timestamp()
+        except ValueError:
+            return None
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = _dt.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_tz)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
 def read_day_start_hour(directory) -> int:
     try:
         raw = (Path(directory) / "runtime" / "day-boundary.json").read_text(encoding="utf-8")
@@ -758,6 +791,75 @@ class ContextStore:
                 "organization": organization,
             })
         return {"revision": self.revision, "items": items, "next_cursor": items[-1]["id"] if len(header_rows) > limit and items else None}
+
+    def list_sources_in_window(
+        self,
+        *,
+        since=None,
+        until=None,
+        limit: int = 20,
+    ) -> dict:
+        """List non-deleted recordings newest-first, optionally filtered to `[since, until]`,
+        including per-recording speaker counts for autonomous Dream exploration."""
+        cap = max(1, min(int(limit or 20), 50))
+        since_ts = parse_time_bound(since, is_end=False)
+        until_ts = parse_time_bound(until, is_end=True)
+        rows = self.db.execute(
+            "SELECT id, revision, updated, LENGTH(text) AS total_characters, SUBSTR(text,1,240) AS preview, payload "
+            "FROM sources WHERE deleted=0 ORDER BY updated DESC LIMIT 400"
+        ).fetchall()
+        matched = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except Exception:
+                continue
+            spans = self._apply_speaker_overrides(row["id"], payload.get("spans") or [])
+            span_times = [
+                float(sp["recorded_at"])
+                for sp in spans
+                if isinstance(sp.get("recorded_at"), (int, float))
+            ]
+            rec_start = min(span_times) if span_times else payload.get("recorded_at")
+            if rec_start is None:
+                rec_start = row["updated"]
+            rec_start = float(rec_start)
+            rec_end = max(span_times) if span_times else rec_start
+            if since_ts is not None and rec_end < since_ts:
+                continue
+            if until_ts is not None and rec_start > until_ts:
+                continue
+            speaker_counts: dict[str, int] = {}
+            for sp in spans:
+                label, _, _ = classify_transcript_span(sp)
+                if label:
+                    speaker_counts[label] = speaker_counts.get(label, 0) + 1
+            top_speakers = [
+                {"name": name, "spans": cnt}
+                for name, cnt in sorted(speaker_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+            ]
+            matched.append({
+                "id": row["id"],
+                "revision": row["revision"],
+                "recorded_at": rec_start,
+                "end_at": rec_end,
+                "recorded_at_local": time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(rec_start)),
+                "end_at_local": time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(rec_end)),
+                "total_characters": int(row["total_characters"] or 0),
+                "span_count": len(spans),
+                "speakers": top_speakers,
+                "preview": " ".join(str(row["preview"] or "").split())[:200],
+            })
+        matched.sort(key=lambda item: (-item["recorded_at"], item["id"]))
+        return {
+            "revision": self.revision,
+            "window": {
+                "since": since_ts,
+                "until": until_ts,
+            },
+            "total_matched": len(matched),
+            "items": matched[:cap],
+        }
 
     def _apply_speaker_overrides(self, source_id: str, spans: list[dict]) -> list[dict]:
         if not spans:

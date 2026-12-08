@@ -34,7 +34,9 @@ export const AssessmentSchema = z.object({
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
 
 /** Character limits in the initial thread window: for the trigger itself, its two nearest neighbours, other window messages, and stub previews. */
-const TRIGGER_CHARS = 4000, NEAR_CHARS = 1200, WINDOW_CHARS = 400, STUB_CHARS = 50
+const TRIGGER_CHARS = 4000, MOMO_TRIGGER_CHARS = 2400, NEAR_CHARS = 1200, WINDOW_CHARS = 400, STUB_CHARS = 50
+/** Maximum adjacent out-of-window stubs kept on each side of the trigger window; farther runs collapse into `{ omitted: N }`. */
+const MAX_NEARBY_STUBS = 3
 const FINISHED = 'This assessment has finished: it was decided, timed out or restarted'
 const EXPLICIT = 'This is an explicit request, which is routed instead of assessed: use orchestrator_route with its trigger_id and kind accept, attach, stop or ignore'
 type AssessmentContext = Awaited<ReturnType<typeof admissionContext>>
@@ -152,7 +154,12 @@ export class MasterAssessor implements Assessor {
           const timeout = AbortSignal.timeout(this.host.deployment.admissionContextTimeoutMs.get())
           const signal = AbortSignal.any([this.controller.signal, ...(caller ? [caller] : []), timeout])
           const commands = this.host.commands.withSignal(signal)
-          const context = await admissionContext(thread, commands, this.host.deployment.admissionContextMaxPages.get())
+          // MoMo transcripts (or any MoMo trigger referencing a recording sourceId) return a bounded chronological tail window
+          // on page 1 with a backward `before:` cursor for older passages.
+          const maxPages = trigger.source === 'momo' && (trigger.meta.stream === 'transcripts' || Boolean(trigger.meta.sourceId))
+            ? 1
+            : this.host.deployment.admissionContextMaxPages.get()
+          const context = await admissionContext(thread, commands, maxPages)
           if (!current()) return
           reads.context = context
           // Allow pagination to continue from the end of the initial window.
@@ -192,24 +199,48 @@ export class MasterAssessor implements Assessor {
     const thread = context ? (() => {
       const shown = new Map(context.window.entries.map(entry => [entry.message.id, entry]))
       const at = context.messages.findIndex(message => message.id === source?.messageId)
-      const messages = context.messages.map((message, index) => {
+      const collapseDistantStubs = trigger.source === 'momo'
+      // Collapse distant out-of-window stubs into `{ omitted }` on MoMo sources while preserving individual stub IDs/previews on non-MoMo sources.
+      const keepStub = (index: number): boolean => {
+        if (!collapseDistantStubs) return true
+        if (at < 0) return index < 5 + MAX_NEARBY_STUBS
+        const distanceFromWindow = Math.abs(index - at) - 5
+        return distanceFromWindow > 0 && distanceFromWindow <= MAX_NEARBY_STUBS
+      }
+      const messages: Record<string, unknown>[] = []
+      let omitted = 0
+      const flushOmitted = () => {
+        if (omitted > 0) {
+          messages.push({ omitted })
+          omitted = 0
+        }
+      }
+      context.messages.forEach((message, index) => {
         const author = { id: message.id, from: message.from, ...message.bot ? { bot: true } : {} }
-        if (message.deleted) return { ...author, deleted: true }
-        if (!shown.has(message.id)) return { ...author, preview: message.text.replace(/\s+/g, ' ').slice(0, STUB_CHARS) }
+        if (!shown.has(message.id)) {
+          if (!keepStub(index)) { omitted += 1; return }
+          flushOmitted()
+          messages.push(message.deleted ? { ...author, deleted: true } : { ...author, preview: message.text.replace(/\s+/g, ' ').slice(0, STUB_CHARS) })
+          return
+        }
+        flushOmitted()
+        if (message.deleted) { messages.push({ ...author, deleted: true }); return }
         // The trigger's own text is already included once at the top level.
-        if (index === at) return { ...author, at: message.at, trigger: true }
+        if (index === at) { messages.push({ ...author, at: message.at, trigger: true }); return }
         const near = at >= 0 && Math.abs(index - at) <= 2
-        return { ...author, at: message.at, ...cut(message.text, near ? NEAR_CHARS : WINDOW_CHARS), ...imageIds(message.id, message.text) }
+        messages.push({ ...author, at: message.at, ...cut(message.text, near ? NEAR_CHARS : WINDOW_CHARS), ...imageIds(message.id, message.text) })
       })
+      flushOmitted()
       return { complete: context.complete, loaded_messages: context.messages.length, source_found: context.window.source_found,
         ...context.next ? { next_cursor: context.next } : {}, messages }
     })() : { error: error ?? 'Call orchestrator_eval to load initial context', complete: false }
     const settings = this.host.settings()
     const others = candidate.triggers.filter(item => item.id !== trigger.id)
+    const triggerLimit = trigger.source === 'momo' && trigger.meta.stream === 'transcripts' ? MOMO_TRIGGER_CHARS : TRIGGER_CHARS
     return { trigger_id: trigger.id, strength: candidate.strength, mode: settings.eval.mode,
       source: { kind: trigger.source, actor: trigger.actor.id, thread: threadKey(trigger.threads[0]!), ...(trigger.url
         ? { url: trigger.url } : {}) },
-      ...cut(trigger.text, TRIGGER_CHARS), ...imageIds(source?.messageId ?? '', trigger.text),
+      ...cut(trigger.text, triggerLimit), ...imageIds(source?.messageId ?? '', trigger.text),
       ...others.length ? { batch: others.map(item => {
         const text = cut(item.text, WINDOW_CHARS)
         return { trigger_id: item.id, actor: item.actor.id, at: item.at, ...text, ...'chars' in text ? { read: `trigger/${item.id}` } : {} }

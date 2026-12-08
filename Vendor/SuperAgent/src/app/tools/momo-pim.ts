@@ -6,26 +6,257 @@ import { liveTicket, runningAssignment } from '../../core/index.ts'
 import type { ExecutorToolsHost } from './executor.ts'
 import type { Tool } from './tool.ts'
 
-export function momoPimTools(host: ExecutorToolsHost, ticketId: string): Tool[] {
+type BridgeCall = (op: string, args: unknown, signal: AbortSignal) => Promise<unknown>
+
+function loopbackBridge(): { url: URL; data: string } | undefined {
   const bridge = process.env.MOMO_COMPUTER_BRIDGE, data = process.env.MOMO_DATA_DIR
-  if (!bridge || !data) return []
+  if (!bridge || !data) return undefined
   const url = new URL(bridge)
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw new Error('MoMo PIM bridge must be loopback')
-  const call = async (op: string, args: unknown, signal: AbortSignal) => {
-    const secret = JSON.parse(await readFile(join(data, 'superagent/state/momo-bridge.json'), 'utf8')) as { secret: string }
-    signal.throwIfAborted()
+  return { url, data }
+}
+
+async function postBridge(url: URL, data: string, body: Record<string, unknown>, signal: AbortSignal) {
+  const secret = JSON.parse(await readFile(join(data, 'superagent/state/momo-bridge.json'), 'utf8')) as { secret: string }
+  signal.throwIfAborted()
+  const response = await fetch(new URL('/momo/internal/superagent/pim', url), {
+    method: 'POST',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
+    headers: { 'content-type': 'application/json', 'x-momo-bridge': secret.secret },
+    body: JSON.stringify(body),
+  })
+  const result = await response.json() as { error?: string }
+  if (!response.ok) throw new Error(result.error ?? `PIM bridge returned ${response.status}`)
+  return result
+}
+
+function momoMemoryTools(call: BridgeCall, opts: { readOnly: boolean; includeDailyEvidence?: boolean }): Tool[] {
+  const readTools: Tool[] = [
+    {
+      name: 'search_memory',
+      description: 'Search all shared Markdown memory, original recording spans, chat, and external connectors by relevance. Supply up to 3 focused alternative_queries for aliases or missing aspects; read full hits with read_memory_evidence.',
+      schema: z.object({
+        query: z.string().trim().min(1).max(300),
+        alternative_queries: z.array(z.string().trim().min(1).max(300)).max(3).optional(),
+        kind: z.enum(['all', 'note', 'recording', 'chat', 'connector']).default('all'),
+        limit: z.number().int().min(1).max(50).default(10),
+      }).strict(),
+      execute: (args, signal) => call('search_memory', args, signal),
+    },
+    {
+      name: 'read_memory_evidence',
+      description: 'Read the complete current source of a search hit. Pass its id and revision and follow next_offset until null; a changed or deleted source requires a fresh search. Recording offsets here are within this span, not the full recording.',
+      schema: z.object({
+        id: z.string().min(1),
+        revision: z.string().min(1),
+        offset: z.number().int().min(0).default(0),
+        limit: z.number().int().min(1).max(24000).default(12000),
+      }).strict(),
+      execute: (args, signal) => call('read_memory_evidence', args, signal),
+    },
+    {
+      name: 'list_memory_notebooks',
+      description: 'List pure Markdown (.md) living notebook pages across the multi-level memories/ vault (optionally filtered by category or folder path prefix).',
+      schema: z.object({
+        category: z.string().max(180).optional(),
+        path: z.string().max(240).optional(),
+      }).strict(),
+      execute: (args, signal) => call('list_memory_notebooks', args, signal),
+    },
+    {
+      name: 'read_memory_notebook',
+      description: 'Read a pure Markdown (.md) living notebook page or core memory file by relative multi-level `path` (e.g. "projects/AI访谈/双月OKR.md", "BRIEFING.md", "MEMORY.md") or `(category, slug)`.',
+      schema: z.object({
+        path: z.string().max(240).optional(),
+        category: z.string().max(180).optional(),
+        slug: z.string().max(180).optional(),
+      }).strict(),
+      execute: (args, signal) => call('read_memory_notebook', args, signal),
+    },
+    {
+      name: 'list_recordings',
+      description: 'List synchronized phone recordings newest-first with source_id, source_revision, local timestamps, speaker breakdowns, and previews. Optionally filter by `since`/`until` (YYYY-MM-DD, ISO-8601, or Unix epoch).',
+      schema: z.object({
+        since: z.union([z.string().max(80), z.number()]).optional(),
+        until: z.union([z.string().max(80), z.number()]).optional(),
+        after: z.string().max(200).default(''),
+        limit: z.number().int().min(1).max(50).default(20),
+      }).strict(),
+      execute: (args, signal) => call('list_recordings', args, signal),
+    },
+    {
+      name: 'search_recordings',
+      description: 'Rank synchronized recording passages by relevance. Supply focused alternative_queries for synonyms or missing aspects. Returns source_id, span_id, current speaker labels and evidence id/revision for full reading with read_memory_evidence.',
+      schema: z.object({
+        query: z.string().trim().min(1).max(300),
+        alternative_queries: z.array(z.string().trim().min(1).max(300)).max(3).optional(),
+        limit: z.number().int().min(1).max(50).default(15),
+      }).strict(),
+      execute: (args, signal) => call('search_recordings', args, signal),
+    },
+    {
+      name: 'read_recording',
+      description: 'Read original transcript spans (with span id, speaker, speaker_role, recorded_at_local) by source_id and character offset.',
+      schema: z.object({
+        source_id: z.string().min(1).max(200),
+        location_offset: z.number().int().min(0).optional().describe('Page location_context.next_offset with the same transcript offset'),
+        source_revision: z.string().max(200).default(''),
+        offset: z.number().int().min(0).default(0),
+        limit: z.number().int().min(1).max(24000).default(12000),
+      }).strict(),
+      execute: (args, signal) => call('read_recording', args, signal),
+    },
+    {
+      name: 'list_connector_activity',
+      description: 'List thread-grouped Feishu chats/docs and Emails in a [since, until] time window, optionally filtered by connector ("feishu"|"email"|"all") or sender name substring.',
+      schema: z.object({
+        since: z.union([z.string().max(80), z.number()]).optional(),
+        until: z.union([z.string().max(80), z.number()]).optional(),
+        connector: z.enum(['all', 'feishu', 'email']).default('all'),
+        sender: z.string().max(120).optional(),
+        limit: z.number().int().min(1).max(50).default(25),
+      }).strict(),
+      execute: (args, signal) => call('list_connector_activity', args, signal),
+    },
+    {
+      name: 'list_people_roster',
+      description: 'Inspect confirmed voiceprints (`voice_profiles`), existing `people/*.md` dossiers and their last-updated timestamps, and recent active speakers/collaborators.',
+      schema: z.object({
+        days: z.number().int().min(1).max(60).default(14),
+      }).strict(),
+      execute: (args, signal) => call('list_people_roster', args, signal),
+    },
+    {
+      name: 'phone_context',
+      description: 'Read synchronized iPhone snapshots: visits, motion, calendar, reminders, health, or all. Follow next_cursor when present.',
+      schema: z.object({
+        kind: z.enum(['all', 'visits', 'motion', 'calendar', 'reminders', 'health']).default('all'),
+        cursor: z.string().max(200).optional(),
+        limit: z.number().int().min(1).max(100).default(30),
+      }).strict(),
+      execute: (args, signal) => call('phone_context', args, signal),
+    },
+    {
+      name: 'session_search',
+      description: 'Search past user-assistant chat turns, optionally bounded by `since`/`until` time window.',
+      schema: z.object({
+        query: z.string().max(300).default(''),
+        since: z.union([z.string().max(80), z.number()]).optional(),
+        until: z.union([z.string().max(80), z.number()]).optional(),
+        limit: z.number().int().min(1).max(50).default(20),
+      }).strict(),
+      execute: (args, signal) => call('session_search', args, signal),
+    },
+  ]
+  if (opts.readOnly) return readTools
+  const writeTools: Tool[] = [
+    {
+      name: 'write_memory_notebook',
+      description: 'Create or update a pure Markdown (.md) living notebook page anywhere in the multi-level memories/ vault (e.g. "projects/AI访谈/双月OKR.md", "journal/2026-12/2026-12-07.md", "people/盛立.md", "BRIEFING.md"). Writing `people/*.md` auto-links matching voiceprints.',
+      schema: z.object({
+        path: z.string().max(240).optional(),
+        category: z.string().max(180).optional(),
+        slug: z.string().max(180).optional(),
+        title: z.string().max(200).optional(),
+        content: z.string().min(1).max(32000),
+        mode: z.enum(['replace', 'append']).default('replace'),
+      }).strict(),
+      execute: (args, signal) => call('write_memory_notebook', args, signal),
+    },
+    {
+      name: 'move_memory_notebook',
+      description: 'Move or rename a Markdown notebook page to reorganize the memories/ vault into multi-level directories (automatically prunes empty folders and updates linked voiceprints).',
+      schema: z.object({
+        from_path: z.string().min(1).max(240),
+        to_path: z.string().min(1).max(240),
+        overwrite: z.boolean().default(false),
+      }).strict(),
+      execute: (args, signal) => call('move_memory_notebook', args, signal),
+    },
+    {
+      name: 'remove_memory_notebook',
+      description: 'Remove an obsolete or merged Markdown notebook page by `path` or `(category, slug)`.',
+      schema: z.object({
+        path: z.string().max(240).optional(),
+        category: z.string().max(180).optional(),
+        slug: z.string().max(180).optional(),
+      }).strict(),
+      execute: (args, signal) => call('remove_memory_notebook', args, signal),
+    },
+    {
+      name: 'update_core_memory',
+      description: 'Add, patch, remove, or batch-compact entries in core MEMORY.md (target="memory") or USER.md (target="user").',
+      schema: z.object({
+        action: z.enum(['add', 'patch', 'remove']).optional(),
+        target: z.enum(['memory', 'user']).default('memory'),
+        content: z.string().max(4000).optional(),
+        old_text: z.string().max(2000).optional(),
+        new_text: z.string().max(4000).optional(),
+        operations: z.array(z.record(z.string(), z.unknown())).max(40).optional(),
+      }).strict(),
+      execute: (args, signal) => call('update_core_memory', args, signal),
+    },
+    {
+      name: 'exclude_recording_speaker',
+      description: 'Reject an incorrect speaker identity without naming or training a replacement. Use source_id plus exact span_ids for individual turns, or recorded_from with an ISO 8601 offset when explicitly excluded from a time onward.',
+      schema: z.object({
+        speaker: z.string().trim().min(1).max(80),
+        source_id: z.string().min(1).optional(),
+        span_ids: z.array(z.string().uuid()).min(1).max(200).optional(),
+        recorded_from: z.string().datetime({ offset: true }).optional(),
+      }).strict(),
+      execute: (args, signal) => call('exclude_recording_speaker', args, signal),
+    },
+    {
+      name: 'relabel_recording_speakers',
+      description: 'Propose anonymous ([说话人 N]) or misattributed speaker labels for explicit user confirmation in chat. Pending proposals do not change recordings or iPhone voiceprints.',
+      schema: z.object({
+        source_id: z.string().min(1).max(200),
+        target_speaker: z.string().trim().min(1).max(64),
+        is_owner: z.boolean().default(false),
+        from_speaker: z.string().max(64).optional(),
+        span_ids: z.array(z.string().min(1)).max(200).optional(),
+        scope: z.enum(['cluster', 'selection']).default('selection'),
+        reason: z.string().trim().min(1).max(400),
+        importance: z.enum(['incidental', 'recurring', 'task']).default('incidental').describe('Quiet by default; only a real current task or a useful recurring person justifies asking'),
+        benefit: z.string().trim().max(80).default('').describe('Concrete benefit to the user, not completing a people database'),
+        supporting_source_ids: z.array(z.string().min(1)).max(10).optional().describe('Recording evidence on at least two days for recurring people'),
+      }).strict(),
+      execute: (args, signal) => call('relabel_recording_speakers', args, signal),
+    },
+  ]
+  if (opts.includeDailyEvidence) {
+    writeTools.push({
+      name: 'read_daily_evidence',
+      description: 'Fetch the next Dream evidence page ONLY while next_page is not null. Pass completed_page after finishing the preceding page. Do NOT call once next_page is null.',
+      schema: z.object({
+        review_id: z.string().min(1),
+        page: z.number().int().min(1),
+        completed_page: z.number().int().min(1).optional(),
+      }).strict(),
+      execute: (args, signal) => call('read_daily_evidence', args, signal),
+    })
+  }
+  return [...readTools, ...writeTools]
+}
+
+/** Memory-only MoMo tools for isolated Dream sessions (`readOnly=false`) and their recursive subagents (`readOnly=true`). */
+export function momoMemorySessionTools(sessionId: string, readOnly: boolean): Tool[] {
+  const cfg = loopbackBridge()
+  if (!cfg) return []
+  const call: BridgeCall = (op, args, signal) =>
+    postBridge(cfg.url, cfg.data, { memory_session_id: sessionId, read_only: readOnly, op, args }, signal)
+  return momoMemoryTools(call, { readOnly, includeDailyEvidence: !readOnly })
+}
+
+export function momoPimTools(host: ExecutorToolsHost, ticketId: string): Tool[] {
+  const cfg = loopbackBridge()
+  if (!cfg) return []
+  const call: BridgeCall = async (op, args, signal) => {
     const current = host.store.tickets.get(ticketId)
     const assignment = current && runningAssignment(current)
     if (!current || !liveTicket(current) || current.attention || !assignment) throw new Error('Ticket is not running')
-    const response = await fetch(new URL('/momo/internal/superagent/pim', url), {
-      method: 'POST',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
-      headers: { 'content-type': 'application/json', 'x-momo-bridge': secret.secret },
-      body: JSON.stringify({ ticket_id: ticketId, assignment_id: assignment.id, op, args }),
-    })
-    const result = await response.json() as { error?: string }
-    if (!response.ok) throw new Error(result.error ?? `PIM bridge returned ${response.status}`)
-    return result
+    return postBridge(cfg.url, cfg.data, { ticket_id: ticketId, assignment_id: assignment.id, op, args }, signal)
   }
 
   return [
@@ -217,150 +448,7 @@ export function momoPimTools(host: ExecutorToolsHost, ticketId: string): Tool[] 
       execute: (args, signal) => call('delete_note', args, signal),
     },
 
-    // ── Dream Markdown Notebook, Core Memory & Semantic Speaker Relabeling ──────
-    {
-      name: 'search_memory',
-      description: 'Search all shared Markdown memory, original recording spans and chat by relevance, beyond the prompt directory preview. For vague wording supply up to 3 focused alternative_queries: synonyms, names, technical terms or separate missing aspects. Variants are search hypotheses, never evidence. Read relevant hits with read_memory_evidence; search again for missing aspects using grounded clues. Notes and assistant messages are not independent confirmation of their sources.',
-      schema: z.object({
-        query: z.string().trim().min(1).max(300),
-        alternative_queries: z.array(z.string().trim().min(1).max(300)).max(3).optional(),
-        kind: z.enum(['all', 'note', 'recording', 'chat']).default('all'),
-        limit: z.number().int().min(1).max(50).default(10),
-      }).strict(),
-      execute: (args, signal) => call('search_memory', args, signal),
-    },
-    {
-      name: 'read_memory_evidence',
-      description: 'Read the complete current source of a search hit. Pass its id and revision and follow next_offset until null; a changed or deleted source requires a fresh search. Recording offsets here are within this span, not the full recording.',
-      schema: z.object({
-        id: z.string().min(1),
-        revision: z.string().min(1),
-        offset: z.number().int().min(0).default(0),
-        limit: z.number().int().min(1).max(24000).default(12000),
-      }).strict(),
-      execute: (args, signal) => call('read_memory_evidence', args, signal),
-    },
-    {
-      name: 'list_memory_notebooks',
-      description: 'List pure Markdown (.md) living notebook pages across the multi-level memories/ vault (optionally filtered by category or folder path prefix).',
-      schema: z.object({
-        category: z.string().max(180).optional(),
-        path: z.string().max(240).optional(),
-      }).strict(),
-      execute: (args, signal) => call('list_memory_notebooks', args, signal),
-    },
-    {
-      name: 'read_memory_notebook',
-      description: 'Read a pure Markdown (.md) living notebook page or core memory file by relative multi-level `path` (e.g. "projects/AI访谈/双月OKR.md", "BRIEFING.md", "MEMORY.md") or `(category, slug)`.',
-      schema: z.object({
-        path: z.string().max(240).optional(),
-        category: z.string().max(180).optional(),
-        slug: z.string().max(180).optional(),
-      }).strict(),
-      execute: (args, signal) => call('read_memory_notebook', args, signal),
-    },
-    {
-      name: 'write_memory_notebook',
-      description: 'Create or update a pure Markdown (.md) living notebook page anywhere in the multi-level memories/ vault. Prefer passing `path` directly with 2nd/3rd-level folders as needed (e.g. "projects/AI访谈/双月OKR.md", "journal/2026-11/2026-11-10.md", "people/核心团队/小林.md", or custom folders). Content must be clean user-facing Markdown.',
-      schema: z.object({
-        path: z.string().max(240).optional(),
-        category: z.string().max(180).optional(),
-        slug: z.string().max(180).optional(),
-        title: z.string().max(200).optional(),
-        content: z.string().min(1).max(32000),
-        mode: z.enum(['replace', 'append']).default('replace'),
-      }).strict(),
-      execute: (args, signal) => call('write_memory_notebook', args, signal),
-    },
-    {
-      name: 'move_memory_notebook',
-      description: 'Move or rename a Markdown notebook page to reorganize the memories/ vault into multi-level directories (automatically prunes empty folders).',
-      schema: z.object({
-        from_path: z.string().min(1).max(240),
-        to_path: z.string().min(1).max(240),
-        overwrite: z.boolean().default(false),
-      }).strict(),
-      execute: (args, signal) => call('move_memory_notebook', args, signal),
-    },
-    {
-      name: 'remove_memory_notebook',
-      description: 'Remove an obsolete or merged Markdown notebook page by `path` or `(category, slug)`.',
-      schema: z.object({
-        path: z.string().max(240).optional(),
-        category: z.string().max(180).optional(),
-        slug: z.string().max(180).optional(),
-      }).strict(),
-      execute: (args, signal) => call('remove_memory_notebook', args, signal),
-    },
-    {
-      name: 'update_core_memory',
-      description: 'Add, patch, or remove concise entries in core MEMORY.md (target="memory") or USER.md (target="user").',
-      schema: z.object({
-        action: z.enum(['add', 'patch', 'remove']),
-        target: z.enum(['memory', 'user']).default('memory'),
-        content: z.string().max(4000).optional(),
-        old_text: z.string().max(2000).optional(),
-      }).strict(),
-      execute: (args, signal) => call('update_core_memory', args, signal),
-    },
-    {
-      name: 'list_recordings',
-      description: 'List synchronized phone recordings with source_id, source_revision, local timestamps, and previews.',
-      schema: z.object({
-        after: z.string().max(200).default(''),
-        limit: z.number().int().min(1).max(50).default(20),
-      }).strict(),
-      execute: (args, signal) => call('list_recordings', args, signal),
-    },
-    {
-      name: 'search_recordings',
-      description: 'Rank synchronized recording passages by relevance. Supply focused alternative_queries for synonyms or missing aspects. Returns source_id, span_id, current speaker labels and evidence id/revision for full reading with read_memory_evidence.',
-      schema: z.object({
-        query: z.string().trim().min(1).max(300),
-        alternative_queries: z.array(z.string().trim().min(1).max(300)).max(3).optional(),
-        limit: z.number().int().min(1).max(50).default(15),
-      }).strict(),
-      execute: (args, signal) => call('search_recordings', args, signal),
-    },
-    {
-      name: 'read_recording',
-      description: 'Read original transcript spans (with span id, speaker, speaker_role, recorded_at_local) by source_id and offset.',
-      schema: z.object({
-        source_id: z.string().min(1).max(200),
-        location_offset: z.number().int().min(0).optional().describe('Page location_context.next_offset with the same transcript offset'),
-        source_revision: z.string().max(200).default(''),
-        offset: z.number().int().min(0).default(0),
-        limit: z.number().int().min(1).max(24000).default(12000),
-      }).strict(),
-      execute: (args, signal) => call('read_recording', args, signal),
-    },
-    {
-      name: 'exclude_recording_speaker',
-      description: 'Reject an incorrect speaker identity without naming or training a replacement. Use source_id plus exact span_ids for individual turns. Only when the user explicitly excludes this person from a time onward, use recorded_from with an ISO 8601 offset instead. The boundary applies to the recording time of each span, including future matches.',
-      schema: z.object({
-        speaker: z.string().trim().min(1).max(80),
-        source_id: z.string().min(1).optional(),
-        span_ids: z.array(z.string().uuid()).min(1).max(200).optional(),
-        recorded_from: z.string().datetime({ offset: true }).optional(),
-      }).strict(),
-      execute: (args, signal) => call('exclude_recording_speaker', args, signal),
-    },
-    {
-      name: 'relabel_recording_speakers',
-      description: 'Propose anonymous ([说话人 N]) or misattributed speaker labels for explicit user confirmation in chat. Pending proposals do not change recordings or iPhone voiceprints. IMPORTANT: If the old label was ALREADY a named person or "我" and only specific turns were misattributed, pass exact span_ids and scope="selection" so that person\'s other turns are preserved; use scope="cluster" only when relabeling an entire anonymous [说话人 N] cluster.',
-      schema: z.object({
-        source_id: z.string().min(1).max(200),
-        target_speaker: z.string().trim().min(1).max(64),
-        is_owner: z.boolean().default(false),
-        from_speaker: z.string().max(64).optional(),
-        span_ids: z.array(z.string().min(1)).max(200).optional(),
-        scope: z.enum(['cluster', 'selection']).default('selection'),
-        reason: z.string().trim().min(1).max(400),
-        importance: z.enum(['incidental', 'recurring', 'task']).default('incidental').describe('Quiet by default; only a real current task or a useful recurring person justifies asking'),
-        benefit: z.string().trim().max(80).default('').describe('Concrete benefit to the user, not completing a people database'),
-        supporting_source_ids: z.array(z.string().min(1)).max(10).optional().describe('Recording evidence on at least two days for recurring people'),
-      }).strict(),
-      execute: (args, signal) => call('relabel_recording_speakers', args, signal),
-    },
+    // ── Shared Memory, Recordings, Connectors & People Tools ──────────────────
+    ...momoMemoryTools(call, { readOnly: false }),
   ]
 }

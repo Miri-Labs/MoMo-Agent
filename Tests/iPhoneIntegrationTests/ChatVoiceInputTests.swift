@@ -1,7 +1,13 @@
 import SwiftUI
 import UIKit
+import WebKit
+import Security
+import Network
 import XCTest
 import MoMoAgentClient
+import MoMoArchive
+import MoMoContracts
+import MoMoLink
 @testable import MoMoAgent
 
 @MainActor
@@ -102,6 +108,61 @@ final class ChatVoiceInputTests: XCTestCase {
         XCTAssertEqual(draft, "原有草稿补充")
     }
 
+    func testNativeComposerLaysOutMarkedTextAndShrinksAfterCommit() {
+        let view = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 180, height: 44), textContainer: nil)
+        var commits: [String] = []
+        var contentChanges: [Bool] = []
+        let coordinator = NativeComposerTextView.Coordinator(
+            onCommitText: { commits.append($0) },
+            onHasTextChange: { contentChanges.append($0) },
+            onFocusChange: { _ in }
+        )
+        view.delegate = coordinator
+        let marked = String(repeating: "nihao", count: 30)
+        view.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0))
+        view.layoutIfNeeded()
+        XCTAssertTrue(commits.isEmpty)
+        XCTAssertEqual(contentChanges, [true])
+        XCTAssertGreaterThan(view.lastReportedHeight, view.minBoxHeight)
+        XCTAssertGreaterThan(view.contentSize.height, view.lastReportedHeight)
+
+        view.frame.size.height = view.lastReportedHeight
+        view.insertText("你好")
+        view.layoutIfNeeded()
+        XCTAssertEqual(commits.last, "你好")
+        XCTAssertLessThanOrEqual(view.contentSize.height, view.lastReportedHeight)
+        XCTAssertEqual(view.lastReportedHeight, view.minBoxHeight, accuracy: 1)
+        withExtendedLifetime(coordinator) {}
+    }
+
+    func testStoreBackedComposerRestoresDraftWithoutLiveBinding() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        func mount() throws -> ComposerUITextView {
+            let host = UIHostingController(rootView: ClientComposer(text: .constant(""), store: store, send: {}))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            return try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
+        }
+
+        let revision = store.draftExternalRevision
+        try mount().insertText("你好")
+        XCTAssertEqual(store.draft, "你好")
+        let restored = try mount()
+        XCTAssertEqual(restored.text, "你好")
+        restored.selectedRange = NSRange(location: restored.textStorage.length, length: 0)
+        restored.insertText("世界")
+        XCTAssertEqual(store.draft, "你好世界")
+        XCTAssertEqual(store.draftExternalRevision, revision)
+        store.flushDraft()
+    }
+
     func testNativeComposerWrapsLongDispatchedTodoWithinScreenWidth() async throws {
         let longTodoPrompt = "帮我推进「把晓敏反馈的案例纳入 Benchmark」（从飞书原对话找回案例详情、补齐边界用例并与最新评测基线对齐）"
         let textView = ComposerUITextView()
@@ -199,23 +260,26 @@ final class ChatVoiceInputTests: XCTestCase {
         driver.dispatchTodo?(longTodoPrompt)
 
         // Immediately after synchronous dispatch, deferred focus must not have synchronously fired inside the tab-switch transaction.
+        XCTAssertFalse(initialComposer.isFirstResponder, "Programmatic focus must defer past the tab-switch transaction")
         try await Task.sleep(for: .milliseconds(450))
         let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: window))
         XCTAssertTrue(composer.isScrollEnabled, "isScrollEnabled must remain true after importing a >5-line Today todo")
-        XCTAssertTrue(composer.bounces, "Overflowing >5-line draft should allow vertical bounce/scroll")
+        XCTAssertFalse(composer.bounces, "Composer must keep bounces=false permanently so layoutSubviews never mutates scroll mode")
         XCTAssertTrue(composer.showsVerticalScrollIndicator)
         XCTAssertEqual(composer.text, longTodoPrompt)
         XCTAssertGreaterThan(composer.bounds.height, 80)
+        XCTAssertGreaterThan(composer.contentSize.height, composer.bounds.height, "Overflowing >5-line draft must remain vertically scrollable")
         XCTAssertLessThan(composer.bounds.width, window.bounds.width - 80)
         XCTAssertEqual(composer.contentOffset.x, 0, accuracy: 0.5)
+        XCTAssertTrue(composer.isFirstResponder, "Deferred Today todo dispatch must focus composer after transition settles")
         XCTAssertEqual(composer.selectedRange.location, (longTodoPrompt as NSString).length, "Caret must land at the end of the prefilled Today todo")
 
-        // Clearing draft back to empty must still keep isScrollEnabled=true without bouncing
+        // Clearing draft back to empty must still keep isScrollEnabled=true and reset vertical offset cleanly
         store.setDraft("")
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertTrue(composer.isScrollEnabled, "Clearing draft must not toggle isScrollEnabled back to false")
-        XCTAssertFalse(composer.bounces, "Cleared composer must disable vertical bounce again")
-        XCTAssertFalse(composer.showsVerticalScrollIndicator)
+        XCTAssertFalse(composer.bounces, "Cleared composer must not bounce vertically")
+        XCTAssertEqual(composer.contentOffset.y, 0, accuracy: 0.5)
         _ = composer.resignFirstResponder()
     }
 
@@ -322,5 +386,935 @@ private struct TodayDispatchRegressionProbe: View {
                 }
             }
         }
+    }
+}
+
+private final class ReproHTTPServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    let port: UInt16
+    var workspaceID = UUID()
+    var assistantID = UUID()
+    var instanceID = UUID()
+    var messagesPayload: [[String: Any]] = []
+    var memoriesPayload: [[String: Any]] = []
+    private var holdNextCapabilitiesFlag = false
+    private var pendingCapabilities: [(@Sendable () -> Void)] = []
+    private var activeConnections: [NWConnection] = []
+    private var _requestedPaths: [String] = []
+    var requestedPaths: [String] { lock.withLock { _requestedPaths } }
+
+    init() async throws {
+        let queue = DispatchQueue(label: "repro.http.server")
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params, on: .any)
+        final class ServerBox: @unchecked Sendable {
+            let lock = NSLock()
+            var server: ReproHTTPServer?
+        }
+        let box = ServerBox()
+        let readyPort = try await Self.startListener(listener, queue: queue) { conn in
+            if let server = box.lock.withLock({ box.server }) {
+                server.handle(conn)
+            } else {
+                conn.cancel()
+            }
+        }
+        self.queue = queue
+        self.listener = listener
+        self.port = readyPort
+        box.lock.withLock { box.server = self }
+    }
+
+    private static func startListener(
+        _ listener: NWListener,
+        queue: DispatchQueue,
+        onConnection: @escaping @Sendable (NWConnection) -> Void
+    ) async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { cont in
+            final class Gate: @unchecked Sendable {
+                let lock = NSLock()
+                var done = false
+            }
+            let gate = Gate()
+            listener.newConnectionHandler = onConnection
+            listener.stateUpdateHandler = { state in
+                gate.lock.lock()
+                defer { gate.lock.unlock() }
+                guard !gate.done else { return }
+                switch state {
+                case .ready:
+                    gate.done = true
+                    cont.resume(returning: listener.port?.rawValue ?? 0)
+                case .failed(let err):
+                    gate.done = true
+                    cont.resume(throwing: err)
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
+    }
+
+    func setHoldNextCapabilities(_ hold: Bool) {
+        lock.withLock { holdNextCapabilitiesFlag = hold }
+    }
+
+    func releaseHeldCapabilities() {
+        let waiters = lock.withLock { () -> [(@Sendable () -> Void)] in
+            holdNextCapabilitiesFlag = false
+            let copy = pendingCapabilities
+            pendingCapabilities.removeAll()
+            return copy
+        }
+        for w in waiters { w() }
+    }
+
+    func stop() {
+        releaseHeldCapabilities()
+        listener.cancel()
+        let conns = lock.withLock { () -> [NWConnection] in
+            let copy = activeConnections
+            activeConnections.removeAll()
+            return copy
+        }
+        for c in conns { c.cancel() }
+    }
+
+    private func handle(_ conn: NWConnection) {
+        lock.withLock { activeConnections.append(conn) }
+        conn.start(queue: queue)
+        receiveLoop(conn, buffer: Data())
+    }
+
+    private func receiveLoop(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            while let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = buf[..<range.lowerBound]
+                let headerStr = String(decoding: headerData, as: UTF8.self)
+                let lines = headerStr.components(separatedBy: "\r\n")
+                let firstLine = lines.first ?? ""
+                let parts = firstLine.split(separator: " ")
+                let pathWithQuery = parts.count >= 2 ? String(parts[1]) : "/"
+                let path = pathWithQuery.split(separator: "?").first.map(String.init) ?? "/"
+                let contentLength = lines.dropFirst().compactMap { line -> Int? in
+                    let kv = line.split(separator: ":", maxSplits: 1)
+                    guard kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" else { return nil }
+                    return Int(kv[1].trimmingCharacters(in: .whitespaces))
+                }.first ?? 0
+                let bodyStart = range.upperBound
+                let neededEnd = bodyStart + contentLength
+                guard buf.count >= neededEnd else { break }
+                buf.removeSubrange(..<neededEnd)
+                self.route(path: path, on: conn)
+                if path.hasSuffix("/events") { return }
+            }
+            if isComplete || error != nil {
+                conn.cancel()
+                return
+            }
+            self.receiveLoop(conn, buffer: buf)
+        }
+    }
+
+    private func route(path: String, on conn: NWConnection) {
+        lock.withLock { _requestedPaths.append(path) }
+        if lock.withLock({ holdNextCapabilitiesFlag }),
+           path == "/v1/capabilities"
+            || path == "/transport/v1/config"
+            || path.hasPrefix("/context/v1/")
+            || path.hasPrefix("/momo/v1/") {
+            let respond: @Sendable () -> Void = { [weak self] in
+                self?.sendJSON(on: conn, status: 503, object: ["error": "held"])
+            }
+            lock.withLock { pendingCapabilities.append(respond) }
+            return
+        }
+        if path == "/v1/capabilities" {
+            sendJSON(on: conn, status: 200, object: [
+                "features": [
+                    "run_submission": true,
+                    "runs_idempotency": ["supported": true, "durable": true, "retention_seconds": 86400]
+                ]
+            ])
+            return
+        }
+        if path == "/transport/v1/config" {
+            sendJSON(on: conn, status: 200, object: ["enabled": false])
+            return
+        }
+        if path == "/context/v1/status" {
+            let ws = lock.withLock { workspaceID.uuidString }
+            sendJSON(on: conn, status: 200, object: [
+                "workspace_id": ws,
+                "source_sync": true,
+                "memory_writer": "SuperAgent",
+                "memory_pending": 0,
+                "memory_needs_review": 0
+            ])
+            return
+        }
+        if path == "/momo/v1/conversation" {
+            let (aid, iid) = lock.withLock { (assistantID.uuidString, instanceID.uuidString) }
+            sendJSON(on: conn, status: 200, object: [
+                "conversation_id": "conv-repro",
+                "session_id": "momo-main-" + aid.lowercased(),
+                "assistant_id": aid,
+                "instance_id": iid,
+                "capabilities": [
+                    "shared_conversation": true,
+                    "server_owned_completion": true,
+                    "durable_steering": true,
+                    "independent_chat_while_waiting": true,
+                    "system_push": false,
+                    "conversation_events": true,
+                    "message_idempotency": ["supported": true, "durable": true, "retention_seconds": 86400]
+                ]
+            ])
+            return
+        }
+        if path == "/momo/v1/conversation/snapshot" {
+            let msgs = lock.withLock { messagesPayload }
+            sendJSON(on: conn, status: 200, object: [
+                "conversation_id": "conv-repro",
+                "cursor": msgs.count,
+                "messages": [
+                    "data": msgs,
+                    "next_cursor": msgs.first?["seq"] ?? 0,
+                    "has_more": false
+                ],
+                "runs": [],
+                "background_work": [],
+                "message_states": [:]
+            ])
+            return
+        }
+        if path.hasSuffix("/messages") {
+            let msgs = lock.withLock { messagesPayload }
+            sendJSON(on: conn, status: 200, object: ["data": msgs, "next_cursor": msgs.count, "has_more": false])
+            return
+        }
+        if path.hasSuffix("/runs") {
+            sendJSON(on: conn, status: 200, object: ["data": [], "background_work": [], "message_states": [:], "next_cursor": 0, "has_more": false])
+            return
+        }
+        if path.hasSuffix("/subscribe") || path.hasSuffix("/events") {
+            let payload = #"{"conversation_id":"conv-repro","kind":"ready","head_cursor":\#(lock.withLock { messagesPayload.count })}"#
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\ndata: \(payload)\n\n: heartbeat\n\n"
+            conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
+            return
+        }
+        if path == "/context/v1/memories" {
+            let (ws, items) = lock.withLock { (workspaceID.uuidString, memoriesPayload) }
+            sendJSON(on: conn, status: 200, object: [
+                "workspace_id": ws,
+                "revision": 1,
+                "items": items,
+                "next_cursor": NSNull()
+            ])
+            return
+        }
+        if path == "/context/v1/sources" {
+            sendJSON(on: conn, status: 200, object: ["revision": 1, "items": [], "next_cursor": NSNull()])
+            return
+        }
+        if path == "/momo/v1/briefing/edition" {
+            let now = Int(Date().timeIntervalSince1970)
+            sendJSON(on: conn, status: 200, object: [
+                "day": "2026-12-07",
+                "briefing_markdown": "## 今日简报\n" + String(repeating: "测试内容用于验证今日页滚屏与切换。", count: 6),
+                "briefing_generated_at": now,
+                "todos_updated_at": now,
+                "updated_at": now,
+                "reading": [
+                    "day": "2026-12-07",
+                    "status": "empty",
+                    "generated_at": now,
+                    "items": [],
+                    "generating": false
+                ],
+                "todos": [
+                    ["id": "t1", "title": "测试待办", "detail": "确认详情", "category": "work", "status": "confirmed"]
+                ],
+                "todos_generating": false,
+                "available_days": ["2026-12-07"],
+                "edition_summaries": [
+                    ["day": "2026-12-07", "has_briefing": true, "reading_count": 0, "preview": "今日简报", "generated_at": now]
+                ]
+            ])
+            return
+        }
+        if path == "/momo/v1/briefing/editions" {
+            sendJSON(on: conn, status: 200, object: ["editions": []])
+            return
+        }
+        if path.hasPrefix("/momo/v1/briefing") {
+            let now = Int(Date().timeIntervalSince1970)
+            sendJSON(on: conn, status: 200, object: ["day": "2026-12-07", "status": "empty", "generated_at": now, "items": [], "generating": false])
+            return
+        }
+        if path == "/transport/v1/config" {
+            sendJSON(on: conn, status: 200, object: ["enabled": false])
+            return
+        }
+        sendJSON(on: conn, status: 200, object: [:])
+    }
+
+    private func sendJSON(on conn: NWConnection, status: Int, object: Any) {
+        let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+        let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in })
+    }
+}
+
+@MainActor
+private final class MainThreadFrameProbe: NSObject {
+    private var displayLink: CADisplayLink?
+    private var observer: CFRunLoopObserver?
+    private var lastFrameTS: CFTimeInterval = 0
+    private var turnStartTS: CFTimeInterval = 0
+    private var startCPU: UInt64 = 0
+    var frameDeltasMs: [Double] = []
+    var busyTurnsMs: [Double] = []
+
+    func start() {
+        lastFrameTS = 0
+        frameDeltasMs.removeAll()
+        busyTurnsMs.removeAll()
+        startCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+
+        let activities: CFRunLoopActivity = [.beforeTimers, .afterWaiting, .beforeWaiting]
+        let obs = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, activities.rawValue, true, 0) { [weak self] _, activity in
+            guard let self else { return }
+            let t = CFAbsoluteTimeGetCurrent()
+            if activity.contains(.beforeTimers) || activity.contains(.afterWaiting) {
+                if self.turnStartTS == 0 { self.turnStartTS = t }
+            } else if activity.contains(.beforeWaiting), self.turnStartTS > 0 {
+                self.busyTurnsMs.append((t - self.turnStartTS) * 1000.0)
+                self.turnStartTS = 0
+            }
+        }
+        if let obs {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+            observer = obs
+        }
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        if lastFrameTS > 0 {
+            frameDeltasMs.append((link.timestamp - lastFrameTS) * 1000.0)
+        }
+        lastFrameTS = link.timestamp
+    }
+
+    func stopAndReset() -> (maxFrameMs: Double, drops33: Int, drops100: Int, maxTurnMs: Double, turns16: Int, frameCount: Int, cpuMs: Double) {
+        let cpuNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startCPU
+        displayLink?.invalidate()
+        displayLink = nil
+        if let obs = observer {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+            observer = nil
+        }
+        let maxFrame = frameDeltasMs.max() ?? 0
+        let d33 = frameDeltasMs.filter { $0 > 33.4 }.count
+        let d100 = frameDeltasMs.filter { $0 > 100.0 }.count
+        let maxTurn = busyTurnsMs.max() ?? 0
+        let t16 = busyTurnsMs.filter { $0 > 16.7 }.count
+        let count = frameDeltasMs.count
+        frameDeltasMs.removeAll()
+        busyTurnsMs.removeAll()
+        turnStartTS = 0
+        lastFrameTS = 0
+        return (maxFrame, d33, d100, maxTurn, t16, count, Double(cpuNs) / 1_000_000.0)
+    }
+}
+
+@MainActor
+final class ChatComposerAndTodayTabTests: XCTestCase {
+    private func activeWindow() throws -> (window: UIWindow, originalRoot: UIViewController?) {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first
+        if let scene, let key = scene.keyWindow {
+            return (key, key.rootViewController)
+        }
+        if let scene {
+            let win = UIWindow(windowScene: scene)
+            win.frame = scene.coordinateSpace.bounds
+            return (win, nil)
+        }
+        throw XCTSkip("No UIWindowScene available")
+    }
+
+    private func makeFixtureRuntime(messages: [[String: Any]] = []) async throws -> (root: URL, runtime: PhoneRuntime, server: ReproHTTPServer, instanceID: UUID) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Repro-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let deviceID = UUID()
+        let workspaceID = UUID(), assistantID = UUID(), instanceID = UUID()
+        let server = try await ReproHTTPServer()
+        server.workspaceID = workspaceID
+        server.assistantID = assistantID
+        server.instanceID = instanceID
+        server.messagesPayload = messages
+
+        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("archive"), receiverDeviceID: deviceID)
+        let controls = try ControlInbox(directory: root.appendingPathComponent("controls"))
+        let identity = ReceiverIdentity(messageID: archive.libraryInstanceID, receiverDeviceID: deviceID, libraryInstanceID: archive.libraryInstanceID)
+        let receiver = PhoneReceiveCoordinator(archive: archive, controls: controls, identity: identity)
+        let remoteDir = root.appendingPathComponent("remote")
+        let agent = try PhoneRemoteAgent(directory: remoteDir, archive: archive, deviceID: deviceID)
+        agent.advanceSetup(.completed)
+        let connJSON = """
+        {"workspace_id":"\(workspaceID.uuidString)","assistant_id":"\(assistantID.uuidString)","instance_id":"\(instanceID.uuidString)","base_url":"http://127.0.0.1:\(server.port)","data_url":"http://127.0.0.1:\(server.port)/context"}
+        """
+        let connected = await agent.connect(configuration: connJSON, credential: "repro-secret")
+        XCTAssertTrue(connected)
+        agent.advanceSetup(.completed)
+        let runtime = try PhoneRuntime(archive: archive, remoteAgent: agent, playback: AudioPlaybackController(archive: archive), receiver: receiver, transport: nil, deviceID: deviceID)
+        return (root, runtime, server, instanceID)
+    }
+
+    private func cleanup(root: URL, server: ReproHTTPServer, instanceID: UUID) {
+        server.stop()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "MoMoAgent.MacConnection",
+            kSecAttrAccount as String: instanceID.uuidString
+        ]
+        SecItemDelete(query as CFDictionary)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func pump(_ seconds: TimeInterval = 0.05) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    private func findSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {
+        if let match = root as? T { return match }
+        for child in root.subviews {
+            if let found = findSubview(ofType: type, in: child) { return found }
+        }
+        return nil
+    }
+
+    func testBug1_ChineseIMEAndMiddleInsertionInPhoneRemoteView() async throws {
+        let sampleMessages: [[String: Any]] = [
+            ["id": "u1", "seq": 1, "role": "user", "content": "早安", "created_at": 100.0],
+            ["id": "a1", "seq": 2, "role": "assistant", "content": "早安，今天有什么安排？", "created_at": 101.0]
+        ]
+        for (label, msgs) in [("empty", [[String: Any]]()), ("with-history", sampleMessages)] {
+            let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: msgs)
+            let (window, origRoot) = try activeWindow()
+            defer {
+                window.rootViewController = origRoot
+                cleanup(root: root, server: server, instanceID: instanceID)
+            }
+            let agent = runtime.remoteAgent
+            let store = try XCTUnwrap(agent.store)
+            if !msgs.isEmpty {
+                store.foreground()
+                for _ in 0..<40 {
+                    if store.messages.count == msgs.count { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                XCTAssertEqual(store.messages.count, msgs.count, "\(label): messages failed to load, failure=\(String(describing: store.failure)), paths=\(server.requestedPaths)")
+                XCTAssertFalse(store.isEmpty, "\(label): expected non-empty conversation")
+            }
+
+            let view = PhoneRemoteView(agent: agent, openSettings: {}, library: runtime.library, openLibrary: {})
+            let host = UIHostingController(rootView: view.environment(runtime.remoteAgent).environment(runtime.uploader))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(400))
+
+            if !msgs.isEmpty {
+                XCTAssertNotNil(findSubview(ofType: WKWebView.self, in: host.view), "\(label): expected ChatRendererView WKWebView")
+            }
+
+            let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view), "\(label): missing ComposerUITextView")
+            XCTAssertTrue(composer.becomeFirstResponder(), "\(label): composer must become first responder")
+            try await Task.sleep(for: .milliseconds(350))
+
+            server.setHoldNextCapabilities(true)
+            let probeTask = agent.connectionManager.request(.manual)
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(agent.connectionManager.state, .checking, "\(label): expected .checking")
+
+            composer.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertNotNil(composer.markedTextRange, "\(label): markedTextRange dropped while checking")
+            XCTAssertEqual(composer.text, "ni", "\(label): marked text lost while checking")
+
+            server.releaseHeldCapabilities()
+            await probeTask?.value
+            if agent.connectionManager.state != .ready {
+                let retryTask = agent.connectionManager.request(.manual)
+                await retryTask?.value
+            }
+            XCTAssertEqual(agent.connectionManager.state, .ready, "\(label): expected .ready, failure=\(String(describing: agent.failure)), paths=\(server.requestedPaths)")
+            XCTAssertNotNil(composer.markedTextRange, "\(label): markedTextRange dropped when connection transitioned to .ready")
+            XCTAssertTrue(composer.isFirstResponder, "\(label): firstResponder lost on .ready transition")
+
+            composer.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            composer.insertText("你好")
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertNil(composer.markedTextRange)
+            XCTAssertEqual(composer.text, "你好", "\(label): Pinyin commit failed")
+            XCTAssertEqual(store.draft, "你好", "\(label): store draft did not sync")
+
+            // Move cursor between "你" and "好" and insert Chinese via IME while .ready
+            composer.selectedRange = NSRange(location: 1, length: 0)
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(composer.selectedRange, NSRange(location: 1, length: 0), "\(label): cursor moved away from middle")
+            composer.setMarkedText("hen", selectedRange: NSRange(location: 3, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(composer.text, "你hen好", "\(label): middle marked text failed")
+            XCTAssertNotNil(composer.markedTextRange, "\(label): middle markedTextRange lost")
+            composer.insertText("很")
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(composer.text, "你很好", "\(label): middle insertion failed")
+            XCTAssertEqual(composer.selectedRange, NSRange(location: 2, length: 0), "\(label): cursor after middle insertion wrong")
+            XCTAssertEqual(store.draft, "你很好")
+        }
+    }
+
+
+    func testComposerMiddleTapAcrossFullPillHeightAndShrinkTransition() async throws {
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: window))
+        XCTAssertTrue(composer.becomeFirstResponder())
+        composer.insertText("你好")
+        composer.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+
+        XCTAssertEqual(composer.contentOffset.y, 0, accuracy: 0.5)
+        let insetSum = composer.textContainerInset.top + composer.textContainerInset.bottom
+            + ceil((composer.font ?? .systemFont(ofSize: 17)).lineHeight)
+        XCTAssertLessThanOrEqual(insetSum, composer.minBoxHeight + 0.5)
+
+        let caret1 = composer.caretRect(for: try XCTUnwrap(composer.position(from: composer.beginningOfDocument, offset: 1)))
+        // Every vertical coordinate across the 44pt composer pill must map horizontally between 你 and 好.
+        for y in [CGFloat(4), CGFloat(12), CGFloat(22), CGFloat(31.5), CGFloat(36), CGFloat(40), CGFloat(42)] {
+            let pos = try XCTUnwrap(composer.closestPosition(to: CGPoint(x: caret1.midX, y: y)))
+            let off = composer.offset(from: composer.beginningOfDocument, to: pos)
+            XCTAssertEqual(off, 1, "Expected middle offset 1 at y=\(y), got \(off)")
+        }
+        // Taps far to the right of text in the lower third still place caret at end.
+        let rightPos = try XCTUnwrap(composer.closestPosition(to: CGPoint(x: 140, y: 38)))
+        XCTAssertEqual(composer.offset(from: composer.beginningOfDocument, to: rightPos), 2)
+
+        // Expand to multiple lines and shrink back to 1 line: even before SwiftUI async shrink completes,
+        // tapping at bounds.midY between characters must still select offset 1.
+        composer.text = "第一行测试长文本自动换行\n第二行"
+        composer.delegate?.textViewDidChange?(composer)
+        composer.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertGreaterThan(composer.bounds.height, 48)
+
+        composer.unmarkText()
+        composer.text = "你好"
+        composer.delegate?.textViewDidChange?(composer)
+        composer.layoutIfNeeded()
+        let immediatePos = try XCTUnwrap(composer.closestPosition(to: CGPoint(x: caret1.midX, y: composer.bounds.midY)))
+        XCTAssertEqual(composer.offset(from: composer.beginningOfDocument, to: immediatePos), 1)
+    }
+
+    func testChineseIMECompositionResistsExternalRevisionAndStoreSwap() async throws {
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: window))
+        let store = try XCTUnwrap(runtime.remoteAgent.store)
+        let controller = NativeComposerController()
+        controller.attach(composer)
+
+        XCTAssertTrue(composer.becomeFirstResponder())
+        composer.insertText("你好")
+        XCTAssertEqual(store.draft, "你好")
+
+        // Place cursor in the middle and start Chinese Pinyin composition; verify focus(moveCaretToEnd: true)
+        // while already editing preserves active composition & caret instead of jumping to the end.
+        composer.selectedRange = NSRange(location: 1, length: 0)
+        composer.setMarkedText("hen", selectedRange: NSRange(location: 3, length: 0))
+        controller.focus(moveCaretToEnd: true)
+        XCTAssertEqual(composer.selectedRange, NSRange(location: 4, length: 0))
+        XCTAssertEqual(composer.markedTextRange.flatMap { composer.text(in: $0) }, "hen")
+
+        composer.insertText("很")
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(composer.text, "你很好")
+        XCTAssertEqual(store.draft, "你很好")
+
+        // Verify middle cursor is preserved if already focused without marked text too.
+        composer.selectedRange = NSRange(location: 1, length: 0)
+        controller.focus(moveCaretToEnd: true)
+        XCTAssertEqual(composer.selectedRange, NSRange(location: 1, length: 0))
+
+        // Verify ending editing with active marked text cleanly unmarks & commits.
+        composer.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0))
+        XCTAssertNotNil(composer.markedTextRange)
+        composer.delegate?.textViewDidEndEditing?(composer)
+        XCTAssertNil(composer.markedTextRange)
+        XCTAssertEqual(store.draft, "你ma很好")
+
+        // Verify non-divergent externalRevision bump does NOT wipe active markedTextRange,
+        // while draftScopeID swap with matching externalRevision == 0 DOES sync saved draft.
+        let (root2, runtime2, server2, instanceID2) = try await makeFixtureRuntime(messages: [])
+        defer { cleanup(root: root2, server: server2, instanceID: instanceID2) }
+        let store2 = try XCTUnwrap(runtime2.remoteAgent.store)
+        store2.setDraft("你好", fromUserTyping: true)
+
+        let isolatedController = NativeComposerController()
+        var currentScope = ObjectIdentifier(store)
+        var currentRev: UInt64 = 0
+        var externalDraft = "你好"
+        @MainActor func makeTextView() -> NativeComposerTextView {
+            NativeComposerTextView(
+                placeholder: "发消息给 MoMo",
+                inputID: "remote.input",
+                leadingPadding: 4,
+                controller: isolatedController,
+                draftScopeID: currentScope,
+                externalRevision: currentRev,
+                readExternalText: { externalDraft },
+                onCommitText: { externalDraft = $0 },
+                onHasTextChange: { _ in },
+                onFocusChange: { _ in },
+                onHeightChange: { _ in }
+            )
+        }
+        let harness = UIHostingController(rootView: makeTextView())
+        window.rootViewController = harness
+        harness.view.frame = window.bounds
+        harness.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        let tv = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: harness.view))
+        XCTAssertEqual(tv.text, "你好")
+
+        // Bump revision without changing committed text while user is composing Pinyin in the middle.
+        tv.selectedRange = NSRange(location: 1, length: 0)
+        tv.setMarkedText("hen", selectedRange: NSRange(location: 3, length: 0))
+        currentRev &+= 1
+        harness.rootView = makeTextView()
+        harness.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(tv.text, "你hen好", "Non-divergent revision bump must never wipe active Chinese Pinyin")
+        XCTAssertEqual(tv.markedTextRange.flatMap { tv.text(in: $0) }, "hen")
+
+        // Swap store (draftScopeID change with revision reset to 0) when view is cleared picks up saved draft.
+        tv.unmarkText()
+        tv.text = ""
+        currentScope = ObjectIdentifier(store2)
+        currentRev = 0
+        externalDraft = "跨会话保留草稿"
+        harness.rootView = makeTextView()
+        harness.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(tv.text, "跨会话保留草稿")
+
+        // Explicit divergent revision replacement cleanly unmarks active IME and loads the external text.
+        tv.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0))
+        currentRev &+= 1
+        externalDraft = "来自今日待办"
+        harness.rootView = makeTextView()
+        harness.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(tv.markedTextRange)
+        XCTAssertEqual(tv.text, "来自今日待办")
+    }
+
+    func testTodayConnectingTabBarEdgesAndCenterHitTabBarWithoutFallingThrough() async throws {
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+        setenv("MOMO_UI_TEST_INITIAL_TAB", "today", 1)
+        defer { unsetenv("MOMO_UI_TEST_INITIAL_TAB") }
+
+        await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0)
+        server.setHoldNextCapabilities(true)
+        runtime.remoteAgent.connectionManager.reset()
+        let fgTask = Task { await runtime.foreground() }
+        for _ in 0..<80 {
+            if runtime.remoteAgent.connectionManager.state == .checking { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window))
+        let tabBarWinFrame = tabBar.convert(tabBar.bounds, to: window)
+        let scrollHostTypeName = "PlatformGroupContainer"
+
+        // Center of "聊天" tab button still hits native _UITabButton directly.
+        let centerHit = try XCTUnwrap(window.hitTest(CGPoint(x: 74, y: tabBarWinFrame.minY + 28), with: nil))
+        XCTAssertTrue(centerHit.isDescendant(of: tabBar), "Center hit must stay on native UITabBar control")
+
+        // Left gutter, pill border, and bottom safe-area margin beneath "聊天" must NEVER fall through
+        // to Today's HostingScrollView PlatformGroupContainer.
+        for pt in [
+            CGPoint(x: 10, y: tabBarWinFrame.minY + 28),
+            CGPoint(x: 24, y: tabBarWinFrame.minY + 28),
+            CGPoint(x: 74, y: window.bounds.maxY - 16),
+            CGPoint(x: 74, y: window.bounds.maxY - 6)
+        ] {
+            let hit = try XCTUnwrap(window.hitTest(pt, with: nil), "Expected non-nil hit at \(pt)")
+            XCTAssertFalse(String(describing: type(of: hit)).contains(scrollHostTypeName),
+                           "Bottom tab bar zone \(pt) fell through to Today scroll view: \(hit)")
+        }
+
+        // Above the tab bar, Today scroll content remains normally hit-testable.
+        let contentHit = try XCTUnwrap(window.hitTest(CGPoint(x: 180, y: tabBarWinFrame.minY - 40), with: nil))
+        XCTAssertFalse(contentHit.isDescendant(of: tabBar))
+
+        server.releaseHeldCapabilities()
+        await fgTask.value
+    }
+
+    func testConnectingTabSwitchesSkipAncillaryRefreshesAndStayResponsive() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...24 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "这是第 \(i) 条历史对话消息，用于验证连接中切换页面时的列表与 WebView 响应性。",
+                "created_at": now - Double(30 - i) * 60
+            ])
+        }
+        var sampleMemories: [[String: Any]] = [[
+            "id": "mem-briefing",
+            "kind": "briefing",
+            "basis": "explicit",
+            "status": "current",
+            "revision": 1,
+            "evidence": [],
+            "path": "BRIEFING.md",
+            "text": "# 晨间简报 · 2026-12-08\n\n## 状态与节律\n今日简报已缓存，离线或连接中仍可直接查看。\n\n## 卡片：核对连接体验\n确认切换标签页不阻塞主线程。\n"
+        ]]
+        for i in 0..<150 {
+            sampleMemories.append([
+                "id": "mem-\(i)",
+                "kind": "note",
+                "basis": "explicit",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/project-\(i % 10)/note-\(i).md",
+                "text": "# 笔记 \(i)\n" + String(repeating: "- 记录项目讨论、上下文、承诺与近期动作。\n", count: 16)
+            ])
+        }
+
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        server.memoriesPayload = sampleMemories
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(350))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+
+        // Warm Today briefing, memories (including BRIEFING.md fallback), and recent messages while active in .ready
+        await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0)
+        await runtime.remoteAgent.context?.refreshMemories(minimumInterval: 0)
+        for _ in 0..<40 {
+            if runtime.remoteAgent.context?.cachedFallbackBriefing != nil,
+               (runtime.remoteAgent.store?.messages.count ?? 0) == sampleMessages.count {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(
+            runtime.remoteAgent.context?.cachedFallbackBriefing,
+            "contextFailure=\(String(describing: runtime.remoteAgent.context?.failure)) memories=\(runtime.remoteAgent.context?.memories.count ?? -1) paths=\(server.requestedPaths)"
+        )
+        XCTAssertEqual(runtime.remoteAgent.store?.messages.count, sampleMessages.count)
+
+        let probe = MainThreadFrameProbe()
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host), "Missing UITabBarController")
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window), "Missing UITabBar")
+
+        // Mount & warm all tabs in .ready first
+        await switchTabs([1, 2, 3, 0], tbc: tbc, tabBar: tabBar, window: window, probe: nil)
+
+        // Transition into genuine foreground .checking with held /capabilities
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+        server.setHoldNextCapabilities(true)
+        runtime.remoteAgent.connectionManager.reset()
+        let fgTask = Task { await runtime.foreground() }
+        for _ in 0..<80 {
+            if runtime.remoteAgent.connectionManager.state == .checking { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let requestedCountBeforeCheckingSwitches = server.requestedPaths.count
+        var visitedSelections: [Int] = []
+        var chatVisibleStates: [Bool] = []
+        var spinnerSeenDuringChecking = false
+
+        await switchTabs([1, 2, 3, 0, 1, 0], tbc: tbc, tabBar: tabBar, window: window, probe: probe) { target in
+            visitedSelections.append(tbc.selectedIndex)
+            chatVisibleStates.append(runtime.remoteAgent.notifications.chatVisible)
+            if self.findSubview(ofType: UIActivityIndicatorView.self, in: host.view) != nil {
+                spinnerSeenDuringChecking = true
+            }
+            XCTAssertEqual(tbc.selectedIndex, target, "Expected tab switch to land on tab \(target) while .checking")
+        }
+        let warmSwitchStats = probe.stopAndReset()
+
+        XCTAssertEqual(visitedSelections, [1, 2, 3, 0, 1, 0])
+        XCTAssertEqual(chatVisibleStates, [false, false, false, true, false, true],
+                       "chatVisible must gate avatar/watch activity off when leaving Chat tab during .checking")
+        XCTAssertFalse(spinnerSeenDuringChecking,
+                       "Connecting overlay and Today/Memory views must not mount UIActivityIndicatorView spinners while .checking")
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+
+        let pathsDuringCheckingSwitches = Array(server.requestedPaths.dropFirst(requestedCountBeforeCheckingSwitches))
+        for forbiddenPath in [
+            "/momo/v1/briefing/edition",
+            "/context/v1/memories",
+            "/context/v1/status",
+            "/context/v1/sources",
+            "/context/v1/audio/chunks"
+        ] {
+            XCTAssertFalse(
+                pathsDuringCheckingSwitches.contains { $0.contains(forbiddenPath) },
+                "Tab switch while .checking must skip unguarded ancillary refresh \(forbiddenPath); got \(pathsDuringCheckingSwitches)"
+            )
+        }
+
+        // Verify cached Today content remains backed by cached data & Today remains idle without >16.7ms turns
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 { tbc.selectedTab = tbc.tabs[1] }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(
+            runtime.remoteAgent.interestReading.currentEdition != nil || runtime.remoteAgent.context?.cachedFallbackBriefing != nil,
+            "Expected cached Today edition or cachedFallbackBriefing before offline .checking switch"
+        )
+        XCTAssertNotNil(findSubview(ofType: UIScrollView.self, in: tbc.view),
+                        "Expected Today tab scroll container to render cached content while .checking")
+
+        probe.start()
+        try await Task.sleep(for: .milliseconds(600))
+        let idleTodayStats = probe.stopAndReset()
+        XCTAssertEqual(idleTodayStats.turns16, 0, "Idle Today tab while .checking should have 0 main-thread turns >16.7ms, got maxTurn=\(idleTodayStats.maxTurnMs)ms")
+        XCTAssertLessThan(warmSwitchStats.maxTurnMs, 200.0, "Warm tab switches while .checking exceeded main-thread responsiveness budget")
+        XCTAssertEqual(warmSwitchStats.drops100, 0, "Warm tab switches while .checking dropped >=100ms frame(s)")
+
+        if #available(iOS 18.0, *), !tbc.tabs.isEmpty { tbc.selectedTab = tbc.tabs[0] }
+        server.releaseHeldCapabilities()
+        await fgTask.value
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+    }
+
+    private func switchTabs(
+        _ sequence: [Int],
+        tbc: UITabBarController,
+        tabBar: UITabBar,
+        window: UIWindow,
+        probe: MainThreadFrameProbe?,
+        onSettled: ((Int) -> Void)? = nil
+    ) async {
+        let rawControls = Self.findControls(in: tabBar).sorted { $0.convert($0.bounds, to: window).minX < $1.convert($1.bounds, to: window).minX }
+        var slotControls: [UIControl] = []
+        for ctrl in rawControls where ctrl.isUserInteractionEnabled && !ctrl.isHidden && ctrl.alpha > 0.01 {
+            let frame = ctrl.convert(ctrl.bounds, to: window)
+            guard frame.width > 12, frame.height > 12 else { continue }
+            if let last = slotControls.last, abs(last.convert(last.bounds, to: window).midX - frame.midX) < 12 {
+                continue
+            }
+            slotControls.append(ctrl)
+        }
+        probe?.start()
+        for target in sequence {
+            if #available(iOS 18.0, *), target < tbc.tabs.count {
+                tbc.selectedTab = tbc.tabs[target]
+            }
+            if target < slotControls.count {
+                slotControls[target].sendActions(for: .touchUpInside)
+            }
+            try? await Task.sleep(for: .milliseconds(220))
+            onSettled?(target)
+        }
+    }
+
+    private static func findControls(in root: UIView) -> [UIControl] {
+        var found: [UIControl] = []
+        if let c = root as? UIControl { found.append(c) }
+        for child in root.subviews { found.append(contentsOf: findControls(in: child)) }
+        return found
+    }
+
+    private func findViewController<T: UIViewController>(ofType type: T.Type, in root: UIViewController) -> T? {
+        if let match = root as? T { return match }
+        for child in root.children {
+            if let found = findViewController(ofType: type, in: child) { return found }
+        }
+        if let presented = root.presentedViewController {
+            if let found = findViewController(ofType: type, in: presented) { return found }
+        }
+        return nil
     }
 }

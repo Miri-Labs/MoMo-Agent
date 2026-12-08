@@ -399,6 +399,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
   } },
+  'POST memory-review': { body: true, answer: () => ({ ok: true as const, output: '{"memory_review":{"outcome":"no_change","reason":"fixture"}}' }) },
 }
 
 function match(method: string, segments: string[]) {

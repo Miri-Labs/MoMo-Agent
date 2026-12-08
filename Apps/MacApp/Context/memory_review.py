@@ -13,7 +13,7 @@ from personal_context import INSTRUCTION as PERSONAL_CONTEXT
 CHAT_IDLE_SECONDS = 10 * 60
 DREAM_INTERVAL = 24 * 60 * 60
 AUTOMATIC_INTERVAL = DREAM_INTERVAL
-CURATION_POLICY_VERSION = "v10-holistic-life-context"
+CURATION_POLICY_VERSION = "v12-forked-recursive-dream"
 MAX_BYTES = 32_000
 MAX_PARTS = 48
 RECEIPT = '''最后只返回 JSON：{"memory_review":{"outcome":"updated 或 no_change","reason":"本批保存、合并、清理、目录分层重整或纠正了什么（含记忆、Markdown 活页笔记重组/移动/删除或说话人修正），或为何无需改动"}}。
@@ -269,6 +269,174 @@ def _iter_vault_markdown_files(mem_dir: Path) -> list[Path]:
     return out
 
 
+_GENERIC_SPEAKER_RE = _re.compile(r"^(?:说话人|speaker|用户)\s*\d+$", _re.IGNORECASE)
+_CJK_RE = _re.compile(r"^[\u4e00-\u9fff]+$")
+
+
+def _norm_person_key(name: str) -> str:
+    return " ".join(str(name or "").strip().lower().split())
+
+
+def _is_generic_person_label(name: str) -> bool:
+    clean = str(name or "").strip()
+    return (
+        not clean
+        or clean in {"我", "本人", "owner", "me", "user"}
+        or clean.startswith(("我（", "我("))
+        or bool(_GENERIC_SPEAKER_RE.match(clean))
+    )
+
+
+def people_context(store, data, *, days: int = 14, now: float | None = None) -> dict:
+    """Pure factual people snapshot: confirmed voiceprints, existing `people/*.md` mtimes, and recent active speakers/senders."""
+    from momo_memory import memory_home
+    from transcript_speakers import classify_transcript_span
+
+    now_ts = time.time() if now is None else float(now)
+    lookback = max(1, min(int(days or 14), 60))
+    cutoff = now_ts - lookback * 86400.0
+    mem_dir = memory_home(Path(data)) / "memories"
+
+    notes = []
+    if (mem_dir / "people").is_dir():
+        for p in sorted((mem_dir / "people").rglob("*.md")):
+            if not p.is_file():
+                continue
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            head = next((ln.lstrip("#").strip() for ln in text.splitlines() if ln.strip()), p.stem)
+            notes.append({
+                "path": p.relative_to(mem_dir).as_posix(),
+                "title": head[:80],
+                "chars": len(text),
+                "updated_day": time.strftime("%Y-%m-%d", time.localtime(mtime)),
+            })
+
+    voice_profiles = []
+    if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'").fetchone():
+        for row in store.db.execute(
+            "SELECT name, aliases, memory_file, notes FROM voice_profiles WHERE is_owner=0 ORDER BY created_at ASC"
+        ).fetchall():
+            try:
+                aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
+            except Exception:
+                aliases = []
+            voice_profiles.append({
+                "name": str(row["name"] or "").strip(),
+                "aliases": aliases,
+                "memory_file": row["memory_file"],
+                **({"notes": str(row["notes"]).strip()[:100]} if str(row["notes"] or "").strip() else {}),
+            })
+
+    speakers: dict[str, dict] = {}
+    for row in store.db.execute(
+        "SELECT id, payload FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 120",
+        (cutoff - 86400.0,),
+    ).fetchall():
+        try:
+            spans = store._apply_speaker_overrides(row["id"], (json.loads(row["payload"] or "{}")).get("spans") or [])
+        except Exception:
+            continue
+        for sp in spans:
+            ra = sp.get("recorded_at")
+            if isinstance(ra, (int, float)) and float(ra) < cutoff:
+                continue
+            label, is_owner, _ = classify_transcript_span(sp)
+            if is_owner is True or not label or _is_generic_person_label(label):
+                continue
+            st = speakers.setdefault(label, {"name": label, "spans": 0, "_days": set()})
+            st["spans"] += 1
+            if isinstance(ra, (int, float)):
+                st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(float(ra))))
+    recent_speakers = sorted(
+        [{"name": s["name"], "spans": s["spans"], "days": len(s["_days"])} for s in speakers.values()],
+        key=lambda x: (-x["spans"], x["name"]),
+    )[:20]
+
+    senders: dict[str, dict] = {}
+    if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connector_items'").fetchone():
+        for row in store.db.execute(
+            "SELECT connector, item_type, sender, occurred_at, metadata FROM connector_items "
+            "WHERE occurred_at>=? AND occurred_at<=? ORDER BY occurred_at DESC LIMIT 3000",
+            (cutoff, now_ts + 300.0),
+        ).fetchall():
+            try:
+                meta = json.loads(row["metadata"] or "{}")
+            except Exception:
+                meta = {}
+            if meta.get("is_self") or str(meta.get("policy_action") or "").lower() in ("drop", "archive_only"):
+                continue
+            if row["connector"] == "feishu" and row["item_type"] == "feishu_message":
+                sid = str(meta.get("sender_id") or row["sender"] or "").strip().lower()
+                if sid.startswith("cli_") or str(meta.get("msg_type") or "").lower() in ("interactive", "system"):
+                    continue
+            name = str(row["sender"] or "").strip()
+            if not name or _is_generic_person_label(name):
+                continue
+            st = senders.setdefault(name, {"name": name, "messages": 0, "_days": set()})
+            st["messages"] += 1
+            st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(float(row["occurred_at"]))))
+    recent_senders = sorted(
+        [{"name": s["name"], "messages": s["messages"], "days": len(s["_days"])} for s in senders.values()],
+        key=lambda x: (-x["messages"], x["name"]),
+    )[:25]
+
+    return {
+        "window_days": lookback,
+        "voice_profiles": voice_profiles,
+        "people_notes": notes,
+        "recent_speakers": recent_speakers,
+        "recent_senders": recent_senders,
+    }
+
+
+def auto_link_voiceprint_memory_file(
+    store,
+    notebook_path: str,
+    *,
+    title: str | None = None,
+    content: str | None = None,
+    from_path: str | None = None,
+) -> list[str]:
+    """Link matching unlinked (or moved) non-owner voice_profiles rows to a written `people/**/*.md` note."""
+    rel = str(notebook_path or "").strip()
+    if not rel.startswith("people/") or not rel.endswith(".md"):
+        return []
+    if not store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'").fetchone():
+        return []
+    keys = {_norm_person_key(Path(rel).stem)}
+    heading = str(title or "").strip()
+    if not heading and content:
+        heading = next((ln.lstrip("#").strip() for ln in str(content).splitlines() if ln.strip().startswith("#")), "")
+    if heading:
+        head_primary = _re.split(r"[·•\-—–:：|（(]", heading, maxsplit=1)[0].strip()
+        if head_primary:
+            keys.add(_norm_person_key(head_primary))
+        for inner in _re.findall(r"[（(]([^）)]{1,48})[）)]", heading):
+            for part in _re.split(r"[/、,，|·\s]+", inner):
+                if len(tok := _norm_person_key(part)) >= 2:
+                    keys.add(tok)
+    old_rel = str(from_path or "").strip() or None
+    linked: list[str] = []
+    with store.write():
+        for row in store.db.execute("SELECT id, name, aliases, memory_file FROM voice_profiles WHERE is_owner=0").fetchall():
+            name = str(row["name"] or "").strip()
+            try:
+                aliases = json.loads(row["aliases"] or "[]")
+            except Exception:
+                aliases = []
+            vp_keys = {_norm_person_key(x) for x in [name, *aliases] if str(x or "").strip()}
+            matched = bool(vp_keys & keys) or (len(name) == 3 and _CJK_RE.match(name) and _norm_person_key(name[1:]) in keys)
+            cur = str(row["memory_file"] or "").strip()
+            if ((old_rel and cur == old_rel) or (matched and (not cur or cur == old_rel))) and cur != rel:
+                store.db.execute("UPDATE voice_profiles SET memory_file=?, updated_at=? WHERE id=?", (rel, time.time(), row["id"]))
+                linked.append(name)
+    return linked
+
+
 def signature(home, chat_cursor, source_revision):
     mem_dir = Path(home) / "memories"
     files = _iter_vault_markdown_files(mem_dir)
@@ -308,37 +476,13 @@ def next_review(store, data, now):
 
 
 DREAM_INSTRUCTION = """
-执行闲时 Dream；聚焦新证据、认知纠偏与未来复用价值，把工作脉络与立体个人生活上下文（Life Context）同等打磨扎实，不必为凑工作量全库重写：
-涉及跨天背景、重复或冲突时，先用 search_memory 检索，再用 read_memory_evidence(id, revision) 核对原文并按 next_offset 续读；旧笔记及助手自身回复不构成独立事实确认。
-1. 【立体生活画像、家庭宠物与空间脉络沉淀（`USER.md` + `MEMORY.md` + 自由活页）】
-   - 回查录音、`phone_context` 与用户聊天，不只提取工作会议：主动梳理并更新用户的**家庭与同住成员、宠物（名字及常见 ASR 同音词如“皮皮/屁屁”、品种猫/狗、外貌习性）、常驻城市与家/办公地点轨迹、运动娱乐与日常节律**（结合证据附带的 `acoustic_tags` / `acoustic_timeline_summary`：若 `bgm_dominant=true` 或 `media_likely=true`，主动剥离手机/电脑外放的音乐、短视频、赛事直播或同事个人经历；持续命中的环境声境如键盘敲击、猫咪叫/呼噜、烹饪、雨声、地铁等可佐证真实居家/办公/通勤节奏，但勿将原始声学数值写入 `MEMORY.md` 或 `USER.md`）。
-   - 若当前 `USER.md` / `MEMORY.md` 尚未完整沉淀家庭结构、宠物具体物种与名字、或常驻城市与住处/办公地脉络，主动调用 `search_memory`（搜索居家、家人、猫狗宠物、回家/公司等跨日线索）配合 `read_memory_evidence` 与 `phone_context(kind='visits')` 回溯历史原音补齐，不必只看本批增量页。
-   - 将稳定确认的家庭/宠物/常驻地/偏好画像维护进 `USER.md`；将活跃生活与工作索引维护进 `MEMORY.md`；需要展开的生活、家庭、地点或人物背景自然沉淀到对应活页（用温暖干净的管家笔触书写，清除冷冰冰的长篇免责套话或连篇“已撤回归因”流水账）。
-   - 若用户在聊天中明确表达了对主动提醒的话题、时机或打扰分寸偏好，将其整理保存至 `PROACTIVE_PREFERENCES.md`（单次说“这次不用”不视为长期退订）；同时参考末页 `final_synthesis_context.proactive_feedback` 中过去 7 天的真实互动统计（用户实际回复/点选的主题 vs 多次已读未回的附件类型），将跨日稳定呈现的品味偏好自然沉淀进 `PROACTIVE_PREFERENCES.md`（例如哪类内容用户更偏好静默沉淀进记忆活页而非直接推聊天，哪类事项更偏好交互选择卡片一键确认）。
-   - 对确有长期价值的候选说话人用 relabel_speakers 提交精确片段建议；仅在收到 applied 回执后按已确认身份记述。
-2. 【知识库有机归整、自动 Compact 与 COLD 归档（`notebook(action='list'/'read'/'write'/'move'/'remove')` + `memory`）】
-   - 先用 `notebook(action='list')` 审视相关目录与字数，保持知识库精悍清晰：
-     a) **自然分层与 COLD 归档**：按主题聚合度用合理目录组织笔记（如项目专题子目录、按月归档的 `journal/YYYY-MM/YYYY-MM-DD.md`、人物/生活/空间活页），并用 `move` 迁移散落旧页、同步引用路径，不为单篇短文硬套空壳层级；超过 30 天未再活跃或已完结的阶段性项目/旧专题可归档至 `archive/`（COLD 层，不污染常规自动召回但仍可被 `search_memory` 检索）。
-     b) **定期 Compact & Summary（防核心记忆膨胀）**：`MEMORY.md`（上限 10,000 字符）和 `USER.md`（上限 4,000 字符）是常驻 HOT 索引，不是长篇日记。每当 `MEMORY.md` 或 `USER.md` 使用率接近或超过 **80%**（或系统注入了 `CORE MEMORY COMPACTION REQUIRED` 提示）时，**必须先将详细背景、历史过程与已完成阶段总结下沉到对应活页（`projects/`、`topics/`、`people/` 或 `archive/`）**，再用 `memory` 的批量 `operations` 把 `MEMORY.md` / `USER.md` 压缩成高密度状态索引 + 活页路径指针，将其使用率压回 **65% 以下**，同时不丢失有效线索。
-     c) **合并冗余与清理陈旧**：将细碎重叠笔记的有效结论并入主活页后 `remove` 碎片文件（保留 `PROACTIVE_PREFERENCES.md` 与 `LEARNINGS.md`）；任何缺 `# 一级标题` 或残留裸 UUID / 内部审计套话的笔记，用 `mode='replace'` 重写为干净手记；在 `MEMORY.md` 中及时移除已办结或过期的条目。
-3. 【Self-Improving 纠偏与高频流程沉淀（`LEARNINGS.md` → 晋升机制）】
-   - 从本批真实聊天与近期任务反馈中，识别两类高价值信号并维护进 `LEARNINGS.md`（按条目记录：`场景`、`问题/纠偏`、`正确做法`、`命中次数 count`、`状态: observing | promoted`）：
-     a) **用户显式纠偏或持续偏好**（如回复风格、格式、工具使用顺序、称呼与边界）；
-     b) **反复出现的同类多步工作流或踩坑经验**（如某类周报/调研固定结构、特定工具排障经验）。
-   - **晋升门槛（Promotion）**：单次随口要求记为 `count: 1 (observing)` 观察，避免把偶发要求变成死板铁律；当同类规则跨对话命中 **≥ 2 次**，或用户明确要求“以后都这样”时，将其**自动晋升**：
-     - 沟通/习惯/打扰边界类 → 晋升入 `USER.md` 或 `PROACTIVE_PREFERENCES.md`；
-     - 可复用多步操作/报告模板类 → 沉淀到 `topics/skill-proposals.md`（作为个人 Skill 草案供用户或创作模式采纳）；
-     并在 `LEARNINGS.md` 中将该条标记为 `promoted`（定期清理已过时或久未命中的旧条目）。
-4. 【全天时空拼图、原音脉络与生理节律对账（`notebook` 每日日志）】
-   - 通过 `phone_context(kind='all')` 与 `phone_context(kind='health')`（及页面附带的 `health_and_activity_summary`）核对到访地点（`visits`）、出行姿态（`motion`）、日程（`calendar`）、待办（`reminders`）以及睡眠阶段、HRV/静息心率恢复趋势与运动消耗；有 `next_cursor` 时按需续读。牢记视野谦逊：日程只代表计划，待办从快照消失或未打勾都不单独证明已完成或未完成（用户可能在线下办妥）；结合当天全部录音（`list_recordings` / `read_recording`）与聊天（`session_search`）客观更新当日日志（若该月份已有 `journal/YYYY-MM/` 子目录则统一写入 `journal/YYYY-MM/YYYY-MM-DD.md`）。瞬时电量等临时数值留在资料层，不写入 `MEMORY.md` / `USER.md`。
-   - 包含：`# YYYY-MM-DD · <当日主线标题>`、`## 时空与事件脉络`（融合真实会议/对话与日常生活关键脉络并附 `[HH:MM 原音](momoagent://source/...)` 锚点，同时简记当日睡眠/运动/精力节律）、`## 思考火花与决策演变`、`## 承诺与待办对账`。
-5. 【在研项目盘点与边界隔离（`projects/` + `topics/`）】
-   - 按业务域、核心术语与参与人区分独立项目，不将不同项目的排期、规则或人物串写混同；可结合 `search_memory(kind='connector')` 核对已同步的飞书消息/文档与重要邮件脉络，提取关键结论沉淀至对应活页。
-   - 维护 `projects/overview.md`（`# 在研项目总览`）及各活跃项目活页 `projects/<项目短名>.md`（或项目子目录），清晰呈现项目目标、当前定案结论、核心相关人与下一步杠杆点；`topics/` 仅保留跨项目或需独立沉淀的方法论专题。
-6. 【晨间简报昼夜分工与全景合成（`BRIEFING.md` + `memory`）】
-   - **凌晨睡眠前不预写死次日简报**：若 `Current Local Time` 处于每日分界线之前的凌晨时段（如 `00:00–07:59`，用户尚未睡醒、当晚睡眠与晨间 HRV 尚未出炉），本轮专注把 `journal`、项目/人物/生活活页、`MEMORY.md` 与 `USER.md` 沉淀扎实，**不要提前把次日日期写入 `BRIEFING.md`**（系统会在早晨醒后结合整晚睡眠恢复、全天录音脉络与今日日程实时生成晨间简报）。
-   - **白天触发整理时（如 `08:00` 及之后手动运行 Dream）**：先回读最新 `journal`、`list_recordings`、`phone_context(kind='health')` 与 `phone_context(kind='all')`，撰写融合 **「状态与节律（睡眠/HRV/心率恢复）+ 昨日原音与推进脉络（优先真实会议与生活脉络，主动降权在聊天框里调试 MoMo 自身的元对话）+ 今日焦点与必办（对齐日程待办）+ 底部可执行 `## 卡片：`」** 的 `# 晨间简报 · YYYY-MM-DD` 写入 `BRIEFING.md`（可见正文约 220–320 字）。
-   - 最后用 `memory` 工具精炼校准 `USER.md` 与 `MEMORY.md`。若所有来源与笔记均已整洁最新且无需任何调整，返回 `no_change`。"""
+在隔离记忆整理线程中，围绕给定的时间窗（`review_window`）自主调研并维护用户的长期记忆库，不污染主对话上下文：
+- **自主按需取证与递归协作**：用 `list_recordings(since, until)`、`read_recording`、`list_connector_activity(since, until, sender)`、`list_people_roster`、`session_search(since, until)`、`phone_context` 与 `search_memory` + `read_memory_evidence` 主动核查一手来源（旧笔记和助手复述不构成独立确认；跳过 `bgm_dominant`/`media_likely` 外放音乐、短视频旁白或无关闲聊）。遇到多段长录音或多位重要人物需要深挖时，主动调用 **`subagent` 派生只读子线程并行查证**，收回精炼事实后再由你统一落盘。
+- **人物与生活工作同等扎实**：
+  - `people/<姓名>.md`：为已建声纹的家人/熟人及跨日高频协作人建立并刷新档案（角色关系、共同推进事项、约定与协作动态演变，合并中英文/拼音别名，写入时会自动挂接声纹；偶遇路人仍不建档；有长期价值的未确认说话人用 `relabel_recording_speakers`/`relabel_speakers` 提交建议，仅 `applied` 后视为已确认）。
+  - `USER.md` & `MEMORY.md`：维护立体个人生活画像（**家庭与同住成员**、宠物、常驻地与个人节律）及高信噪比活跃主线；每次整理都顺手审视过时、已完结或断链条目，下沉历史细节至对应活页或 `archive/` 并从 `MEMORY.md` 移除（使用率 ≥80% 或出现 `CORE MEMORY COMPACTION REQUIRED` 时压回 65% 以下），优先 `mode='replace'` 重写而非文末堆叠。
+  - `journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）、`PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback`）。
+- **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音与日程更新当日 `BRIEFING.md`。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
 
 
 def prompt(job, dream_instruction=DREAM_INSTRUCTION):

@@ -171,16 +171,9 @@ struct LibraryView: View {
     private func illustrationViewer(_ item: LifeIllustration) -> some View {
         if let store = illustrations {
             let key = dayKey(timeline.selectedDay)
-            if illustrations(for: timeline.selectedDay).contains(where: { $0.coordinate != nil }) {
-                LifeIllustrationJourneyMapView(store: store, initialID: item.id, referenceDay: key) { source in
-                    selectedIllustration = nil
-                    showIllustrationSource(source)
-                }
-            } else {
-                LifeIllustrationViewer(store: store, initialID: item.id, referenceDay: key) { source in
-                    selectedIllustration = nil
-                    showIllustrationSource(source)
-                }
+            LifeIllustrationJourneyMapView(store: store, initialID: item.id, referenceDay: key) { source in
+                selectedIllustration = nil
+                showIllustrationSource(source)
             }
         }
     }
