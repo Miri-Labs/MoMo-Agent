@@ -401,6 +401,11 @@ private final class ReproHTTPServer: @unchecked Sendable {
     var memoriesPayload: [[String: Any]] = []
     private var holdNextCapabilitiesFlag = false
     private var pendingCapabilities: [(@Sendable () -> Void)] = []
+    private var holdBriefingEditionFlag = false
+    private var pendingBriefingEditions: [(@Sendable () -> Void)] = []
+    var todayEditionDayCount = 1
+    var todayEditionTodoCount = 1
+    var todayEditionReadingCount = 0
     private var activeConnections: [NWConnection] = []
     private var _requestedPaths: [String] = []
     var requestedPaths: [String] { lock.withLock { _requestedPaths } }
@@ -472,8 +477,23 @@ private final class ReproHTTPServer: @unchecked Sendable {
         for w in waiters { w() }
     }
 
+    func setHoldBriefingEdition(_ hold: Bool) {
+        lock.withLock { holdBriefingEditionFlag = hold }
+    }
+
+    func releaseHeldBriefingEditions() {
+        let waiters = lock.withLock { () -> [(@Sendable () -> Void)] in
+            holdBriefingEditionFlag = false
+            let copy = pendingBriefingEditions
+            pendingBriefingEditions.removeAll()
+            return copy
+        }
+        for w in waiters { w() }
+    }
+
     func stop() {
         releaseHeldCapabilities()
+        releaseHeldBriefingEditions()
         listener.cancel()
         let conns = lock.withLock { () -> [NWConnection] in
             let copy = activeConnections
@@ -624,29 +644,92 @@ private final class ReproHTTPServer: @unchecked Sendable {
             return
         }
         if path == "/momo/v1/briefing/edition" {
-            let now = Int(Date().timeIntervalSince1970)
-            sendJSON(on: conn, status: 200, object: [
-                "day": "2026-12-07",
-                "briefing_markdown": "## 今日简报\n" + String(repeating: "测试内容用于验证今日页滚屏与切换。", count: 6),
-                "briefing_generated_at": now,
-                "todos_updated_at": now,
-                "updated_at": now,
-                "reading": [
-                    "day": "2026-12-07",
-                    "status": "empty",
-                    "generated_at": now,
-                    "items": [],
-                    "generating": false
-                ],
-                "todos": [
-                    ["id": "t1", "title": "测试待办", "detail": "确认详情", "category": "work", "status": "confirmed"]
-                ],
-                "todos_generating": false,
-                "available_days": ["2026-12-07"],
-                "edition_summaries": [
-                    ["day": "2026-12-07", "has_briefing": true, "reading_count": 0, "preview": "今日简报", "generated_at": now]
-                ]
-            ])
+            let respond: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                let (dayCount, todoCount, readingCount) = self.lock.withLock {
+                    (self.todayEditionDayCount, self.todayEditionTodoCount, self.todayEditionReadingCount)
+                }
+                let now = Int(Date().timeIntervalSince1970)
+                let formatter = DateFormatter()
+                formatter.calendar = Calendar(identifier: .gregorian)
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = "yyyy-MM-dd"
+                let baseDate = formatter.date(from: "2026-12-08") ?? Date()
+                var days: [String] = []
+                var summaries: [[String: Any]] = []
+                for offset in 0..<max(1, dayCount) {
+                    let d = Calendar(identifier: .gregorian).date(byAdding: .day, value: -offset, to: baseDate) ?? baseDate
+                    let dayStr = formatter.string(from: d)
+                    days.append(dayStr)
+                    summaries.append([
+                        "day": dayStr,
+                        "has_briefing": true,
+                        "reading_count": readingCount,
+                        "preview": "今日简报 \(dayStr)",
+                        "generated_at": now - offset * 86400
+                    ])
+                }
+                let latestDay = days.first ?? "2026-12-08"
+                let todos: [[String: Any]] = (0..<max(1, todoCount)).map { idx in
+                    [
+                        "id": "t-\(idx)",
+                        "day": latestDay,
+                        "title": "待办事项 \(idx)：核对推进节奏与核心边界",
+                        "detail": "确认上下游依赖与验证指标，避免阻塞下一阶段发布。",
+                        "category": idx.isMultiple(of: 2) ? "work" : "life",
+                        "status": "confirmed",
+                        "completed": idx >= todoCount - 2
+                    ]
+                }
+                let readingItems: [[String: Any]] = (0..<max(0, readingCount)).map { idx in
+                    [
+                        "id": "r-\(idx)",
+                        "day": latestDay,
+                        "title": "延伸阅读文章 \(idx)：深入理解移动系统性能与并发架构",
+                        "source": "Engineering Weekly",
+                        "url": "https://example.com/article-\(idx)",
+                        "hook": "为什么移动端的布局反馈环会导致主线程卡死",
+                        "reason": "与你近期关注的 iOS / watchOS 稳定性排查高度相关",
+                        "topic_slug": "systems-\(idx)",
+                        "minutes": 6,
+                        "opened": false
+                    ]
+                }
+                let markdown = """
+                # 晨间简报 · \(latestDay)
+
+                ## 状态与节律
+                今天整体推进节奏紧凑，重点围绕手表录音稳定性、iPhone 切换流畅度与真机验证展开。
+
+                ## 今日脉络
+                - **手表录音可靠性** · 已定位并修复后台音频中断与历史回执对账风暴两个根因。
+                - **移动端交互性能** · 正在核对今日刊与转录标签切换期间的布局与异步刷新路径。
+                - **发布与交付** · 保持正常提交历史，完成真机安装与自动化回归校验。
+                """
+                self.sendJSON(on: conn, status: 200, object: [
+                    "day": latestDay,
+                    "briefing_markdown": markdown,
+                    "briefing_generated_at": now,
+                    "todos_updated_at": now,
+                    "updated_at": now,
+                    "reading": [
+                        "day": latestDay,
+                        "status": readingItems.isEmpty ? "empty" : "ready",
+                        "generated_at": now,
+                        "items": readingItems,
+                        "generating": false
+                    ],
+                    "todos": todos,
+                    "todos_generating": false,
+                    "available_days": days,
+                    "edition_summaries": summaries
+                ])
+            }
+            if lock.withLock({ holdBriefingEditionFlag }) {
+                lock.withLock { pendingBriefingEditions.append(respond) }
+            } else {
+                respond()
+            }
             return
         }
         if path == "/momo/v1/briefing/editions" {
@@ -1492,6 +1575,165 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertFalse(editingState.isEditing, "Avatar must resume once keyboard dismissal settles")
     }
 
+    func testTodayLoadingAndRapidTabSwitchingNeverFreezesMainThread() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...16 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "消息 \(i) 用于模拟真实对话状态。",
+                "created_at": now - Double(20 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        server.todayEditionDayCount = 28
+        server.todayEditionTodoCount = 11
+        server.todayEditionReadingCount = 2
+        server.setHoldBriefingEdition(true)
+
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        // Start runtime first so local archive & remote connection are ready before hosting tabs.
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(400))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host), "Missing UITabBarController")
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window), "Missing UITabBar")
+
+        // Background watchdog checking main-thread responsiveness every 50ms
+        final class WatchdogState: @unchecked Sendable {
+            let lock = NSLock()
+            var running = true
+            var maxStallMs: Double = 0
+            var stallsOver300: [Double] = []
+            func resetMetrics() {
+                lock.withLock {
+                    maxStallMs = 0
+                    stallsOver300.removeAll()
+                }
+            }
+        }
+        let watchdog = WatchdogState()
+        let watchdogQueue = DispatchQueue(label: "repro.main.watchdog", qos: .userInteractive)
+        watchdogQueue.async {
+            while watchdog.lock.withLock({ watchdog.running }) {
+                let sem = DispatchSemaphore(value: 0)
+                let start = CFAbsoluteTimeGetCurrent()
+                DispatchQueue.main.async { sem.signal() }
+                let waitResult = sem.wait(timeout: .now() + .seconds(3))
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                watchdog.lock.withLock {
+                    if elapsedMs > watchdog.maxStallMs { watchdog.maxStallMs = elapsedMs }
+                    if elapsedMs > 300 { watchdog.stallsOver300.append(elapsedMs) }
+                }
+                if waitResult == .timedOut {
+                    fputs("[REPRO_WATCHDOG] MAIN THREAD FROZEN > 3000ms!\n", stderr)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        defer { watchdog.lock.withLock { watchdog.running = false } }
+
+        // Phase 1: Cold-mount Today while /momo/v1/briefing/edition is HELD, switch across all tabs,
+        // and release the 28-day edition mid-switch.
+        for (idx, target) in [1, 2, 1, 2, 3, 1].enumerated() {
+            if #available(iOS 18.0, *), target < tbc.tabs.count {
+                tbc.selectedTab = tbc.tabs[target]
+            }
+            if idx == 2 {
+                server.releaseHeldBriefingEditions()
+            }
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(runtime.remoteAgent.interestReading.availableDays.count, 28)
+        XCTAssertEqual(runtime.remoteAgent.interestReading.editionSummaryByDay.count, 28)
+
+        // Phase 2A: Warm human-cadence tab switches across Today(1), Transcripts(2), Memory(3), and Chat(0)
+        // while a 28-day Today refresh is actively in-flight and finishes mid-sequence.
+        watchdog.resetMetrics()
+        let probe = MainThreadFrameProbe()
+        server.setHoldBriefingEdition(true)
+        runtime.remoteAgent.interestReading.markStale()
+        let refreshTaskA = Task { await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0) }
+        try await Task.sleep(for: .milliseconds(30))
+        var stepCountA = 0
+        await switchTabs([2, 1, 2, 0, 1, 2, 3, 0], tbc: tbc, tabBar: tabBar, window: window, probe: probe) { target in
+            XCTAssertEqual(tbc.selectedIndex, target)
+            stepCountA += 1
+            if stepCountA == 3 {
+                server.releaseHeldBriefingEditions()
+            }
+        }
+        await refreshTaskA.value
+        let warmStats = probe.stopAndReset()
+        let (warmMaxStall, warmStallsOver300) = watchdog.lock.withLock { (watchdog.maxStallMs, watchdog.stallsOver300) }
+
+        // Verify Chat WKWebView returned intact and visible (not stranded hidden on UIWindow).
+        let chatWebViews = Self.findAllSubviews(ofType: WKWebView.self, in: host.view)
+        XCTAssertFalse(chatWebViews.isEmpty, "Expected Chat WKWebViews re-adopted into host hierarchy after returning to Chat tab")
+        XCTAssertTrue(chatWebViews.allSatisfy { !$0.isHidden }, "Expected re-adopted Chat WKWebViews to be visible")
+
+        // Phase 2B: Rapid burst tab switching (60ms cadence) while Today refreshes — must never freeze or trigger
+        // synchronous WKWebView didMoveToWindow IPC blocks (>150ms).
+        watchdog.resetMetrics()
+        server.setHoldBriefingEdition(true)
+        runtime.remoteAgent.interestReading.markStale()
+        let refreshTaskB = Task { await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0) }
+        try await Task.sleep(for: .milliseconds(30))
+        for (idx, target) in [1, 2, 1, 2, 0, 1, 2, 3, 1, 2, 0].enumerated() {
+            if #available(iOS 18.0, *), target < tbc.tabs.count {
+                tbc.selectedTab = tbc.tabs[target]
+            }
+            if idx == 4 {
+                server.releaseHeldBriefingEditions()
+            }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        await refreshTaskB.value
+        try await Task.sleep(for: .milliseconds(200))
+        let (burstMaxStall, burstStallsOver300) = watchdog.lock.withLock { (watchdog.maxStallMs, watchdog.stallsOver300) }
+        watchdog.lock.withLock { watchdog.running = false }
+
+        // Switch away to Today before tearing down rootViewController, then confirm zero parked WKWebViews leak on window.
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 {
+            tbc.selectedTab = tbc.tabs[1]
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        runtime.leavingForeground()
+        await runtime.background()
+        window.rootViewController = origRoot
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        let leakedWebViews = window.subviews.filter { $0 is WKWebView }
+        XCTAssertTrue(leakedWebViews.isEmpty, "Expected zero parked WKWebViews remaining directly on UIWindow after teardown")
+
+        fputs("[REPRO_WARM] maxWatchdogStallMs=\(warmMaxStall) stallsOver300=\(warmStallsOver300) maxFrameMs=\(warmStats.maxFrameMs) maxTurnMs=\(warmStats.maxTurnMs) drops100=\(warmStats.drops100) cpuMs=\(warmStats.cpuMs)\n", stderr)
+        fputs("[REPRO_BURST] maxWatchdogStallMs=\(burstMaxStall) stallsOver300=\(burstStallsOver300)\n", stderr)
+        XCTAssertTrue(warmStallsOver300.isEmpty, "Warm Today-loading tab switches had >300ms watchdog stalls: \(warmStallsOver300)")
+        XCTAssertLessThan(warmMaxStall, 150.0, "Warm Today-loading tab switches stalled main thread \(warmMaxStall)ms")
+        XCTAssertLessThan(warmStats.maxTurnMs, 200.0, "Warm Today-loading tab switches maxTurnMs=\(warmStats.maxTurnMs)ms")
+        XCTAssertEqual(warmStats.drops100, 0, "Warm Today-loading tab switches had \(warmStats.drops100) >100ms frame drops (maxFrame=\(warmStats.maxFrameMs)ms)")
+        XCTAssertTrue(burstStallsOver300.isEmpty, "Burst Today-loading tab switches had >300ms watchdog stalls: \(burstStallsOver300)")
+        XCTAssertLessThan(burstMaxStall, 150.0, "Burst Today-loading tab switches stalled main thread \(burstMaxStall)ms")
+    }
+
     private func switchTabs(
         _ sequence: [Int],
         tbc: UITabBarController,
@@ -1524,9 +1766,13 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
     }
 
     private static func findControls(in root: UIView) -> [UIControl] {
-        var found: [UIControl] = []
-        if let c = root as? UIControl { found.append(c) }
-        for child in root.subviews { found.append(contentsOf: findControls(in: child)) }
+        findAllSubviews(ofType: UIControl.self, in: root)
+    }
+
+    private static func findAllSubviews<T: UIView>(ofType type: T.Type, in root: UIView) -> [T] {
+        var found: [T] = []
+        if let v = root as? T { found.append(v) }
+        for child in root.subviews { found.append(contentsOf: findAllSubviews(ofType: type, in: child)) }
         return found
     }
 

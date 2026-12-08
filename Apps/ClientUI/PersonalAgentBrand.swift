@@ -506,6 +506,91 @@ private typealias AgentWebRepresentable = NSViewRepresentable
 }
 #else
 private typealias AgentWebRepresentable = UIViewRepresentable
+
+/// Hosts a `WKWebView` inside a lightweight container that parks the `WKWebView` invisibly at
+/// index 0 of the owning `UITabBarController.view` across tab switches (`willMove(toWindow: nil)`).
+/// Keeping `oldWindow === newWindow` during reparenting prevents UIKit from calling
+/// `-[WKWebView(WKViewInternalIOS) didMoveToWindow]` on tab switches, eliminating WebKit's
+/// synchronous `RemoteLayerTreeDrawingAreaProxy::waitForDidUpdateActivityState` (`__psynch_cvwait`)
+/// main-thread stall per `WKWebView` while keeping the parked view strictly scoped to the tab
+/// controller's view hierarchy (never leaking onto `UIWindow`).
+@MainActor
+final class TabSwitchPreservingWebContainer<WebView: WKWebView>: UIView {
+    let webView: WebView
+    private var parkedInTabContainer = false
+    private var dismantled = false
+
+    init(webView: WebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = webView.isUserInteractionEnabled
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(webView)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !parkedInTabContainer, webView.superview === self, webView.frame != bounds {
+            webView.frame = bounds
+        }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if !dismantled,
+           newWindow == nil,
+           let currentWindow = window,
+           webView.superview === self,
+           let tabContainerView = owningTabBarContainerView(in: currentWindow) {
+            let preservedSize = bounds.size.width > 0 && bounds.size.height > 0 ? bounds.size : webView.bounds.size
+            webView.autoresizingMask = []
+            webView.frame = CGRect(origin: .zero, size: preservedSize)
+            webView.isHidden = true
+            webView.accessibilityElementsHidden = true
+            tabContainerView.insertSubview(webView, at: 0)
+            parkedInTabContainer = true
+        }
+        super.willMove(toWindow: newWindow)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard !dismantled, window != nil else { return }
+        if parkedInTabContainer || webView.superview !== self {
+            parkedInTabContainer = false
+            addSubview(webView)
+            webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            webView.frame = bounds
+            webView.accessibilityElementsHidden = false
+            webView.isHidden = false
+        }
+    }
+
+    func dismantle() {
+        dismantled = true
+        parkedInTabContainer = false
+        webView.isHidden = false
+        webView.accessibilityElementsHidden = false
+        webView.removeFromSuperview()
+    }
+
+    private func owningTabBarContainerView(in currentWindow: UIWindow) -> UIView? {
+        var responder: UIResponder? = next
+        while let current = responder {
+            if let tbc = current as? UITabBarController,
+               let container = tbc.view,
+               container.window === currentWindow {
+                return container
+            }
+            responder = current.next
+        }
+        return nil
+    }
+}
 #endif
 
 private struct PersonalAgentWebSurface: AgentWebRepresentable {
@@ -533,9 +618,16 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
     func updateNSView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
     static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) { dismantleWebView(web, coordinator: coordinator) }
     #else
-    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
-    func updateUIView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
-    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) { dismantleWebView(web, coordinator: coordinator) }
+    func makeUIView(context: Context) -> TabSwitchPreservingWebContainer<WKWebView> {
+        TabSwitchPreservingWebContainer(webView: makeWebView(context: context))
+    }
+    func updateUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, context: Context) {
+        updateWebView(container.webView, context: context)
+    }
+    static func dismantleUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, coordinator: Coordinator) {
+        container.dismantle()
+        dismantleWebView(container.webView, coordinator: coordinator)
+    }
     #endif
     private func makeWebView(context: Context) -> WKWebView {
         #if os(macOS)
@@ -555,6 +647,7 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         let web = WKWebView(frame: .zero, configuration: configuration)
         #if os(iOS)
         web.isOpaque = false
@@ -711,8 +804,9 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { if (error as NSError).code != NSURLErrorCancelled { recover() } }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { if (error as NSError).code != NSURLErrorCancelled { recover() } }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { recover() }
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            action.request.url == resourceURL && action.targetFrame?.isMainFrame == true ? .allow : .cancel
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(action.request.url == resourceURL && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
         }
     }
 }

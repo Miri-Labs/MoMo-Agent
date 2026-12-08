@@ -354,9 +354,16 @@ private struct ChatWebSurface: ChatWebRepresentable {
     func updateNSView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
     static func dismantleNSView(_ web: WKWebView, coordinator: ChatWebCoordinator) { dismantleWebView(web, coordinator: coordinator) }
     #else
-    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
-    func updateUIView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
-    static func dismantleUIView(_ web: WKWebView, coordinator: ChatWebCoordinator) { dismantleWebView(web, coordinator: coordinator) }
+    func makeUIView(context: Context) -> TabSwitchPreservingWebContainer<WKWebView> {
+        TabSwitchPreservingWebContainer(webView: makeWebView(context: context))
+    }
+    func updateUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, context: Context) {
+        updateWebView(container.webView, context: context)
+    }
+    static func dismantleUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, coordinator: ChatWebCoordinator) {
+        container.dismantle()
+        dismantleWebView(container.webView, coordinator: coordinator)
+    }
     #endif
     private func makeWebView(context: Context) -> WKWebView {
         #if os(macOS)
@@ -373,6 +380,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         configuration.userContentController.add(context.coordinator, name: "chat")
         let web = ChatWKWebView(frame: .zero, configuration: configuration)
         #if os(iOS)

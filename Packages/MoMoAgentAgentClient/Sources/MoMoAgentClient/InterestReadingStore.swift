@@ -13,6 +13,7 @@ public final class InterestReadingStore {
     public private(set) var currentEdition: TodayEdition?
     public private(set) var availableDays: [String] = []
     public private(set) var editionSummaries: [TodayEditionSummary] = []
+    public private(set) var editionSummaryByDay: [String: TodayEditionSummary] = [:]
     public private(set) var selectedDay: String = ""
     public private(set) var isLoadingEdition = false
     public private(set) var isRegeneratingBriefing = false
@@ -232,7 +233,7 @@ public final class InterestReadingStore {
         isTodosGenerating = false
         currentEdition = nil
         availableDays = []
-        editionSummaries = []
+        setEditionSummaries([])
         selectedDay = ""
         editionCache = [:]
         isLoadingEdition = false
@@ -338,7 +339,7 @@ public final class InterestReadingStore {
                     guard self.revision == owner else { return }
                     self.applyEdition(edition)
                     self.refreshedAt = Date()
-                    self.error = nil
+                    if self.error != nil { self.error = nil }
                     if edition.reading.generating || edition.todosGenerating {
                         self.scheduleGenerationPoll(owner: owner)
                     }
@@ -353,7 +354,7 @@ public final class InterestReadingStore {
                     guard self.revision == owner else { return }
                     self.applyFeed(fetched)
                     self.refreshedAt = Date()
-                    self.error = nil
+                    if self.error != nil { self.error = nil }
                     if fetched.generating {
                         self.scheduleGenerationPoll(owner: owner)
                     }
@@ -1185,33 +1186,64 @@ public final class InterestReadingStore {
 
     // MARK: - Private helpers
 
+    private func setEditionSummaries(_ summaries: [TodayEditionSummary]) {
+        guard editionSummaries != summaries else { return }
+        editionSummaries = summaries
+        editionSummaryByDay = Dictionary(summaries.map { ($0.day, $0) }, uniquingKeysWith: { _, latest in latest })
+    }
+
     private func applyEdition(_ edition: TodayEdition, persist: Bool = true) {
         let wasViewingLatest = isViewingLatestDay
         let resolved = overlayPendingEdition(edition)
-        currentEdition = resolved
-        todos = resolved.todos
-        sortTodosInPlace()
-        isTodosGenerating = resolved.todosGenerating
-        if !resolved.editionSummaries.isEmpty {
-            editionSummaries = resolved.editionSummaries
+        var stateChanged = false
+        if currentEdition != resolved {
+            currentEdition = resolved
+            stateChanged = true
         }
+        if todos != resolved.todos {
+            todos = resolved.todos
+            stateChanged = true
+        }
+        if isTodosGenerating != resolved.todosGenerating {
+            isTodosGenerating = resolved.todosGenerating
+            stateChanged = true
+        }
+        if !resolved.editionSummaries.isEmpty {
+            if editionSummaries != resolved.editionSummaries {
+                setEditionSummaries(resolved.editionSummaries)
+                stateChanged = true
+            }
+        }
+        let nextAvailableDays: [String]?
         if !resolved.availableDays.isEmpty {
-            availableDays = resolved.availableDays
+            nextAvailableDays = resolved.availableDays
         } else if !resolved.editionSummaries.isEmpty {
-            availableDays = resolved.editionSummaries.map(\.day)
+            nextAvailableDays = resolved.editionSummaries.map(\.day)
         } else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) {
-            availableDays = [resolved.day]
+            nextAvailableDays = [resolved.day]
+        } else {
+            nextAvailableDays = nil
+        }
+        if let nextAvailableDays, availableDays != nextAvailableDays {
+            availableDays = nextAvailableDays
+            stateChanged = true
         }
         if !resolved.day.isEmpty {
-            editionCache[resolved.day] = resolved
+            if editionCache[resolved.day] != resolved {
+                editionCache[resolved.day] = resolved
+                stateChanged = true
+            }
             if persist {
                 editionFetchedAt[resolved.day] = Date()
             }
             if selectedDay.isEmpty || (wasViewingLatest && resolved.day >= selectedDay) {
-                selectedDay = resolved.day
+                if selectedDay != resolved.day {
+                    selectedDay = resolved.day
+                    stateChanged = true
+                }
             }
         }
-        applyFeed(resolved.reading, persist: persist)
+        applyFeed(resolved.reading, persist: persist, onlyPersistIfChanged: !stateChanged)
         if !resolved.day.isEmpty {
             prefetchAdjacentDays(around: resolved.day)
         }
@@ -1230,17 +1262,30 @@ public final class InterestReadingStore {
                   !Task.isCancelled,
                   self.revision == owner,
                   !summaries.isEmpty else { return }
-            self.editionSummaries = summaries
-            self.availableDays = summaries.map(\.day)
+            self.setEditionSummaries(summaries)
+            let nextDays = summaries.map(\.day)
+            if self.availableDays != nextDays {
+                self.availableDays = nextDays
+            }
             self.persistFeedToDisk()
         }
     }
 
-    private func applyFeed(_ next: InterestReadingFeed, persist: Bool = true) {
-        feed = next
-        hasLoaded = true
+    private func applyFeed(_ next: InterestReadingFeed, persist: Bool = true, onlyPersistIfChanged: Bool = false) {
+        var feedChanged = false
+        if feed != next {
+            feed = next
+            feedChanged = true
+        }
+        if !hasLoaded {
+            hasLoaded = true
+            feedChanged = true
+        }
         let visible = overlayPendingReading(next.items)
-        items = visible
+        if items != visible {
+            items = visible
+            feedChanged = true
+        }
         if let cur = currentEdition, cur.day == next.day || cur.day.isEmpty {
             let updatedFeed = InterestReadingFeed(
                 day: next.day,
@@ -1261,12 +1306,16 @@ public final class InterestReadingStore {
                 availableDays: cur.availableDays,
                 editionSummaries: cur.editionSummaries
             )
-            currentEdition = updatedEdition
-            if !updatedEdition.day.isEmpty {
+            if currentEdition != updatedEdition {
+                currentEdition = updatedEdition
+                feedChanged = true
+            }
+            if !updatedEdition.day.isEmpty, editionCache[updatedEdition.day] != updatedEdition {
                 editionCache[updatedEdition.day] = updatedEdition
+                feedChanged = true
             }
         }
-        if persist {
+        if persist && (!onlyPersistIfChanged || feedChanged) {
             persistFeedToDisk()
         }
         prefetchImages(for: visible)
@@ -1470,7 +1519,7 @@ public final class InterestReadingStore {
            let savedCache = try? JSONDecoder().decode(PersistedTodayCache.self, from: rawCache),
            !savedCache.editions.isEmpty {
             if !savedCache.editionSummaries.isEmpty {
-                editionSummaries = savedCache.editionSummaries
+                setEditionSummaries(savedCache.editionSummaries)
             }
             for rawEd in savedCache.editions where !rawEd.day.isEmpty {
                 let resolved = overlayPendingEdition(rawEd)
@@ -1505,7 +1554,7 @@ public final class InterestReadingStore {
                 editionCache[resolvedEd.day] = resolvedEd
             }
             if !resolvedEd.editionSummaries.isEmpty {
-                editionSummaries = resolvedEd.editionSummaries
+                setEditionSummaries(resolvedEd.editionSummaries)
             }
             availableDays = resolvedEd.availableDays
             feed = resolvedEd.reading
