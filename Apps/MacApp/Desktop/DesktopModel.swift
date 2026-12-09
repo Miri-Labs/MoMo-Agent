@@ -311,7 +311,7 @@ final class DesktopModel {
                 try loadConnection()
                 let pythonPath = runtimePython.path
                 let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: pythonPath)
-                let needsSuperAgentPrep = !isSuperAgentPreparedAndCurrent()
+                let needsSuperAgentPrep = modelProvider != .agy && !isSuperAgentPreparedAndCurrent()
                 if needsPythonPrep || needsSuperAgentPrep {
                     try await prepareRuntime()
                 }
@@ -554,6 +554,7 @@ final class DesktopModel {
             modelProvider = switch model["provider"] {
             case "openai-codex", "codex": .codex
             case "anthropic", "claude": .claude
+            case "agy": .agy
             default: .api
             }
             providerURL = model["base_url"] ?? ""; modelName = name

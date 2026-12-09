@@ -1,0 +1,97 @@
+"""Self-contained Antigravity (`agy`) backend registration.
+
+Deleting this package directory leaves Codex, Claude, Custom API, and DSH SuperAgent 100% functional.
+"""
+from __future__ import annotations
+
+from backends.registry import register_backend
+from provider_notice import register_provider_label
+from .acp_client import (
+    AcpError,
+    AcpProcessExitedError,
+    AcpRpcError,
+    AcpTimeoutError,
+    AcpTurnResult,
+    AgyAcpClient,
+    DenyAllPolicy,
+    EscalationRecord,
+    PermissionDecision,
+    ReadOnlyPolicy,
+    ScopedWorktreePolicy,
+    format_escalations_as_momo_choices,
+)
+from .auth import (
+    DEFAULT_AGY_MODELS,
+    AgyAuthProvider,
+    find_agy_binary,
+    parse_agy_models_output,
+    parse_agy_usage_json,
+    record_quota_notice_if_exhausted,
+)
+from .backend import AgyBackend
+from .dream import AgyDreamRunner, validate_dream_proposal
+from .oneshot import (
+    AgyAcpPool,
+    AgyOneshotRunner,
+    extract_json_payload,
+    run_agy_curator_loop,
+    validate_json_schema,
+)
+from .triage import AgyTriageRunner, AgyWorkerRunner, TriageDecision, WorkerResult, WorkerTrace
+
+register_backend(
+    "agy",
+    aliases=("agy",),
+    auth_providers={"agy": "agy"},
+)(AgyBackend)
+
+register_provider_label(
+    "agy",
+    "Antigravity",
+    aliases=("agy",),
+    text_hints=("antigravity", "cloudcode", "agy acp"),
+)
+
+def __getattr__(name: str):
+    if name in ("AgyGateway", "run_agy_gateway"):
+        from . import gateway as _gw
+
+        return getattr(_gw, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "AcpError",
+    "AcpProcessExitedError",
+    "AcpRpcError",
+    "AcpTimeoutError",
+    "AcpTurnResult",
+    "AgyAcpClient",
+    "AgyAcpPool",
+    "AgyAuthProvider",
+    "AgyBackend",
+    "AgyDreamRunner",
+    "AgyGateway",
+    "AgyOneshotRunner",
+    "AgyTriageRunner",
+    "AgyWorkerRunner",
+    "DEFAULT_AGY_MODELS",
+    "DenyAllPolicy",
+    "EscalationRecord",
+    "PermissionDecision",
+    "ReadOnlyPolicy",
+    "ScopedWorktreePolicy",
+    "TriageDecision",
+    "WorkerResult",
+    "WorkerTrace",
+    "extract_json_payload",
+    "find_agy_binary",
+    "format_escalations_as_momo_choices",
+    "parse_agy_models_output",
+    "parse_agy_usage_json",
+    "record_quota_notice_if_exhausted",
+    "run_agy_curator_loop",
+    "run_agy_gateway",
+    "validate_dream_proposal",
+    "validate_json_schema",
+]

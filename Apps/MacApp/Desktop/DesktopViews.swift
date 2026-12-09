@@ -2119,8 +2119,8 @@ struct DesktopSettings: View {
             switch destination {
             case .general: terms = [String(localized: "通用"), String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
             case .controls: terms = [String(localized: "电脑控制"), String(localized: "屏幕与控制权限"), String(localized: "连接与权限")]
-            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "应用更新"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Proactive"]
-            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude"]
+            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "应用更新"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
+            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy"]
             case .speech: terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词")]
             case .pairing: terms = [String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问")]
             case .connectors: terms = [String(localized: "连接器"), String(localized: "飞书"), "Feishu", "Lark", String(localized: "邮件"), "Email", "Composio", "Outlook", "Gmail", "OAuth"]
@@ -2372,7 +2372,7 @@ struct DesktopSettings: View {
             HStack {
                 Text("Agent Runtime").font(.system(size: 14))
                 Spacer(minLength: 16)
-                Text("DeepSeek Harness").foregroundStyle(.secondary)
+                Text(model.modelProvider == .agy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
             }
             if let snap = model.proactiveSnapshot {
                 HStack(spacing: 12) {
@@ -2380,7 +2380,9 @@ struct DesktopSettings: View {
                         Text("引擎状态").font(.system(size: 14))
                         Text(snap.dshReady
                              ? String(localized: "已就绪 · 进行中 \(snap.activeTickets) · 已分析 \(snap.totalDecisions)")
-                             : String(localized: "正在启动 DeepSeek SuperAgent…"))
+                             : (model.modelProvider == .agy
+                                ? String(localized: "正在启动 Antigravity ACP…")
+                                : String(localized: "正在启动 DeepSeek SuperAgent…")))
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                     Spacer()

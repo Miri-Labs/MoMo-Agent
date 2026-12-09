@@ -2063,6 +2063,22 @@
         }
       }
     },
+    "Antigravity (Gemini 订阅)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity (Gemini Subscription)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity (Gemini 订阅)"
+          }
+        }
+      }
+    },
     "Apple Health · 每日合计": {
       "localizations": {
         "en": {
@@ -36676,6 +36692,22 @@
         }
       }
     },
+    "未检测到本地 agy CLI，请先安装 Antigravity CLI 后再试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local agy CLI not found. Install Antigravity CLI and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未检测到本地 agy CLI，请先安装 Antigravity CLI 后再试。"
+          }
+        }
+      }
+    },
     "未检测到语音": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -41629,6 +41661,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在启动"
+          }
+        }
+      }
+    },
+    "正在启动 Antigravity ACP…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting Antigravity ACP…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动 Antigravity ACP…"
           }
         }
       }
@@ -59731,6 +59779,22 @@
         }
       }
     },
+    "通过 Antigravity CLI 登录 Google 账号，使用 Gemini 订阅运行 MoMo。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in with Google via Antigravity CLI to run MoMo with your Gemini subscription."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 Antigravity CLI 登录 Google 账号，使用 Gemini 订阅运行 MoMo。"
+          }
+        }
+      }
+    },
     "通过 Claude Code 登录，让 MoMo 使用你的 Claude 订阅。": {
       "localizations": {
         "en": {
@@ -63579,6 +63643,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览{0}"
+          }
+        }
+      }
+    },
+    "额度": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quota"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "额度"
           }
         }
       }
