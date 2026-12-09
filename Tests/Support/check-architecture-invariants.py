@@ -377,40 +377,47 @@ def main() -> int:
                     f"{rel}: method updating sources.revision near offset {match.start()} must atomically supersede stale unadmitted jobs",
                 )
 
-    # 17. iOS native UIKit UITextView chat composer, non-blocking JournalWriter, and keyboard-safe layout
+    # 17. iOS pure UIKit chat composer (zero UIHostingController / TextKit 1 / markedTextRange isolation) and non-blocking JournalWriter
     client_controls = read("Apps/ClientUI/ClientControls.swift")
     composer_surface = read("Apps/ClientUI/ComposerSurface.swift")
+    personal_agent_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
     check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
           and "@State private var nativeFocused" not in client_controls
-          and "NativeComposerTextView(" in client_controls
+          and "NativeChatComposerBarRepresentable(" in client_controls
           and "store?.hasDraftContent" in client_controls,
-          "ClientControls.swift: must use NativeComposerTextView on iOS, avoid @State nativeFocused rebuilds inside becomeFirstResponder, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
-    check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
+          "ClientControls.swift: must delegate iOS ClientComposer to NativeChatComposerBarRepresentable, avoid @State nativeFocused rebuilds, check store?.hasDraftContent on macOS, and never fire onCompose() on every keystroke")
+    check("final class NativeChatComposerBarView: UIView" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
-          and "markedTextRange == nil" in composer_surface
-          and "draftScopeID" in composer_surface
-          and "func closestPosition(to point: CGPoint)" in composer_surface
-          and "recalculateHeightIfNeeded" in composer_surface
-          and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
+          and "makeTextKit1Stack()" in composer_surface
+          and "NSLayoutManager()" in composer_surface
+          and "let composerBar: NativeChatComposerBarView" in composer_surface
+          and "composerHost" not in composer_surface
+          and "sizingOptions = [.intrinsicContentSize]" not in composer_surface
+          and "struct NativeComposerTextView: UIViewRepresentable" not in composer_surface
+          and "func closestPosition(to point: CGPoint)" not in composer_surface
+          and "recalculateHeightIfNeeded" not in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
           and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface
           and "isScrollEnabled = true" in composer_surface
           and "isScrollEnabled = shouldScroll" not in composer_surface
           and "supportsAdaptiveImageGlyph = false" in composer_surface
+          and "guard !isMarked else { return }" in composer_surface
           and "private func scheduleFocus(" in composer_surface,
-          "ComposerSurface.swift: iOS composer must keep isScrollEnabled=true without TextKit 2 mode flips, disable adaptive image glyphs, defer programmatic focus off SwiftUI transactions, guard Chinese IME markedTextRange/draftScopeID, clamp vertical taps, and bound horizontal sizeThatFits/intrinsicContentSize")
+          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
+    check("NonFocusableAvatarWKWebView" in personal_agent_brand
+          and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
+          "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
           and "func scheduleBackgroundDrain(" in remote_store,
           "RemoteTaskStore.swift: must track draftExternalRevision separately from user typing and separate JournalWriter stateLock from disk ioLock to avoid MainActor priority inversion")
-    check("struct PhoneComposerHost" in phone_remote_view
-          and "struct PhoneTranscriptHost" in phone_remote_view
+    check("struct PhoneTranscriptHost" in phone_remote_view
           and "struct PhoneHomeSuggestionsHost" in phone_remote_view
           and "final class ConversationViewportState" in phone_remote_view
           and "@State private var viewport = CGRect.zero" not in phone_remote_view,
-          "PhoneRemoteView.swift: must isolate draft/transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
+          "PhoneRemoteView.swift: must isolate transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
     check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
           "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
@@ -722,7 +729,7 @@ def main() -> int:
     client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
     check(
         "func handleFocusChange(" in composer_surface_swift
-        and "nativeController.handleFocusChange(isFocused, onCompose: onCompose)" in client_controls_swift
+        and "controller?.handleFocusChange(" in composer_surface_swift
         and "@State private var nativeFocused" not in client_controls_swift
         and "@State private var focusComposeTask" not in client_controls_swift,
         "ComposerSurface & ClientControls: must own focus/scroll timer in NativeComposerController without mutating SwiftUI @State during textViewDidBeginEditing/EndEditing",
@@ -1000,30 +1007,32 @@ def main() -> int:
         "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
     )
 
-    # 30. Native UIKit ChatKeyboardDockedContainer, 3rd-party IME recovery, off-main Swift 6 callbacks, and WC cancel hygiene
+    # 30. Pure UIKit ChatKeyboardDockedContainer, zero toxic IME watchdogs, off-main Swift 6 callbacks, and WC cancel hygiene
     desktop_kb_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneDesktopKeyboard.swift")
     wc_transport_swift = read("Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift")
     check(
         "final class ChatKeyboardDockedViewController<" in composer_surface_swift
+        and "let composerBar: NativeChatComposerBarView" in composer_surface_swift
         and "view.safeAreaLayoutGuide.bottomAnchor" in composer_surface_swift
         and "keyboardWillChangeFrameNotification" in composer_surface_swift
         and "contentHost.safeAreaRegions = [.container]" in composer_surface_swift
-        and "composerHost.safeAreaRegions = []" in composer_surface_swift
         and "override func viewWillDisappear(" in composer_surface_swift
         and "didEnterBackgroundNotification" in composer_surface_swift
-        and "func handleComposerTap(" in composer_surface_swift
-        and "sawKeyboardPresentInCurrentFocus" in composer_surface_swift
-        and "zombieResign" in composer_surface_swift
-        and "FocusedTapProbeDelegate" in composer_surface_swift
-        and "final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate" not in composer_surface_swift
         and "final class ComposerHostBridge" in composer_surface_swift
-        and "composerIdentity" in composer_surface_swift,
-        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, keep composerHost immutable per composerIdentity with ComposerHostBridge, isolate FocusedTapProbeDelegate off ComposerUITextView, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
+        and '"markedBegin"' in composer_surface_swift
+        and '"markedCommit"' in composer_surface_swift
+        and "zombieResign" not in composer_surface_swift
+        and "watchdogReload" not in composer_surface_swift
+        and "reloadInputViews(" not in composer_surface_swift
+        and "performBoundedSessionReset" not in composer_surface_swift
+        and "focusedTapProbe" not in composer_surface_swift
+        and "UIGestureRecognizerDelegate" not in composer_surface_swift,
+        "ComposerSurface.swift: must dock pure-UIKit NativeChatComposerBarView directly inside ChatKeyboardDockedViewController, resign cleanly on viewWillDisappear/didEnterBackground, record privacy-safe UITextInput milestones, and never run zombieResign/watchdogReload/reloadInputViews/session-reset/custom tap probes",
     )
     check(
-        "ChatKeyboardDockedContainer(\n            composerController: composerController,\n            composerIdentity:" in phone_remote_view
+        "ChatKeyboardDockedContainer(\n            store: store,\n            composerController: composerController," in phone_remote_view
         and ".safeAreaInset(edge: .bottom)" not in phone_remote_view,
-        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer with composerIdentity + ComposerHostBridge instead of SwiftUI .safeAreaInset(edge: .bottom)",
+        "PhoneRemoteView.swift: must host chat transcript + pure-UIKit composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
     )
     phone_remote_agent_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
     check(
