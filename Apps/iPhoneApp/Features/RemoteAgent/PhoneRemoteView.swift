@@ -228,11 +228,23 @@ private struct RemoteConversationView: View {
 
     var body: some View {
         let isEmpty = store.isEmpty
-        let voiceInputEnabled = chatIsVisible && previewAttachment == nil
+        let voiceInputEnabled = chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
         let _ = syncComposerBridgeCallbacks()
         ChatKeyboardDockedContainer(
+            store: store,
             composerController: composerController,
-            composerIdentity: AnyHashable(ObjectIdentifier(store))
+            editingState: composerEditingState,
+            bridge: composerBridge,
+            prompt: String(localized: "发消息给 MoMo"),
+            onSend: {
+                do {
+                    try store.enqueue()
+                    composerBridge.onSent()
+                    Task { await store.refresh(userInitiated: true) }
+                } catch {
+                    composerBridge.onError(error.localizedDescription)
+                }
+            }
         ) {
             VStack(spacing: 0) {
                 if isEmpty {
@@ -294,15 +306,6 @@ private struct RemoteConversationView: View {
                 PhoneConversationViewportObserver(store: store, viewportState: viewportState)
             }
             .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
-        } composer: {
-            PhoneComposerHost(
-                store: store,
-                controller: composerController,
-                editingState: composerEditingState,
-                bridge: composerBridge
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
         }
         .onChange(of: composerFocusToken, initial: true) { _, token in
             if composerBridge.focusRequestToken != token {
@@ -727,33 +730,6 @@ private struct PhoneTaskControlsHost: View {
                 onControlVisibility: onControlVisibility,
                 openDesktop: openDesktop
             )
-        }
-    }
-}
-
-private struct PhoneComposerHost: View {
-    let store: RemoteTaskStore
-    let controller: NativeComposerController
-    let editingState: ComposerEditingState
-    let bridge: ComposerHostBridge
-
-    var body: some View {
-        ClientComposer(
-            // UIKit reads and commits through the store. A live Binding here observes every edit.
-            text: .constant(""),
-            store: store,
-            prompt: String(localized: "发消息给 MoMo"),
-            composerController: controller,
-            editingState: editingState,
-            bridge: bridge
-        ) {
-            do {
-                try store.enqueue()
-                bridge.onSent()
-                Task { await store.refresh(userInitiated: true) }
-            } catch {
-                bridge.onError(error.localizedDescription)
-            }
         }
     }
 }

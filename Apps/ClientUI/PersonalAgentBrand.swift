@@ -507,6 +507,12 @@ private typealias AgentWebRepresentable = NSViewRepresentable
 #else
 private typealias AgentWebRepresentable = UIViewRepresentable
 
+/// Read-only Avatar `WKWebView` that explicitly refuses UIKit first-responder status so it can
+/// never compete with `ComposerUITextView` or 3rd-party IME sessions.
+@MainActor private final class NonFocusableAvatarWKWebView: WKWebView {
+    override var canBecomeFirstResponder: Bool { false }
+}
+
 /// Hosts a `WKWebView` inside a lightweight container that parks the `WKWebView` invisibly at
 /// index 0 of the owning `UITabBarController.view` across tab switches (`willMove(toWindow: nil)`).
 /// Keeping `oldWindow === newWindow` during reparenting prevents UIKit from calling
@@ -648,7 +654,11 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
+        #if os(iOS)
+        let web: WKWebView = NonFocusableAvatarWKWebView(frame: .zero, configuration: configuration)
+        #else
         let web = WKWebView(frame: .zero, configuration: configuration)
+        #endif
         #if os(iOS)
         web.isOpaque = false
         web.backgroundColor = .clear
