@@ -989,13 +989,16 @@ def main() -> int:
         and "didEnterBackgroundNotification" in composer_surface_swift
         and "func handleComposerTap(" in composer_surface_swift
         and "sawKeyboardPresentInCurrentFocus" in composer_surface_swift
-        and "zombieResign" in composer_surface_swift,
-        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
+        and "zombieResign" in composer_surface_swift
+        and "FocusedTapProbeDelegate" in composer_surface_swift
+        and "final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate" not in composer_surface_swift
+        and "composerUpdateKey" in composer_surface_swift,
+        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, gate composerHost.rootView updates by composerUpdateKey, isolate FocusedTapProbeDelegate off ComposerUITextView, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
     )
     check(
-        "ChatKeyboardDockedContainer(composerController: composerController)" in phone_remote_view
+        "ChatKeyboardDockedContainer(composerController: composerController, composerUpdateKey:" in phone_remote_view
         and ".safeAreaInset(edge: .bottom)" not in phone_remote_view,
-        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
+        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer with composerUpdateKey instead of SwiftUI .safeAreaInset(edge: .bottom)",
     )
     check(
         "override var canBecomeFirstResponder: Bool { false }" in chat_renderer_swift

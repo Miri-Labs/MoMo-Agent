@@ -136,8 +136,8 @@ final class PhoneRuntime {
         remoteAgent.onSummariesChanged = { [weak self] in self?.library.timeline.refreshCachedSummaries() }
 
         receiver.onChanged = { [weak self] in await self?.archiveChanged() }
-        receiver.onFailure = { [weak self] message in self?.failure = message }
-        receiver.onSyncFailure = { [weak self] message in self?.syncFailure = message }
+        receiver.onFailure = { [weak self] message in self?.setFailure(message) }
+        receiver.onSyncFailure = { [weak self] message in self?.setSyncFailure(message) }
         receiver.onAudioReceived = { [weak self] chunkID in self?.audioReceived(chunkID) }
 
         if let earphone {
@@ -158,7 +158,7 @@ final class PhoneRuntime {
             for chunkID in chunkIDs { self.audioReceived(chunkID) }
             await self.archiveChanged()
         }
-        receiver.onStatusFailure = { [weak self] message in self?.statusFailure = message }
+        receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in
             guard let self, !self.libraryPresentationDeferred else { return }
             await self.library.refresh(inspectFiles: false)
@@ -275,12 +275,28 @@ final class PhoneRuntime {
         await refresh(reconcileFiles: false)
     }
 
+    private func setFailure(_ value: String?) {
+        if failure != value { failure = value }
+    }
+
+    private func setStatusFailure(_ value: String?) {
+        if statusFailure != value { statusFailure = value }
+    }
+
+    private func setSyncFailure(_ value: String?) {
+        if syncFailure != value { syncFailure = value }
+    }
+
+    private func setRefreshFailure(_ value: String?) {
+        if refreshFailure != value { refreshFailure = value }
+    }
+
     func dismissFailure() {
-        failure = nil
-        statusFailure = nil
-        syncFailure = nil
-        refreshFailure = nil
-        audioMaintenanceFailure = nil
+        setFailure(nil)
+        setStatusFailure(nil)
+        setSyncFailure(nil)
+        setRefreshFailure(nil)
+        if audioMaintenanceFailure != nil { audioMaintenanceFailure = nil }
         library.dismissSpeakerFeedbackFailure()
         receiver.dismissFailures()
     }
@@ -449,12 +465,12 @@ final class PhoneRuntime {
                 lastDocumentProjectionUptime = Double(DispatchTime.now().uptimeNanoseconds) * 1e-9
                 stage = String(localized: "更新资料引用")
                 try await invalidatePendingContexts()
-                refreshFailure = nil
+                setRefreshFailure(nil)
             } catch is CancellationError { return }
             catch {
                 let native = error as NSError
                 logger.error("Library refresh failed at \(stage, privacy: .public): \(native.domain, privacy: .public) / \(native.code)")
-                refreshFailure = String(localized: "\(stage)未完成：\(error.localizedDescription)")
+                setRefreshFailure(String(localized: "\(stage)未完成：\(error.localizedDescription)"))
             }
             await library.refresh(inspectFiles: reconcileFiles)
             requestAudioMaintenance()

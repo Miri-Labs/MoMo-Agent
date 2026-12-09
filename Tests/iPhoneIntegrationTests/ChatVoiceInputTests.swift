@@ -2112,6 +2112,111 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(records.count, 0)
     }
 
+    func testComposerPasteSurvivesConnectingChurnAndRouteStoreSwap() async throws {
+        // 1. UITextView itself internally conforms to UIGestureRecognizerDelegate in UIKit.
+        //    ComposerUITextView must NEVER override UITextView's own `gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:)`
+        //    IMP (which would return false for UITextInteraction / UIEditMenuInteraction Paste gestures);
+        //    its tap recovery probe must use a dedicated delegate and stay disabled while a healthy keyboard is up.
+        let tv = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        let simSel = #selector(UIGestureRecognizerDelegate.gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:))
+        XCTAssertEqual(
+            ComposerUITextView.instanceMethod(for: simSel),
+            UITextView.instanceMethod(for: simSel),
+            "ComposerUITextView must never shadow UITextView's internal gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:) implementation"
+        )
+        XCTAssertFalse(tv.isTapRecoveryProbeEnabled, "Tap recovery probe starts disabled until focus without healthy keyboard")
+
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store1 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+        // Advance store1's external revision (simulating a previously sent message in this session).
+        store1.setDraft("上一条消息")
+        _ = try store1.enqueue()
+        XCTAssertGreaterThan(store1.draftExternalRevision, 0)
+
+        let controller = NativeComposerController()
+        controller.hardwareKeyboardProvider = { false }
+        controller.activeAppStateProvider = { true }
+        let dockedVC = ChatKeyboardDockedViewController(
+            composerController: controller,
+            composerUpdateKey: AnyHashable(ObjectIdentifier(store1)),
+            content: Text("connecting-v1"),
+            composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, send: {})
+        )
+        window.rootViewController = dockedVC
+        window.makeKeyAndVisible()
+        dockedVC.view.layoutIfNeeded()
+
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: dockedVC.view))
+        XCTAssertTrue(composer.becomeFirstResponder())
+        controller.handleFocusChange(true, onCompose: {})
+        // Collapsed 73pt dock bar enables tap recovery probe; healthy 361pt keyboard disables it.
+        controller.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 73, width: window.bounds.width, height: 73),
+            isDidHide: false
+        )
+        XCTAssertTrue(composer.isTapRecoveryProbeEnabled, "Collapsed 73pt keyboard dock while focused must enable tap recovery probe")
+
+        controller.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 361, width: window.bounds.width, height: 361),
+            isDidHide: false
+        )
+        XCTAssertFalse(composer.isTapRecoveryProbeEnabled, "Healthy software keyboard (361pt) must disable custom tap probe so Paste/edit menu taps have zero interference")
+
+        // 2. Repeated parent content updates while connecting must NOT replace composerHost.rootView
+        //    when composerUpdateKey is unchanged.
+        for tick in 0..<5 {
+            dockedVC.update(
+                content: Text("connecting-v\(tick + 2)"),
+                composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, send: {}),
+                composerUpdateKey: AnyHashable(ObjectIdentifier(store1))
+            )
+        }
+        XCTAssertEqual(dockedVC.composerRootUpdateCount, 0, "Connecting-state content updates must not churn composerHost.rootView")
+
+        // 3. Pasting into the focused composer commits text cleanly to store1 (write pasteboard first
+        //    so iOS treats the paste as in-process without presenting a cross-app paste alert).
+        let pastedPayload = "连接中粘贴的测试文本 123"
+        UIPasteboard.general.string = pastedPayload
+        XCTAssertTrue(composer.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        composer.paste(nil)
+        for _ in 0..<25 {
+            if composer.text == pastedPayload { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(composer.text, pastedPayload)
+        XCTAssertEqual(store1.draft, pastedPayload)
+
+        // 4. Swapping to a fresh RemoteTaskStore (e.g. Tailscale <-> Relay route failover where
+        //    store2.draftExternalRevision == 0 != store1.draftExternalRevision) must preserve live
+        //    pasted text and commit it to store2 rather than wiping composer.text to "".
+        let store2 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks-route2.json"), connection: connection, client: client)
+        XCTAssertEqual(store2.draftExternalRevision, 0)
+        XCTAssertEqual(store2.draft, "")
+        dockedVC.update(
+            content: Text("connected-route2"),
+            composer: ClientComposer(text: .constant(""), store: store2, composerController: controller, send: {}),
+            composerUpdateKey: AnyHashable(ObjectIdentifier(store2))
+        )
+        dockedVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(dockedVC.composerRootUpdateCount, 1)
+        XCTAssertEqual(composer.text, pastedPayload, "Route store swap with reset externalRevision=0 must not erase pasted text")
+        XCTAssertEqual(store2.draft, pastedPayload, "Live pasted text must be committed into the replacement RemoteTaskStore")
+
+        _ = composer.resignFirstResponder()
+        store1.flushDraft()
+        store2.flushDraft()
+    }
+
     private func switchTabs(
         _ sequence: [Int],
         tbc: UITabBarController,

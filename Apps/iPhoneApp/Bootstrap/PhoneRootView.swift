@@ -198,12 +198,7 @@ struct PhoneRootView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let failure = runtime.failure ?? runtime.refreshFailure ?? runtime.syncFailure ?? runtime.statusFailure ?? runtime.library.speakerFeedbackFailure {
-                HStack {
-                    Text(failure).font(.footnote).accessibilityIdentifier("app.failure")
-                    Button("关闭", action: runtime.dismissFailure).accessibilityIdentifier("app.failure.dismiss")
-                }.padding(12).background(.regularMaterial)
-            }
+            PhoneRuntimeFailureBanner(runtime: runtime)
         }
         .overlay(alignment: .top) {
             PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)
@@ -238,6 +233,21 @@ struct PhoneRootView: View {
                 title = String(localized: "录音引用")
             }
             runtime.remoteAgent.selectSources(resolved, title: title)
+        }
+    }
+}
+
+/// Leaf banner isolating runtime/Watch/library failure strings from `PhoneRootView`'s 4-tab hierarchy
+/// so transient status/sync clears never re-evaluate Chat or disrupt the composer's Paste edit menu.
+private struct PhoneRuntimeFailureBanner: View {
+    let runtime: PhoneRuntime
+
+    var body: some View {
+        if let failure = runtime.failure ?? runtime.refreshFailure ?? runtime.syncFailure ?? runtime.statusFailure ?? runtime.library.speakerFeedbackFailure {
+            HStack {
+                Text(failure).font(.footnote).accessibilityIdentifier("app.failure")
+                Button("关闭", action: runtime.dismissFailure).accessibilityIdentifier("app.failure.dismiss")
+            }.padding(12).background(.regularMaterial)
         }
     }
 }

@@ -204,9 +204,23 @@ private struct RemoteConversationView: View {
         chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
     }
 
+    private struct ComposerUpdateKey: Hashable {
+        let storeID: ObjectIdentifier
+        let focusRequestToken: UInt64
+        let voiceInputEnabled: Bool
+        let hasDictate: Bool
+    }
+
     var body: some View {
         let isEmpty = store.isEmpty
-        ChatKeyboardDockedContainer(composerController: composerController) {
+        let voiceInputEnabled = chatIsVisible && previewAttachment == nil
+        let composerKey = ComposerUpdateKey(
+            storeID: ObjectIdentifier(store),
+            focusRequestToken: composerFocusToken,
+            voiceInputEnabled: voiceInputEnabled,
+            hasDictate: dictate != nil
+        )
+        ChatKeyboardDockedContainer(composerController: composerController, composerUpdateKey: composerKey) {
             VStack(spacing: 0) {
                 if isEmpty {
                     identityHeader(isEmpty: true, active: identityActive)
@@ -257,9 +271,11 @@ private struct RemoteConversationView: View {
                     agent: agent,
                     reconnect: reconnect
                 )
-                if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
-                    Text(failure).foregroundStyle(.red).font(.footnote)
-                }
+                PhoneComposerFailureHost(
+                    store: store,
+                    agent: agent,
+                    sendFailure: sendFailure
+                )
             }
             .background {
                 PhoneConversationViewportObserver(store: store, viewportState: viewportState)
@@ -271,7 +287,7 @@ private struct RemoteConversationView: View {
                 controller: composerController,
                 editingState: composerEditingState,
                 focusRequestToken: composerFocusToken,
-                voiceInputEnabled: chatIsVisible && previewAttachment == nil,
+                voiceInputEnabled: voiceInputEnabled,
                 dictate: dictate,
                 stopPlayback: stopPlayback,
                 onCompose: { composerScroll.requestLatest() },
@@ -349,6 +365,19 @@ private struct RemoteConversationView: View {
             requestWatchStatus: requestWatchStatus,
             openLibrary: openLibrary
         )
+    }
+}
+
+/// Leaf banner isolating recording-reference and store interaction failures from `RemoteConversationView`.
+private struct PhoneComposerFailureHost: View {
+    let store: RemoteTaskStore
+    let agent: PhoneRemoteAgent
+    let sendFailure: String?
+
+    var body: some View {
+        if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
+            Text(failure).foregroundStyle(.red).font(.footnote)
+        }
     }
 }
 

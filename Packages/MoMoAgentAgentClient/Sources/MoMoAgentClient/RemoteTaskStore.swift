@@ -59,13 +59,23 @@ public final class RemoteTaskStore {
     /// triggers SwiftUI `updateUIView` loops while the user is typing.
     public private(set) var draftExternalRevision: UInt64 = 0
     private enum FailureSource { case storage, control, delivery, adoption, discovery, synchronization }
-    private var failures: [FailureSource: String] = [:]
+    private var failures: [FailureSource: String] = [:] {
+        didSet { syncInteractionFailure() }
+    }
     public var failure: String? {
         let sources: [FailureSource] = connectionState == .ready ? [.storage, .control, .delivery, .adoption, .discovery, .synchronization] : [.storage, .control, .delivery]
         return sources.compactMap { failures[$0] }.first
     }
     /// Background reconciliation remains diagnostic state, not a chat banner.
-    public var interactionFailure: String? { [FailureSource.storage, .control].compactMap { failures[$0] }.first }
+    /// Stored separately and updated only on value changes so discovery/sync failures during
+    /// connection recovery never invalidate chat or composer views.
+    public private(set) var interactionFailure: String?
+    private func syncInteractionFailure() {
+        let next = [FailureSource.storage, .control].compactMap { failures[$0] }.first
+        if interactionFailure != next {
+            interactionFailure = next
+        }
+    }
     public enum ConnectionState: String, Sendable { case ready, retrying, authenticationRequired, unavailable }
     public private(set) var connectionState: ConnectionState = .ready
     public private(set) var nextConnectionAttempt: Date?

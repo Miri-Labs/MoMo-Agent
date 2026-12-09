@@ -229,7 +229,20 @@ enum KeyboardDiagnosticsLog {
 /// - Cleanly resigns the chat composer and resets the bottom offset in `viewWillDisappear`
 ///   before tab switches or modals detach it.
 struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
+    private struct EffectiveComposerUpdateKey: Hashable {
+        let externalKey: AnyHashable
+        let colorScheme: ColorScheme
+        let scenePhase: ScenePhase
+        let hasEarphone: Bool
+        let hasRemoteAgent: Bool
+        let hasUploader: Bool
+    }
+
     let composerController: NativeComposerController
+    /// When supplied, `ChatKeyboardDockedViewController` skips replacing `composerHost.rootView`
+    /// while this key (combined with bridged SwiftUI environment tokens) is unchanged, so
+    /// parent re-evaluations during connection recovery never tear down an open Paste edit menu.
+    var composerUpdateKey: AnyHashable? = nil
     @ViewBuilder let content: () -> Content
     @ViewBuilder let composer: () -> Composer
 
@@ -240,9 +253,23 @@ struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
     @Environment(PhoneRemoteAgent.self) private var remoteAgent: PhoneRemoteAgent?
     @Environment(AudioUploadCoordinator.self) private var uploader: AudioUploadCoordinator?
 
+    private var effectiveComposerUpdateKey: AnyHashable? {
+        composerUpdateKey.map {
+            AnyHashable(EffectiveComposerUpdateKey(
+                externalKey: $0,
+                colorScheme: colorScheme,
+                scenePhase: scenePhase,
+                hasEarphone: earphone != nil,
+                hasRemoteAgent: remoteAgent != nil,
+                hasUploader: uploader != nil
+            ))
+        }
+    }
+
     var body: some View {
         ChatKeyboardDockedRepresentable(
             composerController: composerController,
+            composerUpdateKey: effectiveComposerUpdateKey,
             content: bridged(content()),
             composer: bridged(composer().fixedSize(horizontal: false, vertical: true))
         )
@@ -263,12 +290,14 @@ struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
 
 private struct ChatKeyboardDockedRepresentable<Content: View, Composer: View>: UIViewControllerRepresentable {
     let composerController: NativeComposerController
+    let composerUpdateKey: AnyHashable?
     let content: Content
     let composer: Composer
 
     func makeUIViewController(context: Context) -> ChatKeyboardDockedViewController<Content, Composer> {
         ChatKeyboardDockedViewController(
             composerController: composerController,
+            composerUpdateKey: composerUpdateKey,
             content: content,
             composer: composer
         )
@@ -276,7 +305,7 @@ private struct ChatKeyboardDockedRepresentable<Content: View, Composer: View>: U
 
     func updateUIViewController(_ controller: ChatKeyboardDockedViewController<Content, Composer>, context: Context) {
         controller.composerController = composerController
-        controller.update(content: content, composer: composer)
+        controller.update(content: content, composer: composer, composerUpdateKey: composerUpdateKey)
     }
 }
 
@@ -285,13 +314,21 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
     weak var composerController: NativeComposerController?
     private let contentHost: UIHostingController<Content>
     private let composerHost: UIHostingController<Composer>
+    private var lastComposerUpdateKey: AnyHashable?
+    private(set) var composerRootUpdateCount = 0
     private var composerBottomConstraint: NSLayoutConstraint?
     private var keyboardOverlapFromBottom: CGFloat = 0
     private var isViewVisible = false
     nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
 
-    init(composerController: NativeComposerController, content: Content, composer: Composer) {
+    init(
+        composerController: NativeComposerController,
+        composerUpdateKey: AnyHashable? = nil,
+        content: Content,
+        composer: Composer
+    ) {
         self.composerController = composerController
+        self.lastComposerUpdateKey = composerUpdateKey
         self.contentHost = UIHostingController(rootView: content)
         self.composerHost = UIHostingController(rootView: composer)
         super.init(nibName: nil, bundle: nil)
@@ -380,8 +417,13 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
         applyKeyboardBottomOffset(animated: false)
     }
 
-    func update(content: Content, composer: Composer) {
+    func update(content: Content, composer: Composer, composerUpdateKey: AnyHashable? = nil) {
         contentHost.rootView = content
+        if let composerUpdateKey, let lastComposerUpdateKey, composerUpdateKey == lastComposerUpdateKey {
+            return
+        }
+        self.lastComposerUpdateKey = composerUpdateKey
+        composerRootUpdateCount &+= 1
         composerHost.rootView = composer
     }
 
@@ -553,6 +595,7 @@ final class NativeComposerController {
     func attach(_ view: ComposerUITextView) {
         textView = view
         installLifecycleObserversIfNeeded()
+        syncTapProbeEnabled()
         view.onTapWhileFocused = { [weak self] tapped in
             self?.handleComposerTap(tapped)
         }
@@ -642,6 +685,7 @@ final class NativeComposerController {
             sawKeyboardPresentInCurrentFocus = false
             KeyboardDiagnosticsLog.record("endEditing", details: "overlap=\(Int(lastKeyboardOverlap)) reset=\(isPerformingSessionReset)")
         }
+        syncTapProbeEnabled()
         editingStateTask?.cancel()
         editingStateTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -775,6 +819,7 @@ final class NativeComposerController {
         if lastKeyboardOverlap >= Self.healthySoftwareKeyboardMinOverlap {
             cancelRecoveryTask()
         }
+        syncTapProbeEnabled()
         if let endFrame {
             KeyboardDiagnosticsLog.record(name, details: "endH=\(Int(endFrame.height)) overlap=\(Int(lastKeyboardOverlap)) firstResp=\(tv.isFirstResponder)")
         } else {
@@ -809,6 +854,13 @@ final class NativeComposerController {
         let intersection = window.bounds.intersection(localFrame)
         guard !intersection.isNull, !intersection.isEmpty, intersection.maxY >= window.bounds.maxY - 2 else { return 0 }
         return max(0, window.bounds.maxY - intersection.minY)
+    }
+
+    /// Keep the collapsed-IME tap recovery recognizer disabled whenever the software keyboard
+    /// is healthy (or a hardware keyboard is connected) so normal editing and Paste edit-menu
+    /// taps run with zero extra gesture recognizers on `ComposerUITextView`.
+    private func syncTapProbeEnabled() {
+        textView?.setTapRecoveryProbeEnabled(isFocused && !hasHealthySoftwareKeyboard)
     }
 
     private func armPostFocusHealthWatchdog() {
@@ -935,18 +987,31 @@ final class NativeComposerController {
     }
 }
 
+/// Dedicated gesture delegate for the collapsed-IME tap probe so `ComposerUITextView` itself
+/// never conforms to `UIGestureRecognizerDelegate` or shadows UIKit's internal `UITextView` /
+/// `UITextInteraction` / `UIEditMenuInteraction` simultaneous-gesture negotiation.
+private final class FocusedTapProbeDelegate: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
 /// Native UIKit `UITextView` engineered for 120Hz chat typing and Chinese Pinyin IME composition:
 /// - Owns full 44pt+ tap region directly (no SwiftUI padding dead zones);
 /// - Constrains horizontal intrinsic/proposed width so long pasted or dispatched Today task drafts
 ///   always wrap vertically inside the composer pill instead of expanding the whole chat screen;
 /// - Gates SwiftUI height notifications strictly on line-wrap deltas (`> 0.5pt`) so same-line
 ///   keystrokes trigger zero `.safeAreaInset` / `TabView` / `WKWebView` relayouts.
-final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
+final class ComposerUITextView: UITextView {
     let placeholderLabel = UILabel()
     var onHeightChange: ((CGFloat) -> Void)?
     var onWindowAttached: (() -> Void)?
     var onTapWhileFocused: ((ComposerUITextView) -> Void)?
     private var focusedTapProbe: UITapGestureRecognizer?
+    private let tapProbeDelegate = FocusedTapProbeDelegate()
     var maxVisibleLines: Int = 5
     var minBoxHeight: CGFloat = 44
     var leadingInset: CGFloat = 4 {
@@ -1018,21 +1083,31 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         tapProbe.cancelsTouchesInView = false
         tapProbe.delaysTouchesBegan = false
         tapProbe.delaysTouchesEnded = false
-        tapProbe.delegate = self
+        tapProbe.isEnabled = false
+        tapProbe.delegate = tapProbeDelegate
         addGestureRecognizer(tapProbe)
         focusedTapProbe = tapProbe
+    }
+
+    func setTapRecoveryProbeEnabled(_ enabled: Bool) {
+        if focusedTapProbe?.isEnabled != enabled {
+            focusedTapProbe?.isEnabled = enabled
+        }
+    }
+
+    var isTapRecoveryProbeEnabled: Bool {
+        focusedTapProbe?.isEnabled == true
+    }
+
+    override func paste(_ sender: Any?) {
+        let beforeLen = textStorage.length
+        KeyboardDiagnosticsLog.record("paste", details: "before=\(beforeLen) firstResp=\(isFirstResponder)")
+        super.paste(sender)
     }
 
     @objc private func handleFocusedTapProbe(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended, isFirstResponder else { return }
         onTapWhileFocused?(self)
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        gestureRecognizer === focusedTapProbe
     }
 
     private func applyInsets() {
@@ -1215,13 +1290,19 @@ struct NativeComposerTextView: UIViewRepresentable {
         context.coordinator.lastExternalRevision = externalRevision
 
         let external = readExternalText()
-        if scopeChanged && !revisionChanged {
+        if scopeChanged {
+            // Each RemoteTaskStore instance owns an independent externalRevision counter starting at 0.
+            // A route failover/promotion swaps store identity while the user may be typing or pasting;
+            // always preserve live UIKit text across scope transitions instead of treating revision 0 != N
+            // as an external clear.
             let current = view.text ?? ""
             if current.isEmpty && !external.isEmpty {
                 applyExternalText(external, to: view, coordinator: context.coordinator)
-            } else if view.markedTextRange == nil && !current.isEmpty && external.isEmpty {
+            } else if !current.isEmpty {
                 context.coordinator.lastSyncedText = current
-                onCommitText(current)
+                if view.markedTextRange == nil && current != external {
+                    onCommitText(current)
+                }
             }
             return
         }
