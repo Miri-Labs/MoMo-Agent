@@ -179,6 +179,7 @@ struct MacComposerAdaptiveLayout: Layout {
 #else
 import UIKit
 import OSLog
+import MoMoAgentClient
 #if canImport(GameController)
 import GameController
 #endif
@@ -219,6 +220,22 @@ enum KeyboardDiagnosticsLog {
     }
 }
 
+/// Imperative + leaf-observable bridge between the chat screen and the immutable UIKit
+/// `composerHost` island so parent SwiftUI re-renders during connecting/recovery never
+/// replace `composerHost.rootView` or touch `ComposerUITextView`.
+@MainActor @Observable
+final class ComposerHostBridge {
+    var focusRequestToken: UInt64 = 0
+    var voiceInputEnabled: Bool = true
+    @ObservationIgnored var canDictate: () -> Bool = { false }
+    @ObservationIgnored var dictate: (@Sendable ([Float]) async throws -> String)?
+    @ObservationIgnored var stopPlayback: () async -> Void = {}
+    @ObservationIgnored var onCompose: () -> Void = {}
+    @ObservationIgnored var onSent: () -> Void = {}
+    @ObservationIgnored var onPreviewAttachment: (AgentAttachment) -> Void = { _ in }
+    @ObservationIgnored var onError: (String) -> Void = { _ in }
+}
+
 /// Native UIKit container that owns iOS chat keyboard layout directly via an explicit
 /// `composerBottomConstraint` pinned to `view.safeAreaLayoutGuide.bottomAnchor` instead of
 /// SwiftUI `.safeAreaInset(edge: .bottom)` or `UIView.keyboardLayoutGuide` inside `TabView`.
@@ -226,23 +243,25 @@ enum KeyboardDiagnosticsLog {
 ///   `UIKeyboardLayoutGuide` corruption after `UITabBarController` tab round-trips;
 /// - Keeps keyboard show/hide/3rd-party IME height changes strictly inside UIKit AutoLayout
 ///   (`contentHost.safeAreaRegions = [.container]`, `composerHost.safeAreaRegions = []`);
+/// - Treats `composerHost` as an immutable UIKit island: `composerHost.rootView` is built ONCE
+///   for a given `composerIdentity` and NEVER replaced during parent SwiftUI re-renders
+///   (traits like `colorScheme` and Dynamic Type flow automatically through UIKit child VC
+///   trait propagation; dynamic composer signals travel via `ComposerHostBridge`);
 /// - Cleanly resigns the chat composer and resets the bottom offset in `viewWillDisappear`
 ///   before tab switches or modals detach it.
 struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
-    private struct EffectiveComposerUpdateKey: Hashable {
-        let externalKey: AnyHashable
-        let colorScheme: ColorScheme
-        let scenePhase: ScenePhase
-        let hasEarphone: Bool
-        let hasRemoteAgent: Bool
-        let hasUploader: Bool
+    private struct EffectiveComposerIdentity: Hashable {
+        let externalIdentity: AnyHashable?
+        let earphoneID: ObjectIdentifier?
+        let remoteAgentID: ObjectIdentifier?
+        let uploaderID: ObjectIdentifier?
     }
 
     let composerController: NativeComposerController
-    /// When supplied, `ChatKeyboardDockedViewController` skips replacing `composerHost.rootView`
-    /// while this key (combined with bridged SwiftUI environment tokens) is unchanged, so
-    /// parent re-evaluations during connection recovery never tear down an open Paste edit menu.
-    var composerUpdateKey: AnyHashable? = nil
+    /// Structural identity of the composer island (e.g. `ObjectIdentifier(store)`).
+    /// `composerHost.rootView` is created ONCE and never replaced while this identity (and
+    /// the bridged app-lifetime environment object identities) remain unchanged.
+    var composerIdentity: AnyHashable? = nil
     @ViewBuilder let content: () -> Content
     @ViewBuilder let composer: () -> Composer
 
@@ -253,31 +272,27 @@ struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
     @Environment(PhoneRemoteAgent.self) private var remoteAgent: PhoneRemoteAgent?
     @Environment(AudioUploadCoordinator.self) private var uploader: AudioUploadCoordinator?
 
-    private var effectiveComposerUpdateKey: AnyHashable? {
-        composerUpdateKey.map {
-            AnyHashable(EffectiveComposerUpdateKey(
-                externalKey: $0,
-                colorScheme: colorScheme,
-                scenePhase: scenePhase,
-                hasEarphone: earphone != nil,
-                hasRemoteAgent: remoteAgent != nil,
-                hasUploader: uploader != nil
-            ))
-        }
+    private var effectiveComposerIdentity: AnyHashable {
+        AnyHashable(EffectiveComposerIdentity(
+            externalIdentity: composerIdentity,
+            earphoneID: earphone.map(ObjectIdentifier.init),
+            remoteAgentID: remoteAgent.map(ObjectIdentifier.init),
+            uploaderID: uploader.map(ObjectIdentifier.init)
+        ))
     }
 
     var body: some View {
         ChatKeyboardDockedRepresentable(
             composerController: composerController,
-            composerUpdateKey: effectiveComposerUpdateKey,
-            content: bridged(content()),
-            composer: bridged(composer().fixedSize(horizontal: false, vertical: true))
+            composerIdentity: effectiveComposerIdentity,
+            content: bridgedContent(content()),
+            composer: bridgedComposer(composer().fixedSize(horizontal: false, vertical: true))
         )
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .ignoresSafeArea(.container, edges: [.top, .bottom])
     }
 
-    private func bridged<V: View>(_ view: V) -> some View {
+    private func bridgedContent<V: View>(_ view: V) -> some View {
         view
             .environment(\.scenePhase, scenePhase)
             .environment(\.openURL, openURL)
@@ -286,18 +301,27 @@ struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
             .environment(remoteAgent)
             .environment(uploader)
     }
+
+    /// Child `UIHostingController` inherits `colorScheme` and Dynamic Type natively via UIKit
+    /// `UITraitCollection`, so `composerHost` only bridges app-lifetime environment objects once.
+    private func bridgedComposer<V: View>(_ view: V) -> some View {
+        view
+            .environment(earphone)
+            .environment(remoteAgent)
+            .environment(uploader)
+    }
 }
 
 private struct ChatKeyboardDockedRepresentable<Content: View, Composer: View>: UIViewControllerRepresentable {
     let composerController: NativeComposerController
-    let composerUpdateKey: AnyHashable?
+    let composerIdentity: AnyHashable
     let content: Content
     let composer: Composer
 
     func makeUIViewController(context: Context) -> ChatKeyboardDockedViewController<Content, Composer> {
         ChatKeyboardDockedViewController(
             composerController: composerController,
-            composerUpdateKey: composerUpdateKey,
+            composerIdentity: composerIdentity,
             content: content,
             composer: composer
         )
@@ -305,7 +329,7 @@ private struct ChatKeyboardDockedRepresentable<Content: View, Composer: View>: U
 
     func updateUIViewController(_ controller: ChatKeyboardDockedViewController<Content, Composer>, context: Context) {
         controller.composerController = composerController
-        controller.update(content: content, composer: composer, composerUpdateKey: composerUpdateKey)
+        controller.update(content: content, composer: composer, composerIdentity: composerIdentity)
     }
 }
 
@@ -314,7 +338,7 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
     weak var composerController: NativeComposerController?
     private let contentHost: UIHostingController<Content>
     private let composerHost: UIHostingController<Composer>
-    private var lastComposerUpdateKey: AnyHashable?
+    private var lastComposerIdentity: AnyHashable?
     private(set) var composerRootUpdateCount = 0
     private var composerBottomConstraint: NSLayoutConstraint?
     private var keyboardOverlapFromBottom: CGFloat = 0
@@ -323,12 +347,12 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
 
     init(
         composerController: NativeComposerController,
-        composerUpdateKey: AnyHashable? = nil,
+        composerIdentity: AnyHashable? = nil,
         content: Content,
         composer: Composer
     ) {
         self.composerController = composerController
-        self.lastComposerUpdateKey = composerUpdateKey
+        self.lastComposerIdentity = composerIdentity
         self.contentHost = UIHostingController(rootView: content)
         self.composerHost = UIHostingController(rootView: composer)
         super.init(nibName: nil, bundle: nil)
@@ -417,12 +441,12 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
         applyKeyboardBottomOffset(animated: false)
     }
 
-    func update(content: Content, composer: Composer, composerUpdateKey: AnyHashable? = nil) {
+    func update(content: Content, composer: Composer, composerIdentity: AnyHashable? = nil) {
         contentHost.rootView = content
-        if let composerUpdateKey, let lastComposerUpdateKey, composerUpdateKey == lastComposerUpdateKey {
+        guard composerIdentity != lastComposerIdentity else {
             return
         }
-        self.lastComposerUpdateKey = composerUpdateKey
+        lastComposerIdentity = composerIdentity
         composerRootUpdateCount &+= 1
         composerHost.rootView = composer
     }
@@ -593,6 +617,14 @@ final class NativeComposerController {
     }
 
     func attach(_ view: ComposerUITextView) {
+        if textView === view {
+            if pendingFocus.active, view.window != nil {
+                let moveEnd = pendingFocus.moveCaretToEnd
+                pendingFocus = (false, false)
+                scheduleFocus(on: view, moveCaretToEnd: moveEnd)
+            }
+            return
+        }
         textView = view
         installLifecycleObserversIfNeeded()
         syncTapProbeEnabled()
@@ -1299,9 +1331,16 @@ struct NativeComposerTextView: UIViewRepresentable {
             if current.isEmpty && !external.isEmpty {
                 applyExternalText(external, to: view, coordinator: context.coordinator)
             } else if !current.isEmpty {
-                context.coordinator.lastSyncedText = current
-                if view.markedTextRange == nil && current != external {
-                    onCommitText(current)
+                if view.markedTextRange == nil {
+                    context.coordinator.lastSyncedText = current
+                    if current != external {
+                        onCommitText(current)
+                    }
+                } else {
+                    // Keep lastSyncedText aligned with the replacement store's committed draft
+                    // while Chinese IME composition is uncommitted so textViewDidEndEditing
+                    // and mid-syllable external revisions never drop or overwrite the syllables.
+                    context.coordinator.lastSyncedText = external
                 }
             }
             return

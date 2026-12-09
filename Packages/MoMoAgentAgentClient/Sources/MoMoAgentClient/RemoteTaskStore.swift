@@ -239,8 +239,8 @@ public final class RemoteTaskStore {
         return result
     }
     private var sharedSessionID: String { "momo-main-" + connection.assistantID.uuidString.lowercased() }
-    public let connection: AgentConnection
-    @ObservationIgnored private let client: AgentClient
+    @ObservationIgnored public private(set) var connection: AgentConnection
+    @ObservationIgnored private var client: AgentClient
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let sessionID: String
     @ObservationIgnored private var observing: Task<Void, Never>?
@@ -976,6 +976,11 @@ public final class RemoteTaskStore {
 
     public func background() {
         flushPendingPersistence()
+        stopActiveNetworkTasks(cancelInFlightPost: false)
+        // No remote stop: an interrupted HTTP response is reconciled with the same identity.
+    }
+
+    private func stopActiveNetworkTasks(cancelInFlightPost: Bool) {
         absorbedInitialStreamSocketFailure = false
         confirmedInCurrentForeground = false
         subscription?.stop(); subscription = nil
@@ -985,10 +990,39 @@ public final class RemoteTaskStore {
         observationID = nil
         observing?.cancel(); observing = nil
         loadingCapabilities?.cancel()
+        loadingCapabilities = nil
+        if cancelInFlightPost {
+            pendingMessagePost?.task.cancel()
+        }
         eventTaskIDs.removeAll()
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
-        // No remote stop: an interrupted HTTP response is reconciled with the same identity.
+    }
+
+    /// Rebinds the transport connection and HTTP client in-place when failing over or promoting
+    /// routes (e.g. Tailscale <-> Relay) for the same paired Mac identity, preserving store object
+    /// identity, in-memory draft/attachments/messages, and UI responder state with zero main-thread
+    /// disk re-decode.
+    public func rebindConnection(_ updated: AgentConnection, client updatedClient: AgentClient) throws {
+        guard connection.hasSameIdentity(as: updated) else { throw StoreError.invalidJournal }
+        let wasObserving = observing != nil
+        stopActiveNetworkTasks(cancelInFlightPost: true)
+        connection = updated
+        client = updatedClient
+        cachedCapabilities = nil
+        if failures[.discovery] != nil { failures[.discovery] = nil }
+        if failures[.synchronization] != nil { failures[.synchronization] = nil }
+        if !serverIsThrottling {
+            connectionFailures = 0
+            nextConnectionAttempt = nil
+            if connectionState == .retrying || connectionState == .unavailable {
+                connectionState = .ready
+            }
+        }
+        scheduleCheckpointSave()
+        if wasObserving, canContactServer {
+            foreground()
+        }
     }
 
     /// Permanently flushes and retires this store before replacing it on the same journal file,

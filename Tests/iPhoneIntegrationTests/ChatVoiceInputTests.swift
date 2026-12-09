@@ -1929,8 +1929,12 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         // 3. Focus lifts composer via UIKit composerBottomConstraint; tab switch resigns cleanly;
         //    returning to Chat lands back at exact baseline (never stranded with a blank white gap).
         XCTAssertTrue(composer.becomeFirstResponder())
-        try await Task.sleep(for: .milliseconds(500))
-        let focusedFrame = composer.convert(composer.bounds, to: window)
+        var focusedFrame = composer.convert(composer.bounds, to: window)
+        for _ in 0..<30 {
+            try await Task.sleep(for: .milliseconds(50))
+            focusedFrame = composer.convert(composer.bounds, to: window)
+            if focusedFrame.maxY < baselineFrame.maxY - 120 { break }
+        }
         XCTAssertTrue(composer.isFirstResponder)
         XCTAssertLessThan(focusedFrame.maxY, baselineFrame.maxY - 120, "Explicit composerBottomConstraint must lift composer above keyboard (focused=\(focusedFrame), baseline=\(baselineFrame))")
 
@@ -1979,7 +1983,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         ctrl.hardwareKeyboardProvider = { false }
         ctrl.activeAppStateProvider = { true }
         ctrl.tapRecoveryMinFocusAge = .zero
-        ctrl.recoveryCooldown = .milliseconds(80)
+        ctrl.recoveryCooldown = .milliseconds(500)
         ctrl.resetReFocusDelay = .milliseconds(30)
         ctrl.autoRecoveryWatchdogDelay = .seconds(10)
         ctrl.attach(isolatedTV)
@@ -1996,7 +2000,10 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         ctrl.handleComposerTap(isolatedTV)
         XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Tap while collapsed to 73pt dock bar must trigger session reset")
         XCTAssertFalse(isolatedTV.isFirstResponder, "Session reset resigns stale responder first")
-        try await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<25 {
+            if isolatedTV.isFirstResponder { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertTrue(isolatedTV.isFirstResponder, "Session reset re-focuses composer cleanly")
 
         // Cooldown prevents thrashing on rapid repeated taps.
@@ -2004,7 +2011,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Cooldown must prevent rapid reset thrashing")
 
         // Hardware keyboard suppresses software-height recovery.
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(520))
         ctrl.hardwareKeyboardProvider = { true }
         ctrl.handleComposerTap(isolatedTV)
         XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Hardware keyboard must never trigger software-keyboard reset")
@@ -2143,11 +2150,13 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         let controller = NativeComposerController()
         controller.hardwareKeyboardProvider = { false }
         controller.activeAppStateProvider = { true }
+        controller.autoRecoveryWatchdogDelay = .seconds(10)
+        let bridge = ComposerHostBridge()
         let dockedVC = ChatKeyboardDockedViewController(
             composerController: controller,
-            composerUpdateKey: AnyHashable(ObjectIdentifier(store1)),
+            composerIdentity: AnyHashable(ObjectIdentifier(store1)),
             content: Text("connecting-v1"),
-            composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, send: {})
+            composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, bridge: bridge, send: {})
         )
         window.rootViewController = dockedVC
         window.makeKeyAndVisible()
@@ -2171,19 +2180,35 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         )
         XCTAssertFalse(composer.isTapRecoveryProbeEnabled, "Healthy software keyboard (361pt) must disable custom tap probe so Paste/edit menu taps have zero interference")
 
-        // 2. Repeated parent content updates while connecting must NOT replace composerHost.rootView
-        //    when composerUpdateKey is unchanged.
+        // 2. Repeated parent content updates, bridge signal changes, AND in-place route rebind
+        //    must NEVER replace composerHost.rootView (immutable composer island).
         for tick in 0..<5 {
+            bridge.voiceInputEnabled = (tick % 2 == 0)
             dockedVC.update(
                 content: Text("connecting-v\(tick + 2)"),
-                composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, send: {}),
-                composerUpdateKey: AnyHashable(ObjectIdentifier(store1))
+                composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, bridge: bridge, send: {}),
+                composerIdentity: AnyHashable(ObjectIdentifier(store1))
             )
         }
-        XCTAssertEqual(dockedVC.composerRootUpdateCount, 0, "Connecting-state content updates must not churn composerHost.rootView")
+        let relayConnection = AgentConnection(
+            workspaceID: connection.workspaceID,
+            assistantID: connection.assistantID,
+            instanceID: connection.instanceID,
+            baseURL: URL(string: "https://relay-failover.invalid")!,
+            network: "relay",
+            relayCode: "FAILOVER"
+        )
+        let relayClient = try AgentClient(baseURL: relayConnection.baseURL, credential: "fixture", assistantID: relayConnection.assistantID)
+        try store1.rebindConnection(relayConnection, client: relayClient)
+        dockedVC.update(
+            content: Text("rebound-relay"),
+            composer: ClientComposer(text: .constant(""), store: store1, composerController: controller, bridge: bridge, send: {}),
+            composerIdentity: AnyHashable(ObjectIdentifier(store1))
+        )
+        XCTAssertEqual(dockedVC.composerRootUpdateCount, 0, "Connecting churn, bridge updates, and in-place route rebind must never replace composerHost.rootView")
 
-        // 3. Pasting into the focused composer commits text cleanly to store1 (write pasteboard first
-        //    so iOS treats the paste as in-process without presenting a cross-app paste alert).
+        // 3. Pasting both plain text and rich-text payload into the focused composer commits
+        //    cleanly to store1 even with allowsEditingTextAttributes = false.
         let pastedPayload = "连接中粘贴的测试文本 123"
         UIPasteboard.general.string = pastedPayload
         XCTAssertTrue(composer.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
@@ -2195,26 +2220,71 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(composer.text, pastedPayload)
         XCTAssertEqual(store1.draft, pastedPayload)
 
-        // 4. Swapping to a fresh RemoteTaskStore (e.g. Tailscale <-> Relay route failover where
-        //    store2.draftExternalRevision == 0 != store1.draftExternalRevision) must preserve live
-        //    pasted text and commit it to store2 rather than wiping composer.text to "".
+        let richSuffix = " 富文本补充"
+        let richAttr = NSAttributedString(
+            string: richSuffix,
+            attributes: [.font: UIFont.boldSystemFont(ofSize: 20)]
+        )
+        if let rtfData = try? richAttr.data(
+            from: NSRange(location: 0, length: richAttr.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+        ) {
+            UIPasteboard.general.setItems([[
+                "public.rtf": rtfData,
+                "public.utf8-plain-text": richSuffix,
+            ]])
+            composer.selectedRange = NSRange(location: (composer.text as NSString).length, length: 0)
+            composer.paste(nil)
+            let expectedCombined = pastedPayload + richSuffix
+            for _ in 0..<25 {
+                if composer.text == expectedCombined { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(composer.text, expectedCombined)
+            XCTAssertEqual(store1.draft, expectedCombined)
+        }
+
+        // 4. Genuine store replacement (e.g. re-pairing with reset externalRevision=0) must
+        //    preserve live pasted text and active Chinese IME markedTextRange cleanly.
+        let expectedTextBeforeSwap = composer.text ?? ""
         let store2 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks-route2.json"), connection: connection, client: client)
         XCTAssertEqual(store2.draftExternalRevision, 0)
         XCTAssertEqual(store2.draft, "")
         dockedVC.update(
-            content: Text("connected-route2"),
-            composer: ClientComposer(text: .constant(""), store: store2, composerController: controller, send: {}),
-            composerUpdateKey: AnyHashable(ObjectIdentifier(store2))
+            content: Text("repaired-store2"),
+            composer: ClientComposer(text: .constant(""), store: store2, composerController: controller, bridge: bridge, send: {}),
+            composerIdentity: AnyHashable(ObjectIdentifier(store2))
         )
         dockedVC.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(dockedVC.composerRootUpdateCount, 1)
-        XCTAssertEqual(composer.text, pastedPayload, "Route store swap with reset externalRevision=0 must not erase pasted text")
-        XCTAssertEqual(store2.draft, pastedPayload, "Live pasted text must be committed into the replacement RemoteTaskStore")
+        XCTAssertEqual(composer.text, expectedTextBeforeSwap, "Store swap with reset externalRevision=0 must not erase pasted text")
+        XCTAssertEqual(store2.draft, expectedTextBeforeSwap, "Live pasted text must be committed into the replacement RemoteTaskStore")
 
+        // 5. Store swap during active Chinese Pinyin markedTextRange must keep lastSyncedText
+        //    aligned with the replacement store's committed draft so ending editing commits it.
+        if !composer.isFirstResponder {
+            XCTAssertTrue(composer.becomeFirstResponder())
+        }
+        composer.text = ""
+        composer.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(composer.markedTextRange)
+        let store3 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks-route3.json"), connection: connection, client: client)
+        dockedVC.update(
+            content: Text("repaired-store3"),
+            composer: ClientComposer(text: .constant(""), store: store3, composerController: controller, bridge: bridge, send: {}),
+            composerIdentity: AnyHashable(ObjectIdentifier(store3))
+        )
+        dockedVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(composer.text, "nihao")
+        XCTAssertEqual(store3.draft, "", "Uncommitted Pinyin must not be prematurely written to store3")
         _ = composer.resignFirstResponder()
+        XCTAssertEqual(store3.draft, "nihao", "Ending editing after a mid-IME store swap must still commit the final text to store3")
+
         store1.flushDraft()
         store2.flushDraft()
+        store3.flushDraft()
     }
 
     private func switchTabs(

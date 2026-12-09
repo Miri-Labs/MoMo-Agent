@@ -914,6 +914,59 @@ import XCTest
         XCTAssertEqual(detail.activities.count, 1)
         XCTAssertEqual(detail.activities.first?.kind, "subagent")
     }
+
+    func testRebindConnectionPreservesIdentityDraftAndSwitchesTransport() async throws {
+        let (wire1, connection1, client1, folder) = try fixture()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("rebind.json"), connection: connection1, client: client1)
+        let originalID = ObjectIdentifier(store)
+
+        // Seed live typing draft + an external revision so we verify neither is reset.
+        store.setDraft("来自今日的待办")
+        let revisionBefore = store.draftExternalRevision
+        store.setDraft("来自今日的待办 + 正在粘贴的补充", fromUserTyping: true)
+        let attachment = AgentAttachment(name: "note.txt", kind: .document, mediaType: "text/plain", byteCount: 5, text: "hello")
+        try store.addAttachments([attachment])
+
+        // Rebind to an alternate route (e.g. Tailscale -> Relay) for the SAME paired Mac identity.
+        let connection2 = AgentConnection(
+            workspaceID: connection1.workspaceID,
+            assistantID: connection1.assistantID,
+            instanceID: connection1.instanceID,
+            baseURL: URL(string: "https://relay.example.invalid")!,
+            dataURL: URL(string: "https://relay.example.invalid/context")!,
+            network: "relay",
+            relayCode: "ABCDEFGH"
+        )
+        let wire2 = SharedWire(connection2)
+        let client2 = try AgentClient(baseURL: connection2.baseURL, credential: "fixture", assistantID: connection2.assistantID, transport: wire2)
+        try store.rebindConnection(connection2, client: client2)
+
+        XCTAssertEqual(ObjectIdentifier(store), originalID)
+        XCTAssertEqual(store.connection.baseURL, connection2.baseURL)
+        XCTAssertEqual(store.connection.network, "relay")
+        XCTAssertEqual(store.draft, "来自今日的待办 + 正在粘贴的补充")
+        XCTAssertEqual(store.draftAttachments.map(\.name), ["note.txt"])
+        XCTAssertEqual(store.draftExternalRevision, revisionBefore)
+
+        // Subsequent network requests must flow exclusively through the rebound client/wire2.
+        _ = try await store.fetchWorkOverview(limit: 5)
+        let wire1Count = await wire1.requests
+        let wire2Count = await wire2.requests
+        XCTAssertEqual(wire1Count, 0)
+        XCTAssertEqual(wire2Count, 1)
+
+        // Rebinding to a different Mac identity must be rejected without mutating state.
+        let foreignConnection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://foreign.example.invalid")!
+        )
+        let foreignClient = try AgentClient(baseURL: foreignConnection.baseURL, credential: "fixture", assistantID: foreignConnection.assistantID)
+        XCTAssertThrowsError(try store.rebindConnection(foreignConnection, client: foreignClient))
+        XCTAssertEqual(store.connection.baseURL, connection2.baseURL)
+        XCTAssertEqual(store.draft, "来自今日的待办 + 正在粘贴的补充")
+    }
 }
 
 private actor SharedWire: AgentTransport {
