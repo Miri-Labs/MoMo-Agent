@@ -93,8 +93,9 @@ public enum Probe {
     public static func configureLogin(state: String = "NeedsLogin", delay: Duration? = nil) {
         lock.withLock { loginState = state; loginDelay = delay; loginStarted = nil; loginRequests = 0 }
     }
-    public static func configureState(_ state: String, resumeOnUp: Bool = false, peers: [String] = []) {
-        lock.withLock { loginState = state; resumeRunningOnUp = resumeOnUp; mappedPeers = peers }
+    nonisolated(unsafe) private static var healthLines: [String] = []
+    public static func configureState(_ state: String, resumeOnUp: Bool = false, peers: [String] = [], health: [String] = []) {
+        lock.withLock { loginState = state; resumeRunningOnUp = resumeOnUp; mappedPeers = peers; healthLines = health }
     }
     public static func setMappedPeers(_ peers: [String]) {
         lock.withLock { mappedPeers = peers }
@@ -122,6 +123,9 @@ public enum Probe {
                 peerMap["peer-\(index)"] = ["InNetworkMap": true, "TailscaleIPs": [ip]]
             }
             var object: [String: Any] = ["BackendState": loginState, "TailscaleIPs": ["100.64.0.1"], "Peer": peerMap]
+            if !healthLines.isEmpty {
+                object["Health"] = healthLines
+            }
             if let relay = selfRelayCode {
                 object["Self"] = ["Relay": relay, "Online": true]
             }
@@ -1139,21 +1143,88 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(!cooledDown.shouldWakeBreakDERP && cooledDown.reason == "cooldown")
 
         // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[], derp20c silent brownout.
+        //    Also assert .auto mode does NOT force bypassProxy=true (preventing false brownouts on HTTP/PAC proxies).
         Probe.configureState("Running", peers: [])
         Probe.setSelfRelay("hkg")
         defer { Probe.setSelfRelay(nil) }
         directNet.enableHomeDERPMonitor = false
         directNet.homeDERPMapLoader = { ["hkg": ["derp20b.tailscale.com", "derp20c.tailscale.com"]] }
-        directNet.homeDERPHostProber = { host, _ in host != "derp20c.tailscale.com" }
+        final class BypassRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Bool] = []
+            func record(_ v: Bool) { lock.withLock { values.append(v) } }
+            var snapshot: [Bool] { lock.withLock { values } }
+        }
+        let bypassRecorder = BypassRecorder()
+        directNet.homeDERPHostProber = { host, bypass in
+            bypassRecorder.record(bypass)
+            return host != "derp20c.tailscale.com"
+        }
         await directNet.refreshStatus()
         Probe.resetWakes()
         await directNet.checkHomeDERPHealthOnce()
+        precondition(bypassRecorder.snapshot.allSatisfy { $0 == false },
+                     ".auto mode must probe DERP via effective OS proxy/TUN stack (bypassProxy == false), got \(bypassRecorder.snapshot)")
         precondition(Probe.wakes.isEmpty, "1st failed Home DERP probe must not break DERP")
         await directNet.checkHomeDERPHealthOnce()
         precondition(Probe.wakes == [true], "2nd consecutive Home DERP brownout probe must call wake(breakDERP: true); got \(Probe.wakes)")
         await directNet.checkHomeDERPHealthOnce()
         precondition(Probe.wakes == [true], "3rd probe on already-handled brownout must not thrash wake(breakDERP: true); got \(Probe.wakes)")
-        print("PASS: Mac Home DERP silent brownout detected and recovered without thrashing")
+
+        // 3. NetworkPathChangeEvaluator: VPN/TUN toggles trigger reset while Wi-Fi Assist cellular churn does not.
+        let assist = NetworkPathChangeEvaluator.evaluate(
+            previousSignature: "satisfied:wifi:en0",
+            previousPrimary: "wifi",
+            previousVPNInterfaces: [],
+            signature: "satisfied:cellular:pdp_ip0,wifi:en0",
+            primaryInterface: "wifi",
+            vpnInterfaces: [],
+            satisfied: true
+        )
+        precondition(assist.signatureChanged && !assist.shouldBreakDERPAndReset,
+                     "Secondary cellular toggle alongside active Wi-Fi must not break DERP")
+        let tunEnabled = NetworkPathChangeEvaluator.evaluate(
+            previousSignature: "satisfied:wifi:en0",
+            previousPrimary: "wifi",
+            previousVPNInterfaces: [],
+            signature: "satisfied:other:utun1500,wifi:en0",
+            primaryInterface: "wifi",
+            vpnInterfaces: ["utun1500"],
+            satisfied: true
+        )
+        precondition(tunEnabled.vpnChanged && tunEnabled.shouldBreakDERPAndReset,
+                     "Enabling Clash/Surge/Shadowrocket TUN (utun) must trigger DERP/cache reset")
+        let tunDisabled = NetworkPathChangeEvaluator.evaluate(
+            previousSignature: "satisfied:other:utun1500,wifi:en0",
+            previousPrimary: "wifi",
+            previousVPNInterfaces: ["utun1500"],
+            signature: "satisfied:wifi:en0",
+            primaryInterface: "wifi",
+            vpnInterfaces: [],
+            satisfied: true
+        )
+        precondition(tunDisabled.vpnChanged && tunDisabled.shouldBreakDERPAndReset,
+                     "Disabling TUN (utun) must trigger DERP/cache reset")
+
+        // 4. Startup NoState coordination-server stall surfaces controlPlaneWarning & wakes node.
+        Probe.configureState("NoState", peers: [], health: ["cannot connect to coordination server", "not logged in"])
+        Probe.resetWakes()
+        await directNet.refreshStatus()
+        await directNet.refreshStatus()
+        await directNet.refreshStatus()
+        try? await Task.sleep(for: .milliseconds(50))
+        precondition(!directNet.controlPlaneHealthy && directNet.controlPlaneWarning != nil,
+                     "Prolonged NoState coordination-server stall must mark controlPlaneHealthy=false")
+        precondition(Probe.wakes.contains(true),
+                     "Prolonged NoState coordination-server stall must trigger wake(breakDERP: true); got \(Probe.wakes)")
+        Probe.configureState("NeedsLogin", peers: [], health: ["not logged in"])
+        await directNet.refreshStatus()
+        precondition(directNet.controlPlaneHealthy && directNet.controlPlaneWarning == nil,
+                     "Clean NeedsLogin must clear control-plane warning")
+        Probe.configureState("Running", peers: [], health: [])
+        await directNet.refreshStatus()
+
+        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, and NoState stall self-healing verified")
     }
 }
 
