@@ -76,7 +76,11 @@ def validate_dream_proposal(entry: Any) -> tuple[str, dict[str, Any]]:
             p_str = str(raw_p).strip()
             if p_str.startswith("/") or any(tok in p_str.lower() for tok in _FORBIDDEN_PATH_TOKENS):
                 raise ValueError(f"Unsafe notebook path in Dream proposal: {p_str!r}")
-    return op, dict(args)
+    norm_args = dict(args)
+    if op in ("relabel_speakers", "relabel_recording_speakers"):
+        if norm_args.get("from_speaker") and not norm_args.get("scope") and not norm_args.get("span_ids"):
+            norm_args["scope"] = "cluster"
+    return op, norm_args
 
 
 def _default_host_memory_op(data_dir: Path, op: str, args: dict[str, Any], *, session_id: str) -> dict[str, Any]:
@@ -103,7 +107,7 @@ def _build_dream_system_prompt() -> str:
         '     "proposals": [\n'
         '       {"op": "memory", "args": {"action": "add|replace|remove", "target": "memory|user", "content": "..."}},\n'
         '       {"op": "notebook", "args": {"action": "write|move|remove", "path": "people/alice.md", "title": "...", "content": "...", "mode": "replace"}},\n'
-        '       {"op": "relabel_speakers", "args": {"source_id": "...", "target_speaker": "...", "from_speaker": "...", "reason": "..."}}\n'
+        '       {"op": "relabel_speakers", "args": {"source_id": "...", "target_speaker": "...", "from_speaker": "...", "scope": "cluster", "span_ids": [], "reason": "...", "importance": "incidental", "benefit": "...", "supporting_source_ids": []}}\n'
         "     ],\n"
         '     "memory_review": {"outcome": "updated|no_change", "reason": "简明说明保存、合并或无需改动的原因"}\n'
         "   }\n"

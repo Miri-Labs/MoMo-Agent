@@ -575,11 +575,32 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured_envs[0]["DSH_SUPERAGENT_MOMO_WORKSPACE"], str(self.data / "agy/worktrees"))
         self.assertEqual(captured_envs[0]["DSH_SUPERAGENT_NAME"], "agy-wt-2")
 
-        # 3. Dream proposal path traversal validation
+        # 3. Dream proposal path traversal validation & relabel_speakers default scope="cluster"
         with self.assertRaises(ValueError):
             validate_dream_proposal({"op": "notebook", "args": {"action": "write", "path": "../escape.md", "content": "x"}})
         with self.assertRaises(ValueError):
             validate_dream_proposal({"op": "shell", "args": {"cmd": "rm -rf /"}})
+        rel_op, rel_args = validate_dream_proposal(
+            {"op": "relabel_speakers", "args": {"source_id": "s1", "target_speaker": "Alice", "from_speaker": "说话人 1", "reason": "evidence"}}
+        )
+        self.assertEqual(rel_op, "relabel_speakers")
+        self.assertEqual(rel_args["scope"], "cluster")
+
+        # 3b. Verify MCP tool schemas match host contracts (read_recording/read_memory_evidence limit=12000, revision required, phone_context kind, relabel_speakers scope)
+        from backends.agy.mcp_bridge import MOMO_MCP_TOOL_SPECS
+
+        specs_by_name = {s["name"]: s["inputSchema"] for s in MOMO_MCP_TOOL_SPECS}
+        self.assertEqual(specs_by_name["momo_read_recording"]["properties"]["limit"]["default"], 12000)
+        self.assertIn("source_revision", specs_by_name["momo_read_recording"]["properties"])
+        self.assertIn("location_offset", specs_by_name["momo_read_recording"]["properties"])
+        self.assertEqual(specs_by_name["momo_read_memory_evidence"]["required"], ["id", "revision"])
+        self.assertEqual(specs_by_name["momo_read_memory_evidence"]["properties"]["limit"]["default"], 12000)
+        self.assertIn("kind", specs_by_name["momo_phone_context"]["properties"])
+        self.assertIn("health", specs_by_name["momo_phone_context"]["properties"]["kind"]["enum"])
+        self.assertIn("after", specs_by_name["momo_phone_context"]["properties"])
+        self.assertIn("scope", specs_by_name["momo_relabel_speakers"]["properties"])
+        self.assertIn("span_ids", specs_by_name["momo_relabel_speakers"]["properties"])
+        self.assertIn("importance", specs_by_name["momo_relabel_speakers"]["properties"])
 
         # 4. Dream end-to-end: read-only ACP -> structured proposals -> host MoMoMemory atomic commit + voiceprint auto-link + receipt verification!
         from voiceprint_store import init_voiceprint_schema
@@ -787,6 +808,34 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mcp_write.status, 200)
             self.assertFalse((await mcp_write.json())["result"]["isError"])
             self.assertTrue((MoMoMemory(self.data).memories_dir / "projects/mcp-check.md").is_file())
+
+            # Verify phone_context singular `kind="health"` and legacy `kinds=["health"]` both dispatch cleanly.
+            with patch.object(gw, "_run_memory_tool_op", return_value={"health": []}) as mock_mem_op:
+                mcp_phone = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers=rw_headers,
+                    json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "momo_phone_context", "arguments": {"kind": "health"}}},
+                )
+                self.assertEqual(mcp_phone.status, 200)
+                self.assertFalse((await mcp_phone.json())["result"]["isError"])
+                mock_mem_op.assert_called_with("phone_context", {"kind": "health"})
+
+                mcp_relabel = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers=rw_headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "momo_relabel_speakers",
+                            "arguments": {"source_id": "s1", "target_speaker": "Alice", "from_speaker": "说话人 1", "reason": "test"},
+                        },
+                    },
+                )
+                self.assertEqual(mcp_relabel.status, 200)
+                self.assertEqual(mock_mem_op.call_args.args[0], "relabel_recording_speakers")
+                self.assertEqual(mock_mem_op.call_args.args[1]["scope"], "cluster")
 
             # 3. Warm ACP process + continuous main session reuse + 4 rapid concurrent messages never evict turns (N-4)!
             op_a = str(uuid.uuid4())

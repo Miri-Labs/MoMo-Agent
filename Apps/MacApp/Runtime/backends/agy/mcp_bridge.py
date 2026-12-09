@@ -46,13 +46,15 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "momo_read_recording",
-        "description": "Read full transcript spans of a recording by source_id.",
+        "description": "Read full transcript spans of a recording by source_id (character-based offset & limit pagination, default 12000 chars, max 24000).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "source_id": {"type": "string"},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 80},
+                "source_revision": {"type": "string"},
+                "offset": {"type": "integer", "default": 0, "description": "Character offset into the recording transcript."},
+                "limit": {"type": "integer", "default": 12000, "description": "Max characters to return (1..24000, default 12000)."},
+                "location_offset": {"type": "integer", "default": 0},
             },
             "required": ["source_id"],
         },
@@ -86,16 +88,16 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "momo_read_memory_evidence",
-        "description": "Read full evidence text by evidence id returned from momo_search_memory or momo_list_connector_activity.",
+        "description": "Read full evidence text by evidence id and revision returned from momo_search_memory or momo_list_connector_activity (character-based pagination, default 12000 chars).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
-                "revision": {"type": "string"},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 80},
+                "revision": {"type": "string", "description": "Required evidence revision returned by momo_search_memory."},
+                "offset": {"type": "integer", "default": 0, "description": "Character offset into the evidence text."},
+                "limit": {"type": "integer", "default": 12000, "description": "Max characters to return (1..24000, default 12000)."},
             },
-            "required": ["id"],
+            "required": ["id", "revision"],
         },
     },
     {
@@ -145,10 +147,17 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "momo_phone_context",
-        "description": "Read synced iPhone context (health, reminders, calendar snapshots).",
+        "description": "Read synced iPhone context. Pass kind='all' for visits/calendar/reminders, or explicitly kind='health' or kind='motion' for HealthKit/motion data.",
         "inputSchema": {
             "type": "object",
-            "properties": {"kinds": {"type": "array", "items": {"type": "string"}}},
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["all", "visits", "calendar", "reminders", "motion", "health"],
+                    "default": "all",
+                },
+                "after": {"type": "string", "description": "Optional pagination cursor for a single specific kind."},
+            },
         },
     },
     {
@@ -271,15 +280,20 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "momo_relabel_speakers",
-        "description": "Propose speaker relabeling on a recording (creates user consent proposal).",
+        "description": "Propose speaker relabeling on a recording (creates user consent proposal). Use scope='cluster' with from_speaker, or scope='selection' with explicit span_ids.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "source_id": {"type": "string"},
                 "target_speaker": {"type": "string"},
                 "from_speaker": {"type": "string"},
+                "span_ids": {"type": "array", "items": {"type": "string"}},
+                "scope": {"type": "string", "enum": ["cluster", "selection"], "default": "cluster"},
                 "is_owner": {"type": "boolean", "default": False},
                 "reason": {"type": "string"},
+                "importance": {"type": "string", "enum": ["incidental", "recurring", "task"], "default": "incidental"},
+                "benefit": {"type": "string"},
+                "supporting_source_ids": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["source_id", "target_speaker", "reason"],
         },
@@ -340,7 +354,24 @@ _MEMORY_OP_MAP: dict[str, str] = {
 
 
 async def _execute_mcp_tool(gateway: Any, name: str, arguments: dict[str, Any]) -> Any:
-    args = arguments if isinstance(arguments, dict) else {}
+    args = dict(arguments) if isinstance(arguments, dict) else {}
+    if name == "momo_relabel_speakers":
+        if args.get("from_speaker") and not args.get("scope") and not args.get("span_ids"):
+            args["scope"] = "cluster"
+    elif name == "momo_phone_context":
+        # Support singular `kind` natively and gracefully normalize legacy `kinds` arrays if supplied.
+        raw_kinds = args.pop("kinds", None)
+        if not args.get("kind") and isinstance(raw_kinds, list):
+            clean = [str(k).strip().lower() for k in raw_kinds if str(k).strip()]
+            if len(clean) == 1:
+                args["kind"] = clean[0]
+            elif len(clean) > 1:
+                merged: dict[str, Any] = {}
+                for k in clean:
+                    sub = await asyncio.to_thread(gateway._run_memory_tool_op, "phone_context", {"kind": k})
+                    if isinstance(sub, dict):
+                        merged.update(sub)
+                return merged
     if name in _MEMORY_OP_MAP:
         return await asyncio.to_thread(gateway._run_memory_tool_op, _MEMORY_OP_MAP[name], args)
 
