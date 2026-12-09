@@ -6,10 +6,11 @@ and enforce a deterministic DenyAllPolicy permission gate on every request.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 import json
 from pathlib import Path
+import queue
 import tempfile
 import threading
 from typing import Any
@@ -19,10 +20,15 @@ from backends.registry import read_configured_model
 from .acp_client import AcpError, AgyAcpClient, DenyAllPolicy
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_MAX_SESSIONS_PER_CLIENT = 32
 
 
-def extract_json_payload(raw_text: str) -> Any:
-    """Extract a JSON object or array from model output (tolerating Markdown fences or brief prose)."""
+def extract_json_payload(raw_text: str, *, prefer_object: bool = False) -> Any:
+    """Extract a JSON object or array from model output (tolerating Markdown fences or brief prose).
+
+    When `prefer_object=True`, scans for the first valid JSON object (`{...}`) before falling back
+    to arrays so prose like `"Step [1]: {\"ok\": true}"` yields `{"ok": true}` rather than `[1]`.
+    """
     text = (raw_text or "").strip()
     if not text:
         raise ValueError("Empty model output")
@@ -34,15 +40,27 @@ def extract_json_payload(raw_text: str) -> Any:
             lines = lines[:-1]
         text = "\n".join(lines).strip()
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        if not prefer_object or isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
         pass
     decoder = json.JSONDecoder()
+    first_any: Any = None
+    has_any = False
     for idx, ch in enumerate(text):
         if ch in "{[":
             with contextlib.suppress(json.JSONDecodeError):
                 obj, _ = decoder.raw_decode(text, idx)
-                return obj
+                if not prefer_object:
+                    return obj
+                if isinstance(obj, dict):
+                    return obj
+                if not has_any:
+                    first_any = obj
+                    has_any = True
+    if has_any:
+        return first_any
     raise ValueError("No valid JSON payload found in model output")
 
 
@@ -97,33 +115,103 @@ def validate_json_schema(instance: Any, schema: dict[str, Any], *, path: str = "
     return errors
 
 
+class _PooledSlot:
+    __slots__ = ("client", "work_dir", "tmpdir", "sessions_used")
+
+    def __init__(self, client: AgyAcpClient, work_dir: Path, tmpdir: tempfile.TemporaryDirectory[str]) -> None:
+        self.client = client
+        self.work_dir = work_dir
+        self.tmpdir = tmpdir
+        self.sessions_used = 0
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.client.close()
+        with contextlib.suppress(Exception):
+            self.tmpdir.cleanup()
+
+
 class AgyAcpPool:
-    """Thread-safe warm `agy acp` process holder for fast ephemeral oneshot sessions."""
+    """Thread-safe bounded pool of warm `agy acp` processes with automatic session recycling.
+
+    Supports `max_clients` concurrent callers without single-lock starvation, propagates
+    `env`/`add_dirs`/`mcp_servers` cleanly, and recycles warm processes after `max_sessions_per_client`
+    ephemeral sessions so memory/session tables never grow unbounded.
+    """
 
     def __init__(
         self,
         *,
         client_factory: Callable[[Path], AgyAcpClient] | None = None,
+        max_clients: int = 2,
+        max_sessions_per_client: int = DEFAULT_MAX_SESSIONS_PER_CLIENT,
+        env: dict[str, str] | None = None,
+        add_dirs: Sequence[Path] = (),
+        mcp_servers: Sequence[dict[str, Any]] = (),
     ) -> None:
         self._client_factory = client_factory
+        self._max_clients = max(1, int(max_clients))
+        self._max_sessions = max(1, int(max_sessions_per_client))
+        self._env = dict(env) if env is not None else None
+        self._add_dirs = tuple(Path(d) for d in add_dirs)
+        self._mcp_servers = tuple(mcp_servers)
+        self._sem = threading.BoundedSemaphore(self._max_clients)
+        self._idle: queue.LifoQueue[_PooledSlot] = queue.LifoQueue()
         self._lock = threading.Lock()
-        self._client: AgyAcpClient | None = None
-        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._all_slots: set[_PooledSlot] = set()
+        self._closed = False
 
-    def _ensure_client(self) -> tuple[AgyAcpClient, Path]:
-        if self._tmpdir is None:
-            self._tmpdir = tempfile.TemporaryDirectory(prefix="momo-agy-oneshot-")
-        work_dir = Path(self._tmpdir.name)
-        if self._client is None or not self._client.alive:
-            if self._client is not None:
-                with contextlib.suppress(Exception):
-                    self._client.close()
+    def _spawn_slot(self) -> _PooledSlot:
+        tmpdir = tempfile.TemporaryDirectory(prefix="momo-agy-oneshot-")
+        work_dir = Path(tmpdir.name)
+        try:
             if self._client_factory is not None:
-                self._client = self._client_factory(work_dir)
+                client = self._client_factory(work_dir)
             else:
-                self._client = AgyAcpClient(cwd=work_dir)
-            self._client.start()
-        return self._client, work_dir
+                client = AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
+            client.start()
+        except Exception:
+            with contextlib.suppress(Exception):
+                tmpdir.cleanup()
+            raise
+        slot = _PooledSlot(client, work_dir, tmpdir)
+        with self._lock:
+            self._all_slots.add(slot)
+        return slot
+
+    def _acquire_slot(self) -> _PooledSlot:
+        self._sem.acquire()
+        try:
+            with self._lock:
+                if self._closed:
+                    raise AcpError("AgyAcpPool is closed")
+            while True:
+                try:
+                    slot = self._idle.get_nowait()
+                except queue.Empty:
+                    return self._spawn_slot()
+                if slot.client.alive and slot.sessions_used < self._max_sessions:
+                    return slot
+                self._discard_slot(slot)
+        except Exception:
+            self._sem.release()
+            raise
+
+    def _discard_slot(self, slot: _PooledSlot) -> None:
+        with self._lock:
+            self._all_slots.discard(slot)
+        slot.close()
+
+    def _release_slot(self, slot: _PooledSlot, *, healthy: bool) -> None:
+        try:
+            with self._lock:
+                is_closed = self._closed
+            if is_closed or not healthy or not slot.client.alive or slot.sessions_used >= self._max_sessions:
+                self._discard_slot(slot)
+            else:
+                self._idle.put(slot)
+        finally:
+            self._sem.release()
 
     def run_ephemeral(
         self,
@@ -131,38 +219,42 @@ class AgyAcpPool:
         *,
         system_prompt_append: str = "",
         model: str = "",
+        mcp_servers: Sequence[dict[str, Any]] | None = None,
     ) -> Any:
-        with self._lock:
-            client, work_dir = self._ensure_client()
-            sid = ""
-            try:
-                sid = client.new_session(
-                    cwd=work_dir,
-                    system_prompt_append=system_prompt_append,
-                    model=model,
-                )
-                return fn(client, sid)
-            except AcpError:
-                # Recycle unhealthy process so the next call recovers cleanly.
+        slot = self._acquire_slot()
+        sid = ""
+        healthy = True
+        servers = list(mcp_servers) if mcp_servers is not None else list(self._mcp_servers)
+        try:
+            sid = slot.client.new_session(
+                cwd=slot.work_dir,
+                system_prompt_append=system_prompt_append,
+                model=model,
+                mcp_servers=servers,
+            )
+            slot.sessions_used += 1
+            return fn(slot.client, sid)
+        except AcpError:
+            healthy = False
+            raise
+        finally:
+            if sid and healthy and slot.client.alive:
                 with contextlib.suppress(Exception):
-                    client.close()
-                self._client = None
-                raise
-            finally:
-                if sid and self._client is not None and self._client.alive:
-                    with contextlib.suppress(Exception):
-                        self._client.close_session(sid)
+                    slot.client.close_session(sid, timeout=3.0)
+            self._release_slot(slot, healthy=healthy)
 
     def close(self) -> None:
         with self._lock:
-            if self._client is not None:
-                with contextlib.suppress(Exception):
-                    self._client.close()
-                self._client = None
-            if self._tmpdir is not None:
-                with contextlib.suppress(Exception):
-                    self._tmpdir.cleanup()
-                self._tmpdir = None
+            self._closed = True
+            slots = list(self._all_slots)
+            self._all_slots.clear()
+        while True:
+            try:
+                self._idle.get_nowait()
+            except queue.Empty:
+                break
+        for slot in slots:
+            slot.close()
 
 
 _SHARED_POOLS_LOCK = threading.Lock()
@@ -174,7 +266,7 @@ def shared_oneshot_pool(data_dir: Path) -> AgyAcpPool:
     with _SHARED_POOLS_LOCK:
         pool = _SHARED_POOLS.get(key)
         if pool is None:
-            pool = AgyAcpPool()
+            pool = AgyAcpPool(max_clients=2)
             _SHARED_POOLS[key] = pool
         return pool
 
@@ -227,6 +319,13 @@ class AgyOneshotRunner:
                 + json.dumps(request.json_schema, ensure_ascii=False)
             )
         system_append = "\n\n".join(sys_parts)
+        prefer_obj = bool(
+            isinstance(request.json_schema, dict)
+            and (
+                request.json_schema.get("type") == "object"
+                or (isinstance(request.json_schema.get("type"), list) and "object" in request.json_schema["type"])
+            )
+        )
 
         def _exec(client: AgyAcpClient, sid: str) -> OneshotResponse:
             turn = client.prompt(
@@ -244,7 +343,7 @@ class AgyOneshotRunner:
             raw_text = turn.text
             for attempt in range(2):
                 try:
-                    parsed = extract_json_payload(raw_text)
+                    parsed = extract_json_payload(raw_text, prefer_object=prefer_obj)
                     schema_errors = validate_json_schema(parsed, request.json_schema)
                     if not schema_errors:
                         return OneshotResponse(
@@ -319,7 +418,7 @@ def run_agy_curator_loop(
                 )
             turn = client.prompt(sid, next_prompt, policy=policy, timeout=90.0, stop=stop)
             try:
-                obj = extract_json_payload(turn.text)
+                obj = extract_json_payload(turn.text, prefer_object=True)
             except ValueError:
                 return turn.text
             if not isinstance(obj, dict):

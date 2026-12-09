@@ -8,6 +8,10 @@ import threading
 from typing import Any, Protocol, runtime_checkable
 
 
+class ModelSetupError(Exception):
+    """Actionable user-facing error raised during subscription model setup, login, or probe."""
+
+
 @dataclass(frozen=True)
 class BackendCapabilities:
     """Static feature flags describing what a registered runtime backend supports."""

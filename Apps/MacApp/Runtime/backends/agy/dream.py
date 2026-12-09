@@ -1,21 +1,22 @@
 """Isolated read-only Dream memory curation for AGY with host-side atomic MoMoMemory commit.
 
-The ACP session runs strictly under ReadOnlyPolicy (never writing directly to memories/ or SQLite).
-Instead, it reads evidence via bounded host-mediated read ops and emits structured JSON proposals,
-which the host validates and commits atomically via MoMoMemory / _run_memory_tool_op, preserving
-`record_superagent_memory_write`, `auto_link_voiceprint_memory_file`, and `verify_review_receipt`.
+The ACP session runs strictly under ReadOnlyPolicy on its own dedicated ACP client (never blocking
+recording summary or morning briefing pools). It reads evidence via bounded host-mediated read ops
+and emits structured JSON proposals, which the host validates and commits atomically via
+`SuperAgentGateway._run_memory_tool_op`, preserving `record_superagent_memory_write`,
+`auto_link_voiceprint_memory_file`, and `verify_review_receipt`.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 import json
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 from typing import Any
 
-from backends.registry import read_configured_model
 from .acp_client import AgyAcpClient, ReadOnlyPolicy
 from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, extract_json_payload
 
@@ -79,148 +80,15 @@ def validate_dream_proposal(entry: Any) -> tuple[str, dict[str, Any]]:
 
 
 def _default_host_memory_op(data_dir: Path, op: str, args: dict[str, Any], *, session_id: str) -> dict[str, Any]:
-    """Standalone host-side MoMoMemory / ContextStore executor for Dream when no Gateway instance is passed."""
-    from context_store import ContextStore
-    import memory_review
-    from momo_memory import MoMoMemory, execute_memory_tool, memory_home
+    """Delegate directly to `SuperAgentGateway._run_memory_tool_op` without duplicating MoMoMemory logic."""
+    from superagent_gateway import SuperAgentGateway
 
-    notebook_home = memory_home(data_dir)
-    record_write = bool(session_id and session_id.startswith(("momo-review-", "momo-transcript-")))
-    norm_op = op
-    if op == "memory":
-        norm_op = "update_core_memory"
-    elif op == "relabel_speakers":
-        norm_op = "relabel_recording_speakers"
-    elif op == "notebook":
-        act = str(args.get("action") or "list").strip().lower()
-        norm_op = {
-            "list": "list_memory_notebooks",
-            "read": "read_memory_notebook",
-            "write": "write_memory_notebook",
-            "move": "move_memory_notebook",
-            "remove": "remove_memory_notebook",
-        }.get(act, f"unknown_notebook_{act}")
-
-    def _record(res: dict[str, Any]) -> dict[str, Any]:
-        if record_write:
-            memory_review.record_superagent_memory_write(
-                notebook_home,
-                session_id,
-                json.dumps(res, ensure_ascii=False),
-            )
-        return res
-
-    def _link_voiceprint(res: dict[str, Any], *, title: Any = None, content: Any = None, from_path: Any = None) -> None:
-        written = str(res.get("path") or "")
-        if res.get("success") is True and written.startswith("people/") and (data_dir / "context").exists():
-            with contextlib.suppress(Exception):
-                vp_store = ContextStore(data_dir / "context")
-                try:
-                    linked = memory_review.auto_link_voiceprint_memory_file(
-                        vp_store, written, title=title, content=content, from_path=from_path
-                    )
-                    if linked:
-                        res["linked_voiceprints"] = linked
-                finally:
-                    vp_store.close()
-
-    if norm_op == "update_core_memory":
-        with MoMoMemory(data_dir).store() as ms:
-            res = json.loads(
-                execute_memory_tool(
-                    ms,
-                    action=str(args.get("action") or "").strip() or None,
-                    target=str(args.get("target") or "memory").strip().lower(),
-                    content=args.get("content"),
-                    old_text=args.get("old_text"),
-                    new_text=args.get("new_text"),
-                    operations=args.get("operations"),
-                )
-            )
-        return _record(res)
-
-    if norm_op in (
-        "list_memory_notebooks",
-        "read_memory_notebook",
-        "write_memory_notebook",
-        "move_memory_notebook",
-        "remove_memory_notebook",
-    ):
-        mem = MoMoMemory(data_dir)
-        cat = str(args.get("category") or "").strip() or None
-        slug = args.get("slug")
-        rel_path = str(args.get("path") or "").strip() or None
-        if norm_op == "list_memory_notebooks":
-            return {"success": True, "notes": mem.list_notebook(cat, path_prefix=rel_path)}
-        if norm_op == "read_memory_notebook":
-            return mem.read_notebook(cat or (None if rel_path else "briefing"), slug, path=rel_path)
-        if norm_op == "remove_memory_notebook":
-            try:
-                res = mem.remove_notebook(cat, slug, path=rel_path)
-            except Exception as exc:
-                res = {"success": False, "error": str(exc)}
-            return _record(res)
-        if norm_op == "move_memory_notebook":
-            try:
-                res = mem.move_notebook(
-                    cat,
-                    slug,
-                    path=str(args.get("from_path") or rel_path or "").strip() or None,
-                    to_path=str(args.get("to_path") or "").strip() or None,
-                    to_category=str(args.get("to_category") or "").strip() or None,
-                    to_slug=args.get("to_slug"),
-                    overwrite=bool(args.get("overwrite", False)),
-                )
-            except Exception as exc:
-                res = {"success": False, "error": str(exc)}
-            _link_voiceprint(res, from_path=res.get("from_path"))
-            return _record(res)
-        try:
-            res = mem.write_notebook(
-                cat or (None if rel_path else "briefing"),
-                str(args.get("content") or ""),
-                slug=slug,
-                title=args.get("title"),
-                mode=str(args.get("mode") or "replace"),
-                path=rel_path,
-                deduplicate_append=record_write,
-            )
-        except Exception as exc:
-            res = {"success": False, "error": str(exc)}
-        _link_voiceprint(res, title=args.get("title") or res.get("title"), content=str(args.get("content") or ""))
-        return _record(res)
-
-    if norm_op == "relabel_recording_speakers":
-        store = ContextStore(data_dir / "context")
-        try:
-            res = store.relabel_speakers(
-                str(args.get("source_id") or ""),
-                str(args.get("target_speaker") or ""),
-                is_owner=args.get("is_owner", False),
-                from_speaker=args.get("from_speaker"),
-                span_ids=args.get("span_ids") if isinstance(args.get("span_ids"), list) else None,
-                scope=str(args.get("scope") or "selection"),
-                reason=str(args.get("reason") or ""),
-                importance=args.get("importance", "incidental"),
-                benefit=args.get("benefit", ""),
-                supporting_source_ids=args.get("supporting_source_ids"),
-            )
-        except Exception as exc:
-            res = {"success": False, "error": str(exc)}
-        finally:
-            store.close()
-        return _record(res)
-
-    if norm_op == "read_daily_evidence":
-        import daily_review
-
-        store = ContextStore(data_dir / "context")
-        try:
-            return daily_review.read_page(store, args["review_id"], args.get("page"), args.get("completed_page"))
-        finally:
-            store.close()
-
-    return {"success": False, "error": f"Unsupported standalone op: {norm_op}"}
+    return SuperAgentGateway._run_memory_tool_op(
+        SimpleNamespace(data=Path(data_dir)),
+        op,
+        args,
+        session_id=session_id,
+    )
 
 
 def _build_dream_system_prompt() -> str:
@@ -254,6 +122,8 @@ class AgyDreamRunner:
         momo_cli_path: Path | None = None,
         pool: AgyAcpPool | None = None,
         client_factory: Callable[[Path], AgyAcpClient] | None = None,
+        env: dict[str, str] | None = None,
+        add_dirs: Sequence[Path] = (),
         model: str = "",
         max_read_rounds: int = 6,
     ) -> None:
@@ -262,14 +132,16 @@ class AgyDreamRunner:
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
         self._pool = pool
         self._client_factory = client_factory
+        self._env = dict(env) if env is not None else None
+        self._add_dirs = tuple(Path(d) for d in add_dirs)
         self._explicit_model = model
         self.max_read_rounds = max(1, int(max_read_rounds))
 
     def _resolve_model(self) -> str:
+        # Default Dream curation to the fast/light Gemini model unless explicitly overridden.
         if self._explicit_model.strip():
             return self._explicit_model.strip()
-        _, cfg_model = read_configured_model(self.data_dir)
-        return cfg_model or DEFAULT_ONESHOT_MODEL
+        return DEFAULT_ONESHOT_MODEL
 
     def _exec_host_op(self, op: str, args: dict[str, Any], *, session_id: str) -> dict[str, Any]:
         if self._run_tool_op is not None:
@@ -288,7 +160,10 @@ class AgyDreamRunner:
         from momo_memory import memory_home
 
         sys_prompt = _build_dream_system_prompt()
-        policy = ReadOnlyPolicy(momo_cli_path=self.momo_cli_path)
+        policy = ReadOnlyPolicy(
+            allowed_read_roots=(self.data_dir / "workspace",),
+            momo_cli_path=self.momo_cli_path,
+        )
         model = self._resolve_model()
 
         def _beat() -> None:
@@ -318,11 +193,16 @@ class AgyDreamRunner:
                 _beat()
                 raw_text = turn.text.strip()
                 try:
-                    parsed = extract_json_payload(raw_text)
+                    parsed = extract_json_payload(raw_text, prefer_object=True)
                 except ValueError:
                     parsed = None
 
-                if isinstance(parsed, dict) and isinstance(parsed.get("read_requests"), list) and parsed["read_requests"] and not parsed.get("memory_review"):
+                if (
+                    isinstance(parsed, dict)
+                    and isinstance(parsed.get("read_requests"), list)
+                    and parsed["read_requests"]
+                    and not parsed.get("memory_review")
+                ):
                     read_results: list[dict[str, Any]] = []
                     for req in parsed["read_requests"][:8]:
                         if not isinstance(req, dict):
@@ -382,13 +262,18 @@ class AgyDreamRunner:
 
         with tempfile.TemporaryDirectory(prefix="momo-agy-dream-") as tmp:
             work_dir = Path(tmp)
-            client = self._client_factory(work_dir) if self._client_factory else AgyAcpClient(cwd=work_dir)
+            client = (
+                self._client_factory(work_dir)
+                if self._client_factory
+                else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs or (self.data_dir,))
+            )
             try:
                 client.start()
                 sid = client.new_session(cwd=work_dir, system_prompt_append=sys_prompt, model=model)
                 try:
                     return _run_session(client, sid)
                 finally:
-                    client.close_session(sid)
+                    with contextlib.suppress(Exception):
+                        client.close_session(sid, timeout=3.0)
             finally:
                 client.close()

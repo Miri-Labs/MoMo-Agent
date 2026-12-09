@@ -1,7 +1,8 @@
 """Resilient ACP v1 stdio JSON-RPC 2.0 client & deterministic client-side permission policies.
 
-Always launches `agy acp --stdio --disable-telemetry --sandbox` with process-group isolation
-and enforces client-side `session/request_permission` gates before any tool execution.
+Always launches `agy acp --stdio --disable-telemetry --sandbox --include-default-customizations=false`
+with a MoMo-owned isolated `--cli_dir_name` settings directory locking `toolPermission: "request-review"`,
+process-group isolation, and deterministic client-side `session/request_permission` gates.
 """
 from __future__ import annotations
 
@@ -14,12 +15,64 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Protocol
+
+
+DEFAULT_AGY_CLI_DIR_NAME = "momo-agent-acp"
+
+_ISOLATED_CLI_SETTINGS: dict[str, Any] = {
+    "toolPermission": "request-review",
+    "agentMode": "default",
+    "permissions": {
+        "allow": [],
+        "deny": [],
+    },
+}
+
+
+def ensure_isolated_agy_cli_dir(
+    cli_dir_name: str = DEFAULT_AGY_CLI_DIR_NAME,
+    *,
+    home_dir: Path | None = None,
+) -> Path:
+    """Create and lock a MoMo-owned `agy` CLI settings directory so global `~/.gemini` permissions never leak.
+
+    Empirically verified against `agy 1.5.27`: `--cli_dir_name` isolates `settings.json` under
+    `~/.gemini/antigravity-cli/<cli_dir_name>/settings.json` while still reusing the user's
+    authenticated Google subscription credentials.
+    """
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", str(cli_dir_name or DEFAULT_AGY_CLI_DIR_NAME)).strip("-")
+    if not safe_name:
+        safe_name = DEFAULT_AGY_CLI_DIR_NAME
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    cli_dir = base_home / ".gemini" / "antigravity-cli" / safe_name
+    cli_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    settings_path = cli_dir / "settings.json"
+    desired = json.dumps(_ISOLATED_CLI_SETTINGS, indent=2) + "\n"
+    try:
+        current = settings_path.read_text(encoding="utf-8") if settings_path.is_file() else ""
+    except OSError:
+        current = ""
+    if current != desired:
+        fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(cli_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(desired)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, settings_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+    else:
+        with contextlib.suppress(OSError):
+            os.chmod(settings_path, 0o600)
+    return cli_dir
 
 
 class AcpError(RuntimeError):
@@ -87,23 +140,137 @@ class PermissionPolicy(Protocol):
     ) -> PermissionDecision: ...
 
 
+_CONFIRM_PREFIX = "我确认授权执行这一项："
+
+
+def _normalize_grant_target(target: str) -> str:
+    return " ".join(str(target or "").strip().split())
+
+
+class OneTimeGrantStore:
+    """Scoped, expiring, single-use confirmation grant store backing `momo-choices` escalations.
+
+    Only targets previously recorded as a policy escalation for a scope (`work_id` / `ticket_id`)
+    can be promoted via user reply confirmation, preventing unrequested prompt-injected approvals.
+    """
+
+    def __init__(self, *, default_ttl: float = 600.0) -> None:
+        self._lock = threading.Lock()
+        self._default_ttl = float(default_ttl)
+        # (scope_id, normalized_target) -> expires_at monotonic
+        self._pending: dict[tuple[str, str], float] = {}
+        self._grants: dict[tuple[str, str], float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        for store in (self._pending, self._grants):
+            expired = [k for k, exp in store.items() if exp <= now]
+            for k in expired:
+                store.pop(k, None)
+
+    def record_pending(self, scope_id: str, target: str, *, ttl: float | None = None) -> None:
+        norm = _normalize_grant_target(target)
+        if not scope_id or not norm:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            self._pending[(scope_id, norm)] = now + float(ttl if ttl is not None else self._default_ttl)
+
+    def grant_once(self, scope_id: str, target: str, *, ttl: float | None = None) -> None:
+        norm = _normalize_grant_target(target)
+        if not scope_id or not norm:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            self._grants[(scope_id, norm)] = now + float(ttl if ttl is not None else self._default_ttl)
+
+    def approve_from_user_reply(self, scope_id: str, user_text: str, *, ttl: float | None = None) -> list[str]:
+        """Promote user-confirmed pending escalations into single-use grants for `scope_id`."""
+        if not scope_id or _CONFIRM_PREFIX not in (user_text or ""):
+            return []
+        approved: list[str] = []
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            for line in (user_text or "").splitlines():
+                stripped = line.strip()
+                if not stripped.startswith(_CONFIRM_PREFIX):
+                    continue
+                target = _normalize_grant_target(stripped[len(_CONFIRM_PREFIX) :])
+                if not target:
+                    continue
+                key = (scope_id, target)
+                if key in self._pending:
+                    self._pending.pop(key, None)
+                    self._grants[key] = now + float(ttl if ttl is not None else self._default_ttl)
+                    approved.append(target)
+        return approved
+
+    def consume(self, scope_id: str, target: str) -> bool:
+        """Consume a valid single-use grant once; returns False if absent or expired."""
+        norm = _normalize_grant_target(target)
+        if not scope_id or not norm:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            key = (scope_id, norm)
+            exp = self._grants.pop(key, None)
+            return exp is not None and exp > now
+
+
 def _pick_option_id(options: list[dict[str, Any]], *, allow: bool) -> str | None:
-    want = "allow" if allow else "reject"
+    """Select an ACP permission option ID, strictly preferring `allow_once`/`reject_once` and NEVER `allow_always`."""
+    if allow:
+        # 1. Exact `allow_once` kind or optionId.
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            kind = str(opt.get("kind") or "").strip().lower()
+            oid = str(opt.get("optionId") or "").strip()
+            if oid and (kind == "allow_once" or oid.lower() in {"allow_once", "allow-once"}):
+                return oid
+        # 2. Any allow option explicitly NOT persistent (`always`).
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            kind = str(opt.get("kind") or "").strip().lower()
+            oid = str(opt.get("optionId") or "").strip()
+            name = str(opt.get("name") or "").strip().lower()
+            if not oid:
+                continue
+            if "always" in kind or "always" in oid.lower() or "always" in name:
+                continue
+            if "allow" in kind or "allow" in oid.lower() or "allow" in name:
+                return oid
+        return None
+
+    # Deny path: strictly prefer `reject_once` / `deny_once`.
     for opt in options:
         if not isinstance(opt, dict):
             continue
-        kind = str(opt.get("kind") or "").lower()
+        kind = str(opt.get("kind") or "").strip().lower()
         oid = str(opt.get("optionId") or "").strip()
-        if oid and want in kind:
+        if oid and (kind in {"reject_once", "deny_once"} or oid.lower() in {"reject_once", "reject-once", "deny_once", "deny-once"}):
             return oid
     for opt in options:
         if not isinstance(opt, dict):
             continue
+        kind = str(opt.get("kind") or "").strip().lower()
         oid = str(opt.get("optionId") or "").strip()
-        name = str(opt.get("name") or "").lower()
-        if allow and oid and ("allow" in oid.lower() or "allow" in name):
+        name = str(opt.get("name") or "").strip().lower()
+        if not oid:
+            continue
+        if ("reject" in kind or "deny" in kind) and "always" not in kind:
             return oid
-        if not allow and oid and ("deny" in oid.lower() or "reject" in oid.lower() or "deny" in name):
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        kind = str(opt.get("kind") or "").strip().lower()
+        oid = str(opt.get("optionId") or "").strip()
+        name = str(opt.get("name") or "").strip().lower()
+        if oid and any(tok in hay for tok in ("reject", "deny") for hay in (kind, oid.lower(), name)):
             return oid
     return None
 
@@ -115,34 +282,78 @@ def _decision_to_rpc_result(decision: PermissionDecision, options: list[dict[str
     return {"outcome": {"outcome": "cancelled"}}
 
 
+def _normalize_candidate_path(raw: str) -> str:
+    val = raw.strip()
+    if val.lower().startswith("file://"):
+        from urllib.parse import unquote, urlsplit
+
+        parsed = urlsplit(val)
+        return unquote(parsed.path or "")
+    return val
+
+
 def _extract_tool_paths(tool_call: dict[str, Any]) -> list[str]:
     paths: list[str] = []
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    path_keys = (
+        "Path",
+        "path",
+        "TargetFile",
+        "target_file",
+        "file_path",
+        "FilePath",
+        "AbsolutePath",
+        "DirectoryPath",
+        "directory",
+        "SearchPath",
+        "SearchDirectory",
+        "search_directory",
+        "SourcePath",
+        "DestinationPath",
+        "Uri",
+        "uri",
+        "File",
+        "file",
+    )
+    list_keys = ("Paths", "paths", "Files", "files", "Uris", "uris")
     for mapping in (args, raw):
-        for key in (
-            "Path",
-            "path",
-            "TargetFile",
-            "target_file",
-            "file_path",
-            "FilePath",
-            "AbsolutePath",
-            "DirectoryPath",
-            "SearchPath",
-            "SourcePath",
-            "DestinationPath",
-        ):
+        for key in path_keys:
             val = mapping.get(key)
             if isinstance(val, str) and val.strip():
-                paths.append(val.strip())
+                norm = _normalize_candidate_path(val)
+                if norm:
+                    paths.append(norm)
+        for key in list_keys:
+            vals = mapping.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        norm = _normalize_candidate_path(item)
+                        if norm:
+                            paths.append(norm)
     for loc in tool_call.get("locations") or ():
         if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
-            paths.append(loc["path"].strip())
+            norm = _normalize_candidate_path(loc["path"])
+            if norm:
+                paths.append(norm)
     for item in tool_call.get("content") or ():
         if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
-            paths.append(item["path"].strip())
+            norm = _normalize_candidate_path(item["path"])
+            if norm:
+                paths.append(norm)
     return list(dict.fromkeys(paths))
+
+
+def _extract_tool_cwd(tool_call: dict[str, Any]) -> Path | None:
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for mapping in (raw, args):
+        for key in ("Cwd", "cwd", "WorkingDirectory", "working_directory", "workdir"):
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                return Path(_normalize_candidate_path(val)).expanduser()
+    return None
 
 
 def _extract_command_line(tool_call: dict[str, Any]) -> str:
@@ -156,6 +367,22 @@ def _extract_command_line(tool_call: dict[str, Any]) -> str:
     return str(tool_call.get("title") or "").strip()
 
 
+def _extract_mcp_call(tool_call: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+    """Return (server_name, tool_name, arguments) if `tool_call` is an ACP MCP tool invocation."""
+    name = str(tool_call.get("name") or "").strip().lower()
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    merged = {**raw, **args}
+    server = str(merged.get("ServerName") or merged.get("server_name") or merged.get("server") or "").strip()
+    tool = str(merged.get("ToolName") or merged.get("tool_name") or merged.get("tool") or "").strip()
+    if name in {"call_mcp_tool", "mcp_tool", "use_mcp_tool"} or (server and tool):
+        call_args = merged.get("Arguments") if isinstance(merged.get("Arguments"), dict) else (
+            merged.get("arguments") if isinstance(merged.get("arguments"), dict) else {}
+        )
+        return server, tool, call_args
+    return None
+
+
 _SENSITIVE_PATH_PARTS = frozenset({
     ".env",
     "api-key",
@@ -166,12 +393,19 @@ _SENSITIVE_PATH_PARTS = frozenset({
     ".aws",
     ".netrc",
     "keychain",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "authorized_keys",
 })
 
 
-def _is_sensitive_path(path_str: str) -> bool:
+def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
     try:
-        resolved = Path(os.path.realpath(os.path.expanduser(path_str)))
+        candidate = Path(_normalize_candidate_path(path_str)).expanduser()
+        if not candidate.is_absolute() and base_cwd is not None:
+            candidate = base_cwd / candidate
+        resolved = Path(os.path.realpath(str(candidate)))
     except OSError:
         return True
     parts_lower = {p.lower() for p in resolved.parts}
@@ -185,7 +419,7 @@ def _is_sensitive_path(path_str: str) -> bool:
 
 def _path_is_within(path_str: str, root: Path, *, base_cwd: Path | None = None) -> bool:
     try:
-        candidate = Path(path_str).expanduser()
+        candidate = Path(_normalize_candidate_path(path_str)).expanduser()
         if not candidate.is_absolute() and base_cwd is not None:
             candidate = base_cwd / candidate
         resolved_target = os.path.realpath(str(candidate))
@@ -226,7 +460,175 @@ _MUTATING_TOOL_NAMES = frozenset({
     "terminal",
 })
 
-_SHELL_METACHAR_RE = re.compile(r"[;&|`$\n\r<>]")
+MOMO_MCP_READONLY_TOOLS: frozenset[str] = frozenset({
+    "momo_situation",
+    "momo_list_recordings",
+    "momo_read_recording",
+    "momo_search_recordings",
+    "momo_search_memory",
+    "momo_read_memory_evidence",
+    "momo_list_notebooks",
+    "momo_read_notebook",
+    "momo_list_connector_activity",
+    "momo_list_people_roster",
+    "momo_phone_context",
+    "momo_recording_reference",
+    "momo_list_today_todos",
+    "momo_pim_read",
+})
+
+MOMO_MCP_NETWORK_READ_TOOLS: frozenset[str] = frozenset({
+    "momo_web_search",
+    "momo_web_extract",
+})
+
+MOMO_MCP_WRITE_TOOLS: frozenset[str] = frozenset({
+    "momo_update_core_memory",
+    "momo_write_notebook",
+    "momo_move_notebook",
+    "momo_remove_notebook",
+    "momo_relabel_speakers",
+    "momo_manage_today_todo",
+    "momo_pim_write",
+})
+
+_MOMO_CLI_ENV_TOKENS = frozenset({"$DSH_SUPERAGENT_MOMO_CLI", "${DSH_SUPERAGENT_MOMO_CLI}"})
+
+_UNQUOTED_FORBIDDEN_CHARS = frozenset({";", "|", "&", ">", "<", "`", "\n", "\r", "(", ")"})
+
+
+def _tokenize_single_shell_command(cmd: str) -> tuple[bool, list[str], bool]:
+    """Lexically tokenize a single shell command without permitting chaining, redirection, or expansion.
+
+    Returns `(ok, tokens, leading_is_momo_cli_var)`:
+    - Rejects unquoted shell operators `;`, `|`, `&`, `>`, `<`, `` ` ``, newlines, subshells `(...)`,
+      and arbitrary variable/command expansion (`$VAR`, `$(...)`, `` `...` ``).
+    - Allows quoted URLs with `&` (`"https://a.com?x=1&y=2"`), quoted multiline Markdown, and literal
+      single-quoted strings (where `$`, `` ` ``, `>` do not expand in POSIX sh).
+    - Explicitly allows token 0 to be `"$DSH_SUPERAGENT_MOMO_CLI"` or `$DSH_SUPERAGENT_MOMO_CLI`
+      (exact token match only, no path suffix/concatenation).
+    """
+    text = (cmd or "").strip()
+    if not text:
+        return False, [], False
+
+    tokens: list[str] = []
+    cur: list[str] = []
+    has_token = False
+    leading_var = False
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+
+    def _flush() -> None:
+        nonlocal has_token
+        if has_token:
+            tokens.append("".join(cur))
+            cur.clear()
+            has_token = False
+
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+
+        if in_double:
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "\\":
+                if i + 1 >= n:
+                    return False, [], False
+                nxt = text[i + 1]
+                if nxt in {'"', "\\", "$", "`", "\n"}:
+                    cur.append(nxt)
+                else:
+                    cur.append("\\")
+                    cur.append(nxt)
+                i += 2
+                continue
+            if ch == "`":
+                return False, [], False
+            if ch == "$":
+                # Permit ONLY exact standalone `"$DSH_SUPERAGENT_MOMO_CLI"` as token 0.
+                if not tokens and not cur:
+                    matched_var = next((v for v in _MOMO_CLI_ENV_TOKENS if text.startswith(v, i)), None)
+                    if matched_var is not None:
+                        after = i + len(matched_var)
+                        if after < n and text[after] == '"':
+                            cur.append(matched_var)
+                            has_token = True
+                            leading_var = True
+                            in_double = False
+                            i = after + 1
+                            # Must end token immediately (whitespace or end of string).
+                            if i < n and not text[i].isspace():
+                                return False, [], False
+                            _flush()
+                            continue
+                return False, [], False
+            cur.append(ch)
+            i += 1
+            continue
+
+        # Unquoted context
+        if ch.isspace():
+            if ch in ("\n", "\r"):
+                return False, [], False
+            _flush()
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            has_token = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            has_token = True
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return False, [], False
+            cur.append(text[i + 1])
+            has_token = True
+            i += 2
+            continue
+        if ch in _UNQUOTED_FORBIDDEN_CHARS:
+            return False, [], False
+        if ch == "$":
+            # Permit ONLY exact standalone `$DSH_SUPERAGENT_MOMO_CLI` as token 0.
+            if not tokens and not cur:
+                matched_var = next((v for v in _MOMO_CLI_ENV_TOKENS if text.startswith(v, i)), None)
+                if matched_var is not None:
+                    after = i + len(matched_var)
+                    if after == n or text[after].isspace():
+                        cur.append(matched_var)
+                        has_token = True
+                        leading_var = True
+                        i = after
+                        _flush()
+                        continue
+            return False, [], False
+        cur.append(ch)
+        has_token = True
+        i += 1
+
+    if in_single or in_double:
+        return False, [], False
+    _flush()
+    if not tokens:
+        return False, [], False
+    return True, tokens, leading_var
+
 
 _READONLY_MOMO_CLI_SUBCMDS = frozenset({
     "recordings",
@@ -239,18 +641,49 @@ _READONLY_MOMO_CLI_SUBCMDS = frozenset({
     "phone-context",
     "health",
     "conversation",
-    "life-illustrations",
-    "pulse-config",
+    "memories",
 })
 
 _WRITE_MOMO_CLI_SUBCMDS = frozenset({
     "today-todos",
     "notebook",
     "remember",
+    "forget",
     "relabel-speakers",
+    "exclude-speaker",
+    "save-result",
+    "briefing",
+    "dream",
+    "pulse-config",
     "connectors",
     "web-search",
     "web-extract",
+    "pim",
+    "life-illustrations",
+})
+
+_READONLY_CONNECTOR_ACTIONS = frozenset({
+    "",
+    "status",
+    "item",
+    "items",
+    "live-doc",
+    "live-thread",
+    "live-search",
+    "policy-list",
+    "policy-stats",
+})
+
+_READONLY_PIM_OPS = frozenset({
+    "list_reminder_lists",
+    "search_reminders",
+    "read_reminder",
+    "list_calendars",
+    "search_calendar_events",
+    "read_calendar_event",
+    "list_note_folders",
+    "search_notes",
+    "read_note",
 })
 
 _EXTERNAL_OR_DESTRUCTIVE_RE = re.compile(
@@ -269,6 +702,7 @@ _CURL_MUTATING_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Strictly non-interpreter local utilities (no python/node/awk/sed/swift/uv arbitrary code execution).
 _SAFE_LOCAL_READ_CMDS = frozenset({
     "ls",
     "cat",
@@ -282,43 +716,58 @@ _SAFE_LOCAL_READ_CMDS = frozenset({
     "file",
     "stat",
     "diff",
+    "sort",
+    "uniq",
 })
 
-_SAFE_WORKTREE_CMDS = _SAFE_LOCAL_READ_CMDS | frozenset({
-    "python3",
-    "python",
-    "pytest",
-    "uv",
-    "git",
+_SAFE_WORKTREE_MUTATING_CMDS = frozenset({
     "mkdir",
     "cp",
     "mv",
     "touch",
     "echo",
     "printf",
-    "sed",
-    "awk",
-    "sort",
-    "uniq",
-    "node",
-    "swift",
 })
+
+_SAFE_READONLY_GIT_SUBCMDS = frozenset({
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "rev-parse",
+})
+
+_SAFE_WORKTREE_CMDS = _SAFE_LOCAL_READ_CMDS | _SAFE_WORKTREE_MUTATING_CMDS | frozenset({"git"})
+
+
+def _extract_flag_value(tokens: Sequence[str], flag_name: str) -> str | None:
+    """Extract value of `--flag val` or `--flag=val` from argv tokens."""
+    prefix = f"{flag_name}="
+    for idx, tok in enumerate(tokens):
+        if tok == flag_name and idx + 1 < len(tokens):
+            return tokens[idx + 1]
+        if tok.startswith(prefix):
+            return tok[len(prefix) :]
+    return None
+
+
+def _has_flag(tokens: Sequence[str], *flag_names: str) -> bool:
+    for tok in tokens:
+        for flag in flag_names:
+            if tok == flag or tok.startswith(f"{flag}="):
+                return True
+    return False
 
 
 def _parse_momo_cli_command(cmd: str, momo_cli_path: Path | None) -> tuple[bool, str, list[str]]:
-    """Return (is_momo_cli, subcommand, rest_tokens) if cmd invokes MoMo's CLI safely without shell chaining."""
-    if not cmd or _SHELL_METACHAR_RE.search(cmd):
-        return False, "", []
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        return False, "", []
-    if len(tokens) < 2:
+    """Return `(is_momo_cli, subcommand, rest_tokens)` if cmd safely invokes MoMo's CLI."""
+    ok, tokens, leading_var = _tokenize_single_shell_command(cmd)
+    if not ok or len(tokens) < 2:
         return False, "", []
     exe = tokens[0]
-    exe_name = Path(exe).name
-    is_cli = exe_name == "momo-cli"
-    if momo_cli_path is not None:
+    is_cli = leading_var or Path(exe).name == "momo-cli"
+    if not is_cli and momo_cli_path is not None:
         with contextlib.suppress(OSError):
             if os.path.realpath(os.path.expanduser(exe)) == os.path.realpath(str(momo_cli_path)):
                 is_cli = True
@@ -332,23 +781,95 @@ def _is_readonly_momo_cli(cmd: str, momo_cli_path: Path | None) -> bool:
     if not is_cli:
         return False
     if subcmd in _READONLY_MOMO_CLI_SUBCMDS:
-        # Reject mutating flags on pulse-config or life-illustrations.
-        if subcmd == "pulse-config" and any(t.startswith("--") for t in rest):
-            return False
-        if subcmd == "life-illustrations" and any(t == "--regenerate" for t in rest):
-            return False
         return True
+    if subcmd == "life-illustrations":
+        return not _has_flag(rest, "--regenerate")
+    if subcmd == "briefing":
+        return not _has_flag(rest, "--regenerate")
+    if subcmd == "dream":
+        return not _has_flag(rest, "--run")
+    if subcmd == "pulse-config":
+        return not _has_flag(rest, "--interval-minutes", "--quiet-enabled", "--quiet-start", "--quiet-end")
     if subcmd == "notebook":
         return bool(rest and rest[0].lower() in ("list", "read"))
     if subcmd == "today-todos":
         return not rest or rest[0].lower() == "list"
     if subcmd == "connectors":
-        blocked_actions = {"mute", "unmute", "disconnect", "policy-upsert", "policy-delete", "start-feishu-oauth"}
-        for idx, tok in enumerate(rest):
-            if tok == "--action" and idx + 1 < len(rest) and rest[idx + 1].lower() in blocked_actions:
-                return False
-        return True
+        action = (_extract_flag_value(rest, "--action") or "").strip().lower()
+        return action in _READONLY_CONNECTOR_ACTIONS
+    if subcmd == "pim":
+        # Positional op is the first non-flag token.
+        op = next((t.strip().lower() for t in rest if not t.startswith("-")), "")
+        return op in _READONLY_PIM_OPS
     return False
+
+
+def _is_permitted_momo_cli_write(cmd: str, momo_cli_path: Path | None) -> tuple[bool, str]:
+    is_cli, subcmd, rest = _parse_momo_cli_command(cmd, momo_cli_path)
+    if not is_cli or subcmd not in _WRITE_MOMO_CLI_SUBCMDS:
+        return False, ""
+    if subcmd == "connectors":
+        action = (_extract_flag_value(rest, "--action") or "").strip().lower()
+        # Disconnecting an external account is an irreversible user-facing change; escalate for confirmation.
+        if action == "disconnect":
+            return False, "disconnect"
+    return True, subcmd
+
+
+def _extract_candidate_arg_paths(tokens: Sequence[str]) -> list[str]:
+    """Extract every path-like value from command arguments, including `--opt=/path` forms."""
+    found: list[str] = []
+    for tok in tokens:
+        if tok.startswith("-") and "=" in tok:
+            _, val = tok.split("=", 1)
+            if val:
+                found.append(val)
+        elif not tok.startswith("-"):
+            found.append(tok)
+    return found
+
+
+def _validate_safe_git_command(
+    tokens: Sequence[str],
+    *,
+    worktree_root: Path,
+    allowed_read_roots: Sequence[Path],
+    base_cwd: Path,
+) -> tuple[bool, str]:
+    """Allow strictly read-only git inspection without `-c` config execution or out-of-scope `-C`."""
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in {"-c", "--config-env"} or tok.startswith(("-c=", "--config-env=", "--git-dir", "--work-tree", "--exec-path")):
+            return False, f"Git config/exec override flag '{tok}' requires confirmation."
+        if tok == "-C":
+            if idx + 1 >= len(tokens):
+                return False, "Incomplete git -C option."
+            target = tokens[idx + 1]
+            if _is_sensitive_path(target, base_cwd=base_cwd):
+                return False, f"Git targets sensitive path: {Path(target).name}"
+            if not any(_path_is_within(target, r, base_cwd=base_cwd) for r in (worktree_root, *allowed_read_roots)):
+                return False, f"Git -C targets path outside allowed workspace: {target}"
+            idx += 2
+            continue
+        if tok.startswith("-C="):
+            target = tok[3:]
+            if _is_sensitive_path(target, base_cwd=base_cwd):
+                return False, f"Git targets sensitive path: {Path(target).name}"
+            if not any(_path_is_within(target, r, base_cwd=base_cwd) for r in (worktree_root, *allowed_read_roots)):
+                return False, f"Git -C targets path outside allowed workspace: {target}"
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        subcmd = tok.lower()
+        if subcmd not in _SAFE_READONLY_GIT_SUBCMDS:
+            return False, f"Git subcommand '{subcmd}' requires explicit confirmation."
+        if subcmd == "branch" and any(t in {"-D", "-d", "-m", "-M", "-f", "--delete", "--move"} for t in tokens[idx + 1 :]):
+            return False, "Mutating git branch flags require explicit confirmation."
+        return True, ""
+    return False, "Empty git invocation denied."
 
 
 class DenyAllPolicy:
@@ -370,9 +891,9 @@ class DenyAllPolicy:
 class ReadOnlyPolicy:
     """Strict read-only policy for Dream memory review and ambient triage.
 
-    Allows read-only file inspection (excluding sensitive credentials) and strictly
-    read-only `momo-cli` queries. Auto-rejects ALL file writes, edits, deletes,
-    arbitrary shell execution, and external mutations.
+    Allows read-only file inspection strictly inside `allowed_read_roots` (failing closed when
+    no paths can be extracted), strictly read-only `momo-cli` queries, and strictly read-only
+    MoMo host MCP tools. Auto-rejects ALL file writes, edits, deletes, and arbitrary shell commands.
     """
 
     def __init__(
@@ -392,6 +913,21 @@ class ReadOnlyPolicy:
         name = str(tool_call.get("name") or "").strip().lower()
         kind = str(tool_call.get("kind") or "").strip().lower()
         title = str(tool_call.get("title") or name or "tool").strip()
+
+        mcp = _extract_mcp_call(tool_call)
+        if mcp is not None:
+            server, tool, _ = mcp
+            if server == "momo" and tool in MOMO_MCP_READONLY_TOOLS:
+                return PermissionDecision(
+                    allow=True,
+                    reason=f"Read-only MoMo MCP tool '{tool}' permitted.",
+                    option_id=_pick_option_id(options, allow=True),
+                )
+            return PermissionDecision(
+                allow=False,
+                reason=f"Read-only policy rejected MCP tool '{server}/{tool}'.",
+                option_id=_pick_option_id(options, allow=False),
+            )
 
         if kind in {"edit", "delete", "write"} or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"}):
             return PermissionDecision(
@@ -416,14 +952,21 @@ class ReadOnlyPolicy:
 
         if name in _READONLY_TOOL_NAMES or kind in {"read", "search", "list"}:
             paths = _extract_tool_paths(tool_call)
+            if not paths:
+                return PermissionDecision(
+                    allow=False,
+                    reason=f"Read-only policy denied tool '{title}' with no verifiable target path.",
+                    option_id=_pick_option_id(options, allow=False),
+                )
+            base_cwd = _extract_tool_cwd(tool_call) or (self.allowed_read_roots[0] if self.allowed_read_roots else None)
             for p in paths:
-                if _is_sensitive_path(p):
+                if _is_sensitive_path(p, base_cwd=base_cwd):
                     return PermissionDecision(
                         allow=False,
                         reason=f"Read-only policy blocked access to sensitive path: {Path(p).name}",
                         option_id=_pick_option_id(options, allow=False),
                     )
-                if self.allowed_read_roots and not any(_path_is_within(p, root) for root in self.allowed_read_roots):
+                if self.allowed_read_roots and not any(_path_is_within(p, root, base_cwd=base_cwd) for root in self.allowed_read_roots):
                     return PermissionDecision(
                         allow=False,
                         reason=f"Read-only policy blocked read outside allowed workspace: {p}",
@@ -445,11 +988,12 @@ class ReadOnlyPolicy:
 class ScopedWorktreePolicy:
     """Permission policy confining Worker & Chat writes strictly to an isolated worktree root.
 
-    - Permits read-only inspection (excluding sensitive credentials).
-    - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath).
-    - Permits `momo-cli` (read + optional local MoMo state ops) and safe local worktree commands.
+    - Permits read-only inspection strictly within `(worktree_root, *allowed_read_roots)` (excluding secrets).
+    - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath & tool Cwd).
+    - Permits `momo-cli` & MoMo host MCP tools (read + optional local MoMo state ops) and strictly
+      non-interpreter local worktree utilities (no python/node/awk/sed inline code execution).
     - Rejects out-of-worktree writes and external/destructive side-effects, recording structured
-      `EscalationRecord` entries so callers can surface native `momo-choices` confirmation cards.
+      `EscalationRecord` entries and honoring one-time user confirmations via `OneTimeGrantStore`.
     """
 
     def __init__(
@@ -459,11 +1003,26 @@ class ScopedWorktreePolicy:
         momo_cli_path: Path | None = None,
         allowed_read_roots: Sequence[Path] = (),
         allow_momo_cli_writes: bool = True,
+        grant_store: OneTimeGrantStore | None = None,
+        scope_id: str = "",
     ) -> None:
         self.worktree_root = Path(worktree_root)
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
         self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
         self.allow_momo_cli_writes = allow_momo_cli_writes
+        self.grant_store = grant_store
+        self.scope_id = str(scope_id or "").strip()
+
+    def _try_consume_grant(self, target: str, options: list[dict[str, Any]]) -> PermissionDecision | None:
+        if not self.grant_store or not self.scope_id or not target:
+            return None
+        if self.grant_store.consume(self.scope_id, target):
+            return PermissionDecision(
+                allow=True,
+                reason="Permitted by single-use user confirmation grant.",
+                option_id=_pick_option_id(options, allow=True),
+            )
+        return None
 
     def _deny_with_escalation(
         self,
@@ -472,16 +1031,20 @@ class ScopedWorktreePolicy:
         options: list[dict[str, Any]],
         reason: str,
         command_or_path: str = "",
+        record_grant_pending: bool = True,
     ) -> PermissionDecision:
         name = str(tool_call.get("name") or "").strip() or "tool"
         kind = str(tool_call.get("kind") or "").strip() or "unknown"
         title = str(tool_call.get("title") or name).strip()[:120]
+        target = command_or_path[:240]
+        if record_grant_pending and self.grant_store and self.scope_id and (target or title):
+            self.grant_store.record_pending(self.scope_id, target or title)
         esc = EscalationRecord(
             tool_name=name,
             kind=kind,
             title=title,
             reason=reason,
-            command_or_path=command_or_path[:240],
+            command_or_path=target,
         )
         return PermissionDecision(
             allow=False,
@@ -497,6 +1060,35 @@ class ScopedWorktreePolicy:
     ) -> PermissionDecision:
         name = str(tool_call.get("name") or "").strip().lower()
         kind = str(tool_call.get("kind") or "").strip().lower()
+        tool_cwd = _extract_tool_cwd(tool_call)
+        base_cwd = tool_cwd or self.worktree_root
+
+        # 0. MCP tool calls: allow MoMo host MCP tools cleanly; escalate unknown MCP servers.
+        mcp = _extract_mcp_call(tool_call)
+        if mcp is not None:
+            server, tool, _ = mcp
+            if server == "momo":
+                if tool in (MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS):
+                    return PermissionDecision(
+                        allow=True,
+                        reason=f"MoMo host MCP tool '{tool}' permitted.",
+                        option_id=_pick_option_id(options, allow=True),
+                    )
+                if self.allow_momo_cli_writes and tool in MOMO_MCP_WRITE_TOOLS:
+                    return PermissionDecision(
+                        allow=True,
+                        reason=f"MoMo host MCP write tool '{tool}' permitted.",
+                        option_id=_pick_option_id(options, allow=True),
+                    )
+            mcp_target = f"mcp:{server}/{tool}"
+            if granted := self._try_consume_grant(mcp_target, options):
+                return granted
+            return self._deny_with_escalation(
+                tool_call=tool_call,
+                options=options,
+                reason=f"MCP tool '{server}/{tool}' is outside MoMo allowlist and requires confirmation.",
+                command_or_path=mcp_target,
+            )
 
         # 1. File edits / writes / deletes: MUST target paths strictly inside worktree_root.
         if kind in {"edit", "write", "delete"} or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"}):
@@ -506,16 +1098,21 @@ class ScopedWorktreePolicy:
                     tool_call=tool_call,
                     options=options,
                     reason="Mutation tool omitted target path; denied outside verified worktree.",
+                    record_grant_pending=False,
                 )
             for p in paths:
-                if _is_sensitive_path(p):
+                if _is_sensitive_path(p, base_cwd=base_cwd):
                     return self._deny_with_escalation(
                         tool_call=tool_call,
                         options=options,
                         reason=f"Blocked write to sensitive file: {Path(p).name}",
                         command_or_path=p,
+                        record_grant_pending=False,
                     )
-                if not _path_is_within(p, self.worktree_root, base_cwd=self.worktree_root):
+            for p in paths:
+                if not _path_is_within(p, self.worktree_root, base_cwd=base_cwd):
+                    if granted := self._try_consume_grant(p, options):
+                        continue
                     return self._deny_with_escalation(
                         tool_call=tool_call,
                         options=options,
@@ -536,16 +1133,28 @@ class ScopedWorktreePolicy:
                     tool_call=tool_call,
                     options=options,
                     reason="Empty shell command denied.",
+                    record_grant_pending=False,
+                )
+            if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=f"Blocked command running in sensitive directory: {tool_cwd.name}",
+                    command_or_path=cmd,
+                    record_grant_pending=False,
                 )
             if _EXTERNAL_OR_DESTRUCTIVE_RE.search(cmd) or _CURL_MUTATING_RE.search(cmd):
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
                 return self._deny_with_escalation(
                     tool_call=tool_call,
                     options=options,
                     reason="External or irreversible command requires explicit user confirmation.",
                     command_or_path=cmd,
                 )
-            # Block rm targeting outside worktree or recursive force deletes.
             if re.search(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r", cmd):
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
                 return self._deny_with_escalation(
                     tool_call=tool_call,
                     options=options,
@@ -559,60 +1168,84 @@ class ScopedWorktreePolicy:
                     reason="Read-only momo-cli query permitted.",
                     option_id=_pick_option_id(options, allow=True),
                 )
-            is_cli, subcmd, _ = _parse_momo_cli_command(cmd, self.momo_cli_path)
-            if is_cli and self.allow_momo_cli_writes and subcmd in _WRITE_MOMO_CLI_SUBCMDS:
-                return PermissionDecision(
-                    allow=True,
-                    reason=f"Local momo-cli '{subcmd}' permitted.",
-                    option_id=_pick_option_id(options, allow=True),
+            if self.allow_momo_cli_writes:
+                permitted_write, subcmd = _is_permitted_momo_cli_write(cmd, self.momo_cli_path)
+                if permitted_write:
+                    return PermissionDecision(
+                        allow=True,
+                        reason=f"Local momo-cli '{subcmd}' permitted.",
+                        option_id=_pick_option_id(options, allow=True),
+                    )
+
+            ok, tokens, _ = _tokenize_single_shell_command(cmd)
+            if not ok or not tokens:
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason="Chained, redirected, or unparseable shell command requires user confirmation.",
+                    command_or_path=cmd,
                 )
 
-            # Disallow shell chaining/redirection outside safe single-command invocations.
-            if _SHELL_METACHAR_RE.search(cmd):
-                return self._deny_with_escalation(
-                    tool_call=tool_call,
-                    options=options,
-                    reason="Chained or redirected shell command requires user confirmation.",
-                    command_or_path=cmd,
-                )
-            try:
-                tokens = shlex.split(cmd)
-            except ValueError:
-                return self._deny_with_escalation(
-                    tool_call=tool_call,
-                    options=options,
-                    reason="Unparseable shell command denied.",
-                    command_or_path=cmd,
-                )
-            if not tokens:
-                return self._deny_with_escalation(
-                    tool_call=tool_call,
-                    options=options,
-                    reason="Empty shell command denied.",
-                    command_or_path=cmd,
-                )
             base_cmd = Path(tokens[0]).name.lower()
             if base_cmd not in _SAFE_WORKTREE_CMDS:
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
                 return self._deny_with_escalation(
                     tool_call=tool_call,
                     options=options,
                     reason=f"Command '{base_cmd}' is outside worktree allowlist and needs confirmation.",
                     command_or_path=cmd,
                 )
-            # Reject explicit absolute paths outside the worktree (or sensitive paths) in command args.
-            for arg in tokens[1:]:
-                if arg.startswith("-"):
-                    continue
-                if arg.startswith(("/", "~")) or ".." in Path(arg).parts:
-                    if _is_sensitive_path(arg):
-                        return self._deny_with_escalation(
-                            tool_call=tool_call,
-                            options=options,
-                            reason=f"Command references sensitive path: {Path(arg).name}",
-                            command_or_path=cmd,
-                        )
-                    allowed_bases = (self.worktree_root, *self.allowed_read_roots) if base_cmd in _SAFE_LOCAL_READ_CMDS else (self.worktree_root,)
-                    if not any(_path_is_within(arg, root, base_cwd=self.worktree_root) for root in allowed_bases):
+
+            if base_cmd == "git":
+                git_ok, git_reason = _validate_safe_git_command(
+                    tokens,
+                    worktree_root=self.worktree_root,
+                    allowed_read_roots=self.allowed_read_roots,
+                    base_cwd=base_cwd,
+                )
+                if not git_ok:
+                    if granted := self._try_consume_grant(cmd, options):
+                        return granted
+                    return self._deny_with_escalation(
+                        tool_call=tool_call,
+                        options=options,
+                        reason=git_reason,
+                        command_or_path=cmd,
+                    )
+
+            # Verify effective command Cwd is inside allowed roots.
+            allowed_bases = (
+                (self.worktree_root, *self.allowed_read_roots)
+                if base_cmd in (_SAFE_LOCAL_READ_CMDS | {"git"})
+                else (self.worktree_root,)
+            )
+            if tool_cwd is not None and not any(_path_is_within(str(tool_cwd), r) for r in allowed_bases):
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=f"Command working directory is outside allowed workspace: {tool_cwd}",
+                    command_or_path=cmd,
+                )
+
+            # Inspect EVERY positional arg AND `--opt=/path` value against base_cwd & sensitive paths.
+            for arg in _extract_candidate_arg_paths(tokens[1:]):
+                if _is_sensitive_path(arg, base_cwd=base_cwd):
+                    return self._deny_with_escalation(
+                        tool_call=tool_call,
+                        options=options,
+                        reason=f"Command references sensitive path: {Path(arg).name}",
+                        command_or_path=cmd,
+                        record_grant_pending=False,
+                    )
+                if arg.startswith(("/", "~")) or ".." in Path(arg).parts or "/" in arg:
+                    if not any(_path_is_within(arg, root, base_cwd=base_cwd) for root in allowed_bases):
+                        if granted := self._try_consume_grant(cmd, options):
+                            return granted
                         return self._deny_with_escalation(
                             tool_call=tool_call,
                             options=options,
@@ -625,14 +1258,33 @@ class ScopedWorktreePolicy:
                 option_id=_pick_option_id(options, allow=True),
             )
 
-        # 3. Read-only tools.
+        # 3. Read-only tools: MUST extract verifiable paths inside allowed roots (and never secrets).
         if name in _READONLY_TOOL_NAMES or kind in {"read", "search", "list"}:
-            for p in _extract_tool_paths(tool_call):
-                if _is_sensitive_path(p):
+            paths = _extract_tool_paths(tool_call)
+            if not paths:
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=f"Read tool '{name or kind}' omitted target path; denied for safety.",
+                    record_grant_pending=False,
+                )
+            read_roots = (self.worktree_root, *self.allowed_read_roots)
+            for p in paths:
+                if _is_sensitive_path(p, base_cwd=base_cwd):
                     return self._deny_with_escalation(
                         tool_call=tool_call,
                         options=options,
                         reason=f"Blocked reading sensitive path: {Path(p).name}",
+                        command_or_path=p,
+                        record_grant_pending=False,
+                    )
+                if not any(_path_is_within(p, root, base_cwd=base_cwd) for root in read_roots):
+                    if granted := self._try_consume_grant(p, options):
+                        continue
+                    return self._deny_with_escalation(
+                        tool_call=tool_call,
+                        options=options,
+                        reason=f"Blocked read outside allowed workspace: {p}",
                         command_or_path=p,
                     )
             return PermissionDecision(
@@ -645,6 +1297,7 @@ class ScopedWorktreePolicy:
             tool_call=tool_call,
             options=options,
             reason=f"Unclassified tool '{name or kind}' requires explicit confirmation.",
+            record_grant_pending=False,
         )
 
 
@@ -664,7 +1317,7 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
         options.append({
             "label": label,
             "detail": esc.reason[:80],
-            "reply": f"我确认授权执行这一项：{target}",
+            "reply": f"{_CONFIRM_PREFIX}{target}",
         })
     if not options:
         return ""
@@ -696,17 +1349,24 @@ class AgyAcpClient:
         env: dict[str, str] | None = None,
         extra_args: Sequence[str] = (),
         cmd_override: Sequence[str] | None = None,
+        cli_dir_name: str | None = DEFAULT_AGY_CLI_DIR_NAME,
+        add_dirs: Sequence[Path] = (),
+        on_stderr_line: Callable[[str], None] | None = None,
     ) -> None:
         self._binary = binary
         self._cwd = Path(cwd) if cwd is not None else Path.cwd()
         self._env = dict(env) if env is not None else None
         self._extra_args = tuple(extra_args)
         self._cmd_override = tuple(cmd_override) if cmd_override is not None else None
+        self._cli_dir_name = cli_dir_name
+        self._add_dirs = tuple(Path(d) for d in add_dirs)
+        self._on_stderr_line = on_stderr_line
         self._proc: subprocess.Popen[str] | None = None
         self._req_counter = itertools.count(1)
+        self._lifecycle_lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._pending: dict[Any, tuple[threading.Event, dict[str, Any]]] = {}
+        self._pending: dict[Any, tuple[threading.Event, dict[str, Any], subprocess.Popen[str] | None]] = {}
         self._session_policies: dict[str, PermissionPolicy] = {}
         self._session_escalations: dict[str, list[EscalationRecord]] = {}
         self._session_update_hooks: dict[str, Callable[[dict[str, Any]], None]] = {}
@@ -714,6 +1374,7 @@ class AgyAcpClient:
         self._initialized = False
         self._agent_info: dict[str, Any] = {}
         self._agent_capabilities: dict[str, Any] = {}
+        self._auth_methods: list[dict[str, Any]] = []
         self._closed = False
 
     @property
@@ -730,6 +1391,10 @@ class AgyAcpClient:
         return dict(self._agent_capabilities)
 
     @property
+    def auth_methods(self) -> list[dict[str, Any]]:
+        return list(self._auth_methods)
+
+    @property
     def stderr_tail(self) -> list[str]:
         return list(self._stderr_tail)
 
@@ -741,69 +1406,100 @@ class AgyAcpClient:
         cli = self._binary or find_agy_binary()
         if not cli:
             raise AcpError("Antigravity CLI (agy) binary not found")
-        # Always enforce --sandbox and --disable-telemetry on every official ACP launch.
-        return [cli, "acp", "--stdio", "--disable-telemetry", "--sandbox", *self._extra_args]
+        # Always enforce --sandbox, --disable-telemetry, --include-default-customizations=false,
+        # and a MoMo-owned --cli_dir_name locking toolPermission="request-review".
+        cmd = [
+            cli,
+            "acp",
+            "--stdio",
+            "--disable-telemetry",
+            "--sandbox",
+            "--include-default-customizations=false",
+        ]
+        if self._cli_dir_name:
+            ensure_isolated_agy_cli_dir(self._cli_dir_name)
+            cmd.extend(["--cli_dir_name", self._cli_dir_name])
+        for extra_dir in self._add_dirs:
+            resolved = Path(extra_dir).expanduser().resolve()
+            if resolved.exists():
+                cmd.extend(["--add-dir", str(resolved)])
+        cmd.extend(self._extra_args)
+        return cmd
 
     def start(self, *, init_timeout: float = 30.0) -> dict[str, Any]:
         """Spawn the ACP process (if not running) and complete the v1 `initialize` handshake."""
-        if self.alive and self._initialized:
-            return self._agent_capabilities
-        self.close()
-        self._closed = False
-        self._cwd.mkdir(parents=True, exist_ok=True)
-        cmd = self._build_command()
-        self._proc = subprocess.Popen(
-            cmd,
-            cwd=str(self._cwd),
-            env=self._env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
-        threading.Thread(target=self._read_stdout_loop, name="agy-acp-stdout", daemon=True).start()
-        threading.Thread(target=self._read_stderr_loop, name="agy-acp-stderr", daemon=True).start()
-        result = self._rpc(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "MoMoAgent", "version": "1.0.0"},
-            },
-            timeout=init_timeout,
-        )
-        self._agent_info = dict(result.get("agentInfo") or {})
-        self._agent_capabilities = dict(result.get("agentCapabilities") or {})
-        self._initialized = True
-        return result
+        with self._lifecycle_lock:
+            if self.alive and self._initialized:
+                return self._agent_capabilities
+            self.close()
+            self._closed = False
+            self._cwd.mkdir(parents=True, exist_ok=True)
+            cmd = self._build_command()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(self._cwd),
+                env=self._env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            self._proc = proc
+            threading.Thread(target=self._read_stdout_loop, args=(proc,), name="agy-acp-stdout", daemon=True).start()
+            threading.Thread(target=self._read_stderr_loop, args=(proc,), name="agy-acp-stderr", daemon=True).start()
+            try:
+                result = self._rpc(
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "MoMoAgent", "version": "1.0.0"},
+                    },
+                    timeout=init_timeout,
+                    owner_proc=proc,
+                )
+            except Exception:
+                self.close()
+                raise
+            self._agent_info = dict(result.get("agentInfo") or {})
+            self._agent_capabilities = dict(result.get("agentCapabilities") or {})
+            raw_methods = result.get("authMethods")
+            self._auth_methods = list(raw_methods) if isinstance(raw_methods, list) else []
+            self._initialized = True
+            return result
 
-    def _send_frame(self, payload: dict[str, Any]) -> None:
+    def _send_frame(self, payload: dict[str, Any], *, write_timeout: float = 5.0) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             raise AcpProcessExitedError("ACP process is not running")
         encoded = json.dumps(payload, ensure_ascii=False) + "\n"
-        with self._write_lock:
+        if not self._write_lock.acquire(timeout=write_timeout):
+            raise AcpTimeoutError("ACP stdin write lock timed out")
+        try:
             try:
                 proc.stdin.write(encoded)
                 proc.stdin.flush()
             except (BrokenPipeError, OSError) as exc:
                 raise AcpProcessExitedError(f"Failed writing to ACP stdin: {exc}") from exc
+        finally:
+            self._write_lock.release()
 
-    def _read_stderr_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    def _read_stderr_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stderr is None:
             return
         with contextlib.suppress(Exception):
             for line in proc.stderr:
                 text = line.rstrip()
                 if text:
                     self._stderr_tail.append(text[:500])
+                    if self._on_stderr_line is not None:
+                        with contextlib.suppress(Exception):
+                            self._on_stderr_line(text)
 
-    def _read_stdout_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_stdout_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
             return
         try:
             for raw_line in proc.stdout:
@@ -817,19 +1513,27 @@ class AgyAcpClient:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                if self._proc is not proc:
+                    break
                 self._dispatch_incoming(msg)
         finally:
-            self._fail_all_pending(
+            # Scope pending failures strictly to `proc` so an exiting old process never fails a fresh start().
+            self._fail_pending_for_proc(
+                proc,
                 AcpProcessExitedError(
                     f"ACP process exited (code={proc.poll()}): {'; '.join(list(self._stderr_tail)[-3:])}"
-                )
+                ),
             )
 
-    def _fail_all_pending(self, exc: Exception) -> None:
+    def _fail_pending_for_proc(self, proc: subprocess.Popen[str] | None, exc: Exception) -> None:
+        to_fail: list[tuple[threading.Event, dict[str, Any]]] = []
         with self._state_lock:
-            pending = list(self._pending.values())
-            self._pending.clear()
-        for ev, box in pending:
+            for rid in list(self._pending):
+                ev, box, owner = self._pending[rid]
+                if proc is None or owner is proc:
+                    self._pending.pop(rid, None)
+                    to_fail.append((ev, box))
+        for ev, box in to_fail:
             box["exception"] = exc
             ev.set()
 
@@ -848,7 +1552,7 @@ class AgyAcpClient:
             with self._state_lock:
                 entry = self._pending.pop(rid, None)
             if entry is not None:
-                ev, box = entry
+                ev, box, _ = entry
                 box["response"] = msg
                 ev.set()
             return
@@ -906,12 +1610,14 @@ class AgyAcpClient:
         timeout: float = 45.0,
         stop: threading.Event | None = None,
         cancel_session_id: str | None = None,
+        owner_proc: subprocess.Popen[str] | None = None,
     ) -> dict[str, Any]:
+        proc = owner_proc or self._proc
         rid = next(self._req_counter)
         ev = threading.Event()
         box: dict[str, Any] = {}
         with self._state_lock:
-            self._pending[rid] = (ev, box)
+            self._pending[rid] = (ev, box, proc)
         try:
             self._send_frame({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         except Exception:
@@ -958,6 +1664,18 @@ class AgyAcpClient:
         result = resp.get("result")
         return result if isinstance(result, dict) else {"value": result}
 
+    def authenticate(
+        self,
+        method_id: str = "oauth-personal",
+        *,
+        timeout: float = 290.0,
+        stop: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run official ACP JSON-RPC `authenticate` (starts loopback OAuth callback & browser flow)."""
+        if not self.alive or not self._initialized:
+            self.start()
+        return self._rpc("authenticate", {"methodId": method_id}, timeout=timeout, stop=stop)
+
     def new_session(
         self,
         *,
@@ -968,7 +1686,7 @@ class AgyAcpClient:
         mcp_servers: Sequence[dict[str, Any]] = (),
         timeout: float = 30.0,
     ) -> str:
-        """Create a new ACP session with optional `_meta.antigravity.systemPrompt.append` and model."""
+        """Create a new ACP session with optional `_meta.antigravity.systemPrompt.append`, MCP servers, and model."""
         if not self.alive or not self._initialized:
             self.start()
         params: dict[str, Any] = {
@@ -999,12 +1717,17 @@ class AgyAcpClient:
         session_id: str,
         *,
         cwd: Path | None = None,
+        mcp_servers: Sequence[dict[str, Any]] = (),
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         """Resume an existing ACP session, falling back to `session/load` if needed."""
         if not self.alive or not self._initialized:
             self.start()
-        params = {"sessionId": session_id, "cwd": str((cwd or self._cwd).resolve()), "mcpServers": []}
+        params = {
+            "sessionId": session_id,
+            "cwd": str((cwd or self._cwd).resolve()),
+            "mcpServers": list(mcp_servers),
+        }
         try:
             return self._rpc("session/resume", params, timeout=timeout)
         except AcpRpcError as exc:
@@ -1110,10 +1833,11 @@ class AgyAcpClient:
 
     def close(self) -> None:
         """Terminate and reap the ACP subprocess group so zero zombie processes remain."""
-        self._closed = True
-        self._initialized = False
-        proc = self._proc
-        self._proc = None
+        with self._lifecycle_lock:
+            self._closed = True
+            self._initialized = False
+            proc = self._proc
+            self._proc = None
         if proc is None:
             return
         with contextlib.suppress(Exception):
@@ -1133,4 +1857,4 @@ class AgyAcpClient:
             if stream is not None:
                 with contextlib.suppress(Exception):
                     stream.close()
-        self._fail_all_pending(AcpProcessExitedError("ACP client closed"))
+        self._fail_pending_for_proc(proc, AcpProcessExitedError("ACP client closed"))

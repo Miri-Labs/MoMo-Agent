@@ -72,17 +72,17 @@ def _ensure_builtin_backends_loaded() -> None:
     with _LOCK:
         if _DISCOVERED:
             return
-        _DISCOVERED = True
-    for mod_name in _BUILTIN_REQUIRED:
-        importlib.import_module(mod_name)
-    for mod_name in _BUILTIN_OPTIONAL:
-        try:
+        for mod_name in _BUILTIN_REQUIRED:
             importlib.import_module(mod_name)
-        except ModuleNotFoundError as exc:
-            # Deleting an optional backend directory must leave all other backends functional.
-            # Re-raise if an inner dependency import inside an existing backend failed.
-            if exc.name not in {mod_name, mod_name.split(".")[-1]}:
-                raise
+        for mod_name in _BUILTIN_OPTIONAL:
+            try:
+                importlib.import_module(mod_name)
+            except ModuleNotFoundError as exc:
+                # Deleting an optional backend directory must leave all other backends functional.
+                # Re-raise if an inner dependency import inside an existing backend failed.
+                if exc.name not in {mod_name, mod_name.split(".")[-1]}:
+                    raise
+        _DISCOVERED = True
 
 
 def list_backends() -> tuple[str, ...]:

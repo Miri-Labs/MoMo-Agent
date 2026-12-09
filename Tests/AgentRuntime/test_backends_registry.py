@@ -192,6 +192,23 @@ class BackendsRegistryTests(unittest.TestCase):
         self.assertEqual(out, '{"work":[],"life":[]}')
         fake_runner.complete.assert_called_once()
 
+    def test_registry_discovery_flag_remains_false_on_failed_import_and_recovers(self) -> None:
+        from backends import registry as reg
+
+        orig_discovered = reg._DISCOVERED
+        try:
+            reg._DISCOVERED = False
+            with patch.object(reg.importlib, "import_module", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    reg._ensure_builtin_backends_loaded()
+                self.assertFalse(reg._DISCOVERED)
+            reg._ensure_builtin_backends_loaded()
+            self.assertTrue(reg._DISCOVERED)
+            self.assertNotIn("antigravity", reg._ALIAS_TO_BACKEND)
+            self.assertNotIn("google-antigravity", reg._ALIAS_TO_BACKEND)
+        finally:
+            reg._DISCOVERED = orig_discovered
+
 
 if __name__ == "__main__":
     unittest.main()

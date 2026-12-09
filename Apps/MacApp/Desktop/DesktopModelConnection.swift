@@ -28,9 +28,7 @@ private struct ModelAuthorization: Decodable {
         case .claude: return ["claude.ai", "console.anthropic.com", "platform.claude.com"].contains(host)
                 && url.path == "/oauth/authorize"
         case .agy:
-            let trusted = ["accounts.google.com", "oauth2.googleapis.com", "antigravity.google", "cli.antigravity.google", "antigravity.google.com"]
-            if trusted.contains(host) { return true }
-            return host.hasSuffix(".google.com") && ["/o/oauth2", "/auth", "/login"].contains(where: { url.path.hasPrefix($0) })
+            return host == "accounts.google.com" && ["/o/oauth2/auth", "/o/oauth2/v2/auth"].contains(url.path)
         case .api: return false
         }
     }

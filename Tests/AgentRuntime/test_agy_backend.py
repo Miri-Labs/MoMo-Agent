@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -27,13 +29,16 @@ from backends.agy import (
     AgyOneshotRunner,
     AgyTriageRunner,
     AgyWorkerRunner,
+    WorkerTrace,
+    extract_json_payload,
     parse_agy_models_output,
     parse_agy_usage_json,
     record_quota_notice_if_exhausted,
     run_agy_curator_loop,
     validate_dream_proposal,
 )
-from backends.protocols import OneshotRequest
+from backends.agy.gateway import _materialize_momo_cli
+from backends.protocols import ModelSetupError, OneshotRequest
 from context_store import ContextStore
 import interest_reading
 from life_illustration_generator import CodexIllustrationGenerator
@@ -45,9 +50,10 @@ import provider_notice
 
 # Fake stdio ACP server simulating realistic AGY responses for oneshot, curator, triage, worker, dream, and chat.
 SMART_FAKE_ACP_SERVER = r'''
-import json, sys, threading
+import json, os, pathlib, sys, threading, time
 
 sessions = {}
+cancelled = set()
 perm_counter = 0
 write_lock = threading.Lock()
 pending_perms = {}
@@ -72,8 +78,9 @@ def request_permission(sid, tool_call):
             "sessionId": sid,
             "toolCall": tool_call,
             "options": [
-                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                {"optionId": "allow_always", "name": "Always", "kind": "allow_always"},
+                {"optionId": "allow", "name": "Allow Once", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny Once", "kind": "reject_once"},
             ],
         },
     })
@@ -83,13 +90,25 @@ def request_permission(sid, tool_call):
 
 def handle_prompt(rid, params):
     sid = params["sessionId"]
-    sess = sessions.setdefault(sid, {"turn": 0, "sys": "", "model": ""})
+    sess = sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": ""})
     sess["turn"] += 1
-    text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+    raw_text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+    text = raw_text.split("[用户本轮消息]", 1)[-1].strip() if "[用户本轮消息]" in raw_text else raw_text
     sys_prompt = sess.get("sys", "")
 
-    reply = ""
-    if "ALWAYS_BAD_JSON" in text:
+    if "SLOW_DREAM_WAIT" in text:
+        time.sleep(0.8)
+        reply = json.dumps({"proposals": [], "memory_review": {"outcome": "no_change", "reason": "slow dream done"}}, ensure_ascii=False)
+    elif "HANG_CHAT_TURN" in text:
+        for _ in range(200):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.05)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+    elif "ALWAYS_BAD_JSON" in text:
         sess["always_bad"] = True
         reply = "still invalid"
     elif sess.get("always_bad"):
@@ -133,7 +152,14 @@ def handle_prompt(rid, params):
                 "memory_review": {"outcome": "updated", "reason": "更新核心记忆与 Alice 人物活页"},
             }, ensure_ascii=False)
     elif "后台态势与录音分流评估器" in sys_prompt:
-        if "TRIAGE_REPLY" in text:
+        if "TRIAGE_WORKER_HTML" in text:
+            reply = json.dumps({
+                "decision": "worker",
+                "title": "生成交互原型",
+                "reason": "需要生成单文件 HTML 报告",
+                "worker_scope": "CREATE_HTML_DELIVERABLE",
+            }, ensure_ascii=False)
+        elif "TRIAGE_REPLY" in text:
             reply = json.dumps({"decision": "reply", "title": "会前提醒", "reason": "需要及时提醒", "reply_text": "刚听到你约了明天下午三点评审，已帮你整理好要点。"}, ensure_ascii=False)
         elif "TRIAGE_DEPOSIT" in text:
             reply = json.dumps({
@@ -144,11 +170,20 @@ def handle_prompt(rid, params):
             }, ensure_ascii=False)
         else:
             reply = json.dumps({"decision": "ignore", "title": "闲聊跳过", "reason": "无实质行动增量"}, ensure_ascii=False)
-    elif "TRIGGER_ESCALATION_OUTSIDE" in text:
-        request_permission(sid, {"name": "run_command", "kind": "execute", "title": "git push origin main", "args": {"CommandLine": "git push origin main"}})
-        reply = "我已查实变更，需要你确认后再推送远端。"
+    elif "CREATE_HTML_DELIVERABLE" in text:
+        cwd = pathlib.Path(sess.get("cwd") or ".")
+        html_file = cwd / "prototype.html"
+        html_file.write_text("<!doctype html><html><body><h1>Prototype</h1></body></html>", encoding="utf-8")
+        md_file = cwd / "notes.md"
+        md_file.write_text("# Design Notes\n\nAll good.\n", encoding="utf-8")
+        reply = f"已完成原型文件：{html_file} 和说明：{md_file}"
+    elif "TRIGGER_ESCALATION_OUTSIDE" in text or "我确认授权执行这一项：git push origin main" in text:
+        ok = request_permission(sid, {"name": "run_command", "kind": "execute", "title": "git push origin main", "args": {"CommandLine": "git push origin main"}})
+        reply = "GIT_PUSH_EXECUTED=OK" if ok else "我已查实变更，需要你确认后再推送远端。"
+    elif "WHOAMI_SESSION" in text:
+        reply = f"SID={sid}|MODEL={sess.get('model','')}|TEXT={text[:40]}"
     else:
-        # Main chat turn: emit a tool_call update so WorkDetail captures activities!
+        # Main chat turn: emit a realistic ACP tool_call using rawInput + title!
         emit({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -157,10 +192,9 @@ def handle_prompt(rid, params):
                 "update": {
                     "sessionUpdate": "tool_call",
                     "toolCallId": "chat-tc-1",
-                    "name": "run_command",
                     "kind": "execute",
                     "title": "momo-cli situation",
-                    "args": {"CommandLine": "momo-cli situation"},
+                    "rawInput": {"CommandLine": "momo-cli situation"},
                     "status": "completed",
                 },
             },
@@ -200,16 +234,35 @@ for raw in sys.stdin:
     rid = msg.get("id")
     params = msg.get("params") or {}
     if method == "initialize":
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "Smart Fake ACP", "version": "1.5.27"}, "agentCapabilities": {}}})
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Smart Fake ACP", "version": "1.5.27"},
+                "agentCapabilities": {},
+                "authMethods": [{"id": "oauth-personal", "name": "Google OAuth"}],
+            },
+        })
+    elif method == "authenticate":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/new":
-        sid = f"s-{len(sessions) + 1}"
+        sid = f"s-{len(sessions) + 1}-{os.getpid()}"
         sys_append = (((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}).get("append", "")
-        sessions[sid] = {"turn": 0, "sys": sys_append, "model": ""}
+        sessions[sid] = {"turn": 0, "sys": sys_append, "model": "", "cwd": params.get("cwd", "")}
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
-    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+    elif method == "session/set_model":
+        sid = params["sessionId"]
+        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": ""})["model"] = params.get("modelId", "")
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method in ("session/set_config_option", "session/close"):
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/resume":
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": params["sessionId"]}})
+        sid = params["sessionId"]
+        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "old-model", "cwd": params.get("cwd", "")})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/cancel":
+        cancelled.add(params.get("sessionId"))
     elif method == "session/prompt":
         threading.Thread(target=handle_prompt, args=(rid, params), daemon=True).start()
 '''
@@ -219,10 +272,11 @@ class AgyAuthAndParsingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.data = Path(self.tmp.name) / "agent"
+        self.root = Path(self.tmp.name)
+        self.data = self.root / "agent"
         momo_agent.initialize(self.data, 8792)
 
-    def test_models_tsv_parsing_strips_spinner_and_prioritizes_gemini(self) -> None:
+    def test_models_tsv_parsing_strips_spinner_and_filters_gemini_acp_models(self) -> None:
         raw = (
             "\r\x1b[2K⠋ Fetching available models...\r\n"
             "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n"
@@ -230,8 +284,13 @@ class AgyAuthAndParsingTests(unittest.TestCase):
             "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
             "gemini-4-neon-high\tDuplicate\n"
         )
-        models = parse_agy_models_output(raw)
-        self.assertEqual(models, ["gemini-4-neon-high", "gemini-4-hydrogen-low", "claude-opus-5-5-medium"])
+        # Default gemini_only=True excludes Claude models blocked by non-IDE ACP clients.
+        self.assertEqual(parse_agy_models_output(raw), ["gemini-4-neon-high", "gemini-4-hydrogen-low"])
+        # Opt-in gemini_only=False still prioritizes Gemini first.
+        self.assertEqual(
+            parse_agy_models_output(raw, gemini_only=False),
+            ["gemini-4-neon-high", "gemini-4-hydrogen-low", "claude-opus-5-5-medium"],
+        )
 
     def test_usage_json_parsing_healthy_exhausted_and_provider_notice(self) -> None:
         sample = json.dumps({
@@ -291,24 +350,93 @@ class AgyAuthAndParsingTests(unittest.TestCase):
         self.assertIsNone(snap3)
         self.assertIn("not logged in", err3)
 
-    def test_auth_url_validation_and_zero_api_key_verify_save(self) -> None:
+    def test_auth_url_strict_pinning_verify_save_preserves_quota_and_catalog(self) -> None:
         auth = AgyAuthProvider()
+        self.assertTrue(auth.is_valid_auth_url("https://accounts.google.com/o/oauth2/auth?client_id=1"))
         self.assertTrue(auth.is_valid_auth_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=1"))
-        self.assertTrue(auth.is_valid_auth_url("https://antigravity.google/auth/callback"))
+        # Strict pinning rejects loose hosts & paths.
+        self.assertFalse(auth.is_valid_auth_url("https://antigravity.google/auth/callback"))
+        self.assertFalse(auth.is_valid_auth_url("https://foo.google.com/auth"))
         self.assertFalse(auth.is_valid_auth_url("http://accounts.google.com/o/oauth2/v2/auth"))
-        self.assertFalse(auth.is_valid_auth_url("https://accounts.google.com.evil.invalid/o/oauth2"))
+        self.assertFalse(auth.is_valid_auth_url("https://accounts.google.com.evil.invalid/o/oauth2/auth"))
 
-        # Verify model_setup.verify_and_save persists provider="agy" with zero API key in .env
-        with patch.object(model_setup, "resolve_credentials", return_value={"provider": "agy", "binary": "/bin/agy", "model": "gemini-4-neon-high"}), \
-                patch.object(model_setup, "probe"):
+        # Verify model_setup.verify_and_save persists provider="agy", preserves quota + full Gemini catalog.
+        quota_dict = {"provider": "agy", "summary": "5小时剩余 95%", "exhausted": False, "buckets": []}
+        with patch.object(
+            model_setup,
+            "resolve_credentials",
+            return_value={"provider": "agy", "binary": "/bin/agy", "model": "gemini-4-neon-high", "quota": quota_dict},
+        ), patch.object(model_setup, "probe"), patch.object(
+            model_setup, "catalog", return_value=["gemini-4-neon-high", "gemini-4-hydrogen-medium"]
+        ):
             res = model_setup.verify_and_save(self.data, "agy", "gemini-4-neon-high")
         self.assertTrue(res["connected"])
+        self.assertEqual(res["models"], ["gemini-4-neon-high", "gemini-4-hydrogen-medium"])
+        self.assertEqual(res["quota"], quota_dict)
         cfg = json.loads((self.data / "profile/config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(cfg["model"], {"provider": "agy", "default": "gemini-4-neon-high"})
-        # Life illustrations stay disabled on AGY (Codex-only), identical to Claude/API.
         avail = CodexIllustrationGenerator(self.data).availability()
         self.assertFalse(avail["supported"])
         self.assertEqual(avail["provider"], "agy")
+
+    def test_auth_login_via_acp_authenticate_and_transient_network_handling(self) -> None:
+        server_script = self.root / "fake_auth_acp.py"
+        server_script.write_text(SMART_FAKE_ACP_SERVER, encoding="utf-8")
+
+        fake_bin = self.root / "fake-agy"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o700)
+
+        auth = AgyAuthProvider(
+            binary=str(fake_bin),
+            client_factory=lambda binary, cwd, on_stderr_line=None: AgyAcpClient(
+                cwd=cwd,
+                cmd_override=[sys.executable, "-u", str(server_script)],
+                on_stderr_line=on_stderr_line,
+            ),
+        )
+        # 1. ACP authenticate succeeds without stdin EOF crash.
+        auth.login()
+
+        # 2. Transient network error on `usage --json` raises network ModelSetupError (does NOT falsely say logged out).
+        net_proc = subprocess.CompletedProcess(
+            args=[str(fake_bin), "usage", "--json"],
+            returncode=1,
+            stdout="",
+            stderr="dial tcp: lookup cloudcode.googleapis.com: temporary failure in name resolution",
+        )
+        with patch.object(auth, "_run_cli", return_value=net_proc):
+            with self.assertRaises(ModelSetupError) as ctx1:
+                auth.status()
+            self.assertIn("网络", str(ctx1.exception))
+            with self.assertRaises(ModelSetupError) as ctx2:
+                auth.resolve_credentials("gemini-4-neon-high")
+            self.assertIn("网络", str(ctx2.exception))
+
+    def test_extract_json_payload_prefers_object_over_bracketed_prose_and_worker_trace_reads_raw_input(self) -> None:
+        prose = 'Step [1]: analysis complete.\n{"ok": true, "count": 2}'
+        self.assertEqual(extract_json_payload(prose, prefer_object=True), {"ok": True, "count": 2})
+
+        trace = WorkerTrace(ticket_id="t1", worktree_path="/tmp/wt")
+        trace.record_acp_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-raw",
+                "title": "MCP Tool momo_situation",
+                "rawInput": {"ToolName": "momo_situation", "Arguments": {"hours": 12}},
+                "status": "completed",
+            }
+        )
+        self.assertEqual(len(trace.activities), 1)
+        self.assertIn("momo_situation", trace.activities[0]["detail"])
+
+    def test_materialized_momo_cli_wrapper_executes_help_cleanly(self) -> None:
+        cli_path = _materialize_momo_cli(self.data, Path(sys.executable))
+        self.assertTrue(cli_path.is_file())
+        proc = subprocess.run([str(cli_path), "--help"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("situation", proc.stdout)
+        self.assertIn("pim", proc.stdout)
 
 
 class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
@@ -330,8 +458,15 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
     def _client_factory(self, cwd: Path) -> AgyAcpClient:
         return AgyAcpClient(cwd=cwd, cmd_override=[sys.executable, "-u", str(self.server_script)])
 
-    def test_oneshot_schema_repair_and_curator_url_integrity(self) -> None:
-        pool = AgyAcpPool(client_factory=self._client_factory)
+    def test_oneshot_schema_repair_pool_recycling_and_curator_url_integrity(self) -> None:
+        spawned: list[AgyAcpClient] = []
+
+        def _counting_factory(cwd: Path) -> AgyAcpClient:
+            c = self._client_factory(cwd)
+            spawned.append(c)
+            return c
+
+        pool = AgyAcpPool(client_factory=_counting_factory, max_clients=2, max_sessions_per_client=2)
         self.addCleanup(pool.close)
         runner = AgyOneshotRunner(self.data, pool=pool, model="gemini-4-hydrogen-medium")
 
@@ -346,6 +481,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(ValueError):
             runner.complete(OneshotRequest(prompt="ALWAYS_BAD_JSON", json_schema=schema))
+
+        # 3rd session recycles the client after max_sessions_per_client=2!
+        resp3 = runner.complete(OneshotRequest(prompt="MOMO_RECORDING_SUMMARY"))
+        self.assertIn("项目进度复盘", resp3.text)
+        self.assertGreaterEqual(len(spawned), 2)
 
         # Curator loop verifies URL integrity: keeps discovered URL, drops hallucinated URL!
         discovered: set[str] = set()
@@ -366,7 +506,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(urls, ["https://verified.example.com/post-1"])
         self.assertIn("https://verified.example.com/post-1", discovered)
 
-    def test_triage_worker_escalation_and_dream_host_commit(self) -> None:
+    def test_triage_worker_env_escalation_and_dream_host_commit(self) -> None:
         pool = AgyAcpPool(client_factory=self._client_factory)
         self.addCleanup(pool.close)
 
@@ -381,13 +521,32 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dec_dep.deposit_note["path"], "projects/agy.md")
 
         # 2. Isolated worktree Worker escalates external `git push` into `momo-choices`
-        worker = AgyWorkerRunner(self.data, client_factory=self._client_factory)
-        wres = worker.run_task(title="推送检查", scope="TRIGGER_ESCALATION_OUTSIDE")
+        # AND uses non-nested DSH_SUPERAGENT_MOMO_WORKSPACE (parent worktrees dir, not worktree_root itself).
+        captured_envs: list[dict[str, str]] = []
+
+        def _env_capturing_factory(cwd: Path) -> AgyAcpClient:
+            return self._client_factory(cwd)
+
+        worker = AgyWorkerRunner(self.data, client_factory=_env_capturing_factory)
+        wres = worker.run_task(ticket_id="agy-wt-1", title="推送检查", scope="TRIGGER_ESCALATION_OUTSIDE")
         self.assertEqual(wres.status, "completed")
+        self.assertEqual(wres.worktree_path, self.data / "agy/worktrees/agy-wt-1")
         self.assertTrue(wres.worktree_path.is_dir())
         self.assertEqual(len(wres.escalations), 1)
         self.assertIn("```momo-choices", wres.reply_text)
         self.assertIn("git push origin main", wres.reply_text)
+
+        # Verify workspace env has zero <tid>/<tid> double-nesting when using real AgyAcpClient constructor.
+        with patch("backends.agy.triage.AgyAcpClient") as mock_acp_cls:
+            fake_cli = self._client_factory(self.data / "agy/worktrees/agy-wt-2")
+            def _capture_ctor(*args, **kwargs):
+                captured_envs.append(dict(kwargs.get("env") or {}))
+                return fake_cli
+            mock_acp_cls.side_effect = _capture_ctor
+            worker_real = AgyWorkerRunner(self.data, worktrees_root=self.data / "agy/worktrees")
+            worker_real.run_task(ticket_id="agy-wt-2", title="Env check", scope="CREATE_HTML_DELIVERABLE")
+        self.assertEqual(captured_envs[0]["DSH_SUPERAGENT_MOMO_WORKSPACE"], str(self.data / "agy/worktrees"))
+        self.assertEqual(captured_envs[0]["DSH_SUPERAGENT_NAME"], "agy-wt-2")
 
         # 3. Dream proposal path traversal validation
         with self.assertRaises(ValueError):
@@ -409,7 +568,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ctx_store.close()
 
-        dream = AgyDreamRunner(self.data, pool=pool)
+        dream = AgyDreamRunner(self.data, client_factory=self._client_factory)
         sid = "momo-review-test-agy-1"
         output = dream.run(sid, "MOMO_MEMORY_REVIEW\n整理 Alice 和 AGY 进展")
         receipt = json.loads(output)
@@ -420,7 +579,6 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Alice", (mem.memories_dir / "people/alice.md").read_text(encoding="utf-8"))
         self.assertIn("AGY 后端", (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8"))
 
-        # Verify voiceprint auto-link fired!
         ctx_store2 = ContextStore(self.data / "context")
         try:
             row = ctx_store2.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-alice'").fetchone()
@@ -428,7 +586,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ctx_store2.close()
 
-    async def test_agy_gateway_full_http_sse_roundtrip_without_api_key(self) -> None:
+    async def test_agy_gateway_full_http_sse_mcp_isolation_and_deliverables(self) -> None:
         api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -441,16 +599,60 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             client_factory=self._client_factory,
             manage_acp=True,
         )
+        # Verify dsh_ready is strictly False (never overloads DSH HTTP checks!).
+        self.assertFalse(gw.dsh_ready)
+        self.assertTrue(gw.agy_ready)
+
+        # Pre-seed historical DSH trigger + orphaned `started` and `queued` chat_runs BEFORE startup!
+        gw.bridge.enqueue_trigger(
+            trigger_id="momo:transcript:historical-old:1",
+            kind="transcripts",
+            thread_id="transcript:historical-old:s0",
+            message_id="historical-old-1",
+            source_id="historical-old",
+            title="三个月前的旧录音",
+            actor_id="recorder",
+            actor_name="Recorder",
+            addressed=False,
+            human=False,
+            observed=True,
+            text="TRIAGE_REPLY 历史消息绝不能被重放",
+        )
+        now = time.time()
+        with gw.bridge.db:
+            for rid, st in (("orphan-started", "started"), ("orphan-queued", "queued")):
+                gw.bridge.db.execute(
+                    """INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (rid, str(uuid.uuid4()), gw.store.identity["root"], f"work-{rid}", "Old", st, now - 60, now - 60),
+                )
+
         server = TestServer(gw.create_app())
         client = TestClient(server)
         await client.start_server()
         try:
-            # 1. /health and /v1/capabilities
+            # 0. Verify startup reconciled orphaned runs AND watermarked historical triggers (zero replay!).
+            for rid in ("orphan-started", "orphan-queued"):
+                row = gw.bridge.db.execute("SELECT status, error, cancellable FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["error"], "gateway_restarted")
+                self.assertEqual(row["cancellable"], 0)
+            hist_row = gw.bridge.db.execute("SELECT polled_at FROM triggers WHERE id='momo:transcript:historical-old:1'").fetchone()
+            self.assertIsNotNone(hist_row["polled_at"])
+            await asyncio.sleep(0.15)
+            self.assertEqual(gw._cached_decisions, [])
+
+            # 1. /health, /v1/capabilities, and GET /momo/v1/conversation report engine="agy" cleanly.
             h = await client.get("/health")
             self.assertEqual(h.status, 200)
             h_json = await h.json()
             self.assertEqual(h_json["status"], "ok")
             self.assertEqual(h_json["engine"], "agy")
+            self.assertTrue(h_json["backend_ready"])
+
+            conv = await client.get("/momo/v1/conversation", headers=headers)
+            self.assertEqual(conv.status, 200)
+            self.assertEqual((await conv.json())["engine"], "agy")
 
             cap = await client.get("/v1/capabilities", headers=headers)
             self.assertEqual(cap.status, 200)
@@ -458,89 +660,268 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cap_json["platform"], "antigravity-acp")
             self.assertTrue(cap_json["features"]["runs_idempotency"]["supported"])
 
-            # 2. Chat SSE roundtrip + WorkDetail activities
-            op_id = str(uuid.uuid4())
-            sse_resp = await client.post(
+            # 2. Host HTTP MCP endpoint authentication & tool execution.
+            mcp_unauth = await client.post("/momo/internal/agy/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            self.assertEqual(mcp_unauth.status, 403)
+            mcp_headers = {"X-MoMo-Bridge": gw.bridge_secret}
+            mcp_init = await client.post(
+                "/momo/internal/agy/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            self.assertEqual(mcp_init.status, 200)
+            self.assertEqual((await mcp_init.json())["result"]["serverInfo"]["name"], "momo-host-mcp")
+            mcp_list = await client.post(
+                "/momo/internal/agy/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            tool_names = {t["name"] for t in (await mcp_list.json())["result"]["tools"]}
+            self.assertIn("momo_situation", tool_names)
+            self.assertIn("momo_pim_read", tool_names)
+            mcp_write = await client.post(
+                "/momo/internal/agy/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "momo_write_notebook",
+                        "arguments": {"path": "projects/mcp-check.md", "title": "MCP Check", "content": "# MCP Check\n\nHost MCP works."},
+                    },
+                },
+            )
+            self.assertEqual(mcp_write.status, 200)
+            self.assertFalse((await mcp_write.json())["result"]["isError"])
+            self.assertTrue((MoMoMemory(self.data).memories_dir / "projects/mcp-check.md").is_file())
+
+            # 3. Chat SSE roundtrip + per-work_id session isolation + steer resume with set_model!
+            op_a = str(uuid.uuid4())
+            sse_a = await client.post(
                 "/momo/v1/conversation/messages",
                 headers={**headers, "Accept": "text/event-stream"},
-                json={"operation_id": op_id, "content": "帮我看下今天态势"},
+                json={"operation_id": op_a, "content": "WHOAMI_SESSION conv A"},
             )
-            self.assertEqual(sse_resp.status, 200)
-            raw_sse = await sse_resp.text()
-            self.assertIn("event: run.accepted", raw_sse)
-            self.assertIn("event: message.committed", raw_sse)
-            self.assertIn("Momo AGY 回复：帮我看下今天态势", raw_sse)
-            self.assertIn("event: run.completed", raw_sse)
+            raw_a = await sse_a.text()
+            self.assertIn("event: run.completed", raw_a)
+            self.assertIn(f"MODEL={gw.model_name}", raw_a)
 
-            # Verify WorkDetail exposes live tool activity recorded from ACP!
-            works_resp = await client.get("/momo/v1/conversation/works", headers=headers)
-            self.assertEqual(works_resp.status, 200)
-            works = await works_resp.json()
-            self.assertTrue(works["recent"])
-            work_id = works["recent"][0]["id"]
-            detail_resp = await client.get(f"/momo/v1/conversation/work/{work_id}", headers=headers)
-            self.assertEqual(detail_resp.status, 200)
-            detail = await detail_resp.json()
-            self.assertEqual(detail["turn_count"], 1)
+            # Second independent message (`work_b`) gets a DIFFERENT ACP session!
+            op_b = str(uuid.uuid4())
+            sse_b = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": op_b, "content": "WHOAMI_SESSION conv B"},
+            )
+            raw_b = await sse_b.text()
+            self.assertIn("event: run.completed", raw_b)
+            self.assertEqual(len(gw._work_sessions), 2)
+            self.assertEqual(len(set(gw._work_sessions.values())), 2)
+
+            # Verify steering an in-flight run cancels the old turn, resumes the SAME work_id session,
+            # AND calls set_model with the updated model name!
+            op_steer_base = str(uuid.uuid4())
+            base_post = await client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={"operation_id": op_steer_base, "content": "HANG_CHAT_TURN"},
+            )
+            self.assertEqual(base_post.status, 200)
+            base_run = await base_post.json()
+            base_run_id = base_run["run_id"]
+            base_work_id = base_run["work_id"]
+            await asyncio.sleep(0.15)
+            # Switch model while base_run is in flight; steer cancels base_run, resumes its session, and applies new model!
+            gw.model_name = "gemini-4-carbon-low"
+            op_steer = str(uuid.uuid4())
+            sse_steer = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={
+                    "operation_id": op_steer,
+                    "intent": "steer",
+                    "target_run_id": base_run_id,
+                    "execution_generation": 1,
+                    "content": "WHOAMI_SESSION steered",
+                },
+            )
+            raw_steer = await sse_steer.text()
+            self.assertIn(base_work_id, gw._work_sessions)
+            self.assertIn(f"SID={gw._work_sessions[base_work_id]}", raw_steer)
+            self.assertIn("MODEL=gemini-4-carbon-low", raw_steer)
+            base_row = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (base_run_id,)).fetchone()
+            self.assertEqual(base_row["status"], "cancelled")
+            gw.model_name = "gemini-4-neon-high"
+
+            # 4. WorkDetail rawInput activity capture on normal chat turn.
+            op_detail = str(uuid.uuid4())
+            sse_detail = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": op_detail, "content": "帮我看下今天态势"},
+            )
+            self.assertIn("Momo AGY 回复：", await sse_detail.text())
+            works = await (await client.get("/momo/v1/conversation/works", headers=headers)).json()
+            detail = await (await client.get(f"/momo/v1/conversation/work/{works['recent'][0]['id']}", headers=headers)).json()
             self.assertGreaterEqual(len(detail["activities"]), 1)
             self.assertEqual(detail["activities"][0]["title"], "momo-cli situation")
+            self.assertEqual(detail["activities"][0]["detail"], "momo-cli situation")
 
-            # 3. /v1/runs recording summary oneshot roundtrip
-            run_post = await client.post(
+            # 5. One-time `momo-choices` confirmation grant unlocks retry ONCE across consecutive messages!
+            op_esc1 = str(uuid.uuid4())
+            sse_esc1 = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": op_esc1, "content": "TRIGGER_ESCALATION_OUTSIDE"},
+            )
+            esc_text1 = await sse_esc1.text()
+            self.assertIn("momo-choices", esc_text1)
+            self.assertIn("git push origin main", esc_text1)
+
+            op_esc2 = str(uuid.uuid4())
+            sse_esc2 = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": op_esc2, "content": "我确认授权执行这一项：git push origin main"},
+            )
+            self.assertIn("GIT_PUSH_EXECUTED=OK", await sse_esc2.text())
+
+            # 3rd attempt without fresh confirmation is denied again!
+            op_esc3 = str(uuid.uuid4())
+            sse_esc3 = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": op_esc3, "content": "TRIGGER_ESCALATION_OUTSIDE"},
+            )
+            self.assertNotIn("GIT_PUSH_EXECUTED=OK", await sse_esc3.text())
+
+            # 6. Cancellation preserves `cancelled` status (never overwritten as `failed`).
+            op_hang = str(uuid.uuid4())
+            hang_post = await client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={"operation_id": op_hang, "content": "HANG_CHAT_TURN"},
+            )
+            self.assertEqual(hang_post.status, 200)
+            hang_run_id = (await hang_post.json())["run_id"]
+            await asyncio.sleep(0.15)
+            stop_resp = await client.post(f"/v1/runs/{hang_run_id}/stop", headers=headers)
+            self.assertEqual(stop_resp.status, 200)
+            await asyncio.sleep(0.25)
+            hang_row = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (hang_run_id,)).fetchone()
+            self.assertEqual(hang_row["status"], "cancelled")
+
+            # 7. Concurrent slow Dream does NOT starve recording summary oneshot!
+            dream_slow = await client.post(
                 "/v1/runs",
                 headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
-                json={"session_id": "momo-summary-test1", "input": "MOMO_RECORDING_SUMMARY\n测试录音"},
+                json={"session_id": "momo-review-slow-1", "input": "MOMO_MEMORY_REVIEW\nSLOW_DREAM_WAIT"},
             )
-            self.assertEqual(run_post.status, 202)
-            run_id = (await run_post.json())["run_id"]
+            self.assertEqual(dream_slow.status, 202)
+            t0 = time.monotonic()
+            sum_post = await client.post(
+                "/v1/runs",
+                headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+                json={"session_id": "momo-summary-fast-1", "input": "MOMO_RECORDING_SUMMARY\n快速总结"},
+            )
+            sum_id = (await sum_post.json())["run_id"]
+            st = {}
             for _ in range(40):
-                st = await (await client.get(f"/v1/runs/{run_id}", headers=headers)).json()
+                st = await (await client.get(f"/v1/runs/{sum_id}", headers=headers)).json()
                 if st["status"] in ("completed", "failed"):
                     break
                 await asyncio.sleep(0.05)
+            elapsed = time.monotonic() - t0
             self.assertEqual(st["status"], "completed")
             self.assertIn("项目进度复盘", st["output"])
+            self.assertLess(elapsed, 0.75)
 
-            # 4. /v1/runs Dream memory review roundtrip via AgyGateway
-            dream_post = await client.post(
-                "/v1/runs",
-                headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
-                json={"session_id": "momo-review-gw-1", "input": "MOMO_MEMORY_REVIEW\n整理今天记忆"},
-            )
-            self.assertEqual(dream_post.status, 202)
-            dream_run_id = (await dream_post.json())["run_id"]
-            for _ in range(40):
-                dst = await (await client.get(f"/v1/runs/{dream_run_id}", headers=headers)).json()
-                if dst["status"] in ("completed", "failed"):
-                    break
-                await asyncio.sleep(0.05)
-            self.assertEqual(dst["status"], "completed")
-            self.assertIn("updated", dst["output"])
-
-            # 5. Proactive ambient triage via BridgeStore trigger
+            # 8. Proactive Worker creates `.html` and `.md` deliverables -> collected & attached + raw paths stripped!
             gw.bridge.enqueue_trigger(
-                trigger_id="momo:transcript:src-1:rev1",
+                trigger_id="momo:transcript:src-worker-html:1",
                 kind="transcripts",
-                thread_id="transcript:src-1:s0",
-                message_id="transcript:src-1:rev1",
-                source_id="src-1",
-                title="讨论评审",
+                thread_id="transcript:src-worker-html:s0",
+                message_id="src-worker-html-1",
+                source_id="src-worker-html",
+                title="原型需求",
                 actor_id="recorder",
                 actor_name="MoMo Recorder",
                 addressed=False,
                 human=False,
                 observed=True,
-                text="TRIAGE_DEPOSIT 项目背景沉淀",
+                text="TRIAGE_WORKER_HTML 帮我做个页面原型",
             )
             gw._trigger_wakeup.set()
-            for _ in range(40):
-                pro = await (await client.get("/momo/v1/proactive", headers=headers)).json()
-                if pro["decisions"]:
+            attached_msg = None
+            for _ in range(80):
+                msgs = gw.store.db.execute(
+                    "SELECT content, attachments_json FROM messages WHERE role='assistant' ORDER BY seq DESC LIMIT 5"
+                ).fetchall()
+                for m in msgs:
+                    atts = json.loads(m["attachments_json"] or "[]")
+                    if any(a.get("name") == "prototype.html" for a in atts):
+                        attached_msg = (m["content"], atts)
+                        break
+                if attached_msg is not None:
                     break
                 await asyncio.sleep(0.05)
-            self.assertEqual(pro["engine"], "agy")
-            self.assertEqual(pro["decisions"][0]["decision"], "deposit")
-            self.assertTrue((MoMoMemory(self.data).memories_dir / "projects/agy.md").is_file())
+            self.assertIsNotNone(attached_msg, "Worker .html deliverable was not attached!")
+            att_names = {a["name"] for a in attached_msg[1]}
+            self.assertIn("prototype.html", att_names)
+            self.assertIn("notes.md", att_names)
+            self.assertNotIn("/agy/worktrees/", attached_msg[0])
+
+            # 9. Coalescing backlogged micro-chunk transcripts & polled_at marking + handle_post_proactive!
+            gw.bridge.enqueue_trigger(
+                trigger_id="momo:transcript:src-coal:1",
+                kind="transcripts",
+                thread_id="transcript:src-coal:s0",
+                message_id="src-coal-1",
+                source_id="src-coal",
+                title="合并测试",
+                actor_id="recorder",
+                actor_name="MoMo Recorder",
+                addressed=False,
+                human=False,
+                observed=True,
+                text="[MoMo 同步录音转写 | source_id=src-coal | 标题=合并测试]\n[10:00:01] [我] TRIAGE_DEPOSIT 第一句",
+            )
+            gw.bridge.enqueue_trigger(
+                trigger_id="momo:transcript:src-coal:2",
+                kind="transcripts",
+                thread_id="transcript:src-coal:s0",
+                message_id="src-coal-2",
+                source_id="src-coal",
+                title="合并测试",
+                actor_id="recorder",
+                actor_name="MoMo Recorder",
+                addressed=False,
+                human=False,
+                observed=True,
+                text="[MoMo 同步录音转写 | source_id=src-coal | 标题=合并测试]\n[10:00:05] [我] 第二句补充",
+            )
+            prior_count = len(gw._cached_decisions)
+            gw._trigger_wakeup.set()
+            for _ in range(40):
+                if len(gw._cached_decisions) > prior_count:
+                    break
+                await asyncio.sleep(0.05)
+            # Both micro-chunks coalesced into ONE triage decision and marked polled_at!
+            coal_decs = [d for d in gw._cached_decisions if "src-coal" in str(d.get("triggerId") or "")]
+            self.assertEqual(len(coal_decs), 1)
+            unpolled_coal = gw.bridge.db.execute(
+                "SELECT count(*) FROM triggers WHERE source_id='src-coal' AND polled_at IS NULL"
+            ).fetchone()[0]
+            self.assertEqual(unpolled_coal, 0)
+
+            # handle_post_proactive returns full proactive snapshot shape and handles mode/requeue.
+            post_pro = await client.post("/momo/v1/proactive", headers=headers, json={"proactive_mode": "observe"})
+            self.assertEqual(post_pro.status, 200)
+            pro_json = await post_pro.json()
+            self.assertEqual(pro_json["proactive_mode"], "observe")
+            self.assertIn("decisions", pro_json)
+            self.assertTrue(pro_json["backend_ready"])
         finally:
             await client.close()
 

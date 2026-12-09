@@ -16,7 +16,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from backends.protocols import AuthStatus, QuotaBucket, QuotaSnapshot
+from backends.protocols import AuthStatus, ModelSetupError, QuotaBucket, QuotaSnapshot
 from provider_notice import classify_provider_issue, record_provider_issue
 
 DEFAULT_AGY_MODELS: tuple[str, ...] = (
@@ -29,13 +29,44 @@ DEFAULT_AGY_MODELS: tuple[str, ...] = (
 )
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
-_TRUSTED_AUTH_HOSTS = frozenset({
-    "accounts.google.com",
-    "oauth2.googleapis.com",
-    "antigravity.google",
-    "cli.antigravity.google",
-    "antigravity.google.com",
-})
+_TRUSTED_AUTH_HOST = "accounts.google.com"
+_TRUSTED_AUTH_PATHS = frozenset({"/o/oauth2/auth", "/o/oauth2/v2/auth"})
+
+_TRANSIENT_NETWORK_HINTS = (
+    "timed out",
+    "timeout",
+    "connection refused",
+    "connection reset",
+    "econnreset",
+    "enotfound",
+    "eai_again",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "could not resolve host",
+    "tls handshake",
+    "eof",
+    "proxy",
+    "socket hang up",
+)
+
+_UNAUTH_HINTS = (
+    "not logged in",
+    "login required",
+    "unauthenticated",
+    "no credentials",
+    "invalid_grant",
+    "please run",
+    "sign in",
+    "unauthorized",
+    "401",
+)
+
+
+def _is_transient_network_error(text: str) -> bool:
+    low = (text or "").lower()
+    if any(h in low for h in _UNAUTH_HINTS):
+        return False
+    return any(h in low for h in _TRANSIENT_NETWORK_HINTS)
 
 
 def find_agy_binary(explicit: str | None = None) -> str | None:
@@ -60,13 +91,16 @@ def find_agy_binary(explicit: str | None = None) -> str | None:
     return None
 
 
-def parse_agy_models_output(raw_stdout: str) -> list[str]:
-    """Parse `agy models` stdout (`<model_id>\\t<Display Name>` or whitespace-aligned columns)."""
+def parse_agy_models_output(raw_stdout: str, *, gemini_only: bool = True) -> list[str]:
+    """Parse `agy models` stdout (`<model_id>\\t<Display Name>` or whitespace-aligned columns).
+
+    Defaults to `gemini_only=True` because official `agy acp` restricts non-IDE ACP clients to
+    Gemini models (filtering out Claude/third-party entries that would fail at `verify` time).
+    """
     cleaned = _ANSI_ESCAPE_RE.sub("", raw_stdout or "")
     models: list[str] = []
     seen: set[str] = set()
     for raw_line in cleaned.splitlines():
-        # Handle carriage-return spinner fragments if captured in a PTY.
         line = raw_line.split("\r")[-1].strip()
         if not line or line.lower().startswith(("fetching ", "available models", "error:")):
             continue
@@ -82,8 +116,9 @@ def parse_agy_models_output(raw_stdout: str) -> list[str]:
         if model_id not in seen:
             seen.add(model_id)
             models.append(model_id)
-    # Keep Gemini models prioritized first while preserving relative order.
     gemini = [m for m in models if m.lower().startswith("gemini")]
+    if gemini_only:
+        return gemini
     others = [m for m in models if not m.lower().startswith("gemini")]
     return gemini + others
 
@@ -99,7 +134,6 @@ def parse_agy_usage_json(raw_stdout: str, *, fetched_at: float | None = None) ->
     try:
         payload = json.loads(text)
     except json.JSONDecodeError:
-        # Tolerate leading/trailing non-JSON lines by locating the outer JSON object.
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end <= start:
@@ -181,36 +215,27 @@ def record_quota_notice_if_exhausted(data_dir: Path, quota: QuotaSnapshot | None
     )
 
 
-def _stop_login_child(child: subprocess.Popen[Any]) -> None:
-    if child.poll() is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(child.pid, signal.SIGTERM)
-    try:
-        child.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        child.wait()
-
-
 class AgyAuthProvider:
     """Official `agy` CLI / Google subscription AuthProvider (zero Gemini API Key)."""
 
     provider_id = "agy"
     config_provider = "agy"
 
-    def __init__(self, *, binary: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        binary: str | None = None,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> None:
         self._explicit_binary = binary
+        self._client_factory = client_factory
 
     def binary(self) -> str | None:
         return find_agy_binary(self._explicit_binary)
 
-    def _run_cli(self, args: list[str], *, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, args: list[str], *, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
         cli = self.binary()
         if not cli:
-            from model_setup import ModelSetupError
-
             raise ModelSetupError("未检测到 Antigravity CLI (agy)，请先安装后再使用。")
         with tempfile.TemporaryDirectory(prefix="momo-agy-cli-") as tmp:
             return subprocess.run(
@@ -228,10 +253,10 @@ class AgyAuthProvider:
         if not cli:
             return list(DEFAULT_AGY_MODELS)
         try:
-            proc = self._run_cli(["models"], timeout=20.0)
+            proc = self._run_cli(["models"], timeout=15.0)
         except (OSError, subprocess.SubprocessError):
             return list(DEFAULT_AGY_MODELS)
-        parsed = parse_agy_models_output(proc.stdout)
+        parsed = parse_agy_models_output(proc.stdout, gemini_only=True)
         return parsed if parsed else list(DEFAULT_AGY_MODELS)
 
     def quota(self) -> QuotaSnapshot | None:
@@ -239,7 +264,7 @@ class AgyAuthProvider:
         if not cli:
             return None
         try:
-            proc = self._run_cli(["usage", "--json"], timeout=20.0)
+            proc = self._run_cli(["usage", "--json"], timeout=12.0)
         except (OSError, subprocess.SubprocessError):
             return None
         connected, snapshot, _ = parse_agy_usage_json(proc.stdout)
@@ -258,11 +283,22 @@ class AgyAuthProvider:
         connected = False
         quota_snap: QuotaSnapshot | None = None
         try:
-            proc = self._run_cli(["usage", "--json"], timeout=20.0)
-            connected, quota_snap, _ = parse_agy_usage_json(proc.stdout)
-        except (OSError, subprocess.SubprocessError):
-            connected = False
-            quota_snap = None
+            proc = self._run_cli(["usage", "--json"], timeout=12.0)
+        except subprocess.TimeoutExpired as exc:
+            raise ModelSetupError("检查 Antigravity 登录状态超时，请检查网络或代理后重试。") from exc
+        except OSError:
+            return AuthStatus(
+                provider=self.provider_id,
+                connected=False,
+                models=DEFAULT_AGY_MODELS,
+                login_available=False,
+                quota=None,
+            )
+        connected, quota_snap, err = parse_agy_usage_json(proc.stdout)
+        if not connected:
+            combined_err = f"{err} {proc.stderr or ''}".strip()
+            if _is_transient_network_error(combined_err):
+                raise ModelSetupError("暂时无法连接 Antigravity 服务，请检查网络或代理设置后重试。")
         models = tuple(self.catalog({"binary": cli})) if connected else DEFAULT_AGY_MODELS
         return AuthStatus(
             provider=self.provider_id,
@@ -273,6 +309,7 @@ class AgyAuthProvider:
         )
 
     def is_valid_auth_url(self, value: str) -> bool:
+        """Strictly pin Google OAuth URLs emitted by official `agy` authentication."""
         try:
             url = urlsplit(value)
         except ValueError:
@@ -280,75 +317,87 @@ class AgyAuthProvider:
         if url.scheme != "https" or url.username or url.password or url.port not in {None, 443}:
             return False
         host = (url.hostname or "").lower()
-        if host in _TRUSTED_AUTH_HOSTS:
-            return True
-        if host.endswith(".google.com") and url.path.startswith(("/o/oauth2", "/auth", "/login")):
-            return True
-        return False
+        return host == _TRUSTED_AUTH_HOST and url.path in _TRUSTED_AUTH_PATHS
 
     def login(
         self,
         authorize: Callable[..., None] = lambda **fields: None,
         flow: str = "device",
     ) -> None:
-        from model_setup import ModelSetupError
+        """Authenticate via official ACP `initialize` -> `authenticate(methodId='oauth-personal')`.
+
+        Empirically verified against `agy 1.5.27`: unlike `agy acp --login` (which blocks on stdin
+        paste and fails immediately on `stdin=DEVNULL`), ACP `authenticate(methodId='oauth-personal')`
+        starts a real loopback OAuth callback server and launches browser sign-in automatically.
+        """
+        from .acp_client import AcpError, AcpTimeoutError, AgyAcpClient
 
         cli = self.binary()
         if not cli:
             raise ModelSetupError("请先安装 Antigravity CLI (agy)，再使用 Antigravity 订阅登录。")
+
+        stop_ev = threading.Event()
+        seen_urls: set[str] = set()
+
+        def _on_stderr(line: str) -> None:
+            for url in re.findall(r"https://[^\s\x1b<>\"']+", line):
+                if url not in seen_urls and self.is_valid_auth_url(url):
+                    seen_urls.add(url)
+                    with contextlib.suppress(Exception):
+                        authorize(url=url, expiresAt=time.time() + 300)
+
         with tempfile.TemporaryDirectory(prefix="momo-agy-login-") as tmp:
-            child = subprocess.Popen(
-                [cli, "acp", "--login"],
-                cwd=tmp,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
+            work_dir = Path(tmp)
+            client = (
+                self._client_factory(binary=cli, cwd=work_dir, on_stderr_line=_on_stderr)
+                if self._client_factory is not None
+                else AgyAcpClient(binary=cli, cwd=work_dir, on_stderr_line=_on_stderr)
             )
+            previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
 
-            def report() -> None:
-                assert child.stdout is not None
-                for line in child.stdout:
-                    for url in re.findall(r"https://[^\s\x1b<>\"']+", line):
-                        with contextlib.suppress(ValueError):
-                            if self.is_valid_auth_url(url):
-                                authorize(url=url, expiresAt=time.time() + 300)
-
-            reporter = threading.Thread(target=report, daemon=True)
-            reporter.start()
-            previous = signal.getsignal(signal.SIGTERM)
-
-            def cancel(signum: int, frame: Any) -> None:
-                _stop_login_child(child)
+            def _cancel(signum: int, frame: Any) -> None:
+                stop_ev.set()
+                client.close()
                 raise SystemExit(130)
 
-            signal.signal(signal.SIGTERM, cancel)
+            if previous is not None:
+                signal.signal(signal.SIGTERM, _cancel)
             try:
-                if child.wait(timeout=300) != 0:
-                    raise ModelSetupError("Antigravity 登录没有完成，请重试。")
+                client.start(init_timeout=20.0)
+                method_id = "oauth-personal"
+                if client.auth_methods:
+                    ids = [str(m.get("id") or "") for m in client.auth_methods if isinstance(m, dict)]
+                    if "oauth-personal" not in ids and ids:
+                        method_id = ids[0]
+                client.authenticate(method_id=method_id, timeout=280.0, stop=stop_ev)
+            except AcpTimeoutError as exc:
+                raise TimeoutError("Antigravity 登录已超时，请重试。") from exc
+            except AcpError as exc:
+                raise ModelSetupError(
+                    "Antigravity 浏览器登录未能自动完成，请在终端运行一次 `agy` 完成 Google 登录后，再回到 MoMo 点击重试。"
+                ) from exc
             finally:
-                signal.signal(signal.SIGTERM, previous)
-                _stop_login_child(child)
-                reporter.join(timeout=1)
+                if previous is not None:
+                    signal.signal(signal.SIGTERM, previous)
+                client.close()
 
     def resolve_credentials(self, model: str) -> dict[str, Any]:
-        from model_setup import ModelSetupError
-
         cli = self.binary()
         if not cli:
             raise ModelSetupError("请先安装 Antigravity CLI (agy)。")
         try:
-            proc = self._run_cli(["usage", "--json"], timeout=20.0)
+            proc = self._run_cli(["usage", "--json"], timeout=12.0)
         except subprocess.TimeoutExpired as exc:
-            raise ModelSetupError("检查 Antigravity 登录状态超时，请稍后重试。") from exc
+            raise ModelSetupError("检查 Antigravity 登录状态超时，请检查网络或代理后重试。") from exc
         except OSError as exc:
             raise ModelSetupError("无法启动 Antigravity CLI，请检查安装状态。") from exc
 
         connected, quota_snap, err = parse_agy_usage_json(proc.stdout)
         if not connected:
-            notice = classify_provider_issue(err or proc.stderr, provider="agy")
+            combined_err = f"{err} {proc.stderr or ''}".strip()
+            if _is_transient_network_error(combined_err):
+                raise ModelSetupError("暂时无法连接 Antigravity 服务，请检查网络或代理设置后重试。")
+            notice = classify_provider_issue(combined_err, provider="agy")
             if notice is not None:
                 raise ModelSetupError(notice["short_error"])
             raise ModelSetupError("请先登录 Antigravity 订阅账号。")
@@ -362,31 +411,37 @@ class AgyAuthProvider:
         }
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
-        from model_setup import ModelSetupError
         from .acp_client import AgyAcpClient, DenyAllPolicy
 
         cli = str(credentials.get("binary") or self.binary() or "").strip()
         if not cli:
             raise ModelSetupError("请先安装 Antigravity CLI (agy)。")
         with tempfile.TemporaryDirectory(prefix="momo-agy-probe-") as tmp:
-            client = AgyAcpClient(binary=cli, cwd=Path(tmp))
+            work_dir = Path(tmp)
+            client = (
+                self._client_factory(binary=cli, cwd=work_dir)
+                if self._client_factory is not None
+                else AgyAcpClient(binary=cli, cwd=work_dir)
+            )
             try:
-                client.start()
+                # Total worst-case budget (15 + 15 + 18 = 48s) fits comfortably inside Swift's 60s verify timeout.
+                client.start(init_timeout=15.0)
                 sid = client.new_session(
-                    cwd=Path(tmp),
+                    cwd=work_dir,
                     model=model,
                     system_prompt_append="Connection test only. Reply OK without calling any tools.",
+                    timeout=15.0,
                 )
                 try:
                     turn = client.prompt(
                         sid,
                         "Connection test. Reply OK.",
                         policy=DenyAllPolicy(),
-                        timeout=30.0,
+                        timeout=18.0,
                     )
                 finally:
                     with contextlib.suppress(Exception):
-                        client.close_session(sid)
+                        client.close_session(sid, timeout=3.0)
                 if not turn.text.strip():
                     raise ModelSetupError("Antigravity 没有完成连接验证，请重试。")
             except ModelSetupError:

@@ -26,19 +26,24 @@ All measurements were collected in isolated `/tmp` directories via official docu
 | Tool permission enforcement | `--sandbox` only (no interactive client gate) | Deterministic server→client `session/request_permission` RPC on every `execute` (`run_command`) and `edit` (`write_file`) call with `toolCall.{name, kind, args, locations, rawInput}` and `options: [allow_once, reject_once]`; denying prevented both `probe.txt` and `test_write.txt` creation |
 | Mid-flight cancellation | SIGTERM | `session/cancel` notification → `stopReason: "cancelled"` in **0.81s** |
 
-### 1.3 Empirical Decisions
-1. **`AgyOneshotRunner` transport**: Use a pooled/ephemeral warm `agy acp --stdio --disable-telemetry --sandbox` session (`session/new` 8ms, `session/set_model` 1ms, `session/prompt` 2.77s, `session/close` <1ms) paired with a deny-all `ReadOnlyPolicy` permission handler and host-side JSON extraction / schema validation (plus one bounded schema-repair turn on malformed JSON). This is 3.5×–4.9× faster than cold `agy -p`, handles 32 KB+ recording summaries and Today context packs without CLI `ARG_MAX` limits, and guarantees untrusted transcript/connector data can never execute tools.
-2. **Model discovery & quota mapping**: Discover models via `agy models` (TSV parsing, cached/bounded with sensible defaults if offline) and quota via `agy usage --json` → `QuotaSnapshot` (`groups` / `buckets`), mapping exhausted (`remaining_fraction <= 0`) or auth/rate-limit signals into MoMo's app-owned `provider_notice` taxonomy without leaking raw CLI stderr or tokens.
+### 1.3 Empirical Decisions & Round-1 Hardening Probes (`agy 1.5.27`)
+1. **`AgyOneshotRunner` transport**: Use a bounded pool (`max_clients=2`, auto-recycling after 32 sessions) of warm `agy acp --stdio --disable-telemetry --sandbox` processes (`session/new` 8ms, `session/set_model` 1ms, `session/prompt` 2.77s, `session/close` <1ms) paired with `DenyAllPolicy` and host-side JSON extraction (`prefer_object=True`) / schema validation (plus one bounded schema-repair turn). Dream and ambient triage run on isolated clients/pools using `DEFAULT_ONESHOT_MODEL` (`gemini-4-hydrogen-medium`) so long Dream runs can never starve recording summaries.
+2. **Global config & permission isolation**: Empirically verified on `agy 1.5.27` that launching with `--include-default-customizations=false --cli_dir_name momo-agent-acp` isolates CLI settings under `~/.gemini/antigravity-cli/momo-agent-acp/settings.json` (locked to `{"toolPermission": "request-review", "agentMode": "default", "permissions": {"allow": [], "deny": []}}`, mode `0600`) while continuing to read the user's authenticated Google OAuth login. This guarantees global `~/.gemini` rules, skills, MCP servers, or loose `always-proceed` allowlists never bypass MoMo's `session/request_permission` gate.
+3. **macOS Seatbelt + Host HTTP MCP bridge under `~/Library/Application Support`**:
+   - Empirically tested inside `~/Library/Application Support/MoMoAgent-acp-sandbox-test-*/Agent/workspace`: without `--add-dir`, macOS Seatbelt blocks shell access to sibling directories under `Agent/` (exit code 1); passing `--add-dir <data>` restores local directory access (exit code 0).
+   - Empirically verified that `agy acp` advertises `mcpCapabilities.http: true` and natively connects to MoMo's authenticated loopback HTTP MCP server (`POST /momo/internal/agy/mcp` with `X-MoMo-Bridge`) directly from the ACP server process (outside the macOS Seatbelt shell sandbox), while STILL invoking client-side `session/request_permission` (`call_mcp_tool` with `ServerName: "momo"`, `ToolName: "<name>"`). Exposing MoMo context, memory, recordings, Today todos, Apple PIM, and web-search/extract tools via `mcp_bridge.py` guarantees full functionality under Seatbelt with zero API keys.
+4. **Logged-out OAuth login flow**: Empirically verified on an isolated `$HOME` that `agy acp --login` uses an interactive stdin paste prompt (`terminal-login`, which fails immediately on `stdin=DEVNULL`), whereas ACP JSON-RPC `initialize` → `authenticate(methodId="oauth-personal")` starts a real loopback OAuth callback listener (`127.0.0.1:<port>`) and opens browser sign-in automatically. `AgyAuthProvider.login()` uses ACP `authenticate` directly and falls back to an actionable `ModelSetupError` instructing the user to run `agy` once in Terminal if automatic browser auth cannot complete. Auth URL validation in both Python and Swift is strictly pinned to `https://accounts.google.com/o/oauth2/auth` and `/o/oauth2/v2/auth`.
+5. **Model discovery & quota mapping**: `AgyAuthProvider.catalog()` parses `agy models` TSV and filters to official ACP-supported `gemini*` models (excluding third-party models blocked for non-IDE ACP clients). `model_setup.verify_and_save` preserves both the full Gemini catalog and `quota` snapshot so Mac Settings keeps the quota banner and dropdown intact after "保存并重启". Transient network errors on `agy usage --json` raise a network `ModelSetupError` rather than falsely claiming the user is logged out.
 
 ## 2. HuggingFace-Style Pluggable `backends/` Module Graph
 
 ```text
 Apps/MacApp/Runtime/backends/
-├── __init__.py          # Public API: AutoBackend, register_backend, list_backends, protocols
-├── protocols.py         # Frozen dataclasses & @runtime_checkable Protocols:
+├── __init__.py          # Public API: AutoBackend, register_backend, list_backends, ModelSetupError, protocols
+├── protocols.py         # Frozen dataclasses, shared ModelSetupError & @runtime_checkable Protocols:
 │                        #   BackendCapabilities, AuthStatus, QuotaBucket, QuotaSnapshot,
 │                        #   OneshotRequest, OneshotResponse, AuthProvider, OneshotRunner, RuntimeBackend
-├── registry.py          # Explicit registry + AutoBackend.from_config(data_dir) / for_provider(name)
+├── registry.py          # Explicit RLock-guarded registry + AutoBackend.from_config(data_dir)
 │                        #   Opportunistically loads backends.agy (missing folder = zero impact on other providers)
 ├── direct_http/
 │   ├── __init__.py
@@ -48,12 +53,15 @@ Apps/MacApp/Runtime/backends/
 │   └── backend.py       # Thin delegation to existing SuperAgentGateway / superagent_runtime / model_setup
 └── agy/
     ├── __init__.py      # @register_backend("agy") + provider_notice label registration
-    ├── auth.py          # Local `agy` discovery, login verification, `agy acp --login`, `agy models`, `agy usage --json`
-    ├── acp_client.py    # Resilient ACP v1 stdio JSON-RPC 2.0 client + watchdog + ReadOnlyPolicy / ScopedWorktreePolicy
-    ├── oneshot.py       # Warm-ACP AgyOneshotRunner + read-only curator loop with strict URL integrity
+    ├── auth.py          # Local `agy` discovery, ACP `authenticate` login, Gemini-filtered `agy models`, `agy usage --json`
+    ├── acp_client.py    # Resilient ACP v1 stdio JSON-RPC 2.0 client, isolated `--cli_dir_name`, lexical shell gate,
+    │                    #   ReadOnlyPolicy / ScopedWorktreePolicy, and OneTimeGrantStore for `momo-choices`
+    ├── mcp_bridge.py    # Authenticated loopback HTTP MCP server (`POST /momo/internal/agy/mcp`) for Seatbelt-safe tools
+    ├── oneshot.py       # Bounded multi-client AgyAcpPool (auto-recycling), AgyOneshotRunner & URL-verified curator loop
     ├── triage.py        # Ambient transcript / Life Pulse triage + isolated worktree Worker runner -> momo-choices
-    ├── dream.py         # Isolated read-only Dream session -> structured proposal -> host-side MoMoMemory atomic commit
-    ├── gateway.py       # AgyGateway serving the exact Mac/iPhone/Watch HTTP/SSE contract (zero DSH subprocesses)
+    ├── dream.py         # Dedicated-client read-only Dream session -> structured proposal -> host MoMoMemory atomic commit
+    ├── gateway.py       # AgyGateway serving the exact Mac/iPhone/Watch HTTP/SSE contract (`dsh_ready=False`, `engine="agy"`,
+    │                    #   per-`work_id` sessions, non-blocking steer/stop, `polled_at` claiming & startup reconciliation)
     └── backend.py       # Composes AgyBackend implementing RuntimeBackend
 ```
 
@@ -64,22 +72,22 @@ Apps/MacApp/Runtime/backends/
 
 ## 3. Security Boundaries & Invariant Compliance
 
-- **Official interfaces only**: Only public `agy` CLI (`--version`, `models`, `usage --json`, `acp --login`) and `agy acp --stdio --disable-telemetry --sandbox` JSON-RPC 2.0 methods are used.
-- **Mandatory sandbox & no telemetry**: Every `agy acp` process launches with `--sandbox` and `--disable-telemetry`.
+- **Official interfaces only**: Only public `agy` CLI (`--version`, `models`, `usage --json`) and `agy acp --stdio --disable-telemetry --sandbox --include-default-customizations=false --cli_dir_name momo-agent-acp` JSON-RPC 2.0 methods (`initialize`, `authenticate`, `session/*`) are used.
+- **Mandatory sandbox, isolated CLI settings & no telemetry**: Every `agy acp` process launches with `--sandbox`, `--disable-telemetry`, `--include-default-customizations=false`, and a MoMo-owned `--cli_dir_name` settings file locked to `toolPermission: "request-review"`.
 - **Deterministic client-side `session/request_permission` gate**:
+  - `_pick_option_id` strictly selects `allow_once` / `reject_once` and NEVER selects persistent `allow_always` options.
   - `DenyAllPolicy` (oneshot / curator): rejects every tool execution request.
-  - `ReadOnlyPolicy` (Dream / ambient triage): rejects all file writes/edits, destructive commands, and external mutations; permits only read-only workspace inspection or safe read-only `momo-cli` queries.
-  - `ScopedWorktreePolicy` (Workers & main chat): allows read-only operations and `momo-cli`, confines file edits/writes strictly to the task's isolated worktree root (canonicalized via `os.path.realpath` to prevent symlink/traversal escape), rejects out-of-scope mutations or external side effects (`git push`, `rm -rf`, `curl -X POST`, external sends), and records escalation metadata so the response surfaces a clean `momo-choices` confirmation card.
-- **Dream memory integrity**: Dream on AGY never writes directly to `memories/` from the ACP sandbox. The isolated read-only session emits structured memory/notebook/relabel proposals, which the host validates and commits atomically via `MoMoMemory` / `_run_memory_tool_op`, preserving `record_superagent_memory_write`, `auto_link_voiceprint_memory_file`, and `verify_review_receipt`.
+  - `ReadOnlyPolicy` (Dream / ambient triage): fails closed when no verifiable target path is present, rejects all writes/edits and arbitrary shell commands, permits only read-only workspace inspection inside `allowed_read_roots`, strictly read-only `momo-cli` queries (parsed lexically, honoring `"$DSH_SUPERAGENT_MOMO_CLI"` while blocking unquoted shell chaining and `--action=disconnect` / mutating flags), and strictly read-only `momo` MCP tools.
+  - `ScopedWorktreePolicy` (Workers & main chat): removes arbitrary script interpreters (`python`, `node`, `awk`, `sed`, `swift`, `uv`) and `git -c` from the auto-allowlist; inspects `--opt=/path` values and `rawInput.Cwd`; enforces `allowed_read_roots` on reads (failing closed on missing paths); confines writes strictly to the task's isolated worktree root (`os.path.realpath`); and escalates out-of-scope or external actions via `momo-choices` backed by `OneTimeGrantStore` (unlocking only user-confirmed previously escalated targets for a single retry).
+- **Dream memory integrity**: Dream on AGY never writes directly to `memories/` from the ACP sandbox. The dedicated-client read-only session emits structured memory/notebook/relabel proposals, which the host validates and commits atomically via `SuperAgentGateway._run_memory_tool_op`, preserving `hb_cb` heartbeats (`dsh_ready=False`), `record_superagent_memory_write`, `auto_link_voiceprint_memory_file`, and `verify_review_receipt`.
 - **Architecture invariants**: All checks in `Tests/Support/check-architecture-invariants.py` remain untouched and passing.
 
 ## 4. Verification Summary
 
-- **Architecture invariants**: `python3 Tests/Support/check-architecture-invariants.py` → `PASS` (all 30 checks, zero edits to `Vendor/SuperAgent/`).
-- **Unified Python test suite**: `TZ=UTC python3 -B Tests/Support/run-agent-runtime-tests.py` → **248 tests ran, OK (skipped=7)** in `9.38s`, including 17 new tests across `test_backends_registry.py`, `test_agy_acp_client.py`, and `test_agy_backend.py`.
-- **Live local `agy 1.5.27` smoke test** (isolated `/tmp` workspace, all `*_API_KEY` env vars stripped):
-  - `AgyAuthProvider.status()`: `connected=True`, `20` models discovered, quota parsed (`本周剩余 80% · 5小时剩余 92%`) in `10.72s`.
-  - `AgyOneshotRunner.complete(..., json_schema=...)`: validated structured JSON returned in `5.28s`.
-  - `AgyAcpClient` + `ReadOnlyPolicy`: `_meta.antigravity.systemPrompt.append` verified honored, `write_file` deterministically blocked (`blocked.txt` not created) in `7.80s`.
-- **Mac SwiftUI target compile check**: `xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Debug -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build` (Swift 6 strict concurrency) → `** BUILD SUCCEEDED **` in `46s` (temporary DerivedData cleaned immediately).
+- **Architecture invariants**: `python3 Tests/Support/check-architecture-invariants.py` → `PASS` (all 30 checks, `git diff origin/main -- Vendor/SuperAgent/` = 0 lines).
+- **Unified Python test suite**: `python3 -B Tests/Support/run-agent-runtime-tests.py` → **257 tests ran, OK (skipped=7)** in `12.77s`, including expanded unit & integration suites across `test_backends_registry.py`, `test_agy_acp_client.py`, `test_agy_backend.py`, and `test_model_setup.py` (covering real `momo-cli --help`, `__main__` `model_setup.py` subprocess errors, all policy bypass vectors, `OneTimeGrantStore`, per-`work_id` sessions + `steer` + `set_model` on resume, cancel preservation, orphan reconciliation, trigger `polled_at` / coalescing, Worker `.html`/`.md` deliverable attachment, and HTTP MCP bridge).
+- **Live local `agy 1.5.27` smoke test** (isolated `~/Library/Application Support/MoMoAgent-acp-sandbox-test-*` workspace, isolated `--cli_dir_name`, all `*_API_KEY` env vars stripped, cleaned up afterward):
+  - `AgyAuthProvider.status()`: `connected=True`, `14` Gemini ACP models discovered, quota parsed (`本周剩余 78% · 5小时剩余 87%`).
+  - Live `AgyGateway` + `AgyAcpClient` + `ReadOnlyPolicy` under macOS Seatbelt (`--sandbox --include-default-customizations=false --cli_dir_name ... --add-dir ...`): executed Host HTTP MCP `momo_read_notebook("projects/smoke-check.md")` inside `~/Library/Application Support/...` and returned the exact notebook marker in `10.87s`, with `settings.json` locked to `request-review`.
+- **Mac SwiftUI target compile check**: unsigned `xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Debug CODE_SIGNING_ALLOWED=NO build` (Swift 6 strict concurrency; temporary DerivedData and Vendor symlinks cleaned immediately).
 

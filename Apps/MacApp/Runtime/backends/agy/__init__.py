@@ -7,6 +7,10 @@ from __future__ import annotations
 from backends.registry import register_backend
 from provider_notice import register_provider_label
 from .acp_client import (
+    DEFAULT_AGY_CLI_DIR_NAME,
+    MOMO_MCP_NETWORK_READ_TOOLS,
+    MOMO_MCP_READONLY_TOOLS,
+    MOMO_MCP_WRITE_TOOLS,
     AcpError,
     AcpProcessExitedError,
     AcpRpcError,
@@ -15,9 +19,11 @@ from .acp_client import (
     AgyAcpClient,
     DenyAllPolicy,
     EscalationRecord,
+    OneTimeGrantStore,
     PermissionDecision,
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
+    ensure_isolated_agy_cli_dir,
     format_escalations_as_momo_choices,
 )
 from .auth import (
@@ -30,6 +36,7 @@ from .auth import (
 )
 from .backend import AgyBackend
 from .dream import AgyDreamRunner, validate_dream_proposal
+from .mcp_bridge import MOMO_MCP_TOOL_SPECS, handle_mcp_jsonrpc
 from .oneshot import (
     AgyAcpPool,
     AgyOneshotRunner,
@@ -51,6 +58,7 @@ register_provider_label(
     aliases=("agy",),
     text_hints=("antigravity", "cloudcode", "agy acp"),
 )
+
 
 def __getattr__(name: str):
     if name in ("AgyGateway", "run_agy_gateway"):
@@ -75,18 +83,26 @@ __all__ = [
     "AgyOneshotRunner",
     "AgyTriageRunner",
     "AgyWorkerRunner",
+    "DEFAULT_AGY_CLI_DIR_NAME",
     "DEFAULT_AGY_MODELS",
     "DenyAllPolicy",
     "EscalationRecord",
+    "MOMO_MCP_NETWORK_READ_TOOLS",
+    "MOMO_MCP_READONLY_TOOLS",
+    "MOMO_MCP_TOOL_SPECS",
+    "MOMO_MCP_WRITE_TOOLS",
+    "OneTimeGrantStore",
     "PermissionDecision",
     "ReadOnlyPolicy",
     "ScopedWorktreePolicy",
     "TriageDecision",
     "WorkerResult",
     "WorkerTrace",
+    "ensure_isolated_agy_cli_dir",
     "extract_json_payload",
     "find_agy_binary",
     "format_escalations_as_momo_choices",
+    "handle_mcp_jsonrpc",
     "parse_agy_models_output",
     "parse_agy_usage_json",
     "record_quota_notice_if_exhausted",

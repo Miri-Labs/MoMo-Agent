@@ -1712,7 +1712,7 @@ final class DesktopModel {
 
     nonisolated private static func parseProactiveSnapshot(_ data: Data) -> DesktopProactiveSnapshot? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        let ready = (json["dsh_ready"] as? Bool) ?? false
+        let ready = (json["backend_ready"] as? Bool) ?? (json["dsh_ready"] as? Bool) ?? false
         let tickets = (json["tickets"] as? [[String: Any]]) ?? []
         let decisions = (json["decisions"] as? [[String: Any]]) ?? []
         let activeCount = tickets.filter { item in

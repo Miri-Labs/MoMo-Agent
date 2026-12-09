@@ -20,13 +20,9 @@ if sys.flags.isolated:
 
 from momo_agent import SOURCE, profile_directory, atomic_private, child_environment, read_connection
 from provider_notice import classify_provider_issue, clear_provider_notice
-from backends import AutoBackend
+from backends import AutoBackend, ModelSetupError
 
 PROVIDERS = AutoBackend.subscription_providers()
-
-
-class ModelSetupError(Exception):
-    pass
 
 
 def _provider_map() -> dict[str, str]:
@@ -107,7 +103,15 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
     config["model"] = {"provider": _provider_map()[provider], "default": model}
     atomic_private(file, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
     clear_provider_notice(data)
-    return {"provider": provider, "connected": True, "models": [model], "loginAvailable": True}
+    models = [model]
+    with contextlib.suppress(Exception):
+        discovered = catalog(provider, credentials)
+        if discovered:
+            models = list(dict.fromkeys([*discovered, model]))
+    result: dict = {"provider": provider, "connected": True, "models": models, "loginAvailable": True}
+    if isinstance(credentials, dict) and credentials.get("quota") is not None:
+        result["quota"] = credentials["quota"]
+    return result
 
 
 def main() -> int:

@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from backends.direct_http import DirectHttpOneshotRunner, run_direct_http_curator_loop
-from backends.protocols import AuthProvider, AuthStatus, BackendCapabilities, QuotaSnapshot
+from backends.protocols import AuthProvider, AuthStatus, BackendCapabilities, ModelSetupError, QuotaSnapshot
 from provider_notice import classify_provider_issue
 
 
@@ -102,7 +102,6 @@ class CodexAuthProvider:
         _save_codex_tokens(tokens)
 
     def resolve_credentials(self, model: str) -> dict[str, Any]:
-        from model_setup import ModelSetupError
         from hermes_cli.auth import get_codex_auth_status
         from hermes_cli.auth_codex import resolve_codex_runtime_credentials
 
@@ -111,7 +110,6 @@ class CodexAuthProvider:
         return resolve_codex_runtime_credentials()
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
-        from model_setup import ModelSetupError
         from openai import OpenAI
         from agent.codex_headers import apply_required_codex_headers
         from agent.process_bootstrap import build_keepalive_http_client
@@ -192,7 +190,6 @@ class ClaudeAuthProvider:
         authorize: Callable[..., None] = lambda **fields: None,
         flow: str = "device",
     ) -> None:
-        from model_setup import ModelSetupError
         from agent.anthropic_adapter import find_claude_code_cli
 
         cli = find_claude_code_cli("claude")
@@ -239,7 +236,6 @@ class ClaudeAuthProvider:
         return resolve_runtime_provider(requested="anthropic", target_model=model)
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
-        from model_setup import ModelSetupError
         from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
         from agent.anthropic_credentials import _is_oauth_token
 

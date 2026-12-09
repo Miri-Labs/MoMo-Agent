@@ -17,8 +17,6 @@ register_backend(
         "google",
         "openai",
         "api",
-        "antigravity",
-        "google-antigravity",
     ),
     auth_providers={
         "codex": "openai-codex",
