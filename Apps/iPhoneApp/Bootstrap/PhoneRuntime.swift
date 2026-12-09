@@ -393,11 +393,11 @@ final class PhoneRuntime {
         }
         if remoteAgent.connectionManager.permitsForegroundTransfers {
             lifeIllustrations.requestRefresh(minimumInterval: 30)
-        }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(6))
-            self.uploader.requestUpload()
+            Task { @MainActor [weak self] in
+                guard let self, self.remoteAgent.connectionManager.permitsForegroundTransfers else { return }
+                await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(6))
+                self.uploader.requestUpload()
+            }
         }
         if let last = lastFullFileReconciliationAt, Date().timeIntervalSince(last) < 30 {
             return
@@ -415,11 +415,11 @@ final class PhoneRuntime {
             } else {
                 if remoteAgent.connectionManager.permitsForegroundTransfers {
                     lifeIllustrations.requestRefresh(minimumInterval: 30)
-                }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
-                    self.uploader.requestUpload()
+                    Task { @MainActor [weak self] in
+                        guard let self, self.remoteAgent.connectionManager.permitsForegroundTransfers else { return }
+                        await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                        self.uploader.requestUpload()
+                    }
                 }
             }
         }

@@ -1261,7 +1261,13 @@ final class PhoneRemoteAgent {
             sources = nil; sourcesFailure = String(localized: "资料来源暂时无法读取，请解锁后重新打开 App。")
         }
         let tasks = try Self.openTaskStore(file: directory.appendingPathComponent("tasks.json"), connection: connection, client: client)
-        tasks.onRunSettled = { [weak sync] in Task { await sync?.refreshMemories() } }
+        tasks.onRunSettled = { [weak sync, weak reading = interestReading] in
+            reading?.markStale()
+            Task { await sync?.refreshMemories() }
+        }
+        tasks.onAssistantMessage = { [weak reading = interestReading] in
+            reading?.markStale()
+        }
         tasks.onConnectionDiagnostic = { [weak self, weak tasks] operation, state, error, retryAt in
             guard let self, let tasks, self.store === tasks else { return }
             self.tailnet.diagnostics.recordChat(operation, state: state, error: error, retryAt: retryAt)

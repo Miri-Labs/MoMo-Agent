@@ -99,6 +99,10 @@ public enum Probe {
     public static func setMappedPeers(_ peers: [String]) {
         lock.withLock { mappedPeers = peers }
     }
+    nonisolated(unsafe) private static var selfRelayCode: String?
+    public static func setSelfRelay(_ relay: String?) {
+        lock.withLock { selfRelayCode = relay }
+    }
     public static var ups: Int { lock.withLock { upCalls } }
     public static var statusCalls: Int { lock.withLock { statusCallCount } }
     public static func resetStatusCalls() { lock.withLock { statusCallCount = 0 } }
@@ -118,6 +122,9 @@ public enum Probe {
                 peerMap["peer-\(index)"] = ["InNetworkMap": true, "TailscaleIPs": [ip]]
             }
             var object: [String: Any] = ["BackendState": loginState, "TailscaleIPs": ["100.64.0.1"], "Peer": peerMap]
+            if let relay = selfRelayCode {
+                object["Self"] = ["Relay": relay, "Online": true]
+            }
             if let delay = loginDelay, let start = loginStarted, start.duration(to: .now) >= delay {
                 object["AuthURL"] = "https://login.tailscale.com/a/fixture"
             }
@@ -1035,6 +1042,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(Probe.directOpens.last?.resetLane == true,
                      "Uncancelled internal CancellationError must arm resetLane on next dial")
         try await verifyCoalescedReadinessPolling(directNet)
+        try await verifyHomeDERPBrownoutRecovery(directNet)
         await directNet.close()
         Probe.useHealthyProxy(true)
     }
@@ -1063,6 +1071,89 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let coalescedCalls = Probe.statusCalls
         precondition(coalescedCalls <= 5, "5 concurrent peerMap waiters must share one readiness poller; got \(coalescedCalls) statusJSON calls")
         print("PASS: concurrent peerMap readiness polling coalesced (\(coalescedCalls) statusJSON calls for 5 waiters)")
+    }
+
+    @MainActor private static func verifyHomeDERPBrownoutRecovery(_ directNet: EmbeddedTailnet) async throws {
+        // 1. Pure state machine tests: transient single failure, partial brownout one-shot + no-thrash,
+        //    recovery re-arm, offline suppression, and whole-region backoff.
+        let t0 = ContinuousClock.now
+        var policy = HomeDERPHealthPolicy(
+            consecutiveFailureThreshold: 2,
+            partialWakeCooldown: .seconds(90),
+            wholeRegionBackoff: [.seconds(90), .seconds(300)]
+        )
+        let e1 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            now: t0
+        )
+        precondition(!e1.shouldWakeBreakDERP, "Single transient DERP timeout must not trigger wake")
+        let e2 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            now: t0.advanced(by: .seconds(45))
+        )
+        precondition(e2.shouldWakeBreakDERP && e2.reason == "partial-brownout" && e2.failedHosts == ["derp20c.tailscale.com"],
+                     "Two consecutive failures on derp20c must trigger partial-brownout wake; got \(e2)")
+        let e3 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            now: t0.advanced(by: .seconds(200))
+        )
+        precondition(!e3.shouldWakeBreakDERP && e3.reason == "already-handled",
+                     "Already-handled degraded node must not thrash breakDERP; got \(e3)")
+        // Recovery clears handled state so a later brownout triggers recovery again.
+        let e4 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": true],
+            hasExternalConnectivity: true,
+            now: t0.advanced(by: .seconds(250))
+        )
+        precondition(!e4.shouldWakeBreakDERP && e4.reason == "healthy")
+        _ = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            now: t0.advanced(by: .seconds(300))
+        )
+        let e6 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            now: t0.advanced(by: .seconds(345))
+        )
+        precondition(e6.shouldWakeBreakDERP && e6.reason == "partial-brownout",
+                     "Recovered host degrading again must trigger fresh recovery")
+        // Whole-region outage while completely offline must never thrash.
+        var offlinePolicy = HomeDERPHealthPolicy()
+        _ = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: false, now: t0)
+        let off2 = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: false, now: t0.advanced(by: .seconds(45)))
+        precondition(!off2.shouldWakeBreakDERP && off2.reason == "offline")
+        // Same whole-region direct outage WITH system proxy / external connectivity MUST trigger region-outage wake.
+        let onlineOutage = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, now: t0.advanced(by: .seconds(90)))
+        precondition(onlineOutage.shouldWakeBreakDERP && onlineOutage.reason == "region-outage")
+        let cooledDown = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, now: t0.advanced(by: .seconds(120)))
+        precondition(!cooledDown.shouldWakeBreakDERP && cooledDown.reason == "cooldown")
+
+        // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[], derp20c silent brownout.
+        Probe.configureState("Running", peers: [])
+        Probe.setSelfRelay("hkg")
+        defer { Probe.setSelfRelay(nil) }
+        directNet.enableHomeDERPMonitor = false
+        directNet.homeDERPMapLoader = { ["hkg": ["derp20b.tailscale.com", "derp20c.tailscale.com"]] }
+        directNet.homeDERPHostProber = { host, _ in host != "derp20c.tailscale.com" }
+        await directNet.refreshStatus()
+        Probe.resetWakes()
+        await directNet.checkHomeDERPHealthOnce()
+        precondition(Probe.wakes.isEmpty, "1st failed Home DERP probe must not break DERP")
+        await directNet.checkHomeDERPHealthOnce()
+        precondition(Probe.wakes == [true], "2nd consecutive Home DERP brownout probe must call wake(breakDERP: true); got \(Probe.wakes)")
+        await directNet.checkHomeDERPHealthOnce()
+        precondition(Probe.wakes == [true], "3rd probe on already-handled brownout must not thrash wake(breakDERP: true); got \(Probe.wakes)")
+        print("PASS: Mac Home DERP silent brownout detected and recovered without thrashing")
     }
 }
 

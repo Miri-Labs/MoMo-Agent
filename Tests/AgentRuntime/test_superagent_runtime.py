@@ -791,6 +791,74 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 messages = gateway.store.db.execute("SELECT content FROM messages WHERE run_id=? AND role='assistant'", (run_id,)).fetchall()
                 self.assertEqual([m[0] for m in messages], [answer["text"]])
 
+    async def test_attached_followup_ack_stays_started_until_verified_reply_and_idle_work_settles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19831), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "Alex 回复了吗？",
+                })).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                channel = {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}
+                idle_health = {"state": "ready", "detail": "Nothing waiting"}
+                state = {"health": {"assessment": idle_health, "relay": idle_health}}
+
+                def run_row():
+                    return gateway.bridge.db.execute("SELECT status, ticket_id FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                # Attached follow-up receives kind=acknowledgement + ticket_id: MUST stay started, NOT completed!
+                ack = {"id": "attach-ack-1", "kind": "acknowledgement", "ticket_id": "ticket-review",
+                       "text": "我去查一下 Alex 有没有回复。", "channel": channel}
+                resp = await client.post("/momo/internal/superagent/outbound", headers=bridge, json=ack)
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(run_row()["status"], "started")
+                self.assertEqual(run_row()["ticket_id"], "ticket-review")
+
+                # Even when decision is kind=ignore (routed) and ticket is idle without a real reply yet,
+                # an acknowledgement-only run MUST NOT settle to completed!
+                decision = {"kind": "ignore", "triggerIds": [trigger["id"]], "reason": [{"code": "routed", "values": {"ticket": "ticket-review"}}]}
+                open_idle_ticket = [{"id": "ticket-review", "state": "idle", "strength": "explicit"}]
+                gateway._apply_dsh_projections(state, open_idle_ticket, [decision])
+                self.assertEqual(run_row()["status"], "started")
+                self.assertFalse(gateway._has_non_ack_reply(run_id))
+
+                # Once the worker's verified reply arrives, the follow-up completes cleanly.
+                final_reply = {"id": "attach-final-1", "kind": "reply", "ticket_id": "ticket-review",
+                               "text": "Alex 已回复确认周一 1-2 点，日历已同步。", "channel": channel}
+                resp2 = await client.post("/momo/internal/superagent/outbound", headers=bridge, json=final_reply)
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(run_row()["status"], "completed")
+                self.assertTrue(gateway._has_non_ack_reply(run_id))
+
+                # Also verify steered parent run settles when ticket goes idle after steer reply.
+                orig = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "帮我改设计评审时间",
+                })).json()
+                orig_run = orig["run_id"]
+                gateway.bridge.db.execute(
+                    "UPDATE chat_runs SET status='waiting_for_input', ticket_id='ticket-2' WHERE run_id=?",
+                    (orig_run,),
+                )
+                steer = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "1 点可以，发吧",
+                    "intent": "steer", "target_run_id": orig_run, "work_id": orig["work_id"],
+                })).json()
+                steer_trig = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (steer["run_id"],)).fetchone()
+                steer_reply = {
+                    "id": "steer-answer-1", "kind": "reply", "ticket_id": "ticket-2",
+                    "text": "已发邮件提议 1-2 点，等他确认后再改日历。",
+                    "channel": {"thread": steer_trig["thread_id"], "address": {"messageId": steer_trig["message_id"]}},
+                }
+                self.assertEqual((await client.post("/momo/internal/superagent/outbound", headers=bridge, json=steer_reply)).status, 200)
+                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "idle", "strength": "explicit"}], [])
+                orig_status = gateway.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (orig_run,)).fetchone()[0]
+                self.assertEqual(orig_status, "completed")
+
     async def test_gateway_preserves_shared_conversation_and_runs_explicit_plus_proactive_flows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "Agent"
@@ -2922,6 +2990,97 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx_pulse["body"], {"thread_id": pulse_tid})
                 self.assertEqual([m["id"] for m in ctx_pulse["messages"]], ["pulse:2026-12-07:p1"])
                 self.assertNotIn("next", ctx_pulse)
+
+    def test_momo_prompts_expose_today_todo_maintenance_tools(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        momo_skill = MOMO_PROMPT_CONFIG["skills"]["momo"]
+        for tool_name in (
+            "list_today_todos",
+            "create_today_todo",
+            "update_today_todo",
+            "complete_today_todo",
+            "dismiss_today_todo",
+            "renew_today_todo",
+            "refresh_today_todos",
+            "today-todos",
+        ):
+            self.assertIn(tool_name, momo_skill)
+        self.assertIn("list_today_todos", MOMO_PROMPT_CONFIG["scope"])
+        self.assertIn("create_today_todo", MOMO_PROMPT_CONFIG["scope"])
+        self.assertIn("list_today_todos", MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"])
+        self.assertIn("update_today_todo", MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"])
+        self.assertIn("complete_today_todo", MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"])
+
+
+class ActionDisclosurePromptContractTests(unittest.TestCase):
+    def test_prompt_config_requires_clear_disclosure_for_visible_mutations_while_preserving_deposited(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        comm = MOMO_PROMPT_CONFIG["communication"]
+        scope = MOMO_PROMPT_CONFIG["scope"]
+        delivery = MOMO_PROMPT_CONFIG["delivery"]
+        worker_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"]
+        work_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"]
+        orch_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"]
+        replies_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/replies"]["text"]
+
+        # General Action Disclosure applies across all user-visible mutations (not just reminders).
+        self.assertIn("行动知会原则", comm)
+        self.assertIn("对象完整标题/名称", comm)
+        self.assertIn("备忘录", comm)
+        self.assertIn("本地分支", comm)
+        self.assertNotIn("已经帮你加进提醒事项咯", comm)
+
+        # Silent [deposited] remains a first-class outcome ONLY when no user-visible state changed.
+        self.assertIn("即使同轮也顺手更新了 `memories/` 活页，也严禁静默 `dropped` / `[deposited]`", scope)
+        self.assertIn("仅当未对任何用户可见状态或外部对象做变更", scope)
+        self.assertIn("[deposited]", scope)
+
+        # Worker & Orchestrator handoff rules enforce concrete disclosure without path leaks.
+        self.assertIn("严禁报 `dropped` / `[deposited]`", worker_ov)
+        self.assertIn("具体动作 + 完整对象标题/名称", work_ov)
+        self.assertIn("对象完整标题/名称", delivery)
+        self.assertIn("绝不压缩成“把这件事加进了提醒”", orch_ov)
+        self.assertIn("行动知会硬规则（通用，不限工具类型）", replies_ov)
+        self.assertIn("绝对静默结案，不调用 `orchestrator_reply`", replies_ov)
+
+
+class BenchmarkContributeSkillContractTests(unittest.TestCase):
+    def test_prompt_config_registers_benchmark_contribute_skill_with_privacy_gate_and_confirmation(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        skills = MOMO_PROMPT_CONFIG["skills"]
+        self.assertIn("benchmark-contribute", skills)
+        skill_text = skills["benchmark-contribute"]
+        momo_skill = skills["momo"]
+        orch_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"]
+
+        # Skill targets the public benchmark repo and supports universal PALE Runtime 1.6.0 apps.
+        self.assertIn("Miri-Labs/MoMo-Personal-Agent-Benchmark", skill_text)
+        self.assertIn("scripts/contribute_case.py", skill_text)
+        self.assertIn("pii_audit.py", skill_text)
+        self.assertIn("--blocklist-file", skill_text)
+        self.assertIn("--momo-memories-dir", skill_text)
+        self.assertIn("--confirm-reviewed", skill_text)
+        for app_name in ("notes", "tasks", "mail", "calendar", "messages", "contacts", "files"):
+            self.assertIn(app_name, skill_text)
+
+        # Mandatory pre-push human preview and confirmation gate via momo-choices.
+        self.assertIn("momo-choices", skill_text)
+        self.assertIn("严禁执行 `git push`、`gh repo fork` 或 `gh pr create`", skill_text)
+
+        # Strictly user-initiated only: never proactively triggered or suggested on background feeds.
+        self.assertIn("仅限用户主动触发", skill_text)
+        self.assertIn("绝不主动触发", skill_text)
+        self.assertIn("绝不主动触发或顺手建议", momo_skill)
+        self.assertIn("仅限用户主动明确提出", orch_ov)
+        self.assertIn("绝不主动发起或顺手建议提 PR", orch_ov)
+
+        # Wired into both MoMo skill index and Orchestrator explicit dispatch routing.
+        self.assertIn("benchmark-contribute", momo_skill)
+        self.assertIn("benchmark-contribute", orch_ov)
+        self.assertIn("momo-choices", orch_ov)
 
 
 if __name__ == "__main__":

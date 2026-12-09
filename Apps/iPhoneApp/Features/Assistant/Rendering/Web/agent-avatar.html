@@ -91,8 +91,8 @@ function wakeUp(){
   });
 }
 function sync(){
-  actor.setLowPower(appearance.lowPower);
   const expression = baseExpression();
+  actor.setLowPower(appearance.lowPower || expression === 'connecting');
   const profile = {listening:'attentive', thinking:'thinking', working:'focused', speaking:'speaking', connecting:'connecting'}[expression];
   actor.setAnimation(profile || (appearance.playful ? 'home' : 'listening'));
   actor.setActive(canMove());

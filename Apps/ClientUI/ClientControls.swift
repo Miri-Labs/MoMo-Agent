@@ -50,6 +50,8 @@ struct ClientComposer: View {
     var onPreviewAttachment: ((AgentAttachment) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
     #if !os(macOS)
+    var composerController: NativeComposerController? = nil
+    var editingState: ComposerEditingState? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var voiceInputEnabled = true
@@ -57,7 +59,6 @@ struct ClientComposer: View {
     let send: () -> Void
     @State private var showingFiles = false
     @State private var importingAttachments = false
-    @State private var focusComposeTask: Task<Void, Never>?
     #if os(macOS)
     @FocusState private var focused: Bool
     @State private var attachHovered = false
@@ -68,8 +69,8 @@ struct ClientComposer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #else
     @Environment(\.scenePhase) private var scenePhase
-    @State private var nativeController = NativeComposerController()
-    @State private var nativeFocused = false
+    @State private var ownedNativeController = NativeComposerController()
+    private var nativeController: NativeComposerController { composerController ?? ownedNativeController }
     @State private var nativeHasText = false
     @State private var nativeInputHeight: CGFloat = 44
     @State private var fallbackExternalRevision: UInt64 = 0
@@ -129,13 +130,15 @@ struct ClientComposer: View {
             }
             #if os(macOS)
             .onChange(of: focused) { wasFocused, nowFocused in
-                focusComposeTask?.cancel()
-                focusComposeTask = nil
                 guard !wasFocused, nowFocused else { return }
                 onCompose()
             }
+            #else
+            .onDisappear {
+                nativeController.blur(reason: "composerDisappear")
+                nativeController.resetEditingState()
+            }
             #endif
-            .onDisappear { focusComposeTask?.cancel(); focusComposeTask = nil }
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
@@ -189,10 +192,14 @@ struct ClientComposer: View {
             .onChange(of: scenePhase) { if scenePhase == .background { voice.cancel() } }
             .onDisappear { cameraRequest?.cancel(); voice.cancel() }
             .onAppear {
+                nativeController.editingState = editingState
                 // The capture runtime lives as long as the app, so the hooks hold it directly.
                 let earphone = earphone
                 voice.sessionWillActivate = { await earphone?.yieldAudioSession() }
                 voice.sessionDidDeactivate = { earphone?.reclaimAudioSession() }
+            }
+            .onChange(of: editingState.map(ObjectIdentifier.init)) { _, _ in
+                nativeController.editingState = editingState
             }
             #endif
     }
@@ -301,6 +308,7 @@ struct ClientComposer: View {
                         inputID: inputID,
                         leadingPadding: store == nil ? 16 : 4,
                         controller: nativeController,
+                        draftScopeID: store.map(ObjectIdentifier.init),
                         externalRevision: store?.draftExternalRevision ?? fallbackExternalRevision,
                         readExternalText: { store?.draft ?? text },
                         onCommitText: { committed in
@@ -314,16 +322,7 @@ struct ClientComposer: View {
                             if nativeHasText != hasText { nativeHasText = hasText }
                         },
                         onFocusChange: { isFocused in
-                            nativeFocused = isFocused
-                            focusComposeTask?.cancel()
-                            focusComposeTask = nil
-                            guard isFocused else { return }
-                            // Wait until the iOS keyboard animation completes (~250ms) before WKWebView scrolls.
-                            focusComposeTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(280))
-                                guard !Task.isCancelled, nativeFocused else { return }
-                                onCompose()
-                            }
+                            nativeController.handleFocusChange(isFocused, onCompose: onCompose)
                         },
                         onHeightChange: { height in
                             if abs(nativeInputHeight - height) > 0.5 {
@@ -389,8 +388,8 @@ struct ClientComposer: View {
         Menu {
             Button("拍照", systemImage: "camera") { openCamera() }
                 .accessibilityIdentifier("assistant.attachments.camera")
-            Button("照片图库", systemImage: "photo.on.rectangle") { nativeController.blur(); showingPhotos = true }
-            Button("选择文件", systemImage: "doc") { nativeController.blur(); showingFiles = true }
+            Button("照片图库", systemImage: "photo.on.rectangle") { _ = flushComposerDraft(blur: true); showingPhotos = true }
+            Button("选择文件", systemImage: "doc") { _ = flushComposerDraft(blur: true); showingFiles = true }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 18, weight: .medium))
@@ -407,21 +406,28 @@ struct ClientComposer: View {
     }
 
     #if !os(macOS)
+    private func flushComposerDraft(blur: Bool) -> String {
+        let committed = nativeController.commitPendingText()
+        if let store {
+            if store.draft != committed {
+                store.setDraft(committed, fromUserTyping: true)
+            }
+        } else if text != committed {
+            text = committed
+        }
+        if blur {
+            nativeController.blur()
+        }
+        return committed
+    }
+
     private var voiceButton: some View {
         Button {
             guard let dictate else {
                 voice.failure = ChatVoiceFailure.unavailable.localizedDescription
                 return
             }
-            let committedBeforeVoice = nativeController.commitPendingText()
-            if let store {
-                if store.draft != committedBeforeVoice {
-                    store.setDraft(committedBeforeVoice, fromUserTyping: true)
-                }
-            } else if text != committedBeforeVoice {
-                text = committedBeforeVoice
-            }
-            nativeController.blur()
+            _ = flushComposerDraft(blur: true)
             onCompose()
             voice.start(recognize: dictate,
                         stopPlayback: stopPlayback) { result in
@@ -447,7 +453,7 @@ struct ClientComposer: View {
 
     private func openCamera() {
         guard cameraRequest == nil, !importingAttachments, attachments.count < 4 else { return }
-        nativeController.blur()
+        _ = flushComposerDraft(blur: true)
         cameraRequest = Task {
             defer { cameraRequest = nil }
             let failure = await ChatCameraPicker.authorizationFailure()
@@ -512,14 +518,7 @@ struct ClientComposer: View {
         .keyboardShortcut(.return, modifiers: .command)
         #else
         Button {
-            let finalText = nativeController.commitPendingText()
-            if let store {
-                if store.draft != finalText {
-                    store.setDraft(finalText, fromUserTyping: true)
-                }
-            } else if text != finalText {
-                text = finalText
-            }
+            let finalText = flushComposerDraft(blur: false)
             send()
             let remaining = store?.draft ?? text
             nativeHasText = !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -3312,6 +3311,9 @@ struct DreamBriefingDocument: Equatable, Sendable {
     private static let pulseBoldLeadRegex = try? NSRegularExpression(
         pattern: #"^\*\*【?([^】*\n]{1,28})】?\*\*\s*(?:[：:·•—–-]\s*|\s+)(.+)$"#
     )
+    private static let pulseBoldInnerColonRegex = try? NSRegularExpression(
+        pattern: #"^\*\*【?([^】*\n:：]{1,28})(?:[：:]】?|】?[：:])\*\*\s*(.+)$"#
+    )
     private static let pulsePlainColonLeadRegex = try? NSRegularExpression(
         pattern: #"^([^\s：:]{2,14})[：:]\s*(.+)$"#
     )
@@ -3331,6 +3333,10 @@ struct DreamBriefingDocument: Equatable, Sendable {
         return s
     }
 
+    private static func cleanPulseLead(_ raw: String) -> String {
+        cleanPulseProse(raw).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":：·•—–-")))
+    }
+
     private static func parsePulseLine(_ trimmed: String, index: Int) -> TodayPulseItem? {
         guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { return nil }
         let withoutBullet: String
@@ -3346,21 +3352,22 @@ struct DreamBriefingDocument: Equatable, Sendable {
         guard !withoutBullet.isEmpty else { return nil }
 
         let nsRange = NSRange(withoutBullet.startIndex..., in: withoutBullet)
-        if let regex = pulseBoldLeadRegex,
-           let match = regex.firstMatch(in: withoutBullet, range: nsRange),
-           let leadRange = Range(match.range(at: 1), in: withoutBullet),
-           let bodyRange = Range(match.range(at: 2), in: withoutBullet) {
-            let lead = cleanPulseProse(String(withoutBullet[leadRange]))
-            let body = cleanPulseProse(String(withoutBullet[bodyRange]))
-            if !body.isEmpty {
-                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead.isEmpty ? nil : lead, body: body)
+        for regex in [pulseBoldLeadRegex, pulseBoldInnerColonRegex].compactMap({ $0 }) {
+            if let match = regex.firstMatch(in: withoutBullet, range: nsRange),
+               let leadRange = Range(match.range(at: 1), in: withoutBullet),
+               let bodyRange = Range(match.range(at: 2), in: withoutBullet) {
+                let lead = cleanPulseLead(String(withoutBullet[leadRange]))
+                let body = cleanPulseProse(String(withoutBullet[bodyRange]))
+                if !body.isEmpty {
+                    return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead.isEmpty ? nil : lead, body: body)
+                }
             }
         }
         if let regex = pulsePlainColonLeadRegex,
            let match = regex.firstMatch(in: withoutBullet, range: nsRange),
            let leadRange = Range(match.range(at: 1), in: withoutBullet),
            let bodyRange = Range(match.range(at: 2), in: withoutBullet) {
-            let lead = cleanPulseProse(String(withoutBullet[leadRange]))
+            let lead = cleanPulseLead(String(withoutBullet[leadRange]))
             let body = cleanPulseProse(String(withoutBullet[bodyRange]))
             if !lead.isEmpty && !body.isEmpty {
                 return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: body)

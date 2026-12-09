@@ -236,6 +236,8 @@ struct TodayMagazineView: View {
     let store: InterestReadingStore
     let fallbackBriefing: DreamBriefingDocument?
     var canDispatchAction: Bool = true
+    var isTabSelected: Bool = true
+    var allowsAutoRefresh: () -> Bool = { true }
     var onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil
     var onDispatchTodo: ((TodayTodoItem) -> Void)? = nil
     var onOpenMemoryURL: ((URL) -> Void)? = nil
@@ -254,6 +256,8 @@ struct TodayMagazineView: View {
         store: InterestReadingStore,
         fallbackBriefing: DreamBriefingDocument?,
         canDispatchAction: Bool = true,
+        isTabSelected: Bool = true,
+        allowsAutoRefresh: @escaping () -> Bool = { true },
         onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil,
         onDispatchTodo: ((TodayTodoItem) -> Void)? = nil,
         onOpenMemoryURL: ((URL) -> Void)? = nil,
@@ -262,6 +266,8 @@ struct TodayMagazineView: View {
         self.store = store
         self.fallbackBriefing = fallbackBriefing
         self.canDispatchAction = canDispatchAction
+        self.isTabSelected = isTabSelected
+        self.allowsAutoRefresh = allowsAutoRefresh
         self.onSelectActionCard = onSelectActionCard
         self.onDispatchTodo = onDispatchTodo
         self.onOpenMemoryURL = onOpenMemoryURL
@@ -290,10 +296,6 @@ struct TodayMagazineView: View {
             return reversed
         }
         return reversed + [activeDay]
-    }
-
-    private var summaryByDay: [String: TodayEditionSummary] {
-        Dictionary(uniqueKeysWithValues: store.editionSummaries.map { ($0.day, $0) })
     }
 
     var body: some View {
@@ -356,6 +358,11 @@ struct TodayMagazineView: View {
                             .padding(.bottom, 52)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .onScrollPhaseChange { _, newPhase in
+                            if pageDay == activeDay {
+                                store.setVerticalScrolling(newPhase != .idle)
+                            }
+                        }
                         .refreshable {
                             let needsMemoryFallback = store.currentEdition?.briefingMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
                             let backgroundRefresh = onRefreshRequested.map { action in
@@ -395,30 +402,37 @@ struct TodayMagazineView: View {
                 TodayPagerSnapshot(geo)
             } action: { oldSnap, newSnap in
                 pager.snapshot = newSnap
-                let layoutChanged = oldSnap.viewportWidth != newSnap.viewportWidth
-                    || oldSnap.contentWidth != newSnap.contentWidth
+                let layoutChanged = abs(oldSnap.viewportWidth - newSnap.viewportWidth) > 0.5
+                    || abs(oldSnap.contentWidth - newSnap.contentWidth) > 0.5
                 if layoutChanged, newSnap.viewportWidth > 0, newSnap.contentWidth >= newSnap.viewportWidth {
-                    if pager.isPagerSettled {
-                        pager.pendingDaysSync = false
-                        scrollPosition.scrollTo(id: activeDay, anchor: .leading)
-                    } else {
-                        pager.pendingDaysSync = true
+                    // Defer scrollTo outside the active onScrollGeometryChange transaction so SwiftUI
+                    // never logs "tried to update multiple times per frame" or stalls layout mid-scroll.
+                    Task { @MainActor in
+                        syncPagerToActiveDayIfNeeded(in: chronologicalDays)
                     }
                 }
                 updatePagerStuckState()
             }
             .onChange(of: days, initial: true) { _, _ in
-                guard pager.isPagerSettled else {
-                    pager.pendingDaysSync = true
-                    return
+                syncPagerToActiveDayIfNeeded(in: days)
+            }
+            .onChange(of: isTabSelected) { _, selected in
+                if selected {
+                    if pager.pendingDaysSync || !isPagerAligned(to: activeDay, in: days) {
+                        syncPagerToActiveDayIfNeeded(in: days)
+                    }
+                } else {
+                    isPagerStuck = false
+                    store.setVerticalScrolling(false)
                 }
-                pager.pendingDaysSync = false
-                scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+            }
+            .onDisappear {
+                store.setVerticalScrolling(false)
             }
             .task(id: isPagerStuck) {
-                guard isPagerStuck else { return }
+                guard isPagerStuck, isTabSelected else { return }
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-                guard pager.isMisalignedWhileIdle else {
+                guard isTabSelected, pager.isMisalignedWhileIdle else {
                     isPagerStuck = false
                     return
                 }
@@ -445,33 +459,61 @@ struct TodayMagazineView: View {
                 }
             }
             ToolbarItem(placement: .principal) {
-                editionSwitcherBar
+                TodayEditionSwitcherBar(
+                    store: store,
+                    activeDay: activeDay,
+                    onStepOlder: { stepDayFromControl(older: true) },
+                    onStepNewer: { stepDayFromControl(older: false) },
+                    onNavigateToDay: { navigateToDay($0, animated: true) }
+                )
             }
             ToolbarItem(placement: .topBarTrailing) {
-                refreshMenu
+                TodayRefreshMenuButton(store: store, onRefreshRequested: onRefreshRequested)
             }
         }
         .onChange(of: store.day) { _, storeDay in
             guard !storeDay.isEmpty, storeDay != pagedDay, pager.isPagerSettled else { return }
             pagedDay = storeDay
-            scrollPosition.scrollTo(id: storeDay, anchor: .leading)
+            syncPagerToActiveDayIfNeeded(in: chronologicalDays)
         }
         .environment(\.openURL, OpenURLAction { url in
             handleURL(url)
         })
         .task {
+            guard allowsAutoRefresh() else { return }
             await store.refresh(minimumInterval: 30)
             if !store.day.isEmpty && pagedDay != store.day && pager.isPagerSettled {
                 pagedDay = store.day
-                scrollPosition.scrollTo(id: store.day, anchor: .leading)
+                syncPagerToActiveDayIfNeeded(in: chronologicalDays)
             }
         }
         #endif
     }
 
     #if os(iOS)
+    private func isPagerAligned(to day: String, in days: [String]) -> Bool {
+        guard days.count > 1 else { return true }
+        return pager.snapshot.viewportWidth > 1
+            && pager.snapshot.isAligned
+            && pager.nearestDay(in: days) == day
+    }
+
+    private func syncPagerToActiveDayIfNeeded(in days: [String]) {
+        guard days.count > 1 else {
+            pager.pendingDaysSync = false
+            return
+        }
+        guard isTabSelected, pager.isPagerSettled else {
+            pager.pendingDaysSync = true
+            return
+        }
+        pager.pendingDaysSync = false
+        guard !isPagerAligned(to: activeDay, in: days) else { return }
+        scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+    }
+
     private func updatePagerStuckState() {
-        let stuck = pager.isMisalignedWhileIdle
+        let stuck = isTabSelected && pager.isMisalignedWhileIdle
         if isPagerStuck != stuck {
             isPagerStuck = stuck
         }
@@ -585,15 +627,50 @@ struct TodayMagazineView: View {
                             .foregroundStyle(MoMoPalette.muted)
                     }
                 }
-                refreshMenu
+                TodayRefreshMenuButton(store: store, onRefreshRequested: onRefreshRequested)
             }
             .padding(.horizontal, 20)
 
-            editionSwitcherBar
+            TodayEditionSwitcherBar(
+                store: store,
+                activeDay: activeDay,
+                onStepOlder: { stepDayFromControl(older: true) },
+                onStepNewer: { stepDayFromControl(older: false) },
+                onNavigateToDay: { navigateToDay($0, animated: true) }
+            )
         }
         .frame(height: 44)
     }
     #endif
+
+    private func handleURL(_ url: URL) -> OpenURLAction.Result {
+        if DreamMemoryLinkResolver.isMemoryURL(url), let onOpenMemoryURL {
+            onOpenMemoryURL(url)
+            return .handled
+        }
+        #if os(macOS)
+        NSWorkspace.shared.open(url)
+        #else
+        systemOpenURL(url)
+        #endif
+        return .handled
+    }
+}
+
+/// Leaf toolbar switcher isolating `editionSummaryByDay` and `isLoadingEdition` from `TodayMagazineView`'s
+/// 28-day horizontal pager and preventing O(N²) dictionary rebuilds inside the navigation bar menu.
+private struct TodayEditionSwitcherBar: View {
+    let store: InterestReadingStore
+    let activeDay: String
+    let onStepOlder: () -> Void
+    let onStepNewer: () -> Void
+    let onNavigateToDay: (String) -> Void
+
+    private var chronologicalDays: [String] {
+        if store.availableDays.isEmpty { return [activeDay] }
+        let reversed = Array(store.availableDays.reversed())
+        return reversed.contains(activeDay) ? reversed : (reversed + [activeDay])
+    }
 
     private var canStepOlderDay: Bool {
         let days = chronologicalDays
@@ -607,13 +684,14 @@ struct TodayMagazineView: View {
         return idx + 1 < days.count
     }
 
-    private var editionSwitcherBar: some View {
+    var body: some View {
+        let summaries = store.editionSummaryByDay
         HStack(spacing: 2) {
             Button {
                 #if os(iOS)
                 TodayHaptics.tap()
                 #endif
-                stepDayFromControl(older: true)
+                onStepOlder()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 11, weight: .semibold))
@@ -635,14 +713,14 @@ struct TodayMagazineView: View {
                     Text(TodayDateFormatter.labels(for: activeDay).pickerLabel)
                 } else {
                     ForEach(store.availableDays, id: \.self) { day in
-                        let info = summaryByDay[day]
+                        let info = summaries[day]
                         let badge: String = {
                             guard let info, info.readingCount > 0 else { return "" }
                             return " · " + String(localized: "\(info.readingCount) 篇阅读")
                         }()
                         let label = TodayDateFormatter.labels(for: day).pickerLabel
                         Button {
-                            navigateToDay(day, animated: true)
+                            onNavigateToDay(day)
                         } label: {
                             if day == activeDay {
                                 Label("\(label)\(badge)", systemImage: "checkmark")
@@ -674,7 +752,7 @@ struct TodayMagazineView: View {
                 #if os(iOS)
                 TodayHaptics.tap()
                 #endif
-                stepDayFromControl(older: false)
+                onStepNewer()
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -692,8 +770,16 @@ struct TodayMagazineView: View {
             .accessibilityLabel("后一期")
         }
     }
+}
 
-    private var refreshMenu: some View {
+/// Leaf trailing refresh menu isolating `isRefreshing` / `isRegeneratingBriefing` / `isTodosGenerating` /
+/// `isGenerating` from `TodayMagazineView` so refresh toggles never trigger `ToolbarBridge` bar rebuilds.
+private struct TodayRefreshMenuButton: View {
+    let store: InterestReadingStore
+    let onRefreshRequested: (() async -> Void)?
+
+    var body: some View {
+        let isBusy = store.isRefreshing || store.isRegeneratingBriefing
         Menu {
             Button {
                 Task {
@@ -749,19 +835,19 @@ struct TodayMagazineView: View {
             .frame(height: 26)
             .contentShape(Rectangle())
             #else
-            Group {
-                if store.isRefreshing || store.isRegeneratingBriefing {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.8)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(MoMoPalette.ink)
+                .opacity(isBusy ? 0 : 1)
+                .overlay {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.8)
+                    }
                 }
-            }
-            .frame(width: 30, height: 30)
-            .contentShape(Rectangle())
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
             #endif
         }
         #if os(macOS)
@@ -770,19 +856,6 @@ struct TodayMagazineView: View {
         .fixedSize()
         .accessibilityLabel("刷新今日刊")
         .accessibilityIdentifier("today.refreshMenu")
-    }
-
-    private func handleURL(_ url: URL) -> OpenURLAction.Result {
-        if DreamMemoryLinkResolver.isMemoryURL(url), let onOpenMemoryURL {
-            onOpenMemoryURL(url)
-            return .handled
-        }
-        #if os(macOS)
-        NSWorkspace.shared.open(url)
-        #else
-        systemOpenURL(url)
-        #endif
-        return .handled
     }
 }
 
@@ -822,25 +895,21 @@ private struct TodayEditionPageView: View {
         return nil
     }
 
-    private var isLiveStoreDay: Bool {
-        isActivePage && store.currentEdition?.day == day
-    }
-
     private var pageTodos: [TodayTodoItem] {
-        if isLiveStoreDay { return store.todos }
-        return edition?.todos ?? []
+        if let edition { return edition.todos }
+        return isActivePage && store.day == day ? store.todos : []
     }
 
     private var pageReadingItems: [InterestReadingItem] {
-        if isLiveStoreDay { return store.items }
-        return edition?.reading.items ?? []
+        if let edition { return edition.reading.items }
+        return isActivePage && store.day == day ? store.items : []
     }
 
     private var showTodosSection: Bool {
         isTodayEdition || !pageTodos.isEmpty || (isActivePage && store.isTodosGenerating)
     }
 
-    private var todaySections: DreamBriefingDocument.TodaySections? {
+    private func resolvedTodaySections() -> DreamBriefingDocument.TodaySections? {
         guard let raw = activeRawMarkdown else { return nil }
         return DreamBriefingDocument.extractTodaySections(
             from: raw,
@@ -848,19 +917,12 @@ private struct TodayEditionPageView: View {
         )
     }
 
-    private var hasNarrativeContent: Bool {
-        guard let sections = todaySections else { return false }
+    private func hasNarrativeContent(in sections: DreamBriefingDocument.TodaySections?) -> Bool {
+        guard let sections else { return false }
         return sections.rhythmSummary != nil
             || !sections.pulseItems.isEmpty
             || sections.extraNarrativeMarkdown != nil
             || sections.narrativeMarkdown != nil
-    }
-
-    private var hasAnyContent: Bool {
-        hasNarrativeContent
-            || !pageTodos.isEmpty
-            || !pageReadingItems.isEmpty
-            || (isActivePage && (store.isTodosGenerating || store.isGenerating))
     }
 
     private var updatedLabel: String {
@@ -877,6 +939,13 @@ private struct TodayEditionPageView: View {
     }
 
     var body: some View {
+        let sections = resolvedTodaySections()
+        let todos = pageTodos
+        let readingItems = pageReadingItems
+        let hasContent = hasNarrativeContent(in: sections)
+            || !todos.isEmpty
+            || !readingItems.isEmpty
+            || (isActivePage && (store.isTodosGenerating || store.isGenerating))
         VStack(alignment: .leading, spacing: 0) {
             // 1. Editorial Serif Date Masthead
             TodayMastheadView(
@@ -894,7 +963,7 @@ private struct TodayEditionPageView: View {
                     .padding(.bottom, 16)
             }
 
-            if !hasAnyContent {
+            if !hasContent {
                 if !isActivePage || store.isLoadingEdition {
                     HStack(spacing: 10) {
                         ProgressView()
@@ -909,14 +978,14 @@ private struct TodayEditionPageView: View {
                 }
             } else {
                 // 2. Open-Paper Rhythm Standfirst ("状态与节律" — No blockquote bar, no tinted box)
-                if let rhythm = todaySections?.rhythmSummary {
+                if let rhythm = sections?.rhythmSummary {
                     TodayRhythmLeadView(text: rhythm)
                         .equatable()
                         .padding(.bottom, rhythmBottomGap)
                 }
 
                 // 3. Today's Pulse ("今日脉络" — 96pt Swiss rail on Mac, inline bold lead on iPhone)
-                if let sections = todaySections,
+                if let sections,
                    (!sections.pulseItems.isEmpty || sections.extraNarrativeMarkdown != nil || (sections.pulseItems.isEmpty && sections.narrativeMarkdown != nil)) {
                     TodayPulseSectionView(
                         pulseItems: sections.pulseItems,
@@ -929,7 +998,7 @@ private struct TodayEditionPageView: View {
                 // 4. Work & Life Todo Section (Pure Direct 1-Tap — Zero "确认", Zero Secondary Menus, Zero Sources)
                 if showTodosSection {
                     TodayTodoBoardSection(
-                        todos: pageTodos,
+                        todos: todos,
                         store: store,
                         isEditable: isActivePage && isTodayEdition,
                         isGenerating: isActivePage && store.isTodosGenerating,
@@ -939,18 +1008,20 @@ private struct TodayEditionPageView: View {
                             onDispatchTodo?(item)
                         }
                     )
+                    .equatable()
                     .padding(.bottom, sectionGap)
                 }
 
                 // 5. "与你关心有关" Flat Editorial Reading Spread
-                let showReadingSection = !pageReadingItems.isEmpty || (isActivePage && (store.isGenerating || isTodayEdition))
+                let showReadingSection = !readingItems.isEmpty || (isActivePage && (store.isGenerating || isTodayEdition))
                 if showReadingSection {
                     InterestReadingSectionView(
                         store: store,
-                        items: pageReadingItems,
+                        items: readingItems,
                         showsRefresh: isActivePage && isTodayEdition,
                         showsRefreshWhenEmpty: isActivePage && isTodayEdition
                     )
+                    .equatable()
                 }
             }
         }
@@ -1202,7 +1273,20 @@ private struct TodayPulseSectionView: View, Equatable {
 
 // MARK: - Work & Life Todo Board (Pure Direct 1-Tap — Zero "确认", Zero Secondary Menus, Zero Sources)
 
-private struct TodayTodoBoardSection: View {
+private struct TodayDeferredSyncBadge: View {
+    let store: InterestReadingStore
+
+    var body: some View {
+        if store.hasDeferredTodoSync {
+            Text("待同步")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(MoMoPalette.muted.opacity(0.65))
+                .accessibilityIdentifier("today.todos.pendingSync")
+        }
+    }
+}
+
+private struct TodayTodoBoardSection: View, Equatable {
     let todos: [TodayTodoItem]
     let store: InterestReadingStore
     let isEditable: Bool
@@ -1212,6 +1296,13 @@ private struct TodayTodoBoardSection: View {
 
     @State private var showAgingBacklog = false
 
+    nonisolated static func == (lhs: TodayTodoBoardSection, rhs: TodayTodoBoardSection) -> Bool {
+        lhs.todos == rhs.todos
+            && lhs.isEditable == rhs.isEditable
+            && lhs.isGenerating == rhs.isGenerating
+            && lhs.canDispatch == rhs.canDispatch
+    }
+
     private var activeTodos: [TodayTodoItem] { todos.filter { !$0.isAgingBacklog } }
     private var workTodos: [TodayTodoItem] { activeTodos.filter { $0.category == .work } }
     private var lifeTodos: [TodayTodoItem] { activeTodos.filter { $0.category == .life } }
@@ -1220,7 +1311,7 @@ private struct TodayTodoBoardSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 Text("今日待办")
                     #if os(iOS)
                     .font(.system(size: 14, weight: .medium))
@@ -1236,12 +1327,7 @@ private struct TodayTodoBoardSection: View {
                         .foregroundStyle(MoMoPalette.muted.opacity(0.65))
                 }
 
-                if store.hasDeferredTodoSync {
-                    Text("待同步")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                        .accessibilityIdentifier("today.todos.pendingSync")
-                }
+                TodayDeferredSyncBadge(store: store)
 
                 Spacer(minLength: 8)
 
@@ -1254,11 +1340,13 @@ private struct TodayTodoBoardSection: View {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .scaleEffect(0.75)
+                                    .frame(width: 12, height: 12)
                             }
                             Text(isGenerating ? String(localized: "梳理中…") : (todos.isEmpty ? String(localized: "梳理") : String(localized: "重新梳理")))
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(MoMoPalette.muted)
                         }
+                        .frame(height: 18)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1266,6 +1354,7 @@ private struct TodayTodoBoardSection: View {
                     .accessibilityIdentifier("today.todos.refresh")
                 }
             }
+            .frame(minHeight: 18)
             .padding(.bottom, 10)
 
             Rectangle()

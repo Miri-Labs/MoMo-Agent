@@ -205,13 +205,16 @@ final class LifeIllustrationImageCache: @unchecked Sendable {
 }
 
 extension LifeIllustration {
-    var caption: String {
+    var clockRange: String {
         let zone = TimeZone(identifier: timezone) ?? .current
         var clock = Date.FormatStyle().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
         clock.timeZone = zone
-        let range = Date(timeIntervalSince1970: windowStart).formatted(clock)
+        return Date(timeIntervalSince1970: windowStart).formatted(clock)
             + "–" + Date(timeIntervalSince1970: windowEnd).formatted(clock)
-        return place.flatMap { $0.isEmpty ? nil : range + " · " + $0 } ?? range
+    }
+
+    var caption: String {
+        place.flatMap { $0.isEmpty ? nil : clockRange + " · " + $0 } ?? clockRange
     }
 
     var dateCaption: String { primaryDay + " · " + caption + (crossesMidnight ? " · " + String(localized: "跨午夜") : "") }
@@ -253,50 +256,254 @@ struct LifeIllustrationImageView: View {
     }
 }
 
-struct LifeIllustrationPlate: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
+enum LifeIllustrationStickerPalette {
+    static func canvas(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.075, green: 0.074, blue: 0.072)
+            : Color(red: 0.969, green: 0.961, blue: 0.941)
+    }
 
-    func body(content: Content) -> some View {
-        content
-            .background(LifeIllustrationPaper.fill(for: colorScheme))
-            .clipShape(Rectangle())
-            .overlay {
-                ZStack {
-                    Rectangle().strokeBorder(MoMoPalette.line, lineWidth: 0.6)
-                    Rectangle().inset(by: 5).strokeBorder(MoMoPalette.line.opacity(0.65), lineWidth: 0.5)
-                }
-                .allowsHitTesting(false)
-            }
+    static func glassTint(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.145, green: 0.142, blue: 0.136).opacity(0.66)
+            : Color(red: 0.992, green: 0.988, blue: 0.978).opacity(0.62)
+    }
+
+    static func hairline(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.085)
+    }
+
+    static func subtlePillFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
+    }
+
+    static func pillShadow(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.40) : Color(red: 0.12, green: 0.10, blue: 0.08).opacity(0.08)
+    }
+
+    static func stickerShadow(for scheme: ColorScheme, lifted: Bool, peeking: Bool) -> (color: Color, radius: CGFloat, y: CGFloat) {
+        if peeking {
+            return (
+                scheme == .dark ? Color.black.opacity(0.32) : Color(red: 0.12, green: 0.10, blue: 0.07).opacity(0.10),
+                9,
+                5
+            )
+        }
+        if lifted {
+            return (
+                scheme == .dark ? Color.black.opacity(0.54) : Color(red: 0.12, green: 0.10, blue: 0.07).opacity(0.22),
+                24,
+                18
+            )
+        }
+        return (
+            scheme == .dark ? Color.black.opacity(0.44) : Color(red: 0.12, green: 0.10, blue: 0.07).opacity(0.14),
+            14,
+            9
+        )
+    }
+
+    static func activeGlassTint(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.08)
     }
 }
 
-struct LifeIllustrationMetadata: View {
-    let illustration: LifeIllustration
-    let position: Int
-    let count: Int
+/// Groups sibling Liquid Glass controls so their refractive edges blend organically on iOS 26 / macOS 26.
+struct LifeIllustrationGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 10
+    @ViewBuilder var content: () -> Content
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 9) {
-                Text(illustration.primaryDay)
-                    .font(.system(.caption2, design: .monospaced))
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(MoMoPalette.surface, in: Capsule())
-                    .accessibilityHidden(true)
-                Text(illustration.caption).font(.system(.caption, design: .monospaced))
-                    .accessibilityLabel(illustration.dateCaption)
-                    .accessibilityIdentifier("lifeIllustration.viewer.caption")
+        if #available(iOS 26, macOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
             }
-            Spacer(minLength: 0)
-            if count > 1 {
-                Text(String(format: "%02d / %02d", position, count))
-                    .font(.system(.caption2, design: .monospaced))
-                    .contentTransition(.numericText())
-                    .fixedSize()
-                    .accessibilityIdentifier("lifeIllustration.viewer.page")
+        } else {
+            content()
+        }
+    }
+}
+
+private struct LifeIllustrationLiquidGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    let tint: Color?
+    let fallbackRegularMaterial: Bool
+    let fallbackFillOpacity: Double
+    let fallbackShadowRadius: CGFloat
+    let fallbackShadowY: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(MoMoPalette.paper, in: shape)
+                .overlay {
+                    shape.strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
+                }
+                .shadow(
+                    color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme),
+                    radius: fallbackShadowRadius,
+                    y: fallbackShadowY
+                )
+        } else if #available(iOS 26, macOS 26, *) {
+            if let tint {
+                if interactive {
+                    content.glassEffect(.regular.tint(tint).interactive(), in: shape)
+                } else {
+                    content.glassEffect(.regular.tint(tint), in: shape)
+                }
+            } else {
+                if interactive {
+                    content.glassEffect(.regular.interactive(), in: shape)
+                } else {
+                    content.glassEffect(.regular, in: shape)
+                }
+            }
+        } else {
+            content
+                .background {
+                    shape
+                        .fill(fallbackRegularMaterial ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.ultraThinMaterial))
+                        .overlay {
+                            shape.fill(LifeIllustrationStickerPalette.glassTint(for: colorScheme).opacity(fallbackFillOpacity))
+                        }
+                        .overlay {
+                            shape.strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.6)
+                        }
+                        .shadow(
+                            color: LifeIllustrationStickerPalette.pillShadow(for: colorScheme),
+                            radius: fallbackShadowRadius,
+                            y: fallbackShadowY
+                        )
+                }
+        }
+    }
+}
+
+extension View {
+    func lifeIllustrationGlassCircle(interactive: Bool = true, tint: Color? = nil) -> some View {
+        modifier(
+            LifeIllustrationLiquidGlassModifier(
+                shape: Circle(),
+                interactive: interactive,
+                tint: tint,
+                fallbackRegularMaterial: false,
+                fallbackFillOpacity: 1.0,
+                fallbackShadowRadius: 10,
+                fallbackShadowY: 2
+            )
+        )
+    }
+
+    func lifeIllustrationGlassCapsule(interactive: Bool = true, tint: Color? = nil) -> some View {
+        modifier(
+            LifeIllustrationLiquidGlassModifier(
+                shape: Capsule(),
+                interactive: interactive,
+                tint: tint,
+                fallbackRegularMaterial: false,
+                fallbackFillOpacity: 1.0,
+                fallbackShadowRadius: 12,
+                fallbackShadowY: 3
+            )
+        )
+    }
+
+    func lifeIllustrationGlassRoundedRect(
+        cornerRadius: CGFloat,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(
+            LifeIllustrationLiquidGlassModifier(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                interactive: interactive,
+                tint: tint,
+                fallbackRegularMaterial: true,
+                fallbackFillOpacity: 1.0,
+                fallbackShadowRadius: 20,
+                fallbackShadowY: 6
+            )
+        )
+    }
+
+    @ViewBuilder
+    func lifeIllustrationGlassEffectID(_ id: String, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self.matchedGeometryEffect(id: id, in: namespace)
+        }
+    }
+}
+
+/// Renders a tight-cropped die-cut sticker directly without any rectangular frame,
+/// optionally casting a whisper-subtle pearlescent sheen strictly masked to the sticker silhouette.
+struct LifeIllustrationBareStickerImage: View {
+    let url: URL
+    var placeholderURL: URL? = nil
+    var sheenOffset: CGSize = .zero
+    var sheenIntensity: Double = 0
+
+    @State private var artwork: PlatformIllustrationImage?
+    @State private var loadedURL: URL?
+
+    private var resolved: PlatformIllustrationImage? {
+        if loadedURL == url, let artwork { return artwork }
+        if let hit = LifeIllustrationImageCache.shared.cachedArtwork(url) { return hit }
+        if let placeholderURL, let hit = LifeIllustrationImageCache.shared.cachedArtwork(placeholderURL) { return hit }
+        if let raw = LifeIllustrationImageCache.shared.cached(url) { return raw }
+        if let placeholderURL, let raw = LifeIllustrationImageCache.shared.cached(placeholderURL) { return raw }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            if let image = resolved {
+                Image(illustration: image)
+                    .resizable()
+                    .scaledToFit()
+                    .overlay {
+                        if sheenIntensity > 0.01 {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .white.opacity(0.46 * sheenIntensity), location: 0.44),
+                                    .init(color: Color(red: 1.0, green: 0.96, blue: 0.88).opacity(0.28 * sheenIntensity), location: 0.56),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: UnitPoint(x: 0.12 + sheenOffset.width * 0.34, y: 0.04 + sheenOffset.height * 0.34),
+                                endPoint: UnitPoint(x: 0.88 + sheenOffset.width * 0.34, y: 0.96 + sheenOffset.height * 0.34)
+                            )
+                            .blendMode(.plusLighter)
+                            .mask {
+                                Image(illustration: image)
+                                    .resizable()
+                                    .scaledToFit()
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(MoMoPalette.muted)
             }
         }
-        .foregroundStyle(MoMoPalette.muted)
+        .task(id: url) {
+            if let hit = LifeIllustrationImageCache.shared.cachedArtwork(url) {
+                loadedURL = url
+                artwork = hit
+                return
+            }
+            let framed = await LifeIllustrationImageCache.shared.loadArtwork(url)
+            guard !Task.isCancelled else { return }
+            loadedURL = url
+            artwork = framed
+        }
     }
 }
 
@@ -389,171 +596,876 @@ struct LifeIllustrationSettingsView: View {
     }
 }
 
-#if os(iOS)
-struct LifeIllustrationViewer: View {
+/// A3「纯粹贴纸叠」— bare die-cut kiss-cut sticker stack with 3D tilt, pearlescent sheen,
+/// omnidirectional flick-to-cycle, gentle fan spread, and pinch/double-tap zoom.
+struct LifeIllustrationStickerStage: View {
     let store: LifeIllustrationStore
-    let initialID: String
-    var referenceDay: String? = nil
-    let showSource: (LifeIllustration) -> Void
-    @State private var selection: String
-    @State private var zoomed = false
-    @State private var failure: String?
-    @Environment(\.dismiss) private var dismiss
+    let items: [LifeIllustration]
+    @Binding var selection: String
+    let dayTitle: String
+    var topChromeInset: CGFloat = 68
+    var showDayInSubtitle: Bool = true
+    var onZoomChanged: ((Bool) -> Void)? = nil
+    let onShowSource: (LifeIllustration) -> Void
+    let onDelete: (LifeIllustration) -> Void
+
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var hoverTilt: CGSize = .zero
+    @State private var isHovering = false
+    @State private var exitingID: String?
+    @State private var exitOffset: CGSize = .zero
+    @State private var exitRotation: Double = 0
+    @State private var exitResetTask: Task<Void, Never>?
+    @State private var isFanned = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var gestureMagnification: CGFloat = 1.0
+    @State private var zoomOffset: CGSize = .zero
+    @State private var zoomDragStart: CGSize = .zero
+    @State private var isZoomPanning = false
+    @State private var hapticCycleTick = 0
+    @State private var hapticFanTick = 0
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(store: LifeIllustrationStore, initialID: String, referenceDay: String? = nil, showSource: @escaping (LifeIllustration) -> Void) {
-        self.store = store
-        self.initialID = initialID
-        self.referenceDay = referenceDay
-        self.showSource = showSource
-        _selection = State(initialValue: initialID)
+    private var selectedIndex: Int {
+        items.firstIndex { $0.id == selection } ?? 0
     }
 
-    private var items: [LifeIllustration] {
-        let day = referenceDay ?? store.items.first { $0.id == initialID }?.primaryDay
-        return store.items.filter { $0.belongs(to: day ?? "") && store.imageURL(for: $0, thumbnail: false) != nil }
-            .sorted { $0.windowStart < $1.windowStart }
+    private var selected: LifeIllustration? {
+        items.indices.contains(selectedIndex) ? items[selectedIndex] : items.first
     }
-    private var selected: LifeIllustration? { items.first { $0.id == selection } }
+
+    private var previousItem: LifeIllustration? {
+        selectedIndex > 0 && items.indices.contains(selectedIndex - 1) ? items[selectedIndex - 1] : nil
+    }
+
+    private var effectiveZoom: CGFloat {
+        max(1.0, min(4.0, zoomScale * gestureMagnification))
+    }
+
+    private var isZoomed: Bool {
+        zoomScale > 1.02 || gestureMagnification > 1.02
+    }
+
+    private var pullProgress: CGFloat {
+        guard isDragging, !isZoomed else { return 0 }
+        return min(1, hypot(dragOffset.width, dragOffset.height) / 115)
+    }
 
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                let side = max(0, min(geometry.size.width - 48, geometry.size.height * 0.50))
-                ScrollView {
-                    VStack(spacing: 14) {
-                        if let selected {
-                            LifeIllustrationMetadata(
-                                illustration: selected,
-                                position: (items.firstIndex(where: { $0.id == selection }) ?? 0) + 1,
-                                count: items.count
+        GeometryReader { geometry in
+            let compactHeight = geometry.size.height < 640
+            #if os(macOS)
+            let stageHeight = max(240, min(geometry.size.height * 0.50, 400))
+            let stickerSide = max(176, min(geometry.size.width * 0.44, stageHeight * 0.84, 332))
+            #else
+            let stageHeight = max(220, min(geometry.size.height * (compactHeight ? 0.39 : 0.43), 356))
+            let stickerSide = max(172, min(geometry.size.width - 96, stageHeight * 0.84, 286))
+            #endif
+
+            ZStack {
+                LifeIllustrationStickerPalette.canvas(for: colorScheme)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if isZoomed {
+                            resetZoom()
+                        } else if isFanned {
+                            toggleFan()
+                        }
+                    }
+
+                VStack(spacing: 0) {
+                    Spacer()
+                        .frame(height: topChromeInset)
+
+                    // Quiet date & page counter line
+                    if selected != nil {
+                        whisperHeader(index: selectedIndex, count: items.count)
+                            .opacity(isZoomed ? 0 : 1)
+                            .animation(.easeOut(duration: 0.18), value: isZoomed)
+                    }
+
+                    Spacer(minLength: compactHeight ? 4 : 10)
+
+                    // Bare Sticker Stack / Fan Stage
+                    ZStack {
+                        if isFanned && items.count > 6 {
+                            fanGridStage(width: geometry.size.width, height: stageHeight)
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        } else {
+                            bareStackStage(
+                                stageSize: CGSize(width: geometry.size.width, height: stageHeight),
+                                stickerSide: stickerSide
                             )
-                            .frame(width: side)
-                            .animation(.snappy(duration: 0.2), value: selection)
-                        }
-                        TabView(selection: $selection) {
-                            ForEach(items) { item in
-                                Group {
-                                    if let url = store.imageURL(for: item, thumbnail: false) {
-                                        LifeIllustrationZoomView(
-                                            url: url,
-                                            placeholderURL: store.imageURL(for: item),
-                                            isSelected: selection == item.id,
-                                            zoomed: Binding(
-                                                get: { selection == item.id && zoomed },
-                                                set: { if selection == item.id { zoomed = $0 } }
-                                            )
-                                        )
-                                        .frame(width: side, height: side)
-                                        .modifier(LifeIllustrationPlate())
-                                    }
-                                }
-                                .tag(item.id)
-                                .contextMenu {
-                                    Button("查看依据", systemImage: "text.alignleft") { dismiss(); showSource(item) }
-                                    Button("删除", systemImage: "trash", role: .destructive) {
-                                        Task {
-                                            do { try await store.delete(item); if items.isEmpty { dismiss() } }
-                                            catch { failure = error.localizedDescription }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .tabViewStyle(.page(indexDisplayMode: .never))
-                        .frame(height: side)
-                        .accessibilityIdentifier("lifeIllustration.viewer.image")
-
-                        if items.count > 1 {
-                            stickerSwitcherBar(width: side)
                         }
 
-                        if let selected {
-                            let index = items.firstIndex { $0.id == selected.id } ?? 0
-                            LifeIllustrationDetailView(illustration: selected, previous: index > 0 ? items[index - 1] : nil) {
-                                dismiss(); showSource(selected)
-                            }
-                            .padding(.horizontal, 24)
-                            .animation(.snappy(duration: 0.2), value: selection)
+                        #if os(macOS)
+                        if items.count > 1 && !isFanned && !isZoomed {
+                            macSideNavigationArrows(width: geometry.size.width)
                         }
+                        #endif
                     }
-                    .padding(.vertical, 16)
                     .frame(maxWidth: .infinity)
-                }
-                .background {
-                    VerticalPullDismissInstaller(enabled: !zoomed) { dismiss() }
-                }
-            }
-            .background(MoMoPalette.canvas)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
-                        .accessibilityIdentifier("lifeIllustration.viewer.close")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if let selected, let url = store.imageURL(for: selected, thumbnail: false) {
-                        ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }.labelStyle(.iconOnly)
-                            .accessibilityIdentifier("lifeIllustration.viewer.share")
+                    .frame(height: stageHeight)
+                    .zIndex(isZoomed ? 50 : 10)
+
+                    Spacer(minLength: compactHeight ? 6 : 12)
+
+                    // Serene Bottom Editorial Details & Actions
+                    if let selected {
+                        bottomDetails(for: selected, previous: previousItem, compact: compactHeight)
+                            .opacity(isZoomed ? 0.06 : 1)
+                            .allowsHitTesting(!isZoomed)
+                            .animation(.easeOut(duration: 0.18), value: isZoomed)
                     }
+
+                    Spacer(minLength: compactHeight ? 10 : 18)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Minimal Liquid Glass zoom-reset pill when zoomed in
+                if isZoomed {
+                    VStack {
+                        Spacer()
+                        lifeIllustrationPillButton(
+                            title: "还原大小",
+                            systemImage: "arrow.down.right.and.arrow.up.left",
+                            active: false
+                        ) {
+                            resetZoom()
+                        }
+                        .padding(.bottom, 28)
+                        .accessibilityIdentifier("lifeIllustration.viewer.resetZoom")
+                    }
+                    .zIndex(60)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("lifeIllustration.viewer")
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.72), trigger: hapticCycleTick)
+        .sensoryFeedback(.selection, trigger: hapticFanTick)
         .task(id: items.map(\.id)) {
-            // Pre-decode all full-size stickers of this day off the main thread so swiping is 120Hz-smooth.
             for item in items {
                 if Task.isCancelled { return }
                 if let url = store.imageURL(for: item, thumbnail: false) {
-                    _ = await LifeIllustrationImageCache.shared.load(url)
+                    _ = await LifeIllustrationImageCache.shared.loadArtwork(url)
                 }
             }
         }
-        .onChange(of: selection) { zoomed = false }
-        .onChange(of: items.map(\.id)) { _, ids in
-            if ids.isEmpty { dismiss() }
-            else if !ids.contains(selection), let first = ids.first { selection = first }
+        .onChange(of: selection) { _, _ in
+            if isZoomed {
+                zoomScale = 1.0
+                gestureMagnification = 1.0
+                zoomOffset = .zero
+                onZoomChanged?(false)
+            }
         }
-        .alert("操作未完成", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("好", role: .cancel) { failure = nil }
-        } message: { Text(failure ?? "") }
+        .onChange(of: isZoomed) { _, zoomed in
+            onZoomChanged?(zoomed)
+        }
+        .onDisappear {
+            exitResetTask?.cancel()
+            exitResetTask = nil
+        }
     }
 
-    private func stickerSwitcherBar(width: CGFloat) -> some View {
+    private func whisperHeader(index: Int, count: Int) -> some View {
+        HStack(spacing: 6) {
+            if showDayInSubtitle && !dayTitle.isEmpty {
+                Text(dayTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+            }
+            if showDayInSubtitle && !dayTitle.isEmpty && count > 1 {
+                Text("·")
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+            }
+            if count > 1 {
+                Text(String(format: "%02d / %02d", index + 1, count))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .contentTransition(.numericText())
+                    .accessibilityIdentifier("lifeIllustration.viewer.page")
+            }
+        }
+        .frame(height: 20)
+        .animation(.snappy(duration: 0.22), value: selection)
+    }
+
+    @ViewBuilder
+    private func bareStackStage(stageSize: CGSize, stickerSide: CGFloat) -> some View {
+        let count = items.count
+        ZStack {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                let rank = (index - selectedIndex + count) % max(1, count)
+                let isExiting = exitingID == item.id
+                let isFront = rank == 0 && !isExiting
+
+                if isFanned || isExiting || rank <= 2 {
+                    stickerCard(
+                        item: item,
+                        index: index,
+                        rank: rank,
+                        isFront: isFront,
+                        isExiting: isExiting,
+                        stageSize: stageSize,
+                        stickerSide: stickerSide
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: "stickerStage")
+    }
+
+    @ViewBuilder
+    private func stickerCard(
+        item: LifeIllustration,
+        index: Int,
+        rank: Int,
+        isFront: Bool,
+        isExiting: Bool,
+        stageSize: CGSize,
+        stickerSide: CGFloat
+    ) -> some View {
+        let fullURL = store.imageURL(for: item, thumbnail: false)
+        let thumbURL = store.imageURL(for: item)
+        let pose = cardPose(index: index, rank: rank, isFront: isFront, isExiting: isExiting, stageSize: stageSize)
+        let shadow = LifeIllustrationStickerPalette.stickerShadow(
+            for: colorScheme,
+            lifted: isFront && (isDragging || isZoomed),
+            peeking: !isFanned && !isFront && !isExiting
+        )
+        let tilt = activeTilt(isFront: isFront)
+        let sheen = activeSheen(isFront: isFront)
+
+        Group {
+            if let url = fullURL ?? thumbURL {
+                LifeIllustrationBareStickerImage(
+                    url: url,
+                    placeholderURL: thumbURL,
+                    sheenOffset: sheen.offset,
+                    sheenIntensity: sheen.intensity
+                )
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 32))
+                    .foregroundStyle(MoMoPalette.muted)
+            }
+        }
+        .frame(width: stickerSide, height: stickerSide)
+        .overlay(alignment: .bottom) {
+            if isFanned && item.id == selection {
+                Capsule()
+                    .fill(MoMoPalette.ink.opacity(0.65))
+                    .frame(width: 18, height: 3)
+                    .offset(y: 12)
+                    .transition(.opacity.combined(with: .scale))
+            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.summary ?? item.caption)
+        .accessibilityIdentifier(isFront && !isFanned ? "lifeIllustration.viewer.image" : "lifeIllustration.stack.card.\(item.id)")
+        .accessibilityAddTraits(isFanned ? [.isButton] : [])
+        .onTapGesture(count: 2) {
+            guard isFront, !isFanned else { return }
+            toggleDoubleTapZoom()
+        }
+        .onTapGesture {
+            if isFanned {
+                selectFromFan(item)
+            } else if !isFront && !isExiting {
+                selectDirectly(item)
+            }
+        }
+        .gesture(isFront && !isFanned ? stackDragGesture(stickerSide: stickerSide) : nil)
+        .simultaneousGesture(isFront && !isFanned ? magnifyGesture : nil)
+        #if os(macOS)
+        .onContinuousHover { phase in
+            guard isFront, !isFanned, !isDragging, !isZoomed else {
+                if isHovering {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        isHovering = false
+                        hoverTilt = .zero
+                    }
+                }
+                return
+            }
+            switch phase {
+            case .active(let location):
+                let nx = max(-1, min(1, (location.x / max(1, stickerSide)) * 2 - 1))
+                let ny = max(-1, min(1, (location.y / max(1, stickerSide)) * 2 - 1))
+                isHovering = true
+                hoverTilt = CGSize(width: nx, height: ny)
+            case .ended:
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) {
+                    isHovering = false
+                    hoverTilt = .zero
+                }
+            }
+        }
+        #endif
+        .contextMenu {
+            if !isZoomed {
+                Button("放大查看", systemImage: "plus.magnifyingglass") {
+                    toggleDoubleTapZoom()
+                }
+            }
+            Button("查看转录", systemImage: "text.alignleft") {
+                onShowSource(item)
+            }
+            Button("删除", systemImage: "trash", role: .destructive) {
+                onDelete(item)
+            }
+        }
+        .scaleEffect(pose.scale * (isFront && !isFanned ? effectiveZoom : 1.0))
+        .rotationEffect(.degrees(pose.rotation))
+        .rotation3DEffect(
+            .degrees(reduceMotion ? 0 : tilt.x),
+            axis: (x: 1, y: 0, z: 0),
+            perspective: 0.45
+        )
+        .rotation3DEffect(
+            .degrees(reduceMotion ? 0 : tilt.y),
+            axis: (x: 0, y: 1, z: 0),
+            perspective: 0.45
+        )
+        .shadow(color: shadow.color, radius: shadow.radius, x: 0, y: shadow.y)
+        .offset(
+            x: pose.offset.width + (isFront && !isFanned ? zoomOffset.width : 0),
+            y: pose.offset.height + (isFront && !isFanned ? zoomOffset.height : 0)
+        )
+        .opacity(pose.opacity)
+        .zIndex(pose.zIndex)
+        .animation(
+            isDragging || isZoomPanning
+                ? .interactiveSpring(response: 0.22, dampingFraction: 0.86)
+                : (reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.44, dampingFraction: 0.78)),
+            value: isFanned
+        )
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.42, dampingFraction: 0.80),
+            value: selection
+        )
+    }
+
+    private struct CardPose {
+        let offset: CGSize
+        let rotation: Double
+        let scale: CGFloat
+        let opacity: Double
+        let zIndex: Double
+    }
+
+    private func cardPose(index: Int, rank: Int, isFront: Bool, isExiting: Bool, stageSize: CGSize) -> CardPose {
+        if isExiting {
+            return CardPose(
+                offset: exitOffset,
+                rotation: exitRotation,
+                scale: 0.90,
+                opacity: 0,
+                zIndex: 140
+            )
+        }
+
+        if isFanned {
+            let slot = fanSlot(index: index, count: items.count, stageSize: stageSize)
+            let isSelected = items.indices.contains(index) && items[index].id == selection
+            return CardPose(
+                offset: slot.offset,
+                rotation: slot.rotation,
+                scale: slot.scale * (isSelected ? 1.07 : 1.0),
+                opacity: 1.0,
+                zIndex: isSelected ? 60 : Double(10 + index)
+            )
+        }
+
+        if isFront {
+            let dragRot = Double(dragOffset.width * 0.042)
+            return CardPose(
+                offset: isZoomed ? .zero : dragOffset,
+                rotation: isZoomed ? 0 : dragRot,
+                scale: isDragging && !isZoomed ? 1.03 : 1.0,
+                opacity: 1.0,
+                zIndex: 100
+            )
+        }
+
+        // Peeking background stickers smoothly pull forward as the top sticker is dragged away
+        let p = pullProgress
+        if rank == 1 {
+            return CardPose(
+                offset: CGSize(
+                    width: lerp(42, 6, p),
+                    height: lerp(14, 3, p)
+                ),
+                rotation: lerp(10.5, 1.5, Double(p)),
+                scale: lerp(0.84, 0.95, p),
+                opacity: isZoomed ? 0 : Double(lerp(0.60, 0.92, p)),
+                zIndex: 90
+            )
+        }
+
+        if rank == 2 {
+            return CardPose(
+                offset: CGSize(
+                    width: lerp(-38, 22, p),
+                    height: lerp(22, 16, p)
+                ),
+                rotation: lerp(-10.5, 4.5, Double(p)),
+                scale: lerp(0.75, 0.82, p),
+                opacity: isZoomed ? 0 : Double(lerp(0.34, 0.54, p)),
+                zIndex: 80
+            )
+        }
+
+        return CardPose(
+            offset: CGSize(width: 0, height: 24),
+            rotation: 0,
+            scale: 0.68,
+            opacity: 0,
+            zIndex: 50
+        )
+    }
+
+    private func fanSlot(index: Int, count: Int, stageSize: CGSize) -> (offset: CGSize, rotation: Double, scale: CGFloat) {
+        let w = stageSize.width
+        let h = stageSize.height
+        switch count {
+        case 2:
+            let dx = min(w * 0.22, 98)
+            return index == 0
+                ? (CGSize(width: -dx, height: 6), -6.5, 0.62)
+                : (CGSize(width: dx, height: -4), 6.5, 0.62)
+        case 3:
+            let dx = min(w * 0.29, 134)
+            let offsets: [CGSize] = [
+                CGSize(width: -dx, height: 18),
+                CGSize(width: 0, height: -14),
+                CGSize(width: dx, height: 18)
+            ]
+            let angles: [Double] = [-11, 0, 11]
+            return (offsets[index], angles[index], 0.52)
+        case 4:
+            let dx = min(w * 0.22, 108)
+            let dy = min(h * 0.23, 80)
+            let offsets: [CGSize] = [
+                CGSize(width: -dx, height: -dy),
+                CGSize(width: dx, height: -dy + 6),
+                CGSize(width: -dx + 6, height: dy),
+                CGSize(width: dx - 4, height: dy - 4)
+            ]
+            let angles: [Double] = [-5.5, 4.5, 4.0, -5.0]
+            return (offsets[index], angles[index], 0.49)
+        case 5:
+            let dxTop = min(w * 0.29, 134)
+            let dxBot = min(w * 0.17, 78)
+            let dy = min(h * 0.22, 76)
+            let offsets: [CGSize] = [
+                CGSize(width: -dxTop, height: -dy + 4),
+                CGSize(width: 0, height: -dy - 6),
+                CGSize(width: dxTop, height: -dy + 4),
+                CGSize(width: -dxBot, height: dy + 2),
+                CGSize(width: dxBot, height: dy + 2)
+            ]
+            let angles: [Double] = [-7.0, 0.5, 7.0, -4.5, 4.5]
+            return (offsets[index], angles[index], 0.42)
+        default:
+            let dx = min(w * 0.29, 134)
+            let dy = min(h * 0.22, 76)
+            let row = index / 3
+            let col = index % 3
+            let x = CGFloat(col - 1) * dx
+            let y = (row == 0 ? -dy : dy) + (col == 1 ? -5 : 4)
+            let angles: [Double] = [-6.5, 1.5, 6.5, 4.5, -2.5, -5.5]
+            return (CGSize(width: x, height: y), angles[index % angles.count], 0.40)
+        }
+    }
+
+    private func fanGridStage(width: CGFloat, height: CGFloat) -> some View {
+        let columnCount = width >= 540 ? 4 : 3
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: columnCount)
+        return ScrollView(.vertical, showsIndicators: false) {
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(items) { item in
+                    let active = item.id == selection
+                    Button {
+                        selectFromFan(item)
+                    } label: {
+                        VStack(spacing: 6) {
+                            if let url = store.imageURL(for: item, thumbnail: false) ?? store.imageURL(for: item) {
+                                LifeIllustrationBareStickerImage(url: url, placeholderURL: store.imageURL(for: item))
+                                    .frame(width: 92, height: 92)
+                                    .rotationEffect(.degrees(item.stickerAngle))
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.13),
+                                        radius: active ? 12 : 6,
+                                        y: active ? 6 : 3
+                                    )
+                                    .scaleEffect(active ? 1.06 : 0.96)
+                            }
+                            Text(item.clock(item.windowStart))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(active ? MoMoPalette.ink : MoMoPalette.muted)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("lifeIllustration.stack.card.\(item.id)")
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+        }
+        .frame(height: height)
+    }
+
+    private func activeTilt(isFront: Bool) -> (x: Double, y: Double) {
+        guard isFront, !isFanned, !isZoomed else { return (0, 0) }
+        if isDragging {
+            let pitch = max(-14, min(14, Double(-dragOffset.height / 14)))
+            let yaw = max(-14, min(14, Double(dragOffset.width / 14)))
+            return (pitch, yaw)
+        }
+        if isHovering {
+            return (Double(-hoverTilt.height * 7.5), Double(hoverTilt.width * 7.5))
+        }
+        return (0, 0)
+    }
+
+    private func activeSheen(isFront: Bool) -> (offset: CGSize, intensity: Double) {
+        guard isFront, !isFanned, !isZoomed, !reduceMotion else { return (.zero, 0) }
+        let cap = colorScheme == .dark ? 0.42 : 0.34
+        if isDragging {
+            let nx = max(-1, min(1, dragOffset.width / 110))
+            let ny = max(-1, min(1, dragOffset.height / 110))
+            let strength = min(1.0, Double(hypot(nx, ny))) * cap
+            return (CGSize(width: nx, height: ny), strength)
+        }
+        if isHovering {
+            let strength = min(1.0, Double(hypot(hoverTilt.width, hoverTilt.height))) * (cap * 0.72)
+            return (hoverTilt, strength)
+        }
+        return (.zero, 0)
+    }
+
+    private func stackDragGesture(stickerSide: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("stickerStage"))
+            .onChanged { value in
+                if isZoomed {
+                    if !isZoomPanning {
+                        isZoomPanning = true
+                        zoomDragStart = zoomOffset
+                    }
+                    let limit = max(40, (effectiveZoom - 1) * stickerSide * 0.65)
+                    let nextX = max(-limit, min(limit, zoomDragStart.width + value.translation.width))
+                    let nextY = max(-limit, min(limit, zoomDragStart.height + value.translation.height))
+                    zoomOffset = CGSize(width: nextX, height: nextY)
+                    return
+                }
+                isDragging = true
+                let t = value.translation
+                if items.count <= 1 {
+                    // Gentle tactile rubber-band resistance for single-sticker days
+                    dragOffset = CGSize(width: t.width * 0.42, height: t.height * 0.42)
+                } else {
+                    dragOffset = t
+                }
+            }
+            .onEnded { value in
+                if isZoomed {
+                    isZoomPanning = false
+                    return
+                }
+                let t = value.translation
+                let p = value.predictedEndTranslation
+                let dist = hypot(t.width, t.height)
+                let predDist = hypot(p.width, p.height)
+
+                if items.count > 1, (dist > 62 || predDist > 135) {
+                    let isRightwardSwipe = (t.width > 52 && t.width > abs(t.height) * 0.82)
+                        || (p.width > 125 && p.width > abs(p.height) * 0.82)
+                    let delta = isRightwardSwipe ? -1 : 1
+                    flickActiveSticker(delta: delta, translation: t, predicted: p)
+                } else {
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.72)) {
+                        dragOffset = .zero
+                        isDragging = false
+                    }
+                }
+            }
+    }
+
+    private var magnifyGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard !isFanned else { return }
+                gestureMagnification = value.magnification
+            }
+            .onEnded { value in
+                guard !isFanned else { return }
+                let target = max(1.0, min(4.0, zoomScale * value.magnification))
+                withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.32, dampingFraction: 0.85)) {
+                    gestureMagnification = 1.0
+                    if target < 1.08 {
+                        zoomScale = 1.0
+                        zoomOffset = .zero
+                    } else {
+                        zoomScale = target
+                    }
+                }
+            }
+    }
+
+    private func flickActiveSticker(delta: Int, translation: CGSize, predicted: CGSize) {
+        guard items.count > 1, let active = selected else { return }
+        let nextIndex = (selectedIndex + delta + items.count) % items.count
+        let nextItem = items[nextIndex]
+
+        let vx = abs(predicted.width) > abs(translation.width) ? predicted.width : translation.width
+        let vy = abs(predicted.height) > abs(translation.height) ? predicted.height : translation.height
+        let norm = max(1, hypot(vx, vy))
+        let ux = vx / norm
+        let uy = vy / norm
+        let flyTarget = CGSize(width: ux * 330, height: uy * 260)
+
+        exitResetTask?.cancel()
+        exitingID = active.id
+        exitOffset = dragOffset
+        exitRotation = Double(dragOffset.width * 0.042)
+        dragOffset = .zero
+        isDragging = false
+        hapticCycleTick += 1
+
+        withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.40, dampingFraction: 0.82)) {
+            exitOffset = flyTarget
+            exitRotation = Double(ux * 18)
+            selection = nextItem.id
+        }
+
+        let flownID = active.id
+        exitResetTask = Task {
+            try? await Task.sleep(for: .milliseconds(210))
+            guard !Task.isCancelled, exitingID == flownID else { return }
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                exitingID = nil
+                exitOffset = .zero
+                exitRotation = 0
+            }
+        }
+    }
+
+    private func stepBy(_ delta: Int) {
+        guard items.count > 1 else { return }
+        let direction: CGFloat = delta > 0 ? -1 : 1
+        flickActiveSticker(
+            delta: delta,
+            translation: CGSize(width: direction * 90, height: -18),
+            predicted: CGSize(width: direction * 220, height: -36)
+        )
+    }
+
+    private func selectDirectly(_ item: LifeIllustration) {
+        hapticCycleTick += 1
+        withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.40, dampingFraction: 0.80)) {
+            selection = item.id
+        }
+    }
+
+    private func selectFromFan(_ item: LifeIllustration) {
+        hapticFanTick += 1
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.44, dampingFraction: 0.80)) {
+            selection = item.id
+            isFanned = false
+        }
+    }
+
+    private func toggleFan() {
+        guard items.count > 1 else { return }
+        hapticFanTick += 1
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.44, dampingFraction: 0.80)) {
+            isFanned.toggle()
+        }
+    }
+
+    private func toggleDoubleTapZoom() {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.34, dampingFraction: 0.86)) {
+            if isZoomed {
+                zoomScale = 1.0
+                gestureMagnification = 1.0
+                zoomOffset = .zero
+            } else {
+                zoomScale = 2.4
+                zoomOffset = .zero
+            }
+        }
+    }
+
+    private func resetZoom() {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.32, dampingFraction: 0.86)) {
+            zoomScale = 1.0
+            gestureMagnification = 1.0
+            zoomOffset = .zero
+        }
+    }
+
+    @ViewBuilder
+    private func bottomDetails(for item: LifeIllustration, previous: LifeIllustration?, compact: Bool) -> some View {
+        VStack(spacing: compact ? 8 : 11) {
+            // Clock + stay + place
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(item.clockRange)
+                        .font(.system(size: 12, design: .monospaced))
+                    if item.placeStart != nil {
+                        Text("·")
+                        Text(item.stayCaption)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                }
+                .foregroundStyle(MoMoPalette.muted)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(item.dateCaption)
+                .accessibilityIdentifier("lifeIllustration.viewer.caption")
+
+                if let place = item.place, !place.isEmpty {
+                    Text(place)
+                        .font(.system(size: compact ? 16 : 17, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .lineLimit(1)
+                }
+
+                if let previous, let departure = previous.placeEnd, let arrival = item.placeStart,
+                   arrival >= departure, let prevPlace = previous.place, !prevPlace.isEmpty, prevPlace != item.place {
+                    Text("\(prevPlace) \(previous.clock(departure)) → \(item.clock(arrival))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.85))
+                        .lineLimit(1)
+                }
+            }
+
+            if let summary = item.summary, !summary.isEmpty {
+                Text(summary)
+                    .font(.system(size: compact ? 14 : 14.5))
+                    .lineSpacing(4.5)
+                    .foregroundStyle(MoMoPalette.ink.opacity(0.86))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(compact ? 3 : 4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 380)
+                    .accessibilityIdentifier("lifeIllustration.viewer.summary")
+            }
+
+            // Symmetrical Liquid Glass action row: [ Share ] [ Fan Spread ] [ Transcript ]
+            let shareURL = store.imageURL(for: item, thumbnail: false) ?? store.imageURL(for: item)
+            let sideMinWidth: CGFloat = {
+                #if os(iOS)
+                items.count > 1 ? 78 : 96
+                #else
+                items.count > 1 ? 68 : 84
+                #endif
+            }()
+
+            LifeIllustrationGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    if let shareURL {
+                        ShareLink(item: shareURL) {
+                            pillLabel(title: "分享", systemImage: "square.and.arrow.up")
+                                .frame(minWidth: sideMinWidth)
+                                .lifeIllustrationGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("分享")
+                        #if os(macOS)
+                        .help("分享贴纸")
+                        #endif
+                        .accessibilityIdentifier("lifeIllustration.viewer.share")
+                    }
+
+                    if items.count > 1 {
+                        Button {
+                            toggleFan()
+                        } label: {
+                            pillLabel(
+                                title: isFanned ? "收拢叠放" : "轻扇展开",
+                                systemImage: isFanned ? "rectangle.stack" : "square.grid.2x2"
+                            )
+                            .lifeIllustrationGlassCapsule(
+                                interactive: true,
+                                tint: isFanned ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("lifeIllustration.stack.fan")
+                    }
+
+                    Button {
+                        onShowSource(item)
+                    } label: {
+                        pillLabel(title: "转录", systemImage: "text.alignleft")
+                            .frame(minWidth: sideMinWidth)
+                            .lifeIllustrationGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看转录")
+                    .accessibilityIdentifier("lifeIllustration.viewer.source")
+                }
+            }
+            .padding(.top, 2)
+
+            // Whisper capsule pagination dots
+            if items.count > 1 {
+                whisperPaginationDots
+            }
+        }
+        .padding(.horizontal, 28)
+        .frame(maxWidth: 520)
+        .animation(.snappy(duration: 0.22), value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("lifeIllustration.viewer.detail")
+    }
+
+    private var whisperPaginationDots: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(items) { item in
                         let active = item.id == selection
                         Button {
-                            withAnimation(.snappy(duration: 0.22)) {
-                                selection = item.id
+                            if isFanned {
+                                selectFromFan(item)
+                            } else {
+                                selectDirectly(item)
                             }
                         } label: {
-                            if let thumb = store.imageURL(for: item) {
-                                LifeIllustrationImageView(url: thumb)
-                                    .frame(width: 40, height: 40)
-                                    .padding(4)
-                                    .background(LifeIllustrationPaper.fill(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .strokeBorder(
-                                                active ? MoMoPalette.ink.opacity(0.65) : MoMoPalette.line,
-                                                lineWidth: active ? 1.2 : 0.6
-                                            )
-                                    }
-                                    .scaleEffect(active ? 1.0 : 0.94)
-                                    .opacity(active ? 1.0 : 0.68)
-                            }
+                            Capsule()
+                                .fill(active ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.20))
+                                .frame(width: active ? 20 : 6, height: 6)
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 2)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .id(item.id)
                         .accessibilityLabel(item.dateCaption)
+                        .accessibilityAddTraits(active ? [.isSelected] : [])
                         .accessibilityIdentifier("lifeIllustration.viewer.thumb.\(item.id)")
                     }
                 }
-                .padding(.horizontal, 2)
-                .padding(.vertical, 2)
+                .padding(.horizontal, 8)
             }
-            .frame(width: width)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: 260)
             .onChange(of: selection) { _, newID in
                 withAnimation(.snappy(duration: 0.22)) {
                     proxy.scrollTo(newID, anchor: .center)
@@ -561,10 +1473,112 @@ struct LifeIllustrationViewer: View {
             }
         }
     }
+
+    #if os(macOS)
+    private func macSideNavigationArrows(width: CGFloat) -> some View {
+        LifeIllustrationGlassContainer(spacing: 12) {
+            HStack {
+                Button {
+                    stepBy(-1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.82))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                        .lifeIllustrationGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.leftArrow, modifiers: [])
+                .help("上一张")
+                .accessibilityLabel("上一幅")
+                .accessibilityIdentifier("lifeIllustration.viewer.previous")
+
+                Spacer()
+
+                Button {
+                    stepBy(1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.82))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                        .lifeIllustrationGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.rightArrow, modifiers: [])
+                .help("下一张")
+                .accessibilityLabel("下一幅")
+                .accessibilityIdentifier("lifeIllustration.viewer.next")
+            }
+        }
+        .padding(.horizontal, max(20, min(64, width * 0.08)))
+    }
+    #endif
+
+    private func pillLabel(title: LocalizedStringKey, systemImage: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(MoMoPalette.ink)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .contentShape(Capsule())
+    }
+
+    @ViewBuilder
+    private func lifeIllustrationPillButton(
+        title: LocalizedStringKey,
+        systemImage: String,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            pillLabel(title: title, systemImage: systemImage)
+                .lifeIllustrationGlassCapsule(
+                    interactive: true,
+                    tint: active ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
+        a + (b - a) * t
+    }
+
+    private func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double {
+        a + (b - a) * t
+    }
 }
 
-// Strictly vertical downward pan recognizer so horizontal TabView swipes never contend with SwiftUI DragGesture.
-private struct VerticalPullDismissInstaller: UIViewRepresentable {
+/// Standalone sticker viewer wrapper (delegates to the unified peer experience when needed or hosts `LifeIllustrationStickerStage` directly).
+struct LifeIllustrationViewer: View {
+    let store: LifeIllustrationStore
+    let initialID: String
+    var referenceDay: String? = nil
+    var close: (() -> Void)? = nil
+    let showSource: (LifeIllustration) -> Void
+
+    var body: some View {
+        LifeIllustrationJourneyMapView(
+            store: store,
+            initialID: initialID,
+            referenceDay: referenceDay,
+            close: close,
+            showSource: showSource
+        )
+    }
+}
+
+#if os(iOS)
+// Strictly vertical downward pan recognizer for quiet top-bar/background pull-to-dismiss.
+struct VerticalPullDismissInstaller: UIViewRepresentable {
     let enabled: Bool
     let onDismiss: () -> Void
 
@@ -580,6 +1594,11 @@ private struct VerticalPullDismissInstaller: UIViewRepresentable {
         context.coordinator.enabled = enabled
         context.coordinator.onDismiss = onDismiss
         uiView.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: PassthroughInstallerView, coordinator: Coordinator) {
+        coordinator.enabled = false
+        coordinator.recognizer.view?.removeGestureRecognizer(coordinator.recognizer)
     }
 
     final class PassthroughInstallerView: UIView {
@@ -614,6 +1633,10 @@ private struct VerticalPullDismissInstaller: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard enabled, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            let location = pan.location(in: pan.view)
+            let height = pan.view?.bounds.height ?? 0
+            // Only activate from the quiet top chrome zone so dragging stickers in the center never collides with dismiss.
+            guard location.y < max(150, height * 0.22) else { return false }
             let v = pan.velocity(in: pan.view)
             return v.y > 0 && abs(v.y) > abs(v.x) * 1.6
         }
@@ -631,415 +1654,4 @@ private struct VerticalPullDismissInstaller: UIViewRepresentable {
         }
     }
 }
-
-// UIScrollView keeps pinch zoom and image panning native, without tearing down pages during horizontal swipes.
-struct LifeIllustrationZoomView: UIViewRepresentable {
-    let url: URL
-    var placeholderURL: URL? = nil
-    var isSelected: Bool = true
-    @Binding var zoomed: Bool
-
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    func makeUIView(context: Context) -> ImageScrollView {
-        let scroll = ImageScrollView()
-        scroll.delegate = context.coordinator
-        scroll.minimumZoomScale = 1
-        scroll.maximumZoomScale = 5
-        scroll.panGestureRecognizer.isEnabled = false
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.showsVerticalScrollIndicator = false
-        scroll.imageView.contentMode = .scaleAspectFit
-        scroll.addSubview(scroll.imageView)
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        scroll.addGestureRecognizer(doubleTap)
-        context.coordinator.loadImage(into: scroll, url: url, placeholderURL: placeholderURL)
-        return scroll
-    }
-
-    func updateUIView(_ scroll: ImageScrollView, context: Context) {
-        context.coordinator.parent = self
-        if context.coordinator.url != url {
-            context.coordinator.url = url
-            scroll.setZoomScale(1, animated: false)
-            scroll.panGestureRecognizer.isEnabled = false
-            context.coordinator.loadImage(into: scroll, url: url, placeholderURL: placeholderURL)
-        } else if !isSelected, scroll.zoomScale > 1.001 {
-            scroll.setZoomScale(1, animated: false)
-            scroll.panGestureRecognizer.isEnabled = false
-        }
-    }
-
-    final class ImageScrollView: UIScrollView {
-        let imageView = UIImageView()
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            if zoomScale == 1 { imageView.frame = bounds; contentSize = bounds.size }
-        }
-    }
-
-    @MainActor final class Coordinator: NSObject, UIScrollViewDelegate {
-        var parent: LifeIllustrationZoomView
-        var url: URL
-        private var loadTask: Task<Void, Never>?
-
-        init(parent: LifeIllustrationZoomView) { self.parent = parent; url = parent.url }
-
-        func loadImage(into scroll: ImageScrollView, url: URL, placeholderURL: URL?) {
-            loadTask?.cancel()
-            if let hit = LifeIllustrationImageCache.shared.cached(url) {
-                scroll.imageView.image = hit
-                return
-            }
-            if let placeholderURL, let thumb = LifeIllustrationImageCache.shared.cached(placeholderURL) {
-                scroll.imageView.image = thumb
-            }
-            loadTask = Task { [weak scroll] in
-                guard let decoded = await LifeIllustrationImageCache.shared.load(url),
-                      !Task.isCancelled, let scroll else { return }
-                scroll.imageView.image = decoded
-            }
-        }
-
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? { (scrollView as? ImageScrollView)?.imageView }
-
-        func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            let zoomed = scrollView.zoomScale > 1.01
-            scrollView.panGestureRecognizer.isEnabled = zoomed
-            parent.zoomed = zoomed
-        }
-
-        @objc func doubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let scroll = gesture.view as? ImageScrollView else { return }
-            if scroll.zoomScale > 1.01 {
-                scroll.setZoomScale(1, animated: true)
-            } else {
-                let center = gesture.location(in: scroll.imageView)
-                let size = CGSize(width: scroll.bounds.width / 2.5, height: scroll.bounds.height / 2.5)
-                scroll.zoom(to: CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
-                                      width: size.width, height: size.height), animated: true)
-            }
-        }
-    }
-}
-#elseif os(macOS)
-struct LifeIllustrationViewer: View {
-    let store: LifeIllustrationStore
-    let initialID: String
-    let referenceDay: String?
-    var close: (() -> Void)?
-    let showSource: (LifeIllustration) -> Void
-    @State private var selection: String
-    @State private var failure: String?
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.locale) private var locale
-
-    init(store: LifeIllustrationStore, initialID: String, referenceDay: String? = nil,
-         close: (() -> Void)? = nil, showSource: @escaping (LifeIllustration) -> Void) {
-        self.store = store
-        self.initialID = initialID
-        self.referenceDay = referenceDay
-        self.close = close
-        self.showSource = showSource
-        _selection = State(initialValue: initialID)
-    }
-
-    private var items: [LifeIllustration] {
-        let day = referenceDay ?? store.items.first { $0.id == initialID }?.primaryDay
-        return store.items.filter { $0.belongs(to: day ?? "") }.sorted { $0.windowStart < $1.windowStart }
-    }
-
-    private var selected: LifeIllustration? { items.first { $0.id == selection } ?? items.first }
-    private var selectedIndex: Int { items.firstIndex { $0.id == selected?.id } ?? 0 }
-
-    private var dayTitle: String {
-        let day = referenceDay ?? selected?.primaryDay ?? ""
-        let parts = day.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3, let date = Calendar.current.date(from:
-            DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)) else { return day }
-        return date.formatted(.dateTime.locale(locale).month().day().weekday())
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Button("返回", systemImage: "chevron.left", action: closeViewer)
-                    .labelStyle(.iconOnly).keyboardShortcut(.cancelAction)
-                    .help("返回").accessibilityIdentifier("lifeIllustration.viewer.close")
-                Text(dayTitle).font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(MoMoPalette.muted)
-                Spacer(minLength: 8)
-                if let selected {
-                    if let url = store.imageURL(for: selected, thumbnail: false) {
-                        ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
-                            .labelStyle(.iconOnly).help("分享贴纸")
-                            .accessibilityIdentifier("lifeIllustration.viewer.share")
-                    }
-                    Menu {
-                        Button("删除", systemImage: "trash", role: .destructive) { delete(selected) }
-                    } label: { Label("更多", systemImage: "ellipsis") }
-                    .labelStyle(.iconOnly).menuIndicator(.hidden)
-                    .accessibilityIdentifier("lifeIllustration.viewer.more")
-                }
-            }
-            .buttonStyle(.borderless).controlSize(.regular)
-            .padding(.horizontal, 24).frame(height: 52)
-
-            if let selected {
-                MacLifeIllustrationPage(illustration: selected, url: store.imageURL(for: selected, thumbnail: false)) {
-                    closeViewer()
-                    showSource(selected)
-                }
-            } else {
-                ContentUnavailableView("暂无贴纸", systemImage: "photo")
-            }
-
-            if items.count > 1 { filmstrip }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(LifeIllustrationPaper.fill(for: colorScheme))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("lifeIllustration.viewer")
-        .onChange(of: initialID) { _, id in selection = id }
-        .onChange(of: items.map(\.id)) { _, ids in
-            if ids.isEmpty { closeViewer() }
-            else if !ids.contains(selection), let first = ids.first { selection = first }
-        }
-        .alert("操作未完成", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("好", role: .cancel) { failure = nil }
-        } message: { Text(failure ?? "") }
-    }
-
-    private var filmstrip: some View {
-        HStack(spacing: 12) {
-            Button("上一幅", systemImage: "chevron.left") { move(-1) }
-                .labelStyle(.iconOnly).disabled(selectedIndex == 0)
-                .keyboardShortcut(.leftArrow, modifiers: [])
-                .accessibilityIdentifier("lifeIllustration.viewer.previous")
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(items) { item in
-                            Button { selection = item.id } label: {
-                                Group {
-                                    if let url = store.imageURL(for: item) {
-                                        LifeIllustrationImageView(url: url)
-                                    } else { Image(systemName: "photo").foregroundStyle(MoMoPalette.muted) }
-                                }
-                                .frame(width: 52, height: 52).padding(4)
-                                .background(selected?.id == item.id ? MoMoPalette.paper : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 8))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8).strokeBorder(
-                                        selected?.id == item.id ? MoMoPalette.muted : .clear, lineWidth: 1)
-                                }
-                            }
-                            .buttonStyle(.plain).id(item.id)
-                            .accessibilityLabel(item.dateCaption)
-                            .accessibilityAddTraits(selected?.id == item.id ? [.isSelected] : [])
-                            .accessibilityIdentifier("lifeIllustration.viewer.thumb.\(item.id)")
-                        }
-                    }.padding(2)
-                }
-                .onChange(of: selection, initial: true) { _, id in proxy.scrollTo(id, anchor: .center) }
-            }
-            .frame(maxWidth: CGFloat(items.count) * 68)
-            Button("下一幅", systemImage: "chevron.right") { move(1) }
-                .labelStyle(.iconOnly).disabled(selectedIndex == items.count - 1)
-                .keyboardShortcut(.rightArrow, modifiers: [])
-                .accessibilityIdentifier("lifeIllustration.viewer.next")
-        }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 24).padding(.bottom, 20).padding(.top, 8)
-        .frame(maxWidth: 660)
-    }
-
-    private func move(_ delta: Int) {
-        let index = selectedIndex + delta
-        guard items.indices.contains(index) else { return }
-        selection = items[index].id
-    }
-
-    private func closeViewer() {
-        if let close { close() } else { dismiss() }
-    }
-
-    private func delete(_ item: LifeIllustration) {
-        Task {
-            do { try await store.delete(item) }
-            catch { failure = error.localizedDescription }
-        }
-    }
-}
-
-struct MacLifeIllustrationPage: View {
-    let illustration: LifeIllustration
-    let url: URL?
-    let showSource: () -> Void
-
-    var body: some View {
-        GeometryReader { geometry in
-            let available = CGSize(width: max(160, min(560, geometry.size.width - 48)),
-                                   height: max(180, geometry.size.height - 200))
-            ScrollView {
-                VStack(spacing: 22) {
-                    Group {
-                        if let url {
-                            LifeIllustrationZoomView(url: url, available: available)
-                                .accessibilityLabel(illustration.summary ?? String(localized: "生活贴纸"))
-                        } else {
-                            ContentUnavailableView("图片暂不可用", systemImage: "photo")
-                                .frame(width: available.width, height: available.height)
-                        }
-                    }
-                    .accessibilityIdentifier("lifeIllustration.viewer.image")
-
-                    VStack(spacing: 12) {
-                        Text(illustration.caption).font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .accessibilityIdentifier("lifeIllustration.viewer.caption")
-                        if let summary = illustration.summary, !summary.isEmpty {
-                            Text(summary).font(.system(size: 16)).lineSpacing(5)
-                                .foregroundStyle(MoMoPalette.ink)
-                                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                                .accessibilityIdentifier("lifeIllustration.viewer.summary")
-                        }
-                        Button("查看转录", systemImage: "text.alignleft", action: showSource)
-                            .buttonStyle(.borderless).font(.system(size: 12))
-                            .padding(.top, 4)
-                            .accessibilityIdentifier("lifeIllustration.viewer.source")
-                    }
-                    .frame(maxWidth: 440).padding(.horizontal, 24)
-                }
-                .padding(.vertical, 24)
-                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
-            }
-        }
-    }
-}
-
-struct LifeIllustrationZoomView: View {
-    let url: URL
-    let available: CGSize
-    @State private var image: NSImage?
-    @State private var loadedURL: URL?
-    @State private var failed = false
-
-    private var resolvedImage: NSImage? {
-        if loadedURL == url, let image { return image }
-        return LifeIllustrationImageCache.shared.cachedArtwork(url)
-    }
-
-    var body: some View {
-        Group {
-            if let image = resolvedImage {
-                let scale = min(available.width / max(1, image.size.width), available.height / max(1, image.size.height))
-                MacLifeIllustrationZoomSurface(image: image, url: url)
-                    .frame(width: image.size.width * scale, height: image.size.height * scale)
-            } else if failed {
-                ContentUnavailableView("图片暂不可用", systemImage: "photo")
-            } else { ProgressView().controlSize(.small) }
-        }
-        .task(id: url) {
-            failed = false
-            if let hit = LifeIllustrationImageCache.shared.cachedArtwork(url) {
-                image = hit
-                loadedURL = url
-                return
-            }
-            let decoded = await LifeIllustrationImageCache.shared.loadArtwork(url)
-            guard !Task.isCancelled else { return }
-            image = decoded
-            loadedURL = url
-            failed = decoded == nil
-        }
-    }
-}
-
-private struct MacLifeIllustrationZoomSurface: NSViewRepresentable {
-    let image: NSImage
-    let url: URL
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> ImageScrollView {
-        let scroll = ImageScrollView()
-        scroll.drawsBackground = false
-        scroll.allowsMagnification = true
-        scroll.minMagnification = 1
-        scroll.maxMagnification = 5
-        scroll.imageView.image = image
-        scroll.imageView.imageScaling = .scaleProportionallyUpOrDown
-        scroll.documentView = scroll.imageView
-        let doubleClick = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleClick(_:)))
-        doubleClick.numberOfClicksRequired = 2
-        scroll.addGestureRecognizer(doubleClick)
-        return scroll
-    }
-
-    func updateNSView(_ scroll: ImageScrollView, context: Context) {
-        if context.coordinator.url != url {
-            scroll.magnification = 1
-            scroll.imageView.image = image
-            context.coordinator.url = url
-        }
-    }
-
-    final class ImageScrollView: NSScrollView {
-        let imageView = NSImageView()
-        override func layout() {
-            super.layout()
-            if magnification == 1 { imageView.frame = CGRect(origin: .zero, size: contentView.bounds.size) }
-        }
-    }
-
-    @MainActor final class Coordinator: NSObject {
-        var url: URL?
-        @objc func doubleClick(_ gesture: NSClickGestureRecognizer) {
-            guard let scroll = gesture.view as? ImageScrollView else { return }
-            scroll.setMagnification(scroll.magnification > 1.01 ? 1 : 2.5, centeredAt: gesture.location(in: scroll.imageView))
-        }
-    }
-}
 #endif
-
-struct LifeIllustrationDetailView: View {
-    let illustration: LifeIllustration
-    let previous: LifeIllustration?
-    let showSource: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                if let place = illustration.place, !place.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(place).font(.headline).foregroundStyle(MoMoPalette.ink)
-                        if illustration.placeStart != nil {
-                            Text(illustration.stayCaption).font(.system(.caption, design: .monospaced))
-                        }
-                    }
-                }
-                if let previous, let departure = previous.placeEnd, let arrival = illustration.placeStart,
-                   arrival >= departure, let place = previous.place, !place.isEmpty, place != illustration.place {
-                    Text("\(place) \(previous.clock(departure)) → \(illustration.clock(arrival))")
-                        .font(.system(.caption, design: .monospaced)).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .foregroundStyle(MoMoPalette.muted)
-            if let summary = illustration.summary, !summary.isEmpty {
-                Text(summary).font(.system(size: 14)).lineSpacing(5)
-                    .foregroundStyle(MoMoPalette.ink).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("lifeIllustration.viewer.summary")
-            }
-            Button("查看转录", systemImage: "text.alignleft", action: showSource)
-                .font(.caption).foregroundStyle(MoMoPalette.ink)
-                .frame(minHeight: 44).buttonStyle(.plain)
-                .accessibilityIdentifier("lifeIllustration.viewer.source")
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("lifeIllustration.viewer.detail")
-    }
-}

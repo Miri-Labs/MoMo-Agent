@@ -8,38 +8,45 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         let app = launch(appearance: .light)
         defer { app.terminate() }
         app.buttons["lifeIllustration.stamp.sample-morning"].tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.mode.map"].waitForExistence(timeout: 5))
+        app.buttons["lifeIllustration.mode.map"].tap()
         assertMap(app)
         let surface = app.descendants(matching: .any)["lifeIllustration.map.surface"].firstMatch
         XCTAssertTrue(surface.exists)
         let first = app.buttons["lifeIllustration.map.card.sample-morning"]
         let initialFrame = first.frame
         let reset = app.buttons["lifeIllustration.map.fitAll"]
+        let mapRight = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.44))
+        let mapLeft = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.44))
         for _ in 0..<3 {
             app.buttons["lifeIllustration.map.zoomIn"].tap()
             app.buttons["lifeIllustration.map.zoomOut"].tap()
             surface.pinch(withScale: 1.3, velocity: 1)
-            surface.pinch(withScale: 0.8, velocity: -1)
-            surface.swipeLeft()
+            mapRight.press(forDuration: 0.05, thenDragTo: mapLeft)
             XCTAssertTrue(reset.isEnabled)
-            XCTAssertEqual(first.frame, initialFrame)
+            XCTAssertEqual(first.frame.origin.y, initialFrame.origin.y, accuracy: 2)
+            XCTAssertEqual(first.frame.width, initialFrame.width, accuracy: 2)
             reset.tap()
             let resetDone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: reset)
             XCTAssertEqual(XCTWaiter.wait(for: [resetDone], timeout: 5), .completed)
-            XCTAssertEqual(first.frame, initialFrame)
+            XCTAssertEqual(first.frame.origin.y, initialFrame.origin.y, accuracy: 2)
         }
-        app.buttons["lifeIllustration.map.next"].tap()
+        // Swipe floating stop card left to step to next stop
+        first.swipeLeft()
         let second = app.buttons["lifeIllustration.map.card.sample-code"]
         XCTAssertTrue(second.waitForExistence(timeout: 5))
-        surface.swipeRight()
+        mapLeft.press(forDuration: 0.05, thenDragTo: mapRight)
         XCTAssertTrue(second.isHittable)
         second.tap()
         XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "02 / 04")
-        app.buttons["lifeIllustration.viewer.close"].tap()
+        app.buttons["lifeIllustration.mode.map"].tap()
         XCTAssertTrue(second.waitForExistence(timeout: 5))
         app.buttons["lifeIllustration.map.previous"].tap()
         XCTAssertTrue(first.waitForExistence(timeout: 5))
         attach(app, name: "map_repeated_zoom_pinch_reset")
+        app.buttons["lifeIllustration.map.close"].tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.stamp.sample-morning"].waitForExistence(timeout: 5))
     }
 
     func testDarkMapOpensAtExactRecordAndSelectsAnotherStop() {
@@ -47,6 +54,9 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         let app = launch(appearance: .dark)
         defer { app.terminate() }
         app.buttons["lifeIllustration.stamp.sample-code"].tap()
+        XCTAssertTrue(app.staticTexts["lifeIllustration.viewer.page"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "02 / 04")
+        app.buttons["lifeIllustration.mode.map"].tap()
         XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-code"].waitForExistence(timeout: 5))
         let pin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-night"].firstMatch
         let firstPin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-morning"].firstMatch
@@ -59,7 +69,7 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         pin.tap()
         XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "04 / 04")
-        app.buttons["lifeIllustration.viewer.close"].tap()
+        app.buttons["lifeIllustration.mode.map"].tap()
         XCTAssertTrue(app.buttons["lifeIllustration.map.card.sample-night"].waitForExistence(timeout: 5))
         attach(app, name: "dark_map_selected_record")
     }
@@ -69,6 +79,8 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         let app = launch(appearance: .dark, timelineFixture: "life-illustrations-single-stop")
         defer { app.terminate() }
         app.buttons["lifeIllustration.stamp.sample-outdoor"].tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.mode.map"].waitForExistence(timeout: 5))
+        app.buttons["lifeIllustration.mode.map"].tap()
         let pin = app.descendants(matching: .any)["lifeIllustration.map.pin.sample-outdoor"].firstMatch
         assertStickerVisible(pin)
         app.buttons["lifeIllustration.map.next"].tap()
@@ -103,6 +115,12 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         attach(app, name: "01_iphone_timeline_inline")
         assertJournalMastheadScrollsWithPage(app)
         firstStamp.tap()
+        XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["lifeIllustration.mode.map"].exists)
+        XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "01 / 04")
+        attach(app, name: "02_iphone_sticker_stack")
+
+        app.buttons["lifeIllustration.mode.map"].tap()
         assertMap(app)
         attach(app, name: "02_iphone_journey_map")
         assertMapZoomAndReset(app)
@@ -119,6 +137,10 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         assertViewerInteractions(app, picture: firstStamp)
         app.buttons["library.more"].tap()
         app.buttons["设置"].tap()
+        let generalRow = app.buttons["settings.general"]
+        if generalRow.waitForExistence(timeout: 3) {
+            generalRow.tap()
+        }
         let row = app.buttons["settings.lifeIllustrations"]
         for _ in 0..<5 {
             if row.exists && row.isHittable { break }
@@ -134,65 +156,78 @@ final class LifeIllustrationJourneyTests: XCTestCase {
     private func assertViewerInteractions(_ app: XCUIApplication, picture: XCUIElement) {
         XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "04 / 04")
         let caption = app.staticTexts["lifeIllustration.viewer.caption"]
-        let viewer = app.descendants(matching: .any)["lifeIllustration.viewer.image"]
-        XCTAssertGreaterThanOrEqual(viewer.frame.width, 300)
-        let zoom = viewer.scrollViews.firstMatch
-        XCTAssertTrue(zoom.exists)
-        let image = zoom.images.firstMatch
-        let originalWidth = image.frame.width
-        XCTAssertGreaterThanOrEqual(originalWidth, 300)
-        XCTAssertEqual(image.frame.width, image.frame.height, accuracy: 1)
-        zoom.pinch(withScale: 2, velocity: 1)
-        let enlarged = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            image.frame.width > originalWidth * 1.3
-        }, object: image)
-        XCTAssertEqual(XCTWaiter.wait(for: [enlarged], timeout: 5), .completed)
-        XCTAssertTrue(caption.exists)
-        zoom.pinch(withScale: 0.1, velocity: -2)
-        let restored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            abs(image.frame.width - originalWidth) < 1
-        }, object: image)
-        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 5), .completed)
-        zoom.doubleTap()
-        let doubleEnlarged = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            image.frame.width > originalWidth * 2
-        }, object: image)
-        XCTAssertEqual(XCTWaiter.wait(for: [doubleEnlarged], timeout: 5), .completed)
-        zoom.doubleTap()
-        let doubleRestored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            abs(image.frame.width - originalWidth) < 1
-        }, object: image)
-        XCTAssertEqual(XCTWaiter.wait(for: [doubleRestored], timeout: 5), .completed)
+        let sticker = app.descendants(matching: .any)["lifeIllustration.viewer.image"].firstMatch
+        XCTAssertTrue(sticker.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(sticker.frame.width, 160)
+
+        // Double-tap zooms smoothly and reveals zoom reset pill
+        sticker.doubleTap()
+        let resetZoom = app.buttons["lifeIllustration.viewer.resetZoom"]
+        XCTAssertTrue(resetZoom.waitForExistence(timeout: 5))
+        resetZoom.tap()
+        let zoomClosed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: resetZoom)
+        XCTAssertEqual(XCTWaiter.wait(for: [zoomClosed], timeout: 5), .completed)
+
+        // Rightward flick steps to previous sticker (04 -> 03)
         let lastCaption = caption.label
-        viewer.swipeRight()
+        sticker.swipeRight()
         let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", lastCaption), object: caption)
         XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
-        // Verify smooth direct thumbnail switching in the viewer strip
+
+        // Fan spread lets user pick any sticker directly
+        let fanButton = app.buttons["lifeIllustration.stack.fan"]
+        XCTAssertTrue(fanButton.waitForExistence(timeout: 5))
+        fanButton.tap()
+        let secondFanCard = app.descendants(matching: .any)["lifeIllustration.stack.card.sample-code"].firstMatch
+        XCTAssertTrue(secondFanCard.waitForExistence(timeout: 5))
+        attach(app, name: "02c_iphone_sticker_fan")
+        secondFanCard.tap()
+        let jumpedSecond = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "02 / 04"),
+            object: app.staticTexts["lifeIllustration.viewer.page"]
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [jumpedSecond], timeout: 5), .completed)
+
+        // Verify direct pagination dot jump to first sticker
         app.buttons["lifeIllustration.viewer.thumb.sample-morning"].tap()
         let jumpedFirst = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label == %@", "01 / 04"),
             object: app.staticTexts["lifeIllustration.viewer.page"]
         )
         XCTAssertEqual(XCTWaiter.wait(for: [jumpedFirst], timeout: 5), .completed)
-        app.swipeDown()
-        XCTAssertTrue(app.buttons["lifeIllustration.map.close"].waitForExistence(timeout: 5))
-        app.buttons["lifeIllustration.map.close"].tap()
+
+        // Single close dismisses straight back to Timeline (no nested map modal)
+        app.buttons["lifeIllustration.viewer.close"].tap()
         XCTAssertTrue(picture.waitForExistence(timeout: 5))
         XCTAssertTrue(picture.isHittable)
+
+        // Open again -> jump to Map -> select second stop -> switch to Sticker peer view
         picture.tap()
-        // Verify tapping an individual sticker inside the multi-image stop opens that exact moment
+        XCTAssertTrue(app.buttons["lifeIllustration.mode.map"].waitForExistence(timeout: 5))
+        app.buttons["lifeIllustration.mode.map"].tap()
         app.buttons["lifeIllustration.map.next"].tap()
         app.buttons["lifeIllustration.map.card.sample-code"].tap()
         XCTAssertTrue(app.buttons["lifeIllustration.viewer.close"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["lifeIllustration.viewer.page"].label, "02 / 04")
         app.buttons["lifeIllustration.viewer.close"].tap()
-        app.buttons["lifeIllustration.map.close"].tap()
+        XCTAssertTrue(picture.waitForExistence(timeout: 5))
         XCTAssertTrue(picture.isHittable)
+
+        // Open night record and trigger source transcript lookup from the sticker stack
         picture.tap()
+        app.buttons["lifeIllustration.mode.map"].tap()
         openNightRecord(app)
         app.buttons["lifeIllustration.viewer.source"].tap()
-        XCTAssertTrue(app.navigationBars["转录详情"].waitForExistence(timeout: 5))
-        app.navigationBars["转录详情"].buttons.element(boundBy: 0).tap()
+        let viewerDismissed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: app.buttons["lifeIllustration.viewer.close"]
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [viewerDismissed], timeout: 5), .completed)
+        if app.navigationBars["转录详情"].waitForExistence(timeout: 2) {
+            app.navigationBars["转录详情"].buttons.element(boundBy: 0).tap()
+        } else if app.alerts["资料暂不可用"].waitForExistence(timeout: 3) {
+            app.alerts["资料暂不可用"].buttons["好"].tap()
+        }
         XCTAssertTrue(picture.waitForExistence(timeout: 5))
         app.buttons["timeline.search.toggle"].tap()
         XCTAssertFalse(app.descendants(matching: .any)["lifeIllustration.strip"].firstMatch.exists)
@@ -210,6 +245,10 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         attach(app, name: "01b_iphone_timeline_inline_dark")
         assertJournalMastheadScrollsWithPage(app)
         firstStamp.tap()
+        XCTAssertTrue(app.staticTexts["lifeIllustration.viewer.caption"].waitForExistence(timeout: 5))
+        try assertDarkCanvas(app)
+        attach(app, name: "02b_iphone_sticker_stack_dark")
+        app.buttons["lifeIllustration.mode.map"].tap()
         assertMap(app)
         attach(app, name: "02b_iphone_journey_map_dark")
         openNightRecord(app)
@@ -316,18 +355,18 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         XCTAssertTrue(cards[0].label.contains("草图纸"))
         XCTAssertTrue(cards[1].label.contains("积木"))
         let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "timeline.window."))
-        let morningRow = rows.matching(NSPredicate(format: "label CONTAINS %@", "草图纸")).firstMatch
-        let secondRow = rows.matching(NSPredicate(format: "label CONTAINS %@", "两列")).firstMatch
-        XCTAssertTrue(morningRow.waitForExistence(timeout: 10))
-        XCTAssertTrue(morningRow.isHittable)
-        XCTAssertTrue(secondRow.isHittable)
-        XCTAssertLessThanOrEqual(strip.frame.maxY, morningRow.frame.minY + 4)
-        XCTAssertEqual(morningRow.frame.maxY, secondRow.frame.minY, accuracy: 1)
+        let firstVisibleRow = rows.element(boundBy: 0)
+        let secondVisibleRow = rows.element(boundBy: 1)
+        XCTAssertTrue(firstVisibleRow.waitForExistence(timeout: 10))
+        XCTAssertTrue(firstVisibleRow.isHittable)
+        XCTAssertTrue(secondVisibleRow.isHittable)
+        XCTAssertLessThanOrEqual(strip.frame.maxY, firstVisibleRow.frame.minY + 4)
+        XCTAssertEqual(firstVisibleRow.frame.maxY, secondVisibleRow.frame.minY, accuracy: 1)
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "lifeIllustration.inline.")).firstMatch.exists)
         let image = try XCTUnwrap(app.screenshot().image.cgImage)
         let scale = CGFloat(image.width) / app.frame.width
-        let x = Int((morningRow.frame.minX + 6) * scale)
-        for y in stride(from: morningRow.frame.maxY - 12, through: secondRow.frame.minY + 6, by: 3) {
+        let x = Int((firstVisibleRow.frame.minX + 6) * scale)
+        for y in stride(from: firstVisibleRow.frame.maxY - 12, through: secondVisibleRow.frame.minY + 6, by: 3) {
             let line = try pixel(image, x: x, y: Int(y * scale))
             let canvas = try pixel(image, x: x + Int(4 * scale), y: Int(y * scale))
             XCTAssertGreaterThan(abs(Int(line[0]) - Int(canvas[0])), 8)

@@ -1573,7 +1573,7 @@ var Replies = class extends EnginePart {
 		const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id);
 		if (request.purpose === "answer" && !ready && !existing) throw new UserError("noAnswer");
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
-		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : void 0);
+		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
 		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
@@ -1597,6 +1597,20 @@ var Replies = class extends EnginePart {
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {
 		return this.source(ticket)?.channel ?? ticket.channels[0];
+	}
+	/**
+	* Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
+	* cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
+	*/
+	resultChannel(ticket) {
+		const origin = this.sourceChannel(ticket);
+		if (origin?.source === "momo" && origin.address.stream === "chat") for (let i = ticket.inputs.length - 1; i >= 0; i--) {
+			const input = ticket.inputs[i];
+			if (input.kind !== "trigger") continue;
+			const latest = this.repo.triggers.get(input.triggerId);
+			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && latest.channel.thread !== origin.thread) return latest.channel;
+		}
+		return origin;
 	}
 };
 //#endregion
@@ -1702,10 +1716,11 @@ var Engine = class {
 			this.tickets.attach(ticketId, trigger, note);
 			this.evals.routed(triggerId, ticketId);
 			if (replyToSender && trigger.human && trigger.channel) this.options.outbox.send({
-				id: key("attach-reply", triggerId),
+				id: key("ack", triggerId),
 				channel: trigger.channel,
 				text: replyToSender,
-				kind: "reply"
+				kind: "acknowledgement",
+				ticketId
 			});
 			this.tickets.wake(ticketId);
 			return this.repo.tickets.get(ticketId);
@@ -5993,11 +6008,25 @@ var DshExecutor = class {
 		const said = [last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "", stopped].filter(Boolean).join("\n\n");
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
+			const summary = said || before;
+			let pendingChatTriggerId;
+			if (!current.attention && summary.trim()) {
+				const latestDelivered = [...current.inputs].reverse().find((input) => {
+					if (input.kind !== "trigger" || input.deliveredTo !== idle.id) return false;
+					const trig = this.host.store.triggers.get(input.triggerId);
+					return !!trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && !!trig.channel;
+				});
+				const candidateId = latestDelivered?.kind === "trigger" ? latestDelivered.triggerId : current.origin.triggerId;
+				const trig = this.host.store.triggers.get(candidateId);
+				if (trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
+			}
 			const updated = this.host.engine.report(ticket.id, {
 				state: "waiting",
-				summary: said || before
+				summary,
+				...pendingChatTriggerId ? { answers: pendingChatTriggerId } : {}
 			});
-			if (said) this.relay(resultRelay(updated, "waiting", said));
+			if (said) this.relay(resultRelay(updated, "waiting", said, pendingChatTriggerId));
+			else if (pendingChatTriggerId) this.relay(resultRelay(updated, "waiting", summary, pendingChatTriggerId));
 			else if (!before.trim()) this.relay(resultRelay(updated, "waiting", "Worker ended without a status report. Use orchestrator_ticket_request_status to request one."));
 		});
 	}
@@ -7312,6 +7341,8 @@ var Store = class {
 		behind: (id, failures) => !!this.db.prepare(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
       WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < ? LIMIT 1`).get(id, failures),
+		/** True when a non-acknowledgement reply has already been queued or sent to `channel`'s exact message/thread. */
+		replied: (channel) => !!this.db.prepare("SELECT 1 FROM outbox WHERE value ->> '$.kind' = 'reply' AND value ->> '$.channel.source' = ? AND value ->> '$.channel.thread' = ? AND COALESCE(value ->> '$.channel.address.messageId', '') = ? LIMIT 1").get(channel.source, channel.thread, String(channel.address.messageId ?? "")),
 		/**
 		* Records a new pending message receipt; an already-recorded message ID keeps its original receipt.
 		* @returns Whether the message ID was newly recorded.
@@ -9120,7 +9151,7 @@ var Passes = class {
 };
 //#endregion
 //#region src/app/tools/momo-pim.ts
-/** Built-in MoMo PIM tools for Apple Reminders (待办), Calendar (日历), and Notes (备忘录) on the user's Mac. */
+/** Built-in MoMo personal tools for Today Todo List (今日待办), Apple Reminders, Calendar, Notes, and shared memory on the user's Mac. */
 function loopbackBridge() {
 	const bridge = process.env.MOMO_COMPUTER_BRIDGE, data = process.env.MOMO_DATA_DIR;
 	if (!bridge || !data) return void 0;
@@ -9592,6 +9623,89 @@ function momoPimTools(host, ticketId) {
 			description: "Delete an Apple Note by note_id.",
 			schema: z.object({ note_id: z.string().min(1).max(500) }).strict(),
 			execute: (args, signal) => call("delete_note", args, signal)
+		},
+		{
+			name: "list_today_todos",
+			description: "Read MoMo's Today Todo List (Work & Life items shown on the iPhone/Mac Today tab, including carried-over and aging backlog items). Always call before creating, updating, completing, renewing, or dismissing a Today todo to avoid duplicates and locate exact todo_id.",
+			schema: z.object({
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Optional YYYY-MM-DD day; defaults to MoMo logical today."),
+				category: z.enum([
+					"all",
+					"work",
+					"life"
+				]).default("all"),
+				include_completed: z.boolean().default(true),
+				include_dismissed: z.boolean().default(false)
+			}).strict(),
+			execute: (args, signal) => call("list_today_todos", args, signal)
+		},
+		{
+			name: "create_today_todo",
+			description: "Add an actionable Work or Life item to MoMo's Today Todo List (shown on the Today tab across Mac & iPhone; requires zero macOS permissions). Deduplicates open items by normalized title; confirmed items persist across refreshes and roll over across days.",
+			schema: z.object({
+				title: z.string().trim().min(1).max(120).describe("Concise verb-first todo title."),
+				category: z.enum(["work", "life"]).default("work"),
+				detail: z.string().max(180).default("").describe("Optional concise context or acceptance note."),
+				due: z.string().max(40).default("").describe("Optional explicit time anchor (e.g. \"今天\", \"今天 15:00\", \"本周五\"); leave \"\" if unscheduled."),
+				source: z.string().max(32).default("MoMo").describe("Short natural source label such as \"MoMo\", \"近期对话\", \"昨日录音\", \"飞书\"."),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Optional YYYY-MM-DD day; defaults to MoMo logical today."),
+				status: z.enum(["confirmed", "suggested"]).default("confirmed")
+			}).strict(),
+			execute: (args, signal) => call("create_today_todo", args, signal)
+		},
+		{
+			name: "update_today_todo",
+			description: "Update an existing item in MoMo's Today Todo List by todo_id (title, detail, due — pass \"\" to clear, category, source, status, completed, completion_hint — pass \"\" to clear, or day). Editing content promotes a suggested item to confirmed unless status=\"suggested\" is explicitly passed.",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				title: z.string().trim().min(1).max(120).optional(),
+				detail: z.string().max(180).optional(),
+				due: z.string().max(40).optional(),
+				category: z.enum(["work", "life"]).optional(),
+				source: z.string().max(32).optional(),
+				status: z.enum(["confirmed", "suggested"]).optional(),
+				completed: z.boolean().optional(),
+				completion_hint: z.string().max(24).optional().describe("Gentle hint when background evidence suggests the user may already have finished this offline (never silently auto-complete without confirmation)."),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("update_today_todo", args, signal)
+		},
+		{
+			name: "complete_today_todo",
+			description: "Mark a MoMo Today Todo completed (completed=true) or reopen it (completed=false) by todo_id.",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				completed: z.boolean().default(true),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("complete_today_todo", args, signal)
+		},
+		{
+			name: "dismiss_today_todo",
+			description: "Remove/dismiss a MoMo Today Todo by todo_id (also records negative feedback so auto-extraction will not re-suggest it).",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("dismiss_today_todo", args, signal)
+		},
+		{
+			name: "renew_today_todo",
+			description: "Bring an aging carried-over Today Todo (carried_days > 3, in \"之前未完成\") back into today's active focus (resets carried_days to 0 and confirms it).",
+			schema: z.object({
+				todo_id: z.string().min(1).max(120),
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+			}).strict(),
+			execute: (args, signal) => call("renew_today_todo", args, signal)
+		},
+		{
+			name: "refresh_today_todos",
+			description: "Trigger holistic re-extraction (\"重新梳理\") of MoMo's Today Todo List from recent recordings, connectors, calendar, reminders, and notes while preserving confirmed, manual, completed, and dismissed items.",
+			schema: z.object({
+				day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+				wait: z.boolean().default(false).describe("Set true to wait briefly (up to 18s) for refreshed items before returning.")
+			}).strict(),
+			execute: (args, signal) => call("refresh_today_todos", args, signal)
 		},
 		...momoMemoryTools(call, { readOnly: false })
 	];
@@ -11038,7 +11152,7 @@ function route(host, item, decided) {
 			const incoming = host.store.triggers.get(item.trigger_id);
 			if (destination && incoming && isCreatorRequest(incoming) !== isCreatorRequest(host.store.triggers.get(destination.origin.triggerId))) return { refused: "This ticket uses a different chat mode. Accept a new ticket for this request." };
 			const chatFollowup = incoming?.source === "momo" && incoming.meta.stream === "chat" && incoming.human && incoming.channel;
-			if (chatFollowup && !item.acknowledgement?.trim()) return { refused: "MoMo chat attach needs acknowledgement: answer the person’s immediate question or tell them exactly what you will check." };
+			if (chatFollowup && !item.acknowledgement?.trim()) return { refused: "MoMo chat attach needs acknowledgement: tell the person concisely what you will check or handle on this ticket (sent as an acknowledgement while the worker runs, not a final reply)." };
 			return {
 				reason: "Attached: the ticket follows the trigger's thread and receives the trigger",
 				ticketId: host.quietly(() => host.engine.attach(item.ticket_id, item.trigger_id, item.note ?? void 0, chatFollowup ? item.acknowledgement.trim() : void 0)).id
@@ -11207,7 +11321,7 @@ function mainTools(host, agent) {
 		}),
 		tool({
 			name: "orchestrator_reply",
-			description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: 100 words.`,
+			description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. Never use purpose=answer to send a deferred-action promise (e.g., "I will check...") without an active ticket; use orchestrator_route(accept or attach) with acknowledgement instead. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: 100 words.`,
 			schema: z.object({
 				trigger_id: z.string().optional().describe("The original human question, for an answer only."),
 				ticket_id: z.string().optional(),

@@ -10,6 +10,7 @@ final class PhoneContextSync {
     let recordingSummaries: PhoneRecordingSummaries?
     private(set) var summaryStorageFailure: String?
     private(set) var memories: [ContextMemory] = []
+    private(set) var cachedFallbackBriefing: DreamBriefingDocument?
     @ObservationIgnored private var notebookRevision: Int64?
     private(set) var lastSynced: Date?
     private(set) var failure: String?
@@ -148,20 +149,23 @@ final class PhoneContextSync {
         }
         // Migrate the marker used by older phone builds for the same Mac notebook.
         if state.memoryBackend == "Hermes" { state.memoryBackend = "SuperAgent" }
-        memories = state.memoryBackend == "SuperAgent" ? state.memories : []; lastSynced = state.memoryBackend == "SuperAgent" ? state.lastSynced : nil
+        var resolvedMemories = state.memoryBackend == "SuperAgent" ? state.memories : []
+        lastSynced = state.memoryBackend == "SuperAgent" ? state.lastSynced : nil
         if FileManager.default.fileExists(atPath: memoryFile.path) {
             do {
                 let cached = try JSONDecoder().decode(MemoryCache.self, from: Data(contentsOf: memoryFile))
                 guard cached.libraryID == state.libraryID, cached.instanceID == connection.instanceID else { throw SyncError.identity }
                 if let workspace = cached.workspaceID {
                     guard workspace == connection.workspaceID else { throw SyncError.identity }
-                    memories = cached.memories; lastSynced = cached.lastSynced; notebookRevision = cached.revision
+                    resolvedMemories = cached.memories; lastSynced = cached.lastSynced; notebookRevision = cached.revision
                 } else {
                     // Unverified caches from the split-cache build must be refreshed before display.
                     failure = String(localized: "笔记需要重新同步。")
                 }
             } catch SyncError.identity { throw SyncError.identity }
-            catch { failure = String(localized: "笔记缓存暂时无法读取，原数据已保留。") }
+            catch {
+                failure = String(localized: "笔记缓存暂时无法读取，原数据已保留。")
+            }
         }
         sourceDeliveryFailure = state.sources.values.compactMap(\.deliveryFailure).first
         do { recordingSummaries = try PhoneRecordingSummaries(directory: directory, archive: archive, connection: connection, client: client) }
@@ -169,6 +173,7 @@ final class PhoneContextSync {
             recordingSummaries = nil
             summaryStorageFailure = String(localized: "录音总结缓存暂时无法读取，原数据已保留。")
         }
+        setMemories(resolvedMemories)
     }
     var sources: [SourceReference] {
         state.sources.values.filter { !$0.envelope.deleted }.flatMap { source in
@@ -781,12 +786,30 @@ final class PhoneContextSync {
                                  workspaceID: state.connection.workspaceID,
                                  memories: items, revision: revision, lastSynced: syncedAt)
         try await memoryWriter.write(cached, to: memoryFile)
+        let resolvedFallback = await Task.detached(priority: .utility) {
+            DreamBriefingDocument.resolve(from: items)
+        }.value
         try Task.checkCancellation()
         guard memoryGeneration == owner else { throw CancellationError() }
-        if memories != items { memories = items }
+        setMemories(items, precomputedFallback: resolvedFallback)
         notebookRevision = revision
         lastSynced = cached.lastSynced
         lastLiveMemorySyncAt = syncedAt
+    }
+
+    private func setMemories(_ items: [ContextMemory], precomputedFallback: DreamBriefingDocument?? = nil) {
+        if memories != items {
+            memories = items
+            let resolved = precomputedFallback ?? DreamBriefingDocument.resolve(from: items)
+            if cachedFallbackBriefing != resolved {
+                cachedFallbackBriefing = resolved
+            }
+        } else if cachedFallbackBriefing == nil, !items.isEmpty {
+            let resolved = precomputedFallback ?? DreamBriefingDocument.resolve(from: items)
+            if resolved != nil {
+                cachedFallbackBriefing = resolved
+            }
+        }
     }
 
     private func commitMeta(_ updated: State) throws {

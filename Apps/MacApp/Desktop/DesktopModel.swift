@@ -133,7 +133,25 @@ final class DesktopModel {
     var proactiveSnapshot: DesktopProactiveSnapshot?
     var taskStore: RemoteTaskStore? {
         didSet {
-            taskStore?.onRunSettled = { [weak self] in Task { await self?.loadContext(silent: true) } }
+            taskStore?.onRunSettled = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.loadContext(silent: true)
+                    self.interestReading.markStale()
+                    if self.selection == "today" {
+                        await self.interestReading.refresh(minimumInterval: 0)
+                    }
+                }
+            }
+            taskStore?.onAssistantMessage = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.interestReading.markStale()
+                    if self.selection == "today" {
+                        await self.interestReading.refresh(minimumInterval: 0)
+                    }
+                }
+            }
         }
     }
     var memories: [ContextMemory] = []

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MoMoArchive
 
 private enum PhoneTab: Hashable { case chat, today, transcripts, memory }
@@ -11,6 +12,7 @@ struct PhoneRootView: View {
     @State private var notebookTarget: String?
     @State private var discussionRequest: UUID?
     @State private var composerFocusToken: UInt64 = 0
+    @State private var todoFocusTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -39,9 +41,33 @@ struct PhoneRootView: View {
         } message: { notice in
             Text(verbatim: notice.message)
         }
-        .onChange(of: selectedTab) { _, _ in updateChatVisibility() }
-        .onChange(of: showingSettings) { _, _ in updateChatVisibility() }
-        .onChange(of: scenePhase) { _, _ in updateChatVisibility() }
+        .onChange(of: selectedTab) { _, tab in
+            if tab != .chat {
+                todoFocusTask?.cancel()
+                todoFocusTask = nil
+            }
+            updateChatVisibility()
+        }
+        .onChange(of: showingSettings) { _, showing in
+            if showing {
+                todoFocusTask?.cancel()
+                todoFocusTask = nil
+            }
+            updateChatVisibility()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                todoFocusTask?.cancel()
+                todoFocusTask = nil
+            }
+            updateChatVisibility()
+        }
+        .task(id: selectedTab == .today) {
+            guard selectedTab == .today,
+                  runtime.remoteAgent.connection != nil,
+                  runtime.remoteAgent.connectionManager.state == .ready else { return }
+            await runtime.remoteAgent.interestReading.refresh(minimumInterval: 30)
+        }
         .task {
             #if DEBUG
             if let initial = ProcessInfo.processInfo.environment["MOMO_UI_TEST_INITIAL_TAB"] {
@@ -62,30 +88,37 @@ struct PhoneRootView: View {
     private var mainTabs: some View {
         TabView(selection: $selectedTab) {
             Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
-                NavigationStack {
-                    PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
-                        library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
-                        openLibrary: { selectedTab = .transcripts },
-                        openToday: { selectedTab = .today },
-                        openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                        dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
-                            guard let agent else { throw ChatVoiceFailure.unavailable }
-                            return try await agent.dictateAudio(samples: samples)
-                        } : nil,
-                        stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
-                        chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
-                        composerFocusToken: composerFocusToken)
-                        .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
-                }
+                // Mount PhoneRemoteView directly without an empty NavigationStack wrapper so the
+                // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
+                // explicit composerBottomConstraint coordinates directly with UITabBarController.
+                PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
+                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
+                    openLibrary: { selectedTab = .transcripts },
+                    openToday: { selectedTab = .today },
+                    openMemory: { id in notebookTarget = id; selectedTab = .memory },
+                    dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
+                        guard let agent else { throw ChatVoiceFailure.unavailable }
+                        return try await agent.dictateAudio(samples: samples)
+                    } : nil,
+                    stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
+                    chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
+                    composerFocusToken: composerFocusToken)
+                    .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
             }
             Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
                 NavigationStack {
                     PhoneTodayTabHost(
                         agent: runtime.remoteAgent,
+                        isTabSelected: selectedTab == .today,
                         onOpenChat: { selectedTab = .chat },
                         onFocusComposer: {
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(80))
+                            todoFocusTask?.cancel()
+                            todoFocusTask = Task { @MainActor in
+                                // Let the iOS TabView transition and multi-line composer height commit
+                                // settle before requesting first responder so UIKeyboardTaskQueue never
+                                // races an in-flight tab / safeAreaInset relayout.
+                                try? await Task.sleep(for: .milliseconds(220))
+                                guard !Task.isCancelled, selectedTab == .chat, !showingSettings, scenePhase == .active else { return }
                                 composerFocusToken &+= 1
                             }
                         },
@@ -108,13 +141,21 @@ struct PhoneRootView: View {
                         discussSources: { sources, window in discuss(sources, window: window) },
                         requestWatchStatus: runtime.requestWatchStatus,
                         onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
-                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) })
+                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) },
+                        isTabSelected: selectedTab == .transcripts)
                 }
             }
             Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
                 NavigationStack {
                     if let sync = runtime.remoteAgent.context {
-                        RemoteMemoryView(sync: sync, taskStore: runtime.remoteAgent.store, notebookTarget: $notebookTarget) { card in
+                        RemoteMemoryView(
+                            sync: sync,
+                            taskStore: runtime.remoteAgent.store,
+                            notebookTarget: $notebookTarget,
+                            allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
+                                agent?.connectionManager.state == .ready
+                            }
+                        ) { card in
                             selectedTab = .chat
                             if let store = runtime.remoteAgent.store {
                                 try? store.enqueueIndependentMessage(card.prompt)
@@ -165,9 +206,15 @@ struct PhoneRootView: View {
             }
         }
         .overlay(alignment: .top) {
-            if selectedTab != .chat {
-                PhoneTabConnectingOverlay(agent: runtime.remoteAgent)
-            }
+            PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)
+        }
+        .overlay {
+            PhoneTabBarEdgeTouchOverlay(
+                tabs: [.chat, .today, .transcripts, .memory],
+                selectedTab: $selectedTab,
+                isEnabled: !showingSettings
+            )
+            .ignoresSafeArea()
         }
     }
 
@@ -198,17 +245,21 @@ struct PhoneRootView: View {
 /// Leaf host isolating `context.memories` observations from `PhoneRootView`'s 4-tab hierarchy.
 private struct PhoneTodayTabHost: View {
     let agent: PhoneRemoteAgent
+    let isTabSelected: Bool
     let onOpenChat: () -> Void
     let onFocusComposer: () -> Void
     let onOpenMemory: (String?) -> Void
 
     var body: some View {
         if agent.connection != nil {
-            let memories = agent.context?.memories ?? []
             TodayMagazineView(
                 store: agent.interestReading,
-                fallbackBriefing: DreamBriefingDocument.resolve(from: memories),
+                fallbackBriefing: agent.context?.cachedFallbackBriefing,
                 canDispatchAction: agent.store != nil,
+                isTabSelected: isTabSelected,
+                allowsAutoRefresh: { [weak agent] in
+                    agent?.connectionManager.state == .ready
+                },
                 onSelectActionCard: { card in
                     onOpenChat()
                     if let store = agent.store {
@@ -225,7 +276,7 @@ private struct PhoneTodayTabHost: View {
                     onFocusComposer()
                 },
                 onOpenMemoryURL: { url in
-                    if let matched = DreamMemoryLinkResolver.resolve(url: url, in: memories) {
+                    if let matched = DreamMemoryLinkResolver.resolve(url: url, in: agent.context?.memories ?? []) {
                         onOpenMemory(matched.id)
                     } else {
                         Task {
@@ -259,39 +310,305 @@ private struct PhoneTodayTabHost: View {
 }
 
 /// Leaf overlay isolating `connectionManager.state` transitions from `PhoneRootView`'s 4-tab hierarchy.
+/// Uses lightweight monochrome capsule chrome instead of a root-level live Liquid Glass backdrop so tab
+/// transitions stay smooth even while connecting.
 private struct PhoneTabConnectingOverlay: View {
     let agent: PhoneRemoteAgent
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let isVisible: Bool
+
+    private var shouldShow: Bool {
+        isVisible
+            && agent.connection != nil
+            && agent.connectionManager.state == .checking
+            && !agent.connectionManager.isProbingLiveSession
+    }
 
     var body: some View {
-        if agent.connection != nil,
-           agent.connectionManager.state == .checking,
-           !agent.connectionManager.isProbingLiveSession {
-            connectingPill
+        Group {
+            if shouldShow {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text("正在连接中")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(MoMoPalette.paper.opacity(0.96), in: Capsule())
+                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
                 .padding(.top, 8)
-                .allowsHitTesting(false)
                 .accessibilityIdentifier("remote.connectingBanner")
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Captures taps in the outer bottom/side margins around iOS 26+'s floating capsule `UITabBar`
+/// so taps under or beside a tab item switch tabs instead of falling through to underlying
+/// scroll views (e.g. `TodayMagazineView`). Native `UIControl` tab buttons are never intercepted.
+private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable {
+    let tabs: [PhoneTab]
+    @Binding var selectedTab: PhoneTab
+    let isEnabled: Bool
+
+    func makeUIView(context: Context) -> PhoneTabBarEdgeTouchView {
+        PhoneTabBarEdgeTouchView()
+    }
+
+    func updateUIView(_ view: PhoneTabBarEdgeTouchView, context: Context) {
+        view.tabs = tabs
+        view.isTouchForwardingEnabled = isEnabled
+        view.onSelectTab = { tab in
+            if selectedTab != tab {
+                selectedTab = tab
+            }
+        }
+    }
+}
+
+@MainActor
+private final class PhoneTabBarEdgeTouchView: UIView {
+    var tabs: [PhoneTab] = []
+    var isTouchForwardingEnabled = true
+    var onSelectTab: ((PhoneTab) -> Void)?
+
+    private weak var cachedTabBar: UITabBar?
+    private var pendingStartPoint: CGPoint?
+    private var isKeyboardVisible = false
+    nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureOverlay()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureOverlay()
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for observer in keyboardObservers {
+            center.removeObserver(observer)
         }
     }
 
-    @ViewBuilder private var connectingPill: some View {
-        let label = HStack(spacing: 6) {
-            ProgressView().controlSize(.small)
-            Text("正在连接中")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+    private func configureOverlay() {
+        backgroundColor = .clear
+        isOpaque = false
+        isAccessibilityElement = false
+        accessibilityElementsHidden = true
+        let center = NotificationCenter.default
+        let willShow = center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] note in
+            let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            MainActor.assumeIsolated { self?.handleKeyboardEndFrame(endFrame) }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        if reduceTransparency {
-            label
-                .background(MoMoPalette.paper, in: Capsule())
-                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
-        } else if #available(iOS 26, *) {
-            label.glassEffect(.regular, in: .capsule)
-        } else {
-            label.background(.regularMaterial, in: Capsule())
-                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+        let willChange = center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            MainActor.assumeIsolated { self?.handleKeyboardEndFrame(endFrame) }
         }
+        let willHide = center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.isKeyboardVisible = false }
+        }
+        let didHide = center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.isKeyboardVisible = false }
+        }
+        keyboardObservers = [willShow, willChange, willHide, didHide]
+    }
+
+    private func handleKeyboardEndFrame(_ endFrame: CGRect?) {
+        guard let window, let endFrame else {
+            isKeyboardVisible = false
+            return
+        }
+        let localFrame = window.convert(endFrame, from: nil)
+        let overlap = window.bounds.maxY - localFrame.minY
+        isKeyboardVisible = overlap > 10 && localFrame.height > 10
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isTouchForwardingEnabled, !isKeyboardVisible, !isHidden, alpha > 0.01, !tabs.isEmpty, let window,
+              let tabBar = resolveTabBar(in: window),
+              !tabBar.isHidden, tabBar.alpha > 0.01, tabBar.window === window else {
+            return nil
+        }
+        let barFrame = tabBar.convert(tabBar.bounds, to: self)
+        guard barFrame.width > 100, barFrame.height > 20,
+              barFrame.maxY <= bounds.maxY + 2,
+              barFrame.minY >= bounds.maxY - 140,
+              barFrame.minY < bounds.maxY - 12 else {
+            return nil
+        }
+        let barBand = CGRect(x: 0, y: barFrame.minY, width: bounds.width, height: bounds.maxY - barFrame.minY)
+        guard barBand.contains(point) else { return nil }
+        guard !Self.hasActiveTextInputFirstResponder(in: window),
+              !hasPresentedModal(in: window, tabBar: tabBar) else {
+            return nil
+        }
+
+        let pointInBar = tabBar.convert(point, from: self)
+        if let nativeHit = tabBar.hitTest(pointInBar, with: event),
+           Self.containsInteractiveControl(nativeHit, stoppingAt: tabBar) {
+            return nil
+        }
+        return self
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard touches.count == 1, let touch = touches.first else {
+            pendingStartPoint = nil
+            return
+        }
+        pendingStartPoint = touch.location(in: self)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let start = pendingStartPoint, let touch = touches.first else { return }
+        let loc = touch.location(in: self)
+        if hypot(loc.x - start.x, loc.y - start.y) > 16 {
+            pendingStartPoint = nil
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        pendingStartPoint = nil
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let start = pendingStartPoint, let touch = touches.first, !tabs.isEmpty else {
+            pendingStartPoint = nil
+            return
+        }
+        pendingStartPoint = nil
+        let end = touch.location(in: self)
+        guard hypot(end.x - start.x, end.y - start.y) <= 16,
+              let window, let tabBar = resolveTabBar(in: window) else {
+            return
+        }
+        let barFrame = tabBar.convert(tabBar.bounds, to: self)
+        guard end.y >= barFrame.minY - 8, end.y <= bounds.maxY + 2,
+              let targetTab = resolveTab(atX: end.x, in: tabBar) else {
+            return
+        }
+        onSelectTab?(targetTab)
+    }
+
+    private func resolveTab(atX x: CGFloat, in tabBar: UITabBar) -> PhoneTab? {
+        guard !tabs.isEmpty else { return nil }
+        let controls = Self.tabControls(in: tabBar, relativeTo: self)
+        if controls.count == tabs.count {
+            var bestIndex = 0
+            var bestDistance = CGFloat.greatestFiniteMagnitude
+            for (idx, frame) in controls.enumerated() {
+                let distance = abs(frame.midX - x)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    bestIndex = idx
+                }
+            }
+            return tabs[bestIndex]
+        }
+        let clampedX = max(0, min(max(1, bounds.width) - 0.5, x))
+        let index = Int(floor((clampedX / max(1, bounds.width)) * CGFloat(tabs.count)))
+        return tabs[min(max(0, index), tabs.count - 1)]
+    }
+
+    private func resolveTabBar(in window: UIWindow) -> UITabBar? {
+        if let cached = cachedTabBar, cached.window === window, !cached.isHidden {
+            return cached
+        }
+        let rootView = window.rootViewController?.view ?? window
+        let found = Self.findTabBar(in: rootView, ignoring: self)
+        cachedTabBar = found
+        return found
+    }
+
+    private func hasPresentedModal(in window: UIWindow, tabBar: UITabBar) -> Bool {
+        func hasModal(in controller: UIViewController?) -> Bool {
+            guard let controller else { return false }
+            if controller.presentedViewController != nil { return true }
+            return controller.children.contains(where: hasModal(in:))
+        }
+        if hasModal(in: window.rootViewController) {
+            return true
+        }
+        var responder: UIResponder? = tabBar
+        while let next = responder?.next {
+            if let vc = next as? UIViewController {
+                return hasModal(in: vc)
+            }
+            responder = next
+        }
+        return false
+    }
+
+    private static func hasActiveTextInputFirstResponder(in root: UIView) -> Bool {
+        if (root is UITextView || root is UITextField), root.isFirstResponder {
+            return true
+        }
+        for sub in root.subviews where hasActiveTextInputFirstResponder(in: sub) {
+            return true
+        }
+        return false
+    }
+
+    private static func containsInteractiveControl(_ view: UIView, stoppingAt ancestor: UIView) -> Bool {
+        var cur: UIView? = view
+        while let candidate = cur {
+            if candidate is UIControl {
+                return true
+            }
+            if candidate === ancestor {
+                break
+            }
+            cur = candidate.superview
+        }
+        return false
+    }
+
+    private static func findTabBar(in root: UIView, ignoring ignored: UIView) -> UITabBar? {
+        if root === ignored { return nil }
+        if let tabBar = root as? UITabBar, !tabBar.isHidden {
+            return tabBar
+        }
+        for subview in root.subviews {
+            if let found = findTabBar(in: subview, ignoring: ignored) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func tabControls(in tabBar: UITabBar, relativeTo target: UIView) -> [CGRect] {
+        var frames: [CGRect] = []
+        func collect(_ view: UIView) {
+            if let control = view as? UIControl, control.isUserInteractionEnabled, !control.isHidden, control.alpha > 0.01 {
+                let rect = control.convert(control.bounds, to: target)
+                if rect.width > 12, rect.height > 12 {
+                    frames.append(rect)
+                    return
+                }
+            }
+            for sub in view.subviews {
+                collect(sub)
+            }
+        }
+        collect(tabBar)
+        frames.sort { $0.minX < $1.minX }
+        // Deduplicate mirrored portal/glass copies that occupy the exact same horizontal slot.
+        var merged: [CGRect] = []
+        for frame in frames {
+            if let last = merged.last, abs(last.midX - frame.midX) < 12 {
+                continue
+            }
+            merged.append(frame)
+        }
+        return merged
     }
 }
