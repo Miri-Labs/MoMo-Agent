@@ -72,3 +72,14 @@ Apps/MacApp/Runtime/backends/
   - `ScopedWorktreePolicy` (Workers & main chat): allows read-only operations and `momo-cli`, confines file edits/writes strictly to the task's isolated worktree root (canonicalized via `os.path.realpath` to prevent symlink/traversal escape), rejects out-of-scope mutations or external side effects (`git push`, `rm -rf`, `curl -X POST`, external sends), and records escalation metadata so the response surfaces a clean `momo-choices` confirmation card.
 - **Dream memory integrity**: Dream on AGY never writes directly to `memories/` from the ACP sandbox. The isolated read-only session emits structured memory/notebook/relabel proposals, which the host validates and commits atomically via `MoMoMemory` / `_run_memory_tool_op`, preserving `record_superagent_memory_write`, `auto_link_voiceprint_memory_file`, and `verify_review_receipt`.
 - **Architecture invariants**: All checks in `Tests/Support/check-architecture-invariants.py` remain untouched and passing.
+
+## 4. Verification Summary
+
+- **Architecture invariants**: `python3 Tests/Support/check-architecture-invariants.py` → `PASS` (all 30 checks, zero edits to `Vendor/SuperAgent/`).
+- **Unified Python test suite**: `TZ=UTC python3 -B Tests/Support/run-agent-runtime-tests.py` → **248 tests ran, OK (skipped=7)** in `9.38s`, including 17 new tests across `test_backends_registry.py`, `test_agy_acp_client.py`, and `test_agy_backend.py`.
+- **Live local `agy 1.5.27` smoke test** (isolated `/tmp` workspace, all `*_API_KEY` env vars stripped):
+  - `AgyAuthProvider.status()`: `connected=True`, `20` models discovered, quota parsed (`本周剩余 80% · 5小时剩余 92%`) in `10.72s`.
+  - `AgyOneshotRunner.complete(..., json_schema=...)`: validated structured JSON returned in `5.28s`.
+  - `AgyAcpClient` + `ReadOnlyPolicy`: `_meta.antigravity.systemPrompt.append` verified honored, `write_file` deterministically blocked (`blocked.txt` not created) in `7.80s`.
+- **Mac SwiftUI target compile check**: `xcodebuild -project MoMoAgent.xcodeproj -scheme MoMoAgentMac -configuration Debug -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build` (Swift 6 strict concurrency) → `** BUILD SUCCEEDED **` in `46s` (temporary DerivedData cleaned immediately).
+
