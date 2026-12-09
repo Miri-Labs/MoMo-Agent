@@ -340,6 +340,7 @@ final class ChatVoiceInputTests: XCTestCase {
         // re-enter startObserving() via bridge swap on the SAME RunLoop turn before the queued block runs.
         store.setDraft("首次外部更新")
         bar.updateConfiguration(store: store, controller: controller, bridge: bridge2, onSend: {})
+        XCTAssertEqual(bar.textView.text, "首次外部更新", "Same-turn external draft before bridge swap must sync immediately instead of being dropped")
         try await Task.sleep(for: .milliseconds(80))
 
         // Subsequent mutations MUST still be observed (no deadlocked pendingObservationGeneration).

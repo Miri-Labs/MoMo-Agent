@@ -343,7 +343,6 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         editingState: ComposerEditingState? = nil,
         bridge: ComposerHostBridge? = nil,
         earphone: EarphoneCaptureRuntime? = nil,
-        voice: ChatVoiceInput = ChatVoiceInput(),
         prompt: String = String(localized: "发消息给 MoMo"),
         onSend: @escaping () -> Void = {},
         content: Content
@@ -451,7 +450,6 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         editingState: ComposerEditingState? = nil,
         bridge: ComposerHostBridge? = nil,
         earphone: EarphoneCaptureRuntime? = nil,
-        voice: ChatVoiceInput = ChatVoiceInput(),
         prompt: String = String(localized: "发消息给 MoMo"),
         onSend: @escaping () -> Void = {}
     ) {
@@ -1281,10 +1279,6 @@ final class NativeChatComposerBarView: UIView,
             lastObservedFocusToken = bridge?.focusRequestToken ?? directFocusToken
         }
 
-        if storeChanged || bridgeChanged {
-            startObserving()
-        }
-
         if bridge == nil, directFocusToken != self.directFocusToken {
             self.directFocusToken = directFocusToken
             if directFocusToken > 0 {
@@ -1292,7 +1286,12 @@ final class NativeChatComposerBarView: UIView,
             }
         }
 
-        syncObservedControls()
+        if storeChanged || bridgeChanged {
+            startObserving()
+            syncFromObservedSources()
+        } else {
+            syncObservedControls()
+        }
     }
 
     /// Commits any in-flight IME marked text, syncs to backing store, and optionally blurs.
@@ -2485,6 +2484,7 @@ struct NativeChatComposerBarRepresentable: UIViewRepresentable {
     let send: () -> Void
 
     func makeUIView(context: Context) -> NativeChatComposerBarView {
+        let binding = _text
         let bar = NativeChatComposerBarView(
             store: store,
             controller: controller,
@@ -2494,10 +2494,10 @@ struct NativeChatComposerBarRepresentable: UIViewRepresentable {
             prompt: prompt,
             inputID: inputID,
             sendID: sendID,
-            initialFallbackText: store == nil ? text : "",
-            readFallbackText: store == nil ? { text } : nil,
+            initialFallbackText: store == nil ? binding.wrappedValue : "",
+            readFallbackText: store == nil ? { binding.wrappedValue } : nil,
             onFallbackCommitText: store == nil ? { updated in
-                if text != updated { text = updated }
+                if binding.wrappedValue != updated { binding.wrappedValue = updated }
             } : nil,
             onSend: send
         )
@@ -2507,6 +2507,7 @@ struct NativeChatComposerBarRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ bar: NativeChatComposerBarView, context: Context) {
+        let binding = _text
         bar.updateConfiguration(
             store: store,
             controller: controller,
@@ -2523,10 +2524,10 @@ struct NativeChatComposerBarRepresentable: UIViewRepresentable {
             directOnCompose: onCompose,
             directOnPreviewAttachment: onPreviewAttachment,
             directOnError: onError,
-            fallbackText: store == nil ? text : nil,
-            readFallbackText: store == nil ? { text } : nil,
+            fallbackText: store == nil ? binding.wrappedValue : nil,
+            readFallbackText: store == nil ? { binding.wrappedValue } : nil,
             onFallbackCommitText: store == nil ? { updated in
-                if text != updated { text = updated }
+                if binding.wrappedValue != updated { binding.wrappedValue = updated }
             } : nil,
             onSend: send
         )
