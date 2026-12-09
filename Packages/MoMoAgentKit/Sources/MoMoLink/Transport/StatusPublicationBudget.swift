@@ -49,9 +49,20 @@ public struct StatusRequestBudget: Sendable {
     }
 
     public static let viewingInterval: TimeInterval = 5
-    public static let activeBadgeInterval: TimeInterval = 8
+    /// Deduplicates rapid view/tab bursts while keeping enough margin below the 6s active-badge poll
+    /// and 10s `WatchStatusPresentation.hasRecentSamples` freshness window to avoid yellow-dot flashes.
+    public static let activeBadgeInterval: TimeInterval = 2
     public static let passiveInterval: TimeInterval = 60
     public static let interactivePhonePushCooldown: TimeInterval = 120
+
+    public static func pendingReceiptBucket(for count: Int) -> String {
+        switch count {
+        case ...0: return "0"
+        case 1...15: return "1-15"
+        case 16...31: return "16-31"
+        default: return "32+"
+        }
+    }
 
     private var lastViewingAt: TimeInterval = -.infinity
     private var lastActiveAt: TimeInterval = -.infinity

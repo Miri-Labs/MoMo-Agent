@@ -957,16 +957,20 @@ def main() -> int:
     check(
         "fallbackCandidates" not in watch_runtime_swift
         and "transport.isReachable ? 90 : 300" not in watch_runtime_swift
+        and "saveControlPosition(0, kind: .receipt)" not in watch_runtime_swift
         and "WatchTransportPolicy" in watch_runtime_swift
+        and "shouldAllowInteractiveReceiptBatch(" in watch_runtime_swift
+        and "hasPendingControlMessages(afterSavedPositions: true" in watch_runtime_swift
         and "if localBulkSyncTask == nil {" in reconcile_section
         and reconcile_bulk_idx != -1
         and reconcile_file_idx != -1
         and reconcile_bulk_idx < reconcile_file_idx
         and "statusRequestBudget.reachabilityRestored(" in wc_transport_swift
+        and "pendingReceiptBucket(" in wc_transport_swift
         and "guard self.session.activationState == .activated, self.session.isReachable else {" in wc_transport_swift
         and "initialViewing: false, continuousViewing: false" in remote_view_swift
         and "initialViewing: true, continuousViewing: true, intervalSeconds: 5" in watch_status_view_swift,
-        "Watch transport power invariants: must enforce single-channel localBulkSync vs BLE transferFile ordering, remove AudioBlock fallbackCandidates overlay, pace unattended reconciliation/receiptApplied, suppress idle reachability status_request flaps, and avoid continuous viewing:true polling on Chat",
+        "Watch transport power invariants: must enforce single-channel localBulkSync vs BLE transferFile ordering, remove AudioBlock fallbackCandidates overlay, pace unattended reconciliation/receiptApplied with monotonic cursors, bucket phone receipt counts, suppress idle reachability status_request flaps, and avoid continuous viewing:true polling on Chat",
     )
     check(
         "actor VisionTitleCardClassifier" in interest_store_swift

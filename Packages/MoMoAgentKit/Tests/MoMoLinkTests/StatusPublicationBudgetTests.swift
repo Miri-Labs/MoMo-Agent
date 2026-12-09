@@ -82,11 +82,12 @@ struct StatusPublicationBudgetTests {
         #expect(!p1)
         #expect(p2)
 
-        // Active badge refresh keeps 8s pacing and updates passive timestamp so passive does not double-fire.
+        // Active badge refresh deduplicates rapid 2s bursts while staying below the 6s view cadence,
+        // and updates passive timestamp so passive does not double-fire.
         let a0 = budget.shouldRequest(kind: .activeBadge, now: 70)
-        let a1 = budget.shouldRequest(kind: .activeBadge, now: 77.9)
+        let a1 = budget.shouldRequest(kind: .activeBadge, now: 71.9)
         let p3 = budget.shouldRequest(kind: .passive, now: 120)
-        let a2 = budget.shouldRequest(kind: .activeBadge, now: 78)
+        let a2 = budget.shouldRequest(kind: .activeBadge, now: 72)
         #expect(a0)
         #expect(!a1)
         #expect(!p3)
@@ -147,5 +148,24 @@ struct StatusPublicationBudgetTests {
             hasPendingInteractiveWork: false
         )
         #expect(refreshed == .init(pushPhoneStatus: true, requestPeerStatus: false, notifySubmissionChanged: false))
+
+        // Resetting peer clears cached phone signature so re-binding pushes immediately.
+        budget.resetPeer()
+        let rebound = budget.reachabilityRestored(
+            now: 175,
+            hasReceivedPeerStatus: false,
+            phoneStatusSignature: "lib-1|1|true|false|192.168.1.9:9001",
+            hasPendingInteractiveWork: false
+        )
+        #expect(rebound.pushPhoneStatus)
+    }
+
+    @Test func pendingReceiptBucketsAlignWithLocalBulkSyncThresholds() {
+        #expect(StatusRequestBudget.pendingReceiptBucket(for: 0) == "0")
+        #expect(StatusRequestBudget.pendingReceiptBucket(for: 1) == "1-15")
+        #expect(StatusRequestBudget.pendingReceiptBucket(for: 15) == "1-15")
+        #expect(StatusRequestBudget.pendingReceiptBucket(for: 16) == "16-31")
+        #expect(StatusRequestBudget.pendingReceiptBucket(for: 31) == "16-31")
+        #expect(StatusRequestBudget.pendingReceiptBucket(for: 32) == "32+")
     }
 }

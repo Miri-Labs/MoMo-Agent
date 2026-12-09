@@ -115,6 +115,8 @@ private struct FileQueueDiagnostic: Encodable {
         interactiveControls.allowReplay()
         submissions.allowFileReplay()
         submissions.seedCompletedFromLedger(fileAttempts)
+        hasReceivedPeerStatus = false
+        statusRequestBudget.resetPeer()
         activation = .activating
         submissions.update(activation: .activating, isReachable: false)
         session.activate()
@@ -160,6 +162,8 @@ private struct FileQueueDiagnostic: Encodable {
         try saveAttempts(next)
         controlSubmissions = LinkControlSubmissionState()
         interactiveControls = LinkControlSubmissionState(maximumOutstandingCount: 16)
+        hasReceivedPeerStatus = false
+        statusRequestBudget.resetPeer()
         let session = self.session
         let activeGeneration = fileAttempts.controlGeneration
         Self.cancelQueue.async {
@@ -338,7 +342,8 @@ private struct FileQueueDiagnostic: Encodable {
             lastPublishedWatchStatus = report
         } else if case .phone(let payload) = snapshot.payload {
             let localSyncSig = payload.localSync.map { "\($0.baseURLs.joined(separator: ","))|\($0.bearerToken)" } ?? ""
-            let signature = "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion)|\(payload.binaryAudioBlocks ?? false)|\(payload.pendingReceiptCount > 0)|\(localSyncSig)"
+            let receiptBucket = StatusRequestBudget.pendingReceiptBucket(for: payload.pendingReceiptCount)
+            let signature = "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)"
             lastPublishedPhoneStatusMetadata = metadata
             lastPublishedPhoneStatusSignature = signature
             if session.isReachable {

@@ -68,7 +68,7 @@ struct LibraryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .phonePageSurface()
-        .watchStatusRefresh(requestWatchStatus, active: isTabSelected, initialViewing: true, continuousViewing: false, intervalSeconds: 8)
+        .watchStatusRefresh(requestWatchStatus, active: isTabSelected, initialViewing: true, continuousViewing: false, intervalSeconds: 6)
         .navigationTitle("转录")
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if playback.activeTarget != nil {

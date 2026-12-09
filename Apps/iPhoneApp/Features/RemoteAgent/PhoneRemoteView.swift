@@ -741,7 +741,7 @@ private struct RemoteAvatar: View {
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
         PersonalAgentSlot(size: size, active: active, expression: expression)
-            .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 8)
+            .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 6)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {
                 if let earphone, earphone.settings.device == .earphone {

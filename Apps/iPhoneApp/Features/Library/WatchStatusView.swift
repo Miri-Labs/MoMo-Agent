@@ -216,7 +216,7 @@ extension View {
         active: Bool = true,
         initialViewing: Bool = false,
         continuousViewing: Bool = false,
-        intervalSeconds: Double = 8
+        intervalSeconds: Double = 6
     ) -> some View {
         modifier(WatchStatusRefresh(
             request: request,

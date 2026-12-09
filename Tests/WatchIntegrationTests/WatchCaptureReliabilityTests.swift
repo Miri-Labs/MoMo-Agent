@@ -382,18 +382,40 @@ final class WatchCaptureReliabilityTests: XCTestCase {
 
     func testWatchTransportPolicyReservesWiFiAndCoalescesUnattendedControls() {
         // Wi-Fi bulk sync never wakes for single steady-state chunks, even while peer is viewing.
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, pendingReceiptCount: 0))
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 2, pendingReceiptCount: 5))
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 3, pendingReceiptCount: 0))
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, pendingReceiptCount: 16))
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: false, pendingChunkCount: 5, pendingReceiptCount: 31))
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: false, pendingChunkCount: 6, pendingReceiptCount: 0))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 0))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 2, phonePendingReceiptCount: 5))
+        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 3, phonePendingReceiptCount: 0))
+        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 16, hasLocalPendingReceipts: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 16, hasLocalPendingReceipts: false))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: false, pendingChunkCount: 5, phonePendingReceiptCount: 31))
+        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: false, pendingChunkCount: 6, phonePendingReceiptCount: 0))
+
+        // Unattended 5-chunk BLE batch at t=300s is NOT preempted at t=360s when chunk #6 seals.
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(
+            interactive: false, pendingChunkCount: 6, outstandingBLEFileCount: 5, phonePendingReceiptCount: 0
+        ))
+        // Once 6 additional unqueued chunks accumulate on top of a stalled 5-chunk BLE queue, Wi-Fi rescues it.
+        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(
+            interactive: false, pendingChunkCount: 11, outstandingBLEFileCount: 5, phonePendingReceiptCount: 0
+        ))
+        // Invalid localSync sources never starve BLE transferFile by repeatedly triggering Wi-Fi.
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(
+            interactive: false, pendingChunkCount: 6, invalidLocalSyncChunkCount: 6, phonePendingReceiptCount: 0
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(
+            interactive: false, pendingChunkCount: 1, phonePendingReceiptCount: 40, hasLocalPendingReceipts: false
+        ))
 
         // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn).
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false), .init(roundInterval: 300, graceInterval: 300))
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: true), .init(roundInterval: 90, graceInterval: 90))
         XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false))
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: true))
+
+        // Matured receipt batches confirm interactively when reachable (outside connectivity grants) so delivered=1 closes ledger pruning.
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: false))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: true, connectivityGrant: true, isReachable: true))
 
         // Unattended recording coalesces receiptApplied up to 5 items / 300s, flushing immediately when interactive/charging/stopped.
         XCTAssertTrue(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(

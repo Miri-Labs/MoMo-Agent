@@ -58,6 +58,7 @@ final class WatchRuntime {
         didSet {
             if pendingChunkCount == 0 {
                 pendingAudioSubmissionTimes.removeAll()
+                invalidAudioBlockSources.removeAll()
             }
         }
     }
@@ -165,6 +166,9 @@ final class WatchRuntime {
     @ObservationIgnored private var lastAdmittedAudioBatchPosition: Int64?
     @ObservationIgnored private var pendingAudioSubmissionTimes: [UUID: TimeInterval] = [:]
     @ObservationIgnored private var firstPendingReceiptAppliedAt: TimeInterval?
+    @ObservationIgnored private var waitingForReceiptBatch = false
+    @ObservationIgnored private var receiptBatchRetryDelay: TimeInterval?
+    @ObservationIgnored private var hasUndeliveredLocalReceipts = false
     @ObservationIgnored private var lastStorageCompactionAt: TimeInterval = -.infinity
     @ObservationIgnored private var inboxSyncFailure: String?
     @ObservationIgnored private var transportSyncFailure: String?
@@ -415,7 +419,7 @@ final class WatchRuntime {
         let canSubmitFiles = pendingChunkCount > 0 && !waitingForAudioBatch
             && (transport.canAdmitMoreFiles || transport.hasDueFileRetries || transport.canTransferAudioBlocks || shouldTriggerLocalBulkSync())
         let hasActiveWork = statusDirty || pendingLocalSyncWork || canSubmitFiles || transport.hasRetryableControls
-        let hasDeferredRetry = transport.hasRetryableFiles || (pendingChunkCount > 0 && waitingForAudioBatch)
+        let hasDeferredRetry = transport.hasRetryableFiles || (pendingChunkCount > 0 && waitingForAudioBatch) || waitingForReceiptBatch
         guard captureReady, hasActiveWork || hasDeferredRetry, pendingReceiver == nil else {
             resetAutomaticRecovery()
             return
@@ -425,16 +429,20 @@ final class WatchRuntime {
         }
         guard recoveryTask == nil else { return }
         let id = UUID()
+        let deferredDelays = [
+            (pendingChunkCount > 0 && waitingForAudioBatch) ? audioBatchRetryDelay : nil,
+            waitingForReceiptBatch ? receiptBatchRetryDelay : nil
+        ].compactMap { $0 }.filter { $0 > 0 }
         var delay: Double
-        if !hasActiveWork, let batchDelay = audioBatchRetryDelay, batchDelay > 0 {
-            delay = max(1, batchDelay.rounded(.up))
+        if !hasActiveWork, let earliestDeferred = deferredDelays.min() {
+            delay = max(1, earliestDeferred.rounded(.up))
         } else {
             delay = Double(recoveryBackoff.nextDelay())
             if let hint = transport.nextRetryDelay(), hint > 0 {
                 delay = min(delay, max(1, hint.rounded(.up)))
             }
-            if waitingForAudioBatch, let batchDelay = audioBatchRetryDelay, batchDelay > 0 {
-                delay = min(delay, max(1, batchDelay.rounded(.up)))
+            if let earliestDeferred = deferredDelays.min() {
+                delay = min(delay, max(1, earliestDeferred.rounded(.up)))
             }
         }
         recoveryTaskID = id
@@ -1584,8 +1592,15 @@ final class WatchRuntime {
                     widgetHasQueueObservation = true
                 }
                 guard !Task.isCancelled else { return }
-                let pendingControls = try await store.hasPendingControlMessages()
-                pendingLocalSyncWork = try controls.hasPending() || pendingControls
+                let hasInboxPendingBefore = try controls.hasPending()
+                let hasOtherControlsBefore = try await store.hasPendingControlMessages(afterSavedPositions: true, excludingReceipt: true)
+                let hasReceiptControlsBefore = try await store.hasPendingReceiptControls(afterSavedPosition: true)
+                hasUndeliveredLocalReceipts = try await store.hasPendingReceiptControls(afterSavedPosition: false)
+                if !linkActivated || pendingReceiver != nil {
+                    waitingForReceiptBatch = false
+                    receiptBatchRetryDelay = nil
+                }
+                pendingLocalSyncWork = hasInboxPendingBefore || hasOtherControlsBefore || (hasReceiptControlsBefore && !waitingForReceiptBatch)
                 checkedLocalWork = true
                 guard grantID == startingGrant else { return }
                 if linkActivated, pendingReceiver == nil, !connectivityGrant || !grantSubmitted {
@@ -1609,6 +1624,11 @@ final class WatchRuntime {
                     guard grantID == startingGrant else { return }
                     try await submitControlBatch(maximumCount: connectivityGrant ? 4 : LinkControlBudget.maximumCount)
                     guard grantID == startingGrant else { return }
+                    let hasInboxPendingAfter = try controls.hasPending()
+                    let hasOtherControlsAfter = try await store.hasPendingControlMessages(afterSavedPositions: true, excludingReceipt: true)
+                    let hasReceiptControlsAfter = try await store.hasPendingReceiptControls(afterSavedPosition: true)
+                    hasUndeliveredLocalReceipts = try await store.hasPendingReceiptControls(afterSavedPosition: false)
+                    pendingLocalSyncWork = hasInboxPendingAfter || hasOtherControlsAfter || (hasReceiptControlsAfter && !waitingForReceiptBatch)
                     if !connectivityGrant, localBulkSyncTask == nil, !waitingForAudioBatch {
                         try await submitAudioBlockCopy()
                     }
@@ -1668,6 +1688,8 @@ final class WatchRuntime {
     }
 
     private func submitControlBatch(maximumCount: Int = LinkControlBudget.maximumCount) async throws {
+        waitingForReceiptBatch = false
+        receiptBatchRetryDelay = nil
         guard maximumCount > 0 else { return }
         let startingGrant = grantID
         var budget = LinkControlBudget()
@@ -1744,12 +1766,6 @@ final class WatchRuntime {
             else if let saved = controlCursors[kind] { position = saved }
             else { position = try await store.controlPosition(kind: kind) }
             if kind == .receipt {
-                let allowInteractive = WatchTransportPolicy.shouldAllowInteractiveControl(interactive: interactive)
-                    && !sentInteractiveControl
-                    && transport.interactiveOutstandingControlCount == 0
-                if !allowInteractive, transport.outstandingControlBytes > 6 * 1024 {
-                    continue
-                }
                 let entries = try await store.controlBatch(
                     kind: .receipt,
                     after: position,
@@ -1757,10 +1773,6 @@ final class WatchRuntime {
                 guard grantID == startingGrant else { return }
                 if entries.isEmpty {
                     firstPendingReceiptAppliedAt = nil
-                    if position != 0 {
-                        controlCursors[.receipt] = 0
-                        try await store.saveControlPosition(0, kind: .receipt)
-                    }
                     continue
                 }
                 let appliedItems = entries.compactMap { entry -> ReceiptApplied? in
@@ -1770,30 +1782,49 @@ final class WatchRuntime {
                 guard !appliedItems.isEmpty, let lastSequence = entries.last?.sequence else { continue }
                 let oldestPendingAt = firstPendingReceiptAppliedAt ?? nowUptime
                 if firstPendingReceiptAppliedAt == nil { firstPendingReceiptAppliedAt = oldestPendingAt }
+                let oldestAge = max(0, nowUptime - oldestPendingAt)
                 if WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
                     interactive: interactive,
                     connectivityGrant: connectivityGrant,
                     isChargingOrFull: isChargingOrFull,
                     isRecording: captureState.activity == .recording,
                     itemCount: appliedItems.count,
-                    oldestAge: max(0, nowUptime - oldestPendingAt)
+                    oldestAge: oldestAge
                 ) {
+                    waitingForReceiptBatch = true
+                    receiptBatchRetryDelay = max(1, (300 - oldestAge).rounded(.up))
+                    continue
+                }
+                let allowInteractive = WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(
+                    interactive: interactive,
+                    connectivityGrant: connectivityGrant,
+                    isReachable: transport.isReachable
+                ) && !sentInteractiveControl && transport.interactiveOutstandingControlCount == 0
+                if !allowInteractive, transport.outstandingControlBytes > 6 * 1024 {
                     continue
                 }
                 let packed = try ControlMessage.packReceiptsApplied(appliedItems)
-                if let receiver { controlReceivers[packed.messageID] = receiver }
                 let routes = try transport.transferControlRoutes(packed, allowInteractive: allowInteractive)
                 if routes.interactive == .submitted { sentInteractiveControl = true }
+                if routes.interactive == .submitted || routes.interactive == .alreadySubmitted, let receiver {
+                    controlReceivers[packed.messageID] = receiver
+                }
                 if routes.background == .deferred && routes.interactive != .submitted && routes.interactive != .alreadySubmitted {
                     channelDeferred = true
                     break
                 }
-                if routes.background == .submitted || routes.interactive == .submitted {
-                    firstPendingReceiptAppliedAt = nil
-                    guard try budget.include(packed) else { break }
-                }
+                let accepted = routes.background == .submitted || routes.interactive == .submitted
+                    || routes.background == .alreadySubmitted || routes.interactive == .alreadySubmitted
+                guard accepted else { continue }
                 controlCursors[.receipt] = lastSequence
                 try await store.saveControlPosition(lastSequence, kind: .receipt)
+                if routes.background == .submitted || routes.interactive == .submitted {
+                    firstPendingReceiptAppliedAt = nil
+                    if !connectivityGrant, entries.count == ReceiptBatchLimits.maximumItems {
+                        reconcileAgain = true
+                    }
+                    guard try budget.include(packed) else { break }
+                }
                 continue
             }
             let count = connectivityGrant ? 1 : min(8, maximumCount - budget.count)
@@ -1801,20 +1832,18 @@ final class WatchRuntime {
             let entries = try await store.controlBatch(kind: kind, after: position, limit: count)
             guard grantID == startingGrant else { return }
             if entries.isEmpty {
-                if position != 0 {
-                    controlCursors[kind] = 0
-                    try await store.saveControlPosition(0, kind: kind)
-                }
                 continue
             }
             var nextCursor = position
             var submittedInKind = false
             var exhaustedEntries = true
             for entry in entries {
-                if let receiver { controlReceivers[entry.message.messageID] = receiver }
                 guard grantID == startingGrant else { return }
                 let routes = try transport.transferControlRoutes(entry.message, allowInteractive: true)
                 if routes.interactive == .submitted { sentInteractiveControl = true }
+                if routes.interactive == .submitted || routes.interactive == .alreadySubmitted, let receiver {
+                    controlReceivers[entry.message.messageID] = receiver
+                }
                 if routes.background == .deferred && routes.interactive != .submitted && routes.interactive != .alreadySubmitted {
                     channelDeferred = true
                     exhaustedEntries = false
@@ -2025,7 +2054,10 @@ final class WatchRuntime {
         return WatchTransportPolicy.shouldTriggerLocalBulkSync(
             interactive: interactive,
             pendingChunkCount: pendingChunkCount,
-            pendingReceiptCount: payload.pendingReceiptCount
+            outstandingBLEFileCount: transport.outstandingFileCount,
+            invalidLocalSyncChunkCount: invalidAudioBlockSources.count,
+            phonePendingReceiptCount: payload.pendingReceiptCount,
+            hasLocalPendingReceipts: hasUndeliveredLocalReceipts
         )
     }
 
@@ -2067,10 +2099,14 @@ final class WatchRuntime {
         guard let bound = try? await store.boundReceiver(),
               bound.deviceID == expectedDeviceID,
               bound.libraryInstanceID == expectedLibraryID else {
-            return false
+            localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
+            return pendingChunkCount > 0 || pendingLocalSyncWork
         }
         do {
-            guard try await store.hasLocalSyncPayload(excluding: invalidAudioBlockSources) else { return false }
+            guard try await store.hasLocalSyncPayload(excluding: invalidAudioBlockSources) else {
+                localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
+                return pendingChunkCount > 0 || pendingLocalSyncWork
+            }
         } catch is CancellationError { return false }
         catch {
             // A failed preflight must still let the sender try audio and receipts independently.
@@ -2538,6 +2574,12 @@ final class WatchRuntime {
                 pendingAudioSubmissionTimes.removeValue(forKey: chunkID)
             }
         }
+        for chunkID in Array(invalidAudioBlockSources) {
+            if let chunk = try? await store.chunk(id: chunkID),
+               chunk.envelope.manifest.sessionID == deletion.sessionID || chunk.state != .ready {
+                invalidAudioBlockSources.remove(chunkID)
+            }
+        }
         try transport.cancelTransfers(sessionID: deletion.sessionID)
         if sessionID == deletion.sessionID {
             captureState.stop()
@@ -2553,6 +2595,7 @@ final class WatchRuntime {
         _ = try await store.completeDeletionAfterCaptureStopped(deletionID: deletion.deletionID)
         // Earlier deletion rows can finish after later rows; replay their stable IDs safely.
         controlCursors[.deletion] = 0
+        try await store.saveControlPosition(0, kind: .deletion)
     }
 }
 
@@ -2569,12 +2612,18 @@ enum WatchTransportPolicy {
     static func shouldTriggerLocalBulkSync(
         interactive: Bool,
         pendingChunkCount: Int,
-        pendingReceiptCount: Int
+        outstandingBLEFileCount: Int = 0,
+        invalidLocalSyncChunkCount: Int = 0,
+        phonePendingReceiptCount: Int,
+        hasLocalPendingReceipts: Bool = true
     ) -> Bool {
+        let eligibleChunks = max(0, pendingChunkCount - max(0, invalidLocalSyncChunkCount))
+        let audioBacklog = interactive ? eligibleChunks : max(0, eligibleChunks - max(0, outstandingBLEFileCount))
+        let receiptBacklog = hasLocalPendingReceipts ? phonePendingReceiptCount : 0
         if interactive {
-            return pendingChunkCount >= 3 || pendingReceiptCount >= 16
+            return audioBacklog >= 3 || receiptBacklog >= 16
         }
-        return pendingChunkCount >= 6 || pendingReceiptCount >= 32
+        return audioBacklog >= 6 || receiptBacklog >= 32
     }
 
     static func reconciliationTiming(
@@ -2589,6 +2638,18 @@ enum WatchTransportPolicy {
 
     static func shouldAllowInteractiveControl(interactive: Bool) -> Bool {
         interactive
+    }
+
+    /// Once a receipt-applied batch has matured (5+ items or 300s old, or interactive/stopped/charging),
+    /// allow one interactive confirmation attempt when reachable so `markControlPreserved` marks
+    /// `receipts.delivered = 1` and populates `control_deliveries` for 24h ledger pruning (falling back
+    /// cleanly to `transferUserInfo` via `interactiveControls` backoff when unreachable or failing).
+    static func shouldAllowInteractiveReceiptBatch(
+        interactive: Bool,
+        connectivityGrant: Bool,
+        isReachable: Bool
+    ) -> Bool {
+        !connectivityGrant && (interactive || isReachable)
     }
 
     static func shouldDeferReceiptAppliedBatch(
