@@ -592,6 +592,29 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
+_MIN_CUSTOM_CONTEXT_WINDOW = 4_096
+_MAX_CUSTOM_CONTEXT_WINDOW = 10_000_000
+_DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 128_000
+
+
+def _parse_custom_context_window(raw: object) -> int | None:
+    """Validate optional model.context_length as a bounded positive integer for dsh-llm-pi-ai."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        value = int(text)
+    else:
+        return None
+    if _MIN_CUSTOM_CONTEXT_WINDOW <= value <= _MAX_CUSTOM_CONTEXT_WINDOW:
+        return value
+    return None
+
+
 def _normalize_google_gemini_base_url(base_url: str) -> str:
     """Normalize a Google Gemini OpenAI-compat URL (e.g. .../v1beta/openai) to its native Gemini base URL."""
     parsed = urlsplit(base_url)
@@ -714,11 +737,17 @@ def resolve_superagent_llm(data: Path) -> dict:
             }
 
         custom_api = "openai-responses" if host == "api.openai.com" else "openai-completions"
+        model_entry: dict = {"id": model_id, "input": ["text", "image"]}
+        context_window = _parse_custom_context_window(model_cfg.get("context_length"))
+        if context_window is None and provider == "deepseek":
+            context_window = _DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+        if context_window is not None:
+            model_entry["contextWindow"] = context_window
         provider_entry = {
             "api": custom_api,
             "baseURL": base_url,
             "apiKeyEnv": "MOMO_LLM_API_KEY",
-            "models": [{"id": model_id, "input": ["text", "image"]}],
+            "models": [model_entry],
         }
         if custom_api == "openai-completions":
             # Omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.

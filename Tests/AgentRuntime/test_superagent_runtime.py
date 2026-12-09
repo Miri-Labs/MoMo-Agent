@@ -277,6 +277,113 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             self.assertEqual(provider_cfg["baseURL"], "https://api.openai.com/v1")
             self.assertNotIn("compat", provider_cfg)
 
+    def test_momo_custom_forwards_validated_context_length_and_preserves_builtin_catalogs(self) -> None:
+        # 1. Valid integer and digit-string context_length forward to momo-custom models[0].contextWindow & runtime patch.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "deepseek-chat",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(
+                llm["providers_config"]["momo-custom"]["models"],
+                [{"id": "deepseek-chat", "input": ["text", "image"], "contextWindow": 128000}],
+            )
+            instance = prepare_dsh_instance(data, python_executable=Path(sys.executable), dsh_port=19842)
+            patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
+            pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
+            self.assertEqual(pi_ai_cfg["providers"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "gpt-5.4",
+                    "base_url": "https://api.openai.com/v1",
+                    "context_length": "200000",
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 200000)
+
+        # 2. Explicit deepseek provider defaults to 128000 when context_length is absent and honors valid overrides.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "deepseek", "default": "deepseek-chat"})
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "deepseek", "default": "deepseek-chat", "context_length": 65536})
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 65536)
+
+        # 3. Malformed, boolean, non-positive, out-of-range, and non-finite context_length values are safely ignored.
+        from superagent_runtime import _parse_custom_context_window
+
+        for bad in (0, -1, 4095, 10_000_001, "128k", "1e5", True, False, 128000.5, "inf", "", "١٢٨٠٠٠"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                data = self._init_profile(
+                    tmp,
+                    {
+                        "provider": "custom",
+                        "default": "qwen3:32b",
+                        "base_url": "http://127.0.0.1:11434/v1",
+                        "context_length": bad,
+                    },
+                )
+                llm = resolve_superagent_llm(data)
+                self.assertNotIn("contextWindow", llm["providers_config"]["momo-custom"]["models"][0])
+        for non_finite in (float("inf"), float("-inf"), float("nan")):
+            self.assertIsNone(_parse_custom_context_window(non_finite))
+
+        # 4. Built-in catalog providers (google, openai-codex, anthropic) keep catalog contextWindow defaults untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "gemini-4-hydrogen",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "context_length": 128000,
+                },
+            )
+            google_llm = resolve_superagent_llm(data)
+            self.assertEqual(google_llm["dsh_provider"], "google")
+            self.assertNotIn("contextWindow", google_llm["providers_config"]["google"]["models"][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {"provider": "openai-codex", "default": "gpt-5.4", "context_length": 128000},
+                dotenv_text="",
+            )
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "codex-token", "base_url": "https://chatgpt.com/backend-api"},
+            ):
+                codex = resolve_superagent_llm(data)
+            self.assertNotIn("contextWindow", codex["providers_config"]["openai-codex"]["models"][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {"provider": "anthropic", "default": "claude-sonnet-4-6", "context_length": 128000},
+                dotenv_text="",
+            )
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "sk-ant-oat01-token", "base_url": "https://api.anthropic.com"},
+            ):
+                claude = resolve_superagent_llm(data)
+            self.assertNotIn("contextWindow", claude["providers_config"]["anthropic"]["models"][0])
+
     def test_codex_and_claude_providers_remain_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(tmp, {"provider": "openai-codex", "default": "gpt-5.4"}, dotenv_text="")
