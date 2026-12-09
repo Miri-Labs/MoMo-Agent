@@ -313,7 +313,7 @@ final class PhoneRuntime {
         // iOS only lets capture start in the foreground.
         await earphone?.foreground()
         transport?.allowControlReplay()
-        requestWatchStatus()
+        requestWatchStatus(viewing: false)
         await receiver.reconcile()
         remoteAgent.updateWatchStatus(receiver.currentWatchStatus)
         uploader.foreground()
@@ -330,16 +330,18 @@ final class PhoneRuntime {
         playback.requestWaveformPreparation()
     }
 
-    func requestWatchStatus() {
+    func requestWatchStatus(viewing requestedViewing: Bool = false) {
         var viewing = false
-        if isForeground, let observation = receiver.currentWatchStatus,
-           case .watch(let status) = observation.snapshot.payload, status.audioBatchVersion == 1 {
-            viewing = true
-            pendingForegroundBatchFlush = false
-        } else if isForeground {
-            pendingForegroundBatchFlush = true
+        if requestedViewing, isForeground {
+            if let observation = receiver.currentWatchStatus,
+               case .watch(let status) = observation.snapshot.payload, status.audioBatchVersion == 1 {
+                viewing = true
+                pendingForegroundBatchFlush = false
+            } else {
+                pendingForegroundBatchFlush = true
+            }
         }
-        transport?.requestPeerStatus(viewing: viewing)
+        transport?.requestPeerStatus(viewing: viewing, passive: false)
     }
 
     /// Runs synchronously on scene deactivation, before iOS can suspend the process.

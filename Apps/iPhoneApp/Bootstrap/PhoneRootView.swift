@@ -92,7 +92,7 @@ struct PhoneRootView: View {
                 // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
                 // explicit composerBottomConstraint coordinates directly with UITabBarController.
                 PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
-                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus,
+                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus(viewing:),
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
                     openMemory: { id in notebookTarget = id; selectedTab = .memory },
@@ -139,7 +139,7 @@ struct PhoneRootView: View {
                         canDiscuss: runtime.remoteAgent.store != nil,
                         discuss: { discuss([$0]) }, illustrations: runtime.lifeIllustrations, openSettings: { showingSettings = true },
                         discussSources: { sources, window in discuss(sources, window: window) },
-                        requestWatchStatus: runtime.requestWatchStatus,
+                        requestWatchStatus: runtime.requestWatchStatus(viewing:),
                         onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
                         resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) },
                         isTabSelected: selectedTab == .transcripts)
