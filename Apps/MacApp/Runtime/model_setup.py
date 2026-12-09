@@ -20,46 +20,29 @@ if sys.flags.isolated:
 
 from momo_agent import SOURCE, profile_directory, atomic_private, child_environment, read_connection
 from provider_notice import classify_provider_issue, clear_provider_notice
+from backends import AutoBackend
 
-PROVIDERS = {"codex": "openai-codex", "claude": "anthropic"}
+PROVIDERS = AutoBackend.subscription_providers()
 
 
 class ModelSetupError(Exception):
     pass
 
 
+def _provider_map() -> dict[str, str]:
+    return AutoBackend.subscription_providers()
+
+
 def catalog(provider: str, credentials: dict | None = None) -> list[str]:
-    if provider == "codex":
-        from hermes_cli.codex_models import get_codex_model_ids
-        return list(get_codex_model_ids(
-            access_token=(credentials or {}).get("api_key"), base_url=(credentials or {}).get("base_url")))
-    from hermes_cli.models import _PROVIDER_MODELS
-    return list(_PROVIDER_MODELS["anthropic"])
+    return AutoBackend.auth_provider(provider).catalog(credentials)
 
 
 def account(provider: str) -> dict:
-    if provider == "codex":
-        from hermes_cli.auth import get_codex_auth_status
-        connected = bool(get_codex_auth_status().get("logged_in"))
-        available = True
-        models = catalog(provider)
-    else:
-        from agent.anthropic_credentials import read_claude_code_credentials, is_claude_code_token_valid
-        from agent.anthropic_adapter import find_claude_code_cli
-        credentials = read_claude_code_credentials()
-        connected = bool(credentials and (is_claude_code_token_valid(credentials) or credentials.get("refreshToken")))
-        available = find_claude_code_cli("claude") is not None
-        models = catalog(provider)
-    return {"provider": provider, "connected": connected, "models": models, "loginAvailable": available}
+    return AutoBackend.auth_provider(provider).status().to_dict()
 
 
 def authorization_url(value: str, provider: str) -> bool:
-    url = urlsplit(value)
-    if url.scheme != "https" or url.username or url.password or url.port not in {None, 443}:
-        return False
-    if provider == "codex":
-        return url.hostname == "auth.openai.com" and url.path in {"/codex/device", "/oauth/authorize"}
-    return url.hostname in {"claude.ai", "console.anthropic.com", "platform.claude.com"} and url.path == "/oauth/authorize"
+    return AutoBackend.auth_provider(provider).is_valid_auth_url(value)
 
 
 def stop_login_child(child) -> None:
@@ -76,110 +59,16 @@ def stop_login_child(child) -> None:
 
 
 def login(provider: str, authorize=lambda **fields: None, flow: str = "device") -> dict:
-    if provider == "codex":
-        if flow == "browser":
-            from hermes_cli.auth_codex_browser import _codex_browser_login
-            from hermes_cli.auth_codex import _save_codex_tokens
-            credentials = _codex_browser_login(open_browser=False, timeout_seconds=300,
-                on_authorize=lambda url: authorize(url=url, expiresAt=time.time() + 300))
-            _save_codex_tokens(credentials["tokens"], last_refresh=credentials.get("last_refresh"))
-            return account(provider)
-        from hermes_cli.auth_constants import CODEX_OAUTH_CLIENT_ID
-        from hermes_cli.auth_codex import (
-            _codex_request_device_code, _codex_poll_authorization_code,
-            _codex_exchange_authorization_code, _save_codex_tokens,
-        )
-        issuer = "https://auth.openai.com"
-        device = _codex_request_device_code(issuer, CODEX_OAUTH_CLIENT_ID)
-        authorize(url=issuer + "/codex/device", code=device["user_code"], expiresAt=time.time() + 300)
-        response = _codex_poll_authorization_code(issuer, device_auth_id=device["device_auth_id"],
-            user_code=device["user_code"], poll_interval=device["interval"])
-        tokens = _codex_exchange_authorization_code(issuer, CODEX_OAUTH_CLIENT_ID, response)
-        _save_codex_tokens(tokens)
-    else:
-        from agent.anthropic_adapter import find_claude_code_cli
-        cli = find_claude_code_cli("claude")
-        if not cli:
-            raise ModelSetupError("请先安装 Claude Code，再使用 Claude 订阅登录。")
-        # Use Claude Code's own browser login; the provider adapter reads that login.
-        child = subprocess.Popen([cli, "auth", "login", "--claudeai"], stdin=subprocess.DEVNULL,
-                                 start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, bufsize=1)
-        def report():
-            for line in child.stdout:
-                # Only the official authorization URL crosses the native UI boundary.
-                for url in re.findall(r"https://[^\s\x1b<>\"']+", line):
-                    with contextlib.suppress(ValueError):
-                        if authorization_url(url, provider):
-                            authorize(url=url, expiresAt=time.time() + 300)
-        reporter = threading.Thread(target=report, daemon=True)
-        reporter.start()
-        previous = signal.getsignal(signal.SIGTERM)
-        def cancel(signum, frame):
-            stop_login_child(child)
-            raise SystemExit(130)
-        signal.signal(signal.SIGTERM, cancel)
-        try:
-            if child.wait(timeout=300) != 0:
-                raise ModelSetupError("Claude 登录没有完成，请重试。")
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-            stop_login_child(child)
-            reporter.join(timeout=1)
+    AutoBackend.auth_provider(provider).login(authorize=authorize, flow=flow)
     return account(provider)
 
 
 def resolve_credentials(provider: str, model: str) -> dict:
-    if provider == "codex":
-        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
-        from hermes_cli.auth import get_codex_auth_status
-        if not get_codex_auth_status().get("logged_in"):
-            raise ModelSetupError("请先登录 Codex。")
-        return resolve_codex_runtime_credentials()
-    from hermes_cli.runtime_provider import resolve_runtime_provider
-    return resolve_runtime_provider(requested="anthropic", target_model=model)
+    return AutoBackend.auth_provider(provider).resolve_credentials(model)
 
 
 def probe(provider: str, model: str, credentials: dict) -> None:
-    if provider == "codex":
-        from openai import OpenAI
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
-        kwargs = dict(api_key=credentials["api_key"], base_url=credentials["base_url"], timeout=30, max_retries=0)
-        transport = build_keepalive_http_client(base_url=credentials["base_url"])
-        if transport is None: raise ModelSetupError("无法建立模型连接，请重试。")
-        kwargs["http_client"] = transport
-        apply_required_codex_headers(kwargs, access_token=credentials["api_key"], base_url=credentials["base_url"])
-        with OpenAI(**kwargs) as client:
-            with client.responses.create(model=model, instructions="Reply only OK.",
-                    input=[{"role": "user", "content": "Connection test. Reply OK."}], store=False, stream=True) as stream:
-                text, completed = "", False
-                for event in stream:
-                    if event.type == "response.output_text.delta":
-                        text += event.delta
-                    elif event.type == "response.completed":
-                        completed = event.response.status == "completed"
-                    elif event.type in {"response.failed", "error"}:
-                        notice = classify_provider_issue(getattr(event, "error", None) or getattr(event, "response", None), provider="codex")
-                        if notice is not None:
-                            raise ModelSetupError(notice["short_error"])
-                        raise ModelSetupError("Codex 连接验证失败，请检查订阅状态或更换模型。")
-                if not text.strip() or not completed:
-                    raise ModelSetupError("Codex 没有完成连接验证，请重试。")
-    else:
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-        from agent.anthropic_credentials import _is_oauth_token
-        token = credentials["api_key"]
-        # A subscription entry must never silently use an API credential.
-        if not _is_oauth_token(token):
-            raise ModelSetupError("当前是 Claude API 凭据，请使用 Claude Code 登录订阅账号。")
-        kwargs = build_anthropic_kwargs(model=model, messages=[{"role": "user", "content": "Reply only OK."}],
-            tools=None, max_tokens=32, reasoning_config={"enabled": False}, is_oauth=True,
-            base_url=credentials["base_url"])
-        with build_anthropic_client(token, credentials["base_url"], timeout=30) as client:
-            response = client.messages.create(**kwargs)
-        if not any(getattr(block, "text", "").strip() for block in response.content):
-            raise ModelSetupError("Claude 没有完成连接验证，请重试。")
+    AutoBackend.auth_provider(provider).probe(model, credentials)
 
 
 def load_config(data: Path) -> dict:
@@ -215,7 +104,7 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
     file = profile_directory(data) / "config.yaml"
     config = load_config(data)
     # Subscription routing comes from the selected provider, never from a previous custom API URL.
-    config["model"] = {"provider": PROVIDERS[provider], "default": model}
+    config["model"] = {"provider": _provider_map()[provider], "default": model}
     atomic_private(file, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
     clear_provider_notice(data)
     return {"provider": provider, "connected": True, "models": [model], "loginAvailable": True}
@@ -224,7 +113,7 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("status", "login", "verify"))
-    parser.add_argument("--provider", choices=tuple(PROVIDERS), required=True)
+    parser.add_argument("--provider", choices=tuple(_provider_map()), required=True)
     parser.add_argument("--model", default="")
     parser.add_argument("--flow", choices=("device", "browser"), default="device")
     parser.add_argument("--data-dir", type=Path, required=True)

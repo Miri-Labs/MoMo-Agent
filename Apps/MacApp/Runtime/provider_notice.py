@@ -38,6 +38,33 @@ _PROVIDER_LABELS = {
     "custom": "自定义 API",
 }
 
+_PROVIDER_TEXT_HINTS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("anthropic", "claude"),
+    "openai-codex": ("codex", "chatgpt"),
+}
+
+
+def register_provider_label(
+    canonical: str,
+    label: str,
+    *,
+    aliases: tuple[str, ...] = (),
+    text_hints: tuple[str, ...] = (),
+) -> None:
+    """Register a pluggable backend's canonical provider id, display label, and error text hints."""
+    canon = str(canonical or "").strip().lower()
+    if not canon:
+        return
+    _PROVIDER_CANONICAL[canon] = canon
+    for alias in aliases:
+        akey = str(alias or "").strip().lower()
+        if akey:
+            _PROVIDER_CANONICAL[akey] = canon
+    if label:
+        _PROVIDER_LABELS[canon] = label
+    if text_hints:
+        _PROVIDER_TEXT_HINTS[canon] = tuple(str(h).lower() for h in text_hints if h)
+
 _NON_PROVIDER_NOISE = (
     "gateway_restarted",
     "dsh_startup_timeout",
@@ -230,10 +257,10 @@ def classify_provider_issue(
     # Infer provider from error text if caller didn't pass a specific one.
     canon = canonical_provider(provider)
     if canon == "unknown":
-        if "anthropic" in lowered or "claude" in lowered:
-            canon = "anthropic"
-        elif "codex" in lowered or "chatgpt" in lowered:
-            canon = "openai-codex"
+        for hint_canon, tokens in _PROVIDER_TEXT_HINTS.items():
+            if any(tok in lowered for tok in tokens):
+                canon = hint_canon
+                break
 
     # 1. Quota / billing / usage cap exhaustion (check before generic 429 rate-limit!)
     if status == 402 or any(re.search(pat, text, re.IGNORECASE) for pat in _QUOTA_PATTERNS):

@@ -4256,60 +4256,18 @@ class SuperAgentGateway:
                     )
 
     def _call_configured_llm_oneshot(self, prompt: str, stop: threading.Event | None = None) -> str:
-        llm = resolve_superagent_llm(self.data)
-        provider = llm["dsh_provider"]
-        model_id = llm["model_id"]
-        if provider == "openai-codex":
-            from openai import OpenAI
-            from agent.codex_headers import apply_required_codex_headers
-            from agent.process_bootstrap import build_keepalive_http_client
+        from backends import AutoBackend, OneshotRequest
 
-            token = llm["env"]["MOMO_LLM_API_KEY"]
-            kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=60, max_retries=1)
-            transport = build_keepalive_http_client(base_url=llm["base_url"])
-            if transport is not None:
-                kwargs["http_client"] = transport
-            apply_required_codex_headers(kwargs, access_token=token, base_url=llm["base_url"])
-            with OpenAI(**kwargs) as client:
-                with client.responses.create(
-                    model=model_id,
-                    instructions="Follow the user prompt accurately.",
-                    input=[{"role": "user", "content": prompt}],
-                    store=False,
-                    stream=True,
-                ) as stream:
-                    chunks: list[str] = []
-                    for event in stream:
-                        if event.type == "response.output_text.delta":
-                            chunks.append(event.delta)
-                    return "".join(chunks).strip()
-
-        if provider == "anthropic":
-            from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-            from agent.anthropic_credentials import _is_oauth_token
-
-            token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
-            kwargs = build_anthropic_kwargs(
-                model=model_id,
-                messages=[{"role": "user", "content": prompt}],
-                tools=None,
+        runner = AutoBackend.from_config(self.data).oneshot_runner(self.data)
+        return runner.complete(
+            OneshotRequest(
+                prompt=prompt,
+                instructions="Follow the user prompt accurately.",
                 max_tokens=4096,
-                reasoning_config={"enabled": False},
-                is_oauth=_is_oauth_token(token),
-                base_url=llm["base_url"],
+                timeout_seconds=60.0,
+                stop=stop,
             )
-            with build_anthropic_client(token, llm["base_url"], timeout=60) as client:
-                resp = client.messages.create(**kwargs)
-            return "".join(getattr(block, "text", "") for block in resp.content).strip()
-
-        from openai import OpenAI
-
-        with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60) as client:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return (resp.choices[0].message.content or "").strip()
+        ).text
 
     # ── Proactive Control & Inspection Endpoints (/momo/v1/proactive*) ──────────
 

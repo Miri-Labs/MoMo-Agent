@@ -184,10 +184,10 @@ def dependency_identity(record: dict) -> dict:
 def prepare(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
-    from superagent_runtime import prepare_superagent
+    from backends import AutoBackend
 
     _prepare_base_python(data, lambda phase: progress(phase) if phase != "ready" else None)
-    prepare_superagent(data, child_environment(data), progress=progress)
+    AutoBackend.from_config(data).prepare(data, child_environment(data), progress=progress)
 
 
 def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
@@ -291,10 +291,14 @@ def gateway(data: Path) -> None:
 def run_gateway(data: Path) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
-    from superagent_gateway import run_superagent_gateway
+    from backends import AutoBackend
 
-    run_superagent_gateway(data, read_connection(data), python_executable=Path(sys.executable),
-                           base_env=child_environment(data))
+    AutoBackend.from_config(data).run_gateway(
+        data,
+        read_connection(data),
+        python_executable=Path(sys.executable),
+        base_env=child_environment(data),
+    )
 
 
 def atomic_private(path: Path, text: str) -> None:
