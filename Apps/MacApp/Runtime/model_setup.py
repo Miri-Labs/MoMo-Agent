@@ -103,11 +103,12 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
     config["model"] = {"provider": _provider_map()[provider], "default": model}
     atomic_private(file, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
     clear_provider_notice(data)
-    models = [model]
-    with contextlib.suppress(Exception):
-        discovered = catalog(provider, credentials)
-        if discovered:
-            models = list(dict.fromkeys([*discovered, model]))
+    raw_models = credentials.get("models") if isinstance(credentials, dict) else None
+    models = (
+        list(dict.fromkeys([*(str(m) for m in raw_models if m), model]))
+        if isinstance(raw_models, list) and raw_models
+        else [model]
+    )
     result: dict = {"provider": provider, "connected": True, "models": models, "loginAvailable": True}
     if isinstance(credentials, dict) and credentials.get("quota") is not None:
         result["quota"] = credentials["quota"]

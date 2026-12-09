@@ -367,8 +367,10 @@ class AgyAuthProvider:
                 method_id = "oauth-personal"
                 if client.auth_methods:
                     ids = [str(m.get("id") or "") for m in client.auth_methods if isinstance(m, dict)]
-                    if "oauth-personal" not in ids and ids:
-                        method_id = ids[0]
+                    if "oauth-personal" not in ids:
+                        raise ModelSetupError(
+                            "当前 Antigravity CLI 未提供 Google 订阅 OAuth 登录方式，请升级 agy 后在终端运行 `agy` 登录。"
+                        )
                 client.authenticate(method_id=method_id, timeout=280.0, stop=stop_ev)
             except AcpTimeoutError as exc:
                 raise TimeoutError("Antigravity 登录已超时，请重试。") from exc
@@ -407,6 +409,7 @@ class AgyAuthProvider:
             "provider": "agy",
             "binary": cli,
             "model": model,
+            "models": self.catalog({"binary": cli}),
             "quota": quota_snap.to_dict() if quota_snap else None,
         }
 

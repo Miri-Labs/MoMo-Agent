@@ -416,8 +416,20 @@ async def _execute_mcp_tool(gateway: Any, name: str, arguments: dict[str, Any]) 
     raise ValueError(f"Unknown MoMo MCP tool: {name}")
 
 
-async def handle_mcp_jsonrpc(gateway: Any, body: dict[str, Any]) -> dict[str, Any] | None:
-    """Process one JSON-RPC 2.0 MCP HTTP request; returns None for pure notifications."""
+async def handle_mcp_jsonrpc(
+    gateway: Any,
+    body: dict[str, Any],
+    *,
+    read_only: bool = False,
+) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 MCP HTTP request with server-side capability scoping.
+
+    When `read_only=True` (enforced via scoped capability token for triage/Dream sessions),
+    `tools/list` exposes ONLY `MOMO_MCP_READONLY_TOOLS` and `tools/call` rejects any write or
+    network tool server-side with JSON-RPC error `-32003` (defense in depth alongside ReadOnlyPolicy).
+    """
+    from .acp_client import MOMO_MCP_READONLY_TOOLS
+
     req_id = body.get("id")
     method = str(body.get("method") or "").strip()
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
@@ -440,11 +452,25 @@ async def handle_mcp_jsonrpc(gateway: Any, body: dict[str, Any]) -> dict[str, An
         }
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MOMO_MCP_TOOL_SPECS}}
+        specs = (
+            [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in MOMO_MCP_READONLY_TOOLS]
+            if read_only
+            else MOMO_MCP_TOOL_SPECS
+        )
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": specs}}
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
         tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if read_only and tool_name not in MOMO_MCP_READONLY_TOOLS:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": f"Tool '{tool_name}' is forbidden on read-only MCP capability token",
+                },
+            }
         try:
             res = await _execute_mcp_tool(gateway, tool_name, tool_args)
             text = json.dumps(res, ensure_ascii=False)

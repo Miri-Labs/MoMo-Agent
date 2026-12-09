@@ -11,6 +11,7 @@ from .protocols import AuthProvider, RuntimeBackend
 T = TypeVar("T")
 
 _LOCK = threading.RLock()
+_DISCOVERY_LOCK = threading.Lock()
 _BACKEND_CLASSES: dict[str, type[Any]] = {}
 _BACKEND_INSTANCES: dict[str, RuntimeBackend] = {}
 _ALIAS_TO_BACKEND: dict[str, str] = {}
@@ -69,7 +70,10 @@ def unregister_backend(name: str) -> None:
 
 def _ensure_builtin_backends_loaded() -> None:
     global _DISCOVERED
-    with _LOCK:
+    if _DISCOVERED:
+        return
+    # Dedicated discovery lock avoids holding _LOCK during module imports (eliminating lock-order inversion).
+    with _DISCOVERY_LOCK:
         if _DISCOVERED:
             return
         for mod_name in _BUILTIN_REQUIRED:

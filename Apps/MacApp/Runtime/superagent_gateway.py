@@ -5713,6 +5713,10 @@ class SuperAgentGateway:
         # A newly started watcher can poll before recorder policy and prompts have been seeded.
         if self.manage_dsh and not self.dsh_ready:
             return web.json_response({"events": [], "next_cursor": str(after)})
+        # Fast-forward past triggers already handled by another pluggable backend so switch-back never replays them.
+        ext_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='external_trigger_cursor'").fetchone()
+        if ext_row and str(ext_row[0]).isdigit():
+            after = max(after, int(ext_row[0]))
         self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
         items, cursor, polled_runs = self.bridge.list_triggers(after)
         if not items and wait_ms > 0:

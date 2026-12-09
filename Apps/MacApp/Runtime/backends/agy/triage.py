@@ -252,7 +252,7 @@ class AgyTriageRunner:
         client = (
             self._client_factory(work_dir)
             if self._client_factory
-            else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs or (self.data_dir,))
+            else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
         )
         try:
             client.start()
@@ -357,7 +357,7 @@ class AgyWorkerRunner:
         worker_env["DSH_SUPERAGENT_MOMO_WORKSPACE"] = str(self._worktrees_root)
         worker_env["DSH_SUPERAGENT_NAME"] = tid
 
-        add_dirs = tuple(dict.fromkeys([*self._add_dirs, self.data_dir, worktree_root]))
+        add_dirs = tuple(dict.fromkeys(self._add_dirs))
         client = (
             self._client_factory(worktree_root)
             if self._client_factory

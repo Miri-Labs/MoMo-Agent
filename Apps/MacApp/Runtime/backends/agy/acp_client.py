@@ -367,20 +367,40 @@ def _extract_command_line(tool_call: dict[str, Any]) -> str:
     return str(tool_call.get("title") or "").strip()
 
 
+_MCP_TOOL_NAMES = frozenset({"call_mcp_tool", "mcp_tool", "use_mcp_tool"})
+_MCP_FORBIDDEN_SHELL_KEYS = frozenset({"CommandLine", "command_line"})
+
+
 def _extract_mcp_call(tool_call: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
-    """Return (server_name, tool_name, arguments) if `tool_call` is an ACP MCP tool invocation."""
+    """Return (server_name, tool_name, arguments) strictly for genuine ACP MCP tool invocations.
+
+    Requires an explicit MCP tool name/kind (`call_mcp_tool`, `mcp__*`, or `kind == 'mcp'`),
+    never a mutating/shell tool whose `rawInput` happens to include `ServerName`/`ToolName`.
+    """
     name = str(tool_call.get("name") or "").strip().lower()
+    kind = str(tool_call.get("kind") or "").strip().lower()
+    if kind in {"edit", "write", "delete"} or name in _MUTATING_TOOL_NAMES:
+        return None
+    if name not in _MCP_TOOL_NAMES and not name.startswith("mcp__") and kind != "mcp":
+        return None
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    if any(k in args or k in raw for k in _MCP_FORBIDDEN_SHELL_KEYS):
+        return None
     merged = {**raw, **args}
     server = str(merged.get("ServerName") or merged.get("server_name") or merged.get("server") or "").strip()
     tool = str(merged.get("ToolName") or merged.get("tool_name") or merged.get("tool") or "").strip()
-    if name in {"call_mcp_tool", "mcp_tool", "use_mcp_tool"} or (server and tool):
-        call_args = merged.get("Arguments") if isinstance(merged.get("Arguments"), dict) else (
-            merged.get("arguments") if isinstance(merged.get("arguments"), dict) else {}
-        )
-        return server, tool, call_args
-    return None
+    if not (server and tool) and name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3:
+            server = server or parts[1]
+            tool = tool or parts[2]
+    if not (server and tool):
+        return None
+    call_args = merged.get("Arguments") if isinstance(merged.get("Arguments"), dict) else (
+        merged.get("arguments") if isinstance(merged.get("arguments"), dict) else {}
+    )
+    return server, tool, call_args
 
 
 _SENSITIVE_PATH_PARTS = frozenset({
@@ -415,6 +435,20 @@ def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
     if name_lower.endswith((".pem", ".key", ".p12")):
         return True
     return False
+
+
+def _is_write_protected_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
+    """True for sensitive credential paths OR `.git/` internals (preventing git config/hook planting)."""
+    if _is_sensitive_path(path_str, base_cwd=base_cwd):
+        return True
+    try:
+        candidate = Path(_normalize_candidate_path(path_str)).expanduser()
+        if not candidate.is_absolute() and base_cwd is not None:
+            candidate = base_cwd / candidate
+        resolved = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return True
+    return ".git" in {p.lower() for p in resolved.parts}
 
 
 def _path_is_within(path_str: str, root: Path, *, base_cwd: Path | None = None) -> bool:
@@ -495,9 +529,10 @@ MOMO_MCP_WRITE_TOOLS: frozenset[str] = frozenset({
 _MOMO_CLI_ENV_TOKENS = frozenset({"$DSH_SUPERAGENT_MOMO_CLI", "${DSH_SUPERAGENT_MOMO_CLI}"})
 
 _UNQUOTED_FORBIDDEN_CHARS = frozenset({";", "|", "&", ">", "<", "`", "\n", "\r", "(", ")"})
+_UNQUOTED_GLOB_CHARS = frozenset({"*", "?", "[", "]", "{", "}", "~"})
 
 
-def _tokenize_single_shell_command(cmd: str) -> tuple[bool, list[str], bool]:
+def _tokenize_single_shell_command(cmd: str, *, reject_unquoted_glob: bool = False) -> tuple[bool, list[str], bool]:
     """Lexically tokenize a single shell command without permitting chaining, redirection, or expansion.
 
     Returns `(ok, tokens, leading_is_momo_cli_var)`:
@@ -604,6 +639,8 @@ def _tokenize_single_shell_command(cmd: str) -> tuple[bool, list[str], bool]:
             continue
         if ch in _UNQUOTED_FORBIDDEN_CHARS:
             return False, [], False
+        if reject_unquoted_glob and ch in _UNQUOTED_GLOB_CHARS:
+            return False, [], False
         if ch == "$":
             # Permit ONLY exact standalone `$DSH_SUPERAGENT_MOMO_CLI` as token 0.
             if not tokens and not cur:
@@ -702,7 +739,7 @@ _CURL_MUTATING_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Strictly non-interpreter local utilities (no python/node/awk/sed/swift/uv arbitrary code execution).
+# Strictly non-interpreter local utilities (no python/node/awk/sed/swift/uv/find/sort execution or write escapes).
 _SAFE_LOCAL_READ_CMDS = frozenset({
     "ls",
     "cat",
@@ -712,11 +749,9 @@ _SAFE_LOCAL_READ_CMDS = frozenset({
     "pwd",
     "rg",
     "grep",
-    "find",
     "file",
     "stat",
     "diff",
-    "sort",
     "uniq",
 })
 
@@ -741,15 +776,25 @@ _SAFE_READONLY_GIT_SUBCMDS = frozenset({
 _SAFE_WORKTREE_CMDS = _SAFE_LOCAL_READ_CMDS | _SAFE_WORKTREE_MUTATING_CMDS | frozenset({"git"})
 
 
-def _extract_flag_value(tokens: Sequence[str], flag_name: str) -> str | None:
-    """Extract value of `--flag val` or `--flag=val` from argv tokens."""
+def _extract_all_flag_values(tokens: Sequence[str], flag_name: str) -> tuple[list[str], bool]:
+    """Extract ALL values of `--flag val` or `--flag=val`; returns `(values, malformed)`."""
     prefix = f"{flag_name}="
-    for idx, tok in enumerate(tokens):
-        if tok == flag_name and idx + 1 < len(tokens):
-            return tokens[idx + 1]
+    values: list[str] = []
+    malformed = False
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == flag_name:
+            if idx + 1 >= len(tokens):
+                malformed = True
+                break
+            values.append(tokens[idx + 1])
+            idx += 2
+            continue
         if tok.startswith(prefix):
-            return tok[len(prefix) :]
-    return None
+            values.append(tok[len(prefix) :])
+        idx += 1
+    return values, malformed
 
 
 def _has_flag(tokens: Sequence[str], *flag_names: str) -> bool:
@@ -795,7 +840,10 @@ def _is_readonly_momo_cli(cmd: str, momo_cli_path: Path | None) -> bool:
     if subcmd == "today-todos":
         return not rest or rest[0].lower() == "list"
     if subcmd == "connectors":
-        action = (_extract_flag_value(rest, "--action") or "").strip().lower()
+        actions, malformed = _extract_all_flag_values(rest, "--action")
+        if malformed or len(actions) > 1:
+            return False
+        action = (actions[0] if actions else "").strip().lower()
         return action in _READONLY_CONNECTOR_ACTIONS
     if subcmd == "pim":
         # Positional op is the first non-flag token.
@@ -809,24 +857,65 @@ def _is_permitted_momo_cli_write(cmd: str, momo_cli_path: Path | None) -> tuple[
     if not is_cli or subcmd not in _WRITE_MOMO_CLI_SUBCMDS:
         return False, ""
     if subcmd == "connectors":
-        action = (_extract_flag_value(rest, "--action") or "").strip().lower()
-        # Disconnecting an external account is an irreversible user-facing change; escalate for confirmation.
-        if action == "disconnect":
+        actions, malformed = _extract_all_flag_values(rest, "--action")
+        # Deny duplicate or malformed --action smuggling and escalate disconnect for confirmation.
+        if malformed or len(actions) > 1 or any(a.strip().lower() == "disconnect" for a in actions):
             return False, "disconnect"
     return True, subcmd
 
 
+_SHORT_PATH_FLAGS = frozenset({"o", "f", "C", "t", "d", "i", "w", "T"})
+
+
 def _extract_candidate_arg_paths(tokens: Sequence[str]) -> list[str]:
-    """Extract every path-like value from command arguments, including `--opt=/path` forms."""
+    """Extract every path-like value from command arguments, including `--opt=/path` and `-o/path` forms."""
     found: list[str] = []
     for tok in tokens:
         if tok.startswith("-") and "=" in tok:
             _, val = tok.split("=", 1)
             if val:
                 found.append(val)
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+            rest = tok[2:]
+            if tok[1] in _SHORT_PATH_FLAGS or any(ch in rest for ch in ("/", ".", "~")):
+                found.append(rest)
         elif not tok.startswith("-"):
             found.append(tok)
     return found
+
+
+_FORBIDDEN_GIT_FLAGS = frozenset({
+    "-c",
+    "--config-env",
+    "--ext-diff",
+    "--textconv",
+    "--upload-pack",
+    "--receive-pack",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+    "--paginate",
+    "--pager",
+})
+
+_FORBIDDEN_GIT_PREFIXES = (
+    "-c=",
+    "--config-env=",
+    "--git-dir=",
+    "--work-tree=",
+    "--exec-path=",
+    "--upload-pack=",
+    "--receive-pack=",
+    "--pager=",
+)
+
+
+def _validate_safe_rg_command(tokens: Sequence[str]) -> tuple[bool, str]:
+    """Block ripgrep command-execution preprocessor flags (`--pre`, `--pre-glob`)."""
+    for tok in tokens[1:]:
+        if tok in {"--pre", "--pre-glob"} or tok.startswith(("--pre=", "--pre-glob=")):
+            return False, f"ripgrep preprocessor flag '{tok}' requires confirmation."
+    return True, ""
 
 
 def _validate_safe_git_command(
@@ -836,12 +925,15 @@ def _validate_safe_git_command(
     allowed_read_roots: Sequence[Path],
     base_cwd: Path,
 ) -> tuple[bool, str]:
-    """Allow strictly read-only git inspection without `-c` config execution or out-of-scope `-C`."""
+    """Allow strictly read-only git inspection without config/ext-diff/textconv execution or out-of-scope `-C`."""
+    for tok in tokens[1:]:
+        if tok in _FORBIDDEN_GIT_FLAGS or tok.startswith(_FORBIDDEN_GIT_PREFIXES):
+            return False, f"Git config/exec flag '{tok}' requires confirmation."
+        if tok.startswith("-c") and len(tok) > 2 and not tok.startswith("--"):
+            return False, f"Git config flag '{tok}' requires confirmation."
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok in {"-c", "--config-env"} or tok.startswith(("-c=", "--config-env=", "--git-dir", "--work-tree", "--exec-path")):
-            return False, f"Git config/exec override flag '{tok}' requires confirmation."
         if tok == "-C":
             if idx + 1 >= len(tokens):
                 return False, "Incomplete git -C option."
@@ -852,8 +944,8 @@ def _validate_safe_git_command(
                 return False, f"Git -C targets path outside allowed workspace: {target}"
             idx += 2
             continue
-        if tok.startswith("-C="):
-            target = tok[3:]
+        if tok.startswith("-C") and len(tok) > 2:
+            target = tok[3:] if tok.startswith("-C=") else tok[2:]
             if _is_sensitive_path(target, base_cwd=base_cwd):
                 return False, f"Git targets sensitive path: {Path(target).name}"
             if not any(_path_is_within(target, r, base_cwd=base_cwd) for r in (worktree_root, *allowed_read_roots)):
@@ -1036,7 +1128,7 @@ class ScopedWorktreePolicy:
         name = str(tool_call.get("name") or "").strip() or "tool"
         kind = str(tool_call.get("kind") or "").strip() or "unknown"
         title = str(tool_call.get("title") or name).strip()[:120]
-        target = command_or_path[:240]
+        target = command_or_path[:1024]
         if record_grant_pending and self.grant_store and self.scope_id and (target or title):
             self.grant_store.record_pending(self.scope_id, target or title)
         esc = EscalationRecord(
@@ -1101,11 +1193,11 @@ class ScopedWorktreePolicy:
                     record_grant_pending=False,
                 )
             for p in paths:
-                if _is_sensitive_path(p, base_cwd=base_cwd):
+                if _is_write_protected_path(p, base_cwd=base_cwd):
                     return self._deny_with_escalation(
                         tool_call=tool_call,
                         options=options,
-                        reason=f"Blocked write to sensitive file: {Path(p).name}",
+                        reason=f"Blocked write to protected/sensitive file: {Path(p).name}",
                         command_or_path=p,
                         record_grant_pending=False,
                     )
@@ -1177,14 +1269,14 @@ class ScopedWorktreePolicy:
                         option_id=_pick_option_id(options, allow=True),
                     )
 
-            ok, tokens, _ = _tokenize_single_shell_command(cmd)
+            ok, tokens, _ = _tokenize_single_shell_command(cmd, reject_unquoted_glob=True)
             if not ok or not tokens:
                 if granted := self._try_consume_grant(cmd, options):
                     return granted
                 return self._deny_with_escalation(
                     tool_call=tool_call,
                     options=options,
-                    reason="Chained, redirected, or unparseable shell command requires user confirmation.",
+                    reason="Chained, redirected, glob-expanded, or unparseable shell command requires user confirmation.",
                     command_or_path=cmd,
                 )
 
@@ -1198,6 +1290,18 @@ class ScopedWorktreePolicy:
                     reason=f"Command '{base_cmd}' is outside worktree allowlist and needs confirmation.",
                     command_or_path=cmd,
                 )
+
+            if base_cmd == "rg":
+                rg_ok, rg_reason = _validate_safe_rg_command(tokens)
+                if not rg_ok:
+                    if granted := self._try_consume_grant(cmd, options):
+                        return granted
+                    return self._deny_with_escalation(
+                        tool_call=tool_call,
+                        options=options,
+                        reason=rg_reason,
+                        command_or_path=cmd,
+                    )
 
             if base_cmd == "git":
                 git_ok, git_reason = _validate_safe_git_command(
@@ -1232,13 +1336,14 @@ class ScopedWorktreePolicy:
                     command_or_path=cmd,
                 )
 
-            # Inspect EVERY positional arg AND `--opt=/path` value against base_cwd & sensitive paths.
+            # Inspect EVERY positional arg, `--opt=/path`, and attached `-o/path` value against base_cwd & secrets.
+            is_mutating_cmd = base_cmd in _SAFE_WORKTREE_MUTATING_CMDS
             for arg in _extract_candidate_arg_paths(tokens[1:]):
-                if _is_sensitive_path(arg, base_cwd=base_cwd):
+                if (is_mutating_cmd and _is_write_protected_path(arg, base_cwd=base_cwd)) or _is_sensitive_path(arg, base_cwd=base_cwd):
                     return self._deny_with_escalation(
                         tool_call=tool_call,
                         options=options,
-                        reason=f"Command references sensitive path: {Path(arg).name}",
+                        reason=f"Command references protected/sensitive path: {Path(arg).name}",
                         command_or_path=cmd,
                         record_grant_pending=False,
                     )
@@ -1309,8 +1414,8 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
     seen_labels: set[str] = set()
     for esc in escalations[:3]:
         target = esc.command_or_path or esc.title
-        short_target = target if len(target) <= 48 else target[:45] + "..."
-        label = f"允许执行：{short_target}"
+        # Show the full command/path so the user sees 100% of what they are approving.
+        label = f"允许执行：{target}"
         if label in seen_labels:
             continue
         seen_labels.add(label)
