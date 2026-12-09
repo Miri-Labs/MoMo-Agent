@@ -265,6 +265,27 @@ class AccessBoundaryTests(unittest.IsolatedAsyncioTestCase):
                         status = await resp.json()
                         self.assertEqual(status['backup_relay']['state'], 'connected')
 
+                    # Explicit start() from needs_setup resets native_managed state to starting,
+                    # whereas background tick() stays paused in needs_setup (no preemption spin loop).
+                    async with client.post('/tunnel/relay-state', headers=headers, json={
+                        'role': 'primary',
+                        'endpoint': 'https://primary-relay.example',
+                        'state': 'needs_setup',
+                        'error': 'Invalid relay registration key',
+                    }) as resp:
+                        self.assertEqual(200, resp.status)
+                        status = await resp.json()
+                        self.assertEqual(status['tunnel']['state'], 'needs_setup')
+
+                    async def never_probe(_url):
+                        return False
+                    await service.tunnel.tick(never_probe)
+                    self.assertEqual(service.provider.state['state'], 'needs_setup')
+
+                    await service.tunnel.start()
+                    self.assertEqual(service.provider.state['state'], 'starting')
+                    self.assertIsNone(service.provider.state['error'])
+
             meta = service.connection_metadata()
             self.assertTrue(meta['backup_relay_enabled'])
             advertised = {ep['base_url'] for ep in meta.get('direct_endpoints', [])}

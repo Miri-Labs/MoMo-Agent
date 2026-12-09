@@ -77,7 +77,7 @@ class RelayTunnel:
 
     async def start(self):
         if self.native_managed:
-            if self.state.get('state') == 'stopped':
+            if self.state.get('state') in ('stopped', 'needs_setup'):
                 self.state.update(state='starting', endpoint=None, error=None, connected_since=None, active_rooms=0)
             return
         if self.worker and not self.worker.done():

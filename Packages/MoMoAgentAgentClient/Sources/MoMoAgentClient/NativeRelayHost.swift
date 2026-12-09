@@ -741,6 +741,7 @@ public actor NativeRelayHost {
             let responseStream = try await bridge.open(request)
             defer { responseStream.cancel() }
 
+            try Task.checkCancellation()
             try await sendSealed(
                 RelayFrame(t: "hres", id: requestID, headers: responseStream.headers, status: responseStream.status),
                 roomID: roomID,
@@ -756,6 +757,7 @@ public actor NativeRelayHost {
                     on: conn
                 )
             }
+            try Task.checkCancellation()
             try await sendSealed(RelayFrame(t: "hend", id: requestID), roomID: roomID, room: room, on: conn)
         } catch is CancellationError {
             return
@@ -1098,7 +1100,7 @@ private final class LoopbackHTTPBridge: Sendable {
                     var taskToResume: URLSessionDataTask?
                     lock.withLock {
                         guard let entry = entries[taskID] else {
-                            immediateResult = .success(nil)
+                            immediateResult = Task.isCancelled ? .failure(CancellationError()) : .success(nil)
                             return
                         }
                         if !entry.queue.isEmpty {
