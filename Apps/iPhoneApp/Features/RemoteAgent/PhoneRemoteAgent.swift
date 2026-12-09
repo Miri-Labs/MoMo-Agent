@@ -83,6 +83,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var ancillaryStarted = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
     @ObservationIgnored private var requiresForceStreamResync = false
+    @ObservationIgnored private var lastComposePrewarmAt: ContinuousClock.Instant?
     @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
         canProbe: { [weak self] manual in
             guard let self, let store = self.store, self.desktopClient != nil, !self.pairingInProgress else { return false }
@@ -235,6 +236,7 @@ final class PhoneRemoteAgent {
         connectionManager.reset()
         pairingInProgress = true
         defer { pairingInProgress = false }
+        var reusableProbeRelay: RelayTransport?
         do {
             let decoded = try JSONDecoder().decode(AgentConnection.self, from: Data(configuration.utf8))
             guard connection == nil || connection?.hasSameIdentity(as: decoded) == true else { throw ConnectionError.identityChanged }
@@ -264,6 +266,7 @@ final class PhoneRemoteAgent {
             }
             let key = credential.trimmingCharacters(in: .whitespacesAndNewlines)
             let route = try transport(for: proposed)
+            reusableProbeRelay = route as? RelayTransport
             let client = try AgentClient(baseURL: proposed.baseURL, credential: key, assistantID: proposed.assistantID, configuration: requestConfiguration, transport: route)
             let capabilities = try await client.capabilities()
             guard capabilities.features.runSubmission == true,
@@ -273,7 +276,6 @@ final class PhoneRemoteAgent {
             let status = try await contextClient.contextStatus()
             guard status.workspaceId == proposed.workspaceID, status.sourceSync,
                   status.memoryWriter == "SuperAgent" else { throw ConnectionError.identityChanged }
-            if let probeRelay = route as? RelayTransport { await probeRelay.suspend() }
             // Commit Keychain + connection.json BEFORE replacing in-memory stores so a storage
             // error never leaves `lifeIllustrations` / `interestReading` / `connectionManager` wedged.
             let previousKey = try? Self.readKey(proposed.instanceID)
@@ -304,7 +306,10 @@ final class PhoneRemoteAgent {
             previousStore?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
             let restored: (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?)
             do {
-                restored = try makeStore(proposed, key: key, configuration: requestConfiguration)
+                // Transfer ownership of the already-authenticated transport (e.g. warmed E2EE Relay WebSocket)
+                // into makeStore so pairing does not waste a second 3-4 RTT ECDH handshake.
+                reusableProbeRelay = nil
+                restored = try makeStore(proposed, key: key, reusedTransport: route, configuration: requestConfiguration)
                 if previousConnection?.network != proposed.network || previousConnection?.baseURL != proposed.baseURL {
                     try restored.sync.allowSourceDeliveryRetry()
                 }
@@ -349,6 +354,7 @@ final class PhoneRemoteAgent {
             sourcesChanged()
             return true
         } catch {
+            if let relay = reusableProbeRelay { await relay.suspend() }
             failure = AgentTransportFailure.isTransient(error) ? String(localized: "暂时无法连接 Mac，请重试，无需重新扫码。") : error.localizedDescription
             return false
         }
@@ -801,13 +807,11 @@ final class PhoneRemoteAgent {
             let capabilities = try await Self.probeCapabilities(probeClient, timeout: timeout)
             try Task.checkCancellation()
             guard capabilities.features.runSubmission == true else { throw ConnectionError.unsupported }
-            // Finish all awaits (closing the temporary probe transport) BEFORE flushing the old
-            // store and constructing the replacement store synchronously on MainActor.
-            if let relay = routeTransport as? RelayTransport {
-                await relay.suspend()
-                candidateTransport = nil
-            }
             guard !Task.isCancelled, !pairingInProgress, let existingStore = self.store, existingStore === originalStore else {
+                if let relay = candidateTransport as? RelayTransport {
+                    await relay.suspend()
+                    candidateTransport = nil
+                }
                 return false
             }
             contentRefresh?.cancel()
@@ -819,11 +823,26 @@ final class PhoneRemoteAgent {
             context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
             let services: TransportServices
             do {
-                let built = try makeTransportServices(promoted, key: key, existingStore: existingStore)
+                // Reuse the already-authenticated candidate transport (e.g. live E2EE Relay WebSocket)
+                // instead of tearing it down and repeating the 3-4 RTT ECDH handshake after probeCapabilities.
+                let reused = candidateTransport
+                candidateTransport = nil
+                let built = try makeTransportServices(
+                    promoted,
+                    key: key,
+                    existingStore: existingStore,
+                    reusedTransport: reused
+                )
                 services = built.services
-                // Rebind transport in-place so Tailscale <-> Relay route switches NEVER destroy
-                // RemoteTaskStore, re-decode tasks.json on MainActor, or tear down the composer.
-                try existingStore.rebindConnection(promoted, client: services.desktop)
+                do {
+                    // Rebind transport in-place so Tailscale <-> Relay route switches NEVER destroy
+                    // RemoteTaskStore, re-decode tasks.json on MainActor, or tear down the composer.
+                    try existingStore.rebindConnection(promoted, client: services.desktop)
+                } catch {
+                    services.network?.suspend()
+                    if let relay = services.relay { Task { await relay.suspend() } }
+                    throw error
+                }
             } catch {
                 if let desktopClient {
                     interestReading.configure(client: desktopClient, scope: currentConnection.workspaceID.uuidString)
@@ -1030,8 +1049,37 @@ final class PhoneRemoteAgent {
     }
 
     func prewarmForLaunch() {
-        guard connection?.network == "tailscale", store?.canContactServer != false else { return }
-        tailnet.prewarm(peer: connection?.baseURL.host)
+        guard let connection, store?.canContactServer != false else { return }
+        switch connection.network {
+        case "tailscale":
+            tailnet.prewarm(peer: connection.baseURL.host)
+        case "relay":
+            relayTransport?.prewarm()
+        case nil:
+            network?.resume()
+        default:
+            break
+        }
+    }
+
+    /// Proactively warms the active transport when the user focuses the composer so the
+    /// Tailnet peer or E2EE Relay session is hot before they tap Send (debounced to 10s).
+    func prewarmForCompose() {
+        guard active, let connection, store?.canContactServer != false else { return }
+        let now = ContinuousClock.now
+        if let last = lastComposePrewarmAt, last.duration(to: now) < .seconds(10) { return }
+        lastComposePrewarmAt = now
+        switch connection.network {
+        case "tailscale":
+            tailnet.prewarm(peer: connection.baseURL.host)
+        case "relay":
+            relayTransport?.prewarm()
+        case nil:
+            network?.resume()
+        default:
+            break
+        }
+        connectionManager.wakeIfBackedOff()
     }
 
     func foreground() {
@@ -1040,6 +1088,19 @@ final class PhoneRemoteAgent {
         ancillaryStarted = false
         replyContinuation.foreground()
         connectionManager.foreground()
+        if let store, store.canContactServer {
+            switch connection?.network {
+            case "relay":
+                relayTransport?.prewarm()
+            case nil:
+                network?.resume()
+            default:
+                break
+            }
+            // Start SSE and outbox delivery in parallel with probeMac() instead of waiting
+            // sequentially behind ensureForegroundReady() + GET /v1/capabilities.
+            store.foreground()
+        }
         onSummariesChanged?()
     }
     func leavingForeground() {
@@ -1259,10 +1320,11 @@ final class PhoneRemoteAgent {
         _ connection: AgentConnection,
         key: String,
         existingStore: RemoteTaskStore? = nil,
+        reusedTransport: (any AgentTransport)? = nil,
         configuration: URLSessionConfiguration = .ephemeral
     ) throws -> (tasks: RemoteTaskStore, services: TransportServices) {
         let network = connection.network == nil ? try AgentRTCTransport(connection: connection, credential: key) : nil
-        let explicitTransport = try transport(for: connection)
+        let explicitTransport = try reusedTransport ?? transport(for: connection)
         let relay = explicitTransport as? RelayTransport
         let route = explicitTransport ?? network
         do {
@@ -1402,8 +1464,13 @@ final class PhoneRemoteAgent {
         }
     }
 
-    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
-        let built = try makeTransportServices(connection, key: key, existingStore: nil, configuration: configuration)
+    private func makeStore(
+        _ connection: AgentConnection,
+        key: String,
+        reusedTransport: (any AgentTransport)? = nil,
+        configuration: URLSessionConfiguration = .ephemeral
+    ) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
+        let built = try makeTransportServices(connection, key: key, existingStore: nil, reusedTransport: reusedTransport, configuration: configuration)
         let s = built.services
         return (built.tasks, s.sync, s.telemetry, s.health, s.sources, s.network, s.relay, s.desktop, s.speechStatus)
     }

@@ -447,6 +447,11 @@ final class PhoneContextSync {
         }
     }
     func prepareSubmission(input: String, attachments: [AgentAttachment] = []) async throws {
+        // Plain text messages without recording attachments or source links skip the archive query
+        // and regex scan entirely so sending stays off the local SQLite hot path.
+        let hasRecordingAttachments = attachments.contains(where: { $0.recording != nil })
+        let hasSourceLinks = input.contains("momoagent://source/")
+        guard hasRecordingAttachments || hasSourceLinks else { return }
         let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
         for reference in attachments.compactMap(\.recording) {
             guard reference.libraryID == archive.libraryInstanceID else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }

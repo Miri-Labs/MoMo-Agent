@@ -40,6 +40,7 @@ final class PhoneMacConnectionManager {
         case liveness
     }
 
+    static let defaultShortBackgroundResumeThreshold: Duration = .seconds(15)
     static let defaultLongSuspensionThreshold: Duration = .seconds(30)
     static let defaultBackoffResetAfter: Duration = .seconds(30)
     static let defaultMaxRetryBackoff: TimeInterval = 20.0
@@ -84,6 +85,7 @@ final class PhoneMacConnectionManager {
     }
     var traceIDs: [String: String] { ["attempt": attemptID.uuidString, "generation": generation.uuidString] }
 
+    @ObservationIgnored var shortBackgroundResumeThreshold: Duration = defaultShortBackgroundResumeThreshold
     @ObservationIgnored var longSuspensionThreshold: Duration = defaultLongSuspensionThreshold
     @ObservationIgnored var backoffResetAfter: Duration = defaultBackoffResetAfter
     @ObservationIgnored var maxRetryBackoff: TimeInterval = defaultMaxRetryBackoff
@@ -96,6 +98,7 @@ final class PhoneMacConnectionManager {
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var lastProof: ContinuousClock.Instant?
     @ObservationIgnored private var backgroundedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var wasReadyBeforeBackground = false
     @ObservationIgnored private(set) var confirmations: UInt64 = 0
     @ObservationIgnored private var pendingImmediateBetterRouteCheck = false
     @ObservationIgnored private var attempt: Task<Void, Never>?
@@ -179,13 +182,22 @@ final class PhoneMacConnectionManager {
         guard !active else { return }
         active = true
         pathSessionID = UUID()
-        let wasLongSuspension: Bool
-        if let backgroundedAt {
-            wasLongSuspension = backgroundedAt.duration(to: .now) >= longSuspensionThreshold
-        } else {
-            wasLongSuspension = false
-        }
+        let elapsed = backgroundedAt.map { $0.duration(to: .now) }
+        let wasLongSuspension = elapsed.map { $0 >= longSuspensionThreshold } ?? false
+        let canOptimisticResume = wasReadyBeforeBackground
+            && !wasLongSuspension
+            && (elapsed.map { $0 < shortBackgroundResumeThreshold } ?? false)
+            && state == .idle
+            && canProbe(false)
+            && (serverRetryAt == nil || serverRetryAt! <= .now)
         backgroundedAt = nil
+        wasReadyBeforeBackground = false
+        if canOptimisticResume {
+            // Preserve `.ready` optimistically across brief app switches / Control Center peeks
+            // while running a silent non-disruptive `.foreground` probe in the background.
+            // `needsRestoreNotification` remains `true` so `confirmed()` still restarts services.
+            state = .ready
+        }
         request(wasLongSuspension ? .longForeground : .foreground)
         startBetterRouteLoopIfNeeded()
         guard let monitor else { return }
@@ -290,6 +302,8 @@ final class PhoneMacConnectionManager {
     }
 
     func background() {
+        let wasReady = (state == .ready)
+        let wasAuthRequired = (state == .authenticationRequired)
         active = false
         backgroundedAt = .now
         pathSessionID = UUID()
@@ -301,12 +315,14 @@ final class PhoneMacConnectionManager {
         monitor = nil
         pathSignature = nil
         pathSatisfied = nil
-        reset(authenticationRequired: state == .authenticationRequired, preserveServerRetry: true)
+        reset(authenticationRequired: wasAuthRequired, preserveServerRetry: true)
+        wasReadyBeforeBackground = wasReady && !wasAuthRequired
     }
 
     func reset(authenticationRequired: Bool = false, clearHistory: Bool = false, preserveServerRetry: Bool = false) {
         generation = UUID()
         if !preserveServerRetry { serverRetryAt = nil }
+        wasReadyBeforeBackground = false
         attempt?.cancel()
         attempt = nil
         isProbingLiveSession = false
@@ -512,12 +528,13 @@ final class PhoneMacConnectionManager {
         attemptID = thisAttemptID
 
         // T3 Code / Orca non-disruptive probing:
-        // When the session is ALREADY `.ready` and we receive a transient `.requestFailure`,
-        // `.betterRoute`, or `.liveness` signal, probe the live session WITHOUT dropping
-        // `permitsForegroundTransfers` to false mid-flight; only transition to `.retrying`/`.unavailable`
-        // if the probe actually fails (and for `.liveness`, only after 2 consecutive transient misses).
+        // When the session is ALREADY `.ready` (including optimistic short-background resume)
+        // and we receive `.foreground`, `.requestFailure`, `.betterRoute`, or `.liveness`,
+        // probe the live session WITHOUT dropping `permitsForegroundTransfers` to false mid-flight;
+        // only transition to `.retrying`/`.unavailable` if the probe actually fails (and for `.liveness`,
+        // only after 2 consecutive transient misses).
         let preserveLiveReady = (state == .ready)
-            && (trigger == .requestFailure || trigger == .betterRoute || trigger == .liveness)
+            && (trigger == .foreground || trigger == .requestFailure || trigger == .betterRoute || trigger == .liveness)
         if preserveLiveReady {
             isProbingLiveSession = true
         } else {

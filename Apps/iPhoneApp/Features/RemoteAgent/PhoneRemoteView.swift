@@ -216,7 +216,10 @@ private struct RemoteConversationView: View {
         }
         composerBridge.dictate = dictateHandler
         composerBridge.stopPlayback = stopPlayback
-        composerBridge.onCompose = { [composerScroll] in composerScroll.requestLatest() }
+        composerBridge.onCompose = { [composerScroll, agent] in
+            composerScroll.requestLatest()
+            agent.prewarmForCompose()
+        }
         composerBridge.onSent = { [composerScroll, agent] in
             sendFailure = nil
             composerScroll.requestLatest()

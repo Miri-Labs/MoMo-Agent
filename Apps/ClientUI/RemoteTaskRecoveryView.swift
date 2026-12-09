@@ -6,6 +6,22 @@ import UIKit
 import AppKit
 #endif
 
+enum PendingOutboxBannerPolicy {
+    static let defaultGraceInterval: TimeInterval = 3.0
+
+    /// Returns remaining seconds before an unconfirmed outbox message should break through
+    /// calm connecting/silent-recovery header suppression, `0` once elapsed, or `nil` when idle.
+    static func revealDelay(
+        oldestPendingCreatedAt: Date?,
+        now: Date = Date(),
+        graceInterval: TimeInterval = defaultGraceInterval
+    ) -> TimeInterval? {
+        guard let oldestPendingCreatedAt else { return nil }
+        let remaining = graceInterval - now.timeIntervalSince(oldestPendingCreatedAt)
+        return remaining > 0 ? remaining : 0
+    }
+}
+
 struct RemoteTaskRecoveryView: View {
     struct ConnectionStatus {
         var isConnecting: Bool = false
@@ -35,6 +51,7 @@ struct RemoteTaskRecoveryView: View {
     var retry: (() async -> Void)? = nil
     @State private var retrying = false
     @State private var presentedDiagnosis: PresentedDiagnosis?
+    @State private var revealedPendingTaskID: UUID?
 
     private var isAuthRequired: Bool {
         store.connectionState == .authenticationRequired || connectionStatus?.isAuthenticationRequired == true
@@ -48,12 +65,24 @@ struct RemoteTaskRecoveryView: View {
         !isAuthRequired && !isWaitingForNetwork && (store.connectionState == .retrying || connectionStatus?.isRetrying == true)
     }
 
+    private var oldestPendingOutboxTask: RemoteTask? {
+        store.tasks
+            .filter { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested }
+            .min(by: { $0.createdAt < $1.createdAt })
+    }
+
     private var pendingOutbox: Bool {
-        store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
+        oldestPendingOutboxTask != nil
+    }
+
+    private var pendingOutboxExceededGrace: Bool {
+        guard let oldest = oldestPendingOutboxTask else { return false }
+        if revealedPendingTaskID == oldest.id { return true }
+        return PendingOutboxBannerPolicy.revealDelay(oldestPendingCreatedAt: oldest.createdAt) == 0
     }
 
     private var isInitialConnecting: Bool {
-        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+        !isAuthRequired && !isWaitingForNetwork && !pendingOutboxExceededGrace
             && connectionStatus?.isConnecting == true
             && connectionStatus?.isSilentRecovering != true
             && connectionStatus?.isRetrying != true
@@ -61,7 +90,7 @@ struct RemoteTaskRecoveryView: View {
     }
 
     private var isCalmRetry: Bool {
-        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+        !isAuthRequired && !isWaitingForNetwork && !pendingOutboxExceededGrace
             && connectionStatus?.isSilentRecovering == true
     }
 
@@ -148,6 +177,19 @@ struct RemoteTaskRecoveryView: View {
                 }.font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 10)
                     .accessibilityIdentifier("remote.connectionRecovery")
             }
+        }
+        .task(id: oldestPendingOutboxTask?.id) {
+            guard let oldest = oldestPendingOutboxTask,
+                  let delay = PendingOutboxBannerPolicy.revealDelay(oldestPendingCreatedAt: oldest.createdAt) else {
+                revealedPendingTaskID = nil
+                return
+            }
+            if delay > 0 {
+                revealedPendingTaskID = nil
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            guard !Task.isCancelled, oldestPendingOutboxTask?.id == oldest.id else { return }
+            revealedPendingTaskID = oldest.id
         }
         .sheet(item: $presentedDiagnosis) { item in
             ConnectionDiagnosisSheet(diagnosis: item.diagnosis)

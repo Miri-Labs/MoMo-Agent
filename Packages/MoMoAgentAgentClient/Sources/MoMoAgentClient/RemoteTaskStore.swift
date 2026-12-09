@@ -1444,10 +1444,12 @@ public final class RemoteTaskStore {
                         throw StoreError.unsupportedRecordingReferences
                     }
                 }
-                try update(id) { $0.deliveryStartedAt = now() }
+                // Diagnostic timestamps piggyback on the crash-critical `firstAttemptAt`/`replayBefore`
+                // persist right below instead of synchronously re-encoding tasks.json twice on MainActor.
+                try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }
                 if original.backgroundMessageIDs == nil { try await prepareSubmission?(original) }
                 try Task.checkCancellation()
-                try update(id) { $0.sourcesPreparedAt = now() }
+                try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }
                 let guarantee: AgentCapabilities.Features.Idempotency?
                 if original.sessionID == sharedSessionID, let shared = conversation?.capabilities.messageIdempotency {
                     guarantee = shared

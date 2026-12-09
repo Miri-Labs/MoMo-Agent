@@ -1067,6 +1067,43 @@ def main() -> int:
         "WatchConnectivityTransport.swift: confirmControlDelivery must cancel outstandingUserInfoTransfers off MainActor to avoid 0x8BADF00D watchdog stalls",
     )
 
+    # 31. Warm short-background resume, parallel store foreground, Relay prewarm/reuse, compose prewarm,
+    #     pending-outbox banner grace window, plain-text prepareSubmission short-circuit, and deferred diagnostic persists
+    phone_context_sync = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
+    check(
+        "defaultShortBackgroundResumeThreshold" in conn_mgr
+        and "canOptimisticResume" in conn_mgr
+        and "trigger == .foreground || trigger == .requestFailure" in conn_mgr,
+        "PhoneMacConnectionManager.swift: must optimistically preserve .ready with silent live probe across brief background switches",
+    )
+    check(
+        "public func prewarm()" in relay_transport
+        and "func prewarm() async" in relay_transport,
+        "RelayTransport.swift: must expose single-flight prewarm() so launch/foreground/compose can warm E2EE WebSocket ahead of send",
+    )
+    check(
+        "func prewarmForCompose()" in phone_remote_agent_swift
+        and "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
+        and "reusedTransport: reused" in phone_remote_agent_swift
+        and "relayTransport?.prewarm()" in phone_remote_agent_swift
+        and "agent.prewarmForCompose()" in phone_remote_view,
+        "PhoneRemoteAgent.swift + PhoneRemoteView.swift: must prewarm Relay/Tailnet on launch/compose, start store.foreground() in parallel, and reuse verified transports across switchRoute/connect",
+    )
+    check(
+        "enum PendingOutboxBannerPolicy" in recovery_view
+        and "pendingOutboxExceededGrace" in recovery_view,
+        "RemoteTaskRecoveryView.swift: must apply PendingOutboxBannerPolicy grace window before breaking calm connecting header suppression",
+    )
+    check(
+        "guard hasRecordingAttachments || hasSourceLinks else { return }" in phone_context_sync,
+        "PhoneContextSync.swift: prepareSubmission must short-circuit plain-text messages before querying archive or running regex",
+    )
+    check(
+        "try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }" in remote_store
+        and "try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }" in remote_store,
+        "RemoteTaskStore.swift: diagnostic timestamps deliveryStartedAt/sourcesPreparedAt must piggyback on firstAttemptAt persist instead of writing full tasks.json synchronously",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
