@@ -1013,13 +1013,23 @@ def main() -> int:
         and "didEnterBackgroundNotification" in composer_surface_swift
         and "func handleComposerTap(" in composer_surface_swift
         and "sawKeyboardPresentInCurrentFocus" in composer_surface_swift
-        and "zombieResign" in composer_surface_swift,
-        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
+        and "zombieResign" in composer_surface_swift
+        and "FocusedTapProbeDelegate" in composer_surface_swift
+        and "final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate" not in composer_surface_swift
+        and "final class ComposerHostBridge" in composer_surface_swift
+        and "composerIdentity" in composer_surface_swift,
+        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, keep composerHost immutable per composerIdentity with ComposerHostBridge, isolate FocusedTapProbeDelegate off ComposerUITextView, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
     )
     check(
-        "ChatKeyboardDockedContainer(composerController: composerController)" in phone_remote_view
+        "ChatKeyboardDockedContainer(\n            composerController: composerController,\n            composerIdentity:" in phone_remote_view
         and ".safeAreaInset(edge: .bottom)" not in phone_remote_view,
-        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
+        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer with composerIdentity + ComposerHostBridge instead of SwiftUI .safeAreaInset(edge: .bottom)",
+    )
+    phone_remote_agent_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
+    check(
+        "public func rebindConnection(" in remote_store
+        and "existingStore.rebindConnection(" in phone_remote_agent_swift,
+        "RemoteTaskStore.swift + PhoneRemoteAgent.swift: route failover/promotion must rebind transport in-place via rebindConnection() instead of destroying/re-decoding RemoteTaskStore on MainActor",
     )
     check(
         "override var canBecomeFirstResponder: Bool { false }" in chat_renderer_swift
