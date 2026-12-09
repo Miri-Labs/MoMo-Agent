@@ -32,3 +32,92 @@ public struct StatusPublicationBudget: Sendable {
     public mutating func succeeded() { retryAt = -.infinity; backoff.reset() }
     public mutating func failed(now: TimeInterval) { retryAt = now + backoff.nextDelay() }
 }
+
+/// Coordinates outbound `status_request` rate limits and BLE reachability-flap suppression so
+/// transient WatchConnectivity reachability churn never wakes the peer radio or triggers empty reconciliations.
+public struct StatusRequestBudget: Sendable {
+    public enum RequestKind: Sendable {
+        case viewing
+        case activeBadge
+        case passive
+    }
+
+    public struct ReachabilityActions: Equatable, Sendable {
+        public let pushPhoneStatus: Bool
+        public let requestPeerStatus: Bool
+        public let notifySubmissionChanged: Bool
+    }
+
+    public static let viewingInterval: TimeInterval = 5
+    public static let activeBadgeInterval: TimeInterval = 8
+    public static let passiveInterval: TimeInterval = 60
+    public static let interactivePhonePushCooldown: TimeInterval = 120
+
+    private var lastViewingAt: TimeInterval = -.infinity
+    private var lastActiveAt: TimeInterval = -.infinity
+    private var lastPassiveAt: TimeInterval = -.infinity
+    private var lastPushedPhoneSignature: String?
+    private var lastPushedPhoneAt: TimeInterval = -.infinity
+
+    public init() {}
+
+    public mutating func shouldRequest(kind: RequestKind, now: TimeInterval) -> Bool {
+        switch kind {
+        case .viewing:
+            guard now - lastViewingAt >= Self.viewingInterval else { return false }
+            lastViewingAt = now
+            lastActiveAt = now
+            lastPassiveAt = now
+            return true
+        case .activeBadge:
+            guard now - lastActiveAt >= Self.activeBadgeInterval else { return false }
+            lastActiveAt = now
+            lastPassiveAt = now
+            return true
+        case .passive:
+            guard now - lastPassiveAt >= Self.passiveInterval else { return false }
+            lastPassiveAt = now
+            return true
+        }
+    }
+
+    public mutating func shouldPushInteractivePhoneStatus(signature: String, now: TimeInterval) -> Bool {
+        if signature != lastPushedPhoneSignature || now - lastPushedPhoneAt >= Self.interactivePhonePushCooldown {
+            lastPushedPhoneSignature = signature
+            lastPushedPhoneAt = now
+            return true
+        }
+        return false
+    }
+
+    public mutating func noteInteractivePhoneStatusPushed(signature: String, now: TimeInterval) {
+        lastPushedPhoneSignature = signature
+        lastPushedPhoneAt = now
+    }
+
+    public mutating func reachabilityRestored(
+        now: TimeInterval,
+        hasReceivedPeerStatus: Bool,
+        phoneStatusSignature: String?,
+        hasPendingInteractiveWork: Bool
+    ) -> ReachabilityActions {
+        let pushPhoneStatus: Bool
+        if let signature = phoneStatusSignature {
+            pushPhoneStatus = shouldPushInteractivePhoneStatus(signature: signature, now: now)
+        } else {
+            pushPhoneStatus = false
+        }
+        let requestPeerStatus = !hasReceivedPeerStatus && shouldRequest(kind: .passive, now: now)
+        let notifySubmissionChanged = hasPendingInteractiveWork || !hasReceivedPeerStatus
+        return ReachabilityActions(
+            pushPhoneStatus: pushPhoneStatus,
+            requestPeerStatus: requestPeerStatus,
+            notifySubmissionChanged: notifySubmissionChanged
+        )
+    }
+
+    public mutating func resetPeer() {
+        lastPushedPhoneSignature = nil
+        lastPushedPhoneAt = -.infinity
+    }
+}
