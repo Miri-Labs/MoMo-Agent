@@ -295,10 +295,288 @@ final class ChatVoiceInputTests: XCTestCase {
         _ = composer.resignFirstResponder()
     }
 
+    func testObservationReentryDuringQueuedSyncNeverDeadlocksFutureUpdates() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bridge1 = ComposerHostBridge()
+        let bridge2 = ComposerHostBridge()
+        let bar = NativeChatComposerBarView(store: store, controller: controller, bridge: bridge1, onSend: {})
+
+        let hostVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        hostVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: hostVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: hostVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: hostVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow
+        let previousRoot: UIViewController?
+        if let existing = scene?.keyWindow ?? scene?.windows.first {
+            window = existing
+            previousRoot = existing.rootViewController
+        } else if let scene {
+            window = UIWindow(windowScene: scene)
+            previousRoot = nil
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+            previousRoot = nil
+        }
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        defer { if let previousRoot { window.rootViewController = previousRoot } }
+        hostVC.view.layoutIfNeeded()
+
+        // Mutate store (queues DispatchQueue.main.async sync on current generation), then synchronously
+        // re-enter startObserving() via bridge swap on the SAME RunLoop turn before the queued block runs.
+        store.setDraft("首次外部更新")
+        bar.updateConfiguration(store: store, controller: controller, bridge: bridge2, onSend: {})
+        try await Task.sleep(for: .milliseconds(80))
+
+        // Subsequent mutations MUST still be observed (no deadlocked pendingObservationGeneration).
+        store.setDraft("二次外部更新")
+        bridge2.focusRequestToken &+= 1
+        let doc = AgentAttachment(name: "plan.txt", kind: .document, mediaType: "text/plain", byteCount: 4, text: "plan")
+        try store.addAttachments([doc])
+
+        try await eventually {
+            bar.textView.text == "二次外部更新"
+                && bar.textView.isFirstResponder
+                && self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc.id)", in: bar) != nil
+        }
+        _ = bar.textView.resignFirstResponder()
+        store.flushDraft()
+    }
+
+    func testVoiceOverlayUsesOwningViewControllerWhileModalPresentedAndCleansUpSynchronously() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        bridge.canDictate = { true }
+        bridge.dictate = { _ in "语音识别内容" }
+        let fakeVoice = ChatVoiceInput(permission: { true }, makeRecording: { VoiceCaptureFake() })
+        let bar = NativeChatComposerBarView(store: store, controller: controller, bridge: bridge, voice: fakeVoice, onSend: {})
+
+        let owningVC = UIViewController()
+        bar.presentingViewController = { [weak owningVC] in owningVC }
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        owningVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: owningVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: owningVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: owningVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow
+        let previousRoot: UIViewController?
+        if let existing = scene?.keyWindow ?? scene?.windows.first {
+            window = existing
+            previousRoot = existing.rootViewController
+        } else if let scene {
+            window = UIWindow(windowScene: scene)
+            previousRoot = nil
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+            previousRoot = nil
+        }
+        window.rootViewController = owningVC
+        window.makeKeyAndVisible()
+        defer {
+            owningVC.dismiss(animated: false)
+            if let previousRoot { window.rootViewController = previousRoot }
+        }
+        owningVC.view.layoutIfNeeded()
+
+        // Present a modal over owningVC; voiceHostController must still attach to owningVC, never modalVC.
+        let modalVC = UIViewController()
+        owningVC.present(modalVC, animated: false)
+        XCTAssertTrue(owningVC.presentedViewController === modalVC)
+
+        let micButton = try XCTUnwrap(findSubview(withAccessibilityIdentifier: "assistant.voice.start", in: bar) as? UIButton)
+        micButton.sendActions(for: .touchUpInside)
+
+        let host1 = try XCTUnwrap(bar.voiceHostController, "Starting voice input must mount voiceHostController synchronously")
+        XCTAssertTrue(host1.parent === owningVC, "voiceHostController must attach to owningVC, never to presentedViewController")
+        XCTAssertFalse(host1.parent === modalVC)
+        XCTAssertEqual(host1.safeAreaRegions, [])
+
+        // cancelTransientInputs() must tear down voiceHostController synchronously.
+        bar.cancelTransientInputs()
+        XCTAssertNil(bar.voiceHostController)
+        XCTAssertTrue(owningVC.children.isEmpty)
+
+        // Starting again and entering background must also tear down voiceHostController synchronously.
+        micButton.sendActions(for: .touchUpInside)
+        XCTAssertNotNil(bar.voiceHostController)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertNil(bar.voiceHostController)
+        XCTAssertTrue(owningVC.children.isEmpty)
+        store.flushDraft()
+    }
+
+    func testAttachmentRemoveButtonsStayTappableInOverhangWithoutNeighborStealing() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bar = NativeChatComposerBarView(store: store, controller: controller, onSend: {})
+        let hostVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        hostVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: hostVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: hostVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: hostVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        hostVC.view.layoutIfNeeded()
+
+        let doc0 = AgentAttachment(name: "first.txt", kind: .document, mediaType: "text/plain", byteCount: 5, text: "first")
+        let doc1 = AgentAttachment(name: "second.txt", kind: .document, mediaType: "text/plain", byteCount: 6, text: "second")
+        try store.addAttachments([doc0, doc1])
+
+        try await eventually {
+            self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc0.id)", in: bar) != nil
+                && self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc1.id)", in: bar) != nil
+        }
+        window.layoutIfNeeded()
+
+        for doc in [doc0, doc1] {
+            let chip = try XCTUnwrap(findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc.id)", in: bar))
+            let removeBtn = try XCTUnwrap(findButton(withAccessibilityLabel: String(localized: "移除\(doc.name)"), in: chip))
+            let topOverhangInBar = removeBtn.convert(CGPoint(x: removeBtn.bounds.midX, y: 2), to: bar)
+            let rightOverhangInBar = removeBtn.convert(CGPoint(x: removeBtn.bounds.maxX - 2, y: removeBtn.bounds.midY), to: bar)
+            XCTAssertTrue(
+                bar.hitTest(topOverhangInBar, with: nil) === removeBtn,
+                "Top overhanging remove target for \(doc.name) must resolve to its own removeButton"
+            )
+            XCTAssertTrue(
+                bar.hitTest(rightOverhangInBar, with: nil) === removeBtn,
+                "Right overhanging remove target for \(doc.name) must resolve to its own removeButton without neighbor stealing"
+            )
+        }
+
+        // Verify compact 44pt recording chip strip (height 68) also preserves overhanging removeButton hit-testing.
+        store.removeAttachment(doc0.id)
+        store.removeAttachment(doc1.id)
+        let rec = AgentAttachment(
+            name: "录音 · 11:00–11:05",
+            kind: .document,
+            mediaType: "application/vnd.momo.recording-reference",
+            byteCount: 0,
+            recording: .init(
+                libraryID: UUID(),
+                sessions: [.init(sessionID: UUID(), version: 1, generation: 0, spanIDs: [UUID()])]
+            )
+        )
+        try store.setRecordingAttachment(rec)
+        try await eventually {
+            self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(rec.id)", in: bar) != nil
+        }
+        window.layoutIfNeeded()
+
+        let recChip = try XCTUnwrap(findSubview(withAccessibilityIdentifier: "assistant.attachment.\(rec.id)", in: bar))
+        let recRemove = try XCTUnwrap(findButton(withAccessibilityLabel: String(localized: "移除\(rec.name)"), in: recChip))
+        let recTop = recRemove.convert(CGPoint(x: recRemove.bounds.midX, y: 2), to: bar)
+        let recRight = recRemove.convert(CGPoint(x: recRemove.bounds.maxX - 2, y: recRemove.bounds.midY), to: bar)
+        XCTAssertTrue(bar.hitTest(recTop, with: nil) === recRemove)
+        XCTAssertTrue(bar.hitTest(recRight, with: nil) === recRemove)
+        store.flushDraft()
+    }
+
+    func testEmptyDraftPreservesActiveMarkedTextOnAsyncRecordingAttachment() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bar = NativeChatComposerBarView(store: store, controller: controller, onSend: {})
+        let hostVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        hostVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: hostVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: hostVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: hostVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        hostVC.view.layoutIfNeeded()
+
+        let tv = bar.textView
+        XCTAssertEqual(store.draft, "")
+        tv.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(tv.markedTextRange)
+
+        let rec = AgentAttachment(
+            name: "录音 · 12:00–12:05",
+            kind: .document,
+            mediaType: "application/vnd.momo.recording-reference",
+            byteCount: 0,
+            recording: .init(
+                libraryID: UUID(),
+                sessions: [.init(sessionID: UUID(), version: 1, generation: 0, spanIDs: [UUID()])]
+            )
+        )
+        try store.setRecordingAttachment(rec)
+        try await eventually {
+            self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(rec.id)", in: bar) != nil
+        }
+        XCTAssertEqual(tv.text, "nihao", "Empty-draft async recording attachment must never wipe active Chinese Pinyin")
+        XCTAssertEqual(tv.markedTextRange.flatMap { tv.text(in: $0) }, "nihao")
+        store.flushDraft()
+    }
+
     private func findSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {
         if let match = root as? T { return match }
         for child in root.subviews {
             if let found = findSubview(ofType: type, in: child) { return found }
+        }
+        return nil
+    }
+
+    private func findSubview(withAccessibilityIdentifier identifier: String, in root: UIView) -> UIView? {
+        if root.accessibilityIdentifier == identifier { return root }
+        for child in root.subviews {
+            if let found = findSubview(withAccessibilityIdentifier: identifier, in: child) { return found }
+        }
+        return nil
+    }
+
+    private func findButton(withAccessibilityLabel label: String, in root: UIView) -> UIButton? {
+        if let btn = root as? UIButton, btn.accessibilityLabel == label { return btn }
+        for child in root.subviews {
+            if let found = findButton(withAccessibilityLabel: label, in: child) { return found }
         }
         return nil
     }

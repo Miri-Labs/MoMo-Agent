@@ -228,7 +228,7 @@ private struct RemoteConversationView: View {
 
     var body: some View {
         let isEmpty = store.isEmpty
-        let voiceInputEnabled = chatIsVisible && previewAttachment == nil
+        let voiceInputEnabled = chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
         let _ = syncComposerBridgeCallbacks()
         ChatKeyboardDockedContainer(
             store: store,

@@ -343,6 +343,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         editingState: ComposerEditingState? = nil,
         bridge: ComposerHostBridge? = nil,
         earphone: EarphoneCaptureRuntime? = nil,
+        voice: ChatVoiceInput = ChatVoiceInput(),
         prompt: String = String(localized: "发消息给 MoMo"),
         onSend: @escaping () -> Void = {},
         content: Content
@@ -450,6 +451,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         editingState: ComposerEditingState? = nil,
         bridge: ComposerHostBridge? = nil,
         earphone: EarphoneCaptureRuntime? = nil,
+        voice: ChatVoiceInput = ChatVoiceInput(),
         prompt: String = String(localized: "发消息给 MoMo"),
         onSend: @escaping () -> Void = {}
     ) {
@@ -1054,6 +1056,7 @@ final class NativeChatComposerBarView: UIView,
     // Fallback mode for standalone SwiftUI tests/previews without a RemoteTaskStore.
     private var fallbackExternalText: String = ""
     private var fallbackExternalRevision: UInt64 = 0
+    private var readFallbackText: (() -> String)?
     private var onFallbackCommitText: ((String) -> Void)?
     private var directVoiceInputEnabled: Bool = true
     private var directDictate: (@Sendable ([Float]) async throws -> String)?
@@ -1079,7 +1082,7 @@ final class NativeChatComposerBarView: UIView,
     private let sendCircleView = UIView()
     private let sendIconView = UIImageView()
     private let voiceContainerView = UIView()
-    private var voiceHostController: UIHostingController<AnyView>?
+    private(set) var voiceHostController: UIHostingController<AnyView>?
     private let voiceFailureStack = UIStackView()
     private let voiceFailureLabel = UILabel()
     private let voiceSettingsButton = UIButton(type: .system)
@@ -1089,7 +1092,7 @@ final class NativeChatComposerBarView: UIView,
     private var textViewLeadingToRow: NSLayoutConstraint!
 
     // Draft / IME / observation state
-    private let voice = ChatVoiceInput()
+    let voice: ChatVoiceInput
     private var lastSyncedText: String = ""
     private var lastStoreID: ObjectIdentifier?
     private var lastObservedExternalRevision: UInt64 = 0
@@ -1098,10 +1101,11 @@ final class NativeChatComposerBarView: UIView,
     private var lastMeasuredTextWidth: CGFloat = 0
     private var isImportingAttachments = false
     private var cameraRequest: Task<Void, Never>?
+    private var cameraRequestID: UUID?
     private var wasMarkedTextActive = false
     private var lastLoggedTextChangeAt: ContinuousClock.Instant?
     private var observationGeneration: UInt64 = 0
-    private var pendingObservationSync = false
+    private var pendingObservationGeneration: UInt64?
     nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
 
     init(
@@ -1110,10 +1114,12 @@ final class NativeChatComposerBarView: UIView,
         editingState: ComposerEditingState? = nil,
         bridge: ComposerHostBridge? = nil,
         earphone: EarphoneCaptureRuntime? = nil,
+        voice: ChatVoiceInput = ChatVoiceInput(),
         prompt: String = String(localized: "发消息给 MoMo"),
         inputID: String = "remote.input",
         sendID: String = "remote.send",
         initialFallbackText: String = "",
+        readFallbackText: (() -> String)? = nil,
         onFallbackCommitText: ((String) -> Void)? = nil,
         onSend: @escaping () -> Void = {}
     ) {
@@ -1122,10 +1128,12 @@ final class NativeChatComposerBarView: UIView,
         self.editingState = editingState
         self.bridge = bridge
         self.earphone = earphone
+        self.voice = voice
         self.prompt = prompt
         self.inputID = inputID
         self.sendID = sendID
         self.fallbackExternalText = initialFallbackText
+        self.readFallbackText = readFallbackText
         self.onFallbackCommitText = onFallbackCommitText
         self.onSend = onSend
         self.textView = ComposerUITextView()
@@ -1182,7 +1190,9 @@ final class NativeChatComposerBarView: UIView,
     func cancelTransientInputs() {
         cameraRequest?.cancel()
         cameraRequest = nil
+        cameraRequestID = nil
         voice.cancel()
+        syncObservedControls()
     }
 
     func updateConfiguration(
@@ -1202,12 +1212,14 @@ final class NativeChatComposerBarView: UIView,
         directOnPreviewAttachment: ((AgentAttachment) -> Void)? = nil,
         directOnError: ((String) -> Void)? = nil,
         fallbackText: String? = nil,
+        readFallbackText: (() -> String)? = nil,
         onFallbackCommitText: ((String) -> Void)? = nil,
         onSend: @escaping () -> Void
     ) {
+        let previousStore = self.store
         let previousStoreID = lastStoreID
         let nextStoreID = store.map(ObjectIdentifier.init)
-        let storeChanged = previousStoreID != nextStoreID
+        let storeChanged = (previousStore !== store) || (previousStoreID != nextStoreID)
 
         let previousBridge = self.bridge
         let bridgeChanged = previousBridge !== bridge
@@ -1226,6 +1238,9 @@ final class NativeChatComposerBarView: UIView,
         self.directOnCompose = directOnCompose
         self.directOnPreviewAttachment = directOnPreviewAttachment
         self.directOnError = directOnError
+        if let readFallbackText {
+            self.readFallbackText = readFallbackText
+        }
         if let onFallbackCommitText {
             self.onFallbackCommitText = onFallbackCommitText
         }
@@ -1255,18 +1270,19 @@ final class NativeChatComposerBarView: UIView,
             lastStoreID = nextStoreID
             lastObservedExternalRevision = store?.draftExternalRevision ?? fallbackExternalRevision
             handleStoreScopeTransition(to: store)
+        } else if store == nil, let fallbackText, fallbackText != fallbackExternalText {
+            fallbackExternalText = fallbackText
+            if textView.markedTextRange == nil, textView.text != fallbackText {
+                applyExternalText(fallbackText)
+            }
+        }
+
+        if bridgeChanged {
+            lastObservedFocusToken = bridge?.focusRequestToken ?? directFocusToken
+        }
+
+        if storeChanged || bridgeChanged {
             startObserving()
-        } else {
-            if bridgeChanged {
-                lastObservedFocusToken = bridge?.focusRequestToken ?? directFocusToken
-                startObserving()
-            }
-            if store == nil, let fallbackText, fallbackText != fallbackExternalText {
-                fallbackExternalText = fallbackText
-                if textView.markedTextRange == nil, textView.text != fallbackText {
-                    applyExternalText(fallbackText)
-                }
-            }
         }
 
         if bridge == nil, directFocusToken != self.directFocusToken {
@@ -1337,27 +1353,32 @@ final class NativeChatComposerBarView: UIView,
         attachmentScrollView.alwaysBounceHorizontal = false
         attachmentScrollView.backgroundColor = .clear
         attachmentScrollView.isHidden = true
-        attachmentScrollHeightConstraint = attachmentScrollView.heightAnchor.constraint(equalToConstant: 116)
+        attachmentScrollHeightConstraint = attachmentScrollView.heightAnchor.constraint(equalToConstant: 120)
+        attachmentScrollHeightConstraint.priority = UILayoutPriority(999)
         attachmentScrollHeightConstraint.isActive = true
 
         attachmentStack.translatesAutoresizingMaskIntoConstraints = false
         attachmentStack.axis = .horizontal
         attachmentStack.alignment = .center
-        attachmentStack.spacing = 12
+        attachmentStack.spacing = 14
+        attachmentStack.isLayoutMarginsRelativeArrangement = true
+        attachmentStack.layoutMargins = UIEdgeInsets(top: 14, left: 12, bottom: 10, right: 16)
         attachmentScrollView.addSubview(attachmentStack)
+        let attachmentStackHeight = attachmentStack.heightAnchor.constraint(equalTo: attachmentScrollView.frameLayoutGuide.heightAnchor)
+        attachmentStackHeight.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
-            attachmentStack.topAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.topAnchor, constant: 10),
-            attachmentStack.bottomAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.bottomAnchor, constant: -10),
-            attachmentStack.leadingAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.leadingAnchor, constant: 12),
-            attachmentStack.trailingAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.trailingAnchor, constant: -12),
-            attachmentStack.heightAnchor.constraint(equalTo: attachmentScrollView.frameLayoutGuide.heightAnchor, constant: -20),
+            attachmentStack.topAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.topAnchor),
+            attachmentStack.bottomAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.bottomAnchor),
+            attachmentStack.leadingAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.leadingAnchor),
+            attachmentStack.trailingAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.trailingAnchor),
+            attachmentStackHeight,
         ])
         rootStack.addArrangedSubview(attachmentScrollView)
 
         // 2. Importing indicator label
         importingLabel.translatesAutoresizingMaskIntoConstraints = false
         importingLabel.text = String(localized: "正在读取附件…")
-        importingLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: PhoneTextStyle.caption.size))
+        importingLabel.font = Self.resolvedCaptionFont()
         importingLabel.adjustsFontForContentSizeCategory = true
         importingLabel.textAlignment = .center
         importingLabel.isHidden = true
@@ -1379,9 +1400,11 @@ final class NativeChatComposerBarView: UIView,
         inputRowView.addSubview(sendButton)
 
         textViewHeightConstraint = textView.heightAnchor.constraint(equalToConstant: textView.minBoxHeight)
-        textViewHeightConstraint.priority = .required
+        textViewHeightConstraint.priority = UILayoutPriority(999)
         textViewLeadingToAttach = textView.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 6)
         textViewLeadingToRow = textView.leadingAnchor.constraint(equalTo: inputRowView.leadingAnchor)
+        let inputRowMinHeight = inputRowView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        inputRowMinHeight.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
             attachButton.leadingAnchor.constraint(equalTo: inputRowView.leadingAnchor),
@@ -1404,14 +1427,16 @@ final class NativeChatComposerBarView: UIView,
             sendButton.widthAnchor.constraint(equalToConstant: 44),
             sendButton.heightAnchor.constraint(equalToConstant: 44),
 
-            inputRowView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            inputRowMinHeight,
         ])
         updateAttachmentButtonVisibility()
 
         // 4. Voice overlay container (empty & hidden unless voice.isActive)
         voiceContainerView.translatesAutoresizingMaskIntoConstraints = false
         voiceContainerView.backgroundColor = .clear
-        voiceContainerView.heightAnchor.constraint(greaterThanOrEqualToConstant: 88).isActive = true
+        let voiceMinHeight = voiceContainerView.heightAnchor.constraint(greaterThanOrEqualToConstant: 88)
+        voiceMinHeight.priority = UILayoutPriority(999)
+        voiceMinHeight.isActive = true
         voiceContainerView.isHidden = true
         rootStack.addArrangedSubview(voiceContainerView)
 
@@ -1425,16 +1450,12 @@ final class NativeChatComposerBarView: UIView,
         voiceFailureStack.isHidden = true
         voiceFailureStack.accessibilityIdentifier = "assistant.voice.failure"
 
-        voiceFailureLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: PhoneTextStyle.caption.size))
+        voiceFailureLabel.font = Self.resolvedCaptionFont()
         voiceFailureLabel.adjustsFontForContentSizeCategory = true
         voiceFailureLabel.numberOfLines = 0
         voiceFailureLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        var settingsConfig = UIButton.Configuration.plain()
-        settingsConfig.contentInsets = .zero
-        settingsConfig.title = String(localized: "打开设置")
-        voiceSettingsButton.configuration = settingsConfig
-        voiceSettingsButton.titleLabel?.font = voiceFailureLabel.font
+        applyVoiceSettingsButtonConfiguration()
         voiceSettingsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         voiceSettingsButton.addAction(UIAction { _ in
             if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -1448,10 +1469,38 @@ final class NativeChatComposerBarView: UIView,
         rootStack.addArrangedSubview(voiceFailureStack)
 
         applyPalette()
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: NativeChatComposerBarView, _) in
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]) { (self: NativeChatComposerBarView, _) in
             self.applyPalette()
+            self.applyDynamicTypeMetrics()
             self.rebuildAttachmentStrip(attachments: self.store?.draftAttachments ?? [])
         }
+    }
+
+    private static func resolvedCaptionFont() -> UIFont {
+        UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: PhoneTextStyle.caption.size))
+    }
+
+    private func applyVoiceSettingsButtonConfiguration() {
+        let captionFont = Self.resolvedCaptionFont()
+        var settingsConfig = UIButton.Configuration.plain()
+        settingsConfig.contentInsets = .zero
+        settingsConfig.title = String(localized: "打开设置")
+        settingsConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var updated = incoming
+            updated.font = captionFont
+            return updated
+        }
+        voiceSettingsButton.configuration = settingsConfig
+    }
+
+    private func applyDynamicTypeMetrics() {
+        let captionFont = Self.resolvedCaptionFont()
+        importingLabel.font = captionFont
+        voiceFailureLabel.font = captionFont
+        applyVoiceSettingsButtonConfiguration()
+        lastMeasuredTextWidth = 0
+        updateTextViewHeightIfNeeded()
+        invalidateIntrinsicContentSize()
     }
 
     private func configureAttachButton() {
@@ -1585,6 +1634,7 @@ final class NativeChatComposerBarView: UIView,
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.voice.cancel()
+                self?.syncObservedControls()
             }
         }
     }
@@ -1605,13 +1655,14 @@ final class NativeChatComposerBarView: UIView,
 
     private func startObserving() {
         observationGeneration &+= 1
+        pendingObservationGeneration = nil
         let gen = observationGeneration
         registerObservationPass(generation: gen)
     }
 
     private func stopObserving() {
         observationGeneration &+= 1
-        pendingObservationSync = false
+        pendingObservationGeneration = nil
     }
 
     private func registerObservationPass(generation: UInt64) {
@@ -1633,11 +1684,11 @@ final class NativeChatComposerBarView: UIView,
     }
 
     private func scheduleObservedSync(generation: UInt64) {
-        guard !pendingObservationSync else { return }
-        pendingObservationSync = true
+        guard pendingObservationGeneration != generation else { return }
+        pendingObservationGeneration = generation
         DispatchQueue.main.async { [weak self] in
             guard let self, self.observationGeneration == generation else { return }
-            self.pendingObservationSync = false
+            self.pendingObservationGeneration = nil
             self.syncFromObservedSources()
             self.registerObservationPass(generation: generation)
         }
@@ -1650,8 +1701,9 @@ final class NativeChatComposerBarView: UIView,
                 lastObservedExternalRevision = rev
                 let external = store.draft
                 // Preserve active Chinese Pinyin composition if an external revision fired without
-                // changing the committed draft text (e.g. attaching a recording reference mid-syllable).
-                if textView.markedTextRange != nil, !external.isEmpty, external == lastSyncedText {
+                // changing the committed draft text (e.g. attaching a recording reference mid-syllable,
+                // even when starting from an empty draft).
+                if textView.markedTextRange != nil, external == lastSyncedText {
                     // Keep active marked text intact.
                 } else if textView.text != external {
                     applyExternalText(external)
@@ -1716,18 +1768,21 @@ final class NativeChatComposerBarView: UIView,
             lastObservedAttachmentSignature = signature
             rebuildAttachmentStrip(attachments: attachments)
         }
+        let wasImportingHidden = importingLabel.isHidden
         importingLabel.isHidden = !isImportingAttachments
+        if wasImportingHidden != importingLabel.isHidden {
+            invalidateIntrinsicContentSize()
+        }
 
         let voiceEnabled = bridge?.voiceInputEnabled ?? directVoiceInputEnabled
         if !voiceEnabled, voice.isActive {
             voice.cancel()
         }
         micButton.isEnabled = voiceEnabled && !isImportingAttachments && cameraRequest == nil
-        micButton.alpha = micButton.isEnabled ? 1.0 : 0.35
 
         let atAttachmentLimit = attachments.count >= 4
         attachButton.isEnabled = !isImportingAttachments && cameraRequest == nil && !atAttachmentLimit
-        attachButton.alpha = attachButton.isEnabled ? 1.0 : 0.35
+        attachCircleView.alpha = attachButton.isEnabled ? 1.0 : 0.45
 
         syncVoiceOverlay()
         syncVoiceFailureBanner()
@@ -1735,14 +1790,16 @@ final class NativeChatComposerBarView: UIView,
     }
 
     private func syncVoiceOverlay() {
+        let wasVoiceHidden = voiceContainerView.isHidden
         if voice.isActive {
             inputRowView.isHidden = true
             voiceContainerView.isHidden = false
             if voiceHostController == nil {
                 let host = UIHostingController(rootView: AnyView(ChatVoiceInputView(voice: voice).buttonStyle(.plain)))
+                host.safeAreaRegions = []
                 host.view.backgroundColor = .clear
                 host.view.translatesAutoresizingMaskIntoConstraints = false
-                if let parent = resolvePresentingViewController() {
+                if let parent = resolveOwningViewController() {
                     parent.addChild(host)
                     voiceContainerView.addSubview(host.view)
                     host.didMove(toParent: parent)
@@ -1767,15 +1824,22 @@ final class NativeChatComposerBarView: UIView,
             voiceContainerView.isHidden = true
             inputRowView.isHidden = false
         }
+        if wasVoiceHidden != voiceContainerView.isHidden {
+            invalidateIntrinsicContentSize()
+        }
     }
 
     private func syncVoiceFailureBanner() {
+        let wasHidden = voiceFailureStack.isHidden
         if let failure = voice.failure {
             voiceFailureLabel.text = failure
             voiceSettingsButton.isHidden = !voice.permissionDenied
             voiceFailureStack.isHidden = false
         } else {
             voiceFailureStack.isHidden = true
+        }
+        if wasHidden != voiceFailureStack.isHidden {
+            invalidateIntrinsicContentSize()
         }
     }
 
@@ -1822,6 +1886,7 @@ final class NativeChatComposerBarView: UIView,
         guard abs(textViewHeightConstraint.constant - clamped) > 0.5 else { return }
         textViewHeightConstraint.constant = clamped
         textView.invalidateIntrinsicContentSize()
+        invalidateIntrinsicContentSize()
         setNeedsLayout()
         superview?.setNeedsLayout()
     }
@@ -1909,10 +1974,14 @@ final class NativeChatComposerBarView: UIView,
                 applyExternalText(store.draft)
             }
             lastObservedExternalRevision = store.draftExternalRevision
-        } else if fallbackExternalText != (textView.text ?? "") {
-            applyExternalText(fallbackExternalText)
+        } else {
+            let latestFallback = readFallbackText?() ?? fallbackExternalText
+            fallbackExternalText = latestFallback
+            if latestFallback != (textView.text ?? "") {
+                applyExternalText(latestFallback)
+            }
         }
-        updateSendButtonState()
+        syncObservedControls()
     }
 
     private func startVoiceInput() {
@@ -1955,16 +2024,26 @@ final class NativeChatComposerBarView: UIView,
         if let bridge { bridge.onPreviewAttachment(attachment) } else { directOnPreviewAttachment?(attachment) }
     }
 
-    private func resolvePresentingViewController() -> UIViewController? {
+    /// Owning view controller in this view's own responder chain (never walks `.presentedViewController`),
+    /// used strictly for UIKit child view-controller containment (`addChild` for `voiceHostController`).
+    private func resolveOwningViewController() -> UIViewController? {
         if let provided = presentingViewController?() {
-            return topMostViewController(from: provided)
+            return provided
         }
         var responder: UIResponder? = next
         while let current = responder {
             if let vc = current as? UIViewController {
-                return topMostViewController(from: vc)
+                return vc
             }
             responder = current.next
+        }
+        return nil
+    }
+
+    /// Topmost presenter (walks `.presentedViewController`), used strictly for modal pickers & alerts.
+    private func resolvePresentingViewController() -> UIViewController? {
+        if let owner = resolveOwningViewController() {
+            return topMostViewController(from: owner)
         }
         if let root = window?.rootViewController {
             return topMostViewController(from: root)
@@ -1984,15 +2063,20 @@ final class NativeChatComposerBarView: UIView,
         let attachmentsCount = store?.draftAttachments.count ?? 0
         guard cameraRequest == nil, !isImportingAttachments, attachmentsCount < 4 else { return }
         _ = flushComposerDraft(blur: true)
+        let requestID = UUID()
+        cameraRequestID = requestID
         cameraRequest = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.cameraRequest = nil
-                self.syncObservedControls()
+                if self.cameraRequestID == requestID {
+                    self.cameraRequestID = nil
+                    self.cameraRequest = nil
+                    self.syncObservedControls()
+                }
             }
             self.syncObservedControls()
             let failure = await ChatCameraPicker.authorizationFailure()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.cameraRequestID == requestID else { return }
             if let failure {
                 self.presentCameraFailureAlert(failure)
                 return
@@ -2160,15 +2244,19 @@ final class NativeChatComposerBarView: UIView,
             subview.removeFromSuperview()
         }
         guard !attachments.isEmpty else {
-            attachmentScrollView.isHidden = true
+            if !attachmentScrollView.isHidden {
+                attachmentScrollView.isHidden = true
+                invalidateIntrinsicContentSize()
+            }
             return
         }
         attachmentScrollView.isHidden = false
         let allRecording = attachments.allSatisfy { $0.recording != nil }
-        attachmentScrollHeightConstraint.constant = allRecording ? 64 : 116
+        attachmentScrollHeightConstraint.constant = allRecording ? 68 : 120
         for item in attachments {
             attachmentStack.addArrangedSubview(makeAttachmentChipView(for: item))
         }
+        invalidateIntrinsicContentSize()
     }
 
     private func makeAttachmentChipView(for item: AgentAttachment) -> UIView {
@@ -2328,6 +2416,7 @@ final class NativeChatComposerBarView: UIView,
         badgeCircle.addSubview(xIcon)
         removeButton.addSubview(badgeCircle)
         container.addSubview(removeButton)
+        container.removeButton = removeButton
 
         NSLayoutConstraint.activate([
             removeButton.widthAnchor.constraint(equalToConstant: 36),
@@ -2356,10 +2445,20 @@ extension NativeChatComposerBarView: PHPickerViewControllerDelegate {
     }
 }
 
-/// Expands hit-test bounds so the overhanging 36×36 corner remove button stays fully tappable.
+/// Routes overhanging corner-button touches strictly to `removeButton` without expanding
+/// `point(inside:)` symmetrically (so adjacent chips never swallow a neighbor's `×` tap).
 private final class AttachmentChipContainerView: UIView {
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.insetBy(dx: -14, dy: -14).contains(point)
+    weak var removeButton: UIButton?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        if let removeButton, !removeButton.isHidden, removeButton.alpha > 0.01, removeButton.isUserInteractionEnabled {
+            let converted = convert(point, to: removeButton)
+            if removeButton.point(inside: converted, with: event) {
+                return removeButton.hitTest(converted, with: event) ?? removeButton
+            }
+        }
+        return super.hitTest(point, with: event)
     }
 }
 
@@ -2396,6 +2495,7 @@ struct NativeChatComposerBarRepresentable: UIViewRepresentable {
             inputID: inputID,
             sendID: sendID,
             initialFallbackText: store == nil ? text : "",
+            readFallbackText: store == nil ? { text } : nil,
             onFallbackCommitText: store == nil ? { updated in
                 if text != updated { text = updated }
             } : nil,
@@ -2424,6 +2524,7 @@ struct NativeChatComposerBarRepresentable: UIViewRepresentable {
             directOnPreviewAttachment: onPreviewAttachment,
             directOnError: onError,
             fallbackText: store == nil ? text : nil,
+            readFallbackText: store == nil ? { text } : nil,
             onFallbackCommitText: store == nil ? { updated in
                 if text != updated { text = updated }
             } : nil,
