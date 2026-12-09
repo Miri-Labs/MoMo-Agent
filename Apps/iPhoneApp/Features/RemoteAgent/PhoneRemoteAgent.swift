@@ -382,11 +382,15 @@ final class PhoneRemoteAgent {
         } catch { failure = error.localizedDescription }
     }
 
+    private func setFailure(_ value: String?) {
+        if failure != value { failure = value }
+    }
+
     private func macProbeFailed(_ error: Error) {
         tailnet.diagnostics.recordLink("recovery", "failed", details: connectionManager.traceIDs, error: error)
         store?.recordConnectionFailure(error)
-        failure = AgentTransportFailure.isTransient(error)
-            ? String(localized: "暂时无法连接 Mac，正在自动重连…") : error.localizedDescription
+        setFailure(AgentTransportFailure.isTransient(error)
+            ? String(localized: "暂时无法连接 Mac，正在自动重连…") : error.localizedDescription)
     }
 
     private struct PairIdentityResponse: Decodable {
@@ -402,7 +406,7 @@ final class PhoneRemoteAgent {
     private func probeMac(_ trigger: PhoneMacConnectionManager.Trigger) async throws {
         guard let connection, let store, let client = desktopClient else { throw CancellationError() }
         let sync = context
-        failure = nil
+        setFailure(nil)
         var trace = connectionManager.traceIDs
         trace["trigger"] = trigger.rawValue
         tailnet.diagnostics.recordLink("recovery", "started", details: trace)
@@ -803,20 +807,23 @@ final class PhoneRemoteAgent {
                 await relay.suspend()
                 candidateTransport = nil
             }
-            guard !Task.isCancelled, !pairingInProgress, self.store === originalStore else {
+            guard !Task.isCancelled, !pairingInProgress, let existingStore = self.store, existingStore === originalStore else {
                 return false
             }
-            let previousStore = store
             contentRefresh?.cancel()
             onAudioRelayCancel?()
             contextDelivery.expire()
             lifeIllustrations.stopPolling()
             lifeIllustrations.cancelSynchronization()
             ancillaryStarted = false
-            previousStore?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
-            let restored: (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?)
+            context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
+            let services: TransportServices
             do {
-                restored = try makeStore(promoted, key: key)
+                let built = try makeTransportServices(promoted, key: key, existingStore: existingStore)
+                services = built.services
+                // Rebind transport in-place so Tailscale <-> Relay route switches NEVER destroy
+                // RemoteTaskStore, re-decode tasks.json on MainActor, or tear down the composer.
+                try existingStore.rebindConnection(promoted, client: services.desktop)
             } catch {
                 if let desktopClient {
                     interestReading.configure(client: desktopClient, scope: currentConnection.workspaceID.uuidString)
@@ -824,14 +831,14 @@ final class PhoneRemoteAgent {
                 if let dataClient = speechStatus?.client {
                     lifeIllustrations.configure(client: dataClient, scope: currentConnection.workspaceID.uuidString)
                 }
-                if active, previousStore?.canContactServer == true {
-                    previousStore?.foreground(); context?.foreground()
+                if active, existingStore.canContactServer {
+                    network?.resume()
+                    context?.foreground()
                 }
                 throw error
             }
-            previousStore?.retire()
             if currentConnection.network == "relay" && promoted.network != "relay" {
-                try? restored.sync.allowSourceDeliveryRetry()
+                try? services.sync.allowSourceDeliveryRetry()
             }
             try? JSONEncoder().encode(promoted).write(
                 to: directory.appendingPathComponent("connection.json"),
@@ -840,24 +847,23 @@ final class PhoneRemoteAgent {
             let previousRelay = relayTransport
             Task { await previousRelay?.suspend() }
             connection = promoted
-            store = restored.tasks
-            context = restored.sync
-            deviceTelemetry = restored.telemetry
-            health = restored.health
-            sources = restored.sources
-            network = restored.network
-            relayTransport = restored.relay
-            desktopClient = restored.desktop
-            speechStatus = restored.speechStatus
-            failure = nil
+            context = services.sync
+            deviceTelemetry = services.telemetry
+            health = services.health
+            sources = services.sources
+            network = services.network
+            relayTransport = services.relay
+            desktopClient = services.desktop
+            speechStatus = services.speechStatus
+            setFailure(nil)
             let baseCatalog = routeCatalog ?? ConnectionRouteCatalog(primary: promoted.primaryRoute, alternates: promoted.alternateRoutes ?? [])
             routeCatalog = baseCatalog.promoting(promoted.primaryRoute)
             connectionManager.activeRouteKind = promoted.primaryRoute.kind
             desktopClientID = UUID()
             applyConnectionMetadata(capabilities.momoConnection)
-            if active, restored.tasks.canContactServer {
-                restored.tasks.foreground()
-                restored.sync.foreground()
+            if active, existingStore.canContactServer {
+                existingStore.foreground()
+                services.sync.foreground()
             }
             connectionManager.markRoutePromoted()
             var details = connectionManager.traceIDs
@@ -890,7 +896,7 @@ final class PhoneRemoteAgent {
     }
 
     private func startConnectedServices() {
-        failure = nil
+        setFailure(nil)
         tailnet.diagnostics.recordLink("recovery", "authenticated", details: connectionManager.traceIDs)
         if !ancillaryStarted {
             ancillaryStarted = true
@@ -1238,123 +1244,168 @@ final class PhoneRemoteAgent {
         return data
     }
 
-    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
+    private struct TransportServices {
+        let sync: PhoneContextSync
+        let telemetry: PhoneDeviceTelemetrySync?
+        let health: PhoneHealthSync?
+        let sources: PhoneSourcesSync?
+        let network: AgentRTCTransport?
+        let relay: RelayTransport?
+        let desktop: AgentClient
+        let speechStatus: MacSpeechStatusProbe?
+    }
+
+    private func makeTransportServices(
+        _ connection: AgentConnection,
+        key: String,
+        existingStore: RemoteTaskStore? = nil,
+        configuration: URLSessionConfiguration = .ephemeral
+    ) throws -> (tasks: RemoteTaskStore, services: TransportServices) {
         let network = connection.network == nil ? try AgentRTCTransport(connection: connection, credential: key) : nil
         let explicitTransport = try transport(for: connection)
         let relay = explicitTransport as? RelayTransport
         let route = explicitTransport ?? network
-        let client = try AgentClient(baseURL: connection.baseURL, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
-        interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
-        let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, transport: route)
-        sync.configurationFingerprint = transcriptionFingerprint
-        let telemetry = try? PhoneDeviceTelemetrySync(
-            directory: directory,
-            deviceID: deviceID,
-            connection: connection,
-            key: key,
-            transport: route,
-            expectedLibraryID: archive.libraryInstanceID,
-            initialWatchStatus: latestWatchStatus
-        )
-        let health = try? PhoneHealthSync(directory: directory, deviceID: deviceID, connection: connection, key: key, transport: route)
-        let sources: PhoneSourcesSync?
         do {
-            sources = try PhoneSourcesSync(directory: directory, deviceID: deviceID, connection: connection, key: key,
-                                          transport: route, reader: PhoneSourcesReader(directory: directory))
-            sourcesFailure = nil
-        } catch {
-            // A protected/unreadable source file must not disable chat or discard source consent/data.
-            sources = nil; sourcesFailure = String(localized: "资料来源暂时无法读取，请解锁后重新打开 App。")
-        }
-        let tasks = try Self.openTaskStore(file: directory.appendingPathComponent("tasks.json"), connection: connection, client: client)
-        tasks.onRunSettled = { [weak sync, weak reading = interestReading] in
-            reading?.markStale()
-            Task { await sync?.refreshMemories() }
-        }
-        tasks.onAssistantMessage = { [weak reading = interestReading] in
-            reading?.markStale()
-        }
-        tasks.onConnectionDiagnostic = { [weak self, weak tasks] operation, state, error, retryAt in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.tailnet.diagnostics.recordChat(operation, state: state, error: error, retryAt: retryAt)
-            if state == .retrying, let error {
+            let client = try AgentClient(baseURL: connection.baseURL, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
+            let tasks: RemoteTaskStore
+            if let existingStore {
+                tasks = existingStore
+            } else {
+                let opened = try Self.openTaskStore(file: directory.appendingPathComponent("tasks.json"), connection: connection, client: client)
+                opened.onRunSettled = { [weak self, weak reading = interestReading] in
+                    reading?.markStale()
+                    Task { await self?.context?.refreshMemories() }
+                }
+                opened.onAssistantMessage = { [weak reading = interestReading] in
+                    reading?.markStale()
+                }
+                opened.onConnectionDiagnostic = { [weak self, weak opened] operation, state, error, retryAt in
+                    guard let self, let opened, self.store === opened else { return }
+                    self.tailnet.diagnostics.recordChat(operation, state: state, error: error, retryAt: retryAt)
+                    if state == .retrying, let error {
+                        self.connectionManager.requestFailed(error)
+                    }
+                }
+                opened.onAuthenticationRequired = { [weak self, weak opened] in
+                    guard let self, let opened, self.store === opened else { return }
+                    self.contentRefresh?.cancel()
+                    self.connectionManager.reset(authenticationRequired: true)
+                    self.ancillaryStarted = false
+                    self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
+                    self.lifeIllustrations.stopPolling()
+                    self.lifeIllustrations.invalidateSupport()
+                    self.interestReading.invalidate()
+                }
+                opened.onConnectionRestored = { [weak self, weak opened] in
+                    guard let opened else { return }
+                    self?.connectionConfirmed(opened)
+                }
+                opened.prepareSubmission = { [weak self] task in
+                    guard let sync = self?.context else { return }
+                    try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? [])
+                }
+                tasks = opened
+            }
+            interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
+            let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, transport: route)
+            sync.configurationFingerprint = transcriptionFingerprint
+            let telemetry = try? PhoneDeviceTelemetrySync(
+                directory: directory,
+                deviceID: deviceID,
+                connection: connection,
+                key: key,
+                transport: route,
+                expectedLibraryID: archive.libraryInstanceID,
+                initialWatchStatus: latestWatchStatus
+            )
+            let health = try? PhoneHealthSync(directory: directory, deviceID: deviceID, connection: connection, key: key, transport: route)
+            let sources: PhoneSourcesSync?
+            do {
+                sources = try PhoneSourcesSync(directory: directory, deviceID: deviceID, connection: connection, key: key,
+                                              transport: route, reader: PhoneSourcesReader(directory: directory))
+                if sourcesFailure != nil { sourcesFailure = nil }
+            } catch {
+                // A protected/unreadable source file must not disable chat or discard source consent/data.
+                sources = nil; sourcesFailure = String(localized: "资料来源暂时无法读取，请解锁后重新打开 App。")
+            }
+            sync.onConnectionConfirmed = { [weak self, weak tasks] in
+                guard let tasks else { return }
+                self?.connectionConfirmed(tasks)
+            }
+            sync.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            sync.onLinkFailure = { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
                 self.connectionManager.requestFailed(error)
             }
-        }
-        tasks.onAuthenticationRequired = { [weak self, weak tasks, weak sync] in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.contentRefresh?.cancel()
-            self.connectionManager.reset(authenticationRequired: true)
-            self.ancillaryStarted = false
-            sync?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
-            self.lifeIllustrations.stopPolling()
-            self.lifeIllustrations.invalidateSupport()
-            self.interestReading.invalidate()
-        }
-        tasks.onConnectionRestored = { [weak self, weak tasks] in
-            guard let tasks else { return }
-            self?.connectionConfirmed(tasks)
-        }
-        sync.onConnectionConfirmed = { [weak self, weak tasks] in
-            guard let tasks else { return }
-            self?.connectionConfirmed(tasks)
-        }
-        sync.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        sync.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        sync.recordingSummaries?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        sync.recordingSummaries?.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        sync.recordingSummaries?.onChanged = { [weak self] in self?.onSummariesChanged?() }
-        telemetry?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        telemetry?.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        health?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        health?.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        sources?.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        lifeIllustrations.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        lifeIllustrations.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        interestReading.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
-        interestReading.onLinkFailure = { [weak self, weak tasks] error in
-            guard let self, let tasks, self.store === tasks else { return }
-            self.connectionManager.requestFailed(error)
-        }
-        tasks.prepareSubmission = { task in
-            try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? [])
-        }
-        let speechStatus: MacSpeechStatusProbe?
-        if let endpoint = connection.dataURL {
-            let dc = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
-            lifeIllustrations.configure(client: dc, scope: connection.workspaceID.uuidString)
-            speechStatus = MacSpeechStatusProbe(client: dc, onResult: { [weak self, weak tasks] error in
+            sync.recordingSummaries?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            sync.recordingSummaries?.onLinkFailure = { [weak self, weak tasks] error in
                 guard let self, let tasks, self.store === tasks else { return }
-                if let error {
-                    if case AgentClientError.http(401, _, _, _) = error { tasks.recordConnectionFailure(error) }
-                    else { self.connectionManager.requestFailed(error) }
-                } else {
-                    self.connectionConfirmed(tasks)
-                }
-            })
-        } else {
-            speechStatus = nil
+                self.connectionManager.requestFailed(error)
+            }
+            sync.recordingSummaries?.onChanged = { [weak self] in self?.onSummariesChanged?() }
+            telemetry?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            telemetry?.onLinkFailure = { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
+                self.connectionManager.requestFailed(error)
+            }
+            health?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            health?.onLinkFailure = { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
+                self.connectionManager.requestFailed(error)
+            }
+            sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            sources?.onLinkFailure = { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
+                self.connectionManager.requestFailed(error)
+            }
+            lifeIllustrations.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            lifeIllustrations.onLinkFailure = { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
+                self.connectionManager.requestFailed(error)
+            }
+            interestReading.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
+            interestReading.onLinkFailure = { [weak self, weak tasks] error in
+                guard let self, let tasks, self.store === tasks else { return }
+                self.connectionManager.requestFailed(error)
+            }
+            let speechStatus: MacSpeechStatusProbe?
+            if let endpoint = connection.dataURL {
+                let dc = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: route)
+                lifeIllustrations.configure(client: dc, scope: connection.workspaceID.uuidString)
+                speechStatus = MacSpeechStatusProbe(client: dc, onResult: { [weak self, weak tasks] error in
+                    guard let self, let tasks, self.store === tasks else { return }
+                    if let error {
+                        if case AgentClientError.http(401, _, _, _) = error { tasks.recordConnectionFailure(error) }
+                        else { self.connectionManager.requestFailed(error) }
+                    } else {
+                        self.connectionConfirmed(tasks)
+                    }
+                })
+            } else {
+                speechStatus = nil
+            }
+            let services = TransportServices(
+                sync: sync,
+                telemetry: telemetry,
+                health: health,
+                sources: sources,
+                network: network,
+                relay: relay,
+                desktop: client,
+                speechStatus: speechStatus
+            )
+            return (tasks, services)
+        } catch {
+            network?.suspend()
+            if let relay { Task { await relay.suspend() } }
+            throw error
         }
-        return (tasks, sync, telemetry, health, sources, network, relay, client, speechStatus)
+    }
+
+    private func makeStore(_ connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral) throws -> (tasks: RemoteTaskStore, sync: PhoneContextSync, telemetry: PhoneDeviceTelemetrySync?, health: PhoneHealthSync?, sources: PhoneSourcesSync?, network: AgentRTCTransport?, relay: RelayTransport?, desktop: AgentClient, speechStatus: MacSpeechStatusProbe?) {
+        let built = try makeTransportServices(connection, key: key, existingStore: nil, configuration: configuration)
+        let s = built.services
+        return (built.tasks, s.sync, s.telemetry, s.health, s.sources, s.network, s.relay, s.desktop, s.speechStatus)
     }
 
     private static func openTaskStore(file: URL, connection: AgentConnection, client: AgentClient) throws -> RemoteTaskStore {

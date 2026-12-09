@@ -27,19 +27,8 @@ struct PhoneRootView: View {
         .onChange(of: runtime.remoteAgent.notifications.navigationRevision) { _, _ in
             showingSettings = false; selectedTab = .chat
         }
-        .alert(
-            runtime.remoteAgent.store?.activeProviderNotice?.title ?? "",
-            isPresented: Binding(
-                get: { runtime.remoteAgent.store?.activeProviderNotice != nil },
-                set: { if !$0 { runtime.remoteAgent.store?.dismissProviderNotice() } }
-            ),
-            presenting: runtime.remoteAgent.store?.activeProviderNotice
-        ) { notice in
-            Button("知道了", role: .cancel) {
-                runtime.remoteAgent.store?.dismissProviderNotice(notice.id)
-            }
-        } message: { notice in
-            Text(verbatim: notice.message)
+        .background {
+            PhoneProviderNoticeHost(agent: runtime.remoteAgent)
         }
         .onChange(of: selectedTab) { _, tab in
             if tab != .chat {
@@ -96,10 +85,11 @@ struct PhoneRootView: View {
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
                     openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                    dictate: runtime.remoteAgent.speechDataClient != nil ? { [weak agent = runtime.remoteAgent] samples in
+                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.speechDataClient != nil },
+                    dictate: { [weak agent = runtime.remoteAgent] samples in
                         guard let agent else { throw ChatVoiceFailure.unavailable }
                         return try await agent.dictateAudio(samples: samples)
-                    } : nil,
+                    },
                     stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
                     chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
                     composerFocusToken: composerFocusToken)
@@ -131,55 +121,22 @@ struct PhoneRootView: View {
             }
             Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
                 NavigationStack {
-                    LibraryView(model: runtime.library, playback: runtime.playback, searchClient: runtime.remoteAgent.speechDataClient,
-                        uploader: runtime.uploader,
-                        delete: { try await runtime.delete(sessionID: $0) },
-                        refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
-                        onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
-                        canDiscuss: runtime.remoteAgent.store != nil,
-                        discuss: { discuss([$0]) }, illustrations: runtime.lifeIllustrations, openSettings: { showingSettings = true },
-                        discussSources: { sources, window in discuss(sources, window: window) },
-                        requestWatchStatus: runtime.requestWatchStatus(viewing:),
-                        onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
-                        resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) },
-                        isTabSelected: selectedTab == .transcripts)
+                    PhoneTranscriptsTabHost(
+                        runtime: runtime,
+                        isTabSelected: selectedTab == .transcripts,
+                        openSettings: { showingSettings = true },
+                        discuss: { discuss([$0]) },
+                        discussSources: { sources, window in discuss(sources, window: window) }
+                    )
                 }
             }
             Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
                 NavigationStack {
-                    if let sync = runtime.remoteAgent.context {
-                        RemoteMemoryView(
-                            sync: sync,
-                            taskStore: runtime.remoteAgent.store,
-                            notebookTarget: $notebookTarget,
-                            allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
-                                agent?.connectionManager.state == .ready
-                            }
-                        ) { card in
-                            selectedTab = .chat
-                            if let store = runtime.remoteAgent.store {
-                                try? store.enqueueIndependentMessage(card.prompt)
-                                runtime.remoteAgent.connectionManager.wakeIfBackedOff()
-                                Task { await store.refresh(userInitiated: true) }
-                            }
-                        }
-                        .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
-                    } else {
-                        ContentUnavailableView {
-                            Label("尚未连接 Mac", systemImage: "book.closed")
-                        } description: {
-                            Text("配对并连接 Mac 后，即可在这里查看和管理长期记忆。")
-                        } actions: {
-                            Button("连接 Mac") {
-                                runtime.remoteAgent.advanceSetup(.connect)
-                            }
-                            .buttonStyle(ClientPrimaryButton())
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .phonePageSurface()
-                        .navigationTitle("记忆")
-                        .navigationBarTitleDisplayMode(.inline)
-                    }
+                    PhoneMemoryTabHost(
+                        runtime: runtime,
+                        notebookTarget: $notebookTarget,
+                        onOpenChat: { selectedTab = .chat }
+                    )
                 }
             }
         }
@@ -198,12 +155,7 @@ struct PhoneRootView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let failure = runtime.failure ?? runtime.refreshFailure ?? runtime.syncFailure ?? runtime.statusFailure ?? runtime.library.speakerFeedbackFailure {
-                HStack {
-                    Text(failure).font(.footnote).accessibilityIdentifier("app.failure")
-                    Button("关闭", action: runtime.dismissFailure).accessibilityIdentifier("app.failure.dismiss")
-                }.padding(12).background(.regularMaterial)
-            }
+            PhoneRuntimeFailureBanner(runtime: runtime)
         }
         .overlay(alignment: .top) {
             PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)
@@ -238,6 +190,117 @@ struct PhoneRootView: View {
                 title = String(localized: "录音引用")
             }
             runtime.remoteAgent.selectSources(resolved, title: title)
+        }
+    }
+}
+
+/// Leaf banner isolating runtime/Watch/library failure strings from `PhoneRootView`'s 4-tab hierarchy
+/// so transient status/sync clears never re-evaluate Chat or disrupt the composer's Paste edit menu.
+private struct PhoneRuntimeFailureBanner: View {
+    let runtime: PhoneRuntime
+
+    var body: some View {
+        if let failure = runtime.failure ?? runtime.refreshFailure ?? runtime.syncFailure ?? runtime.statusFailure ?? runtime.library.speakerFeedbackFailure {
+            HStack {
+                Text(failure).font(.footnote).accessibilityIdentifier("app.failure")
+                Button("关闭", action: runtime.dismissFailure).accessibilityIdentifier("app.failure.dismiss")
+            }.padding(12).background(.regularMaterial)
+        }
+    }
+}
+
+/// Zero-size leaf isolating `store.activeProviderNotice` alerts from `PhoneRootView`'s 4-tab hierarchy.
+private struct PhoneProviderNoticeHost: View {
+    let agent: PhoneRemoteAgent
+
+    var body: some View {
+        Color.clear
+            .alert(
+                agent.store?.activeProviderNotice?.title ?? "",
+                isPresented: Binding(
+                    get: { agent.store?.activeProviderNotice != nil },
+                    set: { if !$0 { agent.store?.dismissProviderNotice() } }
+                ),
+                presenting: agent.store?.activeProviderNotice
+            ) { notice in
+                Button("知道了", role: .cancel) {
+                    agent.store?.dismissProviderNotice(notice.id)
+                }
+            } message: { notice in
+                Text(verbatim: notice.message)
+            }
+    }
+}
+
+/// Leaf host isolating `speechDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
+private struct PhoneTranscriptsTabHost: View {
+    let runtime: PhoneRuntime
+    let isTabSelected: Bool
+    let openSettings: () -> Void
+    let discuss: (SourceReference) -> Void
+    let discussSources: ([SourceReference], TimelineWindow) -> Void
+
+    var body: some View {
+        LibraryView(
+            model: runtime.library,
+            playback: runtime.playback,
+            searchClient: runtime.remoteAgent.speechDataClient,
+            uploader: runtime.uploader,
+            delete: { try await runtime.delete(sessionID: $0) },
+            refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
+            onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
+            canDiscuss: runtime.remoteAgent.store != nil,
+            discuss: discuss,
+            illustrations: runtime.lifeIllustrations,
+            openSettings: openSettings,
+            discussSources: discussSources,
+            requestWatchStatus: runtime.requestWatchStatus(viewing:),
+            onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },
+            resolveFiles: { try await runtime.resolveFiles($0, choosing: $1) },
+            isTabSelected: isTabSelected
+        )
+    }
+}
+
+/// Leaf host isolating `remoteAgent.context` and `remoteAgent.store` observations on the Memory tab from `PhoneRootView`.
+private struct PhoneMemoryTabHost: View {
+    let runtime: PhoneRuntime
+    @Binding var notebookTarget: String?
+    let onOpenChat: () -> Void
+
+    var body: some View {
+        if let sync = runtime.remoteAgent.context {
+            RemoteMemoryView(
+                sync: sync,
+                taskStore: runtime.remoteAgent.store,
+                notebookTarget: $notebookTarget,
+                allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
+                    agent?.connectionManager.state == .ready
+                }
+            ) { card in
+                onOpenChat()
+                if let store = runtime.remoteAgent.store {
+                    try? store.enqueueIndependentMessage(card.prompt)
+                    runtime.remoteAgent.connectionManager.wakeIfBackedOff()
+                    Task { await store.refresh(userInitiated: true) }
+                }
+            }
+            .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
+        } else {
+            ContentUnavailableView {
+                Label("尚未连接 Mac", systemImage: "book.closed")
+            } description: {
+                Text("配对并连接 Mac 后，即可在这里查看和管理长期记忆。")
+            } actions: {
+                Button("连接 Mac") {
+                    runtime.remoteAgent.advanceSetup(.connect)
+                }
+                .buttonStyle(ClientPrimaryButton())
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .phonePageSurface()
+            .navigationTitle("记忆")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }
