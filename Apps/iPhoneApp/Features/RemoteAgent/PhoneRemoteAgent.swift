@@ -97,7 +97,10 @@ final class PhoneRemoteAgent {
         onPathUpdate: { [weak self] path in
             guard let self else { return }
             self.routeCatalog?.resetSilentBackoff()
-            self.tailnet.handleNetworkPathUpdate(path)
+            let routeChanged = self.tailnet.handleNetworkPathUpdate(path)
+            if routeChanged, let relay = self.relayTransport {
+                Task { await relay.handleNetworkPathChange(shouldReset: true) }
+            }
         },
         checkHostFresh: { [weak self] in
             guard let self else { return false }

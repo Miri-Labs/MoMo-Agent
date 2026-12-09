@@ -232,16 +232,34 @@ def main() -> int:
     check("func failoverToAlternateRoute(" in phone_remote and "ConnectionRouteRacer.selectRoute(" in phone_remote,
           "PhoneRemoteAgent.swift: must actively race & fail over to alternate routes on transient disconnect")
 
-    # 13. Red-team hardening invariants (no ping deadlock, physical-bound direct probe,
-    #     route catalog reconciliation/failover backoff, backupRelay UI diff, control-plane diagnosis)
+    # 13. Red-team hardening invariants (no ping deadlock, OS-routed netns-disabled tsnet + PAC/SOCKS5,
+    #     route catalog reconciliation/failover backoff, backupRelay UI diff, native macOS Swift relay host)
     check("PingRaceState" in relay_transport,
           "RelayTransport.swift: ping timeout must use one-shot PingRaceState instead of blocking TaskGroup")
-    check("makePhysicalBoundDialer" in proxy_go and "autoDirectInFlight" in proxy_go,
-          "momo_proxy_apple.go: auto direct probe must bind to physical default interface and singleflight-dedupe")
+    socks_go = read("Vendor/TailscaleKit/momo_socks_bridge.go")
+    check("netns.SetEnabled(false)" in proxy_go
+          and "makePhysicalBoundDialer" not in proxy_go
+          and "autoDirectInFlight" in proxy_go
+          and "momo_eval_pac_script" in proxy_go
+          and "socksBridgeURL" in proxy_go
+          and "func socksBridgeURL(" in socks_go,
+          "TailscaleKit proxy: must disable netns IP_BOUND_IF, singleflight-dedupe OS-routed probes, and support native PAC + authenticated SOCKS5 bridge")
+    native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    desktop_relay_coord = read("Apps/MacApp/Desktop/DesktopRelayCoordinator.swift")
+    desktop_model = read("Apps/MacApp/Desktop/DesktopModel.swift")
+    check("public actor NativeRelayHost" in native_relay_swift
+          and "final class DesktopRelayCoordinator" in desktop_relay_coord
+          and '"--native-relay"' in desktop_model
+          and "handleNetworkPathChange(" in relay_transport
+          and "handleNetworkPathChange(" in phone_remote,
+          "Native Relay stack: Mac must run NativeRelayHost via URLSessionWebSocketTask (--native-relay) and iPhone RelayTransport must reset on NWPathMonitor route changes")
+    check("struct NetworkPathChangeEvaluator" in embedded_tailnet
+          and "primaryBypassProxy = (settings.mode == .direct)" in embedded_tailnet
+          and '"startup-auto-wake-break-derp"' in embedded_tailnet,
+          "EmbeddedTailnet.swift: must detect VPN/TUN toggles via NetworkPathChangeEvaluator, probe DERP via OS stack in .auto mode, and self-heal NoState control-plane stalls")
     routes_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/ConnectionRoutes.swift")
     check("func eligibleFailoverRoutes(" in routes_swift and "func promoting(" in routes_swift,
           "ConnectionRoutes.swift: must provide backoff-aware eligibleFailoverRoutes and history-preserving promoting")
-    desktop_model = read("Apps/MacApp/Desktop/DesktopModel.swift")
     check("a.backupRelay == b.backupRelay" in desktop_model,
           "DesktopModel.swift: isStatusEquivalentIgnoringMinorHeartbeat must compare backupRelay changes")
 

@@ -1282,10 +1282,8 @@ struct DesktopDevices: View {
                     }
                 }
                 DesktopNetworkProxy(model: model)
-                if model.status?.tunnel.mode != "relay" {
-                    Divider().padding(.vertical, 2)
-                    DesktopBackupRelay(model: model)
-                }
+                Divider().padding(.vertical, 2)
+                DesktopBackupRelay(model: model)
             }.padding(.top, 12).padding(.leading, 5)
         } label: {
             Text("连接详情")
@@ -1358,7 +1356,7 @@ private struct DesktopBackupRelay: View {
                 Spacer()
                 Text(statusText).font(.callout).foregroundStyle(backup?.state == "connected" ? .green : .secondary)
             }
-            Text("与 Tailscale 并行运行，主链路受阻时手机自动无感切换。")
+            Text("与主通道并行运行，主链路受阻时手机自动无感切换。")
                 .font(.caption).foregroundStyle(.secondary)
             TextField("https://relay.example.com", text: $endpoint)
                 .textFieldStyle(.roundedBorder)
