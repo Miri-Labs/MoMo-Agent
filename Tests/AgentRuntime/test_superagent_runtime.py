@@ -2963,6 +2963,13 @@ class BenchmarkContributeSkillContractTests(unittest.TestCase):
         self.assertIn("momo-choices", skill_text)
         self.assertIn("严禁执行 `git push`、`gh repo fork` 或 `gh pr create`", skill_text)
 
+        # Strictly user-initiated only: never proactively triggered or suggested on background feeds.
+        self.assertIn("仅限用户主动触发", skill_text)
+        self.assertIn("绝不主动触发", skill_text)
+        self.assertIn("绝不主动触发或顺手建议", momo_skill)
+        self.assertIn("仅限用户主动明确提出", orch_ov)
+        self.assertIn("绝不主动发起或顺手建议提 PR", orch_ov)
+
         # Wired into both MoMo skill index and Orchestrator explicit dispatch routing.
         self.assertIn("benchmark-contribute", momo_skill)
         self.assertIn("benchmark-contribute", orch_ov)
