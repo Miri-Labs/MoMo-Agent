@@ -10,14 +10,42 @@ public struct RecordingQueueSummary: Sendable {
 }
 
 extension RecordingStore {
-    /// Cold launches have no live sampler. Read queue metadata without opening historical audio.
+    /// Cold launches have no live sampler. Read queue metadata without opening historical audio
+    /// or JSON-decoding ready chunk envelopes inside WatchConnectivity's 2-second CPU grant.
     public func coldStatus(sourceDeviceID: UUID, sourceBuild: String) throws -> StatusSnapshot {
-        let queue = try queueSummary(sessionID: nil)
+        let queue = try pendingByteSummary()
         let payload = try WatchCaptureStatus(receiverLibraryInstanceID: boundReceiver()?.libraryInstanceID,
             sessionID: nil, epochID: nil, activity: .idle, capturedDuration: 0, sealedDuration: 0,
             pendingChunkCount: queue.pendingChunkCount, pendingBytes: queue.pendingBytes, audioBatchVersion: 1)
         return try saveStatus(sourceDeviceID: sourceDeviceID, sourceBuild: sourceBuild, payload: payload,
             refreshObservation: true)
+    }
+
+    private func pendingByteSummary() throws -> (pendingChunkCount: Int, pendingBytes: Int64) {
+        let aggregate = try database.rows("""
+            SELECT COUNT(*), COALESCE(SUM(byte_count), 0), SUM(CASE WHEN byte_count IS NULL THEN 1 ELSE 0 END)
+            FROM chunks WHERE state='ready'
+            """) { row in
+            (
+                count: Int(sqlite3_column_int64(row, 0)),
+                knownBytes: sqlite3_column_int64(row, 1),
+                missingCount: sqlite3_column_int64(row, 2)
+            )
+        }.first ?? (count: 0, knownBytes: 0, missingCount: 0)
+        guard aggregate.missingCount > 0 else {
+            return (aggregate.count, aggregate.knownBytes)
+        }
+        let legacyRows = try database.rows(
+            "SELECT rowid, envelope FROM chunks WHERE state='ready' AND byte_count IS NULL"
+        ) { (sqlite3_column_int64($0, 0), RecordingDatabase.data($0, 1)) }
+        noteColdStatusDecodedRows(legacyRows.count)
+        var totalBytes = aggregate.knownBytes
+        try backfillChunkMetadata(legacyRows) { metadata in
+            let sum = totalBytes.addingReportingOverflow(metadata.byteCount)
+            guard !sum.overflow else { throw RecordingReconciliationError.responseMismatch }
+            totalBytes = sum.partialValue
+        }
+        return (aggregate.count, totalBytes)
     }
 
     public func queueSummary(sessionID: UUID?) throws -> RecordingQueueSummary {

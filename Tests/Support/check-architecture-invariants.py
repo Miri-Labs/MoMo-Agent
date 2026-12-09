@@ -936,7 +936,7 @@ def main() -> int:
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
         and "pendingAudioSubmissionTimes.removeAll()" in admit_block
-        and "pendingChunkPage(after: previous, through: end, limit: 64)" in admit_block
+        and "pendingChunkPage(after: previous, through: end, limit: connectivityGrant ? 16 : 64)" in admit_block
         and sealed_idx != -1
         and "requestReconciliation(flushAudio: false)" in sealed_block
         and "requestReconciliation(flushAudio: true)" not in sealed_block
@@ -1056,6 +1056,37 @@ def main() -> int:
     check(
         "Self.cancelQueue.async" in wc_transport_swift,
         "WatchConnectivityTransport.swift: confirmControlDelivery must cancel outstandingUserInfoTransfers off MainActor to avoid 0x8BADF00D watchdog stalls",
+    )
+
+    # 31. Watch cold-wake WatchConnectivity 2.00s CPU watchdog budget invariants
+    watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
+    watch_delegate_swift = read("Apps/WatchApp/Platform/WatchApplicationDelegate.swift")
+    recording_status_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift")
+    check(
+        "Task.detached { Self.repairProtectionTree(" not in watch_composition_swift
+        and "Self.repairProtectionTreeIfNeeded(at: support)" in watch_composition_swift
+        and '".protection-repaired-v1"' in watch_composition_swift
+        and "guard !Task.isCancelled else { return false }" in watch_composition_swift
+        and "runtime?.cancelDeferredBackgroundMaintenance()" in watch_delegate_swift,
+        "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, foreground-only, and cancelled on background/grant instead of running unconditionally on cold launch",
+    )
+    m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,600}?\n    \}", recording_status_swift)
+    check(
+        bool(m_cold_status
+             and "pendingByteSummary()" in m_cold_status.group(0)
+             and "queueSummary(" not in m_cold_status.group(0))
+        and "idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)" in recording_store_swift
+        and "idx_chunks_state_bytes ON chunks(state, byte_count)" in recording_store_swift
+        and "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?" in recording_store_swift,
+        "RecordingStatus.swift & RecordingStore.swift: coldStatus and sealedEndFrame must use covering indexed columns (epoch_id, frame_end, byte_count) without archive-wide ManifestEnvelope JSON decoding",
+    )
+    check(
+        "cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)" in watch_runtime_swift
+        and "applyReconciliationResponse(response, pruneHistory: !connectivityGrant)" in watch_runtime_swift
+        and "submitFileBatch(maximumScanned: connectivityGrant ? 32 : 512)" in watch_runtime_swift
+        and "guard !connectivityGrant, presentationActive, foregroundMaintenanceTask == nil" in watch_runtime_swift
+        and "cancelDeferredBackgroundMaintenance()" in watch_runtime_swift,
+        "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, and defer/cancel foreground maintenance across grants and backgrounding",
     )
 
     if FAILURES:
