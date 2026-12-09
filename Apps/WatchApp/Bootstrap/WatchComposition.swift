@@ -76,16 +76,42 @@ enum WatchComposition {
                                    encoderDirectory: encoderDirectory,
                                    sourceDeviceID: deviceID,
                                    sourceBuild: sourceBuild,
-                                   controls: controls, transport: transport, archiveRecovery: archiveRecovery, recoverySleep: recoverySleep)
+                                   controls: controls, transport: transport, archiveRecovery: archiveRecovery, recoverySleep: recoverySleep,
+                                   foregroundMaintenance: {
+                                       Self.repairProtectionTreeIfNeeded(at: support)
+                                   })
         events.runtime = runtime
-        Task.detached(priority: .utility) {
-            Self.repairProtectionTree(at: support)
-        }
         return runtime
     }
 
+    nonisolated static let protectionRepairMarkerName = ".protection-repaired-v1"
+
+    nonisolated static func protectionRepairMarkerURL(in directory: URL) -> URL {
+        directory.appendingPathComponent(protectionRepairMarkerName)
+    }
+
+    /// One-time foreground-only migration so legacy files inherit `completeUntilFirstUserAuthentication`.
+    /// Never runs during cold WatchConnectivity background launches (2.00s CPU watchdog allowance).
+    @discardableResult
+    nonisolated static func repairProtectionTreeIfNeeded(at directory: URL) -> Bool {
+        let markerURL = protectionRepairMarkerURL(in: directory)
+        if FileManager.default.fileExists(atPath: markerURL.path) {
+            return false
+        }
+        repairProtectionTree(at: directory)
+        guard !Task.isCancelled else { return false }
+        try? Data("v1\n".utf8).write(
+            to: markerURL,
+            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+        applyProtection(to: markerURL)
+        return true
+    }
+
     nonisolated private static func applyProtection(to url: URL) {
-        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return }
+        guard let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileProtectionKey]),
+              values.isSymbolicLink != true else { return }
+        if values.fileProtection == .completeUntilFirstUserAuthentication { return }
         try? FileManager.default.setAttributes(
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
             ofItemAtPath: url.path
@@ -94,20 +120,22 @@ enum WatchComposition {
 
     nonisolated static func repairProtectionTree(at directory: URL) {
         guard !Task.isCancelled else { return }
-        guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+        guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileProtectionKey]),
               values.isSymbolicLink != true, values.isDirectory == true else { return }
-        applyProtection(to: directory)
+        if values.fileProtection != .completeUntilFirstUserAuthentication {
+            applyProtection(to: directory)
+        }
         guard let children = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileProtectionKey]
         ) else { return }
         for child in children {
             guard !Task.isCancelled else { return }
-            guard let childValues = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+            guard let childValues = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileProtectionKey]),
                   childValues.isSymbolicLink != true else { continue }
             if childValues.isDirectory == true {
                 repairProtectionTree(at: child)
-            } else {
+            } else if childValues.fileProtection != .completeUntilFirstUserAuthentication {
                 applyProtection(to: child)
             }
         }

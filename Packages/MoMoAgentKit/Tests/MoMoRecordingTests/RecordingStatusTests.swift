@@ -24,6 +24,61 @@ import MoMoContracts
         #expect(next.sourceStoreInstanceID == status.sourceStoreInstanceID && next.revision == status.revision + 1)
     }
 
+    @Test func coldStatusDoesNotDecodeReadyChunkEnvelopesAcrossRestart() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let store = try fixture.store()
+        let m = fixture.envelope.manifest
+        let chunkCount = 200
+        for sequence in 0..<chunkCount {
+            let envelope = try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: m.sessionID,
+                epochID: m.epochID,
+                sourceDeviceID: m.sourceDeviceID,
+                sourceBuild: "watchdog-test",
+                sequence: Int64(sequence),
+                frames: FrameRange(start: Int64(sequence) * 160, count: 160),
+                timebaseHz: 16_000,
+                wallClockAnchor: m.wallClockAnchor,
+                timezoneOffset: 0,
+                codec: .pcmInt16,
+                sampleRate: 16_000,
+                channels: 1,
+                decodedFrameCount: 160,
+                byteCount: m.byteCount,
+                audioSHA256: m.audioSHA256,
+                sourceKind: .fixture
+            ))
+            _ = try await store.sealChunk(audioAt: fixture.source, envelope: envelope)
+        }
+        let reopened = try fixture.store()
+        let status = try await reopened.coldStatus(sourceDeviceID: m.sourceDeviceID, sourceBuild: "watchdog-test")
+        guard case .watch(let payload) = status.payload else { Issue.record("Expected watch status"); return }
+        #expect(payload.pendingChunkCount == chunkCount)
+        #expect(payload.pendingBytes == Int64(chunkCount) * m.byteCount)
+        #expect(await reopened.queueDecodedRows == 0)
+        #expect(await reopened.coldStatusDecodedRows == 0)
+
+        // Legacy pre-upgrade rows (NULL metadata columns) backfill once on first coldStatus and decode 0 rows thereafter.
+        let rawDB = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        try rawDB.execute("UPDATE chunks SET epoch_id=NULL, frame_end=NULL, byte_count=NULL")
+        let upgraded = try fixture.store()
+        let firstLegacy = try await upgraded.coldStatus(sourceDeviceID: m.sourceDeviceID, sourceBuild: "watchdog-test")
+        guard case .watch(let legacyPayload) = firstLegacy.payload else { Issue.record("Expected watch status"); return }
+        #expect(legacyPayload.pendingChunkCount == chunkCount)
+        #expect(legacyPayload.pendingBytes == Int64(chunkCount) * m.byteCount)
+        #expect(await upgraded.queueDecodedRows == 0)
+        #expect(await upgraded.coldStatusDecodedRows == chunkCount)
+
+        let postBackfill = try fixture.store()
+        let secondStatus = try await postBackfill.coldStatus(sourceDeviceID: m.sourceDeviceID, sourceBuild: "watchdog-test")
+        guard case .watch(let secondPayload) = secondStatus.payload else { Issue.record("Expected watch status"); return }
+        #expect(secondPayload.pendingChunkCount == chunkCount)
+        #expect(secondPayload.pendingBytes == Int64(chunkCount) * m.byteCount)
+        #expect(await postBackfill.queueDecodedRows == 0)
+        #expect(await postBackfill.coldStatusDecodedRows == 0)
+    }
+
     @Test func freshForegroundObservationRenewsUnchangedStatusWithoutBindingAReceiver() async throws {
         let fixture = try RecordingFixture()
         defer { fixture.clean() }

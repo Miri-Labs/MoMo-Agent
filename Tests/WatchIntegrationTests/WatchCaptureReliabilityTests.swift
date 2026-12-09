@@ -435,6 +435,110 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         ))
     }
 
+    func testProtectionRepairRunsOnceWithMarkerAndRespectsCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-watch-protection-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let activeDir = root.appendingPathComponent("Active", isDirectory: true)
+        let nestedDir = activeDir.appendingPathComponent("CaptureReady/chunk-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: nestedDir.appendingPathComponent("audio"))
+
+        let markerURL = WatchComposition.protectionRepairMarkerURL(in: activeDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
+        XCTAssertTrue(WatchComposition.repairProtectionTreeIfNeeded(at: activeDir))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path))
+        XCTAssertFalse(
+            WatchComposition.repairProtectionTreeIfNeeded(at: activeDir),
+            "Once repaired and marked, subsequent launches must skip recursive directory traversal."
+        )
+
+        let cancelledDir = root.appendingPathComponent("Cancelled", isDirectory: true)
+        try FileManager.default.createDirectory(at: cancelledDir, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: cancelledDir.appendingPathComponent("file"))
+        let cancelledResult = await Task.detached { () -> Bool in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return WatchComposition.repairProtectionTreeIfNeeded(at: cancelledDir)
+        }.value
+        XCTAssertFalse(cancelledResult)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: WatchComposition.protectionRepairMarkerURL(in: cancelledDir).path),
+            "Cancelled repair must not write the completion marker."
+        )
+    }
+
+    func testForegroundMaintenanceSkipsColdConnectivityGrantAndCancelsOnBackground() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-watch-maintenance-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root)
+        let controls = try ControlInbox(directory: root.appendingPathComponent("ControlInbox", isDirectory: true))
+        let transport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in throw ReliabilityTestError.unexpectedConnectivity },
+            preserveControl: { try controls.preserve($0) },
+            event: { _ in }
+        )
+        let audioSession = WatchAudioSession()
+        defer { audioSession.close() }
+
+        let probe = MaintenanceProbe()
+        let runtime = WatchRuntime(
+            store: store,
+            encoderDirectory: root.appendingPathComponent("Encoding", isDirectory: true),
+            sourceDeviceID: UUID(),
+            sourceBuild: "watch-reliability-test",
+            controls: controls,
+            transport: transport,
+            audioSession: audioSession,
+            foregroundMaintenance: {
+                probe.runUntilCancelledOrReleased()
+            }
+        )
+        runtime.configureSimulatorTestCapture()
+        runtime.setPresentationActive(false)
+
+        XCTAssertEqual(probe.starts, 0, "Cold WatchRuntime init must never start recursive maintenance.")
+
+        runtime.beginConnectivityGrant()
+        _ = await runtime.drainBackgroundConnectivity()
+        runtime.endConnectivityGrant()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(probe.starts, 0, "WatchConnectivity background grant must never run foreground maintenance.")
+
+        await runtime.bootstrap()
+        XCTAssertTrue(runtime.ready, runtime.failure ?? "Bootstrap failed.")
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(probe.starts, 0, "Background bootstrap (presentationActive=false) must not run foreground maintenance.")
+
+        runtime.setPresentationActive(true)
+        await runtime.foreground()
+
+        let startDeadline = ContinuousClock.now + .seconds(2)
+        while probe.starts == 0 {
+            guard ContinuousClock.now < startDeadline else {
+                XCTFail("Foreground transition after ready bootstrap must start deferred maintenance.")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(probe.starts, 1)
+
+        runtime.cancelDeferredBackgroundMaintenance()
+        let cancelDeadline = ContinuousClock.now + .seconds(2)
+        while !probe.sawCancellation {
+            guard ContinuousClock.now < cancelDeadline else {
+                XCTFail("Entering background must cancel in-flight foreground maintenance.")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(probe.sawCancellation)
+    }
+
     private func makeFixture(capacityReader: CaptureCapacityReader = .live) async throws -> ReliabilityFixture {
         var root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
@@ -557,6 +661,24 @@ private final class CapacityAdmissionReads: @unchecked Sendable {
     private var count = 0
     func next() -> Int { lock.withLock { count += 1; return count } }
     var value: Int { lock.withLock { count } }
+}
+private final class MaintenanceProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _starts = 0
+    private var _sawCancellation = false
+    var starts: Int { lock.withLock { _starts } }
+    var sawCancellation: Bool { lock.withLock { _sawCancellation } }
+    func runUntilCancelledOrReleased() {
+        lock.withLock { _starts += 1 }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if Task.isCancelled {
+                lock.withLock { _sawCancellation = true }
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
 }
 private enum ReliabilityTestError: Error {
     case timedOut(String), inputEndedWithoutRejection, captureStopped, invalidDirectory
