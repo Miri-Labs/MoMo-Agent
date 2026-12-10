@@ -226,6 +226,31 @@ enum KeyboardDiagnosticsLog {
         }
         #endif
     }
+
+    /// Reads the tail of the privacy-safe diagnostics log completely off Main Thread for
+    /// remote upload to the paired Mac.
+    static func readTailOffMain(maxBytes limit: Int = 48 * 1024) async -> (text: String, byteCount: Int)? {
+        #if targetEnvironment(simulator)
+        return nil
+        #else
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let url = caches.appendingPathComponent("keyboard-diag.log")
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let slice = data.count > limit ? data.suffix(limit) : data
+                let text = String(decoding: slice, as: UTF8.self)
+                continuation.resume(returning: (text, data.count))
+            }
+        }
+        #endif
+    }
 }
 
 /// Purely observational Main-RunLoop stall monitor active ONLY while the chat composer is focused.
@@ -318,6 +343,8 @@ final class ComposerHostBridge {
     @ObservationIgnored var dictate: (@Sendable ([Float]) async throws -> String)?
     @ObservationIgnored var stopPlayback: () async -> Void = {}
     @ObservationIgnored var onCompose: () -> Void = {}
+    @ObservationIgnored var onEndEditing: () -> Void = {}
+    @ObservationIgnored var onBottomInsetChange: (CGFloat) -> Void = { _ in }
     @ObservationIgnored var onSent: () -> Void = {}
     @ObservationIgnored var onPreviewAttachment: (AgentAttachment) -> Void = { _ in }
     @ObservationIgnored var onError: (String) -> Void = { _ in }
@@ -415,10 +442,16 @@ private struct ChatKeyboardDockedRepresentable<Content: View>: UIViewControllerR
 @MainActor
 final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     weak var composerController: NativeComposerController?
+    private weak var bridge: ComposerHostBridge?
     private let contentHost: UIHostingController<Content>
+    private let composerBackdropView = UIView()
     let composerBar: NativeChatComposerBarView
+    private var contentBottomConstraint: NSLayoutConstraint?
     private var composerBottomConstraint: NSLayoutConstraint?
+    private var restingComposerHeight: CGFloat = 52
     private var keyboardOverlapFromBottom: CGFloat = 0
+    private var lastReportedBottomInset: CGFloat = 0
+    private var bottomInsetTask: Task<Void, Never>?
     private var isViewVisible = false
     private let composerVerticalMargin: CGFloat = 8
     private let composerHorizontalMargin: CGFloat = 16
@@ -435,6 +468,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         content: Content
     ) {
         self.composerController = composerController
+        self.bridge = bridge
         self.contentHost = UIHostingController(rootView: content)
         self.composerBar = NativeChatComposerBarView(
             store: store,
@@ -453,6 +487,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
+        bottomInsetTask?.cancel()
         let center = NotificationCenter.default
         for observer in keyboardObservers {
             center.removeObserver(observer)
@@ -461,13 +496,17 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        applyCanvasPalette()
 
         contentHost.safeAreaRegions = [.container]
         contentHost.view.backgroundColor = .clear
         contentHost.view.translatesAutoresizingMaskIntoConstraints = false
         contentHost.view.setContentHuggingPriority(.defaultLow, for: .vertical)
         contentHost.view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+        composerBackdropView.translatesAutoresizingMaskIntoConstraints = false
+        composerBackdropView.isUserInteractionEnabled = false
+        composerBackdropView.isAccessibilityElement = false
 
         composerBar.translatesAutoresizingMaskIntoConstraints = false
         composerBar.setContentHuggingPriority(.required, for: .vertical)
@@ -477,7 +516,15 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         view.addSubview(contentHost.view)
         contentHost.didMove(toParent: self)
 
+        view.addSubview(composerBackdropView)
         view.addSubview(composerBar)
+
+        let restingClearance = -(restingComposerHeight + composerVerticalMargin * 2)
+        let contentBottom = contentHost.view.bottomAnchor.constraint(
+            equalTo: view.safeAreaLayoutGuide.bottomAnchor,
+            constant: restingClearance
+        )
+        contentBottomConstraint = contentBottom
 
         let bottomConstraint = composerBar.bottomAnchor.constraint(
             equalTo: view.safeAreaLayoutGuide.bottomAnchor,
@@ -485,18 +532,52 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         )
         composerBottomConstraint = bottomConstraint
 
+        // Keep `contentHost.view` decoupled from `composerBar.topAnchor` so keyboard frame jumps
+        // (e.g. WeType 0 -> 75 -> 361 -> 320 -> 361) and 1..5 line composer growth NEVER resize
+        // `UIHostingController` or `ChatWKWebView` synchronously during IME handshakes.
         NSLayoutConstraint.activate([
             contentHost.view.topAnchor.constraint(equalTo: view.topAnchor),
             contentHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             contentHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            contentHost.view.bottomAnchor.constraint(equalTo: composerBar.topAnchor, constant: -composerVerticalMargin),
+            contentBottom,
+
+            composerBackdropView.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: -composerVerticalMargin),
+            composerBackdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            composerBackdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            composerBackdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             composerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: composerHorizontalMargin),
             composerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -composerHorizontalMargin),
             bottomConstraint,
         ])
 
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: ChatKeyboardDockedViewController<Content>, _) in
+            self.applyCanvasPalette()
+        }
+
         installKeyboardObservers()
+    }
+
+    private func applyCanvasPalette() {
+        let canvas = UIColor(named: "PhoneBackground") ?? .systemBackground
+        view.backgroundColor = canvas
+        composerBackdropView.backgroundColor = canvas
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let composerHeight = composerBar.bounds.height
+        guard composerHeight > 1 else { return }
+        if !isComposerOwningKeyboard() && keyboardOverlapFromBottom <= 0.5 {
+            let targetResting = max(52, ceil(composerHeight))
+            restingComposerHeight = targetResting
+            let targetContentBottom = -(targetResting + composerVerticalMargin * 2)
+            if let contentBottomConstraint, abs(contentBottomConstraint.constant - targetContentBottom) > 1.0 {
+                contentBottomConstraint.constant = targetContentBottom
+            }
+        } else if keyboardOverlapFromBottom >= 120 {
+            scheduleBottomInsetSync(immediateHide: false)
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -542,6 +623,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     ) {
         contentHost.rootView = content
         self.composerController = composerController
+        self.bridge = bridge
         composerBar.updateConfiguration(
             store: store,
             controller: composerController,
@@ -631,17 +713,47 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         guard let composerBottomConstraint else { return }
         let liftAboveSafeArea = max(0, keyboardOverlapFromBottom - view.safeAreaInsets.bottom)
         let targetConstant = -(composerVerticalMargin + liftAboveSafeArea)
-        guard abs(composerBottomConstraint.constant - targetConstant) > 0.5 else { return }
-        composerBottomConstraint.constant = targetConstant
-        guard view.window != nil else { return }
-        if animated, duration > 0 {
-            let options = UIView.AnimationOptions(rawValue: curveRaw << 16).union(.beginFromCurrentState)
-            UIView.animate(withDuration: duration, delay: 0, options: options) {
-                self.view.layoutIfNeeded()
+        let moved = abs(composerBottomConstraint.constant - targetConstant) > 0.5
+        if moved {
+            composerBottomConstraint.constant = targetConstant
+            if view.window != nil {
+                if animated, duration > 0 {
+                    let options = UIView.AnimationOptions(rawValue: curveRaw << 16).union(.beginFromCurrentState)
+                    UIView.animate(withDuration: duration, delay: 0, options: options) {
+                        self.view.layoutIfNeeded()
+                    }
+                } else {
+                    view.layoutIfNeeded()
+                }
             }
-        } else {
-            view.layoutIfNeeded()
         }
+        scheduleBottomInsetSync(immediateHide: keyboardOverlapFromBottom <= 0.5)
+    }
+
+    private func scheduleBottomInsetSync(immediateHide: Bool) {
+        bottomInsetTask?.cancel()
+        bottomInsetTask = nil
+        if immediateHide {
+            reportBottomInset(0)
+            return
+        }
+        // Hold bottom-inset JS IPC while a 3rd-party keyboard (e.g. WeType) is still mid-boot at
+        // the 75pt accessory dock bar; coalesce rapid 361 <-> 320 panel height transitions cleanly.
+        guard keyboardOverlapFromBottom >= 120 else { return }
+        bottomInsetTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            guard let self, !Task.isCancelled, self.keyboardOverlapFromBottom >= 120 else { return }
+            let liftAboveSafeArea = max(0, self.keyboardOverlapFromBottom - self.view.safeAreaInsets.bottom)
+            let extraComposer = ceil(self.composerBar.bounds.height) - self.restingComposerHeight
+            self.reportBottomInset(max(0, liftAboveSafeArea + extraComposer))
+        }
+    }
+
+    private func reportBottomInset(_ inset: CGFloat) {
+        let clamped = max(0, inset.rounded())
+        guard abs(lastReportedBottomInset - clamped) > 0.5 else { return }
+        lastReportedBottomInset = clamped
+        bridge?.onBottomInsetChange(clamped)
     }
 }
 
@@ -1015,6 +1127,7 @@ final class ComposerUITextView: UITextView {
     private var inputSessionBeganNs: UInt64 = 0
     private var lastTextInputNs: UInt64 = 0
     private var loggedFirstTextInput = false
+    private var loggedFirstDeleteBackward = false
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: targetBoxHeight)
@@ -1126,6 +1239,7 @@ final class ComposerUITextView: UITextView {
         inputSessionBeganNs = nowNs
         lastTextInputNs = nowNs
         loggedFirstTextInput = false
+        loggedFirstDeleteBackward = false
     }
 
     override func insertText(_ text: String) {
@@ -1138,6 +1252,11 @@ final class ComposerUITextView: UITextView {
         super.setMarkedText(markedText, selectedRange: selectedRange)
     }
 
+    override func deleteBackward() {
+        recordTextInputTelemetry(event: "deleteBackward", payloadLength: 0)
+        super.deleteBackward()
+    }
+
     private func recordTextInputTelemetry(event: String, payloadLength: Int) {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let baseline = lastTextInputNs > 0 ? lastTextInputNs : inputSessionBeganNs
@@ -1147,6 +1266,9 @@ final class ComposerUITextView: UITextView {
             loggedFirstTextInput = true
             let sinceFocusMs = inputSessionBeganNs > 0 ? (nowNs &- inputSessionBeganNs) / 1_000_000 : 0
             KeyboardDiagnosticsLog.record(event, details: "first=true len=\(payloadLength) sinceFocusMs=\(sinceFocusMs)")
+        } else if event == "deleteBackward", !loggedFirstDeleteBackward {
+            loggedFirstDeleteBackward = true
+            KeyboardDiagnosticsLog.record(event, details: "first=true gapMs=\(gapMs)")
         } else if gapMs >= 1_500 {
             KeyboardDiagnosticsLog.record(event, details: "len=\(payloadLength) gapMs=\(gapMs)")
         }
@@ -2098,6 +2220,7 @@ final class NativeChatComposerBarView: UIView,
         self.textView.updatePlaceholderVisibility()
         updateSendButtonState()
         controller?.handleFocusChange(false, onCompose: {})
+        bridge?.onEndEditing()
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -2326,6 +2449,9 @@ final class NativeChatComposerBarView: UIView,
         var configuration = PHPickerConfiguration()
         configuration.filter = .images
         configuration.selectionLimit = max(1, 4 - attachmentsCount)
+        // Deliver native HEIC/JPEG representation directly instead of blocking the Photos
+        // extension process on synchronous HEIC -> JPEG transcoding before returning.
+        configuration.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: configuration)
         picker.delegate = self
         presenter.present(picker, animated: true)
@@ -2366,7 +2492,7 @@ final class NativeChatComposerBarView: UIView,
                 let value = try await Task.detached(priority: .userInitiated) {
                     try ChatAttachmentImporter.cameraImage(image)
                 }.value
-                try self.store?.addAttachments([value])
+                try await self.store?.addAttachmentsAsync([value])
             } catch {
                 self.reportError(error.localizedDescription)
             }
@@ -2391,11 +2517,15 @@ final class NativeChatComposerBarView: UIView,
                 let values = try await Task.detached(priority: .userInitiated) {
                     try urls.map(ClientAttachmentImporter.file)
                 }.value
-                try self.store?.addAttachments(values)
+                try await self.store?.addAttachmentsAsync(values)
             } catch {
                 self.reportError(error.localizedDescription)
             }
         }
+    }
+
+    private struct UncheckedSendableProvider: @unchecked Sendable {
+        let provider: NSItemProvider
     }
 
     private func handlePhotoPickerProviders(_ providers: [NSItemProvider]) {
@@ -2406,6 +2536,7 @@ final class NativeChatComposerBarView: UIView,
         }
         isImportingAttachments = true
         syncObservedControls()
+        let boxed = providers.map(UncheckedSendableProvider.init)
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -2413,26 +2544,68 @@ final class NativeChatComposerBarView: UIView,
                 self.syncObservedControls()
             }
             do {
-                var values: [AgentAttachment] = []
-                for provider in providers {
-                    let data = try await Self.loadImageData(from: provider)
-                    let value = try await Task.detached(priority: .userInitiated) {
-                        try ClientAttachmentImporter.image(data)
-                    }.value
-                    values.append(value)
+                // Load and downscale selected photos concurrently off MainActor while preserving
+                // user selection order, avoiding serial iCloud/HEIC bottlenecks.
+                let indexed = try await withThrowingTaskGroup(of: (Int, AgentAttachment).self) { group in
+                    for (index, item) in boxed.enumerated() {
+                        group.addTask(priority: .userInitiated) {
+                            let attachment = try await Self.loadImageAttachment(from: item.provider)
+                            return (index, attachment)
+                        }
+                    }
+                    var results: [(Int, AgentAttachment)] = []
+                    results.reserveCapacity(boxed.count)
+                    for try await pair in group {
+                        results.append(pair)
+                    }
+                    return results.sorted { $0.0 < $1.0 }.map(\.1)
                 }
-                try self.store?.addAttachments(values)
+                try await self.store?.addAttachmentsAsync(indexed)
             } catch {
                 self.reportError(error.localizedDescription)
             }
         }
     }
 
-    private static func loadImageData(from provider: NSItemProvider) async throws -> Data {
+    private nonisolated static func loadImageAttachment(from provider: NSItemProvider) async throws -> AgentAttachment {
+        let typeID = provider.registeredTypeIdentifiers.first {
+            UTType($0)?.conforms(to: .image) == true
+        } ?? UTType.image.identifier
+        do {
+            return try await loadImageViaFileRepresentation(from: provider, typeID: typeID)
+        } catch {
+            let data = try await loadImageData(from: provider, typeID: typeID)
+            return try ClientAttachmentImporter.image(data)
+        }
+    }
+
+    private nonisolated static func loadImageViaFileRepresentation(
+        from provider: NSItemProvider,
+        typeID: String
+    ) async throws -> AgentAttachment {
         try await withCheckedThrowingContinuation { continuation in
-            let typeID = provider.registeredTypeIdentifiers.first {
-                UTType($0)?.conforms(to: .image) == true
-            } ?? UTType.image.identifier
+            _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { url, error in
+                guard let url else {
+                    continuation.resume(throwing: error ?? ClientAttachmentImportError.unreadable)
+                    return
+                }
+                // Downscale directly from the temporary file URL via CGImageSourceCreateWithURL
+                // before returning from the completion handler (Photos deletes the temp file on return).
+                do {
+                    let attachment = try ClientAttachmentImporter.image(at: url)
+                    continuation.resume(returning: attachment)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func loadImageData(
+        from provider: NSItemProvider,
+        typeID: String
+    ) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
             _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, error in
                 if let data {
                     continuation.resume(returning: data)

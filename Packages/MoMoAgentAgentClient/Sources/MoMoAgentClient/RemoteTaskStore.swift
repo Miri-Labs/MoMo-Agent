@@ -328,6 +328,8 @@ public final class RemoteTaskStore {
         private let ioLock = NSLock()
         private let ioQueue = DispatchQueue(label: "app.momoagent.outbox-writer", qos: .utility)
         private var latestCommittedRevision: UInt64 = 0
+        private var staged: OutboxSidecar?
+        private var drainScheduled = false
         private var invalidated = false
         #if DEBUG
         private var writes = 0
@@ -345,7 +347,86 @@ public final class RemoteTaskStore {
             }
         }
 
+        func stage(_ sidecar: OutboxSidecar) {
+            stateLock.withLock {
+                guard !invalidated else { return }
+                if sidecar.revision > latestCommittedRevision, (staged?.revision ?? 0) < sidecar.revision {
+                    staged = sidecar
+                }
+            }
+        }
+
+        func scheduleBackgroundDrain(onResult: @escaping @Sendable (Error?) -> Void) {
+            let shouldStart = stateLock.withLock { () -> Bool in
+                guard !invalidated, !drainScheduled else { return false }
+                drainScheduled = true
+                return true
+            }
+            guard shouldStart else { return }
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.drainLoop(onResult: onResult)
+            }
+        }
+
+        private func drainLoop(onResult: @escaping @Sendable (Error?) -> Void) {
+            while true {
+                let next: OutboxSidecar? = stateLock.withLock {
+                    guard !invalidated, let s = staged, s.revision > latestCommittedRevision else {
+                        staged = nil
+                        drainScheduled = false
+                        return nil
+                    }
+                    return s
+                }
+                guard let next else { return }
+                do {
+                    try writeSidecar(next)
+                    onResult(nil)
+                } catch {
+                    stateLock.withLock { drainScheduled = false }
+                    onResult(error)
+                    return
+                }
+            }
+        }
+
+        func writeOffMain(_ sidecar: OutboxSidecar) async throws {
+            stage(sidecar)
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                ioQueue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume()
+                        return
+                    }
+                    do {
+                        try self.writeSidecar(sidecar)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+
+        func flushStagedIfNeeded() throws {
+            let pending: OutboxSidecar? = stateLock.withLock {
+                guard !invalidated, let s = staged, s.revision > latestCommittedRevision else {
+                    staged = nil
+                    return nil
+                }
+                return s
+            }
+            guard let pending else { return }
+            try writeSidecar(pending)
+        }
+
         func writeSync(_ sidecar: OutboxSidecar) throws {
+            stage(sidecar)
+            try writeSidecar(sidecar)
+        }
+
+        private func writeSidecar(_ sidecar: OutboxSidecar) throws {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: journalFile.path, isDirectory: &isDirectory),
                   !isDirectory.boolValue else {
@@ -360,6 +441,9 @@ public final class RemoteTaskStore {
                     if sidecar.revision > latestCommittedRevision {
                         latestCommittedRevision = sidecar.revision
                     }
+                    if let current = staged, current.revision <= sidecar.revision {
+                        staged = nil
+                    }
                     #if DEBUG
                     writes += 1
                     #endif
@@ -370,11 +454,12 @@ public final class RemoteTaskStore {
         func clearSyncIfNotNewer(than revision: UInt64) {
             let shouldRemove = stateLock.withLock { () -> Bool in
                 if revision > latestCommittedRevision { latestCommittedRevision = revision }
-                return !invalidated && latestCommittedRevision <= revision
+                if let current = staged, current.revision <= revision { staged = nil }
+                return !invalidated && latestCommittedRevision <= revision && (staged?.revision ?? 0) <= revision
             }
             guard shouldRemove else { return }
             ioLock.withLock {
-                let stillClean = stateLock.withLock { !invalidated && latestCommittedRevision <= revision }
+                let stillClean = stateLock.withLock { !invalidated && latestCommittedRevision <= revision && (staged?.revision ?? 0) <= revision }
                 guard stillClean else { return }
                 try? FileManager.default.removeItem(at: file)
             }
@@ -383,13 +468,14 @@ public final class RemoteTaskStore {
         func clearIfNotNewer(than revision: UInt64) {
             let shouldScheduleRemove = stateLock.withLock { () -> Bool in
                 if revision > latestCommittedRevision { latestCommittedRevision = revision }
-                return !invalidated && latestCommittedRevision <= revision
+                if let current = staged, current.revision <= revision { staged = nil }
+                return !invalidated && latestCommittedRevision <= revision && (staged?.revision ?? 0) <= revision
             }
             guard shouldScheduleRemove else { return }
             ioQueue.async { [weak self] in
                 guard let self else { return }
                 self.ioLock.withLock {
-                    let stillClean = self.stateLock.withLock { !self.invalidated && self.latestCommittedRevision <= revision }
+                    let stillClean = self.stateLock.withLock { !self.invalidated && self.latestCommittedRevision <= revision && (self.staged?.revision ?? 0) <= revision }
                     guard stillClean else { return }
                     try? FileManager.default.removeItem(at: self.file)
                 }
@@ -399,6 +485,7 @@ public final class RemoteTaskStore {
         func invalidate() {
             stateLock.withLock {
                 invalidated = true
+                staged = nil
             }
         }
     }
@@ -1090,6 +1177,7 @@ public final class RemoteTaskStore {
                 try persist(tasks: tasks, draft: draft)
             } else {
                 try journalWriter.flushStagedIfNeeded()
+                try outboxWriter.flushStagedIfNeeded()
                 if draftDirty {
                     try draftWriter.writeSync(draft, revision: draftRevision)
                     draftDirty = false
@@ -1108,6 +1196,61 @@ public final class RemoteTaskStore {
         try persistOutbox(tasks: tasks, draft: draft, draftAttachments: combined)
         draftAttachments = combined
         failures[.storage] = nil
+    }
+
+    /// Crash-durable off-MainActor attachment persistence so base64 JSON encoding and atomic
+    /// flash writes for 1–4 MB photo attachments never block UI/IME responsiveness.
+    public func addAttachmentsAsync(_ additions: [AgentAttachment]) async throws {
+        let startingAttachments = draftAttachments
+        let combined = startingAttachments + additions
+        try AgentAttachment.validate(combined)
+        let generation = lifetime
+        let previousOutboxRev = outboxRevision
+        outboxRevision &+= 1
+        let nextOutboxRev = outboxRevision
+        let dirtyTasks = tasks.filter { dirtyTaskRevisions[$0.id] != nil }
+        let dirtyMessages = messages.filter { dirtyMessageRevisions[$0.id] != nil }
+        let cursorSafeToAdvance = lastCommittedJournalGeneration >= outboxCursorBlockedGeneration
+        let sidecar = OutboxSidecar(
+            revision: nextOutboxRev,
+            draft: draft,
+            draftRevision: draftRevision,
+            draftAttachments: combined,
+            steeringTarget: (draft.isEmpty && combined.isEmpty) ? nil : steeringTarget,
+            tasks: dirtyTasks,
+            deltaMessages: dirtyMessages,
+            hasEventCursor: cursorSafeToAdvance && !dirtyMessages.isEmpty,
+            eventCursor: cursorSafeToAdvance ? eventCursor : nil,
+            hasMessageCursor: cursorSafeToAdvance && !dirtyMessages.isEmpty,
+            messageCursor: cursorSafeToAdvance ? messageCursor : nil,
+            sharedRuns: dirtySharedRunsOutboxRev > 0 ? sharedRuns : nil
+        )
+        do {
+            try await outboxWriter.writeOffMain(sidecar)
+            guard lifetime == generation else { return }
+            draftWriter.clearIfNotNewer(than: sidecar.draftRevision)
+            if draftRevision == sidecar.draftRevision {
+                draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+            }
+            let merged = draftAttachments == startingAttachments ? combined : (draftAttachments + additions)
+            if merged != combined {
+                try AgentAttachment.validate(merged)
+            }
+            draftAttachments = merged
+            if outboxRevision != nextOutboxRev || merged != combined {
+                try persistOutbox(tasks: tasks, draft: draft, draftAttachments: merged, asyncOffMain: true)
+            }
+            failures[.storage] = nil
+            scheduleCheckpointSave()
+        } catch {
+            if lifetime == generation {
+                if outboxRevision == nextOutboxRev {
+                    outboxRevision = previousOutboxRev
+                }
+                failures[.storage] = error.localizedDescription
+            }
+            throw error
+        }
     }
 
     public func setRecordingAttachment(_ attachment: AgentAttachment, replacingDraft: String? = nil) throws {
@@ -2291,13 +2434,20 @@ public final class RemoteTaskStore {
             }
             eventCursor = cursor
             if shouldPersist {
+                let dirtyTaskIDs = mutatedTaskID.map { [$0] } ?? []
+                let hasBinaryAttachments = draftAttachments.contains { $0.data != nil || $0.preview != nil }
+                    || tasks.contains { task in
+                        (dirtyTaskRevisions[task.id] != nil || dirtyTaskIDs.contains(task.id))
+                            && (task.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
+                    }
                 try persistOutbox(
                     tasks: tasks,
                     draft: draft,
-                    dirtyTaskIDs: mutatedTaskID.map { [$0] } ?? [],
+                    dirtyTaskIDs: dirtyTaskIDs,
                     dirtyMessageIDs: mutatedMessageIDs,
                     includeCursors: true,
-                    includeSharedRuns: includeSharedRuns
+                    includeSharedRuns: includeSharedRuns,
+                    asyncOffMain: hasBinaryAttachments
                 )
             } else {
                 // Non-persisted events (work.updated, streaming deltas) advance eventCursor in memory
@@ -2572,7 +2722,8 @@ public final class RemoteTaskStore {
         dirtyTaskIDs: [UUID] = [],
         dirtyMessageIDs: [String] = [],
         includeCursors: Bool = false,
-        includeSharedRuns: Bool = false
+        includeSharedRuns: Bool = false,
+        asyncOffMain: Bool = false
     ) throws {
         let currentAttachments = draftAttachments ?? self.draftAttachments
         let nextSteering: AgentRun? = {
@@ -2620,6 +2771,22 @@ public final class RemoteTaskStore {
             messageCursor: cursorSafeToAdvance ? messageCursor : nil,
             sharedRuns: dirtySharedRunsOutboxRev > 0 ? sharedRuns : nil
         )
+        if asyncOffMain {
+            outboxWriter.stage(sidecar)
+            draftWriter.clearIfNotNewer(than: nextDraftRev)
+            draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+            outboxWriter.scheduleBackgroundDrain { [weak self] error in
+                Task { @MainActor [weak self] in
+                    if let error {
+                        self?.failures[.storage] = error.localizedDescription
+                    } else if self?.failures[.storage] != nil {
+                        self?.failures[.storage] = nil
+                    }
+                }
+            }
+            scheduleCheckpointSave()
+            return
+        }
         do {
             try outboxWriter.writeSync(sidecar)
             draftWriter.clearIfNotNewer(than: nextDraftRev)
