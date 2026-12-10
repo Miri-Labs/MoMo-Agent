@@ -21,6 +21,7 @@ from .acp_client import (
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
     format_escalations_as_momo_choices,
+    sanitize_model_momo_choices,
 )
 from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, extract_json_payload, validate_json_schema
 
@@ -422,8 +423,8 @@ class AgyWorkerRunner:
                     trace=trace,
                 )
 
-            reply = turn.text.strip()
-            if turn.escalations and "```momo-choices" not in reply:
+            reply = sanitize_model_momo_choices(turn.text.strip())
+            if turn.escalations:
                 card = format_escalations_as_momo_choices(turn.escalations)
                 if card:
                     reply = (reply + "\n\n" + card).strip() if reply else card

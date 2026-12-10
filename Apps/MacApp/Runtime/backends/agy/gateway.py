@@ -28,6 +28,7 @@ from .acp_client import (
     ScopedWorktreePolicy,
     _normalize_grant_target,
     format_escalations_as_momo_choices,
+    sanitize_model_momo_choices,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
 from .dream import AgyDreamRunner
@@ -974,8 +975,8 @@ class AgyGateway(SuperAgentGateway):
                         stop=stop_ev,
                         on_update=lambda su: trace.record_acp_update(su, cli_path=cli_str),
                     )
-                    reply = turn.text.strip()
-                    if turn.escalations and "```momo-choices" not in reply:
+                    reply = sanitize_model_momo_choices(turn.text.strip())
+                    if turn.escalations:
                         card = format_escalations_as_momo_choices(turn.escalations)
                         if card:
                             reply = (reply + "\n\n" + card).strip() if reply else card
@@ -1204,6 +1205,7 @@ class AgyGateway(SuperAgentGateway):
             body_text = decision.reply_text
             if decision.choices and "```momo-choices" not in body_text:
                 body_text += "\n\n```momo-choices\n" + json.dumps(decision.choices, ensure_ascii=False) + "\n```"
+            body_text = sanitize_model_momo_choices(body_text)
             self._upsert_ticket(
                 {
                     "id": ticket_id,

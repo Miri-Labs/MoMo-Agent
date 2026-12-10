@@ -30,6 +30,7 @@ from .policies import (
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
     format_escalations_as_momo_choices,
+    sanitize_model_momo_choices,
 )
 from .auth import (
     DEFAULT_AGY_MODELS,
@@ -126,6 +127,7 @@ __all__ = [
     "record_quota_notice_if_exhausted",
     "run_agy_curator_loop",
     "run_agy_gateway",
+    "sanitize_model_momo_choices",
     "validate_dream_proposal",
     "validate_json_schema",
 ]

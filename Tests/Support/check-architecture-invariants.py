@@ -27,6 +27,98 @@ def check(condition: bool, message: str) -> None:
         FAILURES.append(message)
 
 
+def _ast_references_data_root(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in ("data_dir", "_data_dir"):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in ("data", "data_dir", "_data", "_data_dir") and isinstance(sub.value, ast.Name):
+            return True
+    return False
+
+
+def _walk_without_nested_stmts(node: ast.AST):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.stmt):
+            continue
+        yield from _walk_without_nested_stmts(child)
+
+
+def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
+    """AST-based check ensuring `backends/agy/` never passes data_dir / self.data via `add_dirs=` or `--add-dir`."""
+    tree = ast.parse(source, filename=rel)
+    docstring_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docstring_ids.add(id(first.value))
+
+    violations: list[str] = []
+
+    # 1. Inspect every `add_dirs=` keyword arg (recursing through tuples, lists, calls, comprehensions, etc.)
+    #    and every direct assignment to `add_dirs` / `_add_dirs`.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "add_dirs" and _ast_references_data_root(kw.value):
+                    lineno = getattr(kw, "lineno", node.lineno)
+                    violations.append(
+                        f"{rel}:L{lineno}: add_dirs= must NEVER reference self.data / self.data_dir / data_dir (exposes api-key/auth.json/.env)"
+                    )
+        elif isinstance(node, ast.Assign):
+            targets = [t for tgt in node.targets for t in (tgt.elts if isinstance(tgt, (ast.Tuple, ast.List)) else (tgt,))]
+            if any(
+                (isinstance(t, ast.Name) and t.id in ("add_dirs", "_add_dirs"))
+                or (isinstance(t, ast.Attribute) and t.attr in ("add_dirs", "_add_dirs"))
+                for t in targets
+            ) and _ast_references_data_root(node.value):
+                violations.append(
+                    f"{rel}:L{node.lineno}: assignment to add_dirs must NEVER reference self.data / self.data_dir / data_dir"
+                )
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            t = node.target
+            if (
+                (isinstance(t, ast.Name) and t.id in ("add_dirs", "_add_dirs"))
+                or (isinstance(t, ast.Attribute) and t.attr in ("add_dirs", "_add_dirs"))
+            ) and _ast_references_data_root(node.value):
+                violations.append(
+                    f"{rel}:L{node.lineno}: assignment to add_dirs must NEVER reference self.data / self.data_dir / data_dir"
+                )
+
+    # 2. Inspect every non-docstring `"--add-dir"` literal across all statement blocks.
+    is_acp_client = rel.endswith("/acp_client.py") or rel == "acp_client.py"
+    for parent in ast.walk(tree):
+        for _, field_val in ast.iter_fields(parent):
+            if not (isinstance(field_val, list) and field_val and all(isinstance(x, ast.stmt) for x in field_val)):
+                continue
+            for idx, stmt in enumerate(field_val):
+                stmt_nodes = list(_walk_without_nested_stmts(stmt))
+                add_dir_nodes = [
+                    n
+                    for n in stmt_nodes
+                    if isinstance(n, ast.Constant)
+                    and isinstance(n.value, str)
+                    and "--add-dir" in n.value
+                    and id(n) not in docstring_ids
+                ]
+                if not add_dir_nodes:
+                    continue
+                lineno = getattr(add_dir_nodes[0], "lineno", getattr(stmt, "lineno", 0))
+                if not is_acp_client:
+                    violations.append(
+                        f"{rel}:L{lineno}: raw '--add-dir' literal outside acp_client.py is forbidden; use add_dirs=()"
+                    )
+                    continue
+                next_stmt_nodes = list(_walk_without_nested_stmts(field_val[idx + 1])) if idx + 1 < len(field_val) else []
+                if any(_ast_references_data_root(n) for n in (*stmt_nodes, *next_stmt_nodes)):
+                    violations.append(
+                        f"{rel}:L{lineno}: '--add-dir' must NEVER pass self.data / self.data_dir / data_dir"
+                    )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -1191,16 +1283,12 @@ def main() -> int:
         "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
     )
     agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
-    unsafe_add_dir_re = re.compile(
-        r"(?:add_dirs\s*=\s*[^,\n)]*|--add-dir[^\n]*)(?:self\.data\b|self\.data_dir\b|\bdata_dir\b)"
-    )
     for py_file in sorted(agy_dir.glob("*.py")):
         rel = py_file.relative_to(ROOT).as_posix()
-        code_only = "\n".join(ln.split("#", 1)[0] for ln in py_file.read_text(encoding="utf-8").splitlines())
-        if unsafe_add_dir_re.search(code_only):
-            FAILURES.append(
-                f"{rel}: must NEVER pass self.data / data_dir to add_dirs or --add-dir (exposes api-key/auth.json/.env)"
-            )
+        try:
+            FAILURES.extend(_find_unsafe_add_dir_violations(py_file.read_text(encoding="utf-8"), rel))
+        except SyntaxError as exc:
+            FAILURES.append(f"{rel}: syntax error during AST add_dirs invariant check: {exc}")
     agy_policies = read("Apps/MacApp/Runtime/backends/agy/policies.py")
     m_ro_tools = re.search(r"MOMO_MCP_READONLY_TOOLS\s*:\s*frozenset\[str\]\s*=\s*frozenset\(\{[\s\S]*?\}\)", agy_policies)
     check(

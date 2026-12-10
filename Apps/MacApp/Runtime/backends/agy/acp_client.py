@@ -41,6 +41,7 @@ from .policies import (
     _normalize_grant_target,
     _pick_option_id,
     format_escalations_as_momo_choices,
+    sanitize_model_momo_choices,
 )
 
 DEFAULT_AGY_CLI_DIR_NAME = "momo-agent-acp"
@@ -698,4 +699,5 @@ __all__ = [
     "_pick_option_id",
     "ensure_isolated_agy_cli_dir",
     "format_escalations_as_momo_choices",
+    "sanitize_model_momo_choices",
 ]

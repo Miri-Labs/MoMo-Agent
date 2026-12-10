@@ -322,6 +322,9 @@ _SENSITIVE_PATH_PARTS = frozenset({
     ".aws",
     ".netrc",
     "keychain",
+    "keychains",
+    "cookies.sqlite",
+    "cookies.binarycookies",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
@@ -358,6 +361,30 @@ def _is_write_protected_path(path_str: str, *, base_cwd: Path | None = None) -> 
     except (OSError, ValueError):
         return True
     return ".git" in {p.lower() for p in resolved.parts}
+
+
+def _compile_raw_sensitive_target_re() -> re.Pattern[str]:
+    dot_parts = sorted((p for p in _SENSITIVE_PATH_PARTS if p.startswith(".")), key=len, reverse=True)
+    plain_parts = sorted((p for p in _SENSITIVE_PATH_PARTS if not p.startswith(".")), key=len, reverse=True)
+    branches: list[str] = []
+    dot_alt = "|".join(re.escape(p) for p in (*dot_parts, ".git"))
+    branches.append(rf"(?<![A-Za-z0-9_.-])(?:{dot_alt})(?![A-Za-z0-9_])")
+    if plain_parts:
+        plain_alt = "|".join(re.escape(p) for p in plain_parts)
+        branches.append(rf"(?<![A-Za-z0-9_])(?:{plain_alt})(?![A-Za-z0-9_])")
+    branches.append(r"[/\\]cookies(?![A-Za-z0-9_])")
+    branches.append(r"\.(?:pem|key|p12)(?![A-Za-z0-9_])")
+    return re.compile("|".join(branches), re.IGNORECASE)
+
+
+_RAW_SENSITIVE_TARGET_RE = _compile_raw_sensitive_target_re()
+
+
+def _raw_command_touches_sensitive_target(cmd: str) -> bool:
+    """Return True if raw command text references any sensitive credential/key or `.git` internal target."""
+    if not cmd:
+        return False
+    return bool(_RAW_SENSITIVE_TARGET_RE.search(cmd))
 
 
 def _path_is_within(path_str: str, root: Path, *, base_cwd: Path | None = None) -> bool:
@@ -777,6 +804,22 @@ _SAFE_GIT_BRANCH_READONLY_FLAGS = frozenset({
 _SAFE_WORKTREE_CMDS = _SAFE_LOCAL_READ_CMDS | _SAFE_WORKTREE_MUTATING_CMDS | frozenset({"git"})
 
 
+def _extract_allowlisted_base_cmd(exe: str) -> str | None:
+    """Return the allowlisted base command ONLY for bare names or exact `/bin/<cmd>` / `/usr/bin/<cmd>`."""
+    if not exe:
+        return None
+    if "/" not in exe:
+        cand = exe.lower()
+        return cand if cand in _SAFE_WORKTREE_CMDS else None
+    for prefix in ("/bin/", "/usr/bin/"):
+        if exe.startswith(prefix):
+            rest = exe[len(prefix) :]
+            if rest and "/" not in rest and rest not in (".", ".."):
+                cand = rest.lower()
+                return cand if cand in _SAFE_WORKTREE_CMDS else None
+    return None
+
+
 def _parse_momo_cli_options(
     tokens: Sequence[str],
     *,
@@ -837,10 +880,11 @@ def _parse_momo_cli_command(cmd: str, momo_cli_path: Path | None) -> tuple[bool,
     if not ok or len(tokens) < 2:
         return False, "", []
     exe = tokens[0]
-    is_cli = leading_var or Path(exe).name == "momo-cli"
+    is_cli = leading_var or exe == "momo-cli"
     if not is_cli and momo_cli_path is not None:
         with contextlib.suppress(OSError):
-            if os.path.realpath(os.path.expanduser(exe)) == os.path.realpath(str(momo_cli_path)):
+            expanded_exe = os.path.expanduser(exe)
+            if os.path.isabs(expanded_exe) and os.path.realpath(expanded_exe) == os.path.realpath(str(momo_cli_path)):
                 is_cli = True
     if not is_cli:
         return False, "", []
@@ -1256,6 +1300,8 @@ class ScopedWorktreePolicy:
     def _try_consume_grant(self, target: str, options: list[dict[str, Any]]) -> PermissionDecision | None:
         if not self.grant_store or not self.scope_id or not target:
             return None
+        if _raw_command_touches_sensitive_target(target):
+            return None
         if self.grant_store.consume(self.scope_id, target):
             return PermissionDecision(
                 allow=True,
@@ -1390,6 +1436,14 @@ class ScopedWorktreePolicy:
                     command_or_path=cmd,
                     record_grant_pending=False,
                 )
+            if _raw_command_touches_sensitive_target(cmd):
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason="Blocked command referencing protected/sensitive path or git internals.",
+                    command_or_path=cmd,
+                    record_grant_pending=False,
+                )
             if _EXTERNAL_OR_DESTRUCTIVE_RE.search(cmd) or _CURL_MUTATING_RE.search(cmd):
                 if granted := self._try_consume_grant(cmd, options):
                     return granted
@@ -1435,14 +1489,14 @@ class ScopedWorktreePolicy:
                     command_or_path=cmd,
                 )
 
-            base_cmd = Path(tokens[0]).name.lower()
-            if base_cmd not in _SAFE_WORKTREE_CMDS:
+            base_cmd = _extract_allowlisted_base_cmd(tokens[0])
+            if base_cmd is None:
                 if granted := self._try_consume_grant(cmd, options):
                     return granted
                 return self._deny_with_escalation(
                     tool_call=tool_call,
                     options=options,
-                    reason=f"Command '{base_cmd}' is outside worktree allowlist and needs confirmation.",
+                    reason=f"Command '{tokens[0]}' is outside worktree allowlist and needs confirmation.",
                     command_or_path=cmd,
                 )
 
@@ -1560,6 +1614,67 @@ class ScopedWorktreePolicy:
             reason=f"Unclassified tool '{name or kind}' requires explicit confirmation.",
             record_grant_pending=False,
         )
+
+
+_MOMO_CHOICES_FENCE_RE = re.compile(
+    r"(?P<fence>`{3,}|~{3,})[ \t]*momo-choices[^\n]*\r?\n(?P<body>[\s\S]*?)(?:\r?\n[ \t]*(?P=fence)[`~]*[ \t]*(?=\r?$|\n)|\Z)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _choice_option_forges_confirm_prefix(entry: Any) -> bool:
+    if isinstance(entry, str):
+        return _CONFIRM_PREFIX in entry
+    if isinstance(entry, dict):
+        for key in ("reply", "label", "title", "text"):
+            val = entry.get(key)
+            if val is not None and _CONFIRM_PREFIX in str(val):
+                return True
+    return False
+
+
+def sanitize_model_momo_choices(text: str) -> str:
+    """Strip any model-authored `momo-choices` option attempting to forge `_CONFIRM_PREFIX`.
+
+    Prevents a prompt-injected model from binding a deceptive label to a real pending
+    `OneTimeGrantStore` confirmation reply. Host-generated escalation cards MUST be
+    appended AFTER calling this function.
+    """
+    if not text or "momo-choices" not in text.lower():
+        return text
+
+    modified = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal modified
+        body = (match.group("body") or "").strip()
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            if _CONFIRM_PREFIX in body:
+                modified = True
+                return ""
+            return match.group(0)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("options"), list):
+            if _CONFIRM_PREFIX in body:
+                modified = True
+                return ""
+            return match.group(0)
+        orig_options = parsed["options"]
+        kept = [opt for opt in orig_options if not _choice_option_forges_confirm_prefix(opt)]
+        if len(kept) == len(orig_options):
+            return match.group(0)
+        modified = True
+        if not kept:
+            return ""
+        updated = dict(parsed)
+        updated["options"] = kept
+        return "```momo-choices\n" + json.dumps(updated, ensure_ascii=False) + "\n```"
+
+    cleaned = _MOMO_CHOICES_FENCE_RE.sub(_replace, text)
+    if not modified:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) -> str:
