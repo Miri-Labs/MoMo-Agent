@@ -531,6 +531,16 @@ final class RemoteContextSyncTests: XCTestCase {
                        "Already-compacted >256 KB recording-summaries.json must not be rewritten on cold start")
         XCTAssertEqual(summaries.cachedSummaries(for: ["rev-0"])["rev-0"], longText)
     }
+
+    func testPrepareSubmissionShortCircuitsPlainTextWithoutNetworkOrErrors() async throws {
+        let (sync, _, _, _) = try fixture()
+        MemoryResponse.state.rejectSources = true
+        MemoryResponse.state.rejectStatus = true
+        let requestsBefore = MemoryResponse.state.requests
+        try await sync.prepareSubmission(input: "帮我查一下今天的日程安排", attachments: [])
+        XCTAssertEqual(MemoryResponse.state.requests, requestsBefore,
+                       "Plain text submission without recording attachments or source links must make zero network calls")
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }

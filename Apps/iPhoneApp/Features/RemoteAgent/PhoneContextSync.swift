@@ -124,9 +124,13 @@ final class PhoneContextSync {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
-    init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil) throws {
-        guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
-        client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
+    init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil, sharedClient: AgentClient? = nil) throws {
+        if let sharedClient {
+            client = sharedClient
+        } else {
+            guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
+            client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
+        }
         self.archive = archive; self.deviceID = deviceID; file = directory.appendingPathComponent("context.json")
         metaFile = directory.appendingPathComponent("context-meta.json")
         memoryFile = directory.appendingPathComponent("memories-cache.json")
@@ -447,6 +451,11 @@ final class PhoneContextSync {
         }
     }
     func prepareSubmission(input: String, attachments: [AgentAttachment] = []) async throws {
+        // Plain text messages without recording attachments or source links skip the archive query
+        // and regex scan entirely so sending stays off the local SQLite hot path.
+        let hasRecordingAttachments = attachments.contains(where: { $0.recording != nil })
+        let hasSourceLinks = input.contains("momoagent://source/")
+        guard hasRecordingAttachments || hasSourceLinks else { return }
         let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
         for reference in attachments.compactMap(\.recording) {
             guard reference.libraryID == archive.libraryInstanceID else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }

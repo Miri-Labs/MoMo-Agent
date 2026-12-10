@@ -729,4 +729,78 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             "probe:betterRoute",
         ])
     }
+
+    func testRecoveryBannerShowsOnlyActionableOutagesInBackendMode() {
+        // Calm initial connecting & first silent retry stay completely invisible in Mac-as-Backend mode.
+        let initialConnecting = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: true,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: false
+        )
+        XCTAssertFalse(initialConnecting.showsActionableBanner)
+
+        let silentRetry = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: true,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: true
+        )
+        XCTAssertFalse(silentRetry.showsActionableBanner)
+
+        // Definite outages (sustained retry failure, offline network, unavailable, 401 auth) DO surface cleanly.
+        let sustainedRetry = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: true,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: false
+        )
+        XCTAssertTrue(sustainedRetry.showsActionableBanner)
+
+        let offline = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: true,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: false
+        )
+        XCTAssertTrue(offline.showsActionableBanner)
+
+        let unavailable = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: true,
+            isAuthenticationRequired: false
+        )
+        XCTAssertTrue(unavailable.showsActionableBanner)
+
+        let authExpired = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: true
+        )
+        XCTAssertTrue(authExpired.showsActionableBanner)
+
+        // Store-level definite outages (.unavailable / .authenticationRequired) MUST always surface
+        // even while connectionManager still reports a calm connecting/silent-retry status.
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .ready, connectionStatus: initialConnecting))
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: silentRetry))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: initialConnecting))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: initialConnecting))
+    }
 }

@@ -534,16 +534,16 @@ def main() -> int:
     phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
     check("var isConnecting: Bool = false" in recovery_view
           and "var suppressCalmConnectingBanner: Bool = false" in recovery_view
-          and '"正在连接中"' in recovery_view
-          and "isConnecting: agent.connectionManager.state == .checking" in phone_remote_view
+          and "var showsActionableBanner: Bool" in recovery_view
           and "suppressCalmConnectingBanner: true" in phone_remote_view
           and "private struct RemoteIdentityHeader: View" in phone_remote_view
-          and '"正在连接 Mac"' in phone_remote_view
+          and '"正在连接 Mac"' not in phone_remote_view
+          and "ConnectingHeaderSublabel" not in phone_remote_view
+          and "PhoneTabConnectingOverlay" not in phone_root
           and "private struct ConnectingOrbitRing: View" in personal_brand
           and "private struct WordmarkShimmerSweep: View" in personal_brand
-          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand
-          and '"正在连接中"' in phone_root,
-          "PersonalAgentBrand, RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display header MoMo connecting motion (orbit ring, solid shimmer, sub-label) without duplicating bottom banner, and keep non-chat tab connecting pill")
+          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand,
+          "Mac-as-Backend UI contract: Chat & Local-First tabs must stay calm without transient '正在连接 Mac'/'正在连接中' overlays while keeping actionable outage recovery in RemoteTaskRecoveryView")
     check("breakDERP: Bool = false" in embedded_tailnet
           and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
@@ -595,9 +595,8 @@ def main() -> int:
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root
-          and "private struct PhoneTabConnectingOverlay: View" in phone_root
           and "private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable" in phone_root,
-          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts and cover floating TabBar edge margins")
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus and memories into leaf hosts and cover floating TabBar edge margins")
 
     # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
     context_store_py = read("Apps/MacApp/Context/context_store.py")
@@ -704,12 +703,10 @@ def main() -> int:
         and "RemoteWatchBadgeHost(active: active" in remote_view_swift
         and "agent.context?.cachedFallbackBriefing" in remote_view_swift
         and "DreamBriefingDocument.resolve(" not in remote_view_swift
-        and "ConnectingHeaderSublabel" in remote_view_swift
-        and "ConnectingWaveDotsLayerView(" in remote_view_swift
-        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):]
+        and "ConnectingHeaderSublabel" not in remote_view_swift
         and ".scrollDismissesKeyboard(.interactively)" not in remote_view_swift
         and "PhoneConversationViewportObserver(" in remote_view_swift,
-        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, drive wave dots via CALayer, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
+        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, keep header free of transient connecting overlays, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
     )
 
     # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
@@ -736,16 +733,12 @@ def main() -> int:
     )
 
     root_view_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
-    overlay_idx = root_view_swift.find("private struct PhoneTabConnectingOverlay:")
-    overlay_block = root_view_swift[overlay_idx:overlay_idx + 1200] if overlay_idx != -1 else ""
     check(
-        "PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)" in root_view_swift
-        and overlay_idx != -1
-        and ".glassEffect(" not in overlay_block
+        "PhoneTabConnectingOverlay" not in root_view_swift
         and "agent.context?.cachedFallbackBriefing" in root_view_swift
         and root_view_swift.count("allowsAutoRefresh:") >= 2
         and "!isKeyboardVisible" in root_view_swift,
-        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
+        "PhoneRootView.swift: must omit transient PhoneTabConnectingOverlay, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
     )
 
     today_view_swift = read("Apps/ClientUI/TodayMagazineView.swift")
@@ -1065,6 +1058,64 @@ def main() -> int:
     check(
         "Self.cancelQueue.async" in wc_transport_swift,
         "WatchConnectivityTransport.swift: confirmControlDelivery must cancel outstandingUserInfoTransfers off MainActor to avoid 0x8BADF00D watchdog stalls",
+    )
+
+    # 31. Mac-as-Backend full refactor invariants: hot-swappable RoutedBackendEndpoint (zero-rebuild route switch),
+    #     concurrent plain-text sends, Relay prewarm/reuse, compose prewarm, opt-in SSE domain invalidation,
+    #     calm backend UI (zero magic-number suppression patches), plain-text prepareSubmission short-circuit,
+    #     and deferred diagnostic persists
+    phone_context_sync = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
+    rtc_transport_py = read("Apps/MacApp/Access/rtc_transport.py")
+    check(
+        "public final class RoutedBackendEndpoint" in agent_client
+        and "func update(baseURL: URL, transport: (any AgentTransport)?) throws" in agent_client
+        and "mainEndpoint.update(baseURL: promoted.baseURL" in phone_remote_agent_swift
+        and "private(set) var backendDataClient: AgentClient?" in phone_remote_agent_swift,
+        "AgentClient.swift + PhoneRemoteAgent.swift: must hot-swap (baseURL, transport) in-place via RoutedBackendEndpoint without reconstructing ancillary stores on route switch",
+    )
+    check(
+        "defaultShortBackgroundResumeThreshold" not in conn_mgr
+        and "PendingOutboxBannerPolicy" not in recovery_view
+        and "var showsActionableBanner: Bool" in recovery_view,
+        "PhoneMacConnectionManager + RemoteTaskRecoveryView: must rely on single-source-of-truth showsActionableBanner without 15s/3s magic-number suppression patches",
+    )
+    check(
+        "private var inFlightSubmissions: Set<UUID>" in remote_store
+        and "private var pendingMessagePosts: [UUID: Task<AgentRun, Error>]" in remote_store
+        and "func canSubmitConcurrently(" in remote_store
+        and "isSubmitting" not in remote_store,
+        "RemoteTaskStore.swift: must allow independent plain-text shared messages to submit concurrently without single-slot isSubmitting head-of-line blocking",
+    )
+    check(
+        "public func prewarm()" in relay_transport
+        and "func prewarm() async" in relay_transport,
+        "RelayTransport.swift: must expose single-flight prewarm() so launch/foreground/compose can warm E2EE WebSocket ahead of send",
+    )
+    check(
+        "func prewarmForCompose()" in phone_remote_agent_swift
+        and "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
+        and "relayTransport?.prewarm()" in phone_remote_agent_swift
+        and "agent.prewarmForCompose()" in phone_remote_view,
+        "PhoneRemoteAgent.swift + PhoneRemoteView.swift: must prewarm Relay/Tailnet on launch/compose, start store.foreground() in parallel, and reuse verified transports across switchRoute/connect",
+    )
+    check(
+        "def publish_ephemeral(" in conv_events
+        and "domain_events=True" in gateway_py
+        and 'suffix == "/invalidate"' in gateway_py
+        and "def notify_domain_changed(" in ctx
+        and "{'after', 'domains'}" in rtc_transport_py
+        and "onResourceInvalidated" in remote_store
+        and "func handleResourceInvalidated(" in phone_remote_agent_swift,
+        "Mac + iOS SSE domain invalidation: must support opt-in domains=1 ephemeral resource.changed wakeups without mutating conversation cursor",
+    )
+    check(
+        "guard hasRecordingAttachments || hasSourceLinks else { return }" in phone_context_sync,
+        "PhoneContextSync.swift: prepareSubmission must short-circuit plain-text messages before querying archive or running regex",
+    )
+    check(
+        "try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }" in remote_store
+        and "try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }" in remote_store,
+        "RemoteTaskStore.swift: diagnostic timestamps deliveryStartedAt/sourcesPreparedAt must piggyback on firstAttemptAt persist instead of writing full tasks.json synchronously",
     )
 
     if FAILURES:

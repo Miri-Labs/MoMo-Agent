@@ -120,9 +120,12 @@ final class PhoneRuntime {
         remoteAgent.onConnectionConfirmed = { [weak uploader] in
             uploader?.handleNetworkPathRecovered()
         }
+        remoteAgent.onRemoteTranscriptsInvalidated = { [weak uploader] in
+            Task { await uploader?.syncRemoteTranscriptsFromMac() }
+        }
         playback.remoteClientProvider = { [weak remoteAgent] in
             guard let remoteAgent, remoteAgent.store?.canContactServer != false else { return nil }
-            return remoteAgent.speechDataClient
+            return remoteAgent.backendDataClient
         }
         playback.onRemoteLinkFailure = { [weak remoteAgent] error in
             remoteAgent?.connectionManager.requestFailed(error)

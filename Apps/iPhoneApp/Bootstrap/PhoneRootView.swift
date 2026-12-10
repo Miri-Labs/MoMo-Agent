@@ -85,7 +85,7 @@ struct PhoneRootView: View {
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
                     openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.speechDataClient != nil },
+                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.backendDataClient != nil },
                     dictate: { [weak agent = runtime.remoteAgent] samples in
                         guard let agent else { throw ChatVoiceFailure.unavailable }
                         return try await agent.dictateAudio(samples: samples)
@@ -156,9 +156,6 @@ struct PhoneRootView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             PhoneRuntimeFailureBanner(runtime: runtime)
-        }
-        .overlay(alignment: .top) {
-            PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)
         }
         .overlay {
             PhoneTabBarEdgeTouchOverlay(
@@ -232,7 +229,7 @@ private struct PhoneProviderNoticeHost: View {
     }
 }
 
-/// Leaf host isolating `speechDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
+/// Leaf host isolating `backendDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
 private struct PhoneTranscriptsTabHost: View {
     let runtime: PhoneRuntime
     let isTabSelected: Bool
@@ -244,7 +241,7 @@ private struct PhoneTranscriptsTabHost: View {
         LibraryView(
             model: runtime.library,
             playback: runtime.playback,
-            searchClient: runtime.remoteAgent.speechDataClient,
+            searchClient: runtime.remoteAgent.backendDataClient,
             uploader: runtime.uploader,
             delete: { try await runtime.delete(sessionID: $0) },
             refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
@@ -369,45 +366,6 @@ private struct PhoneTodayTabHost: View {
             .navigationTitle("今日")
             .navigationBarTitleDisplayMode(.inline)
         }
-    }
-}
-
-/// Leaf overlay isolating `connectionManager.state` transitions from `PhoneRootView`'s 4-tab hierarchy.
-/// Uses lightweight monochrome capsule chrome instead of a root-level live Liquid Glass backdrop so tab
-/// transitions stay smooth even while connecting.
-private struct PhoneTabConnectingOverlay: View {
-    let agent: PhoneRemoteAgent
-    let isVisible: Bool
-
-    private var shouldShow: Bool {
-        isVisible
-            && agent.connection != nil
-            && agent.connectionManager.state == .checking
-            && !agent.connectionManager.isProbingLiveSession
-    }
-
-    var body: some View {
-        Group {
-            if shouldShow {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                    Text("正在连接中")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(MoMoPalette.paper.opacity(0.96), in: Capsule())
-                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
-                .padding(.top, 8)
-                .accessibilityIdentifier("remote.connectingBanner")
-            }
-        }
-        .allowsHitTesting(false)
     }
 }
 

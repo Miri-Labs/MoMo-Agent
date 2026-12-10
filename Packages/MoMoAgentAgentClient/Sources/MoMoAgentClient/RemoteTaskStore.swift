@@ -252,7 +252,9 @@ public final class RemoteTaskStore {
     private var olderMessagesBefore: Int?
     @ObservationIgnored private var warming: Task<Void, Never>?
     @ObservationIgnored private var eventTaskIDs: [UUID: UUID] = [:]
-    @ObservationIgnored private var isSubmitting = false
+    @ObservationIgnored private var inFlightSubmissions: Set<UUID> = []
+    @ObservationIgnored private var freshUserTaskIDs: Set<UUID> = []
+    @ObservationIgnored private var serialSubmissionInFlight = false
     @ObservationIgnored private var cachedCapabilities: (value: AgentCapabilities, until: Date)?
     @ObservationIgnored private var loadingCapabilities: Task<AgentCapabilities, Error>?
     @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
@@ -263,8 +265,11 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private let journalWriter: JournalWriter
     @ObservationIgnored private let draftWriter: DraftWriter
-    @ObservationIgnored private var pendingMessagePost: (operation: UUID, task: Task<AgentRun, Error>)?
+    @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:]
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
+    /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
+    /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
+    @ObservationIgnored public var onResourceInvalidated: ((ConversationDomainResource) -> Void)?
     @ObservationIgnored private let now: () -> Date
     #if DEBUG
     @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
@@ -916,6 +921,9 @@ public final class RemoteTaskStore {
         if consumingDraft {
             draft = ""; draftAttachments = []; steeringTarget = nil; draftExternalRevision &+= 1
         }
+        if connectionState == .ready, canSubmitConcurrently(task) {
+            freshUserTaskIDs.insert(task.id)
+        }
         return task.id
     }
 
@@ -937,7 +945,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil)
+            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil)
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -992,8 +1000,9 @@ public final class RemoteTaskStore {
         loadingCapabilities?.cancel()
         loadingCapabilities = nil
         if cancelInFlightPost {
-            pendingMessagePost?.task.cancel()
+            for post in pendingMessagePosts.values { post.cancel() }
         }
+        freshUserTaskIDs.removeAll()
         eventTaskIDs.removeAll()
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
@@ -1044,7 +1053,8 @@ public final class RemoteTaskStore {
         guard canContactServer, !serverIsThrottling else { return }
         // Path changes can arrive during the handshake or while the peer is sending.
         if ifNeeded, connectionState != .unavailable, let subscription, subscription.isRunning, !subscription.isBackingOff {
-            await refresh(userInitiated: true)
+            nextConnectionAttempt = nil
+            await refresh()
             return
         }
         subscription?.stop(); subscription = nil
@@ -1073,7 +1083,8 @@ public final class RemoteTaskStore {
         // Keep recovery visible until a response actually confirms connectivity.
         // Delivery has its own lane: a slow status/SSE read never holds the next message.
         await discoverConversation(refreshContract: !userInitiated && refreshConversationOnRecovery)
-        guard connectionState != .authenticationRequired, connectionState != .unavailable, nextConnectionAttempt == nil else { return }
+        guard connectionState != .authenticationRequired, connectionState != .unavailable,
+              (userInitiated || nextConnectionAttempt == nil) else { return }
         // Only a legacy outbox needs adoption before its original submission.
         // Importing old history must never hold a newly composed shared message.
         let hasLegacySubmission = tasks.contains(where: { $0.sessionID == sessionID && $0.run == nil })
@@ -1081,7 +1092,7 @@ public final class RemoteTaskStore {
             await adoptLegacyConversationIfNeeded()
         }
         guard canContactServer else { return }
-        await deliverPending()
+        await deliverPending(userInitiated: userInitiated)
         await deliverCancellations()
         await deliverReports()
         guard canContactServer else { return }
@@ -1415,15 +1426,52 @@ public final class RemoteTaskStore {
         } catch { record(error, id: id) }
     }
 
-    private func deliverPending() async {
-        guard !isSubmitting, canContactServer, nextConnectionAttempt == nil else { return }
-        isSubmitting = true
-        defer { isSubmitting = false }
+    private func canSubmitConcurrently(_ task: RemoteTask) -> Bool {
+        task.sessionID == sharedSessionID
+            && task.targetRunID == nil
+            && task.targetWorkID == nil
+            && (task.attachments?.isEmpty ?? true)
+            && task.backgroundMessageIDs == nil
+    }
+
+    private func deliverPending(userInitiated: Bool = false) async {
+        guard canContactServer, !serverIsThrottling else { return }
+        if nextConnectionAttempt != nil {
+            freshUserTaskIDs.removeAll()
+            return
+        }
+        // Background & reconnect sweeps stay single-lane so offline backlogs drain in strict FIFO order.
+        // Freshly enqueued plain-text user sends bypass already-in-flight independent submissions via
+        // `inFlightSubmissions` so a hung socket or attachment upload never head-of-line blocks chat.
+        if !userInitiated && (!inFlightSubmissions.isEmpty || serialSubmissionInFlight) { return }
         var attempted: Set<UUID> = []
-        while let next = tasks.first(where: { $0.run == nil && $0.steeringRecovered != true && !$0.needsReview && !attempted.contains($0.id) &&
-            (!$0.deliveryFailed || (!$0.needsReview && connectionState != .unavailable) || $0.backgroundMessageIDs != nil) && ($0.backgroundMessageIDs == nil || $0.firstAttemptAt != nil) }) {
-            guard !Task.isCancelled, canContactServer, nextConnectionAttempt == nil else { return }
+        while let next = tasks.first(where: { task in
+            let laneBusy = !inFlightSubmissions.isEmpty || serialSubmissionInFlight
+            let allowedWhileBusy = userInitiated && canSubmitConcurrently(task) && freshUserTaskIDs.contains(task.id)
+            return task.run == nil
+                && task.steeringRecovered != true
+                && !task.needsReview
+                && !inFlightSubmissions.contains(task.id)
+                && !attempted.contains(task.id)
+                && (!laneBusy || allowedWhileBusy)
+                && (canSubmitConcurrently(task) || !serialSubmissionInFlight)
+                && (!task.deliveryFailed || (!task.needsReview && connectionState != .unavailable) || task.backgroundMessageIDs != nil)
+                && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
+        }) {
+            guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
+            if nextConnectionAttempt != nil {
+                freshUserTaskIDs.removeAll()
+                return
+            }
             attempted.insert(next.id)
+            freshUserTaskIDs.remove(next.id)
+            let isConcurrent = canSubmitConcurrently(next)
+            inFlightSubmissions.insert(next.id)
+            if !isConcurrent { serialSubmissionInFlight = true }
+            defer {
+                inFlightSubmissions.remove(next.id)
+                if !isConcurrent { serialSubmissionInFlight = false }
+            }
             await submit(next.id)
         }
     }
@@ -1444,10 +1492,12 @@ public final class RemoteTaskStore {
                         throw StoreError.unsupportedRecordingReferences
                     }
                 }
-                try update(id) { $0.deliveryStartedAt = now() }
+                // Diagnostic timestamps piggyback on the crash-critical `firstAttemptAt`/`replayBefore`
+                // persist right below instead of synchronously re-encoding tasks.json twice on MainActor.
+                try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }
                 if original.backgroundMessageIDs == nil { try await prepareSubmission?(original) }
                 try Task.checkCancellation()
-                try update(id) { $0.sourcesPreparedAt = now() }
+                try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }
                 let guarantee: AgentCapabilities.Features.Idempotency?
                 if original.sessionID == sharedSessionID, let shared = conversation?.capabilities.messageIdempotency {
                     guarantee = shared
@@ -1484,8 +1534,8 @@ public final class RemoteTaskStore {
                     try await client.submitMessage(input: original.input, operationID: id, targetRunID: original.targetRunID,
                         generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments)
                 }
-                pendingMessagePost = (id, post)
-                defer { pendingMessagePost = nil }
+                pendingMessagePosts[id] = post
+                defer { pendingMessagePosts.removeValue(forKey: id) }
                 receipt = try await request {
                     try await withTaskCancellationHandler { try await post.value } onCancel: { post.cancel() }
                 }
@@ -1697,7 +1747,8 @@ public final class RemoteTaskStore {
         if respectBackoff, let deadline = nextConnectionAttempt, now() < deadline { return }
         guard subscription == nil, !serverIsThrottling, conversation?.capabilities.conversationEvents == true,
               canContactServer, connectionState != .unavailable, let owner = observationID else { return }
-        subscription = ConversationSubscription(client: client, cursor: { [weak self] in self?.eventCursor },
+        let includeDomains = conversation?.capabilities.domainEvents == true
+        subscription = ConversationSubscription(client: client, includeDomains: includeDomains, cursor: { [weak self] in self?.eventCursor },
             snapshot: { [weak self] value in
                 guard let self, self.observationID == owner, self.canContactServer else { throw CancellationError() }
                 try self.applyConversationSnapshot(value)
@@ -1779,11 +1830,13 @@ public final class RemoteTaskStore {
     }
 
     private func finishConfirmedPost() {
-        guard let post = pendingMessagePost,
-              tasks.contains(where: { $0.id == post.operation && $0.run != nil && $0.lastConfirmedAt != nil }) else { return }
-        // The durable event/snapshot is also an acknowledgement. Release the serial
-        // outbox immediately if the same operation's HTTP response is stuck in transit.
-        post.task.cancel()
+        for (operation, post) in pendingMessagePosts {
+            if tasks.contains(where: { $0.id == operation && $0.run != nil && $0.lastConfirmedAt != nil }) {
+                // The durable event/snapshot is also an acknowledgement. Release the in-flight
+                // POST immediately if its HTTP response is stuck in transit.
+                post.cancel()
+            }
+        }
     }
 
     private func applyLiveWork(_ work: [ConversationWork], states: [String: String], notice: ProviderServiceNotice? = nil) {
@@ -1863,6 +1916,13 @@ public final class RemoteTaskStore {
             return
         }
         if value.kind == "heartbeat" { liveConnectionConfirmed(); return }
+        if value.kind == "resource.changed" {
+            liveConnectionConfirmed()
+            if let raw = value.resource, let resource = ConversationDomainResource(rawValue: raw) {
+                onResourceInvalidated?(resource)
+            }
+            return
+        }
         guard let cursor = value.cursor, cursor > 0 else { throw StoreError.invalidResponse }
         if cursor <= (eventCursor ?? 0) { return }
         let oldMessages = messages, oldRuns = sharedRuns, oldTasks = tasks, oldWork = backgroundWork

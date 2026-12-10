@@ -1,5 +1,14 @@
 import Foundation
 
+public enum ConversationDomainResource: String, CaseIterable, Sendable {
+    case illustrations
+    case memories
+    case summaries
+    case today
+    case transcripts
+    case voiceprints
+}
+
 public struct SharedConversation: Codable, Sendable, Equatable {
     public let conversationID: String
     public let sessionID: String
@@ -16,6 +25,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
         public var messageIdempotency: AgentCapabilities.Features.Idempotency? = nil
         public var messageStreaming: Bool? = nil
         public var conversationEvents: Bool? = nil
+        public var domainEvents: Bool? = nil
         public var recordingReferences: Bool? = nil
         enum CodingKeys: String, CodingKey {
             case sharedConversation = "shared_conversation", serverOwnedCompletion = "server_owned_completion"
@@ -24,6 +34,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
             case messageIdempotency = "message_idempotency"
             case messageStreaming = "message_streaming"
             case conversationEvents = "conversation_events"
+            case domainEvents = "domain_events"
             case recordingReferences = "recording_references"
         }
     }
