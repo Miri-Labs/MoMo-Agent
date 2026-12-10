@@ -602,7 +602,7 @@ def build_dmg(
             '-volname', volume_name,
             '-fs', 'HFS+',
             '-fsargs', '-c c=64,a=16,e=16',
-            '-format', 'UDRW',
+            '-type', 'UDIF',
             '-size', f'{size_mb}m',
             rw_dmg,
         )
