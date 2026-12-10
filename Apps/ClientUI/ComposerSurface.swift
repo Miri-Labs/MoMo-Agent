@@ -585,12 +585,22 @@ final class NativeComposerController {
     /// Settle delays for pausing/resuming the Avatar WKWebView off the critical IME handshake window.
     var avatarPauseDelay: Duration = .milliseconds(400)
     var avatarResumeSettleDelay: Duration = .milliseconds(250)
+    /// Upper bound for holding compose/avatar pause while a 75pt dock-only bar is shown (allows
+    /// WeType to finish cold-booting to 361pt, while hardware/Bluetooth keyboards still settle cleanly).
+    var dockBootMaxWait: Duration = .milliseconds(1500)
 
     private var pendingFocus: (active: Bool, moveCaretToEnd: Bool) = (false, false)
     private var focusGeneration: UInt64 = 0
     private var focusComposeTask: Task<Void, Never>?
+    private var pendingComposeAction: (() -> Void)?
     private var editingStateTask: Task<Void, Never>?
     nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
+
+    /// True when UIKit has presented only the 75pt accessory dock while a 3rd-party keyboard
+    /// extension (e.g. WeType) is still cold-booting its full software keyboard panel.
+    private var isMidDockOnlyKeyboardBoot: Bool {
+        lastKeyboardOverlap > 0 && lastKeyboardOverlap < 120
+    }
 
     init() {}
 
@@ -683,22 +693,40 @@ final class NativeComposerController {
             // Defer Avatar WKWebView pause past the initial 3rd-party IME RTI handshake window
             // (or immediately once keyboardDidShow confirms the software keyboard is settled).
             scheduleEditingStateUpdate(focused: true, delay: avatarPauseDelay)
-            // Wait until the iOS keyboard presentation settles before asking WKWebView to scroll.
+            // Wait until the iOS keyboard presentation settles before asking WKWebView to scroll
+            // or prewarming network routes; if a 3rd-party keyboard is still mid-boot at the 75pt
+            // dock bar, wait up to `dockBootMaxWait` (releasing early when didShow/didChange >= 120).
+            pendingComposeAction = onCompose
             focusComposeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(320))
                 guard !Task.isCancelled, let self, self.isFocused, self.textView?.isFirstResponder == true else { return }
-                onCompose()
+                if self.isMidDockOnlyKeyboardBoot {
+                    let extraWait = self.dockBootMaxWait
+                    if extraWait > .zero {
+                        try? await Task.sleep(for: extraWait)
+                    }
+                    guard !Task.isCancelled, self.isFocused, self.textView?.isFirstResponder == true else { return }
+                }
+                self.consumePendingComposeAction()
             }
         } else {
             lastFocusBeganAt = nil
+            pendingComposeAction = nil
             KeyboardDiagnosticsLog.record("endEditing", details: "overlap=\(Int(lastKeyboardOverlap))")
             scheduleEditingStateUpdate(focused: false, delay: avatarResumeSettleDelay)
         }
     }
 
+    private func consumePendingComposeAction() {
+        guard let action = pendingComposeAction else { return }
+        pendingComposeAction = nil
+        action()
+    }
+
     func cancelPendingComposeScroll() {
         focusComposeTask?.cancel()
         focusComposeTask = nil
+        pendingComposeAction = nil
     }
 
     func resetEditingState() {
@@ -717,6 +745,14 @@ final class NativeComposerController {
                 try? await Task.sleep(for: delay)
             }
             guard !Task.isCancelled, self.isFocused == focused else { return }
+            if focused, self.isMidDockOnlyKeyboardBoot {
+                // Hold Avatar WKWebView JS IPC while WeType cold-boots at the 75pt dock bar,
+                // with an upper-bound fallback for external hardware keyboards that remain at ~55-75pt.
+                if self.dockBootMaxWait > .zero {
+                    try? await Task.sleep(for: self.dockBootMaxWait)
+                }
+                guard !Task.isCancelled, self.isFocused == focused else { return }
+            }
             if self.editingState?.isEditing != focused {
                 self.editingState?.isEditing = focused
             }
@@ -728,27 +764,27 @@ final class NativeComposerController {
         let center = NotificationCenter.default
         let willShow = center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willShow", endFrame: endFrame, isDidShow: false, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willShow", endFrame: endFrame, isDidSettle: false, isDidHide: false) }
         }
         let didShow = center.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didShow", endFrame: endFrame, isDidShow: true, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didShow", endFrame: endFrame, isDidSettle: true, isDidHide: false) }
         }
         let willChange = center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willChange", endFrame: endFrame, isDidShow: false, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willChange", endFrame: endFrame, isDidSettle: false, isDidHide: false) }
         }
         let didChange = center.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didChange", endFrame: endFrame, isDidShow: false, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didChange", endFrame: endFrame, isDidSettle: true, isDidHide: false) }
         }
         let willHide = center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willHide", endFrame: endFrame, isDidShow: false, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willHide", endFrame: endFrame, isDidSettle: false, isDidHide: false) }
         }
         let didHide = center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didHide", endFrame: endFrame, isDidShow: false, isDidHide: true) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didHide", endFrame: endFrame, isDidSettle: false, isDidHide: true) }
         }
         let inputMode = center.addObserver(forName: UITextInputMode.currentInputModeDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -776,7 +812,7 @@ final class NativeComposerController {
         lifecycleObservers.removeAll()
     }
 
-    func handleKeyboardNotification(name: String, endFrame: CGRect?, isDidShow: Bool = false, isDidHide: Bool) {
+    func handleKeyboardNotification(name: String, endFrame: CGRect?, isDidShow: Bool = false, isDidSettle: Bool = false, isDidHide: Bool) {
         guard let tv = textView else { return }
         let overlap = computeKeyboardOverlap(endFrame: endFrame)
         lastKeyboardOverlap = isDidHide ? 0 : overlap
@@ -785,12 +821,19 @@ final class NativeComposerController {
         } else {
             KeyboardDiagnosticsLog.record(name, details: "end=nil overlap=\(Int(lastKeyboardOverlap)) firstResp=\(tv.isFirstResponder)")
         }
-        // Pause Avatar WKWebView once a full software keyboard has finished presenting (never during
-        // `beginEditing` or a 75pt dock-only transition).
-        if isDidShow, isFocused, lastKeyboardOverlap >= 120, editingState?.isEditing != true {
-            editingStateTask?.cancel()
-            editingStateTask = nil
-            editingState?.isEditing = true
+        // Pause Avatar WKWebView and fire deferred compose work once a full software keyboard has
+        // finished presenting (via either didShow or didChangeFrame expansion from 75pt -> 361pt).
+        if (isDidShow || isDidSettle), isFocused, lastKeyboardOverlap >= 120 {
+            if editingState?.isEditing != true {
+                editingStateTask?.cancel()
+                editingStateTask = nil
+                editingState?.isEditing = true
+            }
+            if tv.isFirstResponder {
+                focusComposeTask?.cancel()
+                focusComposeTask = nil
+                consumePendingComposeAction()
+            }
         }
     }
 
@@ -1097,6 +1140,11 @@ final class NativeChatComposerBarView: UIView,
     private var lastObservedFocusToken: UInt64 = 0
     private var lastObservedAttachmentSignature: [UUID] = []
     private var lastMeasuredTextWidth: CGFloat = 0
+    private var lastHasStoreForAttachmentButton: Bool?
+    private var lastSendButtonCanSend: Bool?
+    private var hasConfiguredVoiceAudioHooks = false
+    private weak var lastHookedEarphone: EarphoneCaptureRuntime?
+    private var lastLoggedCharLen: Int = 0
     private var isImportingAttachments = false
     private var cameraRequest: Task<Void, Never>?
     private var cameraRequestID: UUID?
@@ -1594,6 +1642,8 @@ final class NativeChatComposerBarView: UIView,
 
     private func updateAttachmentButtonVisibility() {
         let hasStore = store != nil
+        guard lastHasStoreForAttachmentButton != hasStore else { return }
+        lastHasStoreForAttachmentButton = hasStore
         attachButton.isHidden = !hasStore
         textViewLeadingToAttach.isActive = hasStore
         textViewLeadingToRow.isActive = !hasStore
@@ -1601,6 +1651,7 @@ final class NativeChatComposerBarView: UIView,
     }
 
     private func applyPalette() {
+        lastSendButtonCanSend = nil
         let ink = UIColor(named: "PhoneInk") ?? .label
         let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
         let surface = UIColor(named: "PhoneSurface") ?? .secondarySystemBackground
@@ -1620,6 +1671,9 @@ final class NativeChatComposerBarView: UIView,
     }
 
     private func configureVoiceAudioHooks() {
+        if hasConfiguredVoiceAudioHooks, lastHookedEarphone === earphone { return }
+        hasConfiguredVoiceAudioHooks = true
+        lastHookedEarphone = earphone
         let earphone = self.earphone
         voice.sessionWillActivate = { await earphone?.yieldAudioSession() }
         voice.sessionDidDeactivate = { earphone?.reclaimAudioSession() }
@@ -1859,6 +1913,8 @@ final class NativeChatComposerBarView: UIView,
         let hasText = hasNonWhitespaceText()
         let hasAttachments = !(store?.draftAttachments.isEmpty ?? true)
         let canSend = (hasText || hasAttachments) && !isImportingAttachments && !voice.isActive
+        guard lastSendButtonCanSend != canSend else { return }
+        lastSendButtonCanSend = canSend
         sendButton.isEnabled = canSend
 
         let ink = UIColor(named: "PhoneInk") ?? .label
@@ -1929,11 +1985,14 @@ final class NativeChatComposerBarView: UIView,
             KeyboardDiagnosticsLog.record("markedCommit", details: "len=\(charLen)")
         } else {
             let now = ContinuousClock.now
+            let jumped = abs(charLen - lastLoggedCharLen) >= 4
             let shouldLog = charLen == 0
+                || jumped
                 || lastLoggedTextChangeAt == nil
                 || lastLoggedTextChangeAt!.duration(to: now) >= .seconds(1)
             if shouldLog {
                 lastLoggedTextChangeAt = now
+                lastLoggedCharLen = charLen
                 KeyboardDiagnosticsLog.record("textChange", details: "len=\(charLen) marked=\(isMarked)")
             }
         }
@@ -1966,20 +2025,43 @@ final class NativeChatComposerBarView: UIView,
 
     private func handleSendTap() {
         let finalText = flushComposerDraft(blur: false)
-        KeyboardDiagnosticsLog.record("send", details: "len=\((finalText as NSString).length)")
+        let finalLen = (finalText as NSString).length
         onSend()
+        let liveText = textView.text ?? ""
+        let liveLen = (liveText as NSString).length
+        var preservedLen = 0
         if let store {
-            if store.draft != (textView.text ?? "") {
+            if store.draft.isEmpty,
+               !finalText.isEmpty,
+               liveText.hasPrefix(finalText),
+               liveText.count > finalText.count {
+                // Preserve any trailing characters appended by a 3rd-party IME (e.g. WeType)
+                // during send instead of blindly wiping textView.text to "".
+                let trailing = String(liveText.dropFirst(finalText.count))
+                preservedLen = (trailing as NSString).length
+                applyExternalText(trailing)
+                commitDraftToBackingStore(trailing)
+            } else if store.draft != liveText {
                 applyExternalText(store.draft)
             }
             lastObservedExternalRevision = store.draftExternalRevision
         } else {
             let latestFallback = readFallbackText?() ?? fallbackExternalText
             fallbackExternalText = latestFallback
-            if latestFallback != (textView.text ?? "") {
+            if latestFallback.isEmpty,
+               !finalText.isEmpty,
+               liveText.hasPrefix(finalText),
+               liveText.count > finalText.count {
+                let trailing = String(liveText.dropFirst(finalText.count))
+                preservedLen = (trailing as NSString).length
+                applyExternalText(trailing)
+                commitDraftToBackingStore(trailing)
+            } else if latestFallback != liveText {
                 applyExternalText(latestFallback)
             }
         }
+        lastLoggedCharLen = textView.textStorage.length
+        KeyboardDiagnosticsLog.record("send", details: "len=\(finalLen) liveLen=\(liveLen) preserved=\(preservedLen)")
         syncObservedControls()
     }
 

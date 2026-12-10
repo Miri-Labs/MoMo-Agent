@@ -179,7 +179,7 @@ import XCTest
         let (_, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("gap.json")
         let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
-        await seed.refresh(); seed.setDraft("Hello"); let id = try seed.enqueue()
+        await seed.refresh(); seed.setDraft("Hello"); let id = try seed.enqueue(); seed.background()
         var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         var tasks = journal["tasks"] as! [[String: Any]]
         let session = tasks[0]["sessionID"] as! String
@@ -229,7 +229,7 @@ import XCTest
         let (wire, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("old.json")
         let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
-        seed.setDraft("Old message"); try seed.enqueue(); await seed.refresh()
+        seed.setDraft("Old message"); try seed.enqueue(); await seed.refresh(); seed.background()
         var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         var tasks = journal["tasks"] as! [[String: Any]]
         tasks[0]["sessionID"] = journal["sessionID"]
@@ -576,7 +576,7 @@ import XCTest
         let (_, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("old.json")
         let store = try RemoteTaskStore(file: file, connection: connection, client: client)
-        store.setDraft("Old request"); let id = try store.enqueue(); store.setDraft("Unsent draft"); store.flushDraft()
+        store.setDraft("Old request"); let id = try store.enqueue(); store.setDraft("Unsent draft"); store.background()
         var object = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         let legacy = "momo-legacy-session"
         object["schemaVersion"] = 1; object["sessionID"] = legacy
@@ -596,7 +596,7 @@ import XCTest
             let (wire, connection, client, folder) = try fixture()
             let file = folder.appendingPathComponent("old.json")
             let first = try RemoteTaskStore(file: file, connection: connection, client: client)
-            first.setDraft("Old unsent request"); let operation = try first.enqueue(); first.setDraft("Keep my draft"); first.flushDraft()
+            first.setDraft("Old unsent request"); let operation = try first.enqueue(); first.setDraft("Keep my draft"); first.background()
             var object = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
             object["schemaVersion"] = 1; object["sessionID"] = "momo-old-session"
             var tasks = object["tasks"] as! [[String: Any]]

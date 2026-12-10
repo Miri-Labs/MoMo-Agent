@@ -5382,7 +5382,7 @@ class SuperAgentGateway:
         return {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
-            "messages": self.store.page(before=top + 1),
+            "messages": self.store.page(before=top + 1, limit=50),
             **state,
         }
 

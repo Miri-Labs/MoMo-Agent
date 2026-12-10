@@ -2525,6 +2525,121 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         store3.flushDraft()
     }
 
+    func testWeTypeMidBootDockHoldsComposeAndSendPreservesLateArrivingSuffix() async throws {
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        // 1. While WeType is mid-boot at the 75pt accessory dock bar (overlap=75 < 120),
+        //    NativeComposerController must hold BOTH onCompose() and Avatar pause until didShow >= 120.
+        let tv = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        let hostVC = UIViewController()
+        hostVC.view.addSubview(tv)
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+
+        let controller = NativeComposerController()
+        controller.avatarPauseDelay = .milliseconds(80)
+        let editingState = ComposerEditingState()
+        controller.editingState = editingState
+        controller.attach(tv)
+        XCTAssertTrue(tv.becomeFirstResponder())
+
+        var composeCalls = 0
+        controller.handleFocusChange(true, onCompose: { composeCalls += 1 })
+        controller.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 75, width: window.bounds.width, height: 75),
+            isDidShow: true,
+            isDidHide: false
+        )
+        try await Task.sleep(for: .milliseconds(420))
+        XCTAssertEqual(composeCalls, 0, "onCompose must not fire while WeType is mid-boot at the 75pt dock bar")
+        XCTAssertFalse(editingState.isEditing, "Avatar pause must wait until full software keyboard settles")
+
+        // Once WeType finishes booting from 75pt -> 361pt via didChangeFrame (even without a second
+        // didShow), BOTH Avatar pause and onCompose fire cleanly once.
+        controller.handleKeyboardNotification(
+            name: "didChange",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 361, width: window.bounds.width, height: 361),
+            isDidShow: false,
+            isDidSettle: true,
+            isDidHide: false
+        )
+        XCTAssertTrue(editingState.isEditing)
+        XCTAssertEqual(composeCalls, 1)
+
+        // Hardware/Bluetooth keyboard staying at the 75pt shortcut bar still settles after dockBootMaxWait.
+        controller.handleFocusChange(false, onCompose: {})
+        controller.resetEditingState()
+        controller.dockBootMaxWait = .milliseconds(120)
+        var hwComposeCalls = 0
+        controller.handleFocusChange(true, onCompose: { hwComposeCalls += 1 })
+        controller.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 75, width: window.bounds.width, height: 75),
+            isDidShow: true,
+            isDidSettle: true,
+            isDidHide: false
+        )
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertEqual(hwComposeCalls, 1, "Hardware keyboard staying at 75pt dock must still settle onCompose after dockBootMaxWait")
+        XCTAssertTrue(editingState.isEditing, "Hardware keyboard staying at 75pt dock must still pause Avatar after dockBootMaxWait")
+        controller.detach(tv)
+
+        // 2. When a trailing sentence arrives into textView during Send (e.g. WeType fast-typing XPC
+        //    landing mid-send), NativeChatComposerBarView must preserve that trailing suffix instead
+        //    of wiping textView.text to "".
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let barController = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        var barRef: NativeChatComposerBarView?
+        let bar = NativeChatComposerBarView(
+            store: store,
+            controller: barController,
+            bridge: bridge,
+            onSend: {
+                _ = try? store.enqueue()
+                // Simulate late-arriving WeType insertText appending sentence #2 before send clear runs.
+                barRef?.textView.text = (barRef?.textView.text ?? "") + "第二句话也别丢。"
+            }
+        )
+        barRef = bar
+        let barVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        barVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: barVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: barVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: barVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+        window.rootViewController = barVC
+        window.makeKeyAndVisible()
+        barVC.view.layoutIfNeeded()
+
+        XCTAssertTrue(bar.textView.becomeFirstResponder())
+        bar.textView.insertText("第一句话。")
+        XCTAssertEqual(store.draft, "第一句话。")
+
+        let sendButton = try XCTUnwrap(
+            Self.findAllSubviews(ofType: UIButton.self, in: bar).first {
+                $0.accessibilityIdentifier == "assistant.send"
+            }
+        )
+        sendButton.sendActions(for: .touchUpInside)
+
+        XCTAssertEqual(store.tasks.last?.input, "第一句话。")
+        XCTAssertEqual(bar.textView.text, "第二句话也别丢。", "Late-arriving trailing text during send must be preserved in composer")
+        XCTAssertEqual(store.draft, "第二句话也别丢。", "Preserved trailing text must sync back into store.draft")
+        store.background()
+    }
+
     private func switchTabs(
         _ sequence: [Int],
         tbc: UITabBarController,

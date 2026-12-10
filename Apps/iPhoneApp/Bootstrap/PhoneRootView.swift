@@ -35,6 +35,7 @@ struct PhoneRootView: View {
                 todoFocusTask?.cancel()
                 todoFocusTask = nil
             }
+            runtime.setActiveTabIsChat(tab == .chat && !showingSettings)
             updateChatVisibility()
         }
         .onChange(of: showingSettings) { _, showing in
@@ -42,6 +43,7 @@ struct PhoneRootView: View {
                 todoFocusTask?.cancel()
                 todoFocusTask = nil
             }
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showing)
             updateChatVisibility()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -69,6 +71,7 @@ struct PhoneRootView: View {
             }
             #endif
             if runtime.remoteAgent.notifications.route.pending != nil { selectedTab = .chat; showingSettings = false }
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showingSettings)
             updateChatVisibility()
             if scenePhase == .active { await runtime.foreground() } else { await runtime.start() }
         }

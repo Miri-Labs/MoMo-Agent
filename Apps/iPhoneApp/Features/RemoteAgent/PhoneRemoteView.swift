@@ -334,6 +334,8 @@ private struct RemoteConversationView: View {
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
+            await agent.waitForColdLaunchQuietWindowIfNeeded()
+            guard !Task.isCancelled, agent.connectionManager.state == .ready else { return }
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
             async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
             await memories
@@ -448,6 +450,7 @@ private struct RemoteIdentityHeader: View {
         let avatarActive = active && !editingState.isEditing
         VStack(spacing: 6) {
             RemoteAvatar(size: isEmpty ? 144 : 84, active: avatarActive, expression: avatarExpression,
+                deferColdMount: true,
                 library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
             PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
                 .accessibilityIdentifier("personalAgent.name")
@@ -504,6 +507,9 @@ private struct PhoneTranscriptHost: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
+            },
+            onLoadOlder: {
+                Task { await store.loadOlderPage() }
             },
             onDismissKeyboard: onDismissKeyboard
         )
@@ -598,13 +604,14 @@ private struct RemoteAvatar: View {
     let size: CGFloat
     let active: Bool
     var expression: PersonalAgentExpression = .present
+    var deferColdMount = false
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
-        PersonalAgentSlot(size: size, active: active, expression: expression)
+        PersonalAgentSlot(size: size, active: active, expression: expression, deferColdMount: deferColdMount)
             .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 6)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {
