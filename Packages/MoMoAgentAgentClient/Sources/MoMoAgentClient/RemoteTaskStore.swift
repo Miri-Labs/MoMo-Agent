@@ -1577,6 +1577,11 @@ public final class RemoteTaskStore {
         }
     }
 
+    public func fetchAttachment(_ item: AgentAttachment) async throws -> AgentAttachment {
+        guard canContactServer else { throw CancellationError() }
+        return try await client.fetchAttachment(item)
+    }
+
     public func fetchWorkDetail(id: String) async throws -> ConversationWorkDetail {
         guard canContactServer else { throw CancellationError() }
         let detail = try await client.workDetail(id: id)

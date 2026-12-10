@@ -463,6 +463,73 @@ class SharedContextAndMemoryCLITests(unittest.TestCase):
 
 
 class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_deliverables_sync_as_cards_and_download_the_original_bytes(self):
+        from aiohttp.test_utils import make_mocked_request
+        from aiohttp.web import HTTPNotFound
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            connection = momo_agent.initialize(data, 19835)
+            with patch("superagent_gateway._allocate_loopback_port", return_value=19840):
+                gateway = SuperAgentGateway(data, connection, python_executable=Path(sys.executable),
+                                            base_env={}, manage_dsh=False)
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.db.close)
+            workspace = data / "workspace"
+            ticket = workspace / "synthetic-ticket"
+            ticket.mkdir()
+            video = workspace / "demo.MP4"
+            viewer = ticket / "viewer.html"
+            payloads = {
+                video.name: bytes(range(256)) * (6 * 4096),
+                viewer.name: b'<video controls src="data:video/mp4;base64,' + b'A' * 1_100_000 + b'"></video>',
+            }
+            video.write_bytes(payloads[video.name])
+            viewer.write_bytes(payloads[viewer.name])
+            (ticket / "oversize.mp4").touch()
+            with (ticket / "oversize.mp4").open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024 + 1)
+            outside = data / "other.mp4"
+            outside.write_bytes(b"synthetic")
+            (ticket / "unavailable.mp4").symlink_to(outside)
+
+            path = "/momo/v1/conversation/attachment"
+            def download(query, authenticated=True):
+                headers = {"Authorization": f"Bearer {gateway.api_key}"} if authenticated else {}
+                return gateway.handle_conversation(make_mocked_request(
+                    "GET", path + "?" + query, headers=headers, match_info={"tail": "/attachment"}))
+
+            result = gateway._deliver_outbound({
+                "id": "fixture-delivery", "channel": {"id": "fixture"}, "ticket_id": ticket.name,
+                "text": "Finished demo.MP4",
+            })
+            self.assertEqual(result.status, 200)
+            message = gateway.live_snapshot()["messages"]["data"][-1]
+            cards = message["attachments"]
+            self.assertEqual([(a["name"], a["media_type"]) for a in cards],
+                             [(video.name, "video/mp4"), (viewer.name, "text/html")])
+            events = gateway.store.events.after(0)
+            event = next(e for e in events if e["kind"] == "message.created")
+            self.assertEqual(event["message"]["attachments"], cards)
+            self.assertLess(len(json.dumps(events)), 16_384)
+            video.unlink()
+            viewer.unlink()
+            for card in cards:
+                expected = payloads[card["name"]]
+                self.assertEqual(card["byte_count"], len(expected))
+                self.assertEqual(card["asset_sha256"], hashlib.sha256(expected).hexdigest())
+                query = "sha256=" + card["asset_sha256"]
+                self.assertEqual(permitted_route("GET", path + "?" + query), (path + "?" + query, False, False))
+                self.assertIsNone(permitted_route("POST", path + "?" + query))
+                self.assertEqual((await download(query, authenticated=False)).status, 401)
+                response = await download(query)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.body, expected)
+            self.assertIsNone(permitted_route("GET", path + "?sha256=invalid"))
+            self.assertEqual((await download("sha256=invalid")).status, 400)
+            with self.assertRaises(HTTPNotFound):
+                await download("sha256=" + "0" * 64)
+
     async def test_long_recording_reference_preserves_exact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)

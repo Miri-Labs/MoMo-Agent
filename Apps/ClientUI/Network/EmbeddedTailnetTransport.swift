@@ -16,7 +16,7 @@ enum TailnetLane: String, CaseIterable {
                     || path.hasPrefix("/momo/v1/briefing/reading/image/")
                     || request.value(forHTTPHeaderField: "X-MoMo-Prefetch") == "1" {
             self = .stickers
-        } else if path == "/context/v1/audio/clip" || path == "/context/v1/audio/stream"
+        } else if path == "/momo/v1/conversation/attachment" || path == "/context/v1/audio/clip" || path == "/context/v1/audio/stream"
                     || (path.hasPrefix("/context/v1/voiceprints/profiles/") && path.hasSuffix("/audio")) {
             self = .playback
         } else if path == "/context/v1/audio/chunks" || path.hasPrefix("/context/v1/audio/chunks/")
