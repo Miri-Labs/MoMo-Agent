@@ -84,6 +84,10 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var active = false
     @ObservationIgnored private var backgroundInboxReads = 0
     @ObservationIgnored private var ancillaryStarted = false
+    @ObservationIgnored private var ancillaryStartTask: Task<Void, Never>?
+    @ObservationIgnored private var ancillaryContentRefresh: Task<Void, Never>?
+    @ObservationIgnored private var hasCompletedInitialColdAncillary = false
+    @ObservationIgnored var isChatTabPreferredForColdStart = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
     @ObservationIgnored private var requiresForceStreamResync = false
     @ObservationIgnored private var lastComposePrewarmAt: ContinuousClock.Instant?
@@ -301,6 +305,8 @@ final class PhoneRemoteAgent {
             let previousStore = store
             let previousConnection = connection
             contentRefresh?.cancel()
+            ancillaryStartTask?.cancel(); ancillaryStartTask = nil
+            ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
             onAudioRelayCancel?()
             connectionManager.reset(clearHistory: true)
             ancillaryStarted = false
@@ -830,6 +836,8 @@ final class PhoneRemoteAgent {
                 return false
             }
             contentRefresh?.cancel()
+            ancillaryStartTask?.cancel(); ancillaryStartTask = nil
+            ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
             onAudioRelayCancel?()
             contextDelivery.expire()
             let newNetwork = promoted.network == nil ? try AgentRTCTransport(connection: promoted, credential: key) : nil
@@ -942,17 +950,56 @@ final class PhoneRemoteAgent {
     private func startConnectedServices() {
         setFailure(nil)
         tailnet.diagnostics.recordLink("recovery", "authenticated", details: connectionManager.traceIDs)
+        notifications.foreground()
+        refreshChatContent()
+        onConnectionConfirmed?()
+        if isChatTabPreferredForColdStart && !hasCompletedInitialColdAncillary {
+            scheduleDeferredAncillaryStart()
+        } else {
+            startAncillaryConnectedServicesNow()
+        }
+    }
+
+    func ensureAncillaryServicesStarted() {
+        isChatTabPreferredForColdStart = false
+        guard active, connectionManager.state == .ready else { return }
+        if !ancillaryStarted {
+            ancillaryStartTask?.cancel()
+            ancillaryStartTask = nil
+            startAncillaryConnectedServicesNow()
+        }
+    }
+
+    func waitForColdLaunchQuietWindowIfNeeded() async {
+        guard isChatTabPreferredForColdStart, !hasCompletedInitialColdAncillary, !ancillaryStarted else { return }
+        for _ in 0..<15 {
+            if !isChatTabPreferredForColdStart || hasCompletedInitialColdAncillary || ancillaryStarted { return }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+    }
+
+    private func scheduleDeferredAncillaryStart() {
+        guard !ancillaryStarted, ancillaryStartTask == nil else { return }
+        ancillaryStartTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            guard let self, !Task.isCancelled, self.active, self.connectionManager.state == .ready else { return }
+            self.ancillaryStartTask = nil
+            self.startAncillaryConnectedServicesNow()
+        }
+    }
+
+    private func startAncillaryConnectedServicesNow() {
+        hasCompletedInitialColdAncillary = true
         if !ancillaryStarted {
             ancillaryStarted = true
             if active, store?.canContactServer == true {
                 context?.foreground()
             }
-            deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground(); notifications.foreground()
+            deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground()
             lifeIllustrations.startPolling()
             contextDelivery.request()
         }
-        refreshConnectedContent()
-        onConnectionConfirmed?()
+        refreshAncillaryConnectedContent()
         // Pre-warm the compact voiceprint roster silently in the background so opening the
         // speaker picker renders immediately with zero blank loading spinner.
         Task { [weak self] in
@@ -1022,17 +1069,29 @@ final class PhoneRemoteAgent {
         }
     }
 
-    private func refreshConnectedContent() {
+    private func refreshChatContent() {
         contentRefresh?.cancel()
         let forceResync = requiresForceStreamResync
         requiresForceStreamResync = false
-        contentRefresh = Task { [weak store, weak sync = context, weak reading = interestReading] in
+        contentRefresh = Task { [weak store] in
             guard let store, !Task.isCancelled else { return }
-            async let chat: Void = store.retryConnection(ifNeeded: !forceResync)
+            await store.retryConnection(ifNeeded: !forceResync)
+        }
+    }
+
+    private func refreshAncillaryConnectedContent() {
+        ancillaryContentRefresh?.cancel()
+        ancillaryContentRefresh = Task { [weak sync = context, weak reading = interestReading] in
+            guard !Task.isCancelled else { return }
             async let memories: Void = sync?.refreshMemories() ?? ()
             async let interest: Void = reading?.refresh(minimumInterval: 60) ?? ()
-            await chat; await memories; await interest
+            await memories; await interest
         }
+    }
+
+    private func refreshConnectedContent() {
+        refreshChatContent()
+        refreshAncillaryConnectedContent()
     }
 
     private func hasBackgroundBudget(minimumSeconds: TimeInterval) -> Bool {
@@ -1124,6 +1183,8 @@ final class PhoneRemoteAgent {
         let wasOffline = connectionManager.isOffline
         active = false
         contentRefresh?.cancel()
+        ancillaryStartTask?.cancel(); ancillaryStartTask = nil
+        ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
         connectionManager.background()
         ancillaryStarted = false
         context?.stopPolling(); deviceTelemetry?.background(); health?.background(); sources?.background(); notifications.background()
@@ -1382,6 +1443,8 @@ final class PhoneRemoteAgent {
                 opened.onAuthenticationRequired = { [weak self, weak opened] in
                     guard let self, let opened, self.store === opened else { return }
                     self.contentRefresh?.cancel()
+                    self.ancillaryStartTask?.cancel(); self.ancillaryStartTask = nil
+                    self.ancillaryContentRefresh?.cancel(); self.ancillaryContentRefresh = nil
                     self.connectionManager.reset(authenticationRequired: true)
                     self.ancillaryStarted = false
                     self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
@@ -1403,7 +1466,7 @@ final class PhoneRemoteAgent {
                 tasks = opened
             }
             interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
-            let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, configuration: configuration, transport: route, sharedClient: sharedDataClient)
+            let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, configuration: configuration, transport: route, sharedClient: sharedDataClient, deferHeavyDiskLoad: true)
             sync.configurationFingerprint = transcriptionFingerprint
             let telemetry = try? PhoneDeviceTelemetrySync(
                 directory: directory,

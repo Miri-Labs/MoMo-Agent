@@ -300,9 +300,10 @@ extension AgentClient {
         try JSONDecoder().decode(ConversationPage.self, from: await request(path: ["momo", "v1", "conversation", "messages"],
             query: [.init(name: "after", value: String(cursor)), .init(name: "limit", value: "100")]))
     }
-    func conversationMessages(before cursor: Int) async throws -> ConversationPage {
-        try JSONDecoder().decode(ConversationPage.self, from: await request(path: ["momo", "v1", "conversation", "messages"],
-            query: [.init(name: "before", value: String(cursor)), .init(name: "limit", value: "100")]))
+    public func conversationMessages(before cursor: Int, limit: Int = 50) async throws -> ConversationPage {
+        let clampedLimit = max(1, min(100, limit))
+        return try JSONDecoder().decode(ConversationPage.self, from: await request(path: ["momo", "v1", "conversation", "messages"],
+            query: [.init(name: "before", value: String(cursor)), .init(name: "limit", value: String(clampedLimit))]))
     }
     public func conversationRuns() async throws -> [AgentRun] {
         try await conversationRunSnapshot().data

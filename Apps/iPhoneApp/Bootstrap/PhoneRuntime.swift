@@ -50,6 +50,9 @@ final class PhoneRuntime {
     @ObservationIgnored private var audioMaintenanceRequested = false
     @ObservationIgnored private var obsoleteArtifactsRemoved = false
     @ObservationIgnored private var libraryPresentationDeferred = false
+    @ObservationIgnored private var isChatTabActive = false
+    @ObservationIgnored private var deferredLibraryTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredLibraryCompletionTask: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios", category: "LibraryRefresh")
 #if DEBUG
     @ObservationIgnored var uiTestConfiguration: PhoneUITestConfiguration?
@@ -184,6 +187,19 @@ final class PhoneRuntime {
         }
     }
 
+    func setActiveTabIsChat(_ active: Bool) {
+        isChatTabActive = active
+        remoteAgent.isChatTabPreferredForColdStart = active
+        if !active {
+            remoteAgent.ensureAncillaryServicesStarted()
+            if isForeground, libraryPresentationDeferred {
+                deferredLibraryTask?.cancel()
+                deferredLibraryTask = nil
+                _ = startOrJoinDeferredForegroundLibraryWork()
+            }
+        }
+    }
+
     func activateTransportIfNeeded() {
         guard !transportActivated, let transport else { return }
         transportActivated = true
@@ -241,19 +257,25 @@ final class PhoneRuntime {
             let coldStartStartedMs = APIPerformanceMonitor.uptimeMilliseconds()
             try await archive.recoverInterruptedJobs()
             try await archive.recoverPendingExpirations()
-            if backgroundOnly, !isForeground { libraryPresentationDeferred = true }
-            else { try await prepareLibraryPresentation(coldStartStartedMs: coldStartStartedMs) }
+            let deferForChat = !backgroundOnly && isForeground && isChatTabActive
+            if (backgroundOnly && !isForeground) || deferForChat {
+                libraryPresentationDeferred = true
+            } else {
+                try await prepareLibraryPresentation(coldStartStartedMs: coldStartStartedMs)
+            }
             ready = true
-            if isForeground { playback.requestWaveformPreparation() }
+            if isForeground, !deferForChat { playback.requestWaveformPreparation() }
             activateTransportIfNeeded()
-            await receiver.reconcile()
-            remoteAgent.updateWatchStatus(receiver.currentWatchStatus)
-            remoteAgent.sourcesChanged()
-            await uploader.refreshCounts()
-            if isForeground {
-                uploader.foreground()
-            } else if uploader.hasPendingWork {
-                remoteAgent.contextDelivery.request()
+            if !deferForChat {
+                await receiver.reconcile()
+                remoteAgent.updateWatchStatus(receiver.currentWatchStatus)
+                remoteAgent.sourcesChanged()
+                await uploader.refreshCounts()
+                if isForeground {
+                    uploader.foreground()
+                } else if uploader.hasPendingWork {
+                    remoteAgent.contextDelivery.request()
+                }
             }
         } catch { failure = String(localized: "本机资料恢复未完成：\(error.localizedDescription)") }
     }
@@ -333,6 +355,10 @@ final class PhoneRuntime {
         await earphone?.foreground()
         transport?.allowControlReplay()
         requestWatchStatus(viewing: false)
+        if isChatTabActive, libraryPresentationDeferred {
+            scheduleDeferredForegroundLibraryWork()
+            return
+        }
         await receiver.reconcile()
         remoteAgent.updateWatchStatus(receiver.currentWatchStatus)
         uploader.foreground()
@@ -345,6 +371,51 @@ final class PhoneRuntime {
             let needsFullFileCheck = lastFullFileReconciliationAt.map { Date().timeIntervalSince($0) >= 300 } ?? true
             await refresh(reconcileFiles: needsFullFileCheck)
             guard isForeground else { return }
+        }
+        playback.requestWaveformPreparation()
+    }
+
+    private func scheduleDeferredForegroundLibraryWork() {
+        guard deferredLibraryCompletionTask == nil else { return }
+        deferredLibraryTask?.cancel()
+        deferredLibraryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, !Task.isCancelled, self.isForeground else { return }
+            self.deferredLibraryTask = nil
+            await self.startOrJoinDeferredForegroundLibraryWork().value
+        }
+    }
+
+    @discardableResult
+    private func startOrJoinDeferredForegroundLibraryWork() -> Task<Void, Never> {
+        if let existing = deferredLibraryCompletionTask {
+            return existing
+        }
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.deferredLibraryCompletionTask = nil }
+            await self.completeDeferredForegroundLibraryWork()
+        }
+        deferredLibraryCompletionTask = task
+        return task
+    }
+
+    private func completeDeferredForegroundLibraryWork() async {
+        guard ready, isForeground else { return }
+        let wasDeferred = libraryPresentationDeferred
+        await receiver.reconcile()
+        remoteAgent.updateWatchStatus(receiver.currentWatchStatus)
+        await uploader.refreshCounts()
+        guard isForeground else { return }
+        uploader.foreground()
+        if wasDeferred, libraryPresentationDeferred {
+            do { try await prepareLibraryPresentation() }
+            catch {
+                refreshFailure = String(localized: "资料界面尚未更新：\(error.localizedDescription)")
+                return
+            }
+            guard isForeground else { return }
+            libraryPresentationDeferred = false
         }
         playback.requestWaveformPreparation()
     }
@@ -368,6 +439,10 @@ final class PhoneRuntime {
         guard isForeground else { return }
         isForeground = false
         pendingForegroundBatchFlush = false
+        deferredLibraryTask?.cancel()
+        deferredLibraryTask = nil
+        deferredLibraryCompletionTask?.cancel()
+        deferredLibraryCompletionTask = nil
         audioMaintenanceFollowUp?.cancel()
         audioMaintenanceFollowUp = nil
         uploader.background()
@@ -376,6 +451,10 @@ final class PhoneRuntime {
 
     func background() async {
         guard !isForeground else { return }
+        deferredLibraryTask?.cancel()
+        deferredLibraryTask = nil
+        deferredLibraryCompletionTask?.cancel()
+        deferredLibraryCompletionTask = nil
         libraryPresentationDeferred = true
         uploader.background()
         remoteAgent.background()
@@ -409,7 +488,11 @@ final class PhoneRuntime {
         // Render local SQLite timeline immediately; never block Transcripts tab appearance
         // behind a multi-second DERP sync. Remote transcript arrival triggers `onTranscriptsUpdated`.
         await library.timeline.refresh()
-        if !library.hasLoadedOnce {
+        if libraryPresentationDeferred || deferredLibraryCompletionTask != nil {
+            deferredLibraryTask?.cancel()
+            deferredLibraryTask = nil
+            await startOrJoinDeferredForegroundLibraryWork().value
+        } else if !library.hasLoadedOnce {
             await library.refresh(inspectFiles: false)
         }
         if remoteAgent.connectionManager.permitsForegroundTransfers {

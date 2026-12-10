@@ -1121,6 +1121,62 @@ def main() -> int:
         "RemoteTaskStore.swift: diagnostic timestamps deliveryStartedAt/sourcesPreparedAt must piggyback on firstAttemptAt persist instead of writing full tasks.json synchronously",
     )
 
+    # 32. Chat cold-launch & WeType fast-typing decoupling invariants:
+    #     - Off-main/lazy hydration for context.json (15+ MB), memories-cache.json, and recording-summaries.json
+    #     - Tiny WAL OutboxWriter (`tasks.json.outbox`) on send/submit/SSE instead of synchronous multi-MB tasks.json rewrites
+    #     - Chat-first cold start (deferred non-Chat library/ancillary sync storm, 25-row placeholder transcript, deferred Avatar WKWebView)
+    #     - WeType 75pt dock-only boot guard + prefix-preserving send clear
+    check(
+        "deferHeavyDiskLoad: Bool = false" in phone_context_sync
+        and "func ensureSourcesHydrated() async throws" in phone_context_sync
+        and "func ensureMemoriesHydrated() async" in phone_context_sync
+        and "deferHeavyDiskLoad: true" in phone_remote_agent_swift
+        and "deferDiskLoad: Bool = false" in rec_summaries
+        and "func ensureHydrated() async throws" in rec_summaries,
+        "PhoneContextSync + PhoneRecordingSummaries + PhoneRemoteAgent: must defer multi-MB context.json/memories-cache/recording-summaries disk decoding off MainActor on cold launch",
+    )
+    check(
+        "private final class OutboxWriter:" in remote_store
+        and "private func persistOutbox(" in remote_store
+        and "outboxCursorBlockedGeneration" in remote_store
+        and 'journalFile.appendingPathExtension("outbox")' in remote_store,
+        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny OutboxWriter WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
+    )
+    check(
+        "func setActiveTabIsChat(_ active: Bool)" in phone_runtime
+        and "scheduleDeferredForegroundLibraryWork()" in phone_runtime
+        and "scheduleDeferredAncillaryStart()" in phone_remote_agent_swift
+        and "func ensureAncillaryServicesStarted()" in phone_remote_agent_swift
+        and "snapshot.messages.suffix(25)" in chat_renderer
+        and "PersonalAgentActorColdMountGate" in brand_swift,
+        "Cold-launch Chat isolation: must defer non-Chat Library/ancillary sync storms, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
+    )
+    chat_snapshot = read("Apps/ClientUI/ChatRenderSnapshot.swift")
+    desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
+    chat_html = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/index.html")
+    check(
+        "public static let persistedHotTailLimit = 50" in remote_store
+        and "public func loadOlderPage(" in remote_store
+        and "private static func trimToHotTail(" in remote_store
+        and "self.store.page(before=top + 1, limit=50)" in gateway_py
+        and "var hasOlderMessages = false" in chat_snapshot
+        and "var loadingOlderMessages = false" in chat_snapshot
+        and "await store.loadOlderPage()" in phone_remote_view
+        and "await store.loadOlderPage()" in desktop_views
+        and 'case "loadOlder":' in chat_renderer
+        and "function scheduleLoadOlderIfNeeded()" in chat_js
+        and 'id="history-loader"' in chat_html,
+        "Dots-style end-to-end cursor chat pagination: Mac live_snapshot (50) + RemoteTaskStore hot-tail disk cache (50) + on-demand loadOlderPage() wired into iPhone/Mac ChatRendererView and chat.js (scrollY<=200 debounce + auto-fill + zero-jump anchor + #history-loader)",
+    )
+    check(
+        "isMidDockOnlyKeyboardBoot" in composer_surface_swift
+        and "dockBootMaxWait" in composer_surface_swift
+        and "isDidSettle" in composer_surface_swift
+        and "liveText.hasPrefix(finalText)" in composer_surface_swift
+        and "lastHasStoreForAttachmentButton" in composer_surface_swift,
+        "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

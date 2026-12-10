@@ -1754,7 +1754,10 @@ private struct DesktopChatTranscriptStage: View {
     let onError: (String) -> Void
 
     var body: some View {
-        let snapshot = ChatRenderSnapshot(store: store, readingPosition: readingPosition)
+        let snapshot = ChatRenderSnapshot(
+            store: store,
+            readingPosition: readingPosition
+        )
         ChatRendererView(
             snapshot: snapshot,
             composerScroll: composerScroll,
@@ -1784,6 +1787,9 @@ private struct DesktopChatTranscriptStage: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
+            },
+            onLoadOlder: {
+                Task { await store.loadOlderPage() }
             }
         )
         .frame(maxWidth: 760)
