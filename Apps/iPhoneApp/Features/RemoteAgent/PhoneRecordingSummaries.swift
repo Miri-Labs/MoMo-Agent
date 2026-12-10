@@ -38,17 +38,19 @@ final class PhoneRecordingSummaries {
         let windowID: TimelineWindowID
         var window: TimelineWindow?
         var receipt: RemoteSummaryReceipt?
+        var userRequested: Bool
         let strippedLegacyWindow: Bool
 
         init(window: TimelineWindow, receipt: RemoteSummaryReceipt? = nil) {
             self.windowID = window.id
             self.window = PhoneRecordingSummaries.isTerminal(receipt?.state) ? nil : window
             self.receipt = receipt
+            self.userRequested = true
             self.strippedLegacyWindow = false
         }
 
         private enum CodingKeys: String, CodingKey {
-            case windowID, window, receipt
+            case windowID, window, receipt, userRequested
         }
 
         init(from decoder: Decoder) throws {
@@ -65,6 +67,7 @@ final class PhoneRecordingSummaries {
                     DecodingError.Context(codingPath: container.codingPath, debugDescription: "Missing windowID and window")
                 )
             }
+            self.userRequested = try container.decodeIfPresent(Bool.self, forKey: .userRequested) ?? false
             self.receipt = decodedReceipt
             let terminal = PhoneRecordingSummaries.isTerminal(decodedReceipt?.state)
             self.window = terminal ? nil : decodedWindow
@@ -192,14 +195,20 @@ final class PhoneRecordingSummaries {
             eligible.map { ($0, $0.summaryRevision) }
         }.value
         var updated = saved
+        var changed = false
         for (window, revision) in revisionsByWindow where valid.contains(revision) {
             if updated.items[revision] == nil {
                 // Coalesce superseded windows before admission; already accepted jobs stay on Mac.
                 updated.items = updated.items.filter { $0.value.windowID != window.id }
                 updated.items[revision] = Item(window: window)
+                changed = true
+            } else if updated.items[revision]?.userRequested == false, updated.items[revision]?.receipt?.state != "done" {
+                // Opening an old queued window gives this revision explicit priority.
+                updated.items[revision] = Item(window: window)
+                changed = true
             }
         }
-        if updated.items.keys != saved.items.keys {
+        if changed {
             idlePollStreak = 0
             lastValidatedToken = nil
             try await commitAsync(updated)
@@ -307,13 +316,13 @@ final class PhoneRecordingSummaries {
                     do {
                         receipt = try await client.recordingSummary(id: id)
                     } catch let AgentClientError.http(status, _, _, _) where status == 404 || status == 409 {
-                        receipt = try await client.summarizeRecording(libraryID: saved.libraryID, windowID: window.id.key, revision: revision, text: window.text)
+                        receipt = try await client.summarizeRecording(libraryID: saved.libraryID, windowID: window.id.key, revision: revision, text: window.text, userRequested: item.userRequested)
                     }
                 } else {
-                    receipt = try await client.summarizeRecording(libraryID: saved.libraryID, windowID: window.id.key, revision: revision, text: window.text)
+                    receipt = try await client.summarizeRecording(libraryID: saved.libraryID, windowID: window.id.key, revision: revision, text: window.text, userRequested: item.userRequested)
                 }
                 guard receipt.revision == revision, item.receipt == nil || item.receipt?.id == receipt.id,
-                      ["pending", "running", "done", "needs_review", "superseded"].contains(receipt.state),
+                      ["pending", "running", "waiting_provider", "done", "needs_review", "superseded"].contains(receipt.state),
                       receipt.state != "done" || receipt.text?.isEmpty == false else { throw AgentClientError.invalidResponse }
                 // Re-validate against SQLite ONLY when archive.sqlite actually mutated while the
                 // network request was in flight, avoiding N redundant full timelineDay rebuilds.
