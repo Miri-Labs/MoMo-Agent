@@ -509,8 +509,13 @@ struct LifeIllustrationBareStickerImage: View {
 
 extension LifeIllustrationStore {
     var settingsRowStatus: String {
-        if settings.supported { return String(localized: "Codex 订阅可用") }
+        if settings.supported {
+            return settings.provider == "custom" ? String(localized: "自定义 API 可用") : String(localized: "Codex 订阅可用")
+        }
         if settings.provider == "anthropic" { return String(localized: "Claude 订阅暂不支持") }
+        if settings.provider == "custom" && settings.serviceStatus == "unsupported_provider" {
+            return String(localized: "当前 API 暂不支持")
+        }
         if !isConfigured { return String(localized: "连接 Mac 后可用") }
         if !hasLoadedSettings { return isRefreshing ? String(localized: "正在同步…") : String(localized: "连接 Mac 后同步") }
         if settings.serviceStatus == "unavailable" { return String(localized: "暂不可用") }
@@ -518,9 +523,14 @@ extension LifeIllustrationStore {
     }
 
     var settingsDetailStatus: String {
-        if settings.supported { return String(localized: "Codex 订阅可用") }
+        if settings.supported {
+            return settings.provider == "custom" ? String(localized: "自定义 API 可用") : String(localized: "Codex 订阅可用")
+        }
         if settings.provider == "anthropic" {
             return String(localized: "Claude 订阅暂不支持，切换为 Codex 订阅后可用。")
+        }
+        if settings.provider == "custom" && settings.serviceStatus == "unsupported_provider" {
+            return String(localized: "当前自定义 API 或模型不支持 Responses 生图，可切换为 Codex 订阅或兼容代理。")
         }
         if !isConfigured { return String(localized: "连接 Mac 后可用") }
         if !hasLoadedSettings { return isRefreshing ? String(localized: "正在同步…") : String(localized: "连接 Mac 后同步") }
