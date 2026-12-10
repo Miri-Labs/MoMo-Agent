@@ -427,24 +427,27 @@ class AgyAuthProvider:
                 else AgyAcpClient(binary=cli, cwd=work_dir)
             )
             try:
-                # Total worst-case budget (15 + 15 + 18 = 48s) fits comfortably inside Swift's 60s verify timeout.
-                client.start(init_timeout=15.0)
+                # Single bounded 45s budget (12 + 12 + 18 + 1.5 <= 43.5s) fits comfortably inside Swift's 60s verify timeout.
+                deadline = time.monotonic() + 45.0
+                client.start(init_timeout=12.0)
+                rem_new = max(1.0, min(12.0, deadline - time.monotonic()))
                 sid = client.new_session(
                     cwd=work_dir,
                     model=model,
                     system_prompt_append="Connection test only. Reply OK without calling any tools.",
-                    timeout=15.0,
+                    timeout=rem_new,
                 )
                 try:
+                    rem_prompt = max(1.0, min(18.0, deadline - time.monotonic()))
                     turn = client.prompt(
                         sid,
                         "Connection test. Reply OK.",
                         policy=DenyAllPolicy(),
-                        timeout=18.0,
+                        timeout=rem_prompt,
                     )
                 finally:
                     with contextlib.suppress(Exception):
-                        client.close_session(sid, timeout=3.0)
+                        client.close_session(sid, timeout=1.5)
                 if not turn.text.strip():
                     raise ModelSetupError("Antigravity 没有完成连接验证，请重试。")
             except ModelSetupError:

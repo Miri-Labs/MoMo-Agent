@@ -1,7 +1,8 @@
-"""Isolated read-only Dream memory curation for AGY with host-side atomic MoMoMemory commit.
+"""Isolated read-only Dream memory curation for AGY with native HTTP MCP reads and host-side atomic commit.
 
-The ACP session runs strictly under ReadOnlyPolicy on its own dedicated ACP client (never blocking
-recording summary or morning briefing pools). It reads evidence via bounded host-mediated read ops
+The ACP session runs strictly under McpOnlyPolicy on its own dedicated ACP client (never blocking
+recording summary or morning briefing pools). It reads evidence natively via official ACP HTTP MCP
+(either AgyGateway's read-only capability endpoint or an ephemeral per-run loopback MCP server)
 and emits structured JSON proposals, which the host validates and commits atomically via
 `SuperAgentGateway._run_memory_tool_op`, preserving `record_superagent_memory_write`,
 `auto_link_voiceprint_memory_file`, and `verify_review_receipt`.
@@ -14,10 +15,17 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
-from .acp_client import AgyAcpClient, ReadOnlyPolicy
+from .acp_client import AgyAcpClient, McpOnlyPolicy
+from .mcp_bridge import (
+    DREAM_MCP_READ_TOOLS,
+    EphemeralMcpHttpServer,
+    dream_readonly_tool_specs,
+    execute_memory_mcp_op,
+)
 from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, extract_json_payload
 
 DREAM_READ_OPS: frozenset[str] = frozenset({
@@ -98,48 +106,49 @@ def _default_host_memory_op(data_dir: Path, op: str, args: dict[str, Any], *, se
 def _build_dream_system_prompt() -> str:
     return (
         "你是 MoMo Agent 的闲时记忆整理器（Dream Memory Review），运行在严格只读沙盒中。\n"
-        "禁止直接用文件系统或 shell 工具修改任何文件。\n"
-        "请通过严格单条纯 JSON（不要 Markdown 代码围栏）与宿主协作：\n"
-        "1. 若需进一步读取记忆活页、分页证据或录音详情，输出：\n"
-        '   {"read_requests": [{"op": "list_memory_notebooks|read_memory_notebook|read_daily_evidence|list_recordings|read_recording|list_connector_activity|list_people_roster|session_search|search_memory|read_memory_evidence", "args": {...}}]}\n'
-        "2. 当整理完毕，输出所有待宿主原子落盘的变更提案及最终回执：\n"
-        "   {\n"
-        '     "proposals": [\n'
-        '       {"op": "memory", "args": {"action": "add|replace|remove", "target": "memory|user", "content": "..."}},\n'
-        '       {"op": "notebook", "args": {"action": "write|move|remove", "path": "people/alice.md", "title": "...", "content": "...", "mode": "replace"}},\n'
-        '       {"op": "relabel_speakers", "args": {"source_id": "...", "target_speaker": "...", "from_speaker": "...", "scope": "cluster", "span_ids": [], "reason": "...", "importance": "incidental", "benefit": "...", "supporting_source_ids": []}}\n'
-        "     ],\n"
-        '     "memory_review": {"outcome": "updated|no_change", "reason": "简明说明保存、合并或无需改动的原因"}\n'
-        "   }\n"
+        "禁止使用 shell 或文件系统工具读取或修改任何文件。\n"
+        "如需进一步读取分页证据、活页笔记、录音原文、外部消息、人物名录、聊天记录或手机上下文，"
+        "请直接调用已接入的只读 MoMo Host MCP 工具：\n"
+        "- `momo_read_daily_evidence`、`momo_list_notebooks`、`momo_read_notebook`\n"
+        "- `momo_list_recordings`、`momo_read_recording`、`momo_search_recordings`\n"
+        "- `momo_list_connector_activity`、`momo_list_people_roster`、`momo_session_search`\n"
+        "- `momo_phone_context`、`momo_search_memory`、`momo_read_memory_evidence`\n"
+        "完成全部查证后，只输出一条纯 JSON 对象（不要 Markdown 代码围栏或额外说明），由宿主校验后原子落盘：\n"
+        "{\n"
+        '  "proposals": [\n'
+        '    {"op": "memory", "args": {"action": "add|replace|remove", "target": "memory|user", "content": "..."}},\n'
+        '    {"op": "notebook", "args": {"action": "write|move|remove", "path": "people/alice.md", "title": "...", "content": "...", "mode": "replace"}},\n'
+        '    {"op": "relabel_speakers", "args": {"source_id": "...", "target_speaker": "...", "from_speaker": "...", "scope": "cluster", "span_ids": [], "reason": "...", "importance": "incidental", "benefit": "...", "supporting_source_ids": []}}\n'
+        "  ],\n"
+        '  "memory_review": {"outcome": "updated|no_change", "reason": "简明说明保存、合并或无需改动的原因"}\n'
+        "}\n"
         "若无需任何修改，proposals 填 [] 且 memory_review.outcome 填 no_change。"
     )
 
 
 class AgyDreamRunner:
-    """Runs isolated read-only Dream curation via AGY ACP and commits validated proposals through MoMoMemory."""
+    """Runs isolated read-only Dream curation via AGY ACP native MCP and commits validated proposals via MoMoMemory."""
 
     def __init__(
         self,
         data_dir: Path,
         *,
         run_tool_op: Callable[..., dict[str, Any]] | None = None,
-        momo_cli_path: Path | None = None,
         pool: AgyAcpPool | None = None,
         client_factory: Callable[[Path], AgyAcpClient] | None = None,
         env: dict[str, str] | None = None,
         add_dirs: Sequence[Path] = (),
+        mcp_servers: Sequence[dict[str, Any]] = (),
         model: str = "",
-        max_read_rounds: int = 6,
     ) -> None:
         self.data_dir = Path(data_dir)
         self._run_tool_op = run_tool_op
-        self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
         self._pool = pool
         self._client_factory = client_factory
         self._env = dict(env) if env is not None else None
         self._add_dirs = tuple(Path(d) for d in add_dirs)
+        self._mcp_servers = tuple(mcp_servers)
         self._explicit_model = model
-        self.max_read_rounds = max(1, int(max_read_rounds))
 
     def _resolve_model(self) -> str:
         # Default Dream curation to the fast/light Gemini model unless explicitly overridden.
@@ -164,11 +173,9 @@ class AgyDreamRunner:
         from momo_memory import memory_home
 
         sys_prompt = _build_dream_system_prompt()
-        policy = ReadOnlyPolicy(
-            allowed_read_roots=(self.data_dir / "workspace",),
-            momo_cli_path=self.momo_cli_path,
-        )
+        policy = McpOnlyPolicy(allowed_tools=DREAM_MCP_READ_TOOLS, allowed_servers=("momo",))
         model = self._resolve_model()
+        last_update_beat = [0.0]
 
         def _beat() -> None:
             if stop is not None and stop.is_set():
@@ -176,64 +183,77 @@ class AgyDreamRunner:
             if heartbeat is not None:
                 heartbeat()
 
+        def _on_update(su: dict[str, Any]) -> None:
+            if stop is not None and stop.is_set():
+                return
+            now = time.monotonic()
+            utype = str(su.get("sessionUpdate") or "")
+            if utype in ("tool_call", "tool_call_update") or (now - last_update_beat[0]) >= 2.0:
+                last_update_beat[0] = now
+                if heartbeat is not None:
+                    heartbeat()
+
         def _apply_proposals(raw_proposals: Any) -> list[dict[str, Any]]:
-            results: list[dict[str, Any]] = []
             if not isinstance(raw_proposals, list):
-                return results
-            for entry in raw_proposals:
+                return []
+            # Validate every proposal upfront so a malformed later entry never leaves partial writes.
+            validated = [validate_dream_proposal(entry) for entry in raw_proposals]
+            results: list[dict[str, Any]] = []
+            for op, args in validated:
                 _beat()
-                op, args = validate_dream_proposal(entry)
                 res = self._exec_host_op(op, args, session_id=session_id)
                 results.append({"op": op, "result": res})
             return results
 
+        def _ephemeral_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> Any:
+            _beat()
+            return execute_memory_mcp_op(
+                lambda host_op, host_args: self._exec_host_op(host_op, host_args, session_id=session_id),
+                tool_name,
+                tool_args,
+            )
+
         def _run_session(client: AgyAcpClient, sid: str) -> str:
             next_input = prompt
-            correction_used = False
-
-            for _round in range(self.max_read_rounds + 2):
+            for attempt in range(2):
                 _beat()
-                turn = client.prompt(sid, next_input, policy=policy, timeout=180.0, stop=stop)
+                turn = client.prompt(
+                    sid,
+                    next_input,
+                    policy=policy,
+                    timeout=300.0 if attempt == 0 else 120.0,
+                    stop=stop,
+                    on_update=_on_update,
+                )
                 _beat()
                 raw_text = turn.text.strip()
                 try:
                     parsed = extract_json_payload(raw_text, prefer_object=True)
-                except ValueError:
-                    parsed = None
+                except ValueError as err:
+                    if attempt == 0:
+                        next_input = (
+                            f"Host failed to parse JSON output ({err}). "
+                            'Return ONLY one raw JSON object (no Markdown fences): '
+                            '{"proposals": [...], "memory_review": {"outcome": "updated|no_change", "reason": "..."}}.'
+                        )
+                        continue
+                    raise InvalidReviewReceipt(f"Dream output is not valid JSON: {err}") from err
 
-                if (
-                    isinstance(parsed, dict)
-                    and isinstance(parsed.get("read_requests"), list)
-                    and parsed["read_requests"]
-                    and not parsed.get("memory_review")
-                ):
-                    read_results: list[dict[str, Any]] = []
-                    for req in parsed["read_requests"][:8]:
-                        if not isinstance(req, dict):
-                            continue
-                        rop = str(req.get("op") or "").strip()
-                        rargs = req.get("args") if isinstance(req.get("args"), dict) else {}
-                        if rop not in DREAM_READ_OPS:
-                            read_results.append({"op": rop, "error": f"Read op '{rop}' is not permitted"})
-                            continue
-                        try:
-                            read_results.append({"op": rop, "result": self._exec_host_op(rop, rargs, session_id=session_id)})
-                        except Exception as exc:
-                            read_results.append({"op": rop, "error": str(exc)})
-                    next_input = (
-                        "Host read_results:\n"
-                        + json.dumps(read_results, ensure_ascii=False)[:24000]
-                        + "\nContinue reading if necessary, or return your final proposals + memory_review JSON."
-                    )
-                    continue
+                if not isinstance(parsed, dict):
+                    if attempt == 0:
+                        next_input = (
+                            "Host expected a JSON object. Return ONLY one raw JSON object: "
+                            '{"proposals": [...], "memory_review": {"outcome": "updated|no_change", "reason": "..."}}.'
+                        )
+                        continue
+                    raise InvalidReviewReceipt("Dream output must be a JSON object")
 
                 commit_results: list[dict[str, Any]] = []
-                if isinstance(parsed, dict) and parsed.get("proposals"):
+                if parsed.get("proposals"):
                     try:
                         commit_results = _apply_proposals(parsed["proposals"])
                     except ValueError as err:
-                        if not correction_used:
-                            correction_used = True
+                        if attempt == 0:
                             next_input = (
                                 f"Host rejected invalid proposal ({err}). "
                                 "Fix the proposal fields (safe relative paths only, valid op/args) and return valid JSON."
@@ -241,7 +261,7 @@ class AgyDreamRunner:
                             continue
                         raise
 
-                if isinstance(parsed, dict) and isinstance(parsed.get("memory_review"), dict):
+                if isinstance(parsed.get("memory_review"), dict):
                     receipt_output = json.dumps({"memory_review": parsed["memory_review"]}, ensure_ascii=False)
                 else:
                     receipt_output = raw_text
@@ -250,21 +270,43 @@ class AgyDreamRunner:
                     verify_review_receipt(memory_home(self.data_dir), session_id, receipt_output)
                     return receipt_output
                 except InvalidReviewReceipt as err:
-                    if correction_used:
+                    if attempt == 1:
                         raise
-                    correction_used = True
                     next_input = (
                         f"Host receipt verification failed ({err}). "
-                        + (f"Previous host commit receipts: {json.dumps(commit_results, ensure_ascii=False)}\n" if commit_results else "")
+                        + (
+                            f"Previous host commit receipts: {json.dumps(commit_results, ensure_ascii=False)}\n"
+                            if commit_results
+                            else ""
+                        )
                         + "Keep already-persisted writes. If a write failed or is still needed, emit corrected proposals; "
                         'otherwise explain why no change was needed and return ONLY {"proposals": [...], "memory_review": {"outcome": "updated|no_change", "reason": "..."}}.'
                     )
-            raise InvalidReviewReceipt("Dream memory review exceeded maximum read rounds without a verified receipt")
+            raise InvalidReviewReceipt("Dream memory review failed without a verified receipt")
 
-        if self._pool is not None:
-            return self._pool.run_ephemeral(_run_session, system_prompt_append=sys_prompt, model=model)
+        with contextlib.ExitStack() as stack:
+            if self._mcp_servers:
+                active_mcp_servers = list(self._mcp_servers)
+            else:
+                mcp_srv = stack.enter_context(
+                    EphemeralMcpHttpServer(
+                        name="momo",
+                        tool_specs=dream_readonly_tool_specs(),
+                        call_tool=_ephemeral_mcp_call,
+                        server_name="momo-dream-mcp",
+                    )
+                )
+                active_mcp_servers = [mcp_srv.mcp_server_config()]
 
-        with tempfile.TemporaryDirectory(prefix="momo-agy-dream-") as tmp:
+            if self._pool is not None:
+                return self._pool.run_ephemeral(
+                    _run_session,
+                    system_prompt_append=sys_prompt,
+                    model=model,
+                    mcp_servers=active_mcp_servers,
+                )
+
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="momo-agy-dream-"))
             work_dir = Path(tmp)
             client = (
                 self._client_factory(work_dir)
@@ -273,7 +315,12 @@ class AgyDreamRunner:
             )
             try:
                 client.start()
-                sid = client.new_session(cwd=work_dir, system_prompt_append=sys_prompt, model=model)
+                sid = client.new_session(
+                    cwd=work_dir,
+                    system_prompt_append=sys_prompt,
+                    model=model,
+                    mcp_servers=active_mcp_servers,
+                )
                 try:
                     return _run_session(client, sid)
                 finally:

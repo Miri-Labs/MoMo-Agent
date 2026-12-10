@@ -7,7 +7,7 @@ process-group isolation, and deterministic client-side `session/request_permissi
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 import contextlib
 from dataclasses import dataclass, field
 import itertools
@@ -505,6 +505,8 @@ MOMO_MCP_READONLY_TOOLS: frozenset[str] = frozenset({
     "momo_read_notebook",
     "momo_list_connector_activity",
     "momo_list_people_roster",
+    "momo_session_search",
+    "momo_read_daily_evidence",
     "momo_phone_context",
     "momo_recording_reference",
     "momo_list_today_todos",
@@ -965,7 +967,7 @@ def _validate_safe_git_command(
 
 
 class DenyAllPolicy:
-    """Auto-rejects every tool permission request (used for pure oneshot & curator turns)."""
+    """Auto-rejects every tool permission request (used for pure oneshot turns)."""
 
     def evaluate(
         self,
@@ -976,6 +978,49 @@ class DenyAllPolicy:
         return PermissionDecision(
             allow=False,
             reason=f"Tool execution '{name}' is disabled for oneshot requests.",
+            option_id=_pick_option_id(options, allow=False),
+        )
+
+
+class McpOnlyPolicy:
+    """Fail-closed policy allowing ONLY explicitly allowlisted MCP tools with `allow_once`.
+
+    Denies ALL shell commands, file reads/writes/edits, unknown/foreign MCP servers,
+    and any spoofed tool calls carrying MCP-like rawInput fields.
+    """
+
+    def __init__(
+        self,
+        *,
+        allowed_tools: Collection[str],
+        allowed_servers: Collection[str] = ("momo",),
+    ) -> None:
+        self.allowed_tools = frozenset(str(t).strip() for t in allowed_tools if str(t).strip())
+        self.allowed_servers = frozenset(str(s).strip() for s in allowed_servers if str(s).strip())
+
+    def evaluate(
+        self,
+        tool_call: dict[str, Any],
+        options: list[dict[str, Any]],
+    ) -> PermissionDecision:
+        mcp = _extract_mcp_call(tool_call)
+        if mcp is not None:
+            server, tool, _ = mcp
+            if server in self.allowed_servers and tool in self.allowed_tools:
+                return PermissionDecision(
+                    allow=True,
+                    reason=f"Allowlisted MCP tool '{server}/{tool}' permitted.",
+                    option_id=_pick_option_id(options, allow=True),
+                )
+            return PermissionDecision(
+                allow=False,
+                reason=f"MCP-only policy rejected non-allowlisted MCP tool '{server}/{tool}'.",
+                option_id=_pick_option_id(options, allow=False),
+            )
+        name = str(tool_call.get("name") or tool_call.get("kind") or "tool")
+        return PermissionDecision(
+            allow=False,
+            reason=f"MCP-only policy denied non-MCP tool '{name}'.",
             option_id=_pick_option_id(options, allow=False),
         )
 
@@ -1806,15 +1851,18 @@ class AgyAcpClient:
                     }
                 }
             }
+        deadline = time.monotonic() + float(timeout)
         result = self._rpc("session/new", params, timeout=timeout)
         sid = str(result.get("sessionId") or "").strip()
         if not sid:
             raise AcpError("ACP session/new returned empty sessionId")
         if model.strip():
-            self.set_model(sid, model.strip())
+            rem = max(1.0, deadline - time.monotonic())
+            self.set_model(sid, model.strip(), timeout=min(15.0, rem))
         if mode.strip():
+            rem = max(1.0, deadline - time.monotonic())
             with contextlib.suppress(AcpRpcError):
-                self.set_config_option(sid, "mode", mode.strip())
+                self.set_config_option(sid, "mode", mode.strip(), timeout=min(15.0, rem))
         return sid
 
     def resume_session(
@@ -1842,15 +1890,18 @@ class AgyAcpClient:
 
     def set_model(self, session_id: str, model_id: str, *, timeout: float = 15.0) -> None:
         """Switch session model via `session/set_model`, falling back to `set_config_option`."""
+        deadline = time.monotonic() + float(timeout)
         try:
             self._rpc("session/set_model", {"sessionId": session_id, "modelId": model_id}, timeout=timeout)
             return
         except AcpRpcError:
             base, effort = _split_model_and_effort(model_id)
-            self.set_config_option(session_id, "model", base, timeout=timeout)
+            rem = max(1.0, deadline - time.monotonic())
+            self.set_config_option(session_id, "model", base, timeout=rem)
             if effort:
+                rem2 = max(1.0, deadline - time.monotonic())
                 with contextlib.suppress(AcpRpcError):
-                    self.set_config_option(session_id, "thought_level", effort, timeout=timeout)
+                    self.set_config_option(session_id, "thought_level", effort, timeout=rem2)
 
     def set_config_option(self, session_id: str, config_id: str, value: str, *, timeout: float = 15.0) -> dict[str, Any]:
         return self._rpc(

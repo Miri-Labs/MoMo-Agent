@@ -10,7 +10,13 @@ control read/write access deterministically.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Sequence
+import contextlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import secrets
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -40,6 +46,7 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "properties": {
                 "since": {"type": "string"},
                 "until": {"type": "string"},
+                "after": {"type": "string"},
                 "limit": {"type": "integer", "default": 20},
             },
         },
@@ -143,6 +150,33 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {"days": {"type": "integer", "default": 14}},
+        },
+    },
+    {
+        "name": "momo_session_search",
+        "description": "Search or list MoMo conversation messages for context. Pass `query` for ranked keyword recall, or `since`/`until` (YYYY-MM-DD or ISO-8601) with empty query to browse messages in a time window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "since": {"type": "string"},
+                "until": {"type": "string"},
+                "alternative_queries": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "default": 15},
+            },
+        },
+    },
+    {
+        "name": "momo_read_daily_evidence",
+        "description": "Fetch the next Dream daily evidence page while next_page is not null. Pass completed_page to persist progress.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "review_id": {"type": "string"},
+                "page": {"type": "integer"},
+                "completed_page": {"type": "integer", "minimum": 1},
+            },
+            "required": ["review_id", "page"],
         },
     },
     {
@@ -344,6 +378,8 @@ _MEMORY_OP_MAP: dict[str, str] = {
     "momo_read_notebook": "read_memory_notebook",
     "momo_list_connector_activity": "list_connector_activity",
     "momo_list_people_roster": "list_people_roster",
+    "momo_session_search": "session_search",
+    "momo_read_daily_evidence": "read_daily_evidence",
     "momo_phone_context": "phone_context",
     "momo_update_core_memory": "update_core_memory",
     "momo_write_notebook": "write_memory_notebook",
@@ -352,12 +388,43 @@ _MEMORY_OP_MAP: dict[str, str] = {
     "momo_relabel_speakers": "relabel_recording_speakers",
 }
 
+DREAM_MCP_READ_TOOLS: frozenset[str] = frozenset({
+    "momo_read_daily_evidence",
+    "momo_list_notebooks",
+    "momo_read_notebook",
+    "momo_list_recordings",
+    "momo_read_recording",
+    "momo_search_recordings",
+    "momo_list_connector_activity",
+    "momo_list_people_roster",
+    "momo_session_search",
+    "momo_phone_context",
+    "momo_search_memory",
+    "momo_read_memory_evidence",
+})
 
-async def _execute_mcp_tool(gateway: Any, name: str, arguments: dict[str, Any]) -> Any:
+
+def dream_readonly_tool_specs() -> list[dict[str, Any]]:
+    """Return the read-only MCP tool schemas exposed to Dream curation sessions."""
+    return [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in DREAM_MCP_READ_TOOLS]
+
+
+def execute_memory_mcp_op(
+    op_runner: Callable[[str, dict[str, Any]], Any],
+    name: str,
+    arguments: dict[str, Any],
+) -> Any:
+    """Normalize MCP memory tool arguments and delegate directly to the host op runner."""
+    host_op = _MEMORY_OP_MAP.get(name)
+    if not host_op:
+        raise ValueError(f"Unknown MoMo memory MCP tool: {name}")
     args = dict(arguments) if isinstance(arguments, dict) else {}
     if name == "momo_relabel_speakers":
         if args.get("from_speaker") and not args.get("scope") and not args.get("span_ids"):
             args["scope"] = "cluster"
+    elif name == "momo_read_daily_evidence":
+        if not str(args.get("review_id") or "").strip():
+            raise ValueError("review_id is required")
     elif name == "momo_phone_context":
         # Support singular `kind` natively and gracefully normalize legacy `kinds` arrays if supplied.
         raw_kinds = args.pop("kinds", None)
@@ -368,12 +435,28 @@ async def _execute_mcp_tool(gateway: Any, name: str, arguments: dict[str, Any]) 
             elif len(clean) > 1:
                 merged: dict[str, Any] = {}
                 for k in clean:
-                    sub = await asyncio.to_thread(gateway._run_memory_tool_op, "phone_context", {"kind": k})
+                    sub = op_runner("phone_context", {"kind": k})
                     if isinstance(sub, dict):
                         merged.update(sub)
                 return merged
+    return op_runner(host_op, args)
+
+
+async def _execute_mcp_tool(
+    gateway: Any,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    session_id: str = "",
+) -> Any:
+    args = dict(arguments) if isinstance(arguments, dict) else {}
     if name in _MEMORY_OP_MAP:
-        return await asyncio.to_thread(gateway._run_memory_tool_op, _MEMORY_OP_MAP[name], args)
+        def _runner(host_op: str, host_args: dict[str, Any]) -> Any:
+            if session_id:
+                return gateway._run_memory_tool_op(host_op, host_args, session_id=session_id)
+            return gateway._run_memory_tool_op(host_op, host_args)
+
+        return await asyncio.to_thread(execute_memory_mcp_op, _runner, name, args)
 
     if name == "momo_situation":
         import momo_cli
@@ -452,6 +535,7 @@ async def handle_mcp_jsonrpc(
     body: dict[str, Any],
     *,
     read_only: bool = False,
+    session_id: str = "",
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP HTTP request with server-side capability scoping.
 
@@ -503,7 +587,7 @@ async def handle_mcp_jsonrpc(
                 },
             }
         try:
-            res = await _execute_mcp_tool(gateway, tool_name, tool_args)
+            res = await _execute_mcp_tool(gateway, tool_name, tool_args, session_id=session_id)
             text = json.dumps(res, ensure_ascii=False)
             return {
                 "jsonrpc": "2.0",
@@ -528,3 +612,246 @@ async def handle_mcp_jsonrpc(
         "id": req_id,
         "error": {"code": -32601, "message": f"Method not found: {method}"},
     }
+
+
+def dispatch_mcp_jsonrpc_sync(
+    body: dict[str, Any],
+    *,
+    tool_specs: Sequence[dict[str, Any]],
+    call_tool: Callable[[str, dict[str, Any]], Any],
+    server_name: str = "momo-ephemeral-mcp",
+    max_result_chars: int = 32000,
+) -> dict[str, Any] | None:
+    """Process one synchronous JSON-RPC 2.0 MCP request against a fixed allowlisted tool catalog."""
+    req_id = body.get("id")
+    method = str(body.get("method") or "").strip()
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+
+    if method.startswith("notifications/"):
+        return None
+
+    if method == "server/discover":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": server_name, "version": "1.0.0"},
+            },
+        }
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(tool_specs)}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "").strip()
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        allowed = {str(s.get("name") or "").strip() for s in tool_specs if isinstance(s, dict)}
+        if tool_name not in allowed:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": f"Tool '{tool_name}' is not permitted on this MCP server",
+                },
+            }
+        try:
+            res = call_tool(tool_name, tool_args)
+            text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text[:max_result_chars]}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+_MAX_MCP_BODY_BYTES = 2 * 1024 * 1024
+
+
+class EphemeralMcpHttpServer:
+    """Lightweight per-run loopback HTTP MCP server (`127.0.0.1:0`) with per-run bearer secret.
+
+    Shared by standalone Dream curation and Interest Reading curation so `agy acp` invokes host
+    read-only tools natively over official ACP HTTP MCP without duplicating HTTP plumbing.
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_specs: Sequence[dict[str, Any]],
+        call_tool: Callable[[str, dict[str, Any]], Any],
+        name: str = "momo",
+        path: str = "/mcp",
+        server_name: str = "momo-ephemeral-mcp",
+        token: str | None = None,
+        max_result_chars: int = 32000,
+    ) -> None:
+        self.name = str(name or "momo").strip() or "momo"
+        self.path = path if path.startswith("/") else f"/{path}"
+        self.server_name = server_name
+        self.token = token or secrets.token_urlsafe(32)
+        self._tool_specs = tuple(tool_specs)
+        self._call_tool = call_tool
+        self._max_result_chars = max(1000, int(max_result_chars))
+        self._server: _LoopbackThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._port: int = 0
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def url(self) -> str:
+        if not self._port:
+            raise RuntimeError("EphemeralMcpHttpServer is not started")
+        return f"http://127.0.0.1:{self._port}{self.path}"
+
+    def mcp_server_config(self) -> dict[str, Any]:
+        """Return the official ACP `session/new` `mcpServers` entry for this ephemeral server."""
+        return {
+            "name": self.name,
+            "type": "http",
+            "url": self.url,
+            "headers": [{"name": "X-MoMo-Bridge", "value": self.token}],
+        }
+
+    def start(self) -> EphemeralMcpHttpServer:
+        if self._server is not None:
+            return self
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_bytes(self, status: int, payload: bytes, content_type: str = "application/json; charset=utf-8") -> None:
+                self.send_response(status)
+                if payload:
+                    self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if payload:
+                    self.wfile.write(payload)
+                self.close_connection = True
+
+            def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                self._send_bytes(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+            def _check_auth(self) -> bool:
+                provided = str(self.headers.get("X-MoMo-Bridge") or "").strip()
+                return bool(provided) and hmac.compare_digest(provided, parent.token)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._check_auth():
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                self._send_json(405, {"error": "method_not_allowed"})
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                if not self._check_auth():
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                self._send_bytes(202, b"")
+
+            def do_POST(self) -> None:  # noqa: N802
+                req_path = self.path.split("?", 1)[0]
+                if req_path != parent.path:
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                if not self._check_auth():
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    length = int(raw_len) if raw_len is not None else 0
+                except ValueError:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}})
+                    return
+                if length < 0 or length > _MAX_MCP_BODY_BYTES:
+                    self._send_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body too large"}})
+                    return
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                try:
+                    body = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                    return
+                reply = dispatch_mcp_jsonrpc_sync(
+                    body,
+                    tool_specs=parent._tool_specs,
+                    call_tool=parent._call_tool,
+                    server_name=parent.server_name,
+                    max_result_chars=parent._max_result_chars,
+                )
+                if reply is None:
+                    self._send_bytes(202, b"")
+                    return
+                self._send_json(200, reply)
+
+        server = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = server
+        self._port = int(server.server_address[1])
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name=f"momo-ephemeral-mcp-{self._port}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return self
+
+    def close(self) -> None:
+        server = self._server
+        thread = self._thread
+        self._server = None
+        self._thread = None
+        self._port = 0
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+            with contextlib.suppress(Exception):
+                server.server_close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+
+    def __enter__(self) -> EphemeralMcpHttpServer:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

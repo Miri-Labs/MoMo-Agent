@@ -17,7 +17,8 @@ from typing import Any
 
 from backends.protocols import OneshotRequest, OneshotResponse
 from backends.registry import read_configured_model
-from .acp_client import AcpError, AgyAcpClient, DenyAllPolicy
+from .acp_client import AcpError, AgyAcpClient, DenyAllPolicy, McpOnlyPolicy
+from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_MAX_SESSIONS_PER_CLIENT = 32
@@ -266,7 +267,7 @@ def shared_oneshot_pool(data_dir: Path) -> AgyAcpPool:
     with _SHARED_POOLS_LOCK:
         pool = _SHARED_POOLS.get(key)
         if pool is None:
-            pool = AgyAcpPool(max_clients=2)
+            pool = AgyAcpPool(max_clients=1)
             _SHARED_POOLS[key] = pool
         return pool
 
@@ -372,6 +373,44 @@ class AgyOneshotRunner:
         return pool.run_ephemeral(_exec, system_prompt_append=system_append, model=model)
 
 
+CURATOR_MCP_TOOLS: frozenset[str] = frozenset({
+    "momo_curator_web_search",
+    "momo_curator_web_extract",
+})
+
+CURATOR_MCP_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "momo_curator_web_search",
+        "description": "Search the public web for candidate reading articles via MoMo host search engine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Web search query."},
+                "limit": {"type": "integer", "default": 6, "minimum": 1, "maximum": 8},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "momo_curator_web_extract",
+        "description": "Extract clean text from up to 4 public web URLs via MoMo host.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 4,
+                    "description": "Up to 4 candidate public article URLs.",
+                },
+                "char_limit": {"type": "integer", "default": 6000},
+            },
+            "required": ["urls"],
+        },
+    },
+]
+
+
 def run_agy_curator_loop(
     data_dir: Path,
     system_prompt: str,
@@ -382,126 +421,181 @@ def run_agy_curator_loop(
     discovered_urls: set[str],
     url_validator: Callable[[str], bool],
     max_rounds: int = 4,
+    max_search_calls: int = 12,
+    max_extract_calls: int = 8,
     stop: threading.Event | None = None,
     pool: AgyAcpPool | None = None,
     model: str = "",
 ) -> str:
-    """Run Today's Interest Reading curation on AGY with host-side web_search/web_extract & URL integrity.
+    """Run Today's Interest Reading curation on AGY via native ephemeral HTTP MCP & fail-closed URL integrity.
 
-    The ACP session runs strictly under DenyAllPolicy; all web search & extraction happens on the host
-    through `search_fn` / `extract_fn`, guaranteeing every recommended URL is in `discovered_urls`.
+    Exposes ONLY `momo_curator_web_search` and `momo_curator_web_extract` over a per-run loopback
+    HTTP MCP server under `McpOnlyPolicy`, guaranteeing every recommended URL passes `url_validator`
+    AND was genuinely returned by host search/extract in `discovered_urls`.
     """
+    _ = max_rounds  # Kept in signature for RuntimeBackend.run_curator_loop compatibility.
     _, cfg_model = read_configured_model(Path(data_dir))
     resolved_model = model.strip() or cfg_model or DEFAULT_ONESHOT_MODEL
     active_pool = pool or shared_oneshot_pool(Path(data_dir))
-    policy = DenyAllPolicy()
+    policy = McpOnlyPolicy(allowed_tools=CURATOR_MCP_TOOLS, allowed_servers=("momo",))
+
+    lock = threading.Lock()
+    search_budget = max(1, int(max_search_calls))
+    extract_budget = max(1, int(max_extract_calls))
+    counts = {"search": 0, "extract": 0}
+
+    def _check_stop() -> None:
+        if stop is not None and stop.is_set():
+            raise RuntimeError("interest reading generation cancelled")
+
+    def _handle_curator_mcp(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        _check_stop()
+        if tool_name == "momo_curator_web_search":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return {"success": False, "error": "query is required", "results": []}
+            try:
+                limit = max(1, min(int(args.get("limit") or 6), 8))
+            except (TypeError, ValueError):
+                limit = 6
+            with lock:
+                if counts["search"] >= search_budget:
+                    return {
+                        "success": False,
+                        "error": f"Search budget ({search_budget}) exhausted; finalize using already-discovered URLs.",
+                        "results": [],
+                    }
+                counts["search"] += 1
+            res = search_fn(query, limit)
+            web_items = (res.get("data") or {}).get("web") if isinstance(res, dict) else None
+            compact: list[dict[str, Any]] = []
+            if isinstance(web_items, list):
+                for item in web_items[:limit]:
+                    if not isinstance(item, dict):
+                        continue
+                    u = str(item.get("url") or "").strip()
+                    if url_validator(u):
+                        with lock:
+                            discovered_urls.add(u)
+                        compact.append({
+                            "title": str(item.get("title") or "")[:200],
+                            "url": u,
+                            "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
+                        })
+            return {"success": bool(compact), "results": compact}
+
+        if tool_name == "momo_curator_web_extract":
+            raw_urls = args.get("urls")
+            if isinstance(raw_urls, str):
+                raw_urls = [raw_urls]
+            if not isinstance(raw_urls, list):
+                raw_urls = []
+            clean_urls = [
+                u
+                for u in (str(item or "").strip() for item in raw_urls)
+                if u and url_validator(u)
+            ][:4]
+            if not clean_urls:
+                return {"results": [], "error": "No valid public URLs supplied"}
+            try:
+                char_limit = max(500, min(int(args.get("char_limit") or 6000), 12000))
+            except (TypeError, ValueError):
+                char_limit = 6000
+            with lock:
+                if counts["extract"] >= extract_budget:
+                    return {
+                        "results": [],
+                        "error": f"Extract budget ({extract_budget}) exhausted; finalize using already-discovered URLs.",
+                    }
+                counts["extract"] += 1
+            res = extract_fn(clean_urls, char_limit)
+            entries: list[dict[str, Any]] = []
+            for entry in (res.get("results") or []) if isinstance(res, dict) else []:
+                if not isinstance(entry, dict):
+                    continue
+                u = str(entry.get("url") or "").strip()
+                err = entry.get("error")
+                if u and url_validator(u) and not err:
+                    with lock:
+                        discovered_urls.add(u)
+                content = str(entry.get("content") or "")[:4500]
+                entries.append({
+                    "url": u,
+                    "title": str(entry.get("title") or "")[:200],
+                    "content": content,
+                    "error": err,
+                })
+            return {"results": entries}
+
+        raise ValueError(f"Unsupported curator MCP tool: {tool_name}")
 
     protocol_instructions = (
         f"{system_prompt}\n\n"
-        "You do NOT have direct shell/network tools in this session. Instead, communicate with the host "
-        "using strictly one raw JSON object per turn (no Markdown fences):\n"
-        '1. To search the web: {"action": "search", "queries": ["query 1", "query 2"], "limit": 6}\n'
-        '2. To read full text of candidate URLs: {"action": "extract", "urls": ["https://..."]}\n'
-        '3. When ready with final verified picks: {"action": "final", "related_reading": [...], "notes": "..."}\n'
-        "Every URL in related_reading MUST come verbatim from the host search/extract results returned in this session."
+        "You have access to two read-only MoMo Host MCP tools:\n"
+        "- `momo_curator_web_search(query, limit=6)`: search the public web for candidate articles.\n"
+        "- `momo_curator_web_extract(urls, char_limit=6000)`: read full text of up to 4 candidate URLs.\n"
+        "Use these native MCP tools directly to search and verify candidate articles (do NOT use shell or filesystem tools).\n"
+        "When ready, output ONLY one raw JSON object (no Markdown fences or extra commentary):\n"
+        '{"related_reading": [...], "notes": "..."}\n'
+        "Every URL in `related_reading` MUST come verbatim from URLs returned by `momo_curator_web_search` or `momo_curator_web_extract` in this session."
     )
 
+    def _filter_verified(obj: dict[str, Any]) -> str:
+        items = obj.get("related_reading")
+        if not isinstance(items, list):
+            return json.dumps({"related_reading": [], "notes": str(obj.get("notes") or "")}, ensure_ascii=False)
+        with lock:
+            allowed_urls = set(discovered_urls)
+        verified_items = [
+            it
+            for it in items
+            if isinstance(it, dict)
+            and (u := str(it.get("url") or "").strip())
+            and url_validator(u)
+            and u in allowed_urls
+        ]
+        return json.dumps(
+            {"related_reading": verified_items, "notes": str(obj.get("notes") or "")},
+            ensure_ascii=False,
+        )
+
     def _run_session(client: AgyAcpClient, sid: str) -> str:
-        next_prompt = user_prompt
-        for round_idx in range(max(1, max_rounds)):
-            if stop is not None and stop.is_set():
-                raise RuntimeError("interest reading generation cancelled")
-            if round_idx == max_rounds - 1:
-                next_prompt += (
-                    "\n\nThis is the final round. Do not request more searches. "
-                    'Return ONLY {"action": "final", "related_reading": [...], "notes": "..."} using ONLY verified URLs already returned.'
-                )
-            turn = client.prompt(sid, next_prompt, policy=policy, timeout=90.0, stop=stop)
+        _check_stop()
+        turn = client.prompt(sid, user_prompt, policy=policy, timeout=180.0, stop=stop)
+        raw_text = turn.text
+        for attempt in range(2):
+            _check_stop()
             try:
-                obj = extract_json_payload(turn.text, prefer_object=True)
-            except ValueError:
-                return turn.text
-            if not isinstance(obj, dict):
-                return turn.text
-
-            action = str(obj.get("action") or "").strip().lower()
-            if action == "final" or "related_reading" in obj:
-                items = obj.get("related_reading")
-                if isinstance(items, list):
-                    verified_items = [
-                        it
-                        for it in items
-                        if isinstance(it, dict)
-                        and url_validator(str(it.get("url") or "").strip())
-                        and (not discovered_urls or str(it.get("url") or "").strip() in discovered_urls)
-                    ]
-                    return json.dumps(
-                        {"related_reading": verified_items, "notes": str(obj.get("notes") or "")},
-                        ensure_ascii=False,
-                    )
-                return json.dumps(obj, ensure_ascii=False)
-
-            if action == "search":
-                queries = obj.get("queries")
-                if isinstance(queries, str):
-                    queries = [queries]
-                limit = max(1, min(int(obj.get("limit") or 6), 8))
-                results_by_query: list[dict[str, Any]] = []
-                for q in (queries or [])[:4]:
-                    q_str = str(q or "").strip()
-                    if not q_str:
-                        continue
-                    try:
-                        res = search_fn(q_str, limit)
-                    except Exception as exc:
-                        results_by_query.append({"query": q_str, "error": str(exc), "results": []})
-                        continue
-                    web_items = (res.get("data") or {}).get("web") if isinstance(res, dict) else None
-                    compact: list[dict[str, Any]] = []
-                    if isinstance(web_items, list):
-                        for item in web_items[:limit]:
-                            if not isinstance(item, dict):
-                                continue
-                            u = str(item.get("url") or "").strip()
-                            if url_validator(u):
-                                discovered_urls.add(u)
-                                compact.append({
-                                    "title": str(item.get("title") or "")[:200],
-                                    "url": u,
-                                    "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
-                                })
-                    results_by_query.append({"query": q_str, "results": compact})
-                next_prompt = "Host search results:\n" + json.dumps(results_by_query, ensure_ascii=False)
-                continue
-
-            if action == "extract":
-                urls = obj.get("urls")
-                if isinstance(urls, str):
-                    urls = [urls]
-                clean_urls = [str(u).strip() for u in (urls or [])[:4] if url_validator(str(u).strip())]
-                try:
-                    res = extract_fn(clean_urls, int(obj.get("char_limit") or 6000))
-                except Exception as exc:
-                    next_prompt = f"Host extract failed: {exc}"
-                    continue
-                entries: list[dict[str, Any]] = []
-                for entry in (res.get("results") or []) if isinstance(res, dict) else []:
-                    if not isinstance(entry, dict):
-                        continue
-                    u = str(entry.get("url") or "").strip()
-                    if url_validator(u):
-                        discovered_urls.add(u)
-                    content = str(entry.get("content") or "")[:4500]
-                    entries.append({
-                        "url": u,
-                        "title": str(entry.get("title") or "")[:200],
-                        "content": content,
-                        "error": entry.get("error"),
-                    })
-                next_prompt = "Host extract results:\n" + json.dumps({"results": entries}, ensure_ascii=False)
-                continue
-
-            return json.dumps(obj, ensure_ascii=False)
+                obj = extract_json_payload(raw_text, prefer_object=True)
+                if isinstance(obj, dict) and isinstance(obj.get("related_reading"), list):
+                    return _filter_verified(obj)
+                err_hint = "JSON object must include a 'related_reading' array"
+            except ValueError as exc:
+                err_hint = str(exc)
+            if attempt == 0:
+                repair = client.prompt(
+                    sid,
+                    (
+                        f"Your previous output was malformed ({err_hint}). "
+                        'Output ONLY one raw JSON object: {"related_reading": [...], "notes": "..."} '
+                        "using ONLY verified URLs already returned by your MCP tool calls."
+                    ),
+                    policy=policy,
+                    timeout=60.0,
+                    stop=stop,
+                )
+                raw_text = repair.text
         return json.dumps({"related_reading": [], "notes": ""}, ensure_ascii=False)
 
-    return active_pool.run_ephemeral(_run_session, system_prompt_append=protocol_instructions, model=resolved_model)
+    with EphemeralMcpHttpServer(
+        name="momo",
+        tool_specs=CURATOR_MCP_TOOL_SPECS,
+        call_tool=_handle_curator_mcp,
+        server_name="momo-curator-mcp",
+    ) as mcp_server:
+        return active_pool.run_ephemeral(
+            _run_session,
+            system_prompt_append=protocol_instructions,
+            model=resolved_model,
+            mcp_servers=[mcp_server.mcp_server_config()],
+        )

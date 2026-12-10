@@ -21,6 +21,7 @@ from backends.agy.acp_client import (
     AcpTimeoutError,
     AgyAcpClient,
     DenyAllPolicy,
+    McpOnlyPolicy,
     OneTimeGrantStore,
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
@@ -411,6 +412,62 @@ class AgyAcpClientTests(unittest.TestCase):
         self.assertTrue(scoped.evaluate(mcp_read, opts).allow)
         self.assertTrue(scoped.evaluate(mcp_write, opts).allow)
         self.assertFalse(scoped.evaluate(mcp_foreign, opts).allow)
+
+    def test_mcp_only_policy_allows_only_allowlisted_mcp_with_allow_once_and_denies_all_else(self) -> None:
+        policy = McpOnlyPolicy(
+            allowed_tools={"momo_curator_web_search", "momo_curator_web_extract"},
+            allowed_servers=("momo",),
+        )
+        opts = [
+            {"optionId": "always", "kind": "allow_always"},
+            {"optionId": "once", "kind": "allow_once"},
+            {"optionId": "deny", "kind": "reject_once"},
+        ]
+
+        # 1. Allowlisted MCP tools are permitted strictly with `allow_once` (never `allow_always`).
+        for tool_name in ("momo_curator_web_search", "momo_curator_web_extract"):
+            dec = policy.evaluate(
+                {
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "args": {"ServerName": "momo", "ToolName": tool_name, "Arguments": {}},
+                },
+                opts,
+            )
+            self.assertTrue(dec.allow)
+            self.assertEqual(dec.option_id, "once")
+
+        # 1b. When only allow_always is offered, fail closed (option_id=None -> cancelled).
+        dec_always_only = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "args": {"ServerName": "momo", "ToolName": "momo_curator_web_search", "Arguments": {}},
+            },
+            [{"optionId": "always", "kind": "allow_always"}],
+        )
+        self.assertIsNone(dec_always_only.option_id)
+
+        # 2. Shell, file read, file write/edit, non-allowlisted MCP, foreign server, and spoofed MCP calls are ALL denied.
+        denied_calls = [
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"{self.momo_cli} situation"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.worktree / "note.md")}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / "out.md")}},
+            {"name": "edit_file", "kind": "edit", "args": {"Path": str(self.worktree / "out.md")}},
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_write_notebook", "Arguments": {}}},
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_situation", "Arguments": {}}},
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "foreign", "ToolName": "momo_curator_web_search", "Arguments": {}}},
+            # Spoofed MCP calls smuggling CommandLine or edit kind
+            {"kind": "execute", "rawInput": {"CommandLine": "cat /etc/passwd", "ServerName": "momo", "ToolName": "momo_curator_web_search"}},
+            {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"CommandLine": "rm -rf /", "ServerName": "momo", "ToolName": "momo_curator_web_search"}},
+            {"name": "edit_file", "kind": "edit", "rawInput": {"Path": str(self.worktree / "x"), "ServerName": "momo", "ToolName": "momo_curator_web_search"}},
+        ]
+        for spec in denied_calls:
+            with self.subTest(denied=spec):
+                dec = policy.evaluate(spec, opts)
+                self.assertFalse(dec.allow)
+                self.assertEqual(dec.option_id, "deny")
 
     def test_one_time_grant_store_unlocks_confirmed_escalation_exactly_once(self) -> None:
         grants = OneTimeGrantStore()

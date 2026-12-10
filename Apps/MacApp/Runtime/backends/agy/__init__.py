@@ -19,6 +19,7 @@ from .acp_client import (
     AgyAcpClient,
     DenyAllPolicy,
     EscalationRecord,
+    McpOnlyPolicy,
     OneTimeGrantStore,
     PermissionDecision,
     ReadOnlyPolicy,
@@ -36,8 +37,16 @@ from .auth import (
 )
 from .backend import AgyBackend
 from .dream import AgyDreamRunner, validate_dream_proposal
-from .mcp_bridge import MOMO_MCP_TOOL_SPECS, handle_mcp_jsonrpc
+from .mcp_bridge import (
+    DREAM_MCP_READ_TOOLS,
+    MOMO_MCP_TOOL_SPECS,
+    EphemeralMcpHttpServer,
+    dream_readonly_tool_specs,
+    handle_mcp_jsonrpc,
+)
 from .oneshot import (
+    CURATOR_MCP_TOOLS,
+    CURATOR_MCP_TOOL_SPECS,
     AgyAcpPool,
     AgyOneshotRunner,
     extract_json_payload,
@@ -83,10 +92,15 @@ __all__ = [
     "AgyOneshotRunner",
     "AgyTriageRunner",
     "AgyWorkerRunner",
+    "CURATOR_MCP_TOOLS",
+    "CURATOR_MCP_TOOL_SPECS",
     "DEFAULT_AGY_CLI_DIR_NAME",
     "DEFAULT_AGY_MODELS",
+    "DREAM_MCP_READ_TOOLS",
     "DenyAllPolicy",
+    "EphemeralMcpHttpServer",
     "EscalationRecord",
+    "McpOnlyPolicy",
     "MOMO_MCP_NETWORK_READ_TOOLS",
     "MOMO_MCP_READONLY_TOOLS",
     "MOMO_MCP_TOOL_SPECS",
@@ -98,6 +112,7 @@ __all__ = [
     "TriageDecision",
     "WorkerResult",
     "WorkerTrace",
+    "dream_readonly_tool_specs",
     "ensure_isolated_agy_cli_dir",
     "extract_json_payload",
     "find_agy_binary",

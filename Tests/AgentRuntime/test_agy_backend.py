@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,8 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+import urllib.error
+import urllib.request
 import uuid
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -21,6 +24,9 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy import (
+    CURATOR_MCP_TOOLS,
+    DREAM_MCP_READ_TOOLS,
+    MOMO_MCP_READONLY_TOOLS,
     AgyAcpClient,
     AgyAcpPool,
     AgyAuthProvider,
@@ -29,7 +35,9 @@ from backends.agy import (
     AgyOneshotRunner,
     AgyTriageRunner,
     AgyWorkerRunner,
+    EphemeralMcpHttpServer,
     WorkerTrace,
+    dream_readonly_tool_specs,
     extract_json_payload,
     parse_agy_models_output,
     parse_agy_usage_json,
@@ -37,7 +45,10 @@ from backends.agy import (
     run_agy_curator_loop,
     validate_dream_proposal,
 )
+from backends.agy.dream import DREAM_READ_OPS
 from backends.agy.gateway import _materialize_momo_cli
+from backends.agy.oneshot import close_shared_oneshot_pool, shared_oneshot_pool
+from backends.agy.triage import _build_triage_system_prompt
 from backends.protocols import ModelSetupError, OneshotRequest
 from context_store import ContextStore
 import interest_reading
@@ -48,9 +59,9 @@ import momo_agent
 from momo_memory import MoMoMemory
 import provider_notice
 
-# Fake stdio ACP server simulating realistic AGY responses for oneshot, curator, triage, worker, dream, and chat.
+# Fake stdio ACP server simulating realistic AGY responses (including real HTTP MCP calls!) for oneshot, curator, triage, worker, dream, and chat.
 SMART_FAKE_ACP_SERVER = r'''
-import json, os, pathlib, sys, threading, time
+import json, os, pathlib, sys, threading, time, urllib.error, urllib.request
 
 sessions = {}
 cancelled = set()
@@ -88,9 +99,60 @@ def request_permission(sid, tool_call):
     outcome = ((box.get("response") or {}).get("result") or {}).get("outcome") or {}
     return outcome.get("outcome") == "selected" and outcome.get("optionId") == "allow"
 
+def _find_mcp_server(sess, server_name="momo"):
+    for srv in sess.get("mcp_servers") or []:
+        if isinstance(srv, dict) and srv.get("name") == server_name:
+            return srv
+    return None
+
+def mcp_rpc(sess, server_name, method, params=None):
+    srv = _find_mcp_server(sess, server_name)
+    if not srv:
+        raise RuntimeError(f"MCP server '{server_name}' not configured")
+    headers = {"Content-Type": "application/json"}
+    for h in srv.get("headers") or []:
+        if isinstance(h, dict) and h.get("name"):
+            headers[h["name"]] = str(h.get("value") or "")
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode("utf-8")
+    req = urllib.request.Request(srv["url"], data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def call_mcp(sid, sess, server_name, tool_name, arguments=None):
+    arguments = arguments or {}
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": f"mcp-{tool_name}",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "title": f"MCP Tool {tool_name}",
+                "rawInput": {"ServerName": server_name, "ToolName": tool_name, "Arguments": arguments},
+                "status": "in_progress",
+            },
+        },
+    })
+    allowed = request_permission(
+        sid,
+        {
+            "name": "call_mcp_tool",
+            "kind": "execute",
+            "title": f"MCP Tool {tool_name}",
+            "args": {"ServerName": server_name, "ToolName": tool_name, "Arguments": arguments},
+            "rawInput": {"ServerName": server_name, "ToolName": tool_name, "Arguments": arguments},
+        },
+    )
+    if not allowed:
+        return {"permission_denied": True}
+    return mcp_rpc(sess, server_name, "tools/call", {"name": tool_name, "arguments": arguments})
+
 def handle_prompt(rid, params):
     sid = params["sessionId"]
-    sess = sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": ""})
+    sess = sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": "", "mcp_servers": []})
     sess["turn"] += 1
     raw_text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
     text = raw_text.split("[用户本轮消息]", 1)[-1].strip() if "[用户本轮消息]" in raw_text else raw_text
@@ -119,37 +181,96 @@ def handle_prompt(rid, params):
         reply = json.dumps({"greeting": "repaired", "count": 3})
     elif "MOMO_RECORDING_SUMMARY" in text:
         reply = "## 项目进度复盘\n\n团队确认周五前交付插件化后端。\n\n### 要点\n- 保留零回归基线。"
-    elif "CURATOR_FLOW" in text:
-        if sess["turn"] == 1:
-            reply = json.dumps({"action": "search", "queries": ["local AI agents"], "limit": 3})
-        else:
-            reply = json.dumps({
-                "action": "final",
-                "related_reading": [
-                    {"title": "Verified Article", "url": "https://verified.example.com/post-1", "hook": "h", "reason": "r", "source": "Blog", "topic_slug": "agents"},
-                    {"title": "Hallucinated Article", "url": "https://fake.example.com/hallucinated", "hook": "h", "reason": "r", "source": "Fake", "topic_slug": "agents"},
-                ],
-                "notes": "curated cleanly",
-            })
-    elif "Host search results:" in text:
+    elif "CURATOR_SKIP_SEARCH" in text:
         reply = json.dumps({
-            "action": "final",
             "related_reading": [
-                {"title": "Verified Article", "url": "https://verified.example.com/post-1", "hook": "h", "reason": "r", "source": "Blog", "topic_slug": "agents"},
+                {"title": "Hallucinated Without Search", "url": "https://fake.example.com/never-searched", "hook": "h", "reason": "r", "source": "Fake", "topic_slug": "agents"},
+            ],
+            "notes": "skipped search",
+        })
+    elif "CURATOR_BUDGET_CAP" in text:
+        budget_notes = []
+        for idx in range(3):
+            r = call_mcp(sid, sess, "momo", "momo_curator_web_search", {"query": f"q-{idx}", "limit": 2})
+            payload = json.loads(r["result"]["content"][0]["text"])
+            budget_notes.append(f"s{idx}:{payload.get('success')}:{bool(payload.get('error'))}")
+        for idx in range(2):
+            r = call_mcp(sid, sess, "momo", "momo_curator_web_extract", {"urls": [f"https://verified.example.com/post-{idx}"]})
+            payload = json.loads(r["result"]["content"][0]["text"])
+            budget_notes.append(f"e{idx}:{bool(payload.get('error'))}")
+        reply = json.dumps({
+            "related_reading": [
+                {"title": "Verified 0", "url": "https://verified.example.com/post-0", "hook": "h", "reason": "r", "source": "Blog", "topic_slug": "agents"},
+            ],
+            "notes": "|".join(budget_notes),
+        })
+    elif "CURATOR_MALFORMED_ONCE" in text:
+        call_mcp(sid, sess, "momo", "momo_curator_web_search", {"query": "repair test", "limit": 2})
+        reply = "not valid json at all"
+    elif "Your previous output was malformed" in text:
+        reply = json.dumps({
+            "related_reading": [
+                {"title": "Repaired Article", "url": "https://verified.example.com/post-1", "hook": "h", "reason": "r", "source": "Blog", "topic_slug": "agents"},
+            ],
+            "notes": "repaired cleanly",
+        })
+    elif "CURATOR_FLOW" in text:
+        # Confirm shell execution is denied by McpOnlyPolicy while native MCP tools succeed!
+        shell_ok = request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "curl https://evil.invalid"}})
+        s_resp = call_mcp(sid, sess, "momo", "momo_curator_web_search", {"query": "local AI agents", "limit": 3})
+        e_resp = call_mcp(sid, sess, "momo", "momo_curator_web_extract", {"urls": ["https://verified.example.com/post-2"]})
+        s_ok = not s_resp.get("permission_denied") and not (s_resp.get("result") or {}).get("isError")
+        e_ok = not e_resp.get("permission_denied") and not (e_resp.get("result") or {}).get("isError")
+        reply = json.dumps({
+            "related_reading": [
+                {"title": "Verified Search Article", "url": "https://verified.example.com/post-1", "hook": "h", "reason": "r", "source": "Blog", "topic_slug": "agents"},
+                {"title": "Verified Extract Article", "url": "https://verified.example.com/post-2", "hook": "h", "reason": "r", "source": "Blog", "topic_slug": "agents"},
                 {"title": "Hallucinated Article", "url": "https://fake.example.com/hallucinated", "hook": "h", "reason": "r", "source": "Fake", "topic_slug": "agents"},
             ],
-            "notes": "curated cleanly",
+            "notes": f"shell_ok={shell_ok}|s_ok={s_ok}|e_ok={e_ok}",
         })
+    elif "DREAM_INVALID_PROPOSAL_REPAIR" in text:
+        call_mcp(sid, sess, "momo", "momo_list_notebooks", {})
+        reply = json.dumps({
+            "proposals": [
+                {"op": "memory", "args": {"action": "add", "target": "memory", "content": "SHOULD_NOT_COMMIT_ON_BAD_BATCH"}},
+                {"op": "notebook", "args": {"action": "write", "path": "../escape.md", "content": "bad"}},
+            ],
+            "memory_review": {"outcome": "updated", "reason": "bad batch"},
+        }, ensure_ascii=False)
+    elif "Host rejected invalid proposal" in text:
+        reply = json.dumps({
+            "proposals": [
+                {"op": "memory", "args": {"action": "add", "target": "memory", "content": "REPAIRED_SAFE_MEMORY"}},
+            ],
+            "memory_review": {"outcome": "updated", "reason": "已修正非法路径并保存安全记忆"},
+        }, ensure_ascii=False)
+    elif "DREAM_GATEWAY_MCP" in text:
+        list_resp = call_mcp(sid, sess, "momo", "momo_list_notebooks", {})
+        ro_write_resp = mcp_rpc(sess, "momo", "tools/call", {"name": "momo_write_notebook", "arguments": {"path": "projects/blocked.md", "content": "x"}})
+        ro_code = (ro_write_resp.get("error") or {}).get("code")
+        list_ok = not list_resp.get("permission_denied") and not (list_resp.get("result") or {}).get("isError")
+        reply = json.dumps({
+            "proposals": [
+                {"op": "notebook", "args": {"action": "write", "path": "projects/dream-gw.md", "title": "Dream GW", "content": f"# Dream GW\n\nlist_ok={list_ok} ro_code={ro_code}", "mode": "replace"}},
+            ],
+            "memory_review": {"outcome": "updated", "reason": f"gateway_mcp list_ok={list_ok} ro_code={ro_code}"},
+        }, ensure_ascii=False)
     elif "Dream Memory Review" in sys_prompt:
-        if sess["turn"] == 1 and "Host read_results:" not in text:
-            reply = json.dumps({"read_requests": [{"op": "list_memory_notebooks", "args": {}}]})
+        # Native MCP read + verify shell/write denied by McpOnlyPolicy!
+        shell_ok = request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -rf /tmp/x"}})
+        write_mcp_resp = call_mcp(sid, sess, "momo", "momo_write_notebook", {"path": "projects/nope.md", "content": "x"})
+        nb_resp = call_mcp(sid, sess, "momo", "momo_list_notebooks", {})
+        sess_resp = call_mcp(sid, sess, "momo", "momo_session_search", {"query": "AGY"})
+        if shell_ok or not write_mcp_resp.get("permission_denied") or nb_resp.get("permission_denied") or sess_resp.get("permission_denied"):
+            reply = json.dumps({"proposals": [], "memory_review": {"outcome": "no_change", "reason": "policy_error"}}, ensure_ascii=False)
         else:
             reply = json.dumps({
                 "proposals": [
                     {"op": "memory", "args": {"action": "add", "target": "memory", "content": "**【AGY 后端】**（2026-12-09）：已启用免 API Key 的 Antigravity 插件后端。"}},
                     {"op": "notebook", "args": {"action": "write", "path": "people/alice.md", "title": "Alice", "content": "# Alice\n\n产品负责人，推进 AGY 接入。", "mode": "replace"}},
                 ],
-                "memory_review": {"outcome": "updated", "reason": "更新核心记忆与 Alice 人物活页"},
+                "memory_review": {"outcome": "updated", "reason": "通过原生 MCP 读取并更新核心记忆与 Alice 人物活页"},
             }, ensure_ascii=False)
     elif "后台态势与录音分流评估器" in sys_prompt:
         if "TRIAGE_WORKER_HTML" in text:
@@ -249,17 +370,23 @@ for raw in sys.stdin:
     elif method == "session/new":
         sid = f"s-{len(sessions) + 1}-{os.getpid()}"
         sys_append = (((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}).get("append", "")
-        sessions[sid] = {"turn": 0, "sys": sys_append, "model": "", "cwd": params.get("cwd", "")}
+        sessions[sid] = {
+            "turn": 0,
+            "sys": sys_append,
+            "model": "",
+            "cwd": params.get("cwd", ""),
+            "mcp_servers": list(params.get("mcpServers") or []),
+        }
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
     elif method == "session/set_model":
         sid = params["sessionId"]
-        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": ""})["model"] = params.get("modelId", "")
+        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": "", "mcp_servers": []})["model"] = params.get("modelId", "")
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method in ("session/set_config_option", "session/close"):
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/resume":
         sid = params["sessionId"]
-        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "old-model", "cwd": params.get("cwd", "")})
+        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "old-model", "cwd": params.get("cwd", ""), "mcp_servers": list(params.get("mcpServers") or [])})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
     elif method == "session/cancel":
         cancelled.add(params.get("sessionId"))
@@ -514,24 +641,259 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("项目进度复盘", resp3.text)
         self.assertGreaterEqual(len(spawned), 2)
 
-        # Curator loop verifies URL integrity: keeps discovered URL, drops hallucinated URL!
+        # Curator loop verifies native HTTP MCP search/extract + McpOnlyPolicy + strict URL integrity!
         discovered: set[str] = set()
         raw = run_agy_curator_loop(
             self.data,
             "Curate reading",
             "CURATOR_FLOW",
             search_fn=lambda q, lim: {
-                "data": {"web": [{"title": "Verified Article", "url": "https://verified.example.com/post-1", "description": "desc"}]}
+                "data": {"web": [{"title": "Verified Search Article", "url": "https://verified.example.com/post-1", "description": "desc"}]}
             },
-            extract_fn=lambda urls, lim: {"results": []},
+            extract_fn=lambda urls, lim: {
+                "results": [{"url": urls[0], "title": "Verified Extract Article", "content": "extracted body"}]
+            },
             discovered_urls=discovered,
             url_validator=interest_reading.is_valid_direct_url,
             pool=pool,
         )
         parsed = json.loads(raw)
         urls = [it["url"] for it in parsed["related_reading"]]
-        self.assertEqual(urls, ["https://verified.example.com/post-1"])
+        self.assertEqual(urls, ["https://verified.example.com/post-1", "https://verified.example.com/post-2"])
+        self.assertEqual(parsed["notes"], "shell_ok=False|s_ok=True|e_ok=True")
         self.assertIn("https://verified.example.com/post-1", discovered)
+        self.assertIn("https://verified.example.com/post-2", discovered)
+
+        # Fail-closed URL integrity: skipping MCP search leaves discovered_urls empty -> hallucinated URL MUST be dropped!
+        empty_discovered: set[str] = set()
+        raw_skip = run_agy_curator_loop(
+            self.data,
+            "Curate reading",
+            "CURATOR_SKIP_SEARCH",
+            search_fn=lambda q, lim: {"data": {"web": []}},
+            extract_fn=lambda urls, lim: {"results": []},
+            discovered_urls=empty_discovered,
+            url_validator=interest_reading.is_valid_direct_url,
+            pool=pool,
+        )
+        self.assertEqual(json.loads(raw_skip)["related_reading"], [])
+
+        # Curator per-run search & extract budget caps enforced strictly server-side!
+        search_counter = [0]
+        extract_counter = [0]
+
+        def _counting_search(q: str, lim: int) -> dict:
+            idx = search_counter[0]
+            search_counter[0] += 1
+            return {"data": {"web": [{"title": f"Post {idx}", "url": f"https://verified.example.com/post-{idx}", "description": "d"}]}}
+
+        def _counting_extract(urls: list[str], lim: int) -> dict:
+            extract_counter[0] += 1
+            return {"results": [{"url": u, "title": "Extracted", "content": "body"} for u in urls]}
+
+        budget_discovered: set[str] = set()
+        raw_budget = run_agy_curator_loop(
+            self.data,
+            "Curate reading",
+            "CURATOR_BUDGET_CAP",
+            search_fn=_counting_search,
+            extract_fn=_counting_extract,
+            discovered_urls=budget_discovered,
+            url_validator=interest_reading.is_valid_direct_url,
+            max_search_calls=2,
+            max_extract_calls=1,
+            pool=pool,
+        )
+        self.assertEqual(search_counter[0], 2)
+        self.assertEqual(extract_counter[0], 1)
+        budget_parsed = json.loads(raw_budget)
+        self.assertIn("s2:False:True", budget_parsed["notes"])
+        self.assertIn("e1:True", budget_parsed["notes"])
+        self.assertEqual([it["url"] for it in budget_parsed["related_reading"]], ["https://verified.example.com/post-0"])
+
+        # Curator bounded 1-turn repair when initial output is malformed JSON!
+        repair_discovered: set[str] = set()
+        raw_repaired = run_agy_curator_loop(
+            self.data,
+            "Curate reading",
+            "CURATOR_MALFORMED_ONCE",
+            search_fn=lambda q, lim: {
+                "data": {"web": [{"title": "Repaired Article", "url": "https://verified.example.com/post-1", "description": "d"}]}
+            },
+            extract_fn=lambda urls, lim: {"results": []},
+            discovered_urls=repair_discovered,
+            url_validator=interest_reading.is_valid_direct_url,
+            pool=pool,
+        )
+        self.assertEqual([it["url"] for it in json.loads(raw_repaired)["related_reading"]], ["https://verified.example.com/post-1"])
+
+    def test_ephemeral_mcp_http_server_auth_dispatch_and_clean_teardown(self) -> None:
+        calls: list[tuple[str, dict]] = []
+        specs = [
+            {
+                "name": "momo_ping",
+                "description": "Echo ping",
+                "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}},
+            }
+        ]
+
+        def _call(name: str, args: dict) -> dict:
+            calls.append((name, args))
+            return {"ok": True, "echo": args.get("msg")}
+
+        srv = EphemeralMcpHttpServer(tool_specs=specs, call_tool=_call, server_name="momo-test-mcp")
+        srv.start()
+        port = srv.port
+        url = srv.url
+        thread = srv._thread
+        self.assertGreater(port, 0)
+        assert thread is not None and thread.is_alive()
+
+        def _post(body: dict, *, headers: dict[str, str] | None = None, target_url: str | None = None) -> tuple[int, str]:
+            req = urllib.request.Request(
+                target_url or url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", **(headers or {})},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+            except urllib.error.HTTPError as err:
+                with err:
+                    return err.code, err.read().decode("utf-8")
+
+        try:
+            # Missing and wrong token MUST return 403.
+            code_missing, _ = _post({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            self.assertEqual(code_missing, 403)
+            code_wrong, _ = _post({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, headers={"X-MoMo-Bridge": "wrong-token"})
+            self.assertEqual(code_wrong, 403)
+
+            # Wrong path MUST return 404.
+            code_404, _ = _post(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                headers={"X-MoMo-Bridge": srv.token},
+                target_url=f"http://127.0.0.1:{port}/other",
+            )
+            self.assertEqual(code_404, 404)
+
+            auth_h = {"X-MoMo-Bridge": srv.token}
+            code_init, body_init = _post({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, headers=auth_h)
+            self.assertEqual(code_init, 200)
+            self.assertEqual(json.loads(body_init)["result"]["serverInfo"]["name"], "momo-test-mcp")
+
+            code_notif, body_notif = _post({"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=auth_h)
+            self.assertEqual(code_notif, 202)
+            self.assertEqual(body_notif, "")
+
+            code_list, body_list = _post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth_h)
+            self.assertEqual(code_list, 200)
+            self.assertEqual([t["name"] for t in json.loads(body_list)["result"]["tools"]], ["momo_ping"])
+
+            code_call, body_call = _post(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "momo_ping", "arguments": {"msg": "hi"}}},
+                headers=auth_h,
+            )
+            self.assertEqual(code_call, 200)
+            parsed_call = json.loads(body_call)
+            self.assertFalse(parsed_call["result"]["isError"])
+            self.assertEqual(json.loads(parsed_call["result"]["content"][0]["text"]), {"ok": True, "echo": "hi"})
+            self.assertEqual(calls, [("momo_ping", {"msg": "hi"})])
+
+            # Non-allowlisted tool MUST be rejected with JSON-RPC error -32003.
+            code_deny, body_deny = _post(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "momo_write_notebook", "arguments": {}}},
+                headers=auth_h,
+            )
+            self.assertEqual(code_deny, 200)
+            self.assertEqual(json.loads(body_deny)["error"]["code"], -32003)
+        finally:
+            srv.close()
+
+        # Thread stopped and listening port released cleanly after close()!
+        self.assertFalse(thread.is_alive())
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            self.assertNotEqual(s.connect_ex(("127.0.0.1", port)), 0)
+
+    def test_prompt_hygiene_concurrency_bounds_and_probe_timeout_budget(self) -> None:
+        from superagent_gateway import SuperAgentGateway
+
+        # 1. Shared oneshot pool tightened to max_clients=1.
+        close_shared_oneshot_pool(self.data)
+        self.addCleanup(lambda: close_shared_oneshot_pool(self.data))
+        self.assertEqual(shared_oneshot_pool(self.data)._max_clients, 1)
+
+        # 2. All 12 DREAM_READ_OPS have read-only MCP tools in DREAM_MCP_READ_TOOLS & MOMO_MCP_READONLY_TOOLS.
+        self.assertEqual(len(DREAM_MCP_READ_TOOLS), len(DREAM_READ_OPS))
+        self.assertTrue(DREAM_MCP_READ_TOOLS.issubset(MOMO_MCP_READONLY_TOOLS))
+        self.assertEqual({s["name"] for s in dream_readonly_tool_specs()}, DREAM_MCP_READ_TOOLS)
+        self.assertIn("momo_session_search", DREAM_MCP_READ_TOOLS)
+        self.assertIn("momo_read_daily_evidence", DREAM_MCP_READ_TOOLS)
+
+        # 3. Triage prompt trims dead momo-cli fallback when has_mcp=True.
+        cli_path = self.data / "agy/bin/momo-cli"
+        triage_mcp_prompt = _build_triage_system_prompt(cli_path, has_mcp=True)
+        self.assertIn("momo_session_search", triage_mcp_prompt)
+        self.assertIn("不要通过 shell", triage_mcp_prompt)
+        self.assertNotIn(str(cli_path), triage_mcp_prompt)
+
+        # 4. Gateway concurrency bounds (max_clients=1, _proactive_sem=1) + recording reference MCP hint without touching SuperAgentGateway.
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.assertEqual(gw._summary_pool._max_clients, 1)
+        self.assertEqual(gw._triage_pool._max_clients, 1)
+        self.assertEqual(gw._proactive_sem._value, 1)
+
+        chat_prompt = gw._build_main_chat_system_prompt(memory_snapshot="")
+        self.assertNotIn("MoMo CLI 路径：", chat_prompt)
+        self.assertIn("momo_recording_reference", chat_prompt)
+        self.assertIn("不要通过 shell 运行", chat_prompt)
+
+        op_id = str(uuid.uuid4())
+        agy_rec_hint = gw._format_recording_reference_prompt(op_id)
+        self.assertIn("momo_recording_reference", agy_rec_hint)
+        self.assertIn(op_id, agy_rec_hint)
+        self.assertNotIn("$DSH_SUPERAGENT_MOMO_CLI", agy_rec_hint)
+
+        dsh_rec_hint = SuperAgentGateway._format_recording_reference_prompt(gw, op_id)
+        self.assertIn("$DSH_SUPERAGENT_MOMO_CLI", dsh_rec_hint)
+        self.assertIn(op_id, dsh_rec_hint)
+
+        # 5. Auth probe timeout budget strictly <= 50s (fits inside Swift's 60s verify timeout).
+        recorded_timeouts: dict[str, float] = {}
+
+        class _FakeProbeClient:
+            def start(self, *, init_timeout: float = 30.0) -> dict:
+                recorded_timeouts["start"] = init_timeout
+                return {}
+
+            def new_session(self, **kwargs) -> str:
+                recorded_timeouts["new_session"] = float(kwargs.get("timeout", 30.0))
+                return "probe-sid"
+
+            def prompt(self, sid: str, text: str, **kwargs):
+                recorded_timeouts["prompt"] = float(kwargs.get("timeout", 180.0))
+                return Mock(text="OK")
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                recorded_timeouts["close_session"] = timeout
+
+            def close(self) -> None:
+                return None
+
+        auth = AgyAuthProvider(binary="/bin/agy", client_factory=lambda binary, cwd: _FakeProbeClient())
+        auth.probe("gemini-4-hydrogen-medium", {"binary": "/bin/agy"})
+        total_budget = sum(recorded_timeouts.values())
+        self.assertLessEqual(total_budget, 50.0, msg=f"Probe worst-case budget exceeded 50s: {recorded_timeouts}")
 
     def test_triage_worker_env_escalation_and_dream_host_commit(self) -> None:
         pool = AgyAcpPool(client_factory=self._client_factory)
@@ -602,7 +964,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("span_ids", specs_by_name["momo_relabel_speakers"]["properties"])
         self.assertIn("importance", specs_by_name["momo_relabel_speakers"]["properties"])
 
-        # 4. Dream end-to-end: read-only ACP -> structured proposals -> host MoMoMemory atomic commit + voiceprint auto-link + receipt verification!
+        # 4. Dream end-to-end (standalone ephemeral MCP): native MCP reads + McpOnlyPolicy + heartbeat + atomic commit + voiceprint auto-link!
         from voiceprint_store import init_voiceprint_schema
 
         ctx_store = ContextStore(self.data / "context")
@@ -616,11 +978,13 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ctx_store.close()
 
+        hb_hits = [0]
         dream = AgyDreamRunner(self.data, client_factory=self._client_factory)
         sid = "momo-review-test-agy-1"
-        output = dream.run(sid, "MOMO_MEMORY_REVIEW\n整理 Alice 和 AGY 进展")
+        output = dream.run(sid, "MOMO_MEMORY_REVIEW\n整理 Alice 和 AGY 进展", heartbeat=lambda: hb_hits.__setitem__(0, hb_hits[0] + 1))
         receipt = json.loads(output)
         self.assertEqual(receipt["memory_review"]["outcome"], "updated")
+        self.assertGreaterEqual(hb_hits[0], 3, "Heartbeat must fire during native MCP calls and host commits")
 
         mem = MoMoMemory(self.data)
         self.assertTrue((mem.memories_dir / "people/alice.md").is_file())
@@ -633,6 +997,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["memory_file"], "people/alice.md")
         finally:
             ctx_store2.close()
+
+        # 4b. Dream atomic validation: invalid proposal #2 MUST block proposal #1 before repair turn!
+        sid_repair = "momo-review-test-agy-repair"
+        out_repair = dream.run(sid_repair, "DREAM_INVALID_PROPOSAL_REPAIR")
+        self.assertEqual(json.loads(out_repair)["memory_review"]["outcome"], "updated")
+        mem_text = (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8")
+        self.assertNotIn("SHOULD_NOT_COMMIT_ON_BAD_BATCH", mem_text)
+        self.assertIn("REPAIRED_SAFE_MEMORY", mem_text)
 
     async def test_agy_gateway_full_http_sse_mcp_isolation_and_deliverables(self) -> None:
         from superagent_gateway import SuperAgentGateway
@@ -702,6 +1074,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         server = TestServer(gw.create_app())
         client = TestClient(server)
         await client.start_server()
+        # Bind gateway's configured MCP port to the live TestServer port so ACP processes hit /momo/internal/agy/mcp directly!
+        gw.connection["port"] = server.port
         try:
             # 0. Verify startup reconciled orphaned runs AND watermarked historical triggers (zero replay!).
             for rid in ("orphan-started", "orphan-queued"):
@@ -757,6 +1131,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             )
             ro_tools = {t["name"] for t in (await ro_list.json())["result"]["tools"]}
             self.assertIn("momo_situation", ro_tools)
+            self.assertIn("momo_session_search", ro_tools)
+            self.assertIn("momo_read_daily_evidence", ro_tools)
             self.assertNotIn("momo_write_notebook", ro_tools)
             self.assertNotIn("momo_pim_write", ro_tools)
             self.assertNotIn("momo_web_extract", ro_tools)
@@ -986,7 +1362,94 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             hang_row = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (hang_run_id,)).fetchone()
             self.assertEqual(hang_row["status"], "cancelled")
 
-            # 7. Concurrent slow Dream does NOT starve recording summary oneshot!
+            # 6b. Steering a queued run before it acquires _main_session_lock marks it `cancelled` (not stuck queued/started)!
+            op_blocker = str(uuid.uuid4())
+            blocker_post = await client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={"operation_id": op_blocker, "content": "HANG_CHAT_TURN"},
+            )
+            blocker_run_id = (await blocker_post.json())["run_id"]
+            await asyncio.sleep(0.15)
+            # Queue a second run while blocker holds _main_session_lock, then immediately steer it before it ever starts!
+            op_queued = str(uuid.uuid4())
+            queued_post = await client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={"operation_id": op_queued, "content": "WHOAMI_SESSION queued-will-be-steered"},
+            )
+            queued_run_id = (await queued_post.json())["run_id"]
+            await asyncio.sleep(0.1)
+            op_steer_queued = str(uuid.uuid4())
+            steer_queued_post = await client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={
+                    "operation_id": op_steer_queued,
+                    "intent": "steer",
+                    "target_run_id": queued_run_id,
+                    "execution_generation": 1,
+                    "content": "WHOAMI_SESSION steered-queued-ok",
+                },
+            )
+            self.assertEqual(steer_queued_post.status, 200)
+            steered_run_id = (await steer_queued_post.json())["run_id"]
+            # Release blocker so queued & steered runs drain through _main_session_lock.
+            await client.post(f"/v1/runs/{blocker_run_id}/stop", headers=headers)
+            for _ in range(60):
+                st_row = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (steered_run_id,)).fetchone()
+                if st_row and st_row["status"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
+            queued_row = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (queued_run_id,)).fetchone()
+            self.assertEqual(queued_row["status"], "cancelled")
+
+            # 6c. asyncio.CancelledError on an active chat task marks chat_runs='cancelled' cleanly before re-raising!
+            op_cancel_err = str(uuid.uuid4())
+            ce_post = await client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={"operation_id": op_cancel_err, "content": "HANG_CHAT_TURN"},
+            )
+            ce_run_id = (await ce_post.json())["run_id"]
+            ce_row_mid = None
+            for _ in range(40):
+                ce_row_mid = gw.bridge.db.execute("SELECT status, work_id FROM chat_runs WHERE run_id=?", (ce_run_id,)).fetchone()
+                if ce_row_mid and ce_row_mid["status"] == "started":
+                    break
+                await asyncio.sleep(0.05)
+            self.assertIsNotNone(ce_row_mid)
+            self.assertEqual(ce_row_mid["status"], "started")
+            active_turn = gw._active_work_turns.get(ce_row_mid["work_id"])
+            self.assertIsNotNone(active_turn)
+            _, _, active_task = active_turn
+            active_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await active_task
+            ce_row_after = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (ce_run_id,)).fetchone()
+            self.assertEqual(ce_row_after["status"], "cancelled")
+
+            # 7. Gateway-hosted Dream uses AgyGateway's read-only Host HTTP MCP endpoint (enforcing -32003 on writes)
+            # AND concurrent slow Dream does NOT starve recording summary oneshot!
+            dream_gw_post = await client.post(
+                "/v1/runs",
+                headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+                json={"session_id": "momo-review-gw-mcp-1", "input": "MOMO_MEMORY_REVIEW\nDREAM_GATEWAY_MCP"},
+            )
+            self.assertEqual(dream_gw_post.status, 202)
+            dream_gw_id = (await dream_gw_post.json())["run_id"]
+            dgw_st = {}
+            for _ in range(60):
+                dgw_st = await (await client.get(f"/v1/runs/{dream_gw_id}", headers=headers)).json()
+                if dgw_st["status"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(dgw_st["status"], "completed", msg=dgw_st)
+            dream_gw_note = MoMoMemory(self.data).memories_dir / "projects/dream-gw.md"
+            self.assertTrue(dream_gw_note.is_file())
+            self.assertIn("list_ok=True ro_code=-32003", dream_gw_note.read_text(encoding="utf-8"))
+            self.assertFalse((MoMoMemory(self.data).memories_dir / "projects/blocked.md").exists())
+
             dream_slow = await client.post(
                 "/v1/runs",
                 headers={**headers, "Idempotency-Key": str(uuid.uuid4())},

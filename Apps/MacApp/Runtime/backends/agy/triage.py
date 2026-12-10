@@ -146,8 +146,11 @@ class WorkerResult:
 def _build_triage_system_prompt(momo_cli: Path | None, *, has_mcp: bool = False) -> str:
     cli_hint = f'"{momo_cli}"' if momo_cli else "momo-cli"
     tool_hint = (
-        "需要核对背景时，优先调用只读 MoMo MCP 工具（`momo_situation`、`momo_list_recordings`、`momo_search_memory`、`momo_list_notebooks`、`momo_read_notebook`、`momo_list_today_todos`、`momo_pim_read`），"
-        f"或只读 `{cli_hint}` 查询。"
+        "需要核对背景时，请直接调用只读 MoMo Host MCP 工具（`momo_situation`、`momo_list_recordings`、"
+        "`momo_read_recording`、`momo_search_recordings`、`momo_search_memory`、`momo_read_memory_evidence`、"
+        "`momo_list_notebooks`、`momo_read_notebook`、`momo_list_connector_activity`、`momo_list_people_roster`、"
+        "`momo_session_search`、`momo_phone_context`、`momo_list_today_todos`、`momo_pim_read`），"
+        "不要通过 shell 运行 `$DSH_SUPERAGENT_MOMO_CLI` 或 `momo-cli`。"
         if has_mcp
         else f"需要核对背景时，仅可调用只读 `{cli_hint}` 查询（如 `situation`、`recordings`、`search-memory`、`notebook list/read`、`today-todos list`）。"
     )
@@ -321,20 +324,23 @@ class AgyWorkerRunner:
         trace = WorkerTrace(ticket_id=tid, worktree_path=str(worktree_root))
 
         cli_str = str(self.momo_cli_path) if self.momo_cli_path else ""
-        mcp_note = (
-            "优先使用 MoMo Host MCP 工具（`momo_situation`、`momo_list_recordings`、`momo_search_memory`、`momo_write_notebook`、"
-            "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`）"
-            "读写个人上下文与 Apple 日历/提醒/备忘录；"
-            if self._mcp_servers
-            else ""
-        )
+        if self._mcp_servers:
+            tool_note = (
+                "请直接调用 MoMo Host MCP 工具（`momo_situation`、`momo_list_recordings`、`momo_read_recording`、"
+                "`momo_search_recordings`、`momo_search_memory`、`momo_read_memory_evidence`、`momo_list_notebooks`、"
+                "`momo_read_notebook`、`momo_write_notebook`、`momo_recording_reference`、`momo_list_today_todos`、"
+                "`momo_manage_today_todo`、`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`）"
+                "读写个人上下文与 Apple 日历/提醒/备忘录，不要通过 shell 运行 `$DSH_SUPERAGENT_MOMO_CLI` 或 `momo-cli`。\n"
+            )
+        else:
+            tool_note = f"可通过 MoMo CLI：`{cli_str or 'momo-cli'}`（环境变量 `$DSH_SUPERAGENT_MOMO_CLI`，含 `pim` 子命令）操作。\n"
         sys_prompt = "\n\n".join([
             MOMO_PROMPT_CONFIG["communication"],
             MOMO_PROMPT_CONFIG["scope"],
             MOMO_PROMPT_CONFIG["delivery"],
             (
                 f"当前隔离工作区（worktree）：{worktree_root}\n"
-                f"{mcp_note}也可通过 MoMo CLI：`{cli_str or 'momo-cli'}`（环境变量 `$DSH_SUPERAGENT_MOMO_CLI`，含 `pim` 子命令）操作。\n"
+                f"{tool_note}"
                 "所有文件写入严格限定在当前隔离工作区内（交付单文件 `.html` 或 `.md` 请直接写在该目录下）；"
                 "任何涉及工作区外修改、对外发送或不可逆操作的步骤将被策略拦截，"
                 "遇到此类场景时请直接用清晰精炼的中文总结当前已核实的结论，并用 ```momo-choices 卡片请用户一键确认。"
