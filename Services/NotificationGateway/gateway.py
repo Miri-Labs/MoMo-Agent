@@ -17,7 +17,7 @@ from aiohttp import web
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.getLogger('httpcore').setLevel(logging.WARNING)
 TOPIC = 'com.momoagent.ios.beta'
-TOPICS = frozenset((TOPIC, 'com.momoagent.ios'))
+TOPICS = frozenset((TOPIC, 'com.momoagent.ios', 'com.xiyee.momoagent.ios'))
 COPY = {'final':'MoMo 有新回复','failed':'有一件事未完成','needs_input':'MoMo 需要你的确认'}
 
 
