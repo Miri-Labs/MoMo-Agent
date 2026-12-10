@@ -571,17 +571,8 @@ def build_dmg(
 
     with tempfile.TemporaryDirectory(prefix='momo-dmg-build-') as temp:
         work = Path(temp)
-        stage = work / 'stage'
-        stage.mkdir()
 
-        # Copy app preserving signatures, symlinks, and extended attributes.
-        staged_app = stage / app.name
-        run('ditto', app, staged_app)
-        os.symlink('/Applications', stage / 'Applications')
-
-        # Render multi-resolution Retina TIFF background.
-        bg_dir = stage / '.background'
-        bg_dir.mkdir()
+        # Render multi-resolution Retina TIFF background before allocating the DMG.
         bg_tiff = render_background_tiff(
             resolved_version,
             work,
@@ -589,25 +580,25 @@ def build_dmg(
             preview_mockup=preview_mockup,
             app_for_mockup=app,
         )
-        shutil.copy2(bg_tiff, bg_dir / 'background.tiff')
 
-        # Copy custom volume icon from app resources if present.
         icns_candidates = [
             app / 'Contents/Resources/MacAppIcon.icns',
             app / 'Contents/Resources/AppIcon.icns',
         ]
         icns_source = next((p for p in icns_candidates if p.is_file()), None)
-        if icns_source is not None:
-            shutil.copy2(icns_source, stage / '.VolumeIcon.icns')
 
-        # Compute staging size with generous HFS+ headroom for .DS_Store and Finder metadata.
-        stage_bytes = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file() and not p.is_symlink())
-        size_mb = max(64, int(stage_bytes / (1024 * 1024) * 1.25) + 40)
+        # Account for both payload bytes and HFS+ 4 KiB block + catalog B-tree overhead across many small files.
+        payload_bytes = 0
+        file_count = 0
+        for p in app.rglob('*'):
+            file_count += 1
+            if p.is_file() and not p.is_symlink():
+                payload_bytes += p.stat().st_size
+        size_mb = max(96, int((payload_bytes + file_count * 8192) / (1024 * 1024) * 1.35) + 128)
 
         rw_dmg = work / 'rw.dmg'
         run(
             'hdiutil', 'create',
-            '-srcfolder', stage,
             '-volname', volume_name,
             '-fs', 'HFS+',
             '-fsargs', '-c c=64,a=16,e=16',
@@ -634,12 +625,23 @@ def build_dmg(
             raise RuntimeError('Failed to determine mounted DMG path')
 
         try:
+            # Copy app directly into the mounted DMG preserving signatures, symlinks, and extended attributes.
+            run('ditto', app, mount_point / app.name)
+            os.symlink('/Applications', mount_point / 'Applications')
+
+            bg_dir = mount_point / '.background'
+            bg_dir.mkdir(exist_ok=True)
+            shutil.copy2(bg_tiff, bg_dir / 'background.tiff')
+
+            if icns_source is not None:
+                shutil.copy2(icns_source, mount_point / '.VolumeIcon.icns')
+
             setfile = shutil.which('SetFile')
             if setfile:
                 if (mount_point / '.VolumeIcon.icns').exists():
                     run(setfile, '-a', 'C', mount_point)
                     run(setfile, '-a', 'V', mount_point / '.VolumeIcon.icns')
-                run(setfile, '-a', 'V', mount_point / '.background')
+                run(setfile, '-a', 'V', bg_dir)
                 run(setfile, '-a', 'E', mount_point / app.name)
 
             configure_finder_window(volume_name, app.name, mount_point)
