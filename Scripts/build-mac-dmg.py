@@ -642,9 +642,11 @@ def build_dmg(
                     run(setfile, '-a', 'C', mount_point)
                     run(setfile, '-a', 'V', mount_point / '.VolumeIcon.icns')
                 run(setfile, '-a', 'V', bg_dir)
-                run(setfile, '-a', 'E', mount_point / app.name)
 
             configure_finder_window(volume_name, app.name, mount_point)
+
+            # Verify we did not introduce FinderInfo/xattr detritus onto the signed .app bundle.
+            run('codesign', '--verify', '--deep', '--strict', mount_point / app.name)
 
             fsevents = mount_point / '.fseventsd'
             if fsevents.exists():
