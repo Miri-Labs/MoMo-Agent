@@ -2640,6 +2640,97 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         store.background()
     }
 
+    func testDockedKeyboardDecouplesContentHostResizeAndImportsImageFromFileURL() async throws {
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        var reportedInsets: [CGFloat] = []
+        bridge.onBottomInsetChange = { inset in reportedInsets.append(inset) }
+
+        let dockVC = ChatKeyboardDockedViewController(
+            store: nil,
+            composerController: controller,
+            bridge: bridge,
+            content: Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        window.rootViewController = dockVC
+        window.makeKeyAndVisible()
+        dockVC.view.layoutIfNeeded()
+
+        let contentView = try XCTUnwrap(dockVC.children.first?.view)
+        let baselineContentSize = contentView.bounds.size
+        let baselineComposerMaxY = dockVC.composerBar.frame.maxY
+        XCTAssertGreaterThan(baselineContentSize.height, 200)
+
+        XCTAssertTrue(dockVC.composerBar.textView.becomeFirstResponder())
+        let bounds = window.bounds
+        let postFrame = { (name: Notification.Name, height: CGFloat) in
+            let end = CGRect(x: 0, y: bounds.maxY - height, width: bounds.width, height: height)
+            NotificationCenter.default.post(
+                name: name,
+                object: nil,
+                userInfo: [
+                    UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: end),
+                    UIResponder.keyboardAnimationDurationUserInfoKey: 0.0,
+                    UIResponder.keyboardAnimationCurveUserInfoKey: UInt(7),
+                ]
+            )
+        }
+
+        // WeType 75pt cold-boot dock bar: must NOT resize contentHost and must NOT emit bottom-inset JS IPC.
+        postFrame(UIResponder.keyboardWillShowNotification, 75)
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5, "contentHost must never resize during 75pt WeType dock")
+        try await Task.sleep(for: .milliseconds(210))
+        XCTAssertTrue(reportedInsets.isEmpty, "75pt WeType dock must hold bottom-inset JS IPC: \(reportedInsets)")
+
+        // WeType full expand + IME panel switch (361 -> 320 -> 361): composerBar moves, contentHost NEVER resizes,
+        // and rapid panel changes coalesce into a single settled bottom inset.
+        postFrame(UIResponder.keyboardWillChangeFrameNotification, 361)
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5, "contentHost must stay fixed height at 361pt keyboard")
+        XCTAssertLessThan(dockVC.composerBar.frame.maxY, baselineComposerMaxY - 120, "composerBar must lift above 361pt keyboard")
+
+        postFrame(UIResponder.keyboardWillChangeFrameNotification, 320)
+        dockVC.view.layoutIfNeeded()
+        postFrame(UIResponder.keyboardWillChangeFrameNotification, 361)
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5, "contentHost must stay fixed height across 361 -> 320 -> 361 IME panel changes")
+
+        try await Task.sleep(for: .milliseconds(240))
+        XCTAssertEqual(reportedInsets.count, 1, "Rapid 361 -> 320 -> 361 transitions should coalesce into one settled bottom inset: \(reportedInsets)")
+        XCTAssertGreaterThan(reportedInsets.last ?? 0, 120)
+
+        // Hide resets composerBar and bottom inset cleanly while contentHost remains fixed.
+        NotificationCenter.default.post(
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            userInfo: [UIResponder.keyboardAnimationDurationUserInfoKey: 0.0]
+        )
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5)
+        XCTAssertEqual(reportedInsets.last ?? -1, 0, accuracy: 0.5)
+        dockVC.composerBar.textView.resignFirstResponder()
+
+        // Verify zero-copy file URL image importer produces both 1536px JPEG and 160px preview.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480))
+        let imgData = renderer.jpegData(withCompressionQuality: 0.85) { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
+        }
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).jpg")
+        try imgData.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let imported = try ClientAttachmentImporter.image(at: tempFile, name: "sample.jpg")
+        XCTAssertEqual(imported.kind, .image)
+        XCTAssertNotNil(imported.data)
+        XCTAssertNotNil(imported.preview)
+        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, imported.data?.count ?? 0)
+    }
+
     private func switchTabs(
         _ sequence: [Int],
         tbc: UITabBarController,

@@ -403,8 +403,13 @@ def main() -> int:
           and "isScrollEnabled = shouldScroll" not in composer_surface
           and "supportsAdaptiveImageGlyph = false" in composer_surface
           and "guard !isMarked else { return }" in composer_surface
-          and "private func scheduleFocus(" in composer_surface,
-          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
+          and "private func scheduleFocus(" in composer_surface
+          and "contentBottomConstraint" in composer_surface
+          and "contentHost.view.bottomAnchor.constraint(equalTo: composerBar.topAnchor" not in composer_surface
+          and "preferredAssetRepresentationMode = .current" in composer_surface
+          and "withThrowingTaskGroup" in composer_surface
+          and "addAttachmentsAsync(" in composer_surface,
+          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, decoupled contentHost (no keyboard/composer frame resize), concurrent native-format photo import, off-MainActor addAttachmentsAsync, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
     check("NonFocusableAvatarWKWebView" in personal_agent_brand
           and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
           "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
