@@ -15,7 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'Apps/MacApp/Runtime'))
 from conversation_store import ProductStore
-from push_notifications import PUBLIC_TOPIC, PushOutbox, TOPIC, load_provider
+from push_notifications import PUBLIC_TOPIC, PushOutbox, TOPIC, build_push_preview, load_provider
 spec=importlib.util.spec_from_file_location('momo_push_gateway',ROOT/'Services/NotificationGateway/gateway.py')
 gateway=importlib.util.module_from_spec(spec); spec.loader.exec_module(gateway)
 
@@ -59,7 +59,10 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         await self.out.tick(); self.provider.send.assert_not_awaited()
         self.provider.ready=True; self.out.read(a,message['seq']); await self.out.tick()
         self.assertEqual(1,self.provider.send.await_count)
-        sent=self.provider.send.call_args.args[0]; self.assertEqual(b,sent['device_id']); self.assertNotIn('content',str(sent)); self.assertNotIn('transcript',str(sent))
+        sent=self.provider.send.call_args.args[0]; self.assertEqual(b,sent['device_id'])
+        # Opaque locator payload never carries message prose; top-level preview carries sanitized alert text.
+        self.assertNotIn('content',str(sent['payload'])); self.assertNotIn('transcript',str(sent['payload']))
+        self.assertEqual('private transcript content must not reach push', sent.get('preview'))
         self.assertEqual({'suppressed','accepted'}, {r[0] for r in self.store.db.execute('SELECT state FROM notification_deliveries')})
         self.assertEqual(1,self.store.db.execute('SELECT count(*) FROM reads').fetchone()[0])
     async def test_same_token_new_registration_survives_old_invalid_response_and_revoke(self):
@@ -191,6 +194,15 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.close()
 
+    def test_build_push_preview_strips_markdown_and_truncates(self):
+        md = "## 晚安总结\n\n已帮你把 **明早 9:00 会议** 记进 [日历](https://example.com) 啦！\n```python\nprint('x')\n```"
+        self.assertEqual("晚安总结 已帮你把 明早 9:00 会议 记进 日历 啦！", build_push_preview(md))
+        long_text = "测" * 200
+        preview = build_push_preview(long_text, limit=140)
+        self.assertEqual(140, len(preview))
+        self.assertTrue(preview.endswith("…"))
+        self.assertIsNone(build_push_preview("   \n\t  "))
+
     def test_unconfigured_is_truthfully_disabled_and_identity_spoof_rejected(self):
         a=self.device(); self.out.provider=None; self.event()
         self.assertEqual('disabled',self.store.db.execute('SELECT state FROM notification_deliveries').fetchone()[0])
@@ -276,7 +288,7 @@ class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
             'json': lambda _: {'reason':reason} if reason else {}})()
 
     async def test_visible_alert_is_private_and_acceptance_is_not_delivery(self):
-        provider = self.provider([self.response(200)])
+        provider = self.provider([self.response(200), self.response(200)])
         payload = dict(v=1,kind='final',conversation_id='conversation-fixture',delivery_id=str(uuid.uuid4()),message_id='persisted-message')
         self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload))
         call = provider.client.post.call_args
@@ -285,6 +297,10 @@ class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({'title':'MoMo','body':'MoMo 有新回复'}, call.kwargs['json']['aps']['alert'])
         self.assertEqual(1, call.kwargs['json']['aps']['content-available'])
         self.assertEqual(payload, call.kwargs['json']['momo'])
+        self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload, preview='明天 9 点开会别忘了'))
+        call2 = provider.client.post.call_args
+        self.assertEqual({'title':'MoMo','body':'明天 9 点开会别忘了'}, call2.kwargs['json']['aps']['alert'])
+        self.assertEqual(payload, call2.kwargs['json']['momo'])
 
     async def test_formal_apns_uses_the_formal_signed_topic(self):
         provider = self.provider([self.response(200)]); provider.topic = 'com.momoagent.ios'

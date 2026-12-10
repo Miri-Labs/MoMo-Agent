@@ -249,10 +249,10 @@ export function validateNotificationRequest(instanceId, value) {
   }
   const topKeys = Object.keys(value);
   if (
-    topKeys.length !== 3 ||
     !("device_id" in value) ||
     !("revision" in value) ||
-    !("payload" in value)
+    !("payload" in value) ||
+    topKeys.some((k) => k !== "device_id" && k !== "revision" && k !== "payload" && k !== "preview")
   ) {
     throw new Error("Invalid notification");
   }
@@ -260,6 +260,14 @@ export function validateNotificationRequest(instanceId, value) {
   if (!deviceId) throw new Error("Invalid device_id");
   if (!Number.isInteger(value.revision) || value.revision < 1) {
     throw new Error("Invalid revision");
+  }
+  let preview = null;
+  if ("preview" in value && value.preview !== null && value.preview !== undefined) {
+    if (typeof value.preview !== "string" || value.preview.length > 200) {
+      throw new Error("Invalid preview");
+    }
+    const cleaned = value.preview.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+    preview = cleaned || null;
   }
   const payload = value.payload;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -302,12 +310,13 @@ export function validateNotificationRequest(instanceId, value) {
   if (!normalizeUuid(payload.delivery_id) || !normalizeUuid(payload.assistant_id)) {
     throw new Error("Invalid UUID locator");
   }
-  return { deviceId, revision: value.revision, payload };
+  return { deviceId, revision: value.revision, payload, preview };
 }
 
 export async function sendApnsAlert({
   deviceToken,
   payload,
+  preview = null,
   topic,
   environment,
   getBearer,
@@ -318,10 +327,11 @@ export async function sendApnsAlert({
     environment === "development"
       ? "https://api.sandbox.push.apple.com"
       : "https://api.push.apple.com";
+  const alertBody = typeof preview === "string" && preview ? preview : COPY[payload.kind];
   const body = {
     aps: {
       "content-available": 1,
-      alert: { title: "MoMo", body: COPY[payload.kind] },
+      alert: { title: "MoMo", body: alertBody },
       sound: "default",
       "thread-id": payload.conversation_id,
     },
@@ -720,14 +730,15 @@ export class InstanceGateway {
       return jsonResponse({ error: "invalid_request" }, 400);
     }
 
-    const { deviceId, revision, payload } = validated;
+    const { deviceId, revision, payload, preview } = validated;
     const deliveryId = payload.delivery_id;
-    const fingerprint = await sha256Hex(canonicalJson({ device_id: deviceId, payload }));
+    const fpInput = preview !== null ? { device_id: deviceId, payload, preview } : { device_id: deviceId, payload };
+    const fingerprint = await sha256Hex(canonicalJson(fpInput));
 
     // Serialize concurrent retries for the same delivery_id.
     const previous = this.inFlight.get(deliveryId);
     const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() =>
-      this.executeNotify({ deviceId, revision, payload, deliveryId, fingerprint })
+      this.executeNotify({ deviceId, revision, payload, preview, deliveryId, fingerprint })
     );
     this.inFlight.set(deliveryId, run);
     try {
@@ -739,7 +750,7 @@ export class InstanceGateway {
     }
   }
 
-  async executeNotify({ deviceId, revision, payload, deliveryId, fingerprint }) {
+  async executeNotify({ deviceId, revision, payload, preview, deliveryId, fingerprint }) {
     const oldRows = this.sql
       .exec("SELECT payload_hash, state, result FROM deliveries WHERE id = ?", deliveryId)
       .toArray();
@@ -785,6 +796,7 @@ export class InstanceGateway {
         result = await sendApnsAlert({
           deviceToken: device.token,
           payload,
+          preview,
           topic: cfg.topic,
           environment: cfg.environment,
           getBearer: (refresh) => this.getProviderBearer(refresh),
