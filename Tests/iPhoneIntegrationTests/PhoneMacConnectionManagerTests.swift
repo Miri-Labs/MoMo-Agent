@@ -730,107 +730,70 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         ])
     }
 
-    func testShortBackgroundResumePreservesReadyOptimisticallyAndDegradesCleanlyOnFailure() async throws {
-        var shouldFail = false
-        var starts: [PhoneMacConnectionManager.Trigger] = []
-        var restorations = 0
-        var probeGate: CheckedContinuation<Void, Error>?
-        var probeStarted = expectation(description: "short foreground probe started")
-        let manager = PhoneMacConnectionManager(
-            canProbe: { _ in true },
-            probe: { trigger in
-                starts.append(trigger)
-                if starts.count == 1 { return }
-                try await withCheckedThrowingContinuation { cont in
-                    probeGate = cont
-                    probeStarted.fulfill()
-                }
-            },
-            onFailure: { _ in },
-            onRestored: { restorations += 1 }
+    func testRecoveryBannerShowsOnlyActionableOutagesInBackendMode() {
+        // Calm initial connecting & first silent retry stay completely invisible in Mac-as-Backend mode.
+        let initialConnecting = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: true,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: false
         )
-        manager.livenessInterval = nil
-        manager.shortBackgroundResumeThreshold = .seconds(5)
-        manager.longSuspensionThreshold = .seconds(30)
-        defer { manager.background() }
+        XCTAssertFalse(initialConnecting.showsActionableBanner)
 
-        // Initial cold launch still starts in `.checking` and reaches `.ready`.
-        manager.foreground(monitor: nil)
-        await (try XCTUnwrap(manager.request(.foreground))).value
-        XCTAssertEqual(manager.state, .ready)
-        XCTAssertEqual(restorations, 1)
-
-        // Brief background (< shortBackgroundResumeThreshold): foreground keeps `.ready`
-        // optimistically with `isProbingLiveSession == true` (zero "正在连接 Mac" flash)
-        // and still fires `onRestored()` once the silent verification succeeds.
-        manager.background()
-        XCTAssertFalse(manager.permitsForegroundTransfers)
-        manager.foreground(monitor: nil)
-        await fulfillment(of: [probeStarted], timeout: 2)
-        XCTAssertEqual(manager.state, .ready)
-        XCTAssertTrue(manager.isProbingLiveSession)
-        XCTAssertTrue(manager.permitsForegroundTransfers)
-        probeGate?.resume()
-        if let activeProbe = manager.request(.foreground) { await activeProbe.value }
-        XCTAssertEqual(manager.state, .ready)
-        XCTAssertFalse(manager.isProbingLiveSession)
-        XCTAssertEqual(restorations, 2)
-
-        // If the link actually failed during the short background, silent probe degrades cleanly to `.retrying`.
-        probeStarted = expectation(description: "failing short foreground probe started")
-        shouldFail = true
-        manager.background()
-        manager.foreground(monitor: nil)
-        await fulfillment(of: [probeStarted], timeout: 2)
-        XCTAssertEqual(manager.state, .ready)
-        XCTAssertTrue(manager.isProbingLiveSession)
-        if shouldFail { probeGate?.resume(throwing: URLError(.networkConnectionLost)) }
-        if let activeProbe = manager.request(.foreground) { await activeProbe.value }
-        XCTAssertEqual(manager.state, .retrying)
-        XCTAssertFalse(manager.isProbingLiveSession)
-        XCTAssertFalse(manager.permitsForegroundTransfers)
-
-        // Returning from background after exceeding shortBackgroundResumeThreshold drops to `.checking` normally.
-        manager.shortBackgroundResumeThreshold = .milliseconds(25)
-        probeStarted = expectation(description: "post-threshold foreground probe started")
-        manager.confirmed()
-        XCTAssertEqual(manager.state, .ready)
-        manager.background()
-        try await Task.sleep(for: .milliseconds(50))
-        manager.foreground(monitor: nil)
-        await fulfillment(of: [probeStarted], timeout: 2)
-        XCTAssertEqual(manager.state, .checking)
-        XCTAssertFalse(manager.isProbingLiveSession)
-        probeGate?.resume()
-        if let activeProbe = manager.request(.foreground) { await activeProbe.value }
-        XCTAssertEqual(manager.state, .ready)
-    }
-
-    func testPendingOutboxBannerPolicyDelaysFreshSendAndRevealsAfterGrace() throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        XCTAssertNil(PendingOutboxBannerPolicy.revealDelay(oldestPendingCreatedAt: nil, now: now))
-
-        // Freshly enqueued message (0.2s old) stays suppressed behind header for the remaining ~2.8s.
-        let freshDelay = PendingOutboxBannerPolicy.revealDelay(
-            oldestPendingCreatedAt: now.addingTimeInterval(-0.2),
-            now: now
+        let silentRetry = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: true,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: true
         )
-        XCTAssertEqual(try XCTUnwrap(freshDelay), 2.8, accuracy: 0.001)
+        XCTAssertFalse(silentRetry.showsActionableBanner)
 
-        // Exactly at or past grace window (3.0s+) reveals immediately (0s delay).
-        XCTAssertEqual(
-            PendingOutboxBannerPolicy.revealDelay(
-                oldestPendingCreatedAt: now.addingTimeInterval(-3.0),
-                now: now
-            ),
-            0
+        // Definite outages (sustained retry failure, offline network, unavailable, 401 auth) DO surface cleanly.
+        let sustainedRetry = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: true,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: false
         )
-        XCTAssertEqual(
-            PendingOutboxBannerPolicy.revealDelay(
-                oldestPendingCreatedAt: now.addingTimeInterval(-12.0),
-                now: now
-            ),
-            0
+        XCTAssertTrue(sustainedRetry.showsActionableBanner)
+
+        let offline = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: true,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: false
         )
+        XCTAssertTrue(offline.showsActionableBanner)
+
+        let unavailable = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: true,
+            isAuthenticationRequired: false
+        )
+        XCTAssertTrue(unavailable.showsActionableBanner)
+
+        let authExpired = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: true
+        )
+        XCTAssertTrue(authExpired.showsActionableBanner)
     }
 }

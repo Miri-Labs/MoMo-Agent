@@ -124,9 +124,13 @@ final class PhoneContextSync {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
-    init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil) throws {
-        guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
-        client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
+    init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil, sharedClient: AgentClient? = nil) throws {
+        if let sharedClient {
+            client = sharedClient
+        } else {
+            guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
+            client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
+        }
         self.archive = archive; self.deviceID = deviceID; file = directory.appendingPathComponent("context.json")
         metaFile = directory.appendingPathComponent("context-meta.json")
         memoryFile = directory.appendingPathComponent("memories-cache.json")

@@ -79,8 +79,13 @@ CAPABILITIES = dict(
     system_push=False,
     message_streaming=True,
     conversation_events=True,
+    domain_events=True,
     recording_references=True,
     proactive_agent=True,
+)
+
+ALLOWED_INVALIDATION_RESOURCES = frozenset(
+    {"illustrations", "memories", "summaries", "transcripts", "today", "voiceprints"}
 )
 
 
@@ -5455,6 +5460,13 @@ class SuperAgentGateway:
                 return await self._handle_cancel_work(ident, await request.json())
             if request.method == "POST" and suffix == "/adopt":
                 return web.json_response({"adopted": False})
+            if request.method == "POST" and suffix == "/invalidate":
+                body = await request.json()
+                resource = body.get("resource") if isinstance(body, dict) else None
+                if not isinstance(resource, str) or resource not in ALLOWED_INVALIDATION_RESOURCES:
+                    raise ValueError("Invalid resource domain")
+                self.store.events.publish_ephemeral("resource.changed", {"resource": resource})
+                return web.json_response({"ok": True})
             if suffix in ("/push", "/push/revoke", "/push/visible"):
                 device = request.headers.get("X-MoMo-Device")
                 if not device or not self.push.paired(device):

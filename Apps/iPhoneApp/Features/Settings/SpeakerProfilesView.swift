@@ -35,7 +35,7 @@ struct SpeakerProfilesView: View {
     @State private var listPlayer: AVAudioPlayer?
     @State private var listPlayerDelegate = SampleClipPlayerDelegate()
 
-    private var isConnectedToMac: Bool { remoteAgent?.speechDataClient != nil }
+    private var isConnectedToMac: Bool { remoteAgent?.backendDataClient != nil }
     private var ownerProfile: VoiceprintProfile? { macProfiles.first(where: \.isOwner) }
     private var sortedProfiles: [VoiceprintProfile] {
         macProfiles.sorted { ($0.isOwner ? 0 : 1) < ($1.isOwner ? 0 : 1) }

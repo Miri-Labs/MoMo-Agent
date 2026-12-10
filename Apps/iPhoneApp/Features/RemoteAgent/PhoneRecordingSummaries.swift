@@ -160,6 +160,11 @@ final class PhoneRecordingSummaries {
         inFlight?.cancel() // Detaches only. Never cancels a Mac run.
         idlePollStreak = 0
     }
+    func requestRefresh() {
+        idlePollStreak = 0
+        refresh()
+    }
+
     private func refresh() {
         guard inFlight == nil, hasActiveItems else { return }
         inFlight = Task { [weak self] in

@@ -967,6 +967,48 @@ import XCTest
         XCTAssertEqual(store.connection.baseURL, connection2.baseURL)
         XCTAssertEqual(store.draft, "来自今日的待办 + 正在粘贴的补充")
     }
+
+    func testConcurrentPlainTextSendsAvoidHeadOfLineBlockingAndDomainEventsDispatchWithoutCursorDrift() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        await wire.enableDomainEvents()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("concurrent.json"), connection: connection, client: client)
+        await store.refresh()
+
+        // Hold message #1's POST on the wire and verify message #2 completes immediately in parallel.
+        await wire.holdFirstPost()
+        store.setDraft("First slow message")
+        let firstID = try store.enqueue()
+        let firstSend = Task { await store.refresh(userInitiated: true) }
+        let holdDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await wire.firstPostHeld), ContinuousClock.now < holdDeadline { await Task.yield() }
+        let held = await wire.firstPostHeld
+        XCTAssertTrue(held)
+
+        store.setDraft("Second fast message")
+        let secondID = try store.enqueue()
+        await store.refresh(userInitiated: true)
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == secondID })?.admittedAt,
+                        "Second independent plain-text message must complete while first POST is still in flight")
+        XCTAssertNil(store.tasks.first(where: { $0.id == firstID })?.admittedAt)
+
+        await wire.releaseFirstPost()
+        await firstSend.value
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == firstID })?.admittedAt)
+
+        // Verify opt-in SSE `domains=1` dispatches ephemeral `resource.changed` without advancing eventCursor.
+        var invalidated: [String] = []
+        store.onResourceInvalidated = { invalidated.append($0) }
+        store.foreground()
+        defer { store.background() }
+        let eventDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while invalidated.count < 2, ContinuousClock.now < eventDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(invalidated, ["illustrations", "transcripts"])
+        let sawDomains = await wire.sawDomainsOptIn
+        XCTAssertTrue(sawDomains)
+        XCTAssertEqual(store.eventCursor, 0, "Ephemeral resource.changed hints must never mutate durable eventCursor")
+    }
 }
 
 private actor SharedWire: AgentTransport {
@@ -980,6 +1022,13 @@ private actor SharedWire: AgentTransport {
     var readContinuation: CheckedContinuation<Void,Never>?
     func holdRead() { hold = true }
     func releaseRead() { readContinuation?.resume(); readContinuation = nil; hold = false }
+    var shouldHoldFirstPost = false, firstPostHeld = false
+    var firstPostContinuation: CheckedContinuation<Void, Never>?
+    func holdFirstPost() { shouldHoldFirstPost = true; firstPostHeld = false }
+    func releaseFirstPost() { shouldHoldFirstPost = false; firstPostContinuation?.resume(); firstPostContinuation = nil }
+    var domainEventsEnabled = false
+    var sawDomainsOptIn = false
+    func enableDomainEvents() { domainEventsEnabled = true; messageRetention = 86400 }
     var requests = 0
     var textEvents = false
     func enableTextEvents() { textEvents = true }
@@ -1056,8 +1105,33 @@ private actor SharedWire: AgentTransport {
                 var capabilities = value["capabilities"] as! [String: Any]
                 capabilities["message_idempotency"] = ["supported": true, "durable": true, "retention_seconds": messageRetention]
                 capabilities["message_streaming"] = submissionStream
+                if domainEventsEnabled {
+                    capabilities["conversation_events"] = true
+                    capabilities["domain_events"] = true
+                }
                 value["capabilities"] = capabilities
             }
+        } else if path == "/momo/v1/conversation/snapshot" {
+            value = ["conversation_id": "shared", "cursor": 0, "messages": ["data": [], "next_cursor": 0, "has_more": false],
+                     "runs": [], "background_work": [], "message_states": [:]]
+        } else if path == "/momo/v1/conversation/subscribe" {
+            let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if items.contains(where: { $0.name == "domains" && $0.value == "1" }) {
+                sawDomainsOptIn = true
+            }
+            let (chunks, cont) = AsyncThrowingStream<Data, Error>.makeStream()
+            submissionContinuations.append(cont)
+            var bytes = Data()
+            let frames: [[String: Any]] = [
+                ["conversation_id": "shared", "kind": "ready", "head_cursor": 0],
+                ["conversation_id": "shared", "kind": "resource.changed", "resource": "illustrations"],
+                ["conversation_id": "shared", "kind": "resource.changed", "resource": "transcripts"],
+            ]
+            for frame in frames {
+                bytes += Data("data: ".utf8) + (try JSONSerialization.data(withJSONObject: frame)) + Data("\n\n".utf8)
+            }
+            cont.yield(bytes)
+            return AgentByteStream(status: 200, contentType: "text/event-stream", chunks: chunks)
         } else if path.hasSuffix("/report-retry") {
             reportBodies.append(request.httpBody!)
             if reportBodies.count == 1 { throw URLError(.networkConnectionLost) }
@@ -1107,6 +1181,10 @@ private actor SharedWire: AgentTransport {
         } else if path == "/momo/v1/conversation/messages" {
             sends += 1; bodies.append(request.httpBody!)
             let submitted = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            if shouldHoldFirstPost && !firstPostHeld {
+                firstPostHeld = true
+                await withCheckedContinuation { firstPostContinuation = $0 }
+            }
             if receiptsToLose > 0 { receiptsToLose -= 1; throw URLError(.timedOut) }
             if terminalScenario { terminalOperation = submitted["operation_id"] as? String; value = ["run_id":"run-failed", "session_id":root, "status":"failed", "error":"Synthetic failure"] }
             else { value = run("run-" + (submitted["operation_id"] as! String)); if unappliedSteering { value["status"] = "not_applied"; value["delivery_state"] = "not_applied" } }
