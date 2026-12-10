@@ -328,3 +328,72 @@ test("stale 410 does not disable newer registration and 403 ExpiredProviderToken
   assert.deepEqual(await refreshResp.json(), { state: "accepted" });
   assert.equal(apnsCalls.length, 3);
 });
+
+test("optional top-level preview populates aps.alert.body while keeping momo payload strictly opaque", async () => {
+  const { pem } = await generateTestApnsKeyPair();
+  const { call, apnsCalls, responses } = createHarness({ APNS_KEY_PEM: pem });
+  const instanceId = crypto.randomUUID();
+  const cred = (await (await call("/v1/enroll", { method: "POST", body: { instance_id: instanceId } })).json()).credential;
+  const deviceId = crypto.randomUUID();
+  const headers = { Authorization: `Bearer ${cred}` };
+
+  await call(`/v1/devices/${deviceId}`, {
+    method: "PUT",
+    headers,
+    body: {
+      token: "c".repeat(64),
+      revision: 1,
+      topic: "com.xiyee.momoagent.ios",
+      environment: "production",
+      registered_at: Date.now() / 1000,
+    },
+  });
+
+  // Oversized preview is rejected with 400.
+  const tooLong = await call("/v1/notifications", {
+    method: "POST",
+    headers,
+    body: {
+      device_id: deviceId,
+      revision: 1,
+      preview: "x".repeat(201),
+      payload: {
+        v: 1,
+        kind: "final",
+        instance_id: instanceId,
+        assistant_id: crypto.randomUUID(),
+        conversation_id: "conversation-1",
+        run_id: "run-1",
+        message_id: "msg-long",
+        delivery_id: crypto.randomUUID(),
+      },
+    },
+  });
+  assert.equal(tooLong.status, 400);
+
+  // Valid preview populates aps.alert.body without leaking into aps.momo.
+  responses.push({ status: 200 });
+  const ok = await call("/v1/notifications", {
+    method: "POST",
+    headers,
+    body: {
+      device_id: deviceId,
+      revision: 1,
+      preview: "已帮你把明早 9:00 会议记进日历啦！",
+      payload: {
+        v: 1,
+        kind: "final",
+        instance_id: instanceId,
+        assistant_id: crypto.randomUUID(),
+        conversation_id: "conversation-1",
+        run_id: "run-1",
+        message_id: "msg-ok",
+        delivery_id: crypto.randomUUID(),
+      },
+    },
+  });
+  assert.deepEqual(await ok.json(), { state: "accepted" });
+  const apnsBody = JSON.parse(apnsCalls[0].init.body);
+  assert.deepEqual(apnsBody.aps.alert, { title: "MoMo", body: "已帮你把明早 9:00 会议记进日历啦！" });
+  assert.equal("preview" in apnsBody.momo, false);
+});

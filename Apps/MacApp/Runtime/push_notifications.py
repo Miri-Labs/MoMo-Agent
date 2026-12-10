@@ -17,6 +17,24 @@ PUBLIC_TOPIC = 'com.xiyee.momoagent.ios'
 TOPICS = frozenset((TOPIC, 'com.momoagent.ios', PUBLIC_TOPIC))
 DEFAULT_GATEWAY_URL = 'https://push.momoagent.im'
 KINDS = {'final', 'failed', 'needs_input'}
+MAX_PREVIEW_CHARS = 140
+
+
+def build_push_preview(text, limit=MAX_PREVIEW_CHARS):
+    if not isinstance(text, str):
+        return None
+    cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', ' ', text)
+    cleaned = re.sub(r'```[\s\S]*?```', ' ', cleaned)
+    cleaned = re.sub(r'!\[([^\]]*)\]\([^)]+\)', r'\1', cleaned)
+    cleaned = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', cleaned)
+    cleaned = re.sub(r'(?m)^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+)', '', cleaned)
+    cleaned = re.sub(r'[*_`~]+', '', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + '…'
 
 
 def _validate_gateway_url(raw_url):
@@ -177,11 +195,15 @@ class PushOutbox:
           topic TEXT NOT NULL, environment TEXT NOT NULL, revision INTEGER NOT NULL, registered_at REAL NOT NULL,
           registration_id TEXT NOT NULL, enabled INTEGER NOT NULL, gateway_state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS push_events(event_key TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
-          message_seq INTEGER, created_at REAL NOT NULL, expires REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+          message_seq INTEGER, created_at REAL NOT NULL, expires REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+          preview TEXT);
         CREATE TABLE IF NOT EXISTS notification_deliveries(delivery_id TEXT PRIMARY KEY, event_key TEXT NOT NULL,
           device_id TEXT NOT NULL, token_revision INTEGER NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
           next_attempt REAL NOT NULL DEFAULT 0, last_reason TEXT, UNIQUE(event_key,device_id));
         ''')
+        cols = {row[1] for row in self.db.execute('PRAGMA table_info(push_events)').fetchall()}
+        if 'preview' not in cols:
+            self.db.execute('ALTER TABLE push_events ADD COLUMN preview TEXT')
 
     def paired(self, ident):
         if not self.pairing_path.exists(): return False
@@ -228,16 +250,22 @@ class PushOutbox:
         preference = self.db.execute("SELECT value FROM push_meta WHERE key='briefing_alerts'").fetchone()
         return self.provider is not None and (preference is None or preference[0] != 'off')
 
-    def emit(self, key, kind, *, run_id, message=None, control_id=None, generation=None, historical=False):
+    def emit(self, key, kind, *, run_id, message=None, control_id=None, generation=None, historical=False, preview=None):
         if kind not in KINDS: raise ValueError('Invalid event kind')
         payload = dict(v=1,kind=kind,instance_id=self.connection['instance_id'],assistant_id=self.connection['assistant_id'],
             conversation_id=self.store.identity['id'],run_id=run_id)
         if message: payload['message_id'] = message['id']
         if control_id: payload.update(control_id=control_id,execution_generation=generation)
+        raw_preview = preview if preview is not None else (
+            (message.get('content') or message.get('text')) if isinstance(message, dict) else None
+        )
+        clean_preview = build_push_preview(raw_preview)
         now = self.now()
         with self.db:
-            created = self.db.execute('INSERT OR IGNORE INTO push_events VALUES(?,?,?,?,?,?,?)',
-                (key,kind,json.dumps(payload,sort_keys=True),message['seq'] if message else None,now,now+86400,0 if historical else 1)).rowcount
+            created = self.db.execute(
+                'INSERT OR IGNORE INTO push_events(event_key,kind,payload,message_seq,created_at,expires,active,preview) VALUES(?,?,?,?,?,?,?,?)',
+                (key,kind,json.dumps(payload,sort_keys=True),message['seq'] if message else None,now,now+86400,0 if historical else 1,clean_preview),
+            ).rowcount
             if not created or historical: return
             for device in self.db.execute('SELECT * FROM push_devices WHERE enabled=1').fetchall():
                 if not self.paired(device['device_id']): continue
@@ -310,9 +338,11 @@ class PushOutbox:
             if device['revision'] != delivery['token_revision']:
                 with self.db: self.db.execute('UPDATE notification_deliveries SET token_revision=? WHERE delivery_id=?',(device['revision'],delivery['delivery_id']))
                 delivery['token_revision'] = device['revision']
-            event = self.db.execute('SELECT payload FROM push_events WHERE event_key=?',(delivery['event_key'],)).fetchone()
+            event = self.db.execute('SELECT payload, preview FROM push_events WHERE event_key=?',(delivery['event_key'],)).fetchone()
             payload = json.loads(event[0]); payload['delivery_id'] = delivery['delivery_id']
             request = dict(device_id=delivery['device_id'],revision=delivery['token_revision'],payload=payload)
+            if event[1]:
+                request['preview'] = event[1]
             try: result = await asyncio.wait_for(self.provider.send(request),15)
             except Exception: result = {'state':'retry'}
             state = result.get('state')
