@@ -191,14 +191,22 @@ enum KeyboardDiagnosticsLog {
     private static let logger = Logger(subsystem: "com.momoagent.ios", category: "Keyboard")
     private static let queue = DispatchQueue(label: "com.momoagent.ios.keyboard-diag", qos: .utility)
     private static let maxBytes = 64 * 1024
+    /// Owned exclusively by `queue` so ISO-8601 ICU formatting never runs on Main Thread.
+    private nonisolated(unsafe) static let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = .current
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
 
     static func record(_ event: String, details: String = "") {
         let line = details.isEmpty ? event : "\(event) \(details)"
         logger.notice("\(line, privacy: .public)")
         #if !targetEnvironment(simulator)
-        let timestamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime, .withFractionalSeconds])
-        let entry = "\(timestamp) \(line)\n"
+        let now = Date()
         queue.async {
+            let timestamp = isoFormatter.string(from: now)
+            let entry = "\(timestamp) \(line)\n"
             guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
             let url = caches.appendingPathComponent("keyboard-diag.log")
             let data = Data(entry.utf8)
@@ -217,6 +225,85 @@ enum KeyboardDiagnosticsLog {
             }
         }
         #endif
+    }
+}
+
+/// Purely observational Main-RunLoop stall monitor active ONLY while the chat composer is focused.
+/// Never mutates UIKit/IME state; logs `mainStall` / `mainStallOngoing` to `KeyboardDiagnosticsLog`
+/// when Main Thread fails to service an async ping within 250 ms.
+private final class FocusedMainThreadStallMonitor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.momoagent.ios.main-stall-monitor", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var active = false
+    private var probeInFlight = false
+    private var probeSentNs: UInt64 = 0
+    private var lastOngoingReportNs: UInt64 = 0
+
+    deinit {
+        let timer = self.timer
+        queue.async {
+            timer?.cancel()
+        }
+    }
+
+    func start() {
+        #if !targetEnvironment(simulator)
+        queue.async { [weak self] in
+            guard let self, !self.active else { return }
+            self.active = true
+            self.probeInFlight = false
+            self.probeSentNs = 0
+            self.lastOngoingReportNs = 0
+            let source = DispatchSource.makeTimerSource(queue: self.queue)
+            source.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
+            source.setEventHandler { [weak self] in
+                self?.tickOnQueue()
+            }
+            self.timer = source
+            source.resume()
+        }
+        #endif
+    }
+
+    func stop() {
+        #if !targetEnvironment(simulator)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.active = false
+            self.probeInFlight = false
+            self.timer?.cancel()
+            self.timer = nil
+        }
+        #endif
+    }
+
+    private func tickOnQueue() {
+        guard active else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if probeInFlight {
+            let elapsedNs = nowNs &- probeSentNs
+            if elapsedNs >= 1_000_000_000, nowNs &- lastOngoingReportNs >= 2_000_000_000 {
+                lastOngoingReportNs = nowNs
+                KeyboardDiagnosticsLog.record("mainStallOngoing", details: "ms=\(elapsedNs / 1_000_000)")
+            }
+            return
+        }
+        probeInFlight = true
+        probeSentNs = nowNs
+        let sentNs = nowNs
+        DispatchQueue.main.async { [weak self] in
+            let ackNs = DispatchTime.now().uptimeNanoseconds
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                self.probeInFlight = false
+                guard self.active else { return }
+                let lagMs = (ackNs &- sentNs) / 1_000_000
+                if lagMs >= 250 {
+                    KeyboardDiagnosticsLog.record("mainStall", details: "ms=\(lagMs)")
+                }
+            }
+        }
     }
 }
 
@@ -594,6 +681,7 @@ final class NativeComposerController {
     private var focusComposeTask: Task<Void, Never>?
     private var pendingComposeAction: (() -> Void)?
     private var editingStateTask: Task<Void, Never>?
+    private let stallMonitor = FocusedMainThreadStallMonitor()
     nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
 
     /// True when UIKit has presented only the 75pt accessory dock while a 3rd-party keyboard
@@ -644,6 +732,7 @@ final class NativeComposerController {
         textView = nil
         isFocused = false
         lastFocusBeganAt = nil
+        stallMonitor.stop()
         removeLifecycleObservers()
     }
 
@@ -685,6 +774,8 @@ final class NativeComposerController {
         cancelPendingComposeScroll()
         if focused {
             lastFocusBeganAt = .now
+            textView?.resetInputTelemetrySession()
+            stallMonitor.start()
             let lang = textView?.textInputMode?.primaryLanguage ?? "nil"
             KeyboardDiagnosticsLog.record(
                 "beginEditing",
@@ -712,6 +803,7 @@ final class NativeComposerController {
         } else {
             lastFocusBeganAt = nil
             pendingComposeAction = nil
+            stallMonitor.stop()
             KeyboardDiagnosticsLog.record("endEditing", details: "overlap=\(Int(lastKeyboardOverlap))")
             scheduleEditingStateUpdate(focused: false, delay: avatarResumeSettleDelay)
         }
@@ -920,6 +1012,9 @@ final class ComposerUITextView: UITextView {
     private var placeholderLeadingConstraint: NSLayoutConstraint?
     private var placeholderTopConstraint: NSLayoutConstraint?
     private var placeholderTrailingConstraint: NSLayoutConstraint?
+    private var inputSessionBeganNs: UInt64 = 0
+    private var lastTextInputNs: UInt64 = 0
+    private var loggedFirstTextInput = false
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: targetBoxHeight)
@@ -1024,6 +1119,37 @@ final class ComposerUITextView: UITextView {
         let beforeLen = textStorage.length
         KeyboardDiagnosticsLog.record("paste", details: "before=\(beforeLen) firstResp=\(isFirstResponder)")
         super.paste(sender)
+    }
+
+    func resetInputTelemetrySession() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        inputSessionBeganNs = nowNs
+        lastTextInputNs = nowNs
+        loggedFirstTextInput = false
+    }
+
+    override func insertText(_ text: String) {
+        recordTextInputTelemetry(event: "insertText", payloadLength: text.utf16.count)
+        super.insertText(text)
+    }
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        recordTextInputTelemetry(event: "setMarkedText", payloadLength: markedText?.utf16.count ?? 0)
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
+    private func recordTextInputTelemetry(event: String, payloadLength: Int) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let baseline = lastTextInputNs > 0 ? lastTextInputNs : inputSessionBeganNs
+        let gapMs = baseline > 0 ? (nowNs &- baseline) / 1_000_000 : 0
+        lastTextInputNs = nowNs
+        if !loggedFirstTextInput {
+            loggedFirstTextInput = true
+            let sinceFocusMs = inputSessionBeganNs > 0 ? (nowNs &- inputSessionBeganNs) / 1_000_000 : 0
+            KeyboardDiagnosticsLog.record(event, details: "first=true len=\(payloadLength) sinceFocusMs=\(sinceFocusMs)")
+        } else if gapMs >= 1_500 {
+            KeyboardDiagnosticsLog.record(event, details: "len=\(payloadLength) gapMs=\(gapMs)")
+        }
     }
 
     private func applyInsets() {

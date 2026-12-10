@@ -1255,7 +1255,7 @@ final class PhoneRemoteAgent {
 
     private(set) var recordingReferenceFailure: String?
 
-    func selectSources(_ sources: [SourceReference], title: String) {
+    func selectSources(_ sources: [SourceReference], title: String, libraryID: UUID? = nil) {
         guard let store, !sources.isEmpty else { return }
         let grouped = Dictionary(grouping: sources, by: \.sessionID)
         var sessions: [AgentAttachment.RecordingReference.Session] = []
@@ -1268,7 +1268,7 @@ final class PhoneRemoteAgent {
             sessions.append(.init(sessionID: id, version: first.transcriptVersion, generation: first.generation,
                                   spanIDs: Set(references.map(\.spanID)).sorted { $0.uuidString < $1.uuidString }))
         }
-        let reference = AgentAttachment.RecordingReference(libraryID: archive.libraryInstanceID, sessions: sessions)
+        let reference = AgentAttachment.RecordingReference(libraryID: libraryID ?? archive.libraryInstanceID, sessions: sessions)
         let attachment = AgentAttachment(name: title, kind: .document, mediaType: "application/vnd.momo.recording-reference",
                                          byteCount: 0, recording: reference)
         let oldHeader = String(localized: "请根据这些录音稿帮我梳理要做的事：\n")

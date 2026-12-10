@@ -249,6 +249,11 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var observationID: UUID?
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var subscription: ConversationSubscription?
+    private static let knownRunStatuses: Set<String> = [
+        "started", "queued", "running", "steering", "stopping",
+        "waiting_for_approval", "waiting_for_input", "waiting_for_computer",
+        "not_applied", "completed", "failed", "cancelled", "interrupted"
+    ]
     public static let persistedHotTailLimit = 50
     public static let historyPageSize = 50
 
@@ -783,26 +788,50 @@ public final class RemoteTaskStore {
                 tasks[index].firstAttemptAt == nil && tasks[index].lastError == "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。" {
                 tasks[index].deliveryFailure = .macUpgradeRequired
             }
+            // Heal stale `needsReview` flags left by older SSE paths where `applyLiveRun`
+            // marked `not_applied` without clearing `needsReview` on subsequent known statuses.
+            var healedLegacyNeedsReview = false
+            for index in tasks.indices where tasks[index].needsReview &&
+                tasks[index].isFinished && tasks[index].run?.status != "not_applied" {
+                tasks[index].needsReview = false
+                healedLegacyNeedsReview = true
+            }
+            if healedLegacyNeedsReview { journalDirty = true }
             draftAttachments = resolvedDraftAttachments
             steeringTarget = (resolvedDraft.isEmpty && resolvedDraftAttachments.isEmpty) ? nil : resolvedSteeringTarget
             pendingCancellations = saved.pendingCancellations ?? [:]
             pendingReports = saved.pendingReports ?? [:]
             var resolvedRecoveredSupplements = saved.recoveredSupplements ?? []
             var resolvedOlderBefore = saved.olderMessagesBefore
-            var compactedOnInit = false
-            if saved.conversation?.capabilities.conversationEvents == true,
-               resolvedMessages.count > Self.persistedHotTailLimit {
-                let trimmed = Self.trimToHotTail(
+            let resolvedBackgroundWork = saved.backgroundWork ?? []
+            var compactedOnInit = healedLegacyNeedsReview
+            if saved.conversation?.capabilities.conversationEvents == true {
+                if resolvedMessages.count > Self.persistedHotTailLimit {
+                    let trimmed = Self.trimToHotTail(
+                        messages: resolvedMessages,
+                        tasks: tasks,
+                        recoveredSupplements: &resolvedRecoveredSupplements,
+                        existingOlderBefore: resolvedOlderBefore,
+                        limit: Self.persistedHotTailLimit
+                    )
+                    if trimmed.messages.count < resolvedMessages.count {
+                        resolvedMessages = trimmed.messages
+                        tasks = trimmed.tasks
+                        resolvedOlderBefore = trimmed.olderMessagesBefore
+                        compactedOnInit = true
+                        journalDirty = true
+                    }
+                }
+                let prunedRuns = Self.pruneSharedRuns(
+                    resolvedSharedRuns,
                     messages: resolvedMessages,
                     tasks: tasks,
-                    recoveredSupplements: &resolvedRecoveredSupplements,
-                    existingOlderBefore: resolvedOlderBefore,
-                    limit: Self.persistedHotTailLimit
+                    backgroundWork: resolvedBackgroundWork,
+                    steeringTarget: steeringTarget,
+                    pendingCancellations: pendingCancellations
                 )
-                if trimmed.messages.count < resolvedMessages.count {
-                    resolvedMessages = trimmed.messages
-                    tasks = trimmed.tasks
-                    resolvedOlderBefore = trimmed.olderMessagesBefore
+                if prunedRuns.count < resolvedSharedRuns.count {
+                    resolvedSharedRuns = prunedRuns
                     compactedOnInit = true
                     journalDirty = true
                 }
@@ -811,7 +840,7 @@ public final class RemoteTaskStore {
             conversation = saved.conversation; messages = resolvedMessages; messageCursor = resolvedMessageCursor
             lastSeenMessageSequence = saved.lastSeenMessageSequence
             eventCursor = resolvedEventCursor; olderMessagesBefore = resolvedOlderBefore
-            sharedRuns = resolvedSharedRuns; backgroundWork = saved.backgroundWork ?? []
+            sharedRuns = resolvedSharedRuns; backgroundWork = resolvedBackgroundWork
             workOverview = saved.workOverview
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
             if migratedLegacyPrefix { try persist(tasks: tasks, draft: draft) }
@@ -2053,7 +2082,7 @@ public final class RemoteTaskStore {
             tasks[index].run = run; tasks[index].admittedAt = tasks[index].admittedAt ?? now()
             tasks[index].lastConfirmedAt = now(); tasks[index].lastError = nil
             if run.isTerminal { tasks[index].finishedAt = tasks[index].finishedAt ?? now() }
-            if run.status == "not_applied" { tasks[index].needsReview = true }
+            tasks[index].needsReview = !Self.knownRunStatuses.contains(run.status) || run.status == "not_applied"
             sharedRunReplies.removeValue(forKey: run.runID)
             return tasks[index].id
         } else if run.isTerminal {
@@ -2119,7 +2148,7 @@ public final class RemoteTaskStore {
                     }
                 }
                 tasks = tasks.filter { task in
-                    guard task.isFinished && !task.deliveryFailed && !task.needsReview else { return true }
+                    guard task.isFinished && !task.deliveryFailed else { return true }
                     let confirmedInDropped = droppedOps.contains(task.id)
                         || (task.run.map { droppedRuns.contains($0.runID) } ?? false)
                     let stillInNew = newOps.contains(task.id)
@@ -2147,6 +2176,19 @@ public final class RemoteTaskStore {
             sharedRuns.removeAll { !$0.isTerminal }
             for run in value.runs { try applyLiveRun(run) }
             applyLiveWork(value.backgroundWork, states: value.messageStates, notice: value.providerNotice)
+            if supportsCursorPagination {
+                let prunedRuns = Self.pruneSharedRuns(
+                    sharedRuns,
+                    messages: messages,
+                    tasks: tasks,
+                    backgroundWork: backgroundWork,
+                    steeringTarget: steeringTarget,
+                    pendingCancellations: pendingCancellations
+                )
+                if prunedRuns.count < sharedRuns.count {
+                    sharedRuns = prunedRuns
+                }
+            }
             // A new event namespace must not compare against old per-run sequence numbers.
             if eventCursor == nil {
                 for index in tasks.indices where tasks[index].isPending { tasks[index].reply = nil }
@@ -2352,8 +2394,11 @@ public final class RemoteTaskStore {
               runID == messages[tailStart - 1].runID {
             tailStart -= 1
         }
-        let retainedTaskOps = Set(tasks.lazy.filter { !$0.isFinished || $0.deliveryFailed || $0.needsReview }.map(\.id))
-        let retainedTaskRuns = Set(tasks.lazy.filter { !$0.isFinished || $0.deliveryFailed || $0.needsReview }.compactMap { $0.run?.runID })
+        // Only unfinished or delivery-failed tasks (including `not_applied` and `run == nil`
+        // `needsReview` items) may pull the hot tail backwards. A terminal non-`not_applied`
+        // task must never pin hundreds of historical messages on disk.
+        let retainedTaskOps = Set(tasks.lazy.filter { !$0.isFinished || $0.deliveryFailed }.map(\.id))
+        let retainedTaskRuns = Set(tasks.lazy.filter { !$0.isFinished || $0.deliveryFailed }.compactMap { $0.run?.runID })
         if !retainedTaskOps.isEmpty || !retainedTaskRuns.isEmpty,
            let earliestRetained = messages[..<tailStart].firstIndex(where: { row in
                (row.operationID.map { retainedTaskOps.contains($0) } ?? false)
@@ -2384,7 +2429,7 @@ public final class RemoteTaskStore {
             }
         }
         let compactedTasks = tasks.filter { task in
-            guard task.isFinished && !task.deliveryFailed && !task.needsReview else { return true }
+            guard task.isFinished && !task.deliveryFailed else { return true }
             let confirmedInDropped = droppedOps.contains(task.id)
                 || (task.run.map { droppedRuns.contains($0.runID) } ?? false)
             let stillInKept = keptOps.contains(task.id)
@@ -2393,6 +2438,49 @@ public final class RemoteTaskStore {
         }
         let nextBefore = kept.first?.seq ?? existingOlderBefore
         return (kept, compactedTasks, nextBefore)
+    }
+
+    private static func pruneSharedRuns(
+        _ runs: [AgentRun],
+        messages: [ConversationMessage],
+        tasks: [RemoteTask],
+        backgroundWork: [ConversationWork],
+        steeringTarget: AgentRun?,
+        pendingCancellations: [String: Cancellation],
+        recentTerminalLimit: Int = 16
+    ) -> [AgentRun] {
+        guard !runs.isEmpty else { return runs }
+        var referenced = Set<String>()
+        referenced.reserveCapacity(messages.count + tasks.count + backgroundWork.count + 4)
+        for row in messages {
+            if let runID = row.runID { referenced.insert(runID) }
+        }
+        for task in tasks {
+            if let runID = task.run?.runID { referenced.insert(runID) }
+            if let targetRunID = task.targetRunID { referenced.insert(targetRunID) }
+        }
+        for work in backgroundWork {
+            if let originRunID = work.originRunID { referenced.insert(originRunID) }
+        }
+        if let steeringRunID = steeringTarget?.runID {
+            referenced.insert(steeringRunID)
+        }
+        for (key, cancellation) in pendingCancellations {
+            referenced.insert(key)
+            if let targetRunID = cancellation.targetRunID {
+                referenced.insert(targetRunID)
+            }
+        }
+        var keptTerminalSuffix = Set<String>()
+        if recentTerminalLimit > 0 {
+            for run in runs.reversed() where run.isTerminal {
+                if keptTerminalSuffix.count >= recentTerminalLimit { break }
+                keptTerminalSuffix.insert(run.runID)
+            }
+        }
+        return runs.filter { run in
+            !run.isTerminal || referenced.contains(run.runID) || keptTerminalSuffix.contains(run.runID)
+        }
     }
 
     private func update(_ id: UUID, persistImmediately: Bool = true, dirtyMessageIDs: [String] = [], change: (inout RemoteTask) -> Void) throws {
@@ -2440,6 +2528,17 @@ public final class RemoteTaskStore {
             persistedTasks = sanitizedTasks
             persistedOlderBefore = olderMessagesBefore
         }
+        let effectiveSteering = (draft.isEmpty && currentAttachments.isEmpty) ? nil : steeringTarget
+        let persistedSharedRuns = supportsCursorPagination
+            ? Self.pruneSharedRuns(
+                sharedRuns,
+                messages: persistedMessages,
+                tasks: persistedTasks,
+                backgroundWork: backgroundWork,
+                steeringTarget: effectiveSteering,
+                pendingCancellations: pendingCancellations
+            )
+            : sharedRuns
         let doc = Document(
             connection: connection,
             sessionID: sessionID,
@@ -2454,10 +2553,10 @@ public final class RemoteTaskStore {
             messageCursor: messageCursor,
             eventCursor: eventCursor,
             olderMessagesBefore: persistedOlderBefore,
-            sharedRuns: sharedRuns,
+            sharedRuns: persistedSharedRuns,
             backgroundWork: backgroundWork,
             workOverview: workOverview,
-            steeringTarget: (draft.isEmpty && currentAttachments.isEmpty) ? nil : steeringTarget,
+            steeringTarget: effectiveSteering,
             pendingCancellations: pendingCancellations,
             pendingReports: pendingReports,
             recoveredSupplements: persistedRecoveredSupplements

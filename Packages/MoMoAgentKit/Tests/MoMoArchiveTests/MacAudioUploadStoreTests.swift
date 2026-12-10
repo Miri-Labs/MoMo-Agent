@@ -447,4 +447,109 @@ struct MacAudioUploadStoreTests {
         #expect(pendingPlan.contains(where: { $0.contains("transcription_jobs_incomplete") }),
                 "pendingMacAudioUploads must use transcription_jobs_incomplete, got plan: \(pendingPlan)")
     }
+
+    @Test func restoreMacRemoteSessionRestoresTranscriptAndPlaybackMetadataWithoutReupload() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let oldLibraryID = UUID()
+        let playableSessionID = UUID()
+        let textOnlySessionID = UUID()
+        let remoteChunkID1 = UUID()
+        let remoteChunkID2 = UUID()
+        let span1 = UUID(), span2 = UUID(), span3 = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_796_860_800) // 2026-12-10 08:00:00 +0800
+        let tz = 28_800
+
+        // 1. Restore historical session WITH remote audio chunks stored on Mac.
+        let playableRemoteID = "\(oldLibraryID.uuidString.lowercased())/\(playableSessionID.uuidString.lowercased())"
+        try await store.restoreMacRemoteSession(
+            sessionID: playableSessionID,
+            remoteSourceID: playableRemoteID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: span1, text: "早会确认周报功能", recordedAt: baseDate, endAt: baseDate.addingTimeInterval(3.0), speaker: "我", isOwner: true, timezoneOffset: tz),
+                MacRemoteTranscriptSpanInput(id: span2, text: "下午发 TestFlight", recordedAt: baseDate.addingTimeInterval(12.0), endAt: baseDate.addingTimeInterval(15.0), speaker: "小王", isOwner: false, timezoneOffset: tz),
+            ],
+            remoteAudioChunks: [
+                MacRemoteAudioChunkInput(chunkID: remoteChunkID1, sequence: 0, recordedAt: baseDate, durationSeconds: 10.0, codec: "aac", byteCount: 24_000, existsOnMac: true),
+                MacRemoteAudioChunkInput(chunkID: remoteChunkID2, sequence: 1, recordedAt: baseDate.addingTimeInterval(10.0), durationSeconds: 10.0, codec: "aac", byteCount: 22_000, existsOnMac: true),
+            ],
+            macGeneration: 2,
+            macVersion: 5
+        )
+
+        // 2. Restore older transcript-only session (no audio chunks on Mac).
+        let textOnlyRemoteID = "\(oldLibraryID.uuidString.lowercased())/\(textOnlySessionID.uuidString.lowercased())"
+        let earlierDate = baseDate.addingTimeInterval(-3600)
+        try await store.restoreMacRemoteSession(
+            sessionID: textOnlySessionID,
+            remoteSourceID: textOnlyRemoteID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: span3, text: "早期仅文字归档记录", recordedAt: earlierDate, endAt: earlierDate.addingTimeInterval(4.0), speaker: "我", isOwner: true, timezoneOffset: tz),
+            ],
+            remoteAudioChunks: [],
+            macGeneration: 1,
+            macVersion: 3
+        )
+
+        // Both sessions must be recognized as Mac-authoritative (never re-uploaded by PhoneContextSync)
+        // and must queue zero pending uploads or unsettled transcription polls.
+        let macOwned = try await store.macAuthoritativeSessionIDs()
+        #expect(macOwned.contains(playableSessionID))
+        #expect(macOwned.contains(textOnlySessionID))
+        #expect(try await store.pendingMacAudioUploads(limit: 16).isEmpty)
+        #expect(try await store.uploadedUnsettledMacAudioChunks(limit: 16).isEmpty)
+        #expect(try await store.remoteSourceID(forSession: playableSessionID) == playableRemoteID)
+        #expect(try await store.remoteSourceLibraryID(forSession: playableSessionID) == oldLibraryID)
+        #expect(try await store.remoteSourceID(forSession: textOnlySessionID) == textOnlyRemoteID)
+
+        // Timeline must render both restored sessions on their exact date with exact spans & audio availability.
+        var tzCalendar = Calendar(identifier: .gregorian)
+        tzCalendar.timeZone = TimeZone(secondsFromGMT: tz) ?? .current
+        let day = TimelineDay(calendarDate: baseDate, calendar: tzCalendar)
+        let windows = try await store.timelineDay(day)
+        let texts = windows.flatMap(\.paragraphs).map(\.text)
+        #expect(texts.contains("早会确认周报功能"))
+        #expect(texts.contains("下午发 TestFlight"))
+        #expect(texts.contains("早期仅文字归档记录"))
+
+        // Playable session streams from Mac; transcript-only session cleanly marks audio unavailable.
+        let playableTimeline = try await store.playbackTimeline(sessionID: playableSessionID, expectedGeneration: 2)
+        #expect(playableTimeline.parts.count == 2)
+        #expect(playableTimeline.parts.allSatisfy { $0.audioAvailable && $0.remoteMacAvailable })
+        #expect(Set(playableTimeline.parts.map(\.manifest.chunkID)) == [remoteChunkID1, remoteChunkID2])
+
+        let textOnlyTimeline = try await store.playbackTimeline(sessionID: textOnlySessionID, expectedGeneration: 1)
+        #expect(textOnlyTimeline.parts.count == 1)
+        #expect(textOnlyTimeline.parts.allSatisfy { !$0.audioAvailable && !$0.remoteMacAvailable })
+
+        // Updating a restored session with a newer Mac version (e.g. speaker relabel) updates spans in place.
+        try await store.restoreMacRemoteSession(
+            sessionID: playableSessionID,
+            remoteSourceID: playableRemoteID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: span1, text: "早会确认周报功能", recordedAt: baseDate, endAt: baseDate.addingTimeInterval(3.0), speaker: "我", isOwner: true, timezoneOffset: tz),
+                MacRemoteTranscriptSpanInput(id: span2, text: "下午发 TestFlight", recordedAt: baseDate.addingTimeInterval(12.0), endAt: baseDate.addingTimeInterval(15.0), speaker: "小明", isOwner: false, timezoneOffset: tz),
+            ],
+            macGeneration: 2,
+            macVersion: 6
+        )
+        let updatedDoc = try await store.readTranscript(sessionID: playableSessionID)
+        #expect(updatedDoc.version == 6)
+        #expect(updatedDoc.spans.first(where: { $0.id == span2 })?.speaker == "小明")
+
+        // Deleting a restored session locally must prevent future Mac syncs from resurrecting it.
+        _ = try await store.deleteSession(id: textOnlySessionID)
+        #expect(try await store.localDeletedSessionIDs().contains(textOnlySessionID))
+        try await store.restoreMacRemoteSession(
+            sessionID: textOnlySessionID,
+            remoteSourceID: textOnlyRemoteID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: span3, text: "不应复活", recordedAt: earlierDate, endAt: earlierDate.addingTimeInterval(4.0), speaker: "我", isOwner: true, timezoneOffset: tz),
+            ],
+            macGeneration: 1,
+            macVersion: 9
+        )
+        #expect(try await store.localSessionVersions()[textOnlySessionID] == nil)
+    }
 }
