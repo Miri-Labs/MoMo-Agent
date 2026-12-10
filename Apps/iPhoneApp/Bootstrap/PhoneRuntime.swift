@@ -51,6 +51,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var obsoleteArtifactsRemoved = false
     @ObservationIgnored private var libraryPresentationDeferred = false
     @ObservationIgnored private var isChatTabActive = false
+    @ObservationIgnored private var pendingSummariesRefresh = false
     @ObservationIgnored private var deferredLibraryTask: Task<Void, Never>?
     @ObservationIgnored private var deferredLibraryCompletionTask: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios", category: "LibraryRefresh")
@@ -139,7 +140,14 @@ final class PhoneRuntime {
             self.library.timeline.handleDayBoundaryChanged()
             Task { await self.library.refresh() }
         }
-        remoteAgent.onSummariesChanged = { [weak self] in self?.library.timeline.refreshCachedSummaries() }
+        remoteAgent.onSummariesChanged = { [weak self] in
+            guard let self else { return }
+            if self.isChatTabActive {
+                self.pendingSummariesRefresh = true
+                return
+            }
+            self.library.timeline.refreshCachedSummaries()
+        }
 
         receiver.onChanged = { [weak self] in await self?.archiveChanged() }
         receiver.onFailure = { [weak self] message in self?.setFailure(message) }
@@ -183,19 +191,26 @@ final class PhoneRuntime {
         library.timeline.preparePlayback = { [weak self] windows in
             guard let self else { return }
             let targets = windows.filter { !$0.sources.isEmpty }.map { AudioPlaybackTarget.window($0.id, $0.sources) }
-            self.playback.requestWaveformPreparation(for: targets, run: self.isForeground)
+            self.playback.requestWaveformPreparation(for: targets, run: self.isForeground && !self.isChatTabActive)
         }
     }
 
     func setActiveTabIsChat(_ active: Bool) {
         isChatTabActive = active
         remoteAgent.isChatTabPreferredForColdStart = active
-        if !active {
+        if active {
+            playback.suspendWaveformPreparation()
+        } else {
             remoteAgent.ensureAncillaryServicesStarted()
-            if isForeground, libraryPresentationDeferred {
-                deferredLibraryTask?.cancel()
-                deferredLibraryTask = nil
-                _ = startOrJoinDeferredForegroundLibraryWork()
+            flushPendingSummariesIfNeeded()
+            if isForeground {
+                if libraryPresentationDeferred {
+                    deferredLibraryTask?.cancel()
+                    deferredLibraryTask = nil
+                    _ = startOrJoinDeferredForegroundLibraryWork()
+                } else {
+                    playback.requestWaveformPreparation()
+                }
             }
         }
     }
@@ -225,7 +240,7 @@ final class PhoneRuntime {
             // Single background grant owner: PhoneContextDelivery drives AudioUploadCoordinator.deliverInBackgroundPass().
             remoteAgent.contextDelivery.request()
         }
-        playback.requestWaveformPreparation(chunkID: chunkID, run: isForeground)
+        playback.requestWaveformPreparation(chunkID: chunkID, run: isForeground && !isChatTabActive)
     }
 
     func start(backgroundOnly: Bool = false) async {
@@ -372,7 +387,9 @@ final class PhoneRuntime {
             await refresh(reconcileFiles: needsFullFileCheck)
             guard isForeground else { return }
         }
-        playback.requestWaveformPreparation()
+        if !isChatTabActive {
+            playback.requestWaveformPreparation()
+        }
     }
 
     private func scheduleDeferredForegroundLibraryWork() {
@@ -408,6 +425,11 @@ final class PhoneRuntime {
         await uploader.refreshCounts()
         guard isForeground else { return }
         uploader.foreground()
+        guard !isChatTabActive else {
+            // Keep Transcripts SQLite projection (`discardPunctuationOnlyTranscripts`) and
+            // background waveform AudioConverter XPC decoding paused while the user is on Chat.
+            return
+        }
         if wasDeferred, libraryPresentationDeferred {
             do { try await prepareLibraryPresentation() }
             catch {
@@ -417,7 +439,9 @@ final class PhoneRuntime {
             guard isForeground else { return }
             libraryPresentationDeferred = false
         }
-        playback.requestWaveformPreparation()
+        if !isChatTabActive {
+            playback.requestWaveformPreparation()
+        }
     }
 
     func requestWatchStatus(viewing requestedViewing: Bool = false) {
@@ -482,6 +506,12 @@ final class PhoneRuntime {
         await library.awaitPendingSpeakerFeedback()
         guard !sources.isEmpty else { return [] }
         return (try? await archive.resolveCurrentSpeakerSources(sources)) ?? sources
+    }
+
+    private func flushPendingSummariesIfNeeded() {
+        guard pendingSummariesRefresh else { return }
+        pendingSummariesRefresh = false
+        library.timeline.refreshCachedSummaries()
     }
 
     func refreshLibraryOnAppear() async {

@@ -6,6 +6,7 @@ import OSLog
 import UIKit
 import MoMoAgentClient
 import MoMoArchive
+import MoMoContracts
 
 /// Mac-as-Backend audio relay coordinator on iPhone.
 ///
@@ -1346,7 +1347,7 @@ final class AudioUploadCoordinator {
     /// file so uploads fit below Relay's 512 KB cap and retries remain bit-identical across attempts.
     private nonisolated static func prepareWirePayload(for chunk: PendingMacAudioChunk) async throws -> PreparedWirePayload {
         let rawData = try Data(contentsOf: chunk.audioURL, options: .mappedIfSafe)
-        let localSHA = SHA256.hash(data: rawData).map { String(format: "%02x", $0) }.joined()
+        let localSHA = ContentHash.sha256(rawData)
         let expectedLocalSHA = chunk.audioSHA256.lowercased()
         guard expectedLocalSHA.isEmpty || localSHA == expectedLocalSHA else {
             throw UploadError.corruptedLocalAudio(expectedSHA: expectedLocalSHA, actualSHA: localSHA)
@@ -1357,7 +1358,7 @@ final class AudioUploadCoordinator {
             if let existing = try? Data(contentsOf: cacheURL),
                !existing.isEmpty,
                existing.count <= relayHardCapBytes {
-                let sha = SHA256.hash(data: existing).map { String(format: "%02x", $0) }.joined()
+                let sha = ContentHash.sha256(existing)
                 return PreparedWirePayload(data: existing, sha256: sha, codec: "aac", sampleRate: 16_000)
             }
             let transcoded = try await transcodeToRelaySafeAAC(sourceURL: chunk.audioURL, cacheURL: cacheURL)
@@ -1365,7 +1366,7 @@ final class AudioUploadCoordinator {
                 try? FileManager.default.removeItem(at: cacheURL)
                 throw UploadError.transcodeFailed("转码产物大小超限 (\(transcoded.count) bytes)")
             }
-            let sha = SHA256.hash(data: transcoded).map { String(format: "%02x", $0) }.joined()
+            let sha = ContentHash.sha256(transcoded)
             return PreparedWirePayload(data: transcoded, sha256: sha, codec: "aac", sampleRate: 16_000)
         }
 
@@ -1660,10 +1661,24 @@ final class AudioUploadCoordinator {
                 var seenSpanIDs = Set<String>()
                 var textOffset = 0
                 let saved = try await archive.macTranscriptDownloadPages(sourceID: currentSource.id, revision: currentSource.revision)
-                for page in saved {
-                    let spans = try JSONDecoder().decode([SourceTextSpan].self, from: page.spans)
-                    allRawSpans.append(contentsOf: spans.filter { seenSpanIDs.insert($0.id).inserted })
-                    textOffset = page.nextOffset
+                if !saved.isEmpty {
+                    let restored = try await Task.detached(priority: .utility) { () throws -> ([SourceTextSpan], Set<String>, Int) in
+                        var decodedSpans: [SourceTextSpan] = []
+                        var seen = Set<String>()
+                        var nextOffset = 0
+                        let decoder = JSONDecoder()
+                        for page in saved {
+                            let spans = try decoder.decode([SourceTextSpan].self, from: page.spans)
+                            for sp in spans where seen.insert(sp.id).inserted {
+                                decodedSpans.append(sp)
+                            }
+                            nextOffset = page.nextOffset
+                        }
+                        return (decodedSpans, seen, nextOffset)
+                    }.value
+                    allRawSpans = restored.0
+                    seenSpanIDs = restored.1
+                    textOffset = restored.2
                 }
                 var pageGuard = 0
                 var completedAllPages = false
@@ -1691,10 +1706,14 @@ final class AudioUploadCoordinator {
                         }
                     }
                     if let next = textPage.nextOffset, next > textOffset {
+                        let pageSpans = textPage.spans ?? []
+                        let encodedSpans = try await Task.detached(priority: .utility) {
+                            try JSONEncoder().encode(pageSpans)
+                        }.value
                         try await archive.saveMacTranscriptDownloadPage(
                             sourceID: currentSource.id, revision: currentSource.revision, sessionID: sessionUUID,
                             offset: textOffset, nextOffset: next,
-                            spans: try JSONEncoder().encode(textPage.spans ?? [])
+                            spans: encodedSpans
                         )
                         textOffset = next
                     } else {
@@ -1711,21 +1730,24 @@ final class AudioUploadCoordinator {
                     return true
                 }
 
-                let inputs: [MacRemoteTranscriptSpanInput] = allRawSpans.compactMap { sp in
-                    guard let uid = UUID(uuidString: sp.id),
-                          let rawTxt = sp.text, !rawTxt.isEmpty,
-                          let rec = sp.recordedAt else { return nil }
-                    let cleanTxt = Self.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
-                    return MacRemoteTranscriptSpanInput(
-                        id: uid,
-                        text: cleanTxt,
-                        recordedAt: Date(timeIntervalSince1970: rec),
-                        endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
-                        speaker: sp.speaker,
-                        isOwner: sp.isOwner,
-                        timezoneOffset: sp.timezoneOffset
-                    )
-                }
+                let rawSpansToMap = allRawSpans
+                let inputs: [MacRemoteTranscriptSpanInput] = await Task.detached(priority: .utility) {
+                    rawSpansToMap.compactMap { sp in
+                        guard let uid = UUID(uuidString: sp.id),
+                              let rawTxt = sp.text, !rawTxt.isEmpty,
+                              let rec = sp.recordedAt else { return nil }
+                        let cleanTxt = Self.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
+                        return MacRemoteTranscriptSpanInput(
+                            id: uid,
+                            text: cleanTxt,
+                            recordedAt: Date(timeIntervalSince1970: rec),
+                            endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
+                            speaker: sp.speaker,
+                            isOwner: sp.isOwner,
+                            timezoneOffset: sp.timezoneOffset
+                        )
+                    }
+                }.value
                 if !inputs.isEmpty {
                     try await archive.cacheMacRemoteTranscript(
                         sessionID: sessionUUID,
@@ -1988,7 +2010,7 @@ final class AudioUploadCoordinator {
         return (g, v)
     }
 
-    private static func stripLeadingSpeakerBracket(_ text: String, speaker: String?) -> String {
+    private nonisolated static func stripLeadingSpeakerBracket(_ text: String, speaker: String?) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return trimmed }
         let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).trimmingCharacters(in: .whitespaces)

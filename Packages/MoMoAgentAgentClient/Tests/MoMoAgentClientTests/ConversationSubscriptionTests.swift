@@ -383,6 +383,100 @@ import XCTest
                        "Reconnect snapshot must not trigger eager before= downloads")
         XCTAssertEqual(restored.messages.count, RemoteTaskStore.persistedHotTailLimit)
     }
+
+    func testHotTailCompactionHealsStaleCompletedNeedsReviewAndPrunesOldSharedRuns() async throws {
+        let (_, store, file, client) = try fixture()
+        store.foreground()
+        try await eventually { store.conversation != nil }
+        store.background()
+        let baseDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let nowTs = Date().timeIntervalSince1970
+        let assistantID = store.connection.assistantID.uuidString.lowercased()
+        let oldTaskID = UUID()
+        let oldNotAppliedTaskID = UUID()
+
+        var messages: [[String: Any]] = []
+        var runs: [[String: Any]] = []
+        for idx in 1...60 {
+            let runID = "run-\(idx)"
+            messages.append([
+                "id": "u-\(idx)", "seq": idx * 2 - 1, "role": "user",
+                "content": "问题 \(idx)", "created_at": nowTs - Double(200 - idx),
+                "operation_id": idx == 1 ? oldTaskID.uuidString : UUID().uuidString,
+                "run_id": runID
+            ])
+            messages.append([
+                "id": "a-\(idx)", "seq": idx * 2, "role": "assistant",
+                "content": "回复 \(idx)", "created_at": nowTs - Double(199 - idx),
+                "run_id": runID
+            ])
+            runs.append([
+                "run_id": runID, "session_id": "momo-main-\(assistantID)",
+                "status": "completed", "created_at": nowTs - Double(200 - idx)
+            ])
+        }
+        // Extra unreferenced ancient terminal sharedRuns (mirrors long-lived production journals).
+        for idx in 1...40 {
+            runs.insert([
+                "run_id": "ancient-run-\(idx)", "session_id": "momo-main-\(assistantID)",
+                "status": "completed", "created_at": nowTs - Double(1000 - idx)
+            ], at: 0)
+        }
+        // Ancient completed task at seq=1 carrying stale `needsReview: true` (from pre-fix applyLiveRun).
+        let staleCompletedTask: [String: Any] = [
+            "id": oldTaskID.uuidString,
+            "sessionID": "momo-main-\(assistantID)",
+            "input": "问题 1",
+            "createdAt": nowTs - 199,
+            "needsReview": true,
+            "stopRequested": false,
+            "run": [
+                "run_id": "run-1",
+                "session_id": "momo-main-\(assistantID)",
+                "status": "completed",
+                "created_at": nowTs - 199
+            ]
+        ]
+        // Genuine unresolved delivery failure (run == nil, needsReview == true) must still be preserved.
+        let genuineFailedTask: [String: Any] = [
+            "id": oldNotAppliedTaskID.uuidString,
+            "sessionID": "momo-main-\(assistantID)",
+            "input": "未送达消息",
+            "createdAt": nowTs - 5,
+            "needsReview": true,
+            "stopRequested": false
+        ]
+
+        var bloated = baseDoc
+        bloated["messages"] = messages
+        bloated["messageCursor"] = 120
+        bloated["eventCursor"] = 120
+        bloated["tasks"] = [staleCompletedTask, genuineFailedTask]
+        bloated["sharedRuns"] = runs
+        try JSONSerialization.data(withJSONObject: bloated).write(to: file)
+
+        let reopened = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(reopened.messages.count, RemoteTaskStore.persistedHotTailLimit,
+                       "Ancient completed task with stale needsReview must not pin 120 messages in hot tail")
+        XCTAssertEqual(reopened.messages.first?.seq, 71)
+        XCTAssertTrue(reopened.hasOlderMessages)
+        XCTAssertFalse(reopened.tasks.contains(where: { $0.id == oldTaskID }),
+                       "Stale completed task outside hot tail must be healed and compacted")
+        XCTAssertTrue(reopened.tasks.contains(where: { $0.id == oldNotAppliedTaskID && $0.needsReview && $0.deliveryFailed }),
+                      "Genuine delivery-failed task must remain preserved")
+        XCTAssertLessThanOrEqual(reopened.sharedRuns.count, 30,
+                                 "Unreferenced ancient terminal sharedRuns must be pruned on init")
+        XCTAssertFalse(reopened.sharedRuns.contains(where: { $0.runID == "ancient-run-1" }))
+
+        // Background persist writes the compacted hot tail + pruned sharedRuns durably to tasks.json.
+        reopened.background()
+        let savedDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let savedMessages = try XCTUnwrap(savedDoc["messages"] as? [[String: Any]])
+        let savedRuns = try XCTUnwrap(savedDoc["sharedRuns"] as? [[String: Any]])
+        XCTAssertEqual(savedMessages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertEqual(savedDoc["olderMessagesBefore"] as? Int, 71)
+        XCTAssertLessThanOrEqual(savedRuns.count, 30)
+    }
     func testIdleStreamTimesOutAndCancelsTransport() async throws {
         let (wire, _, _, client) = try fixture()
         do {
