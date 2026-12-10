@@ -713,6 +713,9 @@ struct PhoneMacConnectionView: View {
                         }
                     }
                     if let failure = agent.failure { Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure) }
+                    else if let headline = agent.connectionManager.diagnosis?.headline {
+                        Text(headline).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                    }
                 }
                 if let endpoint = agent.connection?.baseURL {
                     PhoneSettingsSection(title: "网络") {

@@ -1076,8 +1076,11 @@ def main() -> int:
     check(
         "defaultShortBackgroundResumeThreshold" not in conn_mgr
         and "PendingOutboxBannerPolicy" not in recovery_view
-        and "var showsActionableBanner: Bool" in recovery_view,
-        "PhoneMacConnectionManager + RemoteTaskRecoveryView: must rely on single-source-of-truth showsActionableBanner without 15s/3s magic-number suppression patches",
+        and "var showsActionableBanner: Bool" in recovery_view
+        and '"正在恢复同步"' not in recovery_view
+        and '"正在连接中"' not in recovery_view
+        and '"正在恢复连接…"' not in recovery_view,
+        "PhoneMacConnectionManager + RemoteTaskRecoveryView: must rely on single-source-of-truth showsActionableBanner without 15s/3s magic-number suppression patches or transient retry/connecting banner strings",
     )
     check(
         "private var inFlightSubmissions: Set<UUID>" in remote_store

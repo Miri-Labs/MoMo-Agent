@@ -754,8 +754,8 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         )
         XCTAssertFalse(silentRetry.showsActionableBanner)
 
-        // Definite outages (sustained retry failure, offline network, unavailable, 401 auth) DO surface cleanly.
-        let sustainedRetry = RemoteTaskRecoveryView.ConnectionStatus(
+        // Background auto-retry stays silent in Mac-as-Backend chat (no "正在恢复同步" banner churn).
+        let retrying = RemoteTaskRecoveryView.ConnectionStatus(
             isConnecting: false,
             suppressCalmConnectingBanner: true,
             isWaitingForNetwork: false,
@@ -764,8 +764,9 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             isAuthenticationRequired: false,
             isSilentRecovering: false
         )
-        XCTAssertTrue(sustainedRetry.showsActionableBanner)
+        XCTAssertFalse(retrying.showsActionableBanner)
 
+        // Definite outages (offline network, unavailable, 401 auth) DO surface cleanly.
         let offline = RemoteTaskRecoveryView.ConnectionStatus(
             isConnecting: false,
             suppressCalmConnectingBanner: true,
@@ -796,10 +797,14 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         )
         XCTAssertTrue(authExpired.showsActionableBanner)
 
-        // Store-level definite outages (.unavailable / .authenticationRequired) MUST always surface
-        // even while connectionManager still reports a calm connecting/silent-retry status.
+        // Mac Desktop (connectionStatus == nil) and iPhone both stay silent during .retrying
+        // while always surfacing store-level definite outages (.unavailable / .authenticationRequired).
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: nil))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: nil))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: nil))
         XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .ready, connectionStatus: initialConnecting))
         XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: silentRetry))
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: retrying))
         XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: initialConnecting))
         XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: initialConnecting))
     }
