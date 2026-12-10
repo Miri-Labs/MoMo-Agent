@@ -290,7 +290,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 set: { next in model.speechHost.selectDownloadSource(next) }
             )) {
                 Text("自动（优先可用源）").tag(MacSpeechModelDownloadSource.automatic)
-                Text("国内镜像 (hf-mirror.com)").tag(MacSpeechModelDownloadSource.chinaMirror)
+                Text("国内镜像（魔搭 / hf-mirror）").tag(MacSpeechModelDownloadSource.chinaMirror)
                 Text("Hugging Face 官方").tag(MacSpeechModelDownloadSource.official)
             }
             .controlSize(.small)

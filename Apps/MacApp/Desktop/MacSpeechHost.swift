@@ -53,7 +53,9 @@ final class MacSpeechHost {
     }
 
     var alternateDownloadSource: MacSpeechModelDownloadSource {
-        if downloadSource == .chinaMirror || lastActiveSourceHost.contains("hf-mirror") {
+        if downloadSource == .chinaMirror
+            || lastActiveSourceHost.contains("modelscope")
+            || lastActiveSourceHost.contains("hf-mirror") {
             return .official
         }
         return .chinaMirror
