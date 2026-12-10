@@ -115,14 +115,18 @@ final class MacSpeechModelInstallerTests: XCTestCase {
             "Unexpected baseURL: \(catalog.baseURL)"
         )
         XCTAssertTrue(
+            catalog.fallbackBaseURLs.first?.absoluteString.hasPrefix("https://www.modelscope.cn/models/asdjlkasjdasd/MoMo-Agent-Mac-Speech-CoreML/resolve/") == true,
+            "Expected ModelScope as primary China mirror in bundled catalog: \(catalog.fallbackBaseURLs)"
+        )
+        XCTAssertTrue(
             catalog.fallbackBaseURLs.contains {
                 $0.absoluteString.hasPrefix("https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/")
             },
             "Expected hf-mirror.com fallback in bundled catalog: \(catalog.fallbackBaseURLs)"
         )
         XCTAssertEqual(catalog.orderedBaseURLs(for: .official, regionCode: "CN").first?.host, "huggingface.co")
-        XCTAssertEqual(catalog.orderedBaseURLs(for: .chinaMirror, regionCode: "US").first?.host, "hf-mirror.com")
-        XCTAssertEqual(catalog.orderedBaseURLs(for: .automatic, regionCode: "CN").first?.host, "hf-mirror.com")
+        XCTAssertEqual(catalog.orderedBaseURLs(for: .chinaMirror, regionCode: "US").first?.host, "www.modelscope.cn")
+        XCTAssertEqual(catalog.orderedBaseURLs(for: .automatic, regionCode: "CN").first?.host, "www.modelscope.cn")
         XCTAssertEqual(catalog.orderedBaseURLs(for: .automatic, regionCode: "US").first?.host, "huggingface.co")
         XCTAssertEqual(catalog.files.count, 39)
         XCTAssertTrue(catalog.files.first?.path.hasPrefix("SileroVAD/") == true)

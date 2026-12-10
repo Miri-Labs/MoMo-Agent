@@ -576,7 +576,9 @@ public actor MacSpeechModelInstaller {
                         let expectedLen = end - offset + 1
                         let expectedRange = "bytes \(offset)-\(end)/\(file.byteCount)"
                         let contentRange = http.value(forHTTPHeaderField: "Content-Range")
-                        if http.statusCode == 206 && count == expectedLen && contentRange == expectedRange {
+                        if (http.statusCode == 206 || (http.statusCode == 200 && contentRange == expectedRange)),
+                           count == expectedLen,
+                           contentRange == expectedRange {
                             return ChunkDownloadResult(tempURL: tempURL, isCompleteFile: false, sourceIndex: sourceIdx)
                         }
                         throw MacSpeechModelInstallerError.invalidResponse(statusCode: http.statusCode, asset: file.asset)
