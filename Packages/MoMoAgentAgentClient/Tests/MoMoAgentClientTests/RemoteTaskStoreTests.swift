@@ -299,10 +299,37 @@ final class RemoteTaskStoreTests: XCTestCase {
             text: String(repeating: "#", count: 80_000)
         )
         XCTAssertTrue(htmlDoc.isHTMLDocument)
+        XCTAssertFalse(htmlDoc.isImmersiveStory)
         XCTAssertFalse(htmlDoc.isMarkdownDocument)
         XCTAssertTrue(mdDoc.isMarkdownDocument)
         XCTAssertFalse(mdDoc.isHTMLDocument)
+        XCTAssertFalse(mdDoc.isImmersiveStory)
         XCTAssertNoThrow(try AgentAttachment.validate([htmlDoc, mdDoc]))
+
+        let storyDoc = AgentAttachment(
+            name: "MoMo-周记-2026-12-03_2026-12-09.html",
+            kind: .document,
+            mediaType: "text/html",
+            byteCount: 120,
+            text: "<!doctype html><html><head><meta name=\"momo-presentation\" content=\"story\" /></head><body>hi</body></html>"
+        )
+        let storyDocReversed = AgentAttachment(
+            name: "story.html",
+            kind: .document,
+            mediaType: "text/html",
+            byteCount: 120,
+            text: "<!doctype html><html><head><meta content='story' name='momo-presentation'></head><body>hi</body></html>"
+        )
+        let mdWithStoryMeta = AgentAttachment(
+            name: "notes.md",
+            kind: .document,
+            mediaType: "text/markdown",
+            byteCount: 120,
+            text: "<meta name=\"momo-presentation\" content=\"story\">"
+        )
+        XCTAssertTrue(storyDoc.isImmersiveStory)
+        XCTAssertTrue(storyDocReversed.isImmersiveStory)
+        XCTAssertFalse(mdWithStoryMeta.isImmersiveStory)
 
         let oversized = AgentAttachment(
             name: "oversized.md",

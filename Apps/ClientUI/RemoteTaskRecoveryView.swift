@@ -1158,9 +1158,7 @@ private struct AgentTaskDetailView: View {
             }
         }
         .phonePageSurface()
-        .sheet(item: $previewAttachment) { item in
-            ClientAttachmentPreview(attachment: item)
-        }
+        .clientAttachmentPreviewPresenter($previewAttachment)
         .task(id: initialWork.id) {
             await fetchDetail()
             while !Task.isCancelled {
