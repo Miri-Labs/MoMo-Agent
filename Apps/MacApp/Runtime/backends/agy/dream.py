@@ -103,17 +103,28 @@ def _default_host_memory_op(data_dir: Path, op: str, args: dict[str, Any], *, se
     )
 
 
-def _build_dream_system_prompt() -> str:
-    return (
-        "你是 MoMo Agent 的闲时记忆整理器（Dream Memory Review），运行在严格只读沙盒中。\n"
+def _default_dream_base_context(data_dir: Path, session_id: str) -> str:
+    """Build the same rich Dream baseline context used by SuperAgent (`USER.md`/`MEMORY.md`, compaction alerts, vault tree, recordings, connectors)."""
+    from superagent_gateway import SuperAgentGateway
+
+    system_prompt, _, _ = SuperAgentGateway._build_memory_review_session(
+        SimpleNamespace(data=Path(data_dir)),
+        session_id,
+    )
+    return system_prompt
+
+
+def _build_dream_system_prompt(base_context: str = "") -> str:
+    agy_protocol = (
+        "## AGY 只读沙盒与原生 MCP 工具协议\n"
+        "你是 MoMo Agent 的闲时记忆整理器（Dream Memory Review），当前运行在严格只读沙盒中。\n"
         "禁止使用 shell 或文件系统工具读取或修改任何文件。\n"
-        "如需进一步读取分页证据、活页笔记、录音原文、外部消息、人物名录、聊天记录或手机上下文，"
-        "请直接调用已接入的只读 MoMo Host MCP 工具：\n"
+        "上文基线上下文提到的只读查询工具在当前会话均已通过原生 MoMo Host MCP 接入（名称带 `momo_` 前缀），请直接调用：\n"
         "- `momo_read_daily_evidence`、`momo_list_notebooks`、`momo_read_notebook`\n"
         "- `momo_list_recordings`、`momo_read_recording`、`momo_search_recordings`\n"
         "- `momo_list_connector_activity`、`momo_list_people_roster`、`momo_session_search`\n"
         "- `momo_phone_context`、`momo_search_memory`、`momo_read_memory_evidence`\n"
-        "完成全部查证后，只输出一条纯 JSON 对象（不要 Markdown 代码围栏或额外说明），由宿主校验后原子落盘：\n"
+        "写入操作不直接经工具执行；完成全部查证后，只输出一条纯 JSON 对象（不要 Markdown 代码围栏或额外说明），由宿主校验后原子落盘：\n"
         "{\n"
         '  "proposals": [\n'
         '    {"op": "memory", "args": {"action": "add|replace|remove", "target": "memory|user", "content": "..."}},\n'
@@ -124,6 +135,10 @@ def _build_dream_system_prompt() -> str:
         "}\n"
         "若无需任何修改，proposals 填 [] 且 memory_review.outcome 填 no_change。"
     )
+    cleaned = (base_context or "").strip()
+    if cleaned:
+        return f"{cleaned}\n\n{agy_protocol}"
+    return agy_protocol
 
 
 class AgyDreamRunner:
@@ -139,6 +154,7 @@ class AgyDreamRunner:
         env: dict[str, str] | None = None,
         add_dirs: Sequence[Path] = (),
         mcp_servers: Sequence[dict[str, Any]] = (),
+        base_system_prompt: str = "",
         model: str = "",
     ) -> None:
         self.data_dir = Path(data_dir)
@@ -148,6 +164,7 @@ class AgyDreamRunner:
         self._env = dict(env) if env is not None else None
         self._add_dirs = tuple(Path(d) for d in add_dirs)
         self._mcp_servers = tuple(mcp_servers)
+        self._base_system_prompt = base_system_prompt
         self._explicit_model = model
 
     def _resolve_model(self) -> str:
@@ -172,8 +189,14 @@ class AgyDreamRunner:
         from memory_review import InvalidReviewReceipt, outcome as verify_review_receipt
         from momo_memory import memory_home
 
-        sys_prompt = _build_dream_system_prompt()
-        policy = McpOnlyPolicy(allowed_tools=DREAM_MCP_READ_TOOLS, allowed_servers=("momo",))
+        base_context = self._base_system_prompt.strip() or _default_dream_base_context(self.data_dir, session_id)
+        sys_prompt = _build_dream_system_prompt(base_context)
+        allowed_dream_tools = (
+            DREAM_MCP_READ_TOOLS
+            if session_id.startswith("momo-review-")
+            else (DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"})
+        )
+        policy = McpOnlyPolicy(allowed_tools=allowed_dream_tools, allowed_servers=("momo",))
         model = self._resolve_model()
         last_update_beat = [0.0]
 
@@ -193,17 +216,15 @@ class AgyDreamRunner:
                 if heartbeat is not None:
                     heartbeat()
 
-        def _apply_proposals(raw_proposals: Any) -> list[dict[str, Any]]:
+        def _apply_proposals(raw_proposals: Any, committed: list[dict[str, Any]]) -> None:
             if not isinstance(raw_proposals, list):
-                return []
+                return
             # Validate every proposal upfront so a malformed later entry never leaves partial writes.
             validated = [validate_dream_proposal(entry) for entry in raw_proposals]
-            results: list[dict[str, Any]] = []
             for op, args in validated:
                 _beat()
                 res = self._exec_host_op(op, args, session_id=session_id)
-                results.append({"op": op, "result": res})
-            return results
+                committed.append({"op": op, "result": res})
 
         def _ephemeral_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> Any:
             _beat()
@@ -251,12 +272,19 @@ class AgyDreamRunner:
                 commit_results: list[dict[str, Any]] = []
                 if parsed.get("proposals"):
                     try:
-                        commit_results = _apply_proposals(parsed["proposals"])
+                        _apply_proposals(parsed["proposals"], commit_results)
                     except ValueError as err:
                         if attempt == 0:
+                            committed_note = (
+                                f"Already committed writes (DO NOT re-submit these): "
+                                f"{json.dumps(commit_results, ensure_ascii=False)}\n"
+                                if commit_results
+                                else ""
+                            )
                             next_input = (
-                                f"Host rejected invalid proposal ({err}). "
-                                "Fix the proposal fields (safe relative paths only, valid op/args) and return valid JSON."
+                                f"Host rejected invalid proposal ({err}).\n"
+                                f"{committed_note}"
+                                "Fix only the remaining/invalid proposal fields (safe relative paths only, valid op/args) and return valid JSON."
                             )
                             continue
                         raise

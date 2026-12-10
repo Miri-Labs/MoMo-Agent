@@ -60,6 +60,7 @@ struct AccessStatus: Decodable, Equatable, Sendable {
 }
 
 struct DesktopProactiveSnapshot: Sendable, Equatable {
+    let engine: String?
     let dshReady: Bool
     let activeTickets: Int
     let totalDecisions: Int
@@ -665,6 +666,9 @@ final class DesktopModel {
                     try? await Task.sleep(for: .milliseconds(200))
                     await refresh()
                 }
+            }
+            if modelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
+                try await prepareRuntime()
             }
             try startAccess()
             try launchAgent()
@@ -1712,6 +1716,8 @@ final class DesktopModel {
 
     nonisolated private static func parseProactiveSnapshot(_ data: Data) -> DesktopProactiveSnapshot? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        let rawEngine = (json["engine"] as? String) ?? (json["backend"] as? String)
+        let engine = rawEngine?.trimmingCharacters(in: .whitespacesAndNewlines)
         let ready = (json["backend_ready"] as? Bool) ?? (json["dsh_ready"] as? Bool) ?? false
         let tickets = (json["tickets"] as? [[String: Any]]) ?? []
         let decisions = (json["decisions"] as? [[String: Any]]) ?? []
@@ -1732,6 +1738,7 @@ final class DesktopModel {
             return kind
         }
         return DesktopProactiveSnapshot(
+            engine: (engine?.isEmpty == false) ? engine : nil,
             dshReady: ready,
             activeTickets: activeCount,
             totalDecisions: decisions.count,

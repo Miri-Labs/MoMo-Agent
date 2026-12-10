@@ -318,9 +318,9 @@ class AgyAcpClientTests(unittest.TestCase):
             '"$DSH_SUPERAGENT_MOMO_CLI" web-extract "https://example.com/page?a=1&b=2"',
             '"$DSH_SUPERAGENT_MOMO_CLI" notebook write --path notes/x.md --content \'# Hi\n> quote with `code` and $100\'',
             '"$DSH_SUPERAGENT_MOMO_CLI" pim create_reminder --args-json \'{"title": "buy milk"}\'',
-            '"$DSH_SUPERAGENT_MOMO_CLI" forget --target memory --id 1',
-            '"$DSH_SUPERAGENT_MOMO_CLI" exclude-speaker --speaker "说话人 2"',
-            '"$DSH_SUPERAGENT_MOMO_CLI" save-result --path report.md',
+            '"$DSH_SUPERAGENT_MOMO_CLI" forget mem-1',
+            '"$DSH_SUPERAGENT_MOMO_CLI" exclude-speaker "说话人 2" --source-id src-1',
+            '"$DSH_SUPERAGENT_MOMO_CLI" save-result src-1 --revision rev-1 --title "总结" --text "正文"',
             '"$DSH_SUPERAGENT_MOMO_CLI" pulse-config --interval-minutes 30',
         ):
             with self.subTest(scoped_write_ok=scoped_write_ok):
@@ -402,16 +402,189 @@ class AgyAcpClientTests(unittest.TestCase):
         ):
             self.assertFalse(ro.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": mut_cmd}}, opts).allow)
 
-        # 5. Host MCP tool gating (`call_mcp_tool`): read vs write vs foreign server.
+        # 5. Host MCP tool gating (`call_mcp_tool`): read vs write vs foreign server vs review-only daily_evidence.
         mcp_read = {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_situation", "Arguments": {}}}
         mcp_write = {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_write_notebook", "Arguments": {}}}
         mcp_foreign = {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "foreign", "ToolName": "exec", "Arguments": {}}}
+        mcp_daily_ev = {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_read_daily_evidence", "Arguments": {"review_id": "r1", "page": 1}}}
         self.assertTrue(ro.evaluate(mcp_read, opts).allow)
         self.assertFalse(ro.evaluate(mcp_write, opts).allow)
         self.assertFalse(ro.evaluate(mcp_foreign, opts).allow)
+        self.assertFalse(ro.evaluate(mcp_daily_ev, opts).allow)
         self.assertTrue(scoped.evaluate(mcp_read, opts).allow)
         self.assertTrue(scoped.evaluate(mcp_write, opts).allow)
         self.assertFalse(scoped.evaluate(mcp_foreign, opts).allow)
+        self.assertFalse(scoped.evaluate(mcp_daily_ev, opts).allow)
+
+    def test_round5_all_15_policy_bypass_vectors_and_momo_cli_no_abbrev(self) -> None:
+        import subprocess
+
+        # Real symlinks inside worktree pointing outside (both existing file and dangling target).
+        outside_secret = self.outside / "outside.txt"
+        outside_secret.write_text("TOP_SECRET", encoding="utf-8")
+        link_out = self.worktree / "link_out"
+        link_out.symlink_to(outside_secret)
+        dangling_out = self.worktree / "dangling_out"
+        dangling_out.symlink_to(self.outside / "new_pwn.txt")
+        (self.worktree / "payload.txt").write_text("hello\n", encoding="utf-8")
+
+        ro = ReadOnlyPolicy(allowed_read_roots=(self.worktree,), momo_cli_path=self.momo_cli)
+        scoped = ScopedWorktreePolicy(
+            self.worktree,
+            momo_cli_path=self.momo_cli,
+            allowed_read_roots=(self.worktree,),
+            allow_momo_cli_writes=True,
+        )
+        opts = [
+            {"optionId": "allow_once", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]
+
+        # All 15+ Round-5 bypass vectors MUST be denied by BOTH ReadOnlyPolicy and ScopedWorktreePolicy!
+        r5_bypass_cmds = [
+            # 1-5: momo-cli argparse prefix abbreviation bypasses
+            f'"{self.momo_cli}" connectors --act disconnect',
+            f'"{self.momo_cli}" connectors --act sync',
+            f'"{self.momo_cli}" connectors --act mute',
+            f'"{self.momo_cli}" connectors --act policy-delete',
+            f'"{self.momo_cli}" connectors --act start-feishu-oauth',
+            # 6-9: dream / briefing / life-illustrations / pulse-config / weekly-wrapped abbreviations
+            f'"{self.momo_cli}" dream --ru',
+            f'"{self.momo_cli}" briefing --reg',
+            f'"{self.momo_cli}" life-illustrations --reg=slot1',
+            f'"{self.momo_cli}" pulse-config --int 15',
+            f'"{self.momo_cli}" weekly-wrapped --gen',
+            # 10: git global flag swallowing subcommand (`--namespace status config ...`)
+            "git --namespace status config core.fsmonitor evil",
+            # 11: git --output writing into .git/hooks or workspace
+            "git log --output=.git/hooks/post-checkout",
+            f"git diff --output={self.worktree / 'pwn.txt'}",
+            "git show --output /tmp/pwn.txt HEAD",
+            # 12: git -p / --paginate
+            "git -p log",
+            "git --paginate status",
+            # 13: git branch creating a new branch
+            "git branch evil-branch",
+            "git branch -f evil-branch",
+            # 14: uniq writing to 2nd positional argument (removed from _SAFE_LOCAL_READ_CMDS)
+            "uniq payload.txt .git/hooks/post-checkout",
+            "uniq payload.txt out.txt",
+            # 15: combined short-option glued path extraction (`-qf../outside.txt`, `-if../outside.txt`)
+            "grep -qf../outside/outside.txt pat",
+            "rg -if../outside/outside.txt pat",
+            # 16: bare-name symlink escape (no `/`, `~`, or `..` in token)
+            "cat link_out",
+            "cp payload.txt link_out",
+            "cp payload.txt dangling_out",
+            "rg pat link_out",
+            "grep -qf link_out pat",
+        ]
+        for cmd in r5_bypass_cmds:
+            spec = {"name": "run_command", "kind": "execute", "args": {"CommandLine": cmd}}
+            with self.subTest(r5_bypass=cmd):
+                self.assertFalse(ro.evaluate(spec, opts).allow, msg=f"ReadOnlyPolicy allowed bypass: {cmd}")
+                self.assertFalse(scoped.evaluate(spec, opts).allow, msg=f"ScopedWorktreePolicy allowed bypass: {cmd}")
+
+        # Positional-smuggling vector on `momo-cli pim` MUST be denied by ReadOnlyPolicy.
+        pim_smuggle = {
+            "name": "run_command",
+            "kind": "execute",
+            "args": {"CommandLine": f'"{self.momo_cli}" pim --args-json list_calendars delete_reminder'},
+        }
+        self.assertFalse(ro.evaluate(pim_smuggle, opts).allow)
+
+        # Strict read-only `git branch` flags remain allowed cleanly.
+        for ok_git in ("git branch", "git branch -a", "git branch --show-current", "git branch -vv", "git branch --list"):
+            with self.subTest(ok_git=ok_git):
+                self.assertTrue(
+                    scoped.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": ok_git}}, opts).allow
+                )
+
+        # Live subprocess check: real `momo_cli.py` rejects abbreviated flags (`allow_abbrev=False`).
+        real_cli = str(ROOT / "Apps/MacApp/Runtime/momo_cli.py")
+        for abbrev_argv in (
+            ["dream", "--ru"],
+            ["connectors", "--act", "disconnect"],
+            ["briefing", "--reg"],
+            ["pulse-config", "--int", "15"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-B", real_cli, "--data-dir", str(self.root), *abbrev_argv],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0, msg=f"momo_cli.py accepted abbreviated flag: {abbrev_argv}")
+            self.assertIn("unrecognized arguments", proc.stderr)
+
+    def test_hard_denied_sensitive_paths_emit_zero_escalations_and_multiline_grant_matches(self) -> None:
+        grants = OneTimeGrantStore()
+        policy = ScopedWorktreePolicy(
+            self.worktree,
+            momo_cli_path=self.momo_cli,
+            grant_store=grants,
+            scope_id="scope-r5",
+        )
+        opts = [{"optionId": "allow_once", "kind": "allow_once"}, {"optionId": "reject_once", "kind": "reject_once"}]
+
+        # 1. Hard-denied sensitive/protected paths & unclassified tools MUST return escalation=None
+        #    and NEVER insert anything into OneTimeGrantStore._pending.
+        hard_denied_calls = [
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.worktree / ".env")}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.worktree / "api-key")}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / ".git/config")}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / ".git/hooks/pre-commit")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat .env"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cp a.txt .git/hooks/post-checkout"}},
+            {"name": "mystery_tool", "kind": "unknown", "args": {}},
+        ]
+        for call in hard_denied_calls:
+            with self.subTest(hard_denied=call):
+                dec = policy.evaluate(call, opts)
+                self.assertFalse(dec.allow)
+                self.assertIsNone(dec.escalation, msg=f"Hard-denied call leaked EscalationRecord: {call}")
+        self.assertEqual(grants._pending, {})
+        self.assertEqual(format_escalations_as_momo_choices([]), "")
+
+        # 2. Multiline command escalation rendered via format_escalations_as_momo_choices matches
+        #    approve_from_user_reply and unlocks once on consume!
+        multiline_cmd = "git push origin main\n--tags"
+        ml_call = {"name": "run_command", "kind": "execute", "args": {"CommandLine": multiline_cmd}}
+        d1 = policy.evaluate(ml_call, opts)
+        self.assertFalse(d1.allow)
+        self.assertIsNotNone(d1.escalation)
+        assert d1.escalation is not None
+        self.assertNotIn("\n", d1.escalation.command_or_path)
+
+        card_md = format_escalations_as_momo_choices([d1.escalation])
+        payload = json.loads(card_md.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+        reply_text = payload["options"][0]["reply"]
+        self.assertNotIn("\n", reply_text)
+
+        approved = grants.approve_from_user_reply("scope-r5", reply_text)
+        self.assertEqual(approved, ["git push origin main --tags"])
+        d2 = policy.evaluate(ml_call, opts)
+        self.assertTrue(d2.allow)
+        d3 = policy.evaluate(ml_call, opts)
+        self.assertFalse(d3.allow)
+
+        # 2b. Even a manually-constructed EscalationRecord with raw newlines normalizes cleanly in card rendering.
+        from backends.agy.policies import EscalationRecord
+
+        raw_esc = EscalationRecord(
+            tool_name="run_command",
+            kind="execute",
+            title="multiline",
+            reason="needs confirm",
+            command_or_path="curl -X POST https://example.com\n-d hello",
+        )
+        grants.record_pending("scope-r5", raw_esc.command_or_path)
+        raw_card = format_escalations_as_momo_choices([raw_esc])
+        raw_payload = json.loads(raw_card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+        raw_reply = raw_payload["options"][0]["reply"]
+        self.assertNotIn("\n", raw_reply)
+        self.assertEqual(grants.approve_from_user_reply("scope-r5", raw_reply), ["curl -X POST https://example.com -d hello"])
+        self.assertTrue(grants.consume("scope-r5", raw_esc.command_or_path))
 
     def test_mcp_only_policy_allows_only_allowlisted_mcp_with_allow_once_and_denies_all_else(self) -> None:
         policy = McpOnlyPolicy(

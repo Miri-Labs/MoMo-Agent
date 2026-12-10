@@ -26,6 +26,7 @@ from .acp_client import (
     AgyAcpClient,
     OneTimeGrantStore,
     ScopedWorktreePolicy,
+    _normalize_grant_target,
     format_escalations_as_momo_choices,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
@@ -112,9 +113,15 @@ class AgyGateway(SuperAgentGateway):
         self._mcp_ro_token = secrets.token_urlsafe(32)
         self._mcp_rw_token = secrets.token_urlsafe(32)
 
-        # Separate bounded pools (with ZERO --add-dir <data>!) so Dream/triage never starve summaries.
+        # Separate bounded pools (with ZERO --add-dir <data>!) so Dream/triage/Weekly Wrapped never starve summaries.
         acp_env = self._acp_env()
         self._summary_pool = AgyAcpPool(
+            client_factory=client_factory,
+            max_clients=1,
+            env=acp_env,
+            add_dirs=(),
+        )
+        self._long_oneshot_pool = AgyAcpPool(
             client_factory=client_factory,
             max_clients=1,
             env=acp_env,
@@ -132,6 +139,7 @@ class AgyGateway(SuperAgentGateway):
         self._chat_client_guard = threading.Lock()
         self._chat_client_model: str = ""
         self._main_chat_session_id: str = ""
+        self._main_chat_mode: str = "standard"
         self._main_mem_fingerprint: str = ""
         self._work_sessions: dict[str, str] = {}
         self._main_session_lock = asyncio.Lock()
@@ -193,10 +201,17 @@ class AgyGateway(SuperAgentGateway):
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
                 status=400,
             )
-        mem_sid = request.headers.get("X-MoMo-Memory-Session", "").strip()
-        if mem_sid and not mem_sid.startswith(("momo-review-", "momo-transcript-")):
-            mem_sid = ""
-        if mem_sid:
+        raw_mem_sid = request.headers.get("X-MoMo-Memory-Session", "").strip()
+        mem_sid = ""
+        if raw_mem_sid:
+            active_sessions = getattr(self, "_active_memory_sessions", set())
+            if (
+                not read_only
+                or not raw_mem_sid.startswith(("momo-review-", "momo-transcript-"))
+                or raw_mem_sid not in active_sessions
+            ):
+                return web.json_response({"error": "forbidden"}, status=403)
+            mem_sid = raw_mem_sid
             if hb := getattr(self, "_memory_review_heartbeats", {}).get(mem_sid):
                 hb()
         reply = await handle_mcp_jsonrpc(self, body, read_only=read_only, session_id=mem_sid)
@@ -263,7 +278,7 @@ class AgyGateway(SuperAgentGateway):
             )
         return super()._format_recording_reference_prompt(operation_id)
 
-    def _build_main_chat_system_prompt(self, *, memory_snapshot: str) -> str:
+    def _build_main_chat_system_prompt(self, *, memory_snapshot: str, chat_mode: str = "standard") -> str:
         cli_str = str(self._momo_cli_path)
         has_mcp = bool(self._mcp_servers(read_only=False))
         if has_mcp:
@@ -295,6 +310,13 @@ class AgyGateway(SuperAgentGateway):
                 "涉及工作区外修改、对外发送或不可逆操作前，先核实前提，并用 ```momo-choices 卡片请用户一键确认。"
             ),
         ]
+        if chat_mode == "creator":
+            parts.append(
+                "# Creator 模式指引\n"
+                "当前处于 Creator 模式：你可以帮助主人持续改进 MoMo 在后续会话中的表现。"
+                "当主人反馈暴露出重复缺口时，定位根因并在授权范围内落地持久化改进（如更新 `PROACTIVE_PREFERENCES.md`、"
+                "记忆规则或工作区交付物），并清楚说明下次行为会如何变化。"
+            )
         if memory_snapshot:
             parts.append("# 当前个人长期记忆快照\n\n" + memory_snapshot)
         return "\n\n".join(parts)
@@ -421,6 +443,8 @@ class AgyGateway(SuperAgentGateway):
         with suppress(Exception):
             self._summary_pool.close()
         with suppress(Exception):
+            self._long_oneshot_pool.close()
+        with suppress(Exception):
             self._triage_pool.close()
         with suppress(Exception):
             close_shared_oneshot_pool(self.data)
@@ -439,7 +463,9 @@ class AgyGateway(SuperAgentGateway):
     ) -> str:
         from backends.protocols import OneshotRequest
 
-        runner = AgyOneshotRunner(self.data, pool=self._summary_pool, model=self.model_name)
+        # Isolate long-running oneshots (e.g. Weekly Wrapped at 320s) from recording summaries/briefings.
+        target_pool = self._long_oneshot_pool if float(timeout) > 180.0 else self._summary_pool
+        runner = AgyOneshotRunner(self.data, pool=target_pool, model=self.model_name)
         return runner.complete(
             OneshotRequest(
                 prompt=prompt,
@@ -459,18 +485,31 @@ class AgyGateway(SuperAgentGateway):
         stop: threading.Event | None = None,
         heartbeat=None,
     ) -> str:
-        # Dedicated ephemeral ACP client (pool=None, add_dirs=()) + read-only Host MCP + fast/light Gemini model.
-        runner = AgyDreamRunner(
-            self.data,
-            run_tool_op=self._run_memory_tool_op,
-            pool=None,
-            client_factory=self._client_factory,
-            env=self._acp_env(),
-            add_dirs=(),
-            mcp_servers=self._mcp_servers(read_only=True, memory_session_id=session_id),
-            model=DEFAULT_ONESHOT_MODEL,
-        )
-        return runner.run(session_id, prompt, stop=stop, heartbeat=heartbeat)
+        # Reuse SuperAgentGateway._build_memory_review_session(session_id) for the full Dream baseline
+        # (local time, logical day, USER.md/MEMORY.md, >=80% compaction warning, vault tree, recordings, connectors).
+        base_system_prompt, _, _ = self._build_memory_review_session(session_id)
+        if not hasattr(self, "_active_memory_sessions"):
+            self._active_memory_sessions = set()
+        added_here = bool(session_id and session_id not in self._active_memory_sessions)
+        if added_here:
+            self._active_memory_sessions.add(session_id)
+        try:
+            # Dedicated ephemeral ACP client (pool=None, add_dirs=()) + read-only Host MCP + fast/light Gemini model.
+            runner = AgyDreamRunner(
+                self.data,
+                run_tool_op=self._run_memory_tool_op,
+                pool=None,
+                client_factory=self._client_factory,
+                env=self._acp_env(),
+                add_dirs=(),
+                mcp_servers=self._mcp_servers(read_only=True, memory_session_id=session_id),
+                base_system_prompt=base_system_prompt,
+                model=DEFAULT_ONESHOT_MODEL,
+            )
+            return runner.run(session_id, prompt, stop=stop, heartbeat=heartbeat)
+        finally:
+            if added_here:
+                self._active_memory_sessions.discard(session_id)
 
     # ── Health / Capabilities / Conversation / Proactive ───────────────────────
 
@@ -642,6 +681,13 @@ class AgyGateway(SuperAgentGateway):
             self._finish_run_stream(run_row["run_id"], "cancelled")
         self.publish_live_state()
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
+
+    def _record_worker_trace(self, ticket_id: str, trace: WorkerTrace) -> None:
+        self._worker_traces.pop(ticket_id, None)
+        self._worker_traces[ticket_id] = trace
+        while len(self._worker_traces) > 100:
+            oldest = next(iter(self._worker_traces))
+            self._worker_traces.pop(oldest, None)
 
     def _parse_worker_session(
         self,
@@ -826,7 +872,7 @@ class AgyGateway(SuperAgentGateway):
                 workspace = self.data / "workspace"
                 workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
                 trace = WorkerTrace(ticket_id=ticket_id, worktree_path=str(workspace))
-                self._worker_traces[ticket_id] = trace
+                self._record_worker_trace(ticket_id, trace)
 
                 ticket_doc: dict[str, Any] = {
                     "id": ticket_id,
@@ -863,14 +909,25 @@ class AgyGateway(SuperAgentGateway):
                     if intent == "steer"
                     else self._main_chat_session_id
                 )
+                raw_chat_mode = str(trig.get("chat_mode") or "standard").strip().lower()
+                chat_mode = "creator" if raw_chat_mode == "creator" else "standard"
                 mem_snapshot, mem_fp = self._read_memory_snapshot()
-                prompt_text = raw_prompt
+                prompt_prefixes: list[str] = []
                 if target_sid and mem_snapshot and self._main_mem_fingerprint and self._main_mem_fingerprint != mem_fp:
-                    prompt_text = (
-                        f"[系统提示：个人长期记忆已更新，以下为最新快照]\n{mem_snapshot[:3000]}\n\n"
-                        f"[用户本轮消息]\n{raw_prompt}"
-                    )
-                system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot)
+                    prompt_prefixes.append(f"[系统提示：个人长期记忆已更新，以下为最新快照]\n{mem_snapshot[:3000]}")
+                if target_sid and chat_mode != self._main_chat_mode:
+                    if chat_mode == "creator":
+                        prompt_prefixes.append(
+                            "[系统提示：当前对话已切换为 Creator 模式。你可以帮助主人定位 MoMo 的重复缺口，"
+                            "并在授权范围内落地持久化改进，并说明下次行为会如何变化。]"
+                        )
+                    else:
+                        prompt_prefixes.append("[系统提示：当前对话已切换回标准（standard）模式。]")
+                if prompt_prefixes:
+                    prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{raw_prompt}"
+                else:
+                    prompt_text = raw_prompt
+                system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode)
                 mcp_servers = self._mcp_servers(read_only=False)
                 cli_str = str(self._momo_cli_path)
                 desired_model = self.model_name
@@ -928,6 +985,7 @@ class AgyGateway(SuperAgentGateway):
                     active_sid, reply_text, stop_reason = await asyncio.to_thread(_run_chat_turn)
                     if active_sid:
                         self._main_chat_session_id = active_sid
+                        self._main_chat_mode = chat_mode
                         self._work_sessions[work_id] = active_sid
                         self._persist_chat_sessions_on_loop()
                     if mem_fp:
@@ -1059,18 +1117,72 @@ class AgyGateway(SuperAgentGateway):
             note = decision.deposit_note
             path = str(note.get("path") or "").strip()
             content = str(note.get("content") or "").strip()
-            if path and content and ".." not in path and not path.startswith("/"):
-                with suppress(Exception):
-                    await asyncio.to_thread(
-                        self._run_memory_tool_op,
-                        "write_memory_notebook",
-                        {
-                            "path": path,
-                            "title": note.get("title"),
-                            "content": content,
-                            "mode": str(note.get("mode") or "replace"),
-                        },
-                    )
+            if not path or not content or ".." in path or path.startswith("/"):
+                err_summary = f"静默沉淀参数无效，已跳过：{path or '(empty)'}"
+                log.warning("AGY proactive deposit skipped invalid payload (%s): path=%r", trig_id, path)
+                self._upsert_ticket(
+                    {
+                        "id": ticket_id,
+                        "title": decision.title,
+                        "state": "ended",
+                        "strength": "inferred",
+                        "threads": [f"momo:{trig['thread_id']}"],
+                        "createdAt": now_iso,
+                        "updatedAt": now_iso,
+                        "summary": err_summary[:300],
+                        "ended": {"outcome": "failed", "at": now_iso, "reason": err_summary[:300]},
+                    }
+                )
+                self.publish_live_state()
+                return
+            try:
+                write_res = await asyncio.to_thread(
+                    self._run_memory_tool_op,
+                    "write_memory_notebook",
+                    {
+                        "path": path,
+                        "title": note.get("title"),
+                        "content": content,
+                        "mode": str(note.get("mode") or "replace"),
+                    },
+                )
+            except Exception as exc:
+                log.warning("AGY proactive deposit failed writing %s (%s): %s", path, trig_id, exc)
+                err_summary = f"静默沉淀写入失败（{path}）：{exc}"
+                self._upsert_ticket(
+                    {
+                        "id": ticket_id,
+                        "title": decision.title,
+                        "state": "ended",
+                        "strength": "inferred",
+                        "threads": [f"momo:{trig['thread_id']}"],
+                        "createdAt": now_iso,
+                        "updatedAt": now_iso,
+                        "summary": err_summary[:300],
+                        "ended": {"outcome": "failed", "at": now_iso, "reason": err_summary[:300]},
+                    }
+                )
+                self.publish_live_state()
+                return
+            if not isinstance(write_res, dict) or write_res.get("success") is not True:
+                err_detail = str(write_res.get("error") if isinstance(write_res, dict) else write_res or "unknown error")
+                log.warning("AGY proactive deposit write returned failure for %s (%s): %s", path, trig_id, err_detail)
+                err_summary = f"静默沉淀写入失败（{path}）：{err_detail}"
+                self._upsert_ticket(
+                    {
+                        "id": ticket_id,
+                        "title": decision.title,
+                        "state": "ended",
+                        "strength": "inferred",
+                        "threads": [f"momo:{trig['thread_id']}"],
+                        "createdAt": now_iso,
+                        "updatedAt": now_iso,
+                        "summary": err_summary[:300],
+                        "ended": {"outcome": "failed", "at": now_iso, "reason": err_summary[:300]},
+                    }
+                )
+                self.publish_live_state()
+                return
             summary = f"[deposited] {decision.reason or f'已静默更新 {path}'}"
             self._upsert_ticket(
                 {
@@ -1148,7 +1260,7 @@ class AgyGateway(SuperAgentGateway):
             )
 
             def _on_trace(tr: WorkerTrace) -> None:
-                self._worker_traces[ticket_id] = tr
+                self._record_worker_trace(ticket_id, tr)
 
             try:
                 res = await asyncio.to_thread(
@@ -1161,13 +1273,14 @@ class AgyGateway(SuperAgentGateway):
                     on_trace=_on_trace,
                 )
                 if res.trace is not None:
-                    self._worker_traces[ticket_id] = res.trace
+                    self._record_worker_trace(ticket_id, res.trace)
                 outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
                 self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=res.summary)
                 if res.escalations:
                     conv_scope = f"conv:{self.store.identity['id']}"
                     for esc in res.escalations:
-                        self._grant_store.record_pending(conv_scope, esc.command_or_path or esc.title)
+                        if target := _normalize_grant_target(esc.command_or_path or esc.title):
+                            self._grant_store.record_pending(conv_scope, target)
                 if res.status == "completed" and res.reply_text:
                     self._deliver_outbound(
                         {

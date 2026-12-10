@@ -2374,11 +2374,17 @@ struct DesktopSettings: View {
     }
 
     @ViewBuilder private var runtimePreferences: some View {
+        let activeEngineIsAgy: Bool = {
+            if let runningEngine = model.proactiveSnapshot?.engine?.lowercased(), !runningEngine.isEmpty {
+                return runningEngine == "agy"
+            }
+            return model.modelProvider == .agy
+        }()
         Section("智能体引擎") {
             HStack {
                 Text("Agent Runtime").font(.system(size: 14))
                 Spacer(minLength: 16)
-                Text(model.modelProvider == .agy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
+                Text(activeEngineIsAgy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
             }
             if let snap = model.proactiveSnapshot {
                 HStack(spacing: 12) {
@@ -2386,7 +2392,7 @@ struct DesktopSettings: View {
                         Text("引擎状态").font(.system(size: 14))
                         Text(snap.dshReady
                              ? String(localized: "已就绪 · 进行中 \(snap.activeTickets) · 已分析 \(snap.totalDecisions)")
-                             : (model.modelProvider == .agy
+                             : (activeEngineIsAgy
                                 ? String(localized: "正在启动 Antigravity ACP…")
                                 : String(localized: "正在启动 DeepSeek SuperAgent…")))
                             .font(.system(size: 12)).foregroundStyle(.secondary)

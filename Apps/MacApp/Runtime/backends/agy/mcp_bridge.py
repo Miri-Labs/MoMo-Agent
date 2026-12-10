@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from apple_pim import PIM_OPS, PIM_WRITE_OPS
+from .policies import DREAM_MCP_READ_TOOLS, MOMO_MCP_READONLY_TOOLS
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -388,22 +389,6 @@ _MEMORY_OP_MAP: dict[str, str] = {
     "momo_relabel_speakers": "relabel_recording_speakers",
 }
 
-DREAM_MCP_READ_TOOLS: frozenset[str] = frozenset({
-    "momo_read_daily_evidence",
-    "momo_list_notebooks",
-    "momo_read_notebook",
-    "momo_list_recordings",
-    "momo_read_recording",
-    "momo_search_recordings",
-    "momo_list_connector_activity",
-    "momo_list_people_roster",
-    "momo_session_search",
-    "momo_phone_context",
-    "momo_search_memory",
-    "momo_read_memory_evidence",
-})
-
-
 def dream_readonly_tool_specs() -> list[dict[str, Any]]:
     """Return the read-only MCP tool schemas exposed to Dream curation sessions."""
     return [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in DREAM_MCP_READ_TOOLS]
@@ -508,11 +493,9 @@ async def _execute_mcp_tool(
     if name == "momo_web_search":
         import momo_cli
 
-        ns = SimpleNamespace(
-            query=str(args.get("query") or "").strip(),
-            limit=max(1, min(int(args.get("limit") or 6), 10)),
-        )
-        return await asyncio.to_thread(momo_cli._cmd_web_search, gateway.data, ns)
+        query = str(args.get("query") or "").strip()
+        limit = max(1, min(int(args.get("limit") or 6), 10))
+        return await asyncio.to_thread(momo_cli.run_host_web_search, gateway.data, query, limit)
 
     if name == "momo_web_extract":
         import momo_cli
@@ -521,11 +504,8 @@ async def _execute_mcp_tool(
         if isinstance(raw_urls, str):
             raw_urls = [raw_urls]
         urls = [str(u).strip() for u in (raw_urls or []) if str(u).strip()]
-        ns = SimpleNamespace(
-            urls=urls,
-            char_limit=max(500, min(int(args.get("char_limit") or 6000), 24000)),
-        )
-        return await asyncio.to_thread(momo_cli._cmd_web_extract, gateway.data, ns)
+        char_limit = max(500, min(int(args.get("char_limit") or 6000), 24000))
+        return await asyncio.to_thread(momo_cli.run_host_web_extract, gateway.data, urls, char_limit)
 
     raise ValueError(f"Unknown MoMo MCP tool: {name}")
 
@@ -539,12 +519,16 @@ async def handle_mcp_jsonrpc(
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP HTTP request with server-side capability scoping.
 
-    When `read_only=True` (enforced via scoped capability token for triage/Dream sessions),
-    `tools/list` exposes ONLY `MOMO_MCP_READONLY_TOOLS` and `tools/call` rejects any write or
-    network tool server-side with JSON-RPC error `-32003` (defense in depth alongside ReadOnlyPolicy).
+    Capability rules (defense in depth alongside client-side policies):
+    - `momo_read_daily_evidence` is ONLY exposed/callable when `session_id.startswith("momo-review-")`
+      (on both RO and RW tokens); otherwise omitted from `tools/list` and rejected with `-32003`.
+    - When `read_only=True` and a valid `momo-review-*` memory review session is active, server-side
+      tools are strictly narrowed to `DREAM_MCP_READ_TOOLS` (blocking `momo_pim_read`, `momo_situation`,
+      `momo_list_today_todos`, and all write/network tools).
+    - When `read_only=True` and `session_id.startswith("momo-transcript-")`, tools are narrowed to
+      `DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"}`.
+    - Otherwise on `read_only=True` (ambient triage), tools are scoped to `MOMO_MCP_READONLY_TOOLS`.
     """
-    from .acp_client import MOMO_MCP_READONLY_TOOLS
-
     req_id = body.get("id")
     method = str(body.get("method") or "").strip()
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
@@ -566,24 +550,36 @@ async def handle_mcp_jsonrpc(
             },
         }
 
-    if method == "tools/list":
-        specs = (
-            [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in MOMO_MCP_READONLY_TOOLS]
-            if read_only
-            else MOMO_MCP_TOOL_SPECS
+    is_review_session = bool(session_id and session_id.startswith("momo-review-"))
+    is_transcript_session = bool(session_id and session_id.startswith("momo-transcript-"))
+    if read_only:
+        if is_review_session:
+            allowed_tools = DREAM_MCP_READ_TOOLS
+        elif is_transcript_session:
+            allowed_tools = DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"}
+        else:
+            allowed_tools = MOMO_MCP_READONLY_TOOLS
+    else:
+        allowed_tools = frozenset(
+            s["name"]
+            for s in MOMO_MCP_TOOL_SPECS
+            if s["name"] != "momo_read_daily_evidence" or is_review_session
         )
+
+    if method == "tools/list":
+        specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": specs}}
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
         tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if read_only and tool_name not in MOMO_MCP_READONLY_TOOLS:
+        if tool_name not in allowed_tools:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {
                     "code": -32003,
-                    "message": f"Tool '{tool_name}' is forbidden on read-only MCP capability token",
+                    "message": f"Tool '{tool_name}' is forbidden in the current MCP capability scope",
                 },
             }
         try:
@@ -751,6 +747,7 @@ class EphemeralMcpHttpServer:
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return

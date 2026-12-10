@@ -8,23 +8,27 @@ from backends.registry import register_backend
 from provider_notice import register_provider_label
 from .acp_client import (
     DEFAULT_AGY_CLI_DIR_NAME,
-    MOMO_MCP_NETWORK_READ_TOOLS,
-    MOMO_MCP_READONLY_TOOLS,
-    MOMO_MCP_WRITE_TOOLS,
     AcpError,
     AcpProcessExitedError,
     AcpRpcError,
     AcpTimeoutError,
     AcpTurnResult,
     AgyAcpClient,
+    ensure_isolated_agy_cli_dir,
+)
+from .policies import (
+    DREAM_MCP_READ_TOOLS,
+    MOMO_MCP_NETWORK_READ_TOOLS,
+    MOMO_MCP_READONLY_TOOLS,
+    MOMO_MCP_WRITE_TOOLS,
     DenyAllPolicy,
     EscalationRecord,
     McpOnlyPolicy,
     OneTimeGrantStore,
     PermissionDecision,
+    PermissionPolicy,
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
-    ensure_isolated_agy_cli_dir,
     format_escalations_as_momo_choices,
 )
 from .auth import (
@@ -38,7 +42,6 @@ from .auth import (
 from .backend import AgyBackend
 from .dream import AgyDreamRunner, validate_dream_proposal
 from .mcp_bridge import (
-    DREAM_MCP_READ_TOOLS,
     MOMO_MCP_TOOL_SPECS,
     EphemeralMcpHttpServer,
     dream_readonly_tool_specs,

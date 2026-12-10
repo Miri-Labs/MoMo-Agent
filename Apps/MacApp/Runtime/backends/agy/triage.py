@@ -248,6 +248,8 @@ class AgyTriageRunner:
                 system_prompt_append=sys_prompt,
                 model=model,
                 mcp_servers=self._mcp_servers,
+                acquire_timeout=90.0,
+                stop=stop,
             )
 
         work_dir = self.data_dir / "agy/triage"

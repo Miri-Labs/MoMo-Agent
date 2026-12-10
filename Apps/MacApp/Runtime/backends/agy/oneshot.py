@@ -13,11 +13,12 @@ from pathlib import Path
 import queue
 import tempfile
 import threading
+import time
 from typing import Any
 
 from backends.protocols import OneshotRequest, OneshotResponse
 from backends.registry import read_configured_model
-from .acp_client import AcpError, AgyAcpClient, DenyAllPolicy, McpOnlyPolicy
+from .acp_client import AcpError, AcpTimeoutError, AgyAcpClient, DenyAllPolicy, McpOnlyPolicy
 from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
@@ -180,12 +181,31 @@ class AgyAcpPool:
             self._all_slots.add(slot)
         return slot
 
-    def _acquire_slot(self) -> _PooledSlot:
-        self._sem.acquire()
+    def _acquire_slot(
+        self,
+        *,
+        timeout: float | None = None,
+        stop: threading.Event | None = None,
+    ) -> _PooledSlot:
+        deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+        acquired = False
+        while not acquired:
+            if stop is not None and stop.is_set():
+                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AcpTimeoutError(f"Timed out waiting for AGY ACP pool slot after {timeout:.1f}s")
+                wait_step: float | None = min(0.2, remaining)
+            else:
+                wait_step = 0.2 if stop is not None else None
+            acquired = self._sem.acquire(timeout=wait_step) if wait_step is not None else self._sem.acquire()
         try:
             with self._lock:
                 if self._closed:
                     raise AcpError("AgyAcpPool is closed")
+            if stop is not None and stop.is_set():
+                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
             while True:
                 try:
                     slot = self._idle.get_nowait()
@@ -221,8 +241,10 @@ class AgyAcpPool:
         system_prompt_append: str = "",
         model: str = "",
         mcp_servers: Sequence[dict[str, Any]] | None = None,
+        acquire_timeout: float | None = None,
+        stop: threading.Event | None = None,
     ) -> Any:
-        slot = self._acquire_slot()
+        slot = self._acquire_slot(timeout=acquire_timeout, stop=stop)
         sid = ""
         healthy = True
         servers = list(mcp_servers) if mcp_servers is not None else list(self._mcp_servers)
@@ -303,9 +325,14 @@ class AgyOneshotRunner:
         return cfg_model or DEFAULT_ONESHOT_MODEL
 
     def complete(self, request: OneshotRequest) -> OneshotResponse:
+        # ACP `session/prompt` exposes no per-turn `reasoning_effort` or `max_tokens` knobs
+        # (thinking effort is selected via the Gemini model ID suffix, e.g. `-high`/`-medium`),
+        # so `request.reasoning_effort` and `request.max_tokens` are intentionally no-ops here.
         model = self._resolve_model(request.model)
         pool = self._pool or shared_oneshot_pool(self.data_dir)
         policy = DenyAllPolicy()
+        total_timeout = float(request.timeout_seconds or 90.0)
+        deadline = time.monotonic() + total_timeout
 
         sys_parts = [
             "You are running in non-interactive oneshot completion mode. Do NOT call any tools.",
@@ -329,11 +356,12 @@ class AgyOneshotRunner:
         )
 
         def _exec(client: AgyAcpClient, sid: str) -> OneshotResponse:
+            rem_timeout = max(1.0, deadline - time.monotonic())
             turn = client.prompt(
                 sid,
                 request.prompt,
                 policy=policy,
-                timeout=float(request.timeout_seconds or 90.0),
+                timeout=rem_timeout,
                 stop=request.stop,
             )
             if request.json_schema is None:
@@ -370,7 +398,13 @@ class AgyOneshotRunner:
                     raw_text = repair.text
             raise ValueError(f"AGY oneshot JSON schema validation failed: {last_err}")
 
-        return pool.run_ephemeral(_exec, system_prompt_append=system_append, model=model)
+        return pool.run_ephemeral(
+            _exec,
+            system_prompt_append=system_append,
+            model=model,
+            acquire_timeout=total_timeout,
+            stop=request.stop,
+        )
 
 
 CURATOR_MCP_TOOLS: frozenset[str] = frozenset({
@@ -598,4 +632,6 @@ def run_agy_curator_loop(
             system_prompt_append=protocol_instructions,
             model=resolved_model,
             mcp_servers=[mcp_server.mcp_server_config()],
+            acquire_timeout=180.0,
+            stop=stop,
         )

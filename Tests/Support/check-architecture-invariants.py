@@ -5,6 +5,7 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 """
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import re
 import sys
@@ -1176,6 +1177,68 @@ def main() -> int:
         and "lastHasStoreForAttachmentButton" in composer_surface_swift,
         "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
     )
+
+    # 33. Pluggable AGY ACP security invariants & momo_cli.py allow_abbrev=False enforcement
+    agy_acp = read("Apps/MacApp/Runtime/backends/agy/acp_client.py")
+    m_build_cmd = re.search(r"def _build_command\(self\)\s*->\s*list\[str\]:[\s\S]{0,1600}?\n        return cmd", agy_acp)
+    check(
+        bool(
+            m_build_cmd
+            and '"--sandbox"' in m_build_cmd.group(0)
+            and '"--disable-telemetry"' in m_build_cmd.group(0)
+            and '"--include-default-customizations=false"' in m_build_cmd.group(0)
+        ),
+        "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
+    )
+    agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
+    unsafe_add_dir_re = re.compile(
+        r"(?:add_dirs\s*=\s*[^,\n)]*|--add-dir[^\n]*)(?:self\.data\b|self\.data_dir\b|\bdata_dir\b)"
+    )
+    for py_file in sorted(agy_dir.glob("*.py")):
+        rel = py_file.relative_to(ROOT).as_posix()
+        code_only = "\n".join(ln.split("#", 1)[0] for ln in py_file.read_text(encoding="utf-8").splitlines())
+        if unsafe_add_dir_re.search(code_only):
+            FAILURES.append(
+                f"{rel}: must NEVER pass self.data / data_dir to add_dirs or --add-dir (exposes api-key/auth.json/.env)"
+            )
+    agy_policies = read("Apps/MacApp/Runtime/backends/agy/policies.py")
+    m_ro_tools = re.search(r"MOMO_MCP_READONLY_TOOLS\s*:\s*frozenset\[str\]\s*=\s*frozenset\(\{[\s\S]*?\}\)", agy_policies)
+    check(
+        bool(m_ro_tools and "momo_read_daily_evidence" not in m_ro_tools.group(0)),
+        "backends/agy/policies.py: MOMO_MCP_READONLY_TOOLS must NOT expose momo_read_daily_evidence (strictly confined to active momo-review-* Dream sessions)",
+    )
+    momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
+    try:
+        momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
+        parser_calls = 0
+        subparser_calls = 0
+        missing_abbrev: list[str] = []
+        for node in ast.walk(momo_cli_ast):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if fn_name not in ("ArgumentParser", "add_parser"):
+                continue
+            if fn_name == "ArgumentParser":
+                parser_calls += 1
+            else:
+                subparser_calls += 1
+            has_false = any(
+                kw.arg == "allow_abbrev" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_false:
+                missing_abbrev.append(f"{fn_name}@L{node.lineno}")
+        check(
+            parser_calls >= 1 and subparser_calls >= 20 and not missing_abbrev,
+            f"momo_cli.py: ArgumentParser and every sub.add_parser() must explicitly set allow_abbrev=False (missing: {missing_abbrev})",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"momo_cli.py: syntax error during AST invariant check: {exc}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

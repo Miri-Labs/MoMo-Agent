@@ -28,6 +28,10 @@ DEFAULT_AGY_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen-low",
 )
 
+# Shared end-to-end budget across `resolve_credentials` + `probe` + process teardown,
+# staying strictly inside Swift's 60s `verify` watchdog (`DesktopModelConnection.swift`).
+VERIFY_TOTAL_BUDGET_SECONDS = 52.0
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 _TRUSTED_AUTH_HOST = "accounts.google.com"
 _TRUSTED_AUTH_PATHS = frozenset({"/o/oauth2/auth", "/o/oauth2/v2/auth"})
@@ -71,10 +75,11 @@ def _is_transient_network_error(text: str) -> bool:
 
 def find_agy_binary(explicit: str | None = None) -> str | None:
     """Locate the official local `agy` CLI binary without probing undocumented services."""
+    pinned = (explicit or os.environ.get("MOMO_AGY_BIN") or "").strip()
+    if pinned:
+        path = Path(pinned).expanduser()
+        return str(path) if path.is_file() and os.access(path, os.X_OK) else None
     candidates: list[str] = []
-    for raw in (explicit, os.environ.get("MOMO_AGY_BIN")):
-        if raw and str(raw).strip():
-            candidates.append(str(raw).strip())
     which_hit = shutil.which("agy")
     if which_hit:
         candidates.append(which_hit)
@@ -190,8 +195,8 @@ def parse_agy_usage_json(raw_stdout: str, *, fetched_at: float | None = None) ->
     parts: list[str] = []
     for b in primary:
         pct = max(0, min(100, int(round(b.remaining_fraction * 100))))
-        win_label = {"5h": "5小时", "weekly": "本周"}.get(b.window.lower(), b.window or b.name)
-        parts.append(f"{win_label}剩余 {pct}%")
+        win_label = {"5h": "5h", "weekly": "7d"}.get(b.window.lower(), b.window or b.name)
+        parts.append(f"{win_label} {pct}%")
     summary = " · ".join(parts)
 
     snapshot = QuotaSnapshot(
@@ -384,11 +389,12 @@ class AgyAuthProvider:
                 client.close()
 
     def resolve_credentials(self, model: str) -> dict[str, Any]:
+        verify_deadline = time.monotonic() + VERIFY_TOTAL_BUDGET_SECONDS
         cli = self.binary()
         if not cli:
             raise ModelSetupError("请先安装 Antigravity CLI (agy)。")
         try:
-            proc = self._run_cli(["usage", "--json"], timeout=12.0)
+            proc = self._run_cli(["usage", "--json"], timeout=10.0)
         except subprocess.TimeoutExpired as exc:
             raise ModelSetupError("检查 Antigravity 登录状态超时，请检查网络或代理后重试。") from exc
         except OSError as exc:
@@ -405,12 +411,15 @@ class AgyAuthProvider:
             raise ModelSetupError("请先登录 Antigravity 订阅账号。")
         if quota_snap is not None and quota_snap.exhausted:
             raise ModelSetupError("Antigravity 当前额度已用完，请稍后重试或切换其他服务。")
+        # Skip redundant `agy models` subprocess on verify to stay comfortably inside Swift's 60s watchdog.
+        models = list(dict.fromkeys([model, *DEFAULT_AGY_MODELS]))
         return {
             "provider": "agy",
             "binary": cli,
             "model": model,
-            "models": self.catalog({"binary": cli}),
+            "models": models,
             "quota": quota_snap.to_dict() if quota_snap else None,
+            "_verify_deadline": verify_deadline,
         }
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
@@ -419,6 +428,19 @@ class AgyAuthProvider:
         cli = str(credentials.get("binary") or self.binary() or "").strip()
         if not cli:
             raise ModelSetupError("请先安装 Antigravity CLI (agy)。")
+        now = time.monotonic()
+        raw_deadline = credentials.get("_verify_deadline")
+        total_deadline = float(raw_deadline) if isinstance(raw_deadline, (int, float)) else (now + 46.0)
+        # Reserve 4s for session/close + subprocess group teardown so total runtime stays <= 52s.
+        work_deadline = min(total_deadline - 4.0, now + 42.0)
+
+        def _remaining_or_timeout(cap: float) -> float:
+            rem = work_deadline - time.monotonic()
+            if rem <= 0.5:
+                raise ModelSetupError("Antigravity 连接验证超时，请检查网络或代理后重试。")
+            return min(cap, rem)
+
+        stop_ev = threading.Event()
         with tempfile.TemporaryDirectory(prefix="momo-agy-probe-") as tmp:
             work_dir = Path(tmp)
             client = (
@@ -426,28 +448,35 @@ class AgyAuthProvider:
                 if self._client_factory is not None
                 else AgyAcpClient(binary=cli, cwd=work_dir)
             )
+            previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
+
+            def _cancel(signum: int, frame: Any) -> None:
+                stop_ev.set()
+                client.close()
+                raise SystemExit(130)
+
+            if previous is not None:
+                signal.signal(signal.SIGTERM, _cancel)
             try:
-                # Single bounded 45s budget (12 + 12 + 18 + 1.5 <= 43.5s) fits comfortably inside Swift's 60s verify timeout.
-                deadline = time.monotonic() + 45.0
-                client.start(init_timeout=12.0)
-                rem_new = max(1.0, min(12.0, deadline - time.monotonic()))
+                client.start(init_timeout=_remaining_or_timeout(12.0))
                 sid = client.new_session(
                     cwd=work_dir,
                     model=model,
                     system_prompt_append="Connection test only. Reply OK without calling any tools.",
-                    timeout=rem_new,
+                    timeout=_remaining_or_timeout(12.0),
                 )
                 try:
-                    rem_prompt = max(1.0, min(18.0, deadline - time.monotonic()))
                     turn = client.prompt(
                         sid,
                         "Connection test. Reply OK.",
                         policy=DenyAllPolicy(),
-                        timeout=rem_prompt,
+                        timeout=_remaining_or_timeout(18.0),
+                        stop=stop_ev,
                     )
                 finally:
+                    rem_close = max(0.2, min(1.0, total_deadline - time.monotonic()))
                     with contextlib.suppress(Exception):
-                        client.close_session(sid, timeout=1.5)
+                        client.close_session(sid, timeout=rem_close)
                 if not turn.text.strip():
                     raise ModelSetupError("Antigravity 没有完成连接验证，请重试。")
             except ModelSetupError:
@@ -458,4 +487,6 @@ class AgyAuthProvider:
                     raise ModelSetupError(notice["short_error"]) from exc
                 raise ModelSetupError("Antigravity 连接验证失败，请检查登录状态或更换模型。") from exc
             finally:
+                if previous is not None:
+                    signal.signal(signal.SIGTERM, previous)
                 client.close()

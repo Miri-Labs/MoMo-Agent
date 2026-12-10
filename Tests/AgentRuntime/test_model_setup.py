@@ -395,7 +395,7 @@ class ModelSetupTests(unittest.TestCase):
         # 1. Invalid model name raises ModelSetupError across codex, claude, and agy when run as __main__.
         for provider in ('codex', 'claude', 'agy'):
             proc = subprocess.run(
-                [sys.executable, script, 'verify', '--provider', provider, '--model', 'bad model', '--data-dir', str(self.data)],
+                [sys.executable, '-B', script, 'verify', '--provider', provider, '--model', 'bad model', '--data-dir', str(self.data)],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -404,10 +404,11 @@ class ModelSetupTests(unittest.TestCase):
             payload = json.loads(proc.stdout.strip())
             self.assertEqual(payload['error'], '请选择模型后继续。')
 
-        # 2. Missing agy binary raised inside backends/agy/auth.py matches __main__.ModelSetupError cleanly.
-        env = {**os.environ, 'MOMO_AGY_BIN': '/nonexistent/agy-missing-bin', 'HOME': str(self.data / 'empty-home')}
+        # 2. Missing agy binary raised inside backends/agy/auth.py matches __main__.ModelSetupError cleanly
+        #    even when Homebrew `agy` is installed on the host (`MOMO_AGY_BIN` is preserved and pinned).
+        env = {**os.environ, 'MOMO_AGY_BIN': '/nonexistent/agy-missing-bin', 'HOME': str(self.data / 'empty-home'), 'PYTHONDONTWRITEBYTECODE': '1'}
         proc_agy = subprocess.run(
-            [sys.executable, script, 'verify', '--provider', 'agy', '--model', 'gemini-4-neon-high', '--data-dir', str(self.data)],
+            [sys.executable, '-B', script, 'verify', '--provider', 'agy', '--model', 'gemini-4-neon-high', '--data-dir', str(self.data)],
             capture_output=True,
             text=True,
             env=env,
@@ -421,15 +422,16 @@ class ModelSetupTests(unittest.TestCase):
         # 3. Logged-out Codex raised inside backends/superagent/backend.py matches __main__.ModelSetupError cleanly.
         (self.data / 'empty-home').mkdir(exist_ok=True)
         proc_codex = subprocess.run(
-            [sys.executable, script, 'verify', '--provider', 'codex', '--model', 'gpt-5.4', '--data-dir', str(self.data)],
+            [sys.executable, '-B', script, 'verify', '--provider', 'codex', '--model', 'gpt-5.4', '--data-dir', str(self.data)],
             capture_output=True,
             text=True,
-            env={**os.environ, 'HOME': str(self.data / 'empty-home')},
+            env={**os.environ, 'HOME': str(self.data / 'empty-home'), 'PYTHONDONTWRITEBYTECODE': '1'},
             timeout=20,
         )
         self.assertEqual(proc_codex.returncode, 1)
         payload_codex = json.loads(proc_codex.stdout.strip())
         self.assertEqual(payload_codex['error'], '请先登录 Codex。')
+        self.assertFalse(hasattr(setup, 'stop_login_child'))
 
 
 if __name__ == '__main__':

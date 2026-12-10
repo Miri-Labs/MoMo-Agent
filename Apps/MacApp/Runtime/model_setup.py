@@ -41,19 +41,6 @@ def authorization_url(value: str, provider: str) -> bool:
     return AutoBackend.auth_provider(provider).is_valid_auth_url(value)
 
 
-def stop_login_child(child) -> None:
-    if child.poll() is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(child.pid, signal.SIGTERM)
-    try:
-        child.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        child.wait()
-
-
 def login(provider: str, authorize=lambda **fields: None, flow: str = "device") -> dict:
     AutoBackend.auth_provider(provider).login(authorize=authorize, flow=flow)
     return account(provider)
@@ -125,8 +112,10 @@ def main() -> int:
     args = parser.parse_args()
     data = args.data_dir.expanduser().resolve()
     read_connection(data)
+    preserved = {k: os.environ[k] for k in ("MOMO_AGY_BIN", "PYTHONDONTWRITEBYTECODE") if k in os.environ}
     environment = child_environment(data)
     environment["PATH"] = str(Path.home() / ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    environment.update(preserved)
     os.environ.clear(); os.environ.update(environment)
     sys.path.insert(0, str(SOURCE))
     try:

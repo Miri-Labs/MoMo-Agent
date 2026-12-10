@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import urllib.error
@@ -442,8 +443,8 @@ class AgyAuthAndParsingTests(unittest.TestCase):
         self.assertEqual(err, "")
         assert snap is not None
         self.assertFalse(snap.exhausted)
-        self.assertIn("本周剩余 80%", snap.summary)
-        self.assertIn("5小时剩余 95%", snap.summary)
+        self.assertIn("7d 80%", snap.summary)
+        self.assertIn("5h 95%", snap.summary)
         self.assertIsNone(record_quota_notice_if_exhausted(self.data, snap))
 
         exhausted_sample = json.dumps({
@@ -825,9 +826,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(lambda: close_shared_oneshot_pool(self.data))
         self.assertEqual(shared_oneshot_pool(self.data)._max_clients, 1)
 
-        # 2. All 12 DREAM_READ_OPS have read-only MCP tools in DREAM_MCP_READ_TOOLS & MOMO_MCP_READONLY_TOOLS.
+        # 2. All 12 DREAM_READ_OPS have read-only MCP tools in DREAM_MCP_READ_TOOLS, while
+        #    `momo_read_daily_evidence` is strictly excluded from general MOMO_MCP_READONLY_TOOLS (Opus P1-1).
         self.assertEqual(len(DREAM_MCP_READ_TOOLS), len(DREAM_READ_OPS))
-        self.assertTrue(DREAM_MCP_READ_TOOLS.issubset(MOMO_MCP_READONLY_TOOLS))
+        self.assertNotIn("momo_read_daily_evidence", MOMO_MCP_READONLY_TOOLS)
+        self.assertTrue((DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"}).issubset(MOMO_MCP_READONLY_TOOLS))
         self.assertEqual({s["name"] for s in dream_readonly_tool_specs()}, DREAM_MCP_READ_TOOLS)
         self.assertIn("momo_session_search", DREAM_MCP_READ_TOOLS)
         self.assertIn("momo_read_daily_evidence", DREAM_MCP_READ_TOOLS)
@@ -1132,10 +1135,90 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             ro_tools = {t["name"] for t in (await ro_list.json())["result"]["tools"]}
             self.assertIn("momo_situation", ro_tools)
             self.assertIn("momo_session_search", ro_tools)
-            self.assertIn("momo_read_daily_evidence", ro_tools)
+            self.assertNotIn("momo_read_daily_evidence", ro_tools)
             self.assertNotIn("momo_write_notebook", ro_tools)
             self.assertNotIn("momo_pim_write", ro_tools)
             self.assertNotIn("momo_web_extract", ro_tools)
+
+            # Triage RO token (session_id="") MUST reject momo_read_daily_evidence with -32003!
+            ro_daily_denied = await client.post(
+                "/momo/internal/agy/mcp",
+                headers=ro_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {"name": "momo_read_daily_evidence", "arguments": {"review_id": "r1", "page": 1}},
+                },
+            )
+            self.assertEqual((await ro_daily_denied.json())["error"]["code"], -32003)
+
+            # Bogus / unregistered X-MoMo-Memory-Session on RO token -> HTTP 403!
+            bogus_review = await client.post(
+                "/momo/internal/agy/mcp",
+                headers={**ro_headers, "X-MoMo-Memory-Session": "momo-review-not-active"},
+                json={"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}},
+            )
+            self.assertEqual(bogus_review.status, 403)
+
+            # Active registered momo-review-* session on RO token scopes tools strictly to DREAM_MCP_READ_TOOLS,
+            # allows momo_read_daily_evidence, blocks momo_pim_read (-32003), and rejects RW token with 403!
+            active_review_sid = "momo-review-r5-active"
+            gw._active_memory_sessions = {active_review_sid}
+            try:
+                rw_with_review = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers={"X-MoMo-Bridge": rw_token, "X-MoMo-Memory-Session": active_review_sid},
+                    json={"jsonrpc": "2.0", "id": 103, "method": "tools/list", "params": {}},
+                )
+                self.assertEqual(rw_with_review.status, 403)
+
+                dream_headers = {**ro_headers, "X-MoMo-Memory-Session": active_review_sid}
+                dream_list = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers=dream_headers,
+                    json={"jsonrpc": "2.0", "id": 104, "method": "tools/list", "params": {}},
+                )
+                self.assertEqual(dream_list.status, 200)
+                dream_tools = {t["name"] for t in (await dream_list.json())["result"]["tools"]}
+                self.assertEqual(dream_tools, DREAM_MCP_READ_TOOLS)
+                self.assertNotIn("momo_pim_read", dream_tools)
+                self.assertNotIn("momo_situation", dream_tools)
+                self.assertNotIn("momo_list_today_todos", dream_tools)
+
+                dream_pim_denied = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers=dream_headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 105,
+                        "method": "tools/call",
+                        "params": {"name": "momo_pim_read", "arguments": {"op": "list_calendars"}},
+                    },
+                )
+                self.assertEqual((await dream_pim_denied.json())["error"]["code"], -32003)
+
+                with patch.object(gw, "_run_memory_tool_op", return_value={"page": 1, "next_page": None}) as mock_ev:
+                    dream_ev_ok = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers=dream_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 106,
+                            "method": "tools/call",
+                            "params": {"name": "momo_read_daily_evidence", "arguments": {"review_id": "r5-active", "page": 1}},
+                        },
+                    )
+                    self.assertEqual(dream_ev_ok.status, 200)
+                    ev_payload = await dream_ev_ok.json()
+                    self.assertFalse(ev_payload["result"]["isError"])
+                    mock_ev.assert_called_once_with(
+                        "read_daily_evidence",
+                        {"review_id": "r5-active", "page": 1},
+                        session_id=active_review_sid,
+                    )
+            finally:
+                gw._active_memory_sessions.discard(active_review_sid)
 
             ro_write_denied = await client.post(
                 "/momo/internal/agy/mcp",
@@ -1168,6 +1251,20 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("momo_situation", tool_names)
             self.assertIn("momo_pim_read", tool_names)
             self.assertIn("momo_write_notebook", tool_names)
+            self.assertNotIn("momo_read_daily_evidence", tool_names)
+
+            # Chat RW token (session_id="") MUST also reject momo_read_daily_evidence with -32003!
+            rw_daily_denied = await client.post(
+                "/momo/internal/agy/mcp",
+                headers=rw_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {"name": "momo_read_daily_evidence", "arguments": {"review_id": "r1", "page": 1}},
+                },
+            )
+            self.assertEqual((await rw_daily_denied.json())["error"]["code"], -32003)
             mcp_write = await client.post(
                 "/momo/internal/agy/mcp",
                 headers=rw_headers,
@@ -1614,6 +1711,430 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(p2["events"][0]["id"], "transcript:post-switch:1")
         finally:
             await dsh_client.close()
+
+    def test_round5_web_tools_thread_safety_zero_global_mutation(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from types import ModuleType
+        import momo_cli
+
+        fake_keyless_provider = Mock()
+        fake_keyless_provider.name = "keyless-test"
+        fake_keyless_provider.supports_search.return_value = True
+        fake_keyless_provider.supports_extract.return_value = True
+
+        fake_search_only_provider = Mock()
+        fake_search_only_provider.name = "search-only"
+        fake_search_only_provider.supports_extract.return_value = False
+
+        def orig_get_search_backend() -> str:
+            return "openai-native"
+
+        def orig_get_extract_backend() -> str:
+            return "search-only"
+
+        def _memoized_search(provider, query, limit):
+            time.sleep(0.01)
+            return {
+                "success": True,
+                "data": {"web": [{"title": f"Res {query}", "url": f"https://example.com/{query}", "description": "ok"}]},
+            }
+
+        async def _extract_safe_urls(provider, safe_urls, fmt):
+            await asyncio.sleep(0.01)
+            return [{"url": u, "title": "Title", "content": f"Body for {u}", "error": None} for u in safe_urls]
+
+        async def _async_is_safe_url(url):
+            return True
+
+        fake_web_tools = ModuleType("tools.web_tools")
+        fake_web_tools._ensure_web_plugins_loaded = lambda: None
+        fake_web_tools._get_search_backend = orig_get_search_backend
+        fake_web_tools._get_extract_backend = orig_get_extract_backend
+        fake_web_tools._configured_backend = lambda key="backend": ""
+        fake_web_tools._keyless_backend = lambda: "keyless-test"
+        fake_web_tools._ddgs_package_importable = lambda: False
+        fake_web_tools.selection_exists = lambda key: False
+        fake_web_tools._strict_selection_error = lambda cap, backend: f"strict {cap} {backend}"
+        fake_web_tools._memoized_search = _memoized_search
+
+        fake_registry = ModuleType("agent.web_search_registry")
+        fake_registry.get_provider = lambda name: fake_keyless_provider if name == "keyless-test" else fake_search_only_provider
+        fake_registry.get_active_search_provider = lambda: fake_keyless_provider
+
+        fake_url_safety = ModuleType("tools.url_safety")
+        fake_url_safety.async_is_safe_url = _async_is_safe_url
+
+        fake_extract_mod = ModuleType("tools.web_tools_extract")
+        fake_extract_mod._validate_extract_urls = lambda urls: (list(urls), list(range(len(urls))), {}, None)
+        fake_extract_mod._resolve_extract_provider = lambda backend: (fake_keyless_provider, None)
+        fake_extract_mod._extract_safe_urls = _extract_safe_urls
+        fake_extract_mod._merge_in_order = lambda total, fixed, idx, urls, results: results
+        fake_extract_mod._result_entry = lambda url, err: {"url": url, "title": "", "content": "", "error": err}
+
+        fake_truncate_mod = ModuleType("tools.web_tools_truncate")
+        fake_truncate_mod._effective_char_limit = lambda lim: lim or 6000
+        fake_truncate_mod._truncate_results = lambda res, lim, dbg: None
+        fake_truncate_mod._trim_results = lambda res: res
+        fake_truncate_mod.convert_base64_images_to_links = lambda s: s
+
+        fake_tools_pkg = ModuleType("tools")
+        fake_tools_pkg.web_tools = fake_web_tools
+        fake_agent_pkg = ModuleType("agent")
+        fake_agent_pkg.web_search_registry = fake_registry
+
+        orig_stdout = sys.stdout
+        orig_env = dict(os.environ)
+        observed_stdout_mismatch = []
+
+        def _worker(idx: int) -> dict:
+            if sys.stdout is not orig_stdout:
+                observed_stdout_mismatch.append(idx)
+            if idx % 2 == 0:
+                res = momo_cli.run_host_web_search(self.data, f"q{idx}", limit=3)
+            else:
+                res = momo_cli.run_host_web_extract(self.data, [f"https://example.com/p{idx}"], char_limit=2000)
+            if sys.stdout is not orig_stdout:
+                observed_stdout_mismatch.append(idx)
+            return res
+
+        with patch.dict(
+            sys.modules,
+            {
+                "tools": fake_tools_pkg,
+                "tools.web_tools": fake_web_tools,
+                "tools.url_safety": fake_url_safety,
+                "tools.web_tools_extract": fake_extract_mod,
+                "tools.web_tools_truncate": fake_truncate_mod,
+                "agent": fake_agent_pkg,
+                "agent.web_search_registry": fake_registry,
+            },
+        ):
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(_worker, range(8)))
+
+        self.assertEqual(observed_stdout_mismatch, [])
+        self.assertIs(sys.stdout, orig_stdout)
+        self.assertEqual(dict(os.environ), orig_env)
+        self.assertIs(fake_web_tools._get_search_backend, orig_get_search_backend)
+        self.assertIs(fake_web_tools._get_extract_backend, orig_get_extract_backend)
+        for idx, res in enumerate(results):
+            if idx % 2 == 0:
+                self.assertTrue(res.get("success"), msg=res)
+            else:
+                self.assertTrue(res.get("results") and res["results"][0]["content"], msg=res)
+
+    def test_round5_dream_reuses_memory_review_session_context_and_midbatch_retry_includes_receipts(self) -> None:
+        # 1. Seed USER.md, high-watermark MEMORY.md (>=80% compaction warning), and a notebook page.
+        mem = MoMoMemory(self.data)
+        mem.memories_dir.mkdir(parents=True, exist_ok=True)
+        (mem.memories_dir / "USER.md").write_text("# User\n\nLikes dark roast coffee and morning walks.\n", encoding="utf-8")
+        # Exceed 80% of MEMORY.md limit (DEFAULT_MEMORY_CHAR_LIMIT=10_000 -> >8000 chars triggers compaction alert).
+        big_entries = "\n".join(f"- Fact #{i}: detailed project note about subsystem alpha beta gamma delta {i}" for i in range(130))
+        (mem.memories_dir / "MEMORY.md").write_text(f"# Memory\n\n{big_entries}\n", encoding="utf-8")
+        mem.write_notebook("projects", "# Demo Project\n\nActive milestone.\n", slug="demo", title="Demo Project")
+
+        captured_sys_prompts: list[str] = []
+
+        class _CapturingDreamClient:
+            def start(self) -> dict:
+                return {}
+
+            def new_session(self, **kwargs) -> str:
+                captured_sys_prompts.append(str(kwargs.get("system_prompt_append") or ""))
+                return "dream-cap-sid"
+
+            def prompt(self, sid: str, text: str, **kwargs):
+                return Mock(
+                    text=json.dumps({
+                        "proposals": [],
+                        "memory_review": {"outcome": "no_change", "reason": "Baseline verified"},
+                    })
+                )
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=lambda cwd: _CapturingDreamClient(),
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+
+        out = gw._call_configured_llm_memory_review("momo-review-r5-ctx", "MOMO_MEMORY_REVIEW\nCheck baseline")
+        self.assertEqual(json.loads(out)["memory_review"]["outcome"], "no_change")
+        self.assertEqual(len(captured_sys_prompts), 1)
+        sys_prompt = captured_sys_prompts[0]
+        self.assertIn("Current Local Time:", sys_prompt)
+        self.assertIn("Logical Day:", sys_prompt)
+        self.assertIn("dark roast coffee", sys_prompt)
+        self.assertIn("CORE MEMORY COMPACTION REQUIRED", sys_prompt)
+        self.assertIn("projects/demo.md", sys_prompt)
+        self.assertIn("momo_read_daily_evidence", sys_prompt)
+
+        # 2. Mid-batch host ValueError after proposal #1 commits -> attempt #2 repair prompt MUST include commit_results!
+        retry_prompts: list[str] = []
+        op_calls: list[str] = []
+
+        def _flaky_host_op(op: str, args: dict, *, session_id: str) -> dict:
+            op_calls.append(op)
+            if len(op_calls) == 1:
+                from superagent_gateway import SuperAgentGateway
+                return SuperAgentGateway._run_memory_tool_op(
+                    SimpleNamespace(data=self.data), op, args, session_id=session_id
+                )
+            if len(op_calls) == 2:
+                raise ValueError("simulated mid-batch host validation failure")
+            return {"success": True, "changed": True}
+
+        class _MidBatchRetryClient:
+            def __init__(self) -> None:
+                self.turns = 0
+
+            def start(self) -> dict:
+                return {}
+
+            def new_session(self, **kwargs) -> str:
+                return "dream-retry-sid"
+
+            def prompt(self, sid: str, text: str, **kwargs):
+                self.turns += 1
+                retry_prompts.append(text)
+                if self.turns == 1:
+                    return Mock(
+                        text=json.dumps({
+                            "proposals": [
+                                {"op": "notebook", "args": {"action": "write", "path": "projects/midbatch.md", "title": "Mid", "content": "# Mid\n\nCommitted #1"}},
+                                {"op": "memory", "args": {"action": "add", "target": "memory", "content": "Will raise on host"}},
+                            ],
+                            "memory_review": {"outcome": "updated", "reason": "attempt 1"},
+                        })
+                    )
+                return Mock(
+                    text=json.dumps({
+                        "proposals": [],
+                        "memory_review": {"outcome": "updated", "reason": "kept first write"},
+                    })
+                )
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        runner = AgyDreamRunner(
+            self.data,
+            run_tool_op=_flaky_host_op,
+            client_factory=lambda cwd: _MidBatchRetryClient(),
+        )
+        res_retry = runner.run("momo-review-r5-midbatch", "MOMO_MEMORY_REVIEW\nMidbatch test")
+        self.assertEqual(json.loads(res_retry)["memory_review"]["outcome"], "updated")
+        self.assertEqual(len(retry_prompts), 2)
+        self.assertIn("Already committed writes", retry_prompts[1])
+        self.assertIn("projects/midbatch.md", retry_prompts[1])
+
+    async def test_round5_deposit_failure_honesty_chat_mode_and_worker_trace_cap(self) -> None:
+        from backends.agy.triage import TriageDecision, WorkerTrace
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+
+        # 1. Proactive deposit write failure (success=False AND raised exception) MUST NOT record `[deposited]`!
+        dep_dec = TriageDecision(
+            decision="deposit",
+            title="静默沉淀测试",
+            reason="更新项目上下文",
+            deposit_note={"path": "projects/fail.md", "title": "Fail", "content": "# Fail\n\nBody", "mode": "replace"},
+        )
+        trig = {"id": "trig-dep-1", "kind": "transcripts", "thread_id": "t-dep", "title": "t", "text": "hello"}
+        with patch("backends.agy.gateway.AgyTriageRunner.evaluate", return_value=dep_dec), \
+                patch.object(gw, "_run_memory_tool_op", return_value={"success": False, "error": "disk full"}):
+            await gw._dispatch_proactive_trigger(trig)
+        self.assertTrue(gw._cached_tickets)
+        t_fail1 = gw._cached_tickets[0]
+        self.assertEqual(t_fail1["ended"]["outcome"], "failed")
+        self.assertNotIn("[deposited]", t_fail1["summary"])
+        self.assertIn("disk full", t_fail1["summary"])
+
+        with patch("backends.agy.gateway.AgyTriageRunner.evaluate", return_value=dep_dec), \
+                patch.object(gw, "_run_memory_tool_op", side_effect=OSError("readonly fs")):
+            await gw._dispatch_proactive_trigger({**trig, "id": "trig-dep-2"})
+        t_fail2 = gw._cached_tickets[0]
+        self.assertEqual(t_fail2["ended"]["outcome"], "failed")
+        self.assertNotIn("[deposited]", t_fail2["summary"])
+        self.assertIn("readonly fs", t_fail2["summary"])
+
+        # 2. _worker_traces is capped at 100 entries.
+        for i in range(125):
+            gw._record_worker_trace(f"tk-{i}", WorkerTrace(ticket_id=f"tk-{i}", worktree_path=str(self.data)))
+        self.assertEqual(len(gw._worker_traces), 100)
+        self.assertNotIn("tk-0", gw._worker_traces)
+        self.assertIn("tk-124", gw._worker_traces)
+
+        # 3. chat_mode propagation ("creator" vs "standard") into system prompt.
+        std_prompt = gw._build_main_chat_system_prompt(memory_snapshot="", chat_mode="standard")
+        creator_prompt = gw._build_main_chat_system_prompt(memory_snapshot="", chat_mode="creator")
+        self.assertNotIn("Creator 模式指引", std_prompt)
+        self.assertIn("Creator 模式指引", creator_prompt)
+
+    def test_round5_verify_budget_sigterm_pool_isolation_and_ephemeral_timeout(self) -> None:
+        from types import SimpleNamespace
+        from backends.agy.acp_client import AcpTimeoutError
+        from backends.agy.auth import VERIFY_TOTAL_BUDGET_SECONDS
+
+        # 1. resolve_credentials skips catalog() subprocess and embeds shared 52s _verify_deadline.
+        fake_bin = self.root / "fake-agy-r5"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o700)
+        usage_ok = subprocess.CompletedProcess(
+            args=[str(fake_bin), "usage", "--json"],
+            returncode=0,
+            stdout=json.dumps({
+                "status": "SUCCESS",
+                "command": {"name": "usage", "data": {"groups": [{"name": "Gemini", "buckets": [{"id": "g-5h", "name": "5h", "window": "5h", "remaining_fraction": 0.9}]}]}},
+            }),
+            stderr="",
+        )
+        auth = AgyAuthProvider(binary=str(fake_bin))
+        with patch.object(auth, "_run_cli", return_value=usage_ok) as mock_cli, \
+                patch.object(auth, "catalog", side_effect=AssertionError("catalog() must be skipped on verify")):
+            creds = auth.resolve_credentials("gemini-4-neon-high")
+        mock_cli.assert_called_once_with(["usage", "--json"], timeout=10.0)
+        self.assertIn("_verify_deadline", creds)
+        self.assertLessEqual(creds["_verify_deadline"] - time.monotonic(), VERIFY_TOTAL_BUDGET_SECONDS + 0.5)
+        self.assertIn("gemini-4-neon-high", creds["models"])
+
+        # 1b. probe fails fast when shared _verify_deadline is already exhausted.
+        with self.assertRaises(ModelSetupError) as ctx_exp:
+            auth.probe("gemini-4-neon-high", {"binary": str(fake_bin), "_verify_deadline": time.monotonic() + 1.0})
+        self.assertIn("超时", str(ctx_exp.exception))
+
+        # 1c. probe registers and restores SIGTERM handler on main thread.
+        import signal as _sig
+        installed_handlers: list[object] = []
+        orig_handler = _sig.getsignal(_sig.SIGTERM)
+
+        class _SigInspectClient:
+            def start(self, **kw) -> dict:
+                installed_handlers.append(_sig.getsignal(_sig.SIGTERM))
+                return {}
+
+            def new_session(self, **kw) -> str:
+                return "s1"
+
+            def prompt(self, sid, text, **kw):
+                return Mock(text="OK")
+
+            def close_session(self, sid, **kw) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        auth_sig = AgyAuthProvider(binary=str(fake_bin), client_factory=lambda binary, cwd: _SigInspectClient())
+        auth_sig.probe("gemini-4-neon-high", {"binary": str(fake_bin)})
+        self.assertEqual(len(installed_handlers), 1)
+        self.assertIsNot(installed_handlers[0], orig_handler)
+        self.assertEqual(_sig.getsignal(_sig.SIGTERM), orig_handler)
+
+        # 2. AgyAcpPool._acquire_slot honors stop and timeout without hanging or opening zombie sessions.
+        entered = threading.Event()
+        release = threading.Event()
+        sessions_opened = [0]
+
+        class _BlockingPoolClient:
+            alive = True
+
+            def start(self) -> dict:
+                return {}
+
+            def new_session(self, **kw) -> str:
+                sessions_opened[0] += 1
+                return f"s-{sessions_opened[0]}"
+
+            def close_session(self, sid, **kw) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        pool = AgyAcpPool(client_factory=lambda cwd: _BlockingPoolClient(), max_clients=1)
+        self.addCleanup(pool.close)
+
+        def _hold(client, sid):
+            entered.set()
+            release.wait(timeout=5.0)
+            return "held"
+
+        holder = threading.Thread(target=lambda: pool.run_ephemeral(_hold), daemon=True)
+        holder.start()
+        self.assertTrue(entered.wait(timeout=3.0))
+        try:
+            # Short timeout aborts cleanly
+            with self.assertRaises(AcpTimeoutError):
+                pool.run_ephemeral(lambda c, s: "never", acquire_timeout=0.15)
+            # Pre-set stop event aborts immediately without opening a session
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with self.assertRaises(AcpTimeoutError):
+                pool.run_ephemeral(lambda c, s: "never", acquire_timeout=5.0, stop=stop_ev)
+            self.assertEqual(sessions_opened[0], 1)
+        finally:
+            release.set()
+            holder.join(timeout=3.0)
+
+        # 3. AgyGateway isolates Weekly Wrapped (timeout=320.0) on _long_oneshot_pool so it never blocks _summary_pool!
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        self.assertIsNot(gw._long_oneshot_pool, gw._summary_pool)
+        self.assertEqual(gw._long_oneshot_pool._max_clients, 1)
+        self.assertEqual(gw._long_oneshot_pool._add_dirs, ())
+
+        seen_pools: list[tuple[float, object]] = []
+        orig_complete = AgyOneshotRunner.complete
+
+        def _capture_pool(runner_self, req):
+            seen_pools.append((req.timeout_seconds, runner_self._pool))
+            return SimpleNamespace(text="ok")
+
+        with patch.object(AgyOneshotRunner, "complete", _capture_pool):
+            gw._call_configured_llm_oneshot("weekly wrapped", timeout=320.0)
+            gw._call_configured_llm_oneshot("recording summary", timeout=90.0)
+        self.assertIs(seen_pools[0][1], gw._long_oneshot_pool)
+        self.assertIs(seen_pools[1][1], gw._summary_pool)
+        _ = orig_complete
+
+        # 4. EphemeralMcpHttpServer handler sets socket timeout = 30.
+        with EphemeralMcpHttpServer(tool_specs=[], call_tool=lambda n, a: {}) as srv:
+            assert srv._server is not None
+            self.assertEqual(srv._server.RequestHandlerClass.timeout, 30)
 
 
 if __name__ == "__main__":

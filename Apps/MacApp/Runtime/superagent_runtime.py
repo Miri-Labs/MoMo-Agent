@@ -668,8 +668,11 @@ def resolve_superagent_llm(data: Path) -> dict:
                 },
             }
 
-        if provider in {"antigravity", "google-antigravity"}:
-            raise ValueError("Antigravity provider is no longer supported; please switch to Codex, Claude, or Custom API")
+        if provider in {"agy", "antigravity", "google-antigravity"}:
+            raise ValueError(
+                "Antigravity uses the pluggable AGY ACP backend (provider='agy') rather than DeepSeek Harness/SuperAgent; "
+                "select Antigravity in Settings or switch to Codex, Claude, or Custom API"
+            )
 
         if provider == "anthropic":
             creds = resolve_credentials("claude", model_id)
