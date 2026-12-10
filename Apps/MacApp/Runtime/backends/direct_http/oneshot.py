@@ -39,18 +39,21 @@ def run_direct_http_oneshot(
         if transport is not None:
             kwargs["http_client"] = transport
         apply_required_codex_headers(kwargs, access_token=token, base_url=llm["base_url"])
+        create_kwargs: dict[str, Any] = dict(
+            model=model_id,
+            instructions=instructions,
+            input=[{"role": "user", "content": request.prompt}],
+            store=False,
+            stream=True,
+        )
+        if request.reasoning_effort:
+            create_kwargs["reasoning"] = {"effort": request.reasoning_effort}
         with OpenAI(**kwargs) as client:
-            with client.responses.create(
-                model=model_id,
-                instructions=instructions,
-                input=[{"role": "user", "content": request.prompt}],
-                store=False,
-                stream=True,
-            ) as stream:
+            with client.responses.create(**create_kwargs) as stream:
                 chunks: list[str] = []
                 for event in stream:
                     if request.stop is not None and request.stop.is_set():
-                        break
+                        raise InterruptedError("cancelled")
                     if event.type == "response.output_text.delta":
                         chunks.append(event.delta)
                 return OneshotResponse(text="".join(chunks).strip(), model=model_id)

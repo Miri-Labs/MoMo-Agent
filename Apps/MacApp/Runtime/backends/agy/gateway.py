@@ -402,16 +402,26 @@ class AgyGateway(SuperAgentGateway):
 
     # ── Direct /v1/runs (Recording summary, Morning briefing, Dream) ───────────
 
-    def _call_configured_llm_oneshot(self, prompt: str, stop: threading.Event | None = None) -> str:
+    def _call_configured_llm_oneshot(
+        self,
+        prompt: str,
+        stop: threading.Event | None = None,
+        *,
+        timeout: float = 90.0,
+        reasoning_effort: str | None = None,
+        max_tokens: int = 4096,
+        instructions: str = "Follow the user prompt accurately.",
+    ) -> str:
         from backends.protocols import OneshotRequest
 
         runner = AgyOneshotRunner(self.data, pool=self._summary_pool, model=self.model_name)
         return runner.complete(
             OneshotRequest(
                 prompt=prompt,
-                instructions="Follow the user prompt accurately.",
-                max_tokens=4096,
-                timeout_seconds=90.0,
+                instructions=instructions,
+                max_tokens=max_tokens,
+                timeout_seconds=timeout,
+                reasoning_effort=reasoning_effort,
                 stop=stop,
                 model=self.model_name,
             )

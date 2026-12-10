@@ -6,6 +6,7 @@ import OSLog
 import UIKit
 import MoMoAgentClient
 import MoMoArchive
+import MoMoContracts
 
 /// Mac-as-Backend audio relay coordinator on iPhone.
 ///
@@ -272,6 +273,11 @@ final class AudioUploadCoordinator {
             if self.pendingCount > 0 || self.failedCount > 0 {
                 self.requestUpload()
             }
+            if self.lastSyncedTranscriptsAt == nil && self.syncTask == nil {
+                Task { [weak self] in
+                    await self?.syncRemoteTranscriptsFromMac()
+                }
+            }
         }
     }
 
@@ -429,8 +435,12 @@ final class AudioUploadCoordinator {
         guard uploadTaskToken == token, !Task.isCancelled else { return nil }
         guard let client = speechStatusProvider()?.client else {
             if pendingCount > 0 || failedCount > 0 {
-                lastError = String(localized: "正在等待连接 Mac…")
-                return UploadError.transientDeliveryIncomplete("尚未连接 Mac")
+                // During normal foreground startup/resume, wait quietly for `onConnectionConfirmed`
+                // instead of flashing a false "正在等待连接 Mac…" error string in Transcripts/Settings;
+                // background delivery passes still return a transient error so BGProcessingTask reschedules.
+                if !ownsBackgroundGrant {
+                    return UploadError.transientDeliveryIncomplete("尚未连接 Mac")
+                }
             }
             return nil
         }
@@ -1342,7 +1352,7 @@ final class AudioUploadCoordinator {
     /// file so uploads fit below Relay's 512 KB cap and retries remain bit-identical across attempts.
     private nonisolated static func prepareWirePayload(for chunk: PendingMacAudioChunk) async throws -> PreparedWirePayload {
         let rawData = try Data(contentsOf: chunk.audioURL, options: .mappedIfSafe)
-        let localSHA = SHA256.hash(data: rawData).map { String(format: "%02x", $0) }.joined()
+        let localSHA = ContentHash.sha256(rawData)
         let expectedLocalSHA = chunk.audioSHA256.lowercased()
         guard expectedLocalSHA.isEmpty || localSHA == expectedLocalSHA else {
             throw UploadError.corruptedLocalAudio(expectedSHA: expectedLocalSHA, actualSHA: localSHA)
@@ -1353,7 +1363,7 @@ final class AudioUploadCoordinator {
             if let existing = try? Data(contentsOf: cacheURL),
                !existing.isEmpty,
                existing.count <= relayHardCapBytes {
-                let sha = SHA256.hash(data: existing).map { String(format: "%02x", $0) }.joined()
+                let sha = ContentHash.sha256(existing)
                 return PreparedWirePayload(data: existing, sha256: sha, codec: "aac", sampleRate: 16_000)
             }
             let transcoded = try await transcodeToRelaySafeAAC(sourceURL: chunk.audioURL, cacheURL: cacheURL)
@@ -1361,7 +1371,7 @@ final class AudioUploadCoordinator {
                 try? FileManager.default.removeItem(at: cacheURL)
                 throw UploadError.transcodeFailed("转码产物大小超限 (\(transcoded.count) bytes)")
             }
-            let sha = SHA256.hash(data: transcoded).map { String(format: "%02x", $0) }.joined()
+            let sha = ContentHash.sha256(transcoded)
             return PreparedWirePayload(data: transcoded, sha256: sha, codec: "aac", sampleRate: 16_000)
         }
 
@@ -1523,7 +1533,8 @@ final class AudioUploadCoordinator {
         guard let probe = speechStatusProvider() else {
             throw URLError(.cannotConnectToHost)
         }
-        let sourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())"
+        let sourceID = (try? await archive.remoteSourceID(forSession: sessionID))
+            ?? "\(archive.libraryInstanceID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())"
         try await probe.client.requestRetranscribe(sourceID: sourceID, onlyFailed: true, timeout: 20)
         _ = try? await archive.resetFailedMacAudioChunksForRetry(sessionID: sessionID)
         await refreshCounts()
@@ -1645,7 +1656,9 @@ final class AudioUploadCoordinator {
         _ initialSource: ContextSource,
         sessionUUID: UUID,
         client: AgentClient,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        restoreIfMissing: Bool = false,
+        notifyImmediately: Bool = true
     ) async throws -> Bool {
         var currentSource = initialSource
         var retriedConflict = false
@@ -1655,11 +1668,27 @@ final class AudioUploadCoordinator {
                 var allRawSpans: [SourceTextSpan] = []
                 var seenSpanIDs = Set<String>()
                 var textOffset = 0
-                let saved = try await archive.macTranscriptDownloadPages(sourceID: currentSource.id, revision: currentSource.revision)
-                for page in saved {
-                    let spans = try JSONDecoder().decode([SourceTextSpan].self, from: page.spans)
-                    allRawSpans.append(contentsOf: spans.filter { seenSpanIDs.insert($0.id).inserted })
-                    textOffset = page.nextOffset
+                if !restoreIfMissing {
+                    let saved = try await archive.macTranscriptDownloadPages(sourceID: currentSource.id, revision: currentSource.revision)
+                    if !saved.isEmpty {
+                        let restored = try await Task.detached(priority: .utility) { () throws -> ([SourceTextSpan], Set<String>, Int) in
+                            var decodedSpans: [SourceTextSpan] = []
+                            var seen = Set<String>()
+                            var nextOffset = 0
+                            let decoder = JSONDecoder()
+                            for page in saved {
+                                let spans = try decoder.decode([SourceTextSpan].self, from: page.spans)
+                                for sp in spans where seen.insert(sp.id).inserted {
+                                    decodedSpans.append(sp)
+                                }
+                                nextOffset = page.nextOffset
+                            }
+                            return (decodedSpans, seen, nextOffset)
+                        }.value
+                        allRawSpans = restored.0
+                        seenSpanIDs = restored.1
+                        textOffset = restored.2
+                    }
                 }
                 var pageGuard = 0
                 var completedAllPages = false
@@ -1687,11 +1716,17 @@ final class AudioUploadCoordinator {
                         }
                     }
                     if let next = textPage.nextOffset, next > textOffset {
-                        try await archive.saveMacTranscriptDownloadPage(
-                            sourceID: currentSource.id, revision: currentSource.revision, sessionID: sessionUUID,
-                            offset: textOffset, nextOffset: next,
-                            spans: try JSONEncoder().encode(textPage.spans ?? [])
-                        )
+                        if !restoreIfMissing {
+                            let pageSpans = textPage.spans ?? []
+                            let encodedSpans = try await Task.detached(priority: .utility) {
+                                try JSONEncoder().encode(pageSpans)
+                            }.value
+                            try await archive.saveMacTranscriptDownloadPage(
+                                sourceID: currentSource.id, revision: currentSource.revision, sessionID: sessionUUID,
+                                offset: textOffset, nextOffset: next,
+                                spans: encodedSpans
+                            )
+                        }
                         textOffset = next
                     } else {
                         completedAllPages = true
@@ -1707,33 +1742,68 @@ final class AudioUploadCoordinator {
                     return true
                 }
 
-                let inputs: [MacRemoteTranscriptSpanInput] = allRawSpans.compactMap { sp in
-                    guard let uid = UUID(uuidString: sp.id),
-                          let rawTxt = sp.text, !rawTxt.isEmpty,
-                          let rec = sp.recordedAt else { return nil }
-                    let cleanTxt = Self.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
-                    return MacRemoteTranscriptSpanInput(
-                        id: uid,
-                        text: cleanTxt,
-                        recordedAt: Date(timeIntervalSince1970: rec),
-                        endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
-                        speaker: sp.speaker,
-                        isOwner: sp.isOwner,
-                        timezoneOffset: sp.timezoneOffset
-                    )
-                }
+                let rawSpansToMap = allRawSpans
+                let inputs: [MacRemoteTranscriptSpanInput] = await Task.detached(priority: .utility) {
+                    rawSpansToMap.compactMap { sp in
+                        guard let uid = UUID(uuidString: sp.id),
+                              let rawTxt = sp.text, !rawTxt.isEmpty,
+                              let rec = sp.recordedAt else { return nil }
+                        let cleanTxt = Self.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
+                        return MacRemoteTranscriptSpanInput(
+                            id: uid,
+                            text: cleanTxt,
+                            recordedAt: Date(timeIntervalSince1970: rec),
+                            endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
+                            speaker: sp.speaker,
+                            isOwner: sp.isOwner,
+                            timezoneOffset: sp.timezoneOffset
+                        )
+                    }
+                }.value
                 if !inputs.isEmpty {
-                    try await archive.cacheMacRemoteTranscript(
-                        sessionID: sessionUUID,
-                        spans: inputs,
-                        macGeneration: macGen,
-                        macVersion: macVer
-                    )
+                    if restoreIfMissing {
+                        let remoteChunks: [MacRemoteAudioChunkInput]
+                        if let chunkResponse = try? await client.sourceAudioChunks(sourceID: currentSource.id) {
+                            remoteChunks = chunkResponse.chunks.compactMap { item in
+                                guard item.exists, let cid = UUID(uuidString: item.chunkId) else { return nil }
+                                return MacRemoteAudioChunkInput(
+                                    chunkID: cid,
+                                    sequence: item.chunkSeq,
+                                    recordedAt: Date(timeIntervalSince1970: item.recordedAt),
+                                    durationSeconds: item.durationSec,
+                                    codec: item.codec,
+                                    byteCount: Int64(max(1, item.byteSize)),
+                                    existsOnMac: item.exists
+                                )
+                            }
+                        } else {
+                            remoteChunks = []
+                        }
+                        try await archive.restoreMacRemoteSession(
+                            sessionID: sessionUUID,
+                            remoteSourceID: currentSource.id,
+                            spans: inputs,
+                            remoteAudioChunks: remoteChunks,
+                            macGeneration: macGen,
+                            macVersion: macVer
+                        )
+                    } else {
+                        try await archive.cacheMacRemoteTranscript(
+                            sessionID: sessionUUID,
+                            spans: inputs,
+                            macGeneration: macGen,
+                            macVersion: macVer
+                        )
+                    }
                     knownSourceRevisions[currentSource.id] = currentSource.revision
                     try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
-                    await onTranscriptsUpdated()
+                    if notifyImmediately {
+                        await onTranscriptsUpdated()
+                    }
                     return true
                 }
+                knownSourceRevisions[currentSource.id] = currentSource.revision
+                try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
                 return false
             } catch AgentClientError.http(409, _, _, _) where !retriedConflict && !Task.isCancelled {
                 // Active recording advanced revision mid-pagination; refresh metadata once and retry cleanly.
@@ -1768,8 +1838,10 @@ final class AudioUploadCoordinator {
         var clearedRevisionsForForce = false
         var syncedOrCurrentSessions = Set<UUID>()
         var failedTranscriptSessions = Set<UUID>()
-        let localVersions = (try? await archive.localSessionVersions()) ?? [:]
-        let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
+        var localVersions = (try? await archive.localSessionVersions()) ?? [:]
+        let deletedSessionIDs = (try? await archive.localDeletedSessionIDs()) ?? []
+        var macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
+        var remoteSourceIDsBySession = (try? await archive.macRestoredSourceIDsBySession()) ?? [:]
         let libPrefix = archive.libraryInstanceID.uuidString.lowercased() + "/"
         let targetSourceID = prioritySourceID?.lowercased()
         let sourcesTimeout: TimeInterval = quickBackground ? 8 : 20
@@ -1785,6 +1857,7 @@ final class AudioUploadCoordinator {
             var seenCursors = Set<String>()
             var fetchedPages = 0
             var syncedUpdatedSessions = 0
+            var restoredSessionsCount = 0
             var foundTargetSource = false
             repeat {
                 if Task.isCancelled { break }
@@ -1803,14 +1876,21 @@ final class AudioUploadCoordinator {
                     try? await archive.clearMacSyncedSourceRevisions()
                 }
                 var sawNewOrChangedInPage = false
-                for src in page.items where src.id.hasPrefix(libPrefix) {
+                for src in page.items {
                     if Task.isCancelled { break }
+                    let sourceParts = src.id.split(separator: "/", maxSplits: 1)
+                    guard sourceParts.count == 2,
+                          UUID(uuidString: String(sourceParts[0])) != nil,
+                          let sessionUUID = UUID(uuidString: String(sourceParts[1])) else { continue }
+                    let isLocalLibrarySource = src.id.lowercased().hasPrefix(libPrefix)
                     if let targetSourceID {
                         guard src.id.lowercased() == targetSourceID else { continue }
                         foundTargetSource = true
                     }
-                    let sessionStr = String(src.id.dropFirst(libPrefix.count))
-                    guard let sessionUUID = UUID(uuidString: sessionStr) else { continue }
+                    if deletedSessionIDs.contains(sessionUUID) || src.revision.hasSuffix(":1") {
+                        knownSourceRevisions[src.id] = src.revision
+                        continue
+                    }
                     if !force && targetSourceID == nil && knownSourceRevisions[src.id] == src.revision {
                         syncedOrCurrentSessions.insert(sessionUUID)
                         continue
@@ -1819,40 +1899,71 @@ final class AudioUploadCoordinator {
                         syncedOrCurrentSessions.insert(sessionUUID)
                         break
                     }
-                    guard let local = localVersions[sessionUUID] else {
-                        // Session does not exist on this iPhone; cacheMacRemoteTranscript would no-op.
-                        knownSourceRevisions[src.id] = src.revision
-                        continue
-                    }
 
-                    let (macGen, macVer) = Self.parseRevision(src.revision)
-                    if !force,
-                       targetSourceID == nil,
-                       !macOwnedSessions.contains(sessionUUID),
-                       local.transcriptVersion > 0,
-                       let mg = macGen, let mv = macVer,
-                       (local.generation > mg || (local.generation == mg && local.transcriptVersion >= mv)) {
-                        // Pre-migration historical recording is already up-to-date locally; record revision
-                        // without transferring megabytes of old transcripts over mobile/DERP links.
-                        knownSourceRevisions[src.id] = src.revision
-                        syncedOrCurrentSessions.insert(sessionUUID)
-                        try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
-                        continue
+                    let restoreIfMissing: Bool
+                    if let local = localVersions[sessionUUID] {
+                        // Existing local session: only accept updates from this device's library or the
+                        // exact remote_source_id that originally restored/owns this session on Mac.
+                        let owningRemoteID = remoteSourceIDsBySession[sessionUUID]?.lowercased()
+                        guard isLocalLibrarySource || owningRemoteID == src.id.lowercased() else {
+                            knownSourceRevisions[src.id] = src.revision
+                            continue
+                        }
+                        let (macGen, macVer) = Self.parseRevision(src.revision)
+                        if !force,
+                           targetSourceID == nil,
+                           !macOwnedSessions.contains(sessionUUID),
+                           local.transcriptVersion > 0,
+                           let mg = macGen, let mv = macVer,
+                           (local.generation > mg || (local.generation == mg && local.transcriptVersion >= mv)) {
+                            // Pre-migration historical recording is already up-to-date locally; record revision
+                            // without transferring megabytes of old transcripts over mobile/DERP links.
+                            knownSourceRevisions[src.id] = src.revision
+                            syncedOrCurrentSessions.insert(sessionUUID)
+                            try? await archive.setMacSyncedSourceRevision(sourceID: src.id, revision: src.revision)
+                            continue
+                        }
+                        restoreIfMissing = false
+                    } else {
+                        // Historical Mac recording not yet present on this iPhone (e.g. TestFlight switch
+                        // or new phone): restore read-only transcript + Mac playback metadata automatically.
+                        restoreIfMissing = true
                     }
 
                     if syncedUpdatedSessions >= maxUpdatedSessions { break }
                     sawNewOrChangedInPage = true
+                    let shouldNotifyNow: Bool
+                    if restoreIfMissing {
+                        // Surface the 3 newest restored sessions immediately, then coalesce UI refreshes every 8.
+                        let nextRestored = restoredSessionsCount + 1
+                        shouldNotifyNow = nextRestored <= 3 || (nextRestored % 8 == 0)
+                    } else {
+                        shouldNotifyNow = true
+                    }
                     do {
                         let cached = try await downloadAndCacheMacSource(
                             src,
                             sessionUUID: sessionUUID,
                             client: client,
-                            timeout: sourceTextTimeout
+                            timeout: sourceTextTimeout,
+                            restoreIfMissing: restoreIfMissing,
+                            notifyImmediately: shouldNotifyNow
                         )
                         if cached {
                             syncedOrCurrentSessions.insert(sessionUUID)
                             syncedUpdatedSessions += 1
-                            pendingUIRefresh = false
+                            if restoreIfMissing {
+                                restoredSessionsCount += 1
+                                let (mg, mv) = Self.parseRevision(src.revision)
+                                localVersions[sessionUUID] = (generation: mg ?? 1, transcriptVersion: mv ?? 1)
+                                macOwnedSessions.insert(sessionUUID)
+                                remoteSourceIDsBySession[sessionUUID] = src.id.lowercased()
+                            }
+                            if shouldNotifyNow {
+                                pendingUIRefresh = false
+                            } else {
+                                pendingUIRefresh = true
+                            }
                         } else {
                             failedTranscriptSessions.insert(sessionUUID)
                         }
@@ -1984,7 +2095,7 @@ final class AudioUploadCoordinator {
         return (g, v)
     }
 
-    private static func stripLeadingSpeakerBracket(_ text: String, speaker: String?) -> String {
+    private nonisolated static func stripLeadingSpeakerBracket(_ text: String, speaker: String?) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return trimmed }
         let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).trimmingCharacters(in: .whitespaces)

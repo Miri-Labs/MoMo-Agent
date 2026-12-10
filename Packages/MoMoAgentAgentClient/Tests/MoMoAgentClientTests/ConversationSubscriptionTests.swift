@@ -236,15 +236,34 @@ import XCTest
         XCTAssertEqual(posts.first?.httpBody, posts.last?.httpBody)
         }
     }
-    func testMissedCommitBetweenSnapshotAndSubscribeAndAllOlderPagesAreRecovered() async throws {
+    func testMissedCommitBetweenSnapshotAndSubscribeAndOlderPagesLoadOnDemand() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.seed(205)
         await wire.commitDuringSnapshot()
         store.foreground(); defer { store.background() }
-        try await eventually { store.messages.count == 206 }
-        XCTAssertEqual(Set(store.messages.map(\.id)).count, 206)
+        // Cold connect fetches ONLY the latest tail page (50) + missed live commit (seq 206),
+        // never eagerly draining all older pages in the background.
+        try await eventually { store.messages.count == 51 && store.messageCursor == 206 }
+        XCTAssertTrue(store.hasOlderMessages)
         XCTAssertEqual(store.messages.last?.content, "between snapshot and subscribe")
-        XCTAssertEqual(store.messageCursor, 206)
+        let eagerBefore = await wire.requests.filter {
+            $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
+        }.count
+        XCTAssertEqual(eagerBefore, 0, "Connect must not eagerly download older history pages")
+
+        // Scrolling up loads older pages lazily one page (50) at a time until complete.
+        var pages = 0
+        while store.hasOlderMessages {
+            let loaded = await store.loadOlderPage()
+            XCTAssertTrue(loaded)
+            pages += 1
+            XCTAssertLessThanOrEqual(pages, 5)
+        }
+        XCTAssertEqual(store.messages.count, 206)
+        XCTAssertEqual(Set(store.messages.map(\.id)).count, 206)
+        XCTAssertEqual(store.messages.first?.seq, 1)
+        XCTAssertEqual(store.messages.last?.seq, 206)
+        XCTAssertFalse(store.hasOlderMessages)
     }
     func testDisconnectCatchesUpWithoutResubmittingAndForeignGenerationCannotWrite() async throws {
         let (wire, store, _, _) = try fixture()
@@ -296,7 +315,7 @@ import XCTest
         }
     }
 
-    func testSnapshotRecoveryFillsGapEvenWhenOlderRowsAreAlreadyCached() async throws {
+    func testSnapshotRecoveryReplacesDisconnectedGapWithContiguousTailAndLoadsOlderOnDemand() async throws {
         let (wire, store, file, client) = try fixture()
         await wire.seed(5)
         store.foreground()
@@ -308,30 +327,52 @@ import XCTest
         await wire.seed(200)
         let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
         restored.foreground(); defer { restored.background() }
-        try await eventually { restored.messages.count == 205 }
-        XCTAssertEqual(Set(restored.messages.map(\.seq)).count, 205)
+        // Disconnected 200-message gap drops the stale [1..5] island so there is never a silent hole,
+        // presenting the fresh contiguous 50-message tail [156..205] immediately with zero eager backfill.
+        try await eventually { restored.messages.count == 50 && restored.messageCursor == 205 }
+        XCTAssertEqual(restored.messages.first?.seq, 156)
+        XCTAssertEqual(restored.messages.last?.seq, 205)
+        XCTAssertTrue(restored.hasOlderMessages)
         let snapshots = await wire.snapshots
         XCTAssertEqual(snapshots, 2)
+
+        while restored.hasOlderMessages {
+            _ = await restored.loadOlderPage()
+        }
+        XCTAssertEqual(restored.messages.count, 205)
+        XCTAssertEqual(Set(restored.messages.map(\.seq)).count, 205)
+        XCTAssertEqual(restored.messages.first?.seq, 1)
     }
 
-    func testSnapshotRecoverySkipsOlderPagesWhenCompleteHistoryBridgesSnapshot() async throws {
+    func testHotTailPersistenceStaysCompactAndReconnectPreservesLoadedHistoryWithoutRefetching() async throws {
         let (wire, store, file, client) = try fixture()
         await wire.seed(205)
         store.foreground()
-        try await eventually { store.messages.count == 205 }
-        try await eventually {
-            let reqs = await wire.requests
-            return reqs.filter { $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true }.count == 2
+        try await eventually { store.messages.count == 50 && store.hasOlderMessages }
+        while store.hasOlderMessages {
+            _ = await store.loadOlderPage()
         }
-        store.background()
+        XCTAssertEqual(store.messages.count, 205)
+        XCTAssertFalse(store.hasOlderMessages)
         let beforeRequestsInitial = await wire.requests.filter {
             $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
         }.count
-        // Simulate a reconnect snapshot (no eventCursor) when local journal already has complete contiguous history 1..205.
-        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        XCTAssertEqual(beforeRequestsInitial, 4)
+
+        // Persisting after scrolling through 205 messages keeps tasks.json bounded to the 50-message hot tail.
+        store.background()
+        let savedDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let savedMessages = try XCTUnwrap(savedDoc["messages"] as? [[String: Any]])
+        XCTAssertEqual(savedMessages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertEqual(savedDoc["olderMessagesBefore"] as? Int, 156)
+
+        // Cold reopen starts instantaneously at the hot 50-message tail with zero eager before= requests.
+        var saved = savedDoc
         saved.removeValue(forKey: "eventCursor")
         try JSONSerialization.data(withJSONObject: saved).write(to: file)
         let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(restored.messages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertTrue(restored.hasOlderMessages)
         restored.foreground(); defer { restored.background() }
         try await eventually { await wire.snapshots == 2 && restored.connectionState == .ready }
         try await Task.sleep(for: .milliseconds(80))
@@ -339,8 +380,102 @@ import XCTest
             $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
         }.count
         XCTAssertEqual(beforeRequestsAfter, beforeRequestsInitial,
-                       "Reconnect snapshot must not re-download all historical pages when local messages already bridge contiguously")
-        XCTAssertEqual(restored.messages.count, 205)
+                       "Reconnect snapshot must not trigger eager before= downloads")
+        XCTAssertEqual(restored.messages.count, RemoteTaskStore.persistedHotTailLimit)
+    }
+
+    func testHotTailCompactionHealsStaleCompletedNeedsReviewAndPrunesOldSharedRuns() async throws {
+        let (_, store, file, client) = try fixture()
+        store.foreground()
+        try await eventually { store.conversation != nil }
+        store.background()
+        let baseDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let nowTs = Date().timeIntervalSince1970
+        let assistantID = store.connection.assistantID.uuidString.lowercased()
+        let oldTaskID = UUID()
+        let oldNotAppliedTaskID = UUID()
+
+        var messages: [[String: Any]] = []
+        var runs: [[String: Any]] = []
+        for idx in 1...60 {
+            let runID = "run-\(idx)"
+            messages.append([
+                "id": "u-\(idx)", "seq": idx * 2 - 1, "role": "user",
+                "content": "问题 \(idx)", "created_at": nowTs - Double(200 - idx),
+                "operation_id": idx == 1 ? oldTaskID.uuidString : UUID().uuidString,
+                "run_id": runID
+            ])
+            messages.append([
+                "id": "a-\(idx)", "seq": idx * 2, "role": "assistant",
+                "content": "回复 \(idx)", "created_at": nowTs - Double(199 - idx),
+                "run_id": runID
+            ])
+            runs.append([
+                "run_id": runID, "session_id": "momo-main-\(assistantID)",
+                "status": "completed", "created_at": nowTs - Double(200 - idx)
+            ])
+        }
+        // Extra unreferenced ancient terminal sharedRuns (mirrors long-lived production journals).
+        for idx in 1...40 {
+            runs.insert([
+                "run_id": "ancient-run-\(idx)", "session_id": "momo-main-\(assistantID)",
+                "status": "completed", "created_at": nowTs - Double(1000 - idx)
+            ], at: 0)
+        }
+        // Ancient completed task at seq=1 carrying stale `needsReview: true` (from pre-fix applyLiveRun).
+        let staleCompletedTask: [String: Any] = [
+            "id": oldTaskID.uuidString,
+            "sessionID": "momo-main-\(assistantID)",
+            "input": "问题 1",
+            "createdAt": nowTs - 199,
+            "needsReview": true,
+            "stopRequested": false,
+            "run": [
+                "run_id": "run-1",
+                "session_id": "momo-main-\(assistantID)",
+                "status": "completed",
+                "created_at": nowTs - 199
+            ]
+        ]
+        // Genuine unresolved delivery failure (run == nil, needsReview == true) must still be preserved.
+        let genuineFailedTask: [String: Any] = [
+            "id": oldNotAppliedTaskID.uuidString,
+            "sessionID": "momo-main-\(assistantID)",
+            "input": "未送达消息",
+            "createdAt": nowTs - 5,
+            "needsReview": true,
+            "stopRequested": false
+        ]
+
+        var bloated = baseDoc
+        bloated["messages"] = messages
+        bloated["messageCursor"] = 120
+        bloated["eventCursor"] = 120
+        bloated["tasks"] = [staleCompletedTask, genuineFailedTask]
+        bloated["sharedRuns"] = runs
+        try JSONSerialization.data(withJSONObject: bloated).write(to: file)
+
+        let reopened = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(reopened.messages.count, RemoteTaskStore.persistedHotTailLimit,
+                       "Ancient completed task with stale needsReview must not pin 120 messages in hot tail")
+        XCTAssertEqual(reopened.messages.first?.seq, 71)
+        XCTAssertTrue(reopened.hasOlderMessages)
+        XCTAssertFalse(reopened.tasks.contains(where: { $0.id == oldTaskID }),
+                       "Stale completed task outside hot tail must be healed and compacted")
+        XCTAssertTrue(reopened.tasks.contains(where: { $0.id == oldNotAppliedTaskID && $0.needsReview && $0.deliveryFailed }),
+                      "Genuine delivery-failed task must remain preserved")
+        XCTAssertLessThanOrEqual(reopened.sharedRuns.count, 30,
+                                 "Unreferenced ancient terminal sharedRuns must be pruned on init")
+        XCTAssertFalse(reopened.sharedRuns.contains(where: { $0.runID == "ancient-run-1" }))
+
+        // Background persist writes the compacted hot tail + pruned sharedRuns durably to tasks.json.
+        reopened.background()
+        let savedDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let savedMessages = try XCTUnwrap(savedDoc["messages"] as? [[String: Any]])
+        let savedRuns = try XCTUnwrap(savedDoc["sharedRuns"] as? [[String: Any]])
+        XCTAssertEqual(savedMessages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertEqual(savedDoc["olderMessagesBefore"] as? Int, 71)
+        XCTAssertLessThanOrEqual(savedRuns.count, 30)
     }
     func testIdleStreamTimesOutAndCancelsTransport() async throws {
         let (wire, _, _, client) = try fixture()
@@ -753,8 +888,9 @@ private actor LiveWire: AgentTransport {
         }
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
+            let tail = Array(messages.suffix(50))
             let result = try json(["conversation_id":conversationID,"cursor":events.count,
-                "messages":["data":Array(messages.suffix(100)),"next_cursor":messages.suffix(100).first?["seq"] ?? 0,"has_more":messages.count>100],
+                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":messages.count>50],
                 "runs":runs,"background_work":[],"message_states":[:]])
             if betweenSnapshot { betweenSnapshot = false; appendMessage("between snapshot and subscribe") }
             return result
@@ -804,13 +940,14 @@ private actor LiveWire: AgentTransport {
         }
         if path == "/momo/v1/conversation/messages", request.httpMethod == "GET" {
             let query = URLComponents(url: request.url!, resolvingAgainstBaseURL:false)!.queryItems!
+            let limit = max(1, min(100, query.first(where: { $0.name == "limit" })?.value.flatMap(Int.init) ?? 100))
             if let after = query.first(where: { $0.name == "after" })?.value.flatMap(Int.init) {
-                let all = messages.filter { ($0["seq"] as! Int) > after }, page = Array(all.prefix(100))
-                return try json(["data":page,"next_cursor":page.last?["seq"] ?? after,"has_more":all.count>100])
+                let all = messages.filter { ($0["seq"] as! Int) > after }, page = Array(all.prefix(limit))
+                return try json(["data":page,"next_cursor":page.last?["seq"] ?? after,"has_more":all.count>limit])
             }
             let before = Int(query.first(where: { $0.name == "before" })!.value!)!
-            let all = messages.filter { ($0["seq"] as! Int) < before }, page = Array(all.suffix(100))
-            return try json(["data":page,"next_cursor":page.first?["seq"] ?? before,"has_more":all.count>100])
+            let all = messages.filter { ($0["seq"] as! Int) < before }, page = Array(all.suffix(limit))
+            return try json(["data":page,"next_cursor":page.first?["seq"] ?? before,"has_more":all.count>limit])
         }
         if path == "/momo/v1/conversation/runs" { return try json(["data":runs, "background_work":[], "message_states":[:]]) }
         if path == "/v1/capabilities" { return try json(["features":["run_submission":true]]) }

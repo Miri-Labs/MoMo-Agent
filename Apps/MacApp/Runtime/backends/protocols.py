@@ -102,6 +102,7 @@ class OneshotRequest:
     instructions: str = ""
     max_tokens: int = 4096
     timeout_seconds: float = 90.0
+    reasoning_effort: str | None = None
     json_schema: dict[str, Any] | None = None
     stop: threading.Event | None = None
     model: str = ""

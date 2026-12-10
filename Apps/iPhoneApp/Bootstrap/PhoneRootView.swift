@@ -35,6 +35,7 @@ struct PhoneRootView: View {
                 todoFocusTask?.cancel()
                 todoFocusTask = nil
             }
+            runtime.setActiveTabIsChat(tab == .chat && !showingSettings)
             updateChatVisibility()
         }
         .onChange(of: showingSettings) { _, showing in
@@ -42,6 +43,7 @@ struct PhoneRootView: View {
                 todoFocusTask?.cancel()
                 todoFocusTask = nil
             }
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showing)
             updateChatVisibility()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -69,6 +71,7 @@ struct PhoneRootView: View {
             }
             #endif
             if runtime.remoteAgent.notifications.route.pending != nil { selectedTab = .chat; showingSettings = false }
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showingSettings)
             updateChatVisibility()
             if scenePhase == .active { await runtime.foreground() } else { await runtime.start() }
         }
@@ -85,7 +88,7 @@ struct PhoneRootView: View {
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
                     openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.speechDataClient != nil },
+                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.backendDataClient != nil },
                     dictate: { [weak agent = runtime.remoteAgent] samples in
                         guard let agent else { throw ChatVoiceFailure.unavailable }
                         return try await agent.dictateAudio(samples: samples)
@@ -157,9 +160,6 @@ struct PhoneRootView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             PhoneRuntimeFailureBanner(runtime: runtime)
         }
-        .overlay(alignment: .top) {
-            PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)
-        }
         .overlay {
             PhoneTabBarEdgeTouchOverlay(
                 tabs: [.chat, .today, .transcripts, .memory],
@@ -189,7 +189,8 @@ struct PhoneRootView: View {
             } else {
                 title = String(localized: "录音引用")
             }
-            runtime.remoteAgent.selectSources(resolved, title: title)
+            let libraryID = await runtime.discussionLibraryID(for: resolved)
+            runtime.remoteAgent.selectSources(resolved, title: title, libraryID: libraryID)
         }
     }
 }
@@ -232,7 +233,7 @@ private struct PhoneProviderNoticeHost: View {
     }
 }
 
-/// Leaf host isolating `speechDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
+/// Leaf host isolating `backendDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
 private struct PhoneTranscriptsTabHost: View {
     let runtime: PhoneRuntime
     let isTabSelected: Bool
@@ -244,7 +245,7 @@ private struct PhoneTranscriptsTabHost: View {
         LibraryView(
             model: runtime.library,
             playback: runtime.playback,
-            searchClient: runtime.remoteAgent.speechDataClient,
+            searchClient: runtime.remoteAgent.backendDataClient,
             uploader: runtime.uploader,
             delete: { try await runtime.delete(sessionID: $0) },
             refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
@@ -287,20 +288,13 @@ private struct PhoneMemoryTabHost: View {
             }
             .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
         } else {
-            ContentUnavailableView {
-                Label("尚未连接 Mac", systemImage: "book.closed")
-            } description: {
-                Text("配对并连接 Mac 后，即可在这里查看和管理长期记忆。")
-            } actions: {
-                Button("连接 Mac") {
-                    runtime.remoteAgent.advanceSetup(.connect)
-                }
-                .buttonStyle(ClientPrimaryButton())
+            PhoneUnconnectedMacPlaceholder(
+                navigationTitle: "记忆",
+                systemImage: "book.closed",
+                description: "配对并连接 Mac 后，即可在这里查看和管理长期记忆。"
+            ) {
+                runtime.remoteAgent.advanceSetup(.connect)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .phonePageSurface()
-            .navigationTitle("记忆")
-            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }
@@ -354,60 +348,37 @@ private struct PhoneTodayTabHost: View {
                 }
             )
         } else {
-            ContentUnavailableView {
-                Label("尚未连接 Mac", systemImage: "sun.horizon")
-            } description: {
-                Text("配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。")
-            } actions: {
-                Button("连接 Mac") {
-                    agent.advanceSetup(.connect)
-                }
-                .buttonStyle(ClientPrimaryButton())
+            PhoneUnconnectedMacPlaceholder(
+                navigationTitle: "今日",
+                systemImage: "sun.horizon",
+                description: "配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。"
+            ) {
+                agent.advanceSetup(.connect)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .phonePageSurface()
-            .navigationTitle("今日")
-            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }
 
-/// Leaf overlay isolating `connectionManager.state` transitions from `PhoneRootView`'s 4-tab hierarchy.
-/// Uses lightweight monochrome capsule chrome instead of a root-level live Liquid Glass backdrop so tab
-/// transitions stay smooth even while connecting.
-private struct PhoneTabConnectingOverlay: View {
-    let agent: PhoneRemoteAgent
-    let isVisible: Bool
-
-    private var shouldShow: Bool {
-        isVisible
-            && agent.connection != nil
-            && agent.connectionManager.state == .checking
-            && !agent.connectionManager.isProbingLiveSession
-    }
+private struct PhoneUnconnectedMacPlaceholder: View {
+    let navigationTitle: LocalizedStringKey
+    let systemImage: String
+    let description: LocalizedStringKey
+    let onConnect: () -> Void
 
     var body: some View {
-        Group {
-            if shouldShow {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                    Text("正在连接中")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(MoMoPalette.paper.opacity(0.96), in: Capsule())
-                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
-                .padding(.top, 8)
-                .accessibilityIdentifier("remote.connectingBanner")
-            }
+        ContentUnavailableView {
+            Label("尚未连接 Mac", systemImage: systemImage)
+        } description: {
+            Text(description)
+        } actions: {
+            Button("连接 Mac", action: onConnect)
+                .buttonStyle(ClientPrimaryButton(fillsWidth: false))
+                .padding(.top, 6)
         }
-        .allowsHitTesting(false)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .phonePageSurface()
+        .navigationTitle(navigationTitle)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
