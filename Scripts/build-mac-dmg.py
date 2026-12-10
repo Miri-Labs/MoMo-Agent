@@ -1,10 +1,20 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --no-project --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "ds-store>=1.3.4",
+#   "mac-alias>=2.2.4",
+# ]
+# ///
 """Package a built and signed MoMo Agent.app into a polished Retina macOS .dmg installer.
 
 Generates a HiDPI multi-resolution TIFF background (640x420 @1x + 1280x840 @2x)
-using native CoreGraphics/AppKit typography, configures Finder icon layout and
-custom volume icon, compresses to UDZO, verifies the disk image, and optionally
-signs/notarizes the DMG and emits a companion .zip archive.
+faithful to the MoMo Agent brand guide (warm #F7F4EE paper white, #302C26 warm ink,
+subtle corner hand-drawn daily ink sketches, official Pebble MoMo Agent wordmark,
+and an organic curved ink drag arrow), writes a deterministic Finder .DS_Store
+headlessly (no Finder AppleEvents / Automation prompts), sets a custom volume icon,
+compresses to UDZO, verifies the disk image, and optionally signs/notarizes the DMG
+and emits a companion .zip archive.
 """
 from __future__ import annotations
 
@@ -19,35 +29,49 @@ import subprocess
 import tempfile
 import time
 
+ROOT = Path(__file__).resolve().parents[1]
 WINDOW_WIDTH = 640
 WINDOW_HEIGHT = 420
 TITLEBAR_HEIGHT = 28
 ICON_SIZE = 112
-APP_ICON_POS = (182, 186)
-APPLICATIONS_ICON_POS = (458, 186)
+APP_ICON_POS = (186, 192)
+APPLICATIONS_ICON_POS = (454, 192)
 
 BACKGROUND_RENDERER_SWIFT = r'''
 import AppKit
 import CoreGraphics
 import Foundation
 
-guard CommandLine.arguments.count >= 4 else {
-    fputs("Usage: render <version> <out1x> <out2x>\n", stderr)
+guard CommandLine.arguments.count >= 8 else {
+    fputs("Usage: render <version> <out1x> <out2x> <inkFramePath> <wordmarkPath> <badgeIconPath> <mockupOutPathOrDash> [appPath]\n", stderr)
     exit(2)
 }
 
 let version = CommandLine.arguments[1]
 let out1x = CommandLine.arguments[2]
 let out2x = CommandLine.arguments[3]
+let inkFramePath = CommandLine.arguments[4]
+let wordmarkPath = CommandLine.arguments[5]
+let badgeIconPath = CommandLine.arguments[6]
+let mockupOutPath = CommandLine.arguments[7]
+let appPathForMockup = CommandLine.arguments.count >= 9 ? CommandLine.arguments[8] : ""
 
 let width: CGFloat = 640
 let height: CGFloat = 420
 
+// Official MoMo Agent brand palette (docs/design/brand/palette-reference.png).
 func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> NSColor {
     NSColor(srgbRed: r / 255.0, green: g / 255.0, blue: b / 255.0, alpha: a)
 }
 
-// Convert top-left rect coordinates (matching Finder layout) to AppKit bottom-left coordinates.
+let paperWhite = rgba(247, 244, 238)       // #F7F4EE 纸白
+let creamWhite = rgba(243, 238, 229)       // #F3EEE5 奶油白
+let pureWarmWhite = rgba(254, 253, 251)    // luminous paper center
+let warmInk = rgba(48, 44, 38)             // #302C26 墨色
+let nightBlack = rgba(22, 21, 18)          // #161512 夜色
+let mutedInk = rgba(114, 108, 99)          // warm muted caption ink
+let subtleInk = rgba(154, 148, 138)        // micro footer ink
+
 func topRect(_ x: CGFloat, _ topY: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
     CGRect(x: x, y: height - topY - h, width: w, height: h)
 }
@@ -56,7 +80,286 @@ func topPoint(_ x: CGFloat, _ topY: CGFloat) -> CGPoint {
     CGPoint(x: x, y: height - topY)
 }
 
-func render(scale: Int, to path: String) throws {
+func tintImage(_ image: NSImage, color: NSColor, size: NSSize) -> NSImage {
+    let tinted = NSImage(size: size)
+    tinted.lockFocus()
+    let rect = NSRect(origin: .zero, size: size)
+    image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+    color.set()
+    rect.fill(using: .sourceAtop)
+    tinted.unlockFocus()
+    return tinted
+}
+
+func drawScene(cg: CGContext, includeFinderMockup: Bool) {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    // 1. Warm handmade notebook paper base (#FEFDFB -> #F7F4EE 纸白).
+    let bgColors = [
+        pureWarmWhite.cgColor,
+        paperWhite.cgColor,
+    ] as CFArray
+    if let bgGrad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 1.0]) {
+        cg.drawLinearGradient(
+            bgGrad,
+            start: topPoint(width / 2, 0),
+            end: topPoint(width / 2, height),
+            options: []
+        )
+    }
+
+    // 2. Signature MoMo hand-sketched corner illustrations (coffee cup, ticket, keys, MoMo watch)
+    //    blended delicately onto warm paper with multiply, then softly masked toward the center.
+    if inkFramePath != "-", let inkImage = NSImage(contentsOfFile: inkFramePath) {
+        let imgSize = inkImage.size
+        if imgSize.width > 0 && imgSize.height > 0 {
+            let scaleFill = max(width / imgSize.width, height / imgSize.height)
+            let drawW = imgSize.width * scaleFill
+            let drawH = imgSize.height * scaleFill
+            let drawRect = NSRect(
+                x: (width - drawW) / 2.0,
+                y: (height - drawH) / 2.0,
+                width: drawW,
+                height: drawH
+            )
+            cg.saveGState()
+            cg.setBlendMode(.multiply)
+            inkImage.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 0.145)
+            cg.restoreGState()
+        }
+    }
+
+    // Soft elliptical paper veil keeping the center icons and top/bottom typography crisp,
+    // while letting the 4 hand-drawn corner vignettes frame the installer gracefully.
+    let veilColors = [
+        rgba(253, 251, 248, 0.97).cgColor,
+        rgba(251, 249, 245, 0.88).cgColor,
+        rgba(247, 244, 238, 0.25).cgColor,
+        rgba(247, 244, 238, 0.0).cgColor,
+    ] as CFArray
+    if let veil = CGGradient(colorsSpace: colorSpace, colors: veilColors, locations: [0.0, 0.46, 0.78, 1.0]) {
+        cg.saveGState()
+        cg.translateBy(x: width / 2.0, y: height - 202.0)
+        cg.scaleBy(x: 1.38, y: 1.04)
+        cg.drawRadialGradient(
+            veil,
+            startCenter: .zero,
+            startRadius: 0,
+            endCenter: .zero,
+            endRadius: 235,
+            options: []
+        )
+        cg.restoreGState()
+    }
+
+    // Gentle local paper halos behind the top brand lockup and bottom caption so ink lines never collide with text.
+    let textHaloColors = [
+        rgba(252, 250, 246, 0.92).cgColor,
+        rgba(250, 248, 243, 0.68).cgColor,
+        rgba(247, 244, 238, 0.0).cgColor,
+    ] as CFArray
+    if let textHalo = CGGradient(colorsSpace: colorSpace, colors: textHaloColors, locations: [0.0, 0.55, 1.0]) {
+        for (cyTop, sx, sy) in [(52.0 as CGFloat, 2.35 as CGFloat, 0.55 as CGFloat), (356.0, 2.45, 0.62)] {
+            cg.saveGState()
+            cg.translateBy(x: width / 2.0, y: height - cyTop)
+            cg.scaleBy(x: sx, y: sy)
+            cg.drawRadialGradient(
+                textHalo,
+                startCenter: .zero,
+                startRadius: 0,
+                endCenter: .zero,
+                endRadius: 105,
+                options: []
+            )
+            cg.restoreGState()
+        }
+    }
+
+    // 3. Top Header: Official MoMo Avatar + Pebble "MoMo Agent" Vector Wordmark + tagline.
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.alignment = .center
+
+    var drewVectorWordmark = false
+    if wordmarkPath != "-", let wordmarkImg = NSImage(contentsOfFile: wordmarkPath), wordmarkImg.size.width > 0 {
+        let targetH: CGFloat = 24.0
+        let aspect = wordmarkImg.size.width / wordmarkImg.size.height
+        let wordmarkW = targetH * aspect
+        let badgeSize: CGFloat = 26.0
+        let gap: CGFloat = 9.0
+        let hasBadge = badgeIconPath != "-" && FileManager.default.fileExists(atPath: badgeIconPath)
+        let totalW = (hasBadge ? badgeSize + gap : 0) + wordmarkW
+        let startX = (width - totalW) / 2.0
+        let topY: CGFloat = 28.0
+
+        if hasBadge, let badgeImg = NSImage(contentsOfFile: badgeIconPath) {
+            let badgeRect = topRect(startX, topY - 1.0, badgeSize, badgeSize)
+            badgeImg.draw(in: badgeRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        let tintedWordmark = tintImage(wordmarkImg, color: nightBlack, size: NSSize(width: wordmarkW * 2, height: targetH * 2))
+        let wmX = startX + (hasBadge ? badgeSize + gap : 0)
+        let wmRect = topRect(wmX, topY + 1.5, wordmarkW, targetH)
+        tintedWordmark.draw(in: wmRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        drewVectorWordmark = true
+    }
+
+    if !drewVectorWordmark {
+        let roundedDesc = NSFont.systemFont(ofSize: 23, weight: .bold).fontDescriptor.withDesign(.rounded)
+        let titleFont = roundedDesc.flatMap { NSFont(descriptor: $0, size: 23) } ?? NSFont.systemFont(ofSize: 23, weight: .bold)
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: titleFont,
+            .foregroundColor: nightBlack,
+            .kern: -0.4,
+            .paragraphStyle: paragraph,
+        ]
+        NSAttributedString(string: "MoMo Agent", attributes: titleAttrs)
+            .draw(in: topRect(0, 26, width, 30))
+    }
+
+    let metaFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+    let metaAttrs: [NSAttributedString.Key: Any] = [
+        .font: metaFont,
+        .foregroundColor: mutedInk,
+        .kern: 0.15,
+        .paragraphStyle: paragraph,
+    ]
+    NSAttributedString(string: "让生活成为你的上下文  ·  v\(version)", attributes: metaAttrs)
+        .draw(in: topRect(0, 62, width, 18))
+
+    // 4. Center Drag Stage: open luminous paper with subtle warm pedestals and organic landing ring.
+    //    Left icon center: (186, 192). Right icon center: (454, 192).
+    let leftCenter = topPoint(186, 192)
+    let leftGlowColors = [
+        rgba(48, 44, 38, 0.045).cgColor,
+        rgba(48, 44, 38, 0.0).cgColor,
+    ] as CFArray
+    if let leftGlow = CGGradient(colorsSpace: colorSpace, colors: leftGlowColors, locations: [0.0, 1.0]) {
+        cg.drawRadialGradient(
+            leftGlow,
+            startCenter: leftCenter,
+            startRadius: 0,
+            endCenter: leftCenter,
+            endRadius: 78,
+            options: []
+        )
+    }
+
+    // Soft warm-cream rounded squircle landing zone behind the Applications folder icon.
+    let dropRect = topRect(454 - 63, 190 - 63, 126, 126)
+    let dropPath = CGPath(roundedRect: dropRect, cornerWidth: 28, cornerHeight: 28, transform: nil)
+    cg.saveGState()
+    cg.addPath(dropPath)
+    cg.setFillColor(rgba(243, 238, 229, 0.62).cgColor)
+    cg.fillPath()
+
+    cg.addPath(dropPath)
+    cg.setLineCap(.round)
+    cg.setLineDash(phase: 0, lengths: [4.5, 5.5])
+    cg.setStrokeColor(rgba(48, 44, 38, 0.24).cgColor)
+    cg.setLineWidth(1.25)
+    cg.strokePath()
+    cg.restoreGState()
+
+    // 5. Organic hand-sketched curved ink arrow sweeping from MoMo Agent -> Applications.
+    cg.saveGState()
+    cg.setLineCap(.round)
+    cg.setLineJoin(.round)
+
+    // Subtle trailing ink dots on the left tail for lively motion feel.
+    let dots: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        (267, 204, 1.4, 0.24),
+        (274, 201, 1.65, 0.42),
+    ]
+    for (dx, dy, radius, alpha) in dots {
+        let pt = topPoint(dx, dy)
+        cg.setFillColor(rgba(48, 44, 38, alpha).cgColor)
+        cg.fillEllipse(in: CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2))
+    }
+
+    // Main curved ink arc (gentle upward hop from left to right).
+    cg.setStrokeColor(rgba(48, 44, 38, 0.74).cgColor)
+    cg.setLineWidth(2.15)
+    let arcStart = topPoint(282, 198)
+    let arcCtrl = topPoint(321, 174)
+    let arcEnd = topPoint(362, 195)
+    cg.move(to: arcStart)
+    cg.addQuadCurve(to: arcEnd, control: arcCtrl)
+    cg.strokePath()
+
+    // Expressive slightly curved hand-drawn arrowhead matching the tangent at arcEnd.
+    cg.setLineWidth(2.15)
+    cg.move(to: topPoint(351.5, 184.8))
+    cg.addQuadCurve(to: arcEnd, control: topPoint(357.8, 190.2))
+    cg.addQuadCurve(to: topPoint(350.0, 202.2), control: topPoint(356.2, 198.8))
+    cg.strokePath()
+    cg.restoreGState()
+
+    // 6. Warm MoMo-voice bilingual footer instructions.
+    let zhFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let zhAttrs: [NSAttributedString.Key: Any] = [
+        .font: zhFont,
+        .foregroundColor: nightBlack,
+        .paragraphStyle: paragraph,
+    ]
+    NSAttributedString(string: "把 MoMo 拖进 Applications，即可开始使用", attributes: zhAttrs)
+        .draw(in: topRect(0, 326, width, 20))
+
+    let enFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+    let enAttrs: [NSAttributedString.Key: Any] = [
+        .font: enFont,
+        .foregroundColor: mutedInk,
+        .paragraphStyle: paragraph,
+    ]
+    NSAttributedString(string: "Drag MoMo Agent into Applications to install", attributes: enAttrs)
+        .draw(in: topRect(0, 349, width, 18))
+
+    let footFont = NSFont.systemFont(ofSize: 10, weight: .regular)
+    let footAttrs: [NSAttributedString.Key: Any] = [
+        .font: footFont,
+        .foregroundColor: subtleInk,
+        .kern: 0.25,
+        .paragraphStyle: paragraph,
+    ]
+    NSAttributedString(string: "Apple Silicon  ·  Local-First  ·  momoagent.im", attributes: footAttrs)
+        .draw(in: topRect(0, 376, width, 16))
+
+    // Optional QA mockup overlay simulating actual Finder icons & labels (never used in real DMG).
+    if includeFinderMockup {
+        let iconSize: CGFloat = 112
+        let ws = NSWorkspace.shared
+        let appIcon = !appPathForMockup.isEmpty && FileManager.default.fileExists(atPath: appPathForMockup)
+            ? ws.icon(forFile: appPathForMockup)
+            : (badgeIconPath != "-" ? NSImage(contentsOfFile: badgeIconPath) : nil)
+        if let appIcon {
+            appIcon.draw(
+                in: topRect(186 - iconSize / 2, 192 - iconSize / 2, iconSize, iconSize),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+        }
+        let appsIcon = ws.icon(forFile: "/Applications")
+        appsIcon.draw(
+            in: topRect(454 - iconSize / 2, 192 - iconSize / 2, iconSize, iconSize),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+
+        let labelFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: labelFont,
+            .foregroundColor: rgba(29, 29, 31, 0.92),
+            .paragraphStyle: paragraph,
+        ]
+        NSAttributedString(string: "MoMo Agent", attributes: labelAttrs)
+            .draw(in: topRect(186 - 80, 192 + iconSize / 2 + 10, 160, 20))
+        NSAttributedString(string: "Applications", attributes: labelAttrs)
+            .draw(in: topRect(454 - 80, 192 + iconSize / 2 + 10, 160, 20))
+    }
+}
+
+func render(scale: Int, to path: String, includeFinderMockup: Bool) throws {
     let pxW = Int(width) * scale
     let pxH = Int(height) * scale
     guard let rep = NSBitmapImageRep(
@@ -87,149 +390,7 @@ func render(scale: Int, to path: String) throws {
     cg.setAllowsFontSmoothing(true)
     cg.setShouldSmoothFonts(true)
 
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-
-    // 1. Warm minimalist paper base gradient (top -> bottom).
-    let bgColors = [
-        rgba(250, 250, 248).cgColor,
-        rgba(243, 243, 239).cgColor,
-    ] as CFArray
-    if let bgGrad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 1.0]) {
-        cg.drawLinearGradient(
-            bgGrad,
-            start: topPoint(width / 2, 0),
-            end: topPoint(width / 2, height),
-            options: []
-        )
-    }
-
-    // 2. Soft centered radial studio light behind the drop stage.
-    let glowColors = [
-        rgba(255, 255, 255, 0.92).cgColor,
-        rgba(255, 255, 255, 0.0).cgColor,
-    ] as CFArray
-    if let glow = CGGradient(colorsSpace: colorSpace, colors: glowColors, locations: [0.0, 1.0]) {
-        let glowCenter = topPoint(width / 2, 200)
-        cg.drawRadialGradient(
-            glow,
-            startCenter: glowCenter,
-            startRadius: 10,
-            endCenter: glowCenter,
-            endRadius: 340,
-            options: []
-        )
-    }
-
-    // 3. Header: wordmark + version metadata.
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.alignment = .center
-
-    let titleFont = NSFont.systemFont(ofSize: 22, weight: .medium)
-    let titleAttrs: [NSAttributedString.Key: Any] = [
-        .font: titleFont,
-        .foregroundColor: rgba(24, 24, 27),
-        .kern: -0.5,
-        .paragraphStyle: paragraph,
-    ]
-    NSAttributedString(string: "MoMo Agent", attributes: titleAttrs)
-        .draw(in: topRect(0, 26, width, 30))
-
-    let metaFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-    let metaText = "v\(version)  ·  macOS Apple Silicon"
-    let metaAttrs: [NSAttributedString.Key: Any] = [
-        .font: metaFont,
-        .foregroundColor: rgba(113, 113, 122),
-        .kern: 0.15,
-        .paragraphStyle: paragraph,
-    ]
-    NSAttributedString(string: metaText, attributes: metaAttrs)
-        .draw(in: topRect(0, 58, width, 18))
-
-    // 4. Unified soft-white stage card framing both icons and Finder labels cleanly.
-    let stageRect = topRect(54, 96, width - 108, 218)
-    let stagePath = CGPath(roundedRect: stageRect, cornerWidth: 26, cornerHeight: 26, transform: nil)
-
-    cg.saveGState()
-    cg.setShadow(offset: CGSize(width: 0, height: -4), blur: 20, color: rgba(0, 0, 0, 0.045).cgColor)
-    cg.addPath(stagePath)
-    cg.setFillColor(rgba(255, 255, 255, 0.86).cgColor)
-    cg.fillPath()
-    cg.restoreGState()
-
-    cg.addPath(stagePath)
-    cg.setStrokeColor(rgba(24, 24, 27, 0.075).cgColor)
-    cg.setLineWidth(1.0)
-    cg.strokePath()
-
-    // Subtle dashed drop zone centered behind the Applications folder icon (top y=186, size 132x132).
-    let targetBox = topRect(458 - 66, 186 - 66, 132, 132)
-    let targetPath = CGPath(roundedRect: targetBox, cornerWidth: 28, cornerHeight: 28, transform: nil)
-    cg.saveGState()
-    cg.addPath(targetPath)
-    cg.setFillColor(rgba(245, 245, 243, 0.52).cgColor)
-    cg.fillPath()
-    cg.addPath(targetPath)
-    cg.setLineDash(phase: 0, lengths: [4.5, 4.5])
-    cg.setStrokeColor(rgba(24, 24, 27, 0.14).cgColor)
-    cg.setLineWidth(1.1)
-    cg.strokePath()
-    cg.restoreGState()
-
-    // 5. Minimalist centered directional arrow pill (App -> Applications).
-    let arrowTopY: CGFloat = 186
-    let pillRect = topRect(288, arrowTopY - 22, 64, 44)
-    let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 22, cornerHeight: 22, transform: nil)
-    cg.addPath(pillPath)
-    cg.setFillColor(rgba(244, 244, 241, 0.96).cgColor)
-    cg.fillPath()
-    cg.addPath(pillPath)
-    cg.setStrokeColor(rgba(24, 24, 27, 0.075).cgColor)
-    cg.setLineWidth(1.0)
-    cg.strokePath()
-
-    cg.saveGState()
-    cg.setLineCap(.round)
-    cg.setLineJoin(.round)
-    cg.setLineWidth(2.1)
-    cg.setStrokeColor(rgba(39, 39, 42, 0.72).cgColor)
-    cg.move(to: topPoint(306, arrowTopY))
-    cg.addLine(to: topPoint(333, arrowTopY))
-    cg.strokePath()
-
-    cg.move(to: topPoint(325.5, arrowTopY - 7.5))
-    cg.addLine(to: topPoint(333.5, arrowTopY))
-    cg.addLine(to: topPoint(325.5, arrowTopY + 7.5))
-    cg.strokePath()
-    cg.restoreGState()
-
-    // 6. Bilingual bottom install caption.
-    let zhHintFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-    let zhHintAttrs: [NSAttributedString.Key: Any] = [
-        .font: zhHintFont,
-        .foregroundColor: rgba(39, 39, 42),
-        .paragraphStyle: paragraph,
-    ]
-    NSAttributedString(string: "将 MoMo Agent 拖入 Applications 即可安装", attributes: zhHintAttrs)
-        .draw(in: topRect(0, 334, width, 20))
-
-    let enHintFont = NSFont.systemFont(ofSize: 11, weight: .regular)
-    let enHintAttrs: [NSAttributedString.Key: Any] = [
-        .font: enHintFont,
-        .foregroundColor: rgba(113, 113, 122),
-        .paragraphStyle: paragraph,
-    ]
-    NSAttributedString(string: "Drag MoMo Agent into Applications to install", attributes: enHintAttrs)
-        .draw(in: topRect(0, 356, width, 18))
-
-    let footFont = NSFont.systemFont(ofSize: 10, weight: .regular)
-    let footAttrs: [NSAttributedString.Key: Any] = [
-        .font: footFont,
-        .foregroundColor: rgba(161, 161, 170),
-        .kern: 0.25,
-        .paragraphStyle: paragraph,
-    ]
-    NSAttributedString(string: "Local-First  ·  Self-Hosted  ·  momoagent.im", attributes: footAttrs)
-        .draw(in: topRect(0, 382, width, 16))
+    drawScene(cg: cg, includeFinderMockup: includeFinderMockup)
 
     NSGraphicsContext.restoreGraphicsState()
 
@@ -239,8 +400,11 @@ func render(scale: Int, to path: String) throws {
     try pngData.write(to: URL(fileURLWithPath: path))
 }
 
-try render(scale: 1, to: out1x)
-try render(scale: 2, to: out2x)
+try render(scale: 1, to: out1x, includeFinderMockup: false)
+try render(scale: 2, to: out2x, includeFinderMockup: false)
+if mockupOutPath != "-" {
+    try render(scale: 2, to: mockupOutPath, includeFinderMockup: true)
+}
 '''
 
 
@@ -261,13 +425,43 @@ def read_app_version(app: Path) -> str:
     return str(info.get('CFBundleShortVersionString') or '0.0.0')
 
 
-def render_background_tiff(version: str, work_dir: Path, preview_bg: Path | None = None) -> Path:
+def resolve_brand_assets() -> tuple[str, str, str]:
+    ink_candidates = [
+        ROOT / 'docs/design/brand/dmg-ink-frame.jpg',
+        ROOT / 'docs/design/brand/dmg-ink-frame.png',
+    ]
+    wordmark_candidates = [
+        ROOT / 'Apps/iPhoneApp/Resources/Assets.xcassets/PhoneWordmark.imageset/PhoneWordmark.svg',
+    ]
+    badge_candidates = [
+        ROOT / 'docs/assets/readme-icon-rounded.png',
+    ]
+    ink = next((str(p) for p in ink_candidates if p.is_file()), '-')
+    wordmark = next((str(p) for p in wordmark_candidates if p.is_file()), '-')
+    badge = next((str(p) for p in badge_candidates if p.is_file()), '-')
+    return ink, wordmark, badge
+
+
+def render_background_tiff(
+    version: str,
+    work_dir: Path,
+    preview_bg: Path | None = None,
+    preview_mockup: Path | None = None,
+    app_for_mockup: Path | None = None,
+) -> Path:
     swift_file = work_dir / 'render_dmg_bg.swift'
     swift_file.write_text(BACKGROUND_RENDERER_SWIFT)
     bg_1x = work_dir / 'background@1x.png'
     bg_2x = work_dir / 'background@2x.png'
     bg_tiff = work_dir / 'background.tiff'
-    run('swift', swift_file, version, bg_1x, bg_2x)
+    ink, wordmark, badge = resolve_brand_assets()
+    mockup_arg = str(preview_mockup) if preview_mockup is not None else '-'
+    if preview_mockup is not None:
+        preview_mockup.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ['swift', swift_file, version, bg_1x, bg_2x, ink, wordmark, badge, mockup_arg]
+    if app_for_mockup is not None and app_for_mockup.exists():
+        cmd.append(str(app_for_mockup))
+    run(*cmd)
     run('tiffutil', '-cathidpicheck', bg_1x, bg_2x, '-out', bg_tiff)
     if preview_bg is not None:
         preview_bg.parent.mkdir(parents=True, exist_ok=True)
@@ -294,43 +488,57 @@ def detach_volume(device: str | None, mount_point: Path) -> None:
 
 
 def configure_finder_window(volume_name: str, app_name: str, mount_point: Path) -> None:
-    left = 200
-    top = 140
-    right = left + WINDOW_WIDTH
-    bottom = top + WINDOW_HEIGHT + TITLEBAR_HEIGHT
-    script = f'''
-tell application "Finder"
-    tell disk "{volume_name}"
-        open
-        set current view of container window to icon view
-        set toolbar visible of container window to false
-        set statusbar visible of container window to false
-        set the bounds of container window to {{{left}, {top}, {right}, {bottom}}}
-        set viewOptions to the icon view options of container window
-        set arrangement of viewOptions to not arranged
-        set icon size of viewOptions to {ICON_SIZE}
-        set text size of viewOptions to 13
-        set background picture of viewOptions to file ".background:background.tiff"
-        set position of item "{app_name}" of container window to {{{APP_ICON_POS[0]}, {APP_ICON_POS[1]}}}
-        set position of item "Applications" of container window to {{{APPLICATIONS_ICON_POS[0]}, {APPLICATIONS_ICON_POS[1]}}}
-        update without registering applications
-        delay 2
-        close
-        open
-        delay 1
-        close
-    end tell
-end tell
-'''
-    run('osascript', '-e', script)
-    ds_store = mount_point / '.DS_Store'
-    deadline = time.time() + 8.0
-    while time.time() < deadline:
-        if ds_store.exists() and ds_store.stat().st_size > 0:
-            break
-        time.sleep(0.4)
-    if not ds_store.exists() or ds_store.stat().st_size == 0:
-        raise RuntimeError(f'Finder did not write {ds_store}')
+    from ds_store import DSStore
+    from mac_alias import Alias
+
+    bg_path = mount_point / '.background' / 'background.tiff'
+    if not bg_path.is_file():
+        raise FileNotFoundError(f'Missing DMG background inside mounted image: {bg_path}')
+
+    bg_alias = Alias.for_file(str(bg_path))
+    bounds_string = f'{{{{200, 140}}, {{{WINDOW_WIDTH}, {WINDOW_HEIGHT + TITLEBAR_HEIGHT}}}}}'
+
+    bwsp = {
+        'ShowStatusBar': False,
+        'WindowBounds': bounds_string,
+        'ContainerShowSidebar': False,
+        'PreviewPaneVisibility': False,
+        'SidebarWidth': 180,
+        'ShowTabView': False,
+        'ShowToolbar': False,
+        'ShowPathbar': False,
+        'ShowSidebar': False,
+    }
+    icvp = {
+        'viewOptionsVersion': 1,
+        'backgroundType': 2,
+        'backgroundColorRed': 0.9686,
+        'backgroundColorGreen': 0.9569,
+        'backgroundColorBlue': 0.9333,
+        'backgroundImageAlias': bg_alias.to_bytes(),
+        'gridOffsetX': 0.0,
+        'gridOffsetY': 0.0,
+        'gridSpacing': 100.0,
+        'arrangeBy': 'none',
+        'showIconPreview': True,
+        'showItemInfo': False,
+        'labelOnBottom': True,
+        'textSize': 13.0,
+        'iconSize': float(ICON_SIZE),
+        'scrollPositionX': 0.0,
+        'scrollPositionY': 0.0,
+    }
+
+    ds_store_path = mount_point / '.DS_Store'
+    with DSStore.open(str(ds_store_path), 'w+') as d:
+        d['.']['vSrn'] = ('long', 1)
+        d['.']['bwsp'] = bwsp
+        d['.']['icvp'] = icvp
+        d['.']['icvl'] = (b'type', b'icnv')
+        d[app_name]['Iloc'] = APP_ICON_POS
+        d['Applications']['Iloc'] = APPLICATIONS_ICON_POS
+
+    shutil.rmtree(mount_point / '.Trashes', ignore_errors=True)
     run('sync')
 
 
@@ -343,6 +551,7 @@ def build_dmg(
     notarize_profile: str | None,
     zip_out: Path | None,
     preview_bg: Path | None,
+    preview_mockup: Path | None,
 ) -> dict:
     app = app.resolve()
     if not (app / 'Contents/Info.plist').is_file():
@@ -373,7 +582,13 @@ def build_dmg(
         # Render multi-resolution Retina TIFF background.
         bg_dir = stage / '.background'
         bg_dir.mkdir()
-        bg_tiff = render_background_tiff(resolved_version, work, preview_bg=preview_bg)
+        bg_tiff = render_background_tiff(
+            resolved_version,
+            work,
+            preview_bg=preview_bg,
+            preview_mockup=preview_mockup,
+            app_for_mockup=app,
+        )
         shutil.copy2(bg_tiff, bg_dir / 'background.tiff')
 
         # Copy custom volume icon from app resources if present.
@@ -425,10 +640,10 @@ def build_dmg(
                     run(setfile, '-a', 'C', mount_point)
                     run(setfile, '-a', 'V', mount_point / '.VolumeIcon.icns')
                 run(setfile, '-a', 'V', mount_point / '.background')
+                run(setfile, '-a', 'E', mount_point / app.name)
 
             configure_finder_window(volume_name, app.name, mount_point)
 
-            # Remove Spotlight indexing folder if created during mount.
             fsevents = mount_point / '.fseventsd'
             if fsevents.exists():
                 shutil.rmtree(fsevents, ignore_errors=True)
@@ -486,17 +701,27 @@ def main() -> None:
     parser.add_argument('--version', help='Override displayed version string (defaults to Info.plist)')
     parser.add_argument('--sign', help='Optional codesign identity for the final .dmg')
     parser.add_argument('--notarize-profile', help='Optional notarytool keychain profile for Developer ID notarization')
-    parser.add_argument('--preview-bg', type=Path, help='Optional path to save rendered @2x background PNG for visual inspection')
-    parser.add_argument('--render-bg-only', action='store_true', help='Only render --preview-bg and exit')
+    parser.add_argument('--preview-bg', type=Path, help='Optional path to save rendered @2x background PNG')
+    parser.add_argument('--preview-mockup', type=Path, help='Optional path to save @2x Finder mockup PNG with icons')
+    parser.add_argument('--render-bg-only', action='store_true', help='Only render preview image(s) and exit')
     args = parser.parse_args()
 
     if args.render_bg_only:
-        if not args.preview_bg:
-            parser.error('--render-bg-only requires --preview-bg')
+        if not args.preview_bg and not args.preview_mockup:
+            parser.error('--render-bg-only requires --preview-bg or --preview-mockup')
         with tempfile.TemporaryDirectory(prefix='momo-dmg-bg-') as temp:
             ver = args.version or (read_app_version(args.app) if args.app.exists() else '0.8.34')
-            render_background_tiff(ver, Path(temp), preview_bg=args.preview_bg)
-        print(json.dumps({'preview_bg': str(args.preview_bg.resolve())}))
+            render_background_tiff(
+                ver,
+                Path(temp),
+                preview_bg=args.preview_bg,
+                preview_mockup=args.preview_mockup,
+                app_for_mockup=args.app if args.app.exists() else None,
+            )
+        print(json.dumps({
+            'preview_bg': str(args.preview_bg.resolve()) if args.preview_bg else None,
+            'preview_mockup': str(args.preview_mockup.resolve()) if args.preview_mockup else None,
+        }))
         return
 
     summary = build_dmg(
@@ -508,6 +733,7 @@ def main() -> None:
         notarize_profile=args.notarize_profile,
         zip_out=args.zip_out,
         preview_bg=args.preview_bg,
+        preview_mockup=args.preview_mockup,
     )
     print(json.dumps(summary, indent=2))
 
