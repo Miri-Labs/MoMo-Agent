@@ -705,7 +705,8 @@ final class PhoneContextSync {
         try await ensureSourcesHydrated()
         let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
         for reference in attachments.compactMap(\.recording) {
-            guard reference.libraryID == archive.libraryInstanceID else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }
+            let allMacOwned = !reference.sessions.isEmpty && reference.sessions.allSatisfy { macOwnedSessions.contains($0.sessionID) }
+            guard reference.libraryID == archive.libraryInstanceID || allMacOwned else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }
             for selection in reference.sessions {
                 // Mac already owns authoritative transcripts for Mac-transcribed sessions.
                 if macOwnedSessions.contains(selection.sessionID) { continue }
@@ -749,10 +750,10 @@ final class PhoneContextSync {
     /// Sends a deletion tombstone to Mac for a deleted Mac-authoritative recording so Mac removes it too.
     /// Increments `generation` (matching `SourceEnvelope.tombstone()`) so explicit user deletion always
     /// supersedes any concurrent speaker-relabel version bumps on Mac.
-    func tombstoneMacSession(_ sessionID: UUID, generation: Int64, version: Int64, recordedAt: Date) async {
+    func tombstoneMacSession(_ sessionID: UUID, generation: Int64, version: Int64, recordedAt: Date, libraryID: UUID? = nil) async {
         let nextGen = max(1, generation) + 1
         let tombstone = SourceEnvelope(
-            library: archive.libraryInstanceID,
+            library: libraryID ?? archive.libraryInstanceID,
             session: sessionID,
             device: deviceID,
             generation: nextGen,

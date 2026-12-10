@@ -508,6 +508,20 @@ final class PhoneRuntime {
         return (try? await archive.resolveCurrentSpeakerSources(sources)) ?? sources
     }
 
+    func discussionLibraryID(for sources: [SourceReference]) async -> UUID {
+        let sessionIDs = Set(sources.map(\.sessionID))
+        guard !sessionIDs.isEmpty else { return archive.libraryInstanceID }
+        var resolvedLibraries = Set<UUID>()
+        for sessionID in sessionIDs {
+            if let remoteLib = try? await archive.remoteSourceLibraryID(forSession: sessionID) {
+                resolvedLibraries.insert(remoteLib)
+            } else {
+                resolvedLibraries.insert(archive.libraryInstanceID)
+            }
+        }
+        return resolvedLibraries.count == 1 ? (resolvedLibraries.first ?? archive.libraryInstanceID) : archive.libraryInstanceID
+    }
+
     private func flushPendingSummariesIfNeeded() {
         guard pendingSummariesRefresh else { return }
         pendingSummariesRefresh = false
@@ -693,6 +707,7 @@ final class PhoneRuntime {
     func delete(sessionID: UUID) async throws {
         await playback.stop()
         let wasMacOwned = (try? await archive.macAuthoritativeSessionIDs().contains(sessionID)) ?? false
+        let preDeleteRemoteLibraryID = try? await archive.remoteSourceLibraryID(forSession: sessionID)
         let preDeleteSummary = try? await archive.recordingSummary(sessionID: sessionID)
         do { _ = try await archive.deleteSession(id: sessionID) }
         catch {
@@ -707,7 +722,8 @@ final class PhoneRuntime {
                 sessionID,
                 generation: summary.generation,
                 version: summary.transcriptVersion,
-                recordedAt: summary.recordedAt
+                recordedAt: summary.recordedAt,
+                libraryID: preDeleteRemoteLibraryID
             )
         }
         receiver.clearDeletedStatus(sessionID: sessionID)

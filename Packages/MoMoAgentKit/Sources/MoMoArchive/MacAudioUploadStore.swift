@@ -74,6 +74,34 @@ public struct MacRemoteTranscriptSpanInput: Sendable, Equatable {
     }
 }
 
+public struct MacRemoteAudioChunkInput: Sendable, Equatable {
+    public let chunkID: UUID
+    public let sequence: Int
+    public let recordedAt: Date
+    public let durationSeconds: Double
+    public let codec: String
+    public let byteCount: Int64
+    public let existsOnMac: Bool
+
+    public init(
+        chunkID: UUID,
+        sequence: Int,
+        recordedAt: Date,
+        durationSeconds: Double,
+        codec: String,
+        byteCount: Int64,
+        existsOnMac: Bool
+    ) {
+        self.chunkID = chunkID
+        self.sequence = sequence
+        self.recordedAt = recordedAt
+        self.durationSeconds = durationSeconds
+        self.codec = codec
+        self.byteCount = byteCount
+        self.existsOnMac = existsOnMac
+    }
+}
+
 extension ArchiveStore {
     /// Returns locally stored audio chunks that need to be uploaded to Mac:
     /// - All chunks that have not yet been transcribed (`j.state IS NULL OR j.state != 'complete'`)
@@ -582,6 +610,291 @@ extension ArchiveStore {
             }
         }
         return result
+    }
+
+    /// Returns session IDs explicitly deleted on this iPhone so Mac historical restore never resurrects them.
+    public func localDeletedSessionIDs() throws -> Set<UUID> {
+        let rows = try database.rows("SELECT id FROM sessions WHERE deleted = 1")
+        var result = Set<UUID>()
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            if let id = try? row.requireUUID(0) {
+                result.insert(id)
+            }
+        }
+        return result
+    }
+
+    /// Returns the authoritative Mac `source_id` (`<library_id>/<session_id>`) persisted for a session, if any.
+    public func remoteSourceID(forSession sessionID: UUID) throws -> String? {
+        try database.rows("""
+            SELECT u.remote_source_id
+            FROM chunks c
+            JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            WHERE c.session_id = ?
+              AND u.upload_state = 'uploaded'
+              AND u.remote_source_id IS NOT NULL
+              AND u.remote_source_id != ''
+            LIMIT 1
+            """, [.text(sessionID.uuidString)]).first?.string(0)
+    }
+
+    /// Returns the `<library_id>` UUID prefix of a session's authoritative Mac `source_id`, if any.
+    public func remoteSourceLibraryID(forSession sessionID: UUID) throws -> UUID? {
+        guard let sid = try remoteSourceID(forSession: sessionID) else { return nil }
+        let parts = sid.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2 else { return nil }
+        return UUID(uuidString: String(parts[0]))
+    }
+
+    /// Returns a map from `sessionID` to persisted Mac `remote_source_id` across all Mac-owned sessions.
+    public func macRestoredSourceIDsBySession() throws -> [UUID: String] {
+        let rows = try database.rows("""
+            SELECT DISTINCT c.session_id, u.remote_source_id
+            FROM chunks c
+            JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            WHERE u.upload_state = 'uploaded'
+              AND u.remote_source_id IS NOT NULL
+              AND u.remote_source_id != ''
+            """)
+        var result: [UUID: String] = [:]
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            if let sid = try? row.requireUUID(0), let remoteID = row.string(1), !remoteID.isEmpty {
+                result[sid] = remoteID
+            }
+        }
+        return result
+    }
+
+    /// Restores a historical Mac-authoritative recording onto a freshly installed / migrated iPhone
+    /// (e.g. TestFlight switch or new phone) without requiring local audio files:
+    /// - Creates `sessions`, `epochs`, `chunks` (`retention = 'expired'`), settled `transcription_jobs`
+    ///   (`state = 'complete'`), and `mac_audio_uploads` (`upload_state = 'uploaded'`, `remote_source_id`).
+    /// - Sessions whose chunks exist on Mac receive real chunk UUIDs and non-empty `remote_sha256`
+    ///   so on-demand Mac streaming playback works immediately; transcript-only sessions receive a single
+    ///   anchor chunk with `remote_sha256 = NULL` so Timeline renders full searchable text cleanly.
+    /// - Never resurrects a locally deleted session and never marks restored chunks for re-upload.
+    public func restoreMacRemoteSession(
+        sessionID: UUID,
+        remoteSourceID: String,
+        spans: [MacRemoteTranscriptSpanInput],
+        remoteAudioChunks: [MacRemoteAudioChunkInput] = [],
+        macGeneration: Int64? = nil,
+        macVersion: Int64? = nil
+    ) throws {
+        guard !spans.isEmpty else { return }
+        if let existing = try database.rows("SELECT deleted FROM sessions WHERE id = ?", [.text(sessionID.uuidString)]).first {
+            guard (existing.integer(0) ?? 0) == 0 else { return }
+            try cacheMacRemoteTranscript(
+                sessionID: sessionID,
+                spans: spans,
+                macGeneration: macGeneration,
+                macVersion: macVersion
+            )
+            return
+        }
+
+        let normalizedSourceID = remoteSourceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawOffset = spans.compactMap(\.timezoneOffset).first ?? TimeZone.current.secondsFromGMT()
+        let timezoneOffset = max(-50_400, min(50_400, rawOffset))
+        let timebaseHz = 16_000.0
+        let validRemoteChunks = remoteAudioChunks
+            .filter { $0.existsOnMac && $0.recordedAt.timeIntervalSince1970.isFinite }
+            .sorted { lhs, rhs in
+                if lhs.recordedAt != rhs.recordedAt { return lhs.recordedAt < rhs.recordedAt }
+                if lhs.sequence != rhs.sequence { return lhs.sequence < rhs.sequence }
+                return lhs.chunkID.uuidString < rhs.chunkID.uuidString
+            }
+
+        let earliestSpan = spans.map(\.recordedAt).min() ?? Date()
+        let latestSpan = spans.map { $0.endAt ?? $0.recordedAt.addingTimeInterval(1.5) }.max() ?? earliestSpan.addingTimeInterval(1.5)
+        let earliestChunk = validRemoteChunks.first?.recordedAt
+        let epochAnchor = earliestChunk.map { min($0, earliestSpan) } ?? earliestSpan
+        let anchorSeconds = epochAnchor.timeIntervalSince1970
+        guard anchorSeconds.isFinite else { return }
+
+        struct PlannedChunk {
+            let chunkID: UUID
+            let sequence: Int64
+            let frames: FrameRange
+            let codec: AudioCodec
+            let byteCount: Int64
+            let sealedAt: Date
+            let playableOnMac: Bool
+        }
+
+        var planned: [PlannedChunk] = []
+        var seenChunkIDs = Set<UUID>()
+        var nextFreeFrame: Int64 = 0
+
+        if !validRemoteChunks.isEmpty {
+            planned.reserveCapacity(validRemoteChunks.count)
+            for (idx, chunk) in validRemoteChunks.enumerated() {
+                guard seenChunkIDs.insert(chunk.chunkID).inserted else { continue }
+                let offsetSec = max(0.0, chunk.recordedAt.timeIntervalSince(epochAnchor))
+                let rawStart = Int64((offsetSec * timebaseHz).rounded())
+                let startFrame = max(nextFreeFrame, rawStart)
+                let durSec = max(0.1, chunk.durationSeconds.isFinite ? chunk.durationSeconds : 1.0)
+                let frameCount = max(1_600, Int64((durSec * timebaseHz).rounded()))
+                let range = try FrameRange(start: startFrame, count: frameCount)
+                nextFreeFrame = range.end
+                let lowerCodec = chunk.codec.lowercased()
+                let codec: AudioCodec = (lowerCodec.contains("aac") || lowerCodec.contains("m4a")) ? .aac : .pcmInt16
+                let sealed = chunk.recordedAt.addingTimeInterval(durSec)
+                planned.append(PlannedChunk(
+                    chunkID: chunk.chunkID,
+                    sequence: Int64(max(0, chunk.sequence >= 0 ? chunk.sequence : idx)),
+                    frames: range,
+                    codec: codec,
+                    byteCount: max(1, chunk.byteCount),
+                    sealedAt: sealed.timeIntervalSince1970.isFinite ? sealed : epochAnchor,
+                    playableOnMac: true
+                ))
+            }
+        }
+
+        if planned.isEmpty {
+            let totalSec = max(1.0, latestSpan.timeIntervalSince(epochAnchor) + 1.0)
+            let totalFrames = max(16_000, Int64((totalSec * timebaseHz).rounded()))
+            let range = try FrameRange(start: 0, count: totalFrames)
+            nextFreeFrame = range.end
+            planned.append(PlannedChunk(
+                chunkID: sessionID,
+                sequence: 0,
+                frames: range,
+                codec: .aac,
+                byteCount: 1,
+                sealedAt: latestSpan.timeIntervalSince1970.isFinite ? latestSpan : epochAnchor,
+                playableOnMac: false
+            ))
+        }
+
+        let initialGeneration = max(1, macGeneration ?? 1)
+        let epochID = sessionID
+        let nowSeconds = Date().timeIntervalSince1970
+
+        try database.transaction {
+            guard try database.rows("SELECT 1 FROM sessions WHERE id = ?", [.text(sessionID.uuidString)]).isEmpty else {
+                return
+            }
+            try database.execute("""
+                INSERT INTO sessions(id, source_device, recorded_at, generation, source_kind, document_directory)
+                VALUES(?, ?, ?, ?, 'watch', NULL)
+                """, [
+                .text(sessionID.uuidString),
+                .text(receiverDeviceID.uuidString),
+                .double(anchorSeconds),
+                .integer(initialGeneration)
+            ])
+            try database.execute("""
+                INSERT INTO epochs(id, session_id, timebase, max_received_end_frame, wall_clock_anchor, timezone_offset)
+                VALUES(?, ?, ?, ?, ?, ?)
+                """, [
+                .text(epochID.uuidString),
+                .text(sessionID.uuidString),
+                .double(timebaseHz),
+                .integer(nextFreeFrame),
+                .double(anchorSeconds),
+                .integer(Int64(timezoneOffset))
+            ])
+
+            var insertedAnyChunk = false
+            for item in planned {
+                guard try database.rows("SELECT 1 FROM chunks WHERE id = ?", [.text(item.chunkID.uuidString)]).isEmpty else {
+                    continue
+                }
+                let syntheticSHA = ContentHash.sha256(Data("mac-remote-chunk:\(item.chunkID.uuidString.lowercased())".utf8))
+                let manifest = try ChunkManifest(
+                    sessionID: sessionID,
+                    epochID: epochID,
+                    chunkID: item.chunkID,
+                    sourceDeviceID: receiverDeviceID,
+                    sourceBuild: "mac-remote-restore",
+                    sequence: item.sequence,
+                    frames: item.frames,
+                    timebaseHz: timebaseHz,
+                    wallClockAnchor: epochAnchor,
+                    timezoneOffset: timezoneOffset,
+                    codec: item.codec,
+                    sampleRate: timebaseHz,
+                    channels: 1,
+                    decodedFrameCount: item.frames.count,
+                    primingFrames: 0,
+                    paddingFrames: 0,
+                    byteCount: item.byteCount,
+                    audioSHA256: syntheticSHA,
+                    sealedAt: item.sealedAt,
+                    representation: .full,
+                    sourceRanges: [item.frames],
+                    sourceKind: .watch
+                )
+                let envelope = try ManifestEnvelope(manifest: manifest)
+                let ext = item.codec == .aac ? "m4a" : "wav"
+                let relative = "Library/Application Support/MoMoAgent/Audio/\(sessionID.uuidString)/\(item.chunkID.uuidString).\(ext)"
+                try database.execute("""
+                    INSERT INTO chunks(
+                        id, session_id, epoch_id, manifest, manifest_hash, audio_hash, relative_path,
+                        start_frame, end_frame, byte_count, retention, sealed_at, wall_clock_anchor,
+                        timezone_offset, timebase_hz
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'expired', ?, ?, ?, ?)
+                    """, [
+                    .text(item.chunkID.uuidString),
+                    .text(sessionID.uuidString),
+                    .text(epochID.uuidString),
+                    .blob(envelope.manifestData),
+                    .text(envelope.manifestSHA256),
+                    .text(manifest.audioSHA256),
+                    .text(relative),
+                    .integer(item.frames.start),
+                    .integer(item.frames.end),
+                    .integer(item.byteCount),
+                    .double(item.sealedAt.timeIntervalSince1970),
+                    .double(anchorSeconds),
+                    .integer(Int64(timezoneOffset)),
+                    .double(timebaseHz)
+                ])
+                try database.execute("""
+                    INSERT INTO transcription_jobs(id, chunk_id, generation, state, error_code)
+                    VALUES(?, ?, ?, 'complete', NULL)
+                    """, [
+                    .text(item.chunkID.uuidString),
+                    .text(item.chunkID.uuidString),
+                    .integer(initialGeneration)
+                ])
+                try database.execute("""
+                    INSERT INTO mac_audio_uploads(
+                        chunk_id, upload_state, remote_sha256, remote_source_id, uploaded_at,
+                        last_error, retry_count, next_retry_at
+                    ) VALUES(?, 'uploaded', ?, ?, ?, NULL, 0, NULL)
+                    """, [
+                    .text(item.chunkID.uuidString),
+                    item.playableOnMac ? .text(syntheticSHA) : .null,
+                    .text(normalizedSourceID),
+                    .double(nowSeconds)
+                ])
+                insertedAnyChunk = true
+            }
+            guard insertedAnyChunk else {
+                // Clean up empty session/epoch if every chunk ID collided with another session.
+                try database.execute("DELETE FROM epochs WHERE id = ?", [.text(epochID.uuidString)])
+                try database.execute("DELETE FROM sessions WHERE id = ?", [.text(sessionID.uuidString)])
+                return
+            }
+            try database.execute("""
+                UPDATE epochs SET
+                    min_chunk_rowid = (SELECT rowid FROM chunks WHERE epoch_id = ? ORDER BY start_frame ASC, rowid ASC LIMIT 1),
+                    max_received_end_frame = COALESCE((SELECT MAX(end_frame) FROM chunks WHERE epoch_id = ?), max_received_end_frame)
+                WHERE id = ?
+                """, [.text(epochID.uuidString), .text(epochID.uuidString), .text(epochID.uuidString)])
+        }
+
+        try cacheMacRemoteTranscript(
+            sessionID: sessionID,
+            spans: spans,
+            macGeneration: macGeneration,
+            macVersion: macVersion
+        )
     }
 
     /// Caches a Mac-authoritative transcript into the local iPhone SQLite archive via `storeDocument`
