@@ -377,7 +377,6 @@ private struct RemoteConversationView: View {
             active: active,
             editingState: composerEditingState,
             store: store,
-            agent: agent,
             library: library,
             watchStatus: watchStatus,
             requestWatchStatus: requestWatchStatus,
@@ -433,7 +432,6 @@ private struct RemoteIdentityHeader: View {
     let active: Bool
     let editingState: ComposerEditingState
     let store: RemoteTaskStore
-    let agent: PhoneRemoteAgent
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?

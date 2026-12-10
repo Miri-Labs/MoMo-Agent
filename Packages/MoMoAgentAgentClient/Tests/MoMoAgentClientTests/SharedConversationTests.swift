@@ -996,7 +996,7 @@ import XCTest
         XCTAssertNotNil(store.tasks.first(where: { $0.id == firstID })?.admittedAt)
 
         // Verify opt-in SSE `domains=1` dispatches ephemeral `resource.changed` without advancing eventCursor.
-        var invalidated: [String] = []
+        var invalidated: [ConversationDomainResource] = []
         store.onResourceInvalidated = { invalidated.append($0) }
         store.foreground()
         defer { store.background() }
@@ -1004,10 +1004,75 @@ import XCTest
         while invalidated.count < 2, ContinuousClock.now < eventDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(invalidated, ["illustrations", "transcripts"])
+        XCTAssertEqual(invalidated, [.illustrations, .transcripts])
         let sawDomains = await wire.sawDomainsOptIn
         XCTAssertTrue(sawDomains)
         XCTAssertEqual(store.eventCursor, 0, "Ephemeral resource.changed hints must never mutate durable eventCursor")
+    }
+
+    func testUpgradedJournalActivatesDomainEventsAndOfflineBacklogStaysFIFOAndStopsOnDeadLink() async throws {
+        // 1. Upgraded journal: cached conversation has domainEvents == nil -> foreground() MUST refresh contract and subscribe with domains=1.
+        let (wire, connection, client, folder) = try fixture()
+        await wire.setMessageContract(retention: 86400)
+        await wire.enableConversationEventsWithoutDomains()
+        let journal = folder.appendingPathComponent("upgraded.json")
+        let oldStore = try RemoteTaskStore(file: journal, connection: connection, client: client)
+        await oldStore.refresh()
+        XCTAssertEqual(oldStore.conversation?.capabilities.conversationEvents, true)
+        XCTAssertNil(oldStore.conversation?.capabilities.domainEvents)
+        oldStore.retire()
+
+        // Mac upgrades to advertise domain_events = true; reopened store discovers it on foreground().
+        await wire.enableDomainEvents()
+        let upgraded = try RemoteTaskStore(file: journal, connection: connection, client: client)
+        upgraded.foreground()
+        let upgradeDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await wire.sawDomainsOptIn), ContinuousClock.now < upgradeDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let sawDomainsAfterUpgrade = await wire.sawDomainsOptIn
+        XCTAssertTrue(sawDomainsAfterUpgrade, "Upgraded iPhones with cached journals must re-fetch contract and opt into domains=1")
+        XCTAssertEqual(upgraded.conversation?.capabilities.domainEvents, true)
+        upgraded.background()
+
+        // 2. Dead link stops after the first task fails (including its single idempotent repair retry)
+        //    instead of hammering subsequent pending tasks in the outbox.
+        await wire.loseNextReceipts(10)
+        upgraded.setDraft("Offline #1"); let m1 = try upgraded.enqueue()
+        upgraded.setDraft("Offline #2"); let m2 = try upgraded.enqueue()
+        upgraded.setDraft("Offline #3"); let m3 = try upgraded.enqueue()
+        await upgraded.refresh(userInitiated: true)
+        XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m1 })?.firstAttemptAt)
+        XCTAssertNil(upgraded.tasks.first(where: { $0.id == m2 })?.firstAttemptAt,
+                     "A dead link must stop after the first failed task rather than hammering subsequent outbox tasks")
+        XCTAssertNil(upgraded.tasks.first(where: { $0.id == m3 })?.firstAttemptAt,
+                     "A dead link must stop after the first failed task rather than hammering subsequent outbox tasks")
+
+        // 3. Reconnect (`retryConnection(ifNeeded: true)`) while foreground() is draining offline M1
+        //    must preserve strict FIFO (never dispatch M2 ahead of M1).
+        await wire.loseNextReceipts(0)
+        await wire.holdFirstPost()
+        upgraded.foreground()
+        defer { upgraded.background() }
+        let holdDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await wire.firstPostHeld), ContinuousClock.now < holdDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let held = await wire.firstPostHeld
+        XCTAssertTrue(held)
+        let sendsWhileHeld = await wire.sends
+        await upgraded.retryConnection(ifNeeded: true)
+        let sendsAfterReconnectProbe = await wire.sends
+        XCTAssertEqual(sendsAfterReconnectProbe, sendsWhileHeld,
+                       "Reconnect sweep must stay single-lane FIFO while an offline backlog message is in flight")
+        XCTAssertNil(upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt)
+        await wire.releaseFirstPost()
+        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt == nil, ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m1 })?.admittedAt)
+        XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt)
     }
 }
 
@@ -1026,9 +1091,11 @@ private actor SharedWire: AgentTransport {
     var firstPostContinuation: CheckedContinuation<Void, Never>?
     func holdFirstPost() { shouldHoldFirstPost = true; firstPostHeld = false }
     func releaseFirstPost() { shouldHoldFirstPost = false; firstPostContinuation?.resume(); firstPostContinuation = nil }
+    var conversationEventsEnabled = false
     var domainEventsEnabled = false
     var sawDomainsOptIn = false
-    func enableDomainEvents() { domainEventsEnabled = true; messageRetention = 86400 }
+    func enableConversationEventsWithoutDomains() { conversationEventsEnabled = true; domainEventsEnabled = false; messageRetention = 86400 }
+    func enableDomainEvents() { conversationEventsEnabled = true; domainEventsEnabled = true; messageRetention = 86400 }
     var requests = 0
     var textEvents = false
     func enableTextEvents() { textEvents = true }
@@ -1105,8 +1172,10 @@ private actor SharedWire: AgentTransport {
                 var capabilities = value["capabilities"] as! [String: Any]
                 capabilities["message_idempotency"] = ["supported": true, "durable": true, "retention_seconds": messageRetention]
                 capabilities["message_streaming"] = submissionStream
-                if domainEventsEnabled {
+                if conversationEventsEnabled {
                     capabilities["conversation_events"] = true
+                }
+                if domainEventsEnabled {
                     capabilities["domain_events"] = true
                 }
                 value["capabilities"] = capabilities

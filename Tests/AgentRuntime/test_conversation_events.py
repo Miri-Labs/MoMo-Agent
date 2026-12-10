@@ -157,6 +157,10 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
             pushed = await self.frame(opt_in_stream, 'resource.changed')
             self.assertEqual('illustrations', pushed['resource'])
             self.assertNotIn('cursor', pushed)
+            self.store.events.publish_ephemeral('resource.changed', {'resource': 'today'})
+            pushed_today = await self.frame(opt_in_stream, 'resource.changed')
+            self.assertEqual('today', pushed_today['resource'])
+            self.assertNotIn('cursor', pushed_today)
             # Legacy subscriber without domains=1 receives heartbeat, never resource.changed.
             legacy_next = await self.frame(legacy_stream)
             self.assertEqual('heartbeat', legacy_next['kind'])

@@ -795,5 +795,12 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             isAuthenticationRequired: true
         )
         XCTAssertTrue(authExpired.showsActionableBanner)
+
+        // Store-level definite outages (.unavailable / .authenticationRequired) MUST always surface
+        // even while connectionManager still reports a calm connecting/silent-retry status.
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .ready, connectionStatus: initialConnecting))
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: silentRetry))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: initialConnecting))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: initialConnecting))
     }
 }

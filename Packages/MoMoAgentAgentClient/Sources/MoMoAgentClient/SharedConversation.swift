@@ -1,5 +1,14 @@
 import Foundation
 
+public enum ConversationDomainResource: String, CaseIterable, Sendable {
+    case illustrations
+    case memories
+    case summaries
+    case today
+    case transcripts
+    case voiceprints
+}
+
 public struct SharedConversation: Codable, Sendable, Equatable {
     public let conversationID: String
     public let sessionID: String

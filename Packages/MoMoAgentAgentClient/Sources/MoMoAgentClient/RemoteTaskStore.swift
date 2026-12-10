@@ -253,6 +253,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var warming: Task<Void, Never>?
     @ObservationIgnored private var eventTaskIDs: [UUID: UUID] = [:]
     @ObservationIgnored private var inFlightSubmissions: Set<UUID> = []
+    @ObservationIgnored private var freshUserTaskIDs: Set<UUID> = []
     @ObservationIgnored private var serialSubmissionInFlight = false
     @ObservationIgnored private var cachedCapabilities: (value: AgentCapabilities, until: Date)?
     @ObservationIgnored private var loadingCapabilities: Task<AgentCapabilities, Error>?
@@ -268,10 +269,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
     /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
-    @ObservationIgnored public var onResourceInvalidated: ((String) -> Void)?
-    public var isReceivingDomainEvents: Bool {
-        subscription?.isConnected == true && conversation?.capabilities.domainEvents == true
-    }
+    @ObservationIgnored public var onResourceInvalidated: ((ConversationDomainResource) -> Void)?
     @ObservationIgnored private let now: () -> Date
     #if DEBUG
     @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
@@ -923,6 +921,9 @@ public final class RemoteTaskStore {
         if consumingDraft {
             draft = ""; draftAttachments = []; steeringTarget = nil; draftExternalRevision &+= 1
         }
+        if connectionState == .ready, canSubmitConcurrently(task) {
+            freshUserTaskIDs.insert(task.id)
+        }
         return task.id
     }
 
@@ -944,7 +945,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil)
+            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil)
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -1001,6 +1002,7 @@ public final class RemoteTaskStore {
         if cancelInFlightPost {
             for post in pendingMessagePosts.values { post.cancel() }
         }
+        freshUserTaskIDs.removeAll()
         eventTaskIDs.removeAll()
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
@@ -1051,7 +1053,8 @@ public final class RemoteTaskStore {
         guard canContactServer, !serverIsThrottling else { return }
         // Path changes can arrive during the handshake or while the peer is sending.
         if ifNeeded, connectionState != .unavailable, let subscription, subscription.isRunning, !subscription.isBackingOff {
-            await refresh(userInitiated: true)
+            nextConnectionAttempt = nil
+            await refresh()
             return
         }
         subscription?.stop(); subscription = nil
@@ -1433,25 +1436,35 @@ public final class RemoteTaskStore {
 
     private func deliverPending(userInitiated: Bool = false) async {
         guard canContactServer, !serverIsThrottling else { return }
-        if !userInitiated, nextConnectionAttempt != nil { return }
-        // Background sweeps stay single-lane so offline backlogs drain in strict FIFO order.
-        // Explicit user sends bypass already-in-flight independent submissions via `inFlightSubmissions`
-        // so a hung socket or large attachment upload never head-of-line blocks the next text message.
+        if nextConnectionAttempt != nil {
+            freshUserTaskIDs.removeAll()
+            return
+        }
+        // Background & reconnect sweeps stay single-lane so offline backlogs drain in strict FIFO order.
+        // Freshly enqueued plain-text user sends bypass already-in-flight independent submissions via
+        // `inFlightSubmissions` so a hung socket or attachment upload never head-of-line blocks chat.
         if !userInitiated && (!inFlightSubmissions.isEmpty || serialSubmissionInFlight) { return }
         var attempted: Set<UUID> = []
         while let next = tasks.first(where: { task in
-            task.run == nil
+            let laneBusy = !inFlightSubmissions.isEmpty || serialSubmissionInFlight
+            let allowedWhileBusy = userInitiated && canSubmitConcurrently(task) && freshUserTaskIDs.contains(task.id)
+            return task.run == nil
                 && task.steeringRecovered != true
                 && !task.needsReview
                 && !inFlightSubmissions.contains(task.id)
                 && !attempted.contains(task.id)
+                && (!laneBusy || allowedWhileBusy)
                 && (canSubmitConcurrently(task) || !serialSubmissionInFlight)
                 && (!task.deliveryFailed || (!task.needsReview && connectionState != .unavailable) || task.backgroundMessageIDs != nil)
                 && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
         }) {
             guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
-            if !userInitiated, nextConnectionAttempt != nil { return }
+            if nextConnectionAttempt != nil {
+                freshUserTaskIDs.removeAll()
+                return
+            }
             attempted.insert(next.id)
+            freshUserTaskIDs.remove(next.id)
             let isConcurrent = canSubmitConcurrently(next)
             inFlightSubmissions.insert(next.id)
             if !isConcurrent { serialSubmissionInFlight = true }
@@ -1905,7 +1918,7 @@ public final class RemoteTaskStore {
         if value.kind == "heartbeat" { liveConnectionConfirmed(); return }
         if value.kind == "resource.changed" {
             liveConnectionConfirmed()
-            if let resource = value.resource, !resource.isEmpty {
+            if let raw = value.resource, let resource = ConversationDomainResource(rawValue: raw) {
                 onResourceInvalidated?(resource)
             }
             return

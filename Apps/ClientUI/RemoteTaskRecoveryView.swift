@@ -62,27 +62,39 @@ struct RemoteTaskRecoveryView: View {
         store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
     }
 
+    private var isUnavailableState: Bool {
+        !isAuthRequired && (store.connectionState == .unavailable || connectionStatus?.isUnavailable == true)
+    }
+
     private var isInitialConnecting: Bool {
-        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+        !isAuthRequired && !isWaitingForNetwork && !isUnavailableState && !pendingOutbox
             && connectionStatus?.isConnecting == true
             && connectionStatus?.isSilentRecovering != true
             && connectionStatus?.isRetrying != true
-            && connectionStatus?.isUnavailable != true
     }
 
     private var isCalmRetry: Bool {
-        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
+        !isAuthRequired && !isWaitingForNetwork && !isUnavailableState && !pendingOutbox
             && connectionStatus?.isSilentRecovering == true
     }
 
-    private var shouldShow: Bool {
+    static func shouldShowBanner(
+        storeConnectionState: RemoteTaskStore.ConnectionState,
+        connectionStatus: ConnectionStatus?
+    ) -> Bool {
         if let connectionStatus, connectionStatus.suppressCalmConnectingBanner {
             // Single source of truth for Mac-as-Backend mobile chat:
             // suppress transient connecting/silent-recovery/in-flight outbox states completely;
             // only surface definite outages (401, offline, unavailable, or sustained retry failure).
-            return isAuthRequired || connectionStatus.showsActionableBanner
+            return storeConnectionState == .authenticationRequired
+                || storeConnectionState == .unavailable
+                || connectionStatus.showsActionableBanner
         }
-        return store.connectionState != .ready || connectionStatus?.needsBanner == true
+        return storeConnectionState != .ready || connectionStatus?.needsBanner == true
+    }
+
+    private var shouldShow: Bool {
+        Self.shouldShowBanner(storeConnectionState: store.connectionState, connectionStatus: connectionStatus)
     }
 
     var body: some View {

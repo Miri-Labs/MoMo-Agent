@@ -2148,9 +2148,13 @@ class SuperAgentGateway:
 
         if force or silent or due_day() == day:
             now_ts = time.time()
+            saved_edition = False
             with suppress(Exception):
                 import interest_reading
                 interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
+                saved_edition = True
+            if saved_edition:
+                self._notify_today_changed()
             if silent:
                 log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
                 return {
@@ -2192,6 +2196,12 @@ class SuperAgentGateway:
         return web.json_response({"ok": True, **result})
 
     # ── Morning Briefing 'Related to Your Interests' Discovery ──────────────────
+
+    def _notify_today_changed(self) -> None:
+        store = getattr(self, "store", None)
+        events = getattr(store, "events", None)
+        if events is not None:
+            events.publish_ephemeral("resource.changed", {"resource": "today"})
 
     def _is_interest_reading_running(self) -> bool:
         return self._interest_reading_task is not None and not self._interest_reading_task.done()
@@ -2280,10 +2290,13 @@ class SuperAgentGateway:
 
         async def _runner() -> list | None:
             try:
-                return await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day),
                     timeout=90,
                 )
+                if result is not None:
+                    self._notify_today_changed()
+                return result
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2310,7 +2323,7 @@ class SuperAgentGateway:
 
         async def _runner() -> dict | None:
             try:
-                return await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     asyncio.to_thread(
                         interest_reading.generate_interest_reading,
                         self.data,
@@ -2319,6 +2332,9 @@ class SuperAgentGateway:
                     ),
                     timeout=240,
                 )
+                if result is not None:
+                    self._notify_today_changed()
+                return result
             except asyncio.CancelledError:
                 stop_evt.set()
                 raise
@@ -2355,6 +2371,7 @@ class SuperAgentGateway:
                 )
                 if filled:
                     log.info("Backfilled %d generated reading cover(s) for %s", filled, day)
+                    self._notify_today_changed()
                 return filled
             except asyncio.CancelledError:
                 stop_evt.set()
@@ -2433,6 +2450,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.confirm_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_delegate_today_todo(self, request: web.Request) -> web.Response:
@@ -2454,6 +2472,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.delegate_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_toggle_today_todo(self, request: web.Request) -> web.Response:
@@ -2476,6 +2495,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.toggle_todo, day, item_id, completed)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_renew_today_todo(self, request: web.Request) -> web.Response:
@@ -2497,6 +2517,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.renew_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_add_today_todo(self, request: web.Request) -> web.Response:
@@ -2524,6 +2545,7 @@ class SuperAgentGateway:
             detail=str(payload.get("detail") or ""),
             due=str(payload.get("due") or ""),
         )
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": created})
 
     async def handle_dismiss_today_todo(self, request: web.Request) -> web.Response:
@@ -2543,6 +2565,8 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
         store = interest_reading.InterestReadingStore(self.data)
         ok = await asyncio.to_thread(store.dismiss_todo, day, item_id)
+        if ok:
+            self._notify_today_changed()
         return web.json_response({"ok": ok})
 
     async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:

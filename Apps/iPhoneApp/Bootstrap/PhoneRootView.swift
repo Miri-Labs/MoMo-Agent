@@ -85,7 +85,7 @@ struct PhoneRootView: View {
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
                     openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.speechDataClient != nil },
+                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.backendDataClient != nil },
                     dictate: { [weak agent = runtime.remoteAgent] samples in
                         guard let agent else { throw ChatVoiceFailure.unavailable }
                         return try await agent.dictateAudio(samples: samples)
@@ -229,7 +229,7 @@ private struct PhoneProviderNoticeHost: View {
     }
 }
 
-/// Leaf host isolating `speechDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
+/// Leaf host isolating `backendDataClient` and `store` observations on the Transcripts tab from `PhoneRootView`.
 private struct PhoneTranscriptsTabHost: View {
     let runtime: PhoneRuntime
     let isTabSelected: Bool
@@ -241,7 +241,7 @@ private struct PhoneTranscriptsTabHost: View {
         LibraryView(
             model: runtime.library,
             playback: runtime.playback,
-            searchClient: runtime.remoteAgent.speechDataClient,
+            searchClient: runtime.remoteAgent.backendDataClient,
             uploader: runtime.uploader,
             delete: { try await runtime.delete(sessionID: $0) },
             refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },

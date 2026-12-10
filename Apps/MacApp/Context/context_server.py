@@ -756,8 +756,10 @@ class ContextService:
             return
         try:
             self.request("/momo/v1/conversation/invalidate", {"resource": resource})
-        except Exception:
-            pass
+        except urllib.error.HTTPError as error:
+            logging.warning("MoMo domain invalidation rejected (%s) for %s", error.code, resource)
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            logging.debug("MoMo domain invalidation unavailable for %s: %s", resource, error)
 
     def request(self, path, body=None, operation=None):
         headers = {"Authorization": "Bearer " + self.key, "Content-Type": "application/json",
@@ -846,8 +848,14 @@ class ContextService:
             try:
                 job = recording_summary.next_job(store)
                 if job:
+                    before = (job["state"], job["result"], job["error"])
                     recording_summary.advance(store, job, self.request)
-                    self.notify_domain_changed("summaries")
+                    after = store.db.execute(
+                        "SELECT state, result, error FROM recording_summaries WHERE id=?",
+                        (job["id"],),
+                    ).fetchone()
+                    if after is not None and (after["state"], after["result"], after["error"]) != before:
+                        self.notify_domain_changed("summaries")
             except Exception as error:
                 logging.error('MoMo summary dispatch failed: %s', type(error).__name__)
             finally:
