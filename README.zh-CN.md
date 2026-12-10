@@ -8,7 +8,7 @@
 
 *Local-First · Mac-as-Backend 架构 · 本地 CoreML 语音与环境感知永久免费 · 会自己生长与整理的长期记忆*
 
-[![Version](https://img.shields.io/badge/version-v0.8.34-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.35-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20模型包-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
@@ -94,7 +94,7 @@ Gmail 和 Outlook 是可选的数据源。启用后，Composio 托管邮箱 OAut
 
 完整的真机签名、端侧语音模型下载与常见问题排查，请参阅 [**`install.md`**](./install.md)。
 
-**Mac 上已经装好了 MoMo？** 可在 [官网下载页](https://momoagent.im/download/) 或 [GitHub Releases](https://github.com/Miri-Labs/MoMo-Agent/releases) 获取 Apple Silicon Mac `.dmg` 安装包。iPhone 与 Apple Watch 的 TestFlight 公测即将开放；在此之前可按下面的第 1、3 步从源码安装手机与手表端。
+**Mac 上已经装好了 MoMo？** 可在 [官网下载页](https://momoagent.im/download/) 或 [GitHub Releases](https://github.com/Miri-Labs/MoMo-Agent/releases) 获取开箱即用的 Apple Silicon Mac `.dmg` 安装包，iPhone 与 Apple Watch 端可直接通过 [TestFlight 公测链接](https://testflight.apple.com/join/CyXeY2MP) 安装（也可按下面第 1、3 步从源码构建）。
 
 #### 准备条件
 1. **设备**：一台 Mac（`macOS 15.0+`，推荐 Apple Silicon）、一部 iPhone（`iOS 18.0+`），以及一块 Apple Watch（`watchOS 10.0+`，或蓝牙耳机）。
