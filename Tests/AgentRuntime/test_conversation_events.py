@@ -37,6 +37,13 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
         async def snapshot(request):
             return web.json_response({'history': 'conversation' * 10_000})
         app.router.add_get('/momo/v1/conversation/snapshot', snapshot)
+        async def audio_chunks(request):
+            items = [{'chunk_id': f'chunk-{i}', 'path': '/Users/example/MoMoAgent/audio/' + ('x' * 64), 'exists': True} for i in range(400)]
+            return web.json_response({'source_id': request.query.get('source_id', ''), 'chunks': items})
+        async def audio_chunks_post(_req):
+            return web.json_response({'accepted': True})
+        app.router.add_get('/v1/audio/chunks', audio_chunks)
+        app.router.add_post('/v1/audio/chunks', audio_chunks_post)
         self.native = TestServer(app); await self.native.start_server()
         self.session = ClientSession()
         service = AccessService.__new__(AccessService); service.tunnel = SimpleNamespace(enabled=True)
@@ -73,6 +80,23 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
                 body = await compressed.read()
                 self.assertLess(len(body), len(original))
                 self.assertEqual(gzip.decompress(body), original)
+
+    async def test_audio_chunks_list_get_uses_gzip_while_post_stays_plain(self):
+        url = self.public.make_url('/context/v1/audio/chunks?source_id=lib/sess')
+        async with ClientSession(auto_decompress=False) as client:
+            async with client.get(url, headers={**self.headers, 'Accept-Encoding': 'identity'}) as plain:
+                self.assertEqual(plain.status, 200)
+                self.assertNotIn('Content-Encoding', plain.headers)
+                original = await plain.read()
+            async with client.get(url, headers={**self.headers, 'Accept-Encoding': 'gzip'}) as compressed:
+                self.assertEqual(compressed.status, 200)
+                self.assertEqual(compressed.headers['Content-Encoding'], 'gzip')
+                body = await compressed.read()
+                self.assertLess(len(body) * 4, len(original))
+                self.assertEqual(gzip.decompress(body), original)
+            async with client.post(url, headers={**self.headers, 'Accept-Encoding': 'gzip'}, data=b'{}') as post_resp:
+                self.assertEqual(post_resp.status, 200)
+                self.assertNotIn('Content-Encoding', post_resp.headers)
 
     async def test_two_independent_posts_and_background_reply_share_one_subscription(self):
         async with self.session.get(self.public.make_url('/momo/v1/conversation/subscribe?after=0'),headers=self.headers) as stream:

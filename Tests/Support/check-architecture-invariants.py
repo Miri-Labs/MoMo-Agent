@@ -1177,6 +1177,30 @@ def main() -> int:
         "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
     )
 
+    # 31. Horizontal day-pager prepend anti-blank alignment + fresh-install audio restore & gzip invariants
+    check(
+        "expectedContentWidth" in library_view_swift
+        and "page.scrollTo(x: targetX)" in library_view_swift
+        and "Task { @MainActor in\n                        syncPagerToSelectedDayIfNeeded()" in library_view_swift
+        and "expectedContentWidth" in today_view_swift
+        and "scrollPosition.scrollTo(x: targetX)" in today_view_swift,
+        "LibraryView & TodayMagazineView: horizontal day pagers must verify contentWidth against days.count, defer geometry sync off-frame, and align via deterministic scrollTo(x:) when earlier days are prepended",
+    )
+    speech_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")
+    check(
+        "try? await client.sourceAudioChunks(" not in uploader
+        and "fetchRemoteAudioChunksForRestore(" in uploader
+        and "macRestoredPlaceholderSessions(" in uploader
+        and "upgradeRestoredSessionAudioChunks(" in uploader
+        and "public func sourceAudioChunks(sourceID: String, timeout: TimeInterval = 30)" in speech_client_swift
+        and "bypassDataChannel: true" in speech_client_swift.split("public func sourceAudioChunks(")[1][:400],
+        "AudioUploadCoordinator & SpeechBackendClient: sourceAudioChunks must set explicit timeout + bypassDataChannel, never swallow cancellation/transport failures via try?, and self-heal unverified placeholder sessions",
+    )
+    check(
+        "path == '/context/v1/audio/chunks' and request.method == 'GET'" in access,
+        "access_server.py: GET /context/v1/audio/chunks must enable gzip compression so full-day chunk lists stay well below Relay 512 KB cap",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
