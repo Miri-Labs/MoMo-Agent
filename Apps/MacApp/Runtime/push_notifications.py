@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -12,16 +13,42 @@ from urllib.parse import urlsplit
 from aiohttp import ClientSession, ClientTimeout, web
 
 TOPIC = 'com.momoagent.ios.beta'
-TOPICS = frozenset((TOPIC, 'com.momoagent.ios'))
+PUBLIC_TOPIC = 'com.xiyee.momoagent.ios'
+TOPICS = frozenset((TOPIC, 'com.momoagent.ios', PUBLIC_TOPIC))
+DEFAULT_GATEWAY_URL = 'https://push.momoagent.im'
 KINDS = {'final', 'failed', 'needs_input'}
 
 
+def _validate_gateway_url(raw_url):
+    cleaned = raw_url.rstrip('/')
+    url = urlsplit(cleaned)
+    if (url.scheme != 'https' and not (url.scheme == 'http' and url.hostname in ('127.0.0.1', 'localhost'))) or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment:
+        raise ValueError('Invalid notification gateway endpoint')
+    return cleaned
+
+
+def _write_private_json(path, value):
+    path = Path(path)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(value, handle, sort_keys=True)
+            handle.write('\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 class GatewayProvider:
-    def __init__(self, configuration, instance_id):
-        self.url = configuration['url'].rstrip('/')
-        url = urlsplit(self.url)
-        if (url.scheme != 'https' and not (url.scheme == 'http' and url.hostname in ('127.0.0.1', 'localhost'))) or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment:
-            raise ValueError('Invalid notification gateway endpoint')
+    def __init__(self, configuration, instance_id, *, config_path=None):
+        self.url = _validate_gateway_url(configuration['url'])
         self.credential = configuration['credential']
         if not isinstance(self.credential, str) or not re.fullmatch(r'[A-Za-z0-9_-]{40,160}', self.credential):
             raise ValueError('Invalid notification instance credential')
@@ -31,9 +58,72 @@ class GatewayProvider:
         if self.environment not in ('development', 'production'): raise ValueError('Invalid push environment')
         self.instance_id = instance_id
         self.ready = False
+        self._config_path = Path(config_path) if config_path else None
+        self._enroll_backoff_until = 0.0
+
+    @classmethod
+    def auto_enroll(cls, url, instance_id, config_path):
+        provider = cls.__new__(cls)
+        provider.url = _validate_gateway_url(url)
+        provider.credential = None
+        provider.environment = 'production'
+        provider.topic = PUBLIC_TOPIC
+        provider.instance_id = instance_id
+        provider.ready = False
+        provider._config_path = Path(config_path)
+        provider._enroll_backoff_until = 0.0
+        return provider
+
+    def _apply_configuration(self, value):
+        if not {'url','credential','environment'} <= set(value) or set(value)-{'url','credential','environment','topic'}:
+            raise ValueError('Invalid notification gateway configuration')
+        url = _validate_gateway_url(value['url'])
+        credential = value['credential']
+        if not isinstance(credential, str) or not re.fullmatch(r'[A-Za-z0-9_-]{40,160}', credential):
+            raise ValueError('Invalid notification instance credential')
+        environment = value['environment']
+        topic = value.get('topic', TOPIC)
+        if topic not in TOPICS: raise ValueError('Invalid push topic')
+        if environment not in ('development', 'production'): raise ValueError('Invalid push environment')
+        self.url = url
+        self.credential = credential
+        self.environment = environment
+        self.topic = topic
+
+    async def _enroll(self):
+        if self._config_path and self._config_path.exists():
+            if self._config_path.is_symlink() or self._config_path.stat().st_mode & 0o077:
+                raise ValueError('push-gateway.json must be private (0600)')
+            self._apply_configuration(json.loads(self._config_path.read_text()))
+            return True
+        if time.time() < self._enroll_backoff_until:
+            return False
+        async with ClientSession(timeout=ClientTimeout(total=12), trust_env=True,
+                headers={'User-Agent': 'MoMoAgent-Mac/1.0'}) as session:
+            async with session.post(self.url + '/v1/enroll', json={'instance_id': self.instance_id},
+                    allow_redirects=False) as response:
+                if response.status in (403, 409):
+                    self._enroll_backoff_until = time.time() + 3600
+                    return False
+                if response.status not in (200, 201):
+                    return False
+                enrolled = await response.json()
+        config = {
+            'url': self.url,
+            'credential': enrolled['credential'],
+            'environment': enrolled['environment'],
+            'topic': enrolled['topic'],
+        }
+        self._apply_configuration(config)
+        if self._config_path:
+            _write_private_json(self._config_path, config)
+        return True
 
     async def request(self, method, path, body=None):
-        async with ClientSession(timeout=ClientTimeout(total=12), trust_env=True) as session:
+        if not self.credential:
+            return {'state': 'disabled'}
+        async with ClientSession(timeout=ClientTimeout(total=12), trust_env=True,
+                headers={'User-Agent': 'MoMoAgent-Mac/1.0'}) as session:
             async with session.request(method, self.url + path, json=body,
                     headers={'Authorization': 'Bearer ' + self.credential}, allow_redirects=False) as response:
                 if response.status == 429 or response.status >= 500:
@@ -43,6 +133,10 @@ class GatewayProvider:
                 return await response.json()
 
     async def check(self):
+        if self.credential is None:
+            if not await self._enroll():
+                self.ready = False
+                return False
         value = await self.request('GET', '/v1/status')
         self.ready = (value.get('configured') is True and value.get('instance_id') == self.instance_id and
             value.get('topic') == self.topic and value.get('environment') == self.environment)
@@ -59,13 +153,16 @@ class GatewayProvider:
         return await self.request('POST', '/v1/notifications', delivery)
 
 
-def load_provider(data, connection):
+def load_provider(data, connection, *, default_url=None):
     path = Path(data) / 'push-gateway.json'
-    if not path.exists(): return None
+    if not path.exists():
+        if default_url:
+            return GatewayProvider.auto_enroll(default_url, connection['instance_id'], path)
+        return None
     if path.is_symlink() or path.stat().st_mode & 0o077: raise ValueError('push-gateway.json must be private (0600)')
     value = json.loads(path.read_text())
     if not {'url','credential','environment'} <= set(value) or set(value)-{'url','credential','environment','topic'}: raise ValueError('Invalid notification gateway configuration')
-    return GatewayProvider(value, connection['instance_id'])
+    return GatewayProvider(value, connection['instance_id'], config_path=path)
 
 
 class PushOutbox:

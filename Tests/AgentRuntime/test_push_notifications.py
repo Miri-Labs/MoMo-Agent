@@ -9,12 +9,13 @@ import time
 import unittest
 import uuid
 from unittest.mock import AsyncMock
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'Apps/MacApp/Runtime'))
 from conversation_store import ProductStore
-from push_notifications import PushOutbox, TOPIC
+from push_notifications import PUBLIC_TOPIC, PushOutbox, TOPIC, load_provider
 spec=importlib.util.spec_from_file_location('momo_push_gateway',ROOT/'Services/NotificationGateway/gateway.py')
 gateway=importlib.util.module_from_spec(spec); spec.loader.exec_module(gateway)
 
@@ -125,6 +126,70 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.topic, self.store.db.execute('SELECT topic FROM push_devices').fetchone()[0])
         self.event(); await self.out.tick(); self.provider.send.assert_awaited_once()
         with self.assertRaises(ValueError): self.out.register(device, dict(registration, topic=TOPIC))
+
+    async def test_public_testflight_topic_is_accepted_end_to_end(self):
+        self.provider.topic = PUBLIC_TOPIC
+        self.provider.environment = 'production'
+        device = str(uuid.uuid4())
+        self.pair.execute("INSERT INTO devices VALUES(?,'approved')", (device,)); self.pair.commit()
+        registration = dict(token='c'*64, topic=PUBLIC_TOPIC, environment='production', registration_id=str(uuid.uuid4()))
+        self.out.register(device, registration)
+        self.assertEqual(PUBLIC_TOPIC, self.out.status(device)['topic'])
+        self.event(); await self.out.tick(); self.provider.send.assert_awaited_once()
+
+    async def test_auto_enroll_provisions_private_gateway_config(self):
+        instance_id = self.connection['instance_id']
+        issued_cred = f"m1_{instance_id.replace('-', '')}_{'x' * 43}"
+        enrolled_ids = set()
+
+        async def handle_enroll(request):
+            body = await request.json()
+            if body.get('instance_id') in enrolled_ids:
+                return web.json_response({'error': 'already_enrolled'}, status=409)
+            enrolled_ids.add(body['instance_id'])
+            return web.json_response(
+                dict(instance_id=instance_id, credential=issued_cred, topic=PUBLIC_TOPIC, environment='production'),
+                status=201,
+            )
+
+        async def handle_status(request):
+            if request.headers.get('Authorization') != 'Bearer ' + issued_cred:
+                return web.json_response({'error': 'unauthorized'}, status=401)
+            return web.json_response(
+                dict(configured=True, instance_id=instance_id, topic=PUBLIC_TOPIC, environment='production')
+            )
+
+        app = web.Application()
+        app.router.add_post('/v1/enroll', handle_enroll)
+        app.router.add_get('/v1/status', handle_status)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            url = str(server.make_url('')).rstrip('/')
+            provider = load_provider(self.root, self.connection, default_url=url)
+            self.assertIsNotNone(provider)
+            self.assertIsNone(provider.credential)
+            self.assertTrue(await provider.check())
+            self.assertTrue(provider.ready)
+            cfg_path = self.root / 'push-gateway.json'
+            self.assertTrue(cfg_path.exists())
+            self.assertEqual(0, cfg_path.stat().st_mode & 0o077)
+            saved = json.loads(cfg_path.read_text())
+            self.assertEqual(issued_cred, saved['credential'])
+            self.assertEqual(PUBLIC_TOPIC, saved['topic'])
+            # Subsequent load reads the persisted private config without calling enroll again.
+            reloaded = load_provider(self.root, self.connection, default_url=url)
+            self.assertEqual(issued_cred, reloaded.credential)
+            self.assertTrue(await reloaded.check())
+            # A second fresh directory with the same already-enrolled instance backs off on 409.
+            fresh = self.root / 'fresh'
+            fresh.mkdir()
+            dup = load_provider(fresh, self.connection, default_url=url)
+            self.assertFalse(await dup.check())
+            self.assertFalse(dup.ready)
+            self.assertGreater(dup._enroll_backoff_until, time.time())
+        finally:
+            await server.close()
 
     def test_unconfigured_is_truthfully_disabled_and_identity_spoof_rejected(self):
         a=self.device(); self.out.provider=None; self.event()

@@ -101,7 +101,7 @@ final class PhoneNotifications {
             status = found
             if allowed && enabled, let token, registeredID != registrationID || found.enabled == false {
                 guard let topic = Bundle.main.bundleIdentifier,
-                      ["com.momoagent.ios", "com.momoagent.ios.beta"].contains(topic),
+                      ["com.xiyee.momoagent.ios", "com.momoagent.ios", "com.momoagent.ios.beta"].contains(topic),
                       let environment = Bundle.main.object(forInfoDictionaryKey: "MoMoPushEnvironment") as? String,
                       ["development","production"].contains(environment) else { return }
                 let registration = registrationID
