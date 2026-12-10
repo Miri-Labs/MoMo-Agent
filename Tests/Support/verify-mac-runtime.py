@@ -62,8 +62,8 @@ with tempfile.TemporaryDirectory(prefix='momo-cold-setup-') as temp:
     assert dsh_version, 'Bundled dsh --version produced empty output'
     subprocess.run(
         ['/usr/bin/sandbox-exec', '-p', profile, str(node), '-e',
-         'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.close(); '
-         'require("sharp"); '
+         'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.close(); '
+         'require("sharp"); require("node-pty"); '
          'import("dsh-superagent").then(m => { if (!m) process.exit(1); });'],
         env=environment, cwd=str(root / 'superagent'), check=True, stdout=subprocess.DEVNULL, timeout=60,
     )
@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory(prefix='momo-cold-setup-') as temp:
     assert before == after, 'Setup altered existing identity or config'
     # Looking up the model may create a provider config backup. Existing files must stay intact.
     run(str(script.with_name('model_setup.py')), 'status', '--provider', 'codex', '--data-dir', str(data))
+    run(str(script.with_name('model_setup.py')), 'status', '--provider', 'claude', '--data-dir', str(data))
+    run(str(script.with_name('momo_cli.py')), '--help')
     assert all(hashlib.sha256((data / name).read_bytes()).hexdigest() == digest
                for name, digest in before.items()), 'Model lookup altered existing identity or config'
     assert not (data / 'runtime/venv').exists(), 'Setup rebuilt a user Python environment'

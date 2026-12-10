@@ -28,7 +28,7 @@ EXCLUDED = {
     # Unused upstream Hermes directories not imported by MoMo's Mac runtime.
     'optional-skills', 'locales', 'skills', 'web', 'scripts', 'plugin-catalog',
     'tui_gateway', 'evals', 'acp_adapter', 'cron', 'docker', 'benchmarks',
-    'examples', 'assets', 'pm',
+    'examples', 'assets',
 }
 EXCLUDED_HERMES_PLUGINS = {
     'platforms', 'hermes-achievements', 'kanban', 'google_meet',
@@ -143,7 +143,7 @@ def bundle_node_and_superagent(stage: Path, node_home: Path) -> dict:
     (sa_stage / 'package.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     # Hoist flat into node_modules with no .pnpm virtual store or build-time NODE_PATH leaks.
     (sa_stage / '.npmrc').write_text(
-        'node-linker=hoisted\nshamefully-hoist=true\nauto-install-peers=true\n',
+        'node-linker=hoisted\nshamefully-hoist=true\nauto-install-peers=true\nmanage-package-manager-versions=false\n',
         encoding='utf-8',
     )
 
@@ -155,10 +155,11 @@ def bundle_node_and_superagent(stage: Path, node_home: Path) -> dict:
                     'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NPM_CONFIG_REGISTRY')
         if key in os.environ
     }
-    pnpm_dir = str(Path(pnpm).resolve().parent)
+    pnpm_dir = str(Path(pnpm).parent)
     install_env['PATH'] = f'{node_bin_dir}:{pnpm_dir}:/usr/bin:/bin:/usr/sbin:/sbin'
     install_env['CI'] = 'true'
     install_env['NODE_USE_ENV_PROXY'] = '1'
+    install_env['npm_config_manage_package_manager_versions'] = 'false'
     run(pnpm, 'install', '--prefer-offline', '--no-frozen-lockfile', cwd=sa_stage, env=install_env)
 
     # Ensure dsh-superagent inside node_modules is a real directory (not an external symlink)
@@ -187,7 +188,13 @@ def bundle_node_and_superagent(stage: Path, node_home: Path) -> dict:
     )
     dsh_bin.chmod(0o755)
 
-    # Prune build-only artifacts & source maps to keep the DMG compact without touching runtime code.
+    # Prune build-only artifacts, source maps, and non-host platform prebuilds to keep the DMG compact.
+    host_prebuild = 'darwin-arm64' if platform.machine() == 'arm64' else 'darwin-x64'
+    node_pty_prebuilds = sa_stage / 'node_modules/node-pty/prebuilds'
+    if node_pty_prebuilds.is_dir():
+        for entry in node_pty_prebuilds.iterdir():
+            if entry.is_dir() and entry.name != host_prebuild:
+                shutil.rmtree(entry, ignore_errors=True)
     for path in list((sa_stage / 'node_modules').rglob('*')):
         if path.is_symlink():
             continue
@@ -296,8 +303,9 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
         'import ssl,sqlite3,aiohttp,aiortc,cryptography,openai,anthropic,mcp; print("Bundled Python imports passed")', env=env)
     run(target / 'superagent/node_modules/.bin/dsh', '--version', env=env)
     run(target / 'node/bin/node', '-e',
-        'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.close(); '
-        'require("sharp"); console.log("Bundled Node + native addons passed")',
+        'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.close(); '
+        'require("sharp"); require("node-pty"); '
+        'import("dsh-superagent").then(m => { if (!m) process.exit(1); console.log("Bundled Node + native addons + dsh-superagent passed"); });',
         cwd=target / 'superagent', env=env)
     info = app / 'Contents/Info.plist'
     values = plistlib.loads(info.read_bytes())
