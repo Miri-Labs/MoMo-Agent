@@ -61,7 +61,7 @@ from provider_notice import (
     record_provider_issue,
 )
 from superagent_computer import SuperAgentComputer
-from push_notifications import PushOutbox, load_provider
+from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from superagent_runtime import (
     classify_transcript_span,
@@ -588,8 +588,15 @@ class SuperAgentGateway:
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self.store = ProductStore(self.data / "runtime/conversation.sqlite", connection)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
+        default_push_url = None
+        if self.manage_dsh:
+            raw_push_url = self.base_env.get("MOMO_PUSH_GATEWAY_URL")
+            if raw_push_url is None:
+                default_push_url = DEFAULT_GATEWAY_URL
+            elif raw_push_url.strip().lower() not in ("", "0", "false", "off", "disabled", "none"):
+                default_push_url = raw_push_url.strip()
         try:
-            provider = load_provider(self.data, connection)
+            provider = load_provider(self.data, connection, default_url=default_push_url)
         except (ValueError, OSError):
             provider = None
         self.push = PushOutbox(
@@ -2219,7 +2226,12 @@ class SuperAgentGateway:
             # Installations with an existing push gateway keep their notification preference.
             if self.push.briefing_alerts_enabled():
                 row = self.store.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
-                self.push.emit("terminal:" + key, "final", run_id=None, message=self.store._format_message(row))
+                self.push.emit(
+                    "terminal:" + key,
+                    "final",
+                    run_id=re.sub(r"[^A-Za-z0-9_-]+", "-", key)[:200],
+                    message=self.store._format_message(row),
+                )
             return {
                 "day": day,
                 "message_id": message_id,
@@ -2396,7 +2408,12 @@ class SuperAgentGateway:
             if self.push.briefing_alerts_enabled():
                 row = self.store.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
                 if row is not None:
-                    self.push.emit("terminal:" + source_key, "final", run_id=None, message=self.store._format_message(row))
+                    self.push.emit(
+                        "terminal:" + source_key,
+                        "final",
+                        run_id=re.sub(r"[^A-Za-z0-9_-]+", "-", source_key)[:200],
+                        message=self.store._format_message(row),
+                    )
 
         html_path, _ = weekly_wrapped.archive_edition(
             self.data,

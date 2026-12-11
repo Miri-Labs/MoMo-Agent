@@ -15,6 +15,18 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
 - Sets `PYTHONDONTWRITEBYTECODE=1` and `-B` so test runs stay free of `__pycache__` clutter.
 - Keep `Tests/Support/run-agent-runtime-tests.py` as the single source of truth for CI test coverage (`.github/workflows/ci.yml` delegates to it).
 
+## Web Chat Renderer & Brand Motion (`node`)
+
+Run the zero-dependency Node.js tests covering `Apps/iPhoneApp/Features/Assistant/Rendering/Web/` (`vendor/marked.js`, `chat-core.js`, `chat-localization.js`, `brand-motion.js`, and the `chat.js` raw-HTML / `momo-choices` parser boundary) via:
+
+```sh
+node Tests/Support/chat-renderer-core.test.cjs
+node Tests/Support/chat-localization.test.cjs
+node Tests/Support/brand-motion.test.cjs
+```
+
+- Runs in `<0.3s` with no build step or package install, and executes in `.github/workflows/ci.yml` alongside `Vendor/SuperAgent`.
+
 ## `Vendor/SuperAgent` in a Fresh Worktree
 
 1. **Install dependencies offline** (avoids network fetches and finishes in ~1s from the local pnpm store):

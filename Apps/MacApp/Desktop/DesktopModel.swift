@@ -76,6 +76,12 @@ final class DesktopModel {
     var isPairingDevice = false
     var isPrepared: Bool { connection != nil }
     var hasBundledRuntime: Bool { FileManager.default.fileExists(atPath: repository.appendingPathComponent("runtime-manifest.json").path) }
+    var hasBundledSuperAgent: Bool {
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath: repository.appendingPathComponent("node/bin/node").path)
+            && fm.isExecutableFile(atPath: repository.appendingPathComponent("superagent/node_modules/.bin/dsh").path)
+            && fm.fileExists(atPath: repository.appendingPathComponent("superagent/prepared.json").path)
+    }
     var runtimePython: URL {
         hasBundledRuntime ? repository.appendingPathComponent("python/bin/python3.14")
             : dataDirectory.appendingPathComponent("runtime/venv/bin/python")
@@ -255,6 +261,9 @@ final class DesktopModel {
     }
 
     private func isSuperAgentPreparedAndCurrent() -> Bool {
+        if hasBundledRuntime && hasBundledSuperAgent {
+            return true
+        }
         let fm = FileManager.default
         let runner = dataDirectory.appendingPathComponent("runtime/superagent")
         let marker = runner.appendingPathComponent("prepared.json")
@@ -856,7 +865,16 @@ final class DesktopModel {
                 for event in events.append(chunk) { await update(event) }
             }
             p.waitUntilExit()
-            guard p.terminationStatus == 0 else { throw DesktopError.message(String(localized: "运行环境准备失败，请重试。详情见 momo-prepare.log。")) }
+            guard p.terminationStatus == 0 else {
+                let detail = (try? String(contentsOf: log, encoding: .utf8))?
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .last(where: { !$0.isEmpty && !$0.hasPrefix("MOMO_PREPARE ") })
+                if let detail, !detail.isEmpty {
+                    throw DesktopError.message(String(localized: "运行环境准备失败：\(detail)"))
+                }
+                throw DesktopError.message(String(localized: "运行环境准备失败，请重试。详情见 momo-prepare.log。"))
+            }
         }.value
     }
 
@@ -1512,6 +1530,19 @@ final class DesktopModel {
     }
     func continueWelcome() {
         if !isPrepared {
+            if hasBundledRuntime {
+                Task {
+                    await prepare()
+                    if isPrepared && failure == nil {
+                        advanceSetup(.model)
+                    } else {
+                        let error = failure
+                        advanceSetup(.prepare)
+                        failure = error
+                    }
+                }
+                return
+            }
             advanceSetup(.prepare)
         } else if status?.agentOnline != true {
             advanceSetup(.model)

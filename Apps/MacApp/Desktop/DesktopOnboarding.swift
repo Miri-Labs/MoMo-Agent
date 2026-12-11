@@ -172,7 +172,7 @@ struct ModelConnectionFields: View {
                 choosingModel = false
                 let origin = currentPage
                 if origin == .login { model.cancelModelConnection() }
-                if origin == .choices { model.advanceSetup(.prepare) }
+                if origin == .choices { model.advanceSetup(model.hasBundledRuntime ? .welcome : .prepare) }
                 else { page = .choices; model.failure = nil }
             }
             .buttonStyle(.plain).foregroundStyle(.secondary).padding(.vertical, 6)
@@ -468,7 +468,7 @@ struct DesktopOnboarding: View {
     private var stepLabel: String {
         switch model.setupStep {
         case .prepare: "1 / 2"
-        case .model: "2 / 2"
+        case .model: model.hasBundledRuntime ? String(localized: "连接模型") : "2 / 2"
         case .permissions: String(localized: "电脑权限")
         case .connectors: String(localized: "连接器")
         case .pair: String(localized: "配对手机")
@@ -509,7 +509,7 @@ struct DesktopOnboarding: View {
                 Text("连接你的模型").font(.title.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Label("MoMo 已在运行", systemImage: "checkmark.circle")
                 Button("继续") { model.advanceSetup(.ready) }.buttonStyle(DesktopSetupButton())
-                Button("返回") { model.advanceSetup(.prepare) }.buttonStyle(.plain).foregroundStyle(.secondary)
+                Button("返回") { model.advanceSetup(model.hasBundledRuntime ? .welcome : .prepare) }.buttonStyle(.plain).foregroundStyle(.secondary)
             } else {
                 ModelConnectionFields(model: model, continueSetup: true)
             }
