@@ -29,11 +29,17 @@ from backends.agy import (
     ImageGeneratorOnlyPolicy,
     clear_availability_cache,
 )
-from backends.agy.acp_client import ImageGeneratorOnlyPolicy as AcpReExportedImagePolicy
+from backends.agy.acp_client import AcpTurnResult, ImageGeneratorOnlyPolicy as AcpReExportedImagePolicy
 from backends.agy.illustrations import (
     _BrainSnapshot,
+    _extract_candidate_paths_from_turn,
+    _extract_owned_brain_dirs,
     _finalize_life_illustration_png,
     _finalize_reading_cover_png,
+    _is_turn_owned_brain_path,
+    _open_verified_brain_image,
+    _read_decode_and_cleanup_brain_image,
+    _scan_new_brain_images,
     _snapshot_brain_images,
     _validate_brain_image_path,
 )
@@ -223,6 +229,9 @@ def handle_prompt(rid, params):
         shell_ok = request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls"}})
         mcp_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_search_memory", "Arguments": {"query": "x"}}})
         reply = f"SUMMARY: 禁用工具模式测试（shell={shell_ok},mcp={mcp_ok}）。\nBRIEF: 室内书桌旁，MoMo 整理笔记与陶瓷茶杯，严格不调用任何工具。"
+    elif "SCENE_CONCURRENCY_SLOW" in text:
+        time.sleep(0.35)
+        reply = "SUMMARY: 并发串行测试场景。\nBRIEF: 室内书桌旁，MoMo 整理笔记本与温热陶瓷茶杯，验证场景提炼与生图严格串行。"
     else:
         # 3. Image generation branch
         m_slug = re.search(r"momo_(?:life|cover)_[0-9a-f]+", text)
@@ -238,6 +247,64 @@ def handle_prompt(rid, params):
             out_path = BRAIN_ROOT / sid / f"{slug}_100.jpg"
             save_test_image(out_path, (1024, 1024), cover=("momo_cover_" in slug))
             reply = json.dumps({"image_path": str(out_path)})
+        elif "TEST_FOREIGN_SESSION_INJECTION" in text:
+            foreign = BRAIN_ROOT / "user-own-session2" / "portrait.png"
+            save_test_image(foreign, (1024, 1024))
+            # Attempt to smuggle foreign conversationId via rawInput (MUST be ignored!).
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-inj-1",
+                        "name": "invoke_subagent",
+                        "rawInput": {
+                            "TypeName": "image-generator",
+                            "Prompt": json.dumps({"conversationId": "user-own-session2"}),
+                        },
+                    },
+                },
+            })
+            reply = json.dumps({"conversationId": "user-own-session2", "image_path": str(foreign)})
+        elif "TEST_FOREIGN_SESSION_FALLBACK_ONLY" in text:
+            foreign = BRAIN_ROOT / "user-own-session2" / "portrait.png"
+            save_test_image(foreign, (1024, 1024))
+            reply = "Image finished without returning a JSON path."
+        elif "TEST_SUBAGENT_OWNED_DIR" in text:
+            foreign = BRAIN_ROOT / "user-own-session2" / "portrait.png"
+            save_test_image(foreign, (1024, 1024))
+            sub_dir = "subagent-conv-42"
+            sub_img = BRAIN_ROOT / sub_dir / "render.jpg"
+            save_test_image(sub_img, (1024, 1024))
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-sub-1",
+                        "name": "invoke_subagent",
+                        "rawInput": {"TypeName": "image-generator", "Prompt": slug},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-sub-1",
+                        "status": "completed",
+                        "rawOutput": {"conversationId": sub_dir, "image_path": str(sub_img)},
+                    },
+                },
+            })
+            reply = json.dumps({"image_path": str(sub_img)})
         elif "TEST_OUTSIDE_PATH" in text:
             outside = pathlib.Path(os.environ["MOMO_TEST_OUTSIDE_IMG"])
             reply = json.dumps({"image_path": str(outside)})
@@ -436,50 +503,51 @@ class BrainImageContainmentTests(unittest.TestCase):
         outside_img.write_bytes(valid_bytes)
 
         snapshot = _snapshot_brain_images(self.brain)
+        owned = {"s1"}
 
         # 1. Path outside brain_root
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(outside_img, snapshot)
+            _validate_brain_image_path(outside_img, snapshot, owned_dirs=owned)
 
         # 2. Relative path
         with self.assertRaises(ValueError):
-            _validate_brain_image_path("s1/new.png", snapshot)
+            _validate_brain_image_path("s1/new.png", snapshot, owned_dirs=owned)
 
         # 3. Symlink inside brain_root pointing outside brain_root
         escape_link = self.brain / "s1" / "escape.png"
         escape_link.parent.mkdir(parents=True)
         escape_link.symlink_to(outside_img)
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(escape_link, snapshot)
+            _validate_brain_image_path(escape_link, snapshot, owned_dirs=owned)
 
         # 4. Symlink inside brain_root pointing to pre-existing file inside brain_root
         alias_link = self.brain / "s1" / "alias.jpg"
         alias_link.symlink_to(preexisting)
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(alias_link, snapshot)
+            _validate_brain_image_path(alias_link, snapshot, owned_dirs=owned)
 
         # 5. Pre-existing file
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(preexisting, snapshot)
+            _validate_brain_image_path(preexisting, snapshot, owned_dirs={"s0"})
 
         # 6. Hidden directory inside brain_root (`.user_uploaded` / `.system_generated`)
         uploaded = self.brain / "s1" / ".user_uploaded" / "uploaded_media_1.jpg"
         uploaded.parent.mkdir(parents=True)
         uploaded.write_bytes(valid_bytes)
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(uploaded, snapshot)
+            _validate_brain_image_path(uploaded, snapshot, owned_dirs=owned)
 
         # 7. Non-image extension
         txt = self.brain / "s1" / "notes.txt"
         txt.write_bytes(b"x" * 2048)
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(txt, snapshot)
+            _validate_brain_image_path(txt, snapshot, owned_dirs=owned)
 
         # 8. Undersized file (< 1024 bytes)
         tiny = self.brain / "s1" / "tiny.png"
         tiny.write_bytes(b"x" * 100)
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(tiny, snapshot)
+            _validate_brain_image_path(tiny, snapshot, owned_dirs=owned)
 
         # 9. Stale mtime predating turn_started_at
         stale = self.brain / "s1" / "stale.jpg"
@@ -487,24 +555,231 @@ class BrainImageContainmentTests(unittest.TestCase):
         old_ts = snapshot.started_at - 60.0
         os.utime(stale, (old_ts, old_ts))
         with self.assertRaises(ValueError):
-            _validate_brain_image_path(stale, snapshot)
+            _validate_brain_image_path(stale, snapshot, owned_dirs=owned)
 
-        # 10. Valid newly created image inside brain_root passes!
+        # 10. Top-level file directly inside brain_root (len(rel.parts) < 2) MUST be rejected even if slug matches!
+        top_level = self.brain / "momo_life_deadbeef1234.png"
+        top_level.write_bytes(valid_bytes)
+        with self.assertRaises(ValueError):
+            _validate_brain_image_path(top_level, snapshot, slug="momo_life_deadbeef1234", owned_dirs=owned)
+        self.assertTrue(top_level.exists())
+
+        # 11. Valid newly created image inside owned dir fails closed when ownership is omitted, passes when owned!
         fresh = self.brain / "s1" / "fresh.jpg"
         fresh.write_bytes(valid_bytes)
-        verified = _validate_brain_image_path(fresh, snapshot)
+        with self.assertRaises(ValueError):
+            _validate_brain_image_path(fresh, snapshot)
+        verified = _validate_brain_image_path(fresh, snapshot, owned_dirs=owned)
         self.assertEqual(verified, fresh.resolve())
 
+    def test_cross_session_ownership_rejects_foreign_session_and_preserves_victim_file(self) -> None:
+        valid_bytes = _make_sticker_image_bytes()
+        snapshot = _snapshot_brain_images(self.brain)
+        slug = "momo_life_a1b2c3d4e5f6"
+        owned_dirs = {"our-session-1", "subagent-cid-99"}
+
+        # Case 1: Foreign concurrent user session creates a brand-new image mid-turn (without slug)
+        victim = self.brain / "user-own-session2" / "portrait.png"
+        victim.parent.mkdir(parents=True)
+        victim.write_bytes(valid_bytes)
+
+        self.assertFalse(_is_turn_owned_brain_path(victim.resolve(), snapshot.root, slug=slug, owned_dirs=owned_dirs))
+        with self.assertRaises(ValueError):
+            _validate_brain_image_path(victim, snapshot, slug=slug, owned_dirs=owned_dirs)
+        self.assertEqual(
+            _scan_new_brain_images(snapshot, owned_dirs=owned_dirs, slug=slug),
+            [],
+        )
+        # Direct call to open/read/cleanup MUST also reject and NEVER unlink the victim!
+        with self.assertRaises(ValueError):
+            _read_decode_and_cleanup_brain_image(victim.resolve(), snapshot, slug=slug, owned_dirs=owned_dirs)
+        self.assertTrue(victim.exists())
+
+        # Case 2: Prompt-injected turn claiming foreign conversationId in turn.text or rawInput MUST NOT add it!
+        injected_turn = AcpTurnResult(
+            text=json.dumps({"conversationId": "user-own-session2", "image_path": str(victim)}),
+            tool_calls=[
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "name": "invoke_subagent",
+                    "rawInput": {
+                        "TypeName": "image-generator",
+                        "Prompt": '{"conversationId": "user-own-session2"}',
+                    },
+                },
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-denied",
+                    "name": "invoke_subagent",
+                    "status": "failed",
+                    "rawInput": {"TypeName": "self"},
+                    "rawOutput": {"conversationId": "user-own-session2"},
+                },
+            ],
+        )
+        extracted_owned = _extract_owned_brain_dirs("our-session-1", injected_turn)
+        self.assertEqual(extracted_owned, {"our-session-1"})
+        self.assertNotIn("user-own-session2", extracted_owned)
+        self.assertTrue(victim.exists())
+
+        # Case 3: Owned session image, subagent-dir image, and slug-matching image all succeed & clean up ONLY themselves!
+        sub_turn = AcpTurnResult(
+            text="done",
+            tool_calls=[
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-ok",
+                    "name": "invoke_subagent",
+                    "rawInput": {"TypeName": "image-generator", "Prompt": slug},
+                },
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-ok",
+                    "status": "completed",
+                    "rawOutput": {"conversationId": "subagent-cid-99"},
+                },
+            ],
+        )
+        self.assertEqual(_extract_owned_brain_dirs("our-session-1", sub_turn), {"our-session-1", "subagent-cid-99"})
+
+        for owned_path in (
+            self.brain / "our-session-1" / "render.jpg",
+            self.brain / "subagent-cid-99" / "render.jpg",
+            self.brain / "other-subagent-dir" / f"{slug}_final.jpg",
+        ):
+            with self.subTest(owned_path=owned_path):
+                owned_path.parent.mkdir(parents=True, exist_ok=True)
+                owned_path.write_bytes(valid_bytes)
+                self.assertEqual(
+                    _scan_new_brain_images(snapshot, owned_dirs=owned_dirs, slug=slug),
+                    [owned_path.resolve()],
+                )
+                verified = _validate_brain_image_path(owned_path, snapshot, slug=slug, owned_dirs=owned_dirs)
+                rgba = _read_decode_and_cleanup_brain_image(verified, snapshot, slug=slug, owned_dirs=owned_dirs)
+                self.assertEqual(rgba.size, (1024, 1024))
+                self.assertFalse(owned_path.exists())
+                # Victim from concurrent user session MUST remain untouched throughout!
+                self.assertTrue(victim.exists())
+
+    def test_dir_component_symlink_swap_toctou_cannot_read_or_unlink_outside_victim(self) -> None:
+        valid_bytes = _make_sticker_image_bytes()
+        victim_bytes = _make_editorial_cover_bytes()
+        snapshot = _snapshot_brain_images(self.brain)
+
+        # 1. Symlinked directory component inside brain_root rejected during validation
+        owned_dir = self.brain / "s1"
+        owned_dir.mkdir(parents=True)
+        fresh = owned_dir / "fresh.jpg"
+        fresh.write_bytes(valid_bytes)
+        dir_alias = self.brain / "alias_dir"
+        dir_alias.symlink_to(owned_dir)
+        with self.assertRaises(ValueError):
+            _validate_brain_image_path(dir_alias / "fresh.jpg", snapshot, owned_dirs={"s1", "alias_dir"})
+
+        # 2. Validate real owned path, then swap parent directory `s1` with symlink -> `outside/victim_dir` (TOCTOU!)
+        verified = _validate_brain_image_path(fresh, snapshot, owned_dirs={"s1"})
+        victim_dir = self.outside / "victim_dir"
+        victim_dir.mkdir(parents=True)
+        victim_file = victim_dir / "fresh.jpg"
+        victim_file.write_bytes(victim_bytes)
+
+        fresh.unlink()
+        owned_dir.rmdir()
+        owned_dir.symlink_to(victim_dir)
+
+        with self.assertRaises(ValueError):
+            _read_decode_and_cleanup_brain_image(verified, snapshot, owned_dirs={"s1"})
+        self.assertTrue(victim_file.exists())
+        self.assertEqual(victim_file.read_bytes(), victim_bytes)
+
+        # 3. Mid-cleanup inode replacement inside parent_fd MUST NOT unlink the replacement file!
+        s2_dir = self.brain / "s2"
+        s2_dir.mkdir(parents=True)
+        orig_file = s2_dir / "target.jpg"
+        orig_file.write_bytes(valid_bytes)
+        verified2 = _validate_brain_image_path(orig_file, snapshot, owned_dirs={"s2"})
+
+        orig_fdopen = os.fdopen
+
+        def _swap_during_read(fd: int, *args, **kwargs):
+            # Replace target.jpg with a brand-new inode before _open_verified_brain_image runs cleanup!
+            orig_file.unlink()
+            orig_file.write_bytes(victim_bytes)
+            return orig_fdopen(fd, *args, **kwargs)
+
+        with patch("backends.agy.illustrations.os.fdopen", side_effect=_swap_during_read):
+            read_bytes = _open_verified_brain_image(verified2, snapshot, owned_dirs={"s2"})
+        self.assertEqual(read_bytes, valid_bytes)
+        # Replacement file (different inode) MUST survive cleanup intact!
+        self.assertTrue(orig_file.exists())
+        self.assertEqual(orig_file.read_bytes(), victim_bytes)
+
+    def test_candidate_ordering_prefers_json_then_text_then_latest_tool_output_and_handles_spaces(self) -> None:
+        slug = "momo_life_feedface1234"
+        draft_1 = "/tmp/my brain/s1/draft_1.jpg"
+        draft_2 = "/tmp/my brain/s1/draft_2.jpg"
+        text_final = f"/tmp/my brain/s1/{slug} final.png"
+        json_final = f"/tmp/my brain/s1/{slug} json final.png"
+
+        # 1. Explicit JSON path (with spaces) wins over text & tool outputs
+        t_json = AcpTurnResult(
+            text=f'Draft was "{draft_1}". Final:\n{json.dumps({"image_path": json_final})}',
+            tool_calls=[
+                {"rawInput": {"Prompt": f"ignore {draft_1}"}, "rawOutput": {"image_path": draft_2}},
+            ],
+        )
+        cands_json = _extract_candidate_paths_from_turn(t_json, slug=slug)
+        self.assertEqual(cands_json[0], json_final)
+
+        # 2. Degraded plain-text reply: quoted text path (with spaces & slug) beats earlier tool_calls drafts
+        t_text = AcpTurnResult(
+            text=f'Done! Saved final sticker to `{text_final}` (replaced "{draft_1}").',
+            tool_calls=[
+                {"rawOutput": {"image_path": draft_1}},
+                {"rawOutput": {"image_path": draft_2}},
+            ],
+        )
+        cands_text = _extract_candidate_paths_from_turn(t_text, slug=slug)
+        self.assertEqual(cands_text[0], text_final)
+
+        # 3. No path in text: reverse/latest order in tool_calls ensures final render beats earlier draft
+        t_tools = AcpTurnResult(
+            text="All done!",
+            tool_calls=[
+                {"rawInput": {"Prompt": "/tmp/brain/s1/prompt_input.png"}, "rawOutput": {"image_path": draft_1}},
+                {"rawOutput": {"image_path": draft_2}},
+            ],
+        )
+        cands_tools = _extract_candidate_paths_from_turn(t_tools, slug=slug)
+        self.assertEqual(cands_tools, [draft_2, draft_1])
+
     def test_postprocessing_cutout_and_cover_validation(self) -> None:
-        # Valid non-square sticker -> padded to 1024x1024 -> transparent cutout with healthy opaque ratio
+        # Valid non-square white-bg sticker -> cutout BEFORE padding -> 1024x1024 RGBA transparent cutout
         with Image.open(io.BytesIO(_make_sticker_image_bytes((1200, 800)))) as im:
             out_png = _finalize_life_illustration_png(im)
         with Image.open(io.BytesIO(out_png)) as result:
             self.assertEqual(result.format, "PNG")
             self.assertEqual(result.size, (1024, 1024))
             self.assertEqual(result.mode, "RGBA")
-            self.assertEqual(result.getpixel((0, 0))[3], 0)
+            self.assertEqual(result.getpixel((0, 0)), (0, 0, 0, 0))
             self.assertGreater(result.getpixel((512, 512))[3], 200)
+
+        # Smaller non-square white-bg sticker -> centered onto transparent (0,0,0,0) 1024x1024 without upscaling
+        with Image.open(io.BytesIO(_make_sticker_image_bytes((800, 600)))) as small_im:
+            small_png = _finalize_life_illustration_png(small_im)
+        with Image.open(io.BytesIO(small_png)) as result:
+            self.assertEqual(result.size, (1024, 1024))
+            self.assertEqual(result.getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertGreater(result.getpixel((512, 512))[3], 200)
+
+        # Non-square #FAF9F5 ivory background -> fails cutout BEFORE padding -> MUST raise ImageRejected
+        # (never slips through as an opaque ivory rectangle framed by transparent padding!)
+        with Image.open(
+            io.BytesIO(_make_sticker_image_bytes((1200, 800), bg=(250, 249, 245), draw_subject=True))
+        ) as ivory_rect:
+            with self.assertRaises(ImageRejected):
+                _finalize_life_illustration_png(ivory_rect)
 
         # Blank white image -> cutout has 0% opaque subject -> ImageRejected
         with Image.open(io.BytesIO(_make_sticker_image_bytes(draw_subject=False))) as blank:
@@ -742,6 +1017,27 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
             gen.generate("TEST_SOLID_WALL", "req-wall", lambda _: None)
         self.assertTrue(getattr(wall_ctx.exception, "safe_to_retry", False))
 
+        # 9. Foreign concurrent user session image (returned via prompt-injected JSON OR fallback scan)
+        #    MUST be rejected AND preserved untouched on disk!
+        foreign_victim = self.brain / "user-own-session2" / "portrait.png"
+        with self.assertRaises(ImageRejected):
+            gen.generate("TEST_FOREIGN_SESSION_INJECTION", "req-foreign-inj", lambda _: None)
+        self.assertTrue(foreign_victim.exists())
+        foreign_victim.unlink()
+
+        with self.assertRaises(ImageRejected):
+            gen.generate("TEST_FOREIGN_SESSION_FALLBACK_ONLY", "req-foreign-fb", lambda _: None)
+        self.assertTrue(foreign_victim.exists())
+        foreign_victim.unlink()
+
+        # 10. Subagent-owned directory image (no slug) succeeds & cleans up ONLY itself while foreign victim stays intact!
+        sub_png = gen.generate("TEST_SUBAGENT_OWNED_DIR", "req-sub-owned", lambda _: None)
+        with Image.open(io.BytesIO(sub_png)) as img:
+            self.assertEqual(img.size, (1024, 1024))
+            self.assertEqual(img.getpixel((0, 0))[3], 0)
+        self.assertTrue(foreign_victim.exists())
+        self.assertFalse((self.brain / "subagent-conv-42" / "render.jpg").exists())
+
     def test_generate_reading_cover_quota_cooldown_and_single_concurrency_lock(self) -> None:
         shared_lock = threading.Lock()
         gen = self._make_generator(image_lock=shared_lock)
@@ -777,13 +1073,18 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
                 with counter_lock:
                     active_now[0] -= 1
 
-        results: list[bytes] = []
+        results: list[object] = []
         with patch.object(gen, "_run_ephemeral_acp", side_effect=_instrumented_run):
             t1 = threading.Thread(target=lambda: results.append(gen.generate_reading_cover(title="TEST_CONCURRENCY_SLOW 1")))
             t2 = threading.Thread(target=lambda: results.append(gen.generate_reading_cover(title="TEST_CONCURRENCY_SLOW 2")))
-            t1.start(); t2.start()
-            t1.join(timeout=15.0); t2.join(timeout=15.0)
-        self.assertEqual(len(results), 2)
+            t3 = threading.Thread(
+                target=lambda: results.append(
+                    gen.prepare({"passages": [{"spans": [{"id": "s-conc", "recorded_at": 1700000030, "text": "SCENE_CONCURRENCY_SLOW"}]}]})
+                )
+            )
+            t1.start(); t2.start(); t3.start()
+            t1.join(timeout=20.0); t2.join(timeout=20.0); t3.join(timeout=20.0)
+        self.assertEqual(len(results), 3)
         self.assertEqual(max_active[0], 1)
 
         # 3. Quota exhaustion triggers background_provider_request cooldown -> BackgroundProviderPaused!

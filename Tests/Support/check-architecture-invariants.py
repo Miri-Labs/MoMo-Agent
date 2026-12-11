@@ -195,6 +195,120 @@ def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
     return violations
 
 
+def _collect_docstring_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                ids.add(id(first.value))
+    return ids
+
+
+def _find_class_ast(tree: ast.Module, class_name: str) -> ast.ClassDef | None:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return node
+    return None
+
+
+def _find_func_ast(
+    tree: ast.Module,
+    func_name: str,
+    *,
+    class_name: str | None = None,
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    body = tree.body
+    if class_name is not None:
+        cls = _find_class_ast(tree, class_name)
+        if cls is None:
+            return None
+        body = cls.body
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+            return node
+    return None
+
+
+def _expr_contains_str_literal(expr: ast.AST, target: str) -> bool:
+    if isinstance(expr, ast.Constant) and expr.value == target:
+        return True
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(isinstance(elt, ast.Constant) and elt.value == target for elt in expr.elts)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in {"frozenset", "set", "tuple"}:
+        return any(_expr_contains_str_literal(arg, target) for arg in expr.args)
+    return False
+
+
+def _ast_has_str_compare(node: ast.AST, target: str) -> bool:
+    """Return True iff `node` performs an actual AST equality/membership compare against `target`."""
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Compare):
+            continue
+        if not any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in sub.ops):
+            continue
+        if _expr_contains_str_literal(sub.left, target) or any(
+            _expr_contains_str_literal(comp, target) for comp in sub.comparators
+        ):
+            return True
+    return False
+
+
+def _ast_has_call(
+    node: ast.AST,
+    func_name: str,
+    *,
+    required_keywords: dict[str, object] | None = None,
+    required_kw_names: set[str] | None = None,
+    attr_only: bool = False,
+) -> bool:
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        matched = False
+        if isinstance(sub.func, ast.Attribute) and sub.func.attr == func_name:
+            matched = True
+        elif not attr_only and isinstance(sub.func, ast.Name) and sub.func.id == func_name:
+            matched = True
+        if not matched:
+            continue
+        kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg is not None}
+        if required_kw_names and not required_kw_names.issubset(kw_map):
+            continue
+        if required_keywords:
+            ok = True
+            for k, expected in required_keywords.items():
+                val_node = kw_map.get(k)
+                if not (isinstance(val_node, ast.Constant) and val_node.value is expected):
+                    ok = False
+                    break
+            if not ok:
+                continue
+        return True
+    return False
+
+
+def _ast_contains_non_docstring_str(node: ast.AST, needle: str) -> bool:
+    doc_ids = _collect_docstring_ids(node)
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and id(sub) not in doc_ids
+            and needle in sub.value
+        ):
+            return True
+    return False
+
+
+def _ast_references_ident(node: ast.AST, ident: str) -> bool:
+    return any(
+        (isinstance(sub, ast.Name) and sub.id == ident)
+        or (isinstance(sub, ast.Attribute) and sub.attr == ident)
+        for sub in ast.walk(node)
+    )
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -1436,38 +1550,136 @@ def main() -> int:
         bool(m_ro_tools and "momo_read_daily_evidence" not in m_ro_tools.group(0)),
         "backends/agy/policies.py: MOMO_MCP_READONLY_TOOLS must NOT expose momo_read_daily_evidence (strictly confined to active momo-review-* Dream sessions)",
     )
-    img_policy_body = ""
     try:
         pol_ast = ast.parse(agy_policies, filename="policies.py")
-        for node in pol_ast.body:
-            if isinstance(node, ast.ClassDef) and node.name == "ImageGeneratorOnlyPolicy":
-                img_policy_body = ast.get_source_segment(agy_policies, node) or ""
-                break
+        acp_ast = ast.parse(agy_acp, filename="acp_client.py")
+        img_policy_cls = _find_class_ast(pol_ast, "ImageGeneratorOnlyPolicy")
+        img_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="ImageGeneratorOnlyPolicy")
+        reexported_in_acp = any(
+            isinstance(n, ast.ImportFrom)
+            and (n.module or "").endswith("policies")
+            and any(alias.name == "ImageGeneratorOnlyPolicy" for alias in n.names)
+            for n in ast.walk(acp_ast)
+        )
+        check(
+            bool(
+                img_policy_cls is not None
+                and img_policy_eval is not None
+                and _ast_has_str_compare(img_policy_eval, "invoke_subagent")
+                and _ast_has_str_compare(img_policy_eval, "image-generator")
+                and _ast_has_call(img_policy_eval, "_pick_option_id", required_keywords={"allow": True})
+                and not _ast_contains_non_docstring_str(img_policy_cls, "allow_always")
+                and reexported_in_acp
+            ),
+            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
+        )
     except SyntaxError as exc:
-        FAILURES.append(f"backends/agy/policies.py: syntax error during AST invariant check: {exc}")
-    img_policy_code = img_policy_body.split('"""', 2)[-1] if '"""' in img_policy_body else img_policy_body
-    check(
-        bool(
-            img_policy_body
-            and '"invoke_subagent"' in img_policy_code
-            and '"image-generator"' in img_policy_code
-            and "_pick_option_id(options, allow=True)" in img_policy_code
-            and "allow_always" not in img_policy_code
-            and "ImageGeneratorOnlyPolicy" in agy_acp
-        ),
-        "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy must restrict to invoke_subagent TypeName='image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
-    )
+        FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
+
     agy_illust = read("Apps/MacApp/Runtime/backends/agy/illustrations.py")
-    check(
-        "ImageGeneratorOnlyPolicy()" in agy_illust
-        and "McpOnlyPolicy(" in agy_illust
-        and "EphemeralMcpHttpServer(" in agy_illust
-        and "background_provider_request(" in agy_illust
-        and "is_relative_to(" in agy_illust
-        and "is_symlink()" in agy_illust
-        and "allow_always" not in agy_illust,
-        "backends/agy/illustrations.py: must enforce ImageGeneratorOnlyPolicy, native EphemeralMcpHttpServer + McpOnlyPolicy, background_provider_request cooldowns, and strict brain_root/symlink containment without allow_always",
-    )
+    try:
+        illust_ast = ast.parse(agy_illust, filename="illustrations.py")
+        fn_owned = _find_func_ast(illust_ast, "_is_turn_owned_brain_path")
+        fn_validate = _find_func_ast(illust_ast, "_validate_brain_image_path")
+        fn_open = _find_func_ast(illust_ast, "_open_verified_brain_image")
+        fn_scan = _find_func_ast(illust_ast, "_scan_new_brain_images")
+        fn_scene = _find_func_ast(illust_ast, "_extract_scene_text", class_name="AgyIllustrationGenerator")
+        fn_prepare = _find_func_ast(illust_ast, "prepare", class_name="AgyIllustrationGenerator")
+        fn_turn = _find_func_ast(illust_ast, "_run_image_subagent_turn", class_name="AgyIllustrationGenerator")
+
+        owned_checks_depth = fn_owned is not None and any(
+            isinstance(n, ast.Compare)
+            and any(isinstance(c, ast.Constant) and c.value == 2 for c in (n.left, *n.comparators))
+            and _ast_has_call(n, "len")
+            for n in ast.walk(fn_owned)
+        )
+        open_has_bare_unlink = fn_open is not None and any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "unlink"
+            and not any(kw.arg == "dir_fd" for kw in n.keywords)
+            for n in ast.walk(fn_open)
+        )
+
+        check(
+            bool(
+                fn_owned is not None
+                and _ast_has_call(fn_owned, "relative_to", attr_only=True)
+                and owned_checks_depth
+                and _ast_references_ident(fn_owned, "slug")
+                and _ast_references_ident(fn_owned, "owned_dirs")
+            ),
+            "backends/agy/illustrations.py: _is_turn_owned_brain_path must enforce relative_to(brain_root), depth >= 2, and slug/owned_dirs ownership check",
+        )
+        check(
+            bool(
+                fn_validate is not None
+                and _ast_has_call(fn_validate, "is_relative_to", attr_only=True)
+                and _ast_has_call(fn_validate, "is_symlink", attr_only=True)
+                and _ast_has_call(
+                    fn_validate,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+            ),
+            "backends/agy/illustrations.py: _validate_brain_image_path must enforce is_relative_to, is_symlink rejection, and _is_turn_owned_brain_path(slug=..., owned_dirs=...)",
+        )
+        check(
+            bool(
+                fn_open is not None
+                and _ast_has_call(fn_open, "is_relative_to", attr_only=True)
+                and _ast_has_call(
+                    fn_open,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+                and _ast_has_call(fn_open, "open", required_kw_names={"dir_fd"}, attr_only=True)
+                and _ast_references_ident(fn_open, "O_NOFOLLOW")
+                and _ast_references_ident(fn_open, "O_DIRECTORY")
+                and _ast_has_call(
+                    fn_open,
+                    "stat",
+                    required_keywords={"follow_symlinks": False},
+                    required_kw_names={"dir_fd"},
+                    attr_only=True,
+                )
+                and _ast_has_call(fn_open, "unlink", required_kw_names={"dir_fd"}, attr_only=True)
+                and not open_has_bare_unlink
+            ),
+            "backends/agy/illustrations.py: _open_verified_brain_image must enforce dir_fd + O_DIRECTORY + O_NOFOLLOW walk, _is_turn_owned_brain_path, and (dev, ino)-verified dir_fd os.unlink without bare unlink()",
+        )
+        check(
+            bool(
+                fn_scan is not None
+                and _ast_has_call(
+                    fn_scan,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+            ),
+            "backends/agy/illustrations.py: _scan_new_brain_images must strictly gate fallback candidates via _is_turn_owned_brain_path",
+        )
+        check(
+            bool(
+                fn_scene is not None
+                and _ast_has_call(fn_scene, "McpOnlyPolicy")
+                and _ast_has_call(fn_scene, "EphemeralMcpHttpServer")
+                and _ast_has_call(fn_scene, "background_provider_request")
+                and fn_prepare is not None
+                and _ast_has_call(fn_prepare, "_acquire_image_lock", attr_only=True)
+                and fn_turn is not None
+                and _ast_has_call(fn_turn, "ImageGeneratorOnlyPolicy")
+                and _ast_has_call(fn_turn, "background_provider_request")
+                and _ast_has_call(fn_turn, "_acquire_image_lock", attr_only=True)
+                and _ast_has_call(fn_turn, "_extract_owned_brain_dirs")
+                and _ast_has_call(fn_turn, "_validate_brain_image_path")
+                and _ast_has_call(fn_turn, "_read_decode_and_cleanup_brain_image")
+                and not _ast_contains_non_docstring_str(illust_ast, "allow_always")
+            ),
+            "backends/agy/illustrations.py: AgyIllustrationGenerator must enforce ImageGeneratorOnlyPolicy, EphemeralMcpHttpServer + McpOnlyPolicy, single-concurrency lock across prepare/generate, background_provider_request cooldowns, and turn ownership without allow_always",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"backends/agy/illustrations.py: syntax error during AST invariant check: {exc}")
     momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
     try:
         momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
