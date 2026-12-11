@@ -44,15 +44,11 @@ class PairingManager(
     private var job: Job? = null
     var onConnected: ((StoredPairing) -> Unit)? = null
 
-    fun scan(payload: String) {
+    fun scan(payload: String, deviceName: String = "Android") {
         val invitation = try {
             PairingCode.parse(payload)
         } catch (error: PairingCodeException) {
             _state.value = PairingState(failure = error.failure)
-            return
-        }
-        if (invitation.network == "relay") {
-            _state.value = PairingState(failure = PairingFailure.RelayUnsupported, network = invitation.network)
             return
         }
         val previous = store.loadPending()
@@ -69,7 +65,7 @@ class PairingManager(
         )
         store.savePending(pending)
         _state.value = PairingState(stage = PairingStage.Contacting, network = invitation.network)
-        resume()
+        resume(deviceName)
     }
 
     fun resume(deviceName: String = "Android") {
@@ -169,6 +165,7 @@ class PairingManager(
                 }
                 "pending" -> delay(2_000)
                 "expired" -> {
+                    store.clearPending()
                     _state.value = PairingState(
                         stage = PairingStage.Ended,
                         failure = PairingFailure.InvalidCode,
@@ -177,6 +174,7 @@ class PairingManager(
                     return
                 }
                 "rejected", "revoked" -> {
+                    store.clearPending()
                     _state.value = PairingState(
                         stage = PairingStage.Ended,
                         failure = PairingFailure.Denied,
@@ -190,7 +188,7 @@ class PairingManager(
     }
 
     private suspend fun <T> retryTransient(network: String?, operation: suspend () -> T): T {
-        val attempts = if (network == "tailscale") 4 else 1
+        val attempts = if (network == "tailscale" || network == "relay") 4 else 1
         var last: Exception? = null
         for (index in 0 until attempts) {
             try {

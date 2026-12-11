@@ -1,18 +1,23 @@
 package com.momoagent.android.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings as AndroidSettings
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
@@ -47,16 +52,29 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Handyman
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Watch
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.outlined.Circle
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -86,22 +104,29 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.momoagent.android.R
+import com.momoagent.android.capture.CaptureLiveState
 import com.momoagent.android.data.AgentAttachment
+import com.momoagent.android.data.AgentControl
 import com.momoagent.android.data.AgentLink
+import com.momoagent.android.data.AgentRun
 import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ConversationWork
 import com.momoagent.android.data.parseAgentLink
+import com.momoagent.android.remote.AudioUploadState
 import com.momoagent.android.remote.ConnectionState
 import com.momoagent.android.remote.ContextStore
 import com.momoagent.android.remote.ConversationState
 import com.momoagent.android.remote.ConversationStore
 import com.momoagent.android.remote.MemoryLinkResult
 import com.momoagent.android.remote.RecordingLinkResult
+import com.momoagent.android.remote.VoiceDictationRecorder
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
@@ -115,9 +140,15 @@ import org.json.JSONObject
 fun ChatScreen(
     store: ConversationStore,
     contextStore: ContextStore?,
+    isTabActive: Boolean = true,
+    captureState: CaptureLiveState = CaptureLiveState(),
+    uploadState: AudioUploadState = AudioUploadState(),
+    onStartCapture: () -> Unit = {},
+    onStopCapture: () -> Unit = {},
+    onRetryUploads: () -> Unit = {},
     onSettings: () -> Unit,
     onOpenTranscripts: () -> Unit,
-    onOpenMemory: () -> Unit,
+    onOpenMemory: (String?) -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
     val context = LocalContext.current
@@ -136,24 +167,95 @@ fun ChatScreen(
     val measuredHeaderDp = with(density) { headerHeightPx.toDp().value.toDouble() }
     // The measured child excludes the status bar and the header's 4 dp vertical padding.
     val headerInset = if (headerHeightPx > 0) statusBarDp + 8.0 + measuredHeaderDp else statusBarDp + 108.0
-    val payload = remember(state, dark, density.fontScale, reduceMotion, headerInset) {
-        store.renderPayload(dark, density.fontScale.toDouble(), reduceMotion, headerInset)
+    // Key strictly on transcript fields — never on state.draft or state.attachments — so typing triggers zero serialization.
+    val frame = remember(
+        state.messages,
+        state.outgoing,
+        state.runs,
+        state.streaming,
+        state.streamingTools,
+        state.messageStates,
+        state.loading,
+        state.hasOlderMessages,
+        state.loadingOlderMessages,
+        state.olderMessagesError,
+        dark,
+        density.fontScale,
+        reduceMotion,
+        headerInset,
+    ) {
+        store.renderFrame(dark, density.fontScale.toDouble(), reduceMotion, headerInset)
     }
     var showingStatus by rememberSaveable { mutableStateOf(false) }
     var showingTasks by rememberSaveable { mutableStateOf(false) }
     var showingAdd by rememberSaveable { mutableStateOf(false) }
     var showingDesktop by rememberSaveable { mutableStateOf(false) }
-    var showingVoice by rememberSaveable { mutableStateOf(false) }
+    var recordingVoice by remember { mutableStateOf(false) }
+    var voiceError by remember { mutableStateOf<String?>(null) }
+    val voiceRecorder = remember(context) { VoiceDictationRecorder(context) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var attachmentFailure by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<AgentAttachment?>(null) }
+    var copyBubble by remember { mutableStateOf<PressedBubbleInfo?>(null) }
     var linkRecording by remember { mutableStateOf<RecordingLinkResult.Found?>(null) }
     var linkMemory by remember { mutableStateOf<ContextMemory?>(null) }
     var linkFailure by remember { mutableStateOf<LinkFailure?>(null) }
     val isEmpty = state.messages.isEmpty() && state.outgoing.isEmpty()
-    val avatarActive = !showingStatus && !showingTasks && !showingAdd && !showingDesktop &&
-        !showingVoice && preview == null && attachmentFailure == null &&
+    val avatarActive = isTabActive && !showingStatus && !showingTasks && !showingAdd && !showingDesktop &&
+        !recordingVoice && copyBubble == null && preview == null && attachmentFailure == null &&
         linkRecording == null && linkMemory == null && linkFailure == null &&
         state.providerNotice == null && !state.recordingReferenceFailure
+
+    DisposableEffect(voiceRecorder) {
+        onDispose { voiceRecorder.cancel() }
+    }
+
+    fun finishVoiceCapture() {
+        val bytes = voiceRecorder.stopAndReadBytes()
+        recordingVoice = false
+        if (bytes == null || bytes.isEmpty()) {
+            voiceError = context.getString(R.string.chat_voice_too_short)
+            return
+        }
+        scope.launch {
+            store.dictateAudio(bytes).onFailure { err ->
+                voiceError = err.message ?: context.getString(R.string.chat_voice_failed)
+            }
+        }
+    }
+
+    fun startVoiceCapture() {
+        voiceError = null
+        try {
+            voiceRecorder.start(onMaxDurationReached = {
+                scope.launch {
+                    if (recordingVoice) finishVoiceCapture()
+                }
+            })
+            recordingVoice = true
+        } catch (error: Exception) {
+            recordingVoice = false
+            voiceError = error.message ?: context.getString(R.string.chat_voice_failed)
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) startVoiceCapture()
+        else voiceError = context.getString(R.string.chat_voice_permission_denied)
+    }
+
+    fun onMicTap() {
+        if (state.dictating) return
+        if (recordingVoice) {
+            finishVoiceCapture()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) startVoiceCapture() else audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
     var settled by remember { mutableStateOf(false) }
     var previousBusy by remember { mutableStateOf(state.busy) }
     LaunchedEffect(state.busy) {
@@ -167,6 +269,7 @@ fun ChatScreen(
         previousBusy = state.busy
     }
     val avatarExpression = when {
+        state.connection == ConnectionState.Connecting || state.connection == ConnectionState.Retrying -> "connecting"
         state.busy -> "working"
         settled -> "settled"
         else -> "present"
@@ -271,8 +374,32 @@ fun ChatScreen(
         }
     }
 
-    val photoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let(::addImage)
+    val photoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4),
+    ) { uris ->
+        uris.take(4).forEach(::addImage)
+    }
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (saved && uri != null) addImage(uri)
+    }
+    fun launchCamera() {
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val photoFile = File(dir, "capture-${System.currentTimeMillis()}.jpg")
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+        pendingCameraUri = uri
+        runCatching { cameraLauncher.launch(uri) }
+            .onFailure {
+                pendingCameraUri = null
+                attachmentFailure = context.getString(R.string.chat_attachment_invalid)
+            }
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) launchCamera()
+        else attachmentFailure = context.getString(R.string.scanner_permission)
     }
     val documentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(::addDocument)
@@ -281,10 +408,38 @@ fun ChatScreen(
     val onEvent: (String, JSONObject) -> Unit = remember(state, context, contextStore) {
         { type, value ->
             when (type) {
-                "readingPosition" -> store.saveReadingPosition(value.toString())
+                "readingPosition" -> {
+                    store.saveReadingPosition(value.toString())
+                    val visibleArray = value.optJSONArray("visibleMessageIDs")
+                    if (visibleArray != null && visibleArray.length() > 0) {
+                        val ids = buildList {
+                            for (i in 0 until visibleArray.length()) {
+                                visibleArray.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                            }
+                        }
+                        store.markVisibleMessagesRead(ids)
+                    }
+                }
+                "loadOlder" -> store.loadOlderMessages()
+                "quickReply" -> {
+                    val session = value.optString("sessionID")
+                    val text = value.optString("text")
+                    if ((session.isEmpty() || session == store.connection.assistantID) && text.isNotBlank()) {
+                        store.sendQuickReply(text)
+                    }
+                }
                 "link" -> value.optString("value").takeIf { it.isNotBlank() }?.let(::openAgentLink)
                 "copy" -> value.optString("value").takeIf { it.isNotBlank() }?.let { copyText(context, it) }
-                "retryMessage" -> value.optString("turnID").takeIf { it.isNotBlank() }?.let(store::retry)
+                "retryMessage" -> {
+                    val turnID = value.optString("turnID")
+                    if (turnID.isNotBlank()) {
+                        if (store.reselectRecording(turnID)) {
+                            onOpenTranscripts()
+                        } else {
+                            store.retry(turnID)
+                        }
+                    }
+                }
                 "attachment" -> {
                     val id = value.optString("attachmentID")
                     findAttachment(state, id)?.let { preview = it }
@@ -350,8 +505,9 @@ fun ChatScreen(
                     }
                 } else {
                     ChatWebView(
-                        payload = payload,
+                        frame = frame,
                         onEvent = onEvent,
+                        onLongPressBubble = { copyBubble = it },
                         modifier = Modifier.fillMaxSize(),
                     )
                     Box(
@@ -415,6 +571,8 @@ fun ChatScreen(
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
                         CaptureStatusBadge(
+                            captureState = captureState,
+                            uploadState = uploadState,
                             onClick = { showingStatus = true },
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
@@ -427,16 +585,68 @@ fun ChatScreen(
                 state = state,
                 onRefresh = store::refresh,
                 onDismiss = store::dismissFailure,
+                onDismissStall = store::dismissHostStall,
                 onSettings = onSettings,
             )
+            PendingControlCards(
+                state = state,
+                onRespond = store::respondControl,
+                onResolveUnknown = store::resolveUnknown,
+                onRetryReport = store::retryWorkReport,
+                onOpenDesktop = { showingDesktop = true },
+            )
+            if (recordingVoice || state.dictating) {
+                GlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (state.dictating) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.ink)
+                            Text(
+                                text = stringResource(R.string.chat_voice_transcribing),
+                                style = MoMoType.caption,
+                                color = palette.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            Box(Modifier.size(8.dp).background(palette.failure, CircleShape))
+                            Text(
+                                text = stringResource(R.string.chat_voice_recording),
+                                style = MoMoType.caption,
+                                color = palette.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = {
+                                voiceRecorder.cancel()
+                                recordingVoice = false
+                            }) {
+                                Text(stringResource(R.string.settings_cancel), style = MoMoType.caption, color = palette.muted)
+                            }
+                            TextButton(onClick = { finishVoiceCapture() }) {
+                                Text(stringResource(R.string.chat_voice_done), style = MoMoType.caption, color = palette.ink)
+                            }
+                        }
+                    }
+                }
+            }
             Composer(
                 draft = state.draft,
                 attachments = state.attachments,
                 onDraftChange = store::setDraft,
                 onAdd = { showingAdd = true },
                 onRemove = store::removeAttachment,
+                onPreview = { preview = it },
                 onSend = store::send,
-                onMic = { showingVoice = true },
+                onMic = { onMicTap() },
             )
         }
 
@@ -445,6 +655,11 @@ fun ChatScreen(
     if (showingStatus) {
         CaptureStatusDialog(
             status = state.connection,
+            captureState = captureState,
+            uploadState = uploadState,
+            onStartCapture = onStartCapture,
+            onStopCapture = onStopCapture,
+            onRetryUploads = onRetryUploads,
             onOpenTranscripts = {
                 showingStatus = false
                 onOpenTranscripts()
@@ -465,14 +680,32 @@ fun ChatScreen(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = {
                     showingAdd = false
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) launchCamera() else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }) {
+                    Icon(Icons.Filled.CameraAlt, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.attachment_camera), style = MoMoType.body)
+                }
+                TextButton(onClick = {
+                    showingAdd = false
                     photoLauncher.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                     )
-                }) { Text(stringResource(R.string.attachment_photos), style = MoMoType.body) }
+                }) {
+                    Icon(Icons.Filled.PhotoLibrary, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.attachment_photos), style = MoMoType.body)
+                }
                 TextButton(onClick = {
                     showingAdd = false
-                    documentLauncher.launch(arrayOf("text/*"))
-                }) { Text(stringResource(R.string.attachment_files), style = MoMoType.body) }
+                    documentLauncher.launch(arrayOf("*/*"))
+                }) {
+                    Icon(Icons.Filled.Description, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.attachment_files), style = MoMoType.body)
+                }
             }
         }
     }
@@ -487,11 +720,53 @@ fun ChatScreen(
     }
 
     preview?.let { item ->
-        AttachmentPreviewDialog(item, onClose = { preview = null })
+        RichAttachmentPreview(
+            attachment = item,
+            onOpenLink = ::openAgentLink,
+            onClose = { preview = null },
+        )
+    }
+
+    copyBubble?.let { bubble ->
+        GlassDialog(
+            onDismiss = { copyBubble = null },
+            title = stringResource(R.string.chat_copy_title),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (bubble.copyText.isNotBlank()) {
+                    TextButton(onClick = {
+                        copyText(context, bubble.copyText)
+                        copyBubble = null
+                    }) {
+                        Text(stringResource(R.string.chat_copy_message), style = MoMoType.body)
+                    }
+                }
+                if (!bubble.codeText.isNullOrBlank()) {
+                    TextButton(onClick = {
+                        copyText(context, bubble.codeText)
+                        copyBubble = null
+                    }) {
+                        Text(stringResource(R.string.chat_copy_code), style = MoMoType.body)
+                    }
+                }
+            }
+        }
     }
 
     if (showingTasks) {
-        TasksDialog(state.works, onDismiss = { showingTasks = false })
+        LaunchedEffect(Unit) { store.loadWorksOverview() }
+        TasksDialog(
+            store = store,
+            state = state,
+            onPreviewAttachment = { att ->
+                showingTasks = false
+                preview = att
+            },
+            onDismiss = {
+                store.closeWorkDetail()
+                showingTasks = false
+            },
+        )
     }
 
     linkRecording?.let { found ->
@@ -507,7 +782,14 @@ fun ChatScreen(
     }
 
     linkMemory?.let { memory ->
-        MemoryNoteDialog(memory, onClose = { linkMemory = null })
+        MemoryNoteDialog(
+            memory = memory,
+            onOpenInTab = {
+                linkMemory = null
+                onOpenMemory(memory.path)
+            },
+            onClose = { linkMemory = null },
+        )
     }
 
     linkFailure?.let { failure ->
@@ -519,7 +801,7 @@ fun ChatScreen(
             },
             onOpenMemory = {
                 linkFailure = null
-                onOpenMemory()
+                onOpenMemory(null)
             },
             onClose = { linkFailure = null },
         )
@@ -529,12 +811,12 @@ fun ChatScreen(
         DesktopScreen(store = store, onClose = { showingDesktop = false })
     }
 
-    if (showingVoice) {
+    voiceError?.let { error ->
         GlassDialog(
-            onDismiss = { showingVoice = false },
+            onDismiss = { voiceError = null },
             title = stringResource(R.string.chat_voice),
         ) {
-            Text(stringResource(R.string.chat_voice_unavailable), color = palette.muted)
+            Text(error, color = palette.muted)
         }
     }
 
@@ -611,9 +893,20 @@ private fun ChatHeader(
 }
 
 @Composable
-fun CaptureStatusBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun CaptureStatusBadge(
+    captureState: CaptureLiveState = CaptureLiveState(),
+    uploadState: AudioUploadState = AudioUploadState(),
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val palette = LocalMoMoPalette.current
     val label = stringResource(R.string.chat_capture_badge)
+    val dotColor = when {
+        captureState.isRecording -> palette.success
+        uploadState.lastError != null -> palette.failure
+        uploadState.isUploading || uploadState.pendingCount > 0 || uploadState.macQueuePending > 0 -> WatchPending
+        else -> palette.muted
+    }
     Box(
         modifier = modifier
             .size(48.dp)
@@ -637,12 +930,12 @@ fun CaptureStatusBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Icon(
-                    Icons.Filled.Watch,
+                    Icons.Filled.Mic,
                     contentDescription = null,
-                    tint = palette.ink,
+                    tint = if (captureState.isRecording) palette.success else palette.ink,
                     modifier = Modifier.size(14.dp),
                 )
-                Box(Modifier.size(5.dp).background(WatchPending, CircleShape))
+                Box(Modifier.size(6.dp).background(dotColor, CircleShape))
             }
         }
     }
@@ -653,11 +946,51 @@ private val WatchPending = Color(0xFFE0A63A)
 @Composable
 fun CaptureStatusDialog(
     status: ConnectionState,
+    captureState: CaptureLiveState = CaptureLiveState(),
+    uploadState: AudioUploadState = AudioUploadState(),
+    onStartCapture: () -> Unit = {},
+    onStopCapture: () -> Unit = {},
+    onRetryUploads: () -> Unit = {},
     onOpenTranscripts: () -> Unit,
     onSettings: () -> Unit,
     onClose: () -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
+    val context = LocalContext.current
+    var permissionDenied by remember { mutableStateOf(false) }
+
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            permissionDenied = false
+            onStartCapture()
+        } else {
+            permissionDenied = true
+        }
+    }
+
+    fun requestStartRecording() {
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (needed.isEmpty()) {
+            permissionDenied = false
+            onStartCapture()
+        } else {
+            permissionsLauncher.launch(needed.toTypedArray())
+        }
+    }
+
     GlassDialog(
         onDismiss = onClose,
         title = stringResource(R.string.chat_capture_status),
@@ -667,12 +1000,100 @@ fun CaptureStatusDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Filled.Watch, contentDescription = null, tint = palette.ink, modifier = Modifier.size(20.dp))
-                Text(stringResource(R.string.chat_watch_unknown), style = MoMoType.section, color = palette.ink)
+                Icon(
+                    imageVector = if (captureState.isRecording) Icons.Filled.Mic else Icons.Filled.Mic,
+                    contentDescription = null,
+                    tint = if (captureState.isRecording) palette.success else palette.ink,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = stringResource(
+                        if (captureState.isRecording) R.string.capture_status_recording
+                        else R.string.capture_status_idle,
+                    ),
+                    style = MoMoType.section,
+                    color = palette.ink,
+                )
                 Spacer(Modifier.weight(1f))
-                Box(Modifier.size(8.dp).background(WatchPending, CircleShape))
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .background(
+                            if (captureState.isRecording) palette.success else palette.muted,
+                            CircleShape,
+                        ),
+                )
             }
-            Text(stringResource(R.string.chat_watch_unknown_body), style = MoMoType.metadata, color = palette.muted)
+
+            if (captureState.isRecording) {
+                Text(
+                    text = stringResource(R.string.capture_status_recording_body, captureState.chunksSealed),
+                    style = MoMoType.metadata,
+                    color = palette.muted,
+                )
+                androidx.compose.material3.OutlinedButton(
+                    onClick = onStopCapture,
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Text(stringResource(R.string.capture_stop), style = MoMoType.body, color = palette.failure)
+                }
+            } else {
+                Text(
+                    text = stringResource(R.string.capture_status_idle_body),
+                    style = MoMoType.metadata,
+                    color = palette.muted,
+                )
+                ClientPrimaryButton(
+                    title = stringResource(R.string.capture_start),
+                    onClick = ::requestStartRecording,
+                )
+            }
+
+            if (permissionDenied) {
+                Text(
+                    text = stringResource(R.string.chat_voice_permission_denied),
+                    style = MoMoType.metadata,
+                    color = palette.failure,
+                )
+            }
+            captureState.error?.let { err ->
+                Text(text = err, style = MoMoType.metadata, color = palette.failure)
+            }
+
+            if (uploadState.pendingCount > 0 || uploadState.isUploading || uploadState.macQueuePending > 0 || uploadState.lastError != null) {
+                HorizontalDivider(color = palette.line)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (uploadState.isUploading) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.ink)
+                    } else {
+                        Icon(Icons.Filled.Sync, contentDescription = null, tint = palette.muted, modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = when {
+                            uploadState.isUploading -> stringResource(R.string.capture_sync_uploading, uploadState.pendingCount)
+                            uploadState.pendingCount > 0 -> stringResource(R.string.capture_sync_pending, uploadState.pendingCount)
+                            uploadState.macQueuePending > 0 -> stringResource(R.string.capture_sync_transcribing, uploadState.macQueuePending)
+                            else -> stringResource(R.string.capture_sync_retry_hint)
+                        },
+                        style = MoMoType.metadata,
+                        color = if (uploadState.lastError != null) palette.failure else palette.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!uploadState.isUploading && (uploadState.pendingCount > 0 || uploadState.lastError != null)) {
+                        TextButton(onClick = onRetryUploads) {
+                            Text(stringResource(R.string.chat_retry), style = MoMoType.caption)
+                        }
+                    }
+                }
+                uploadState.lastError?.let { err ->
+                    Text(text = err, style = MoMoType.caption, color = palette.failure)
+                }
+            }
+
             HorizontalDivider(color = palette.line)
             Text(stringResource(R.string.chat_mac_connection), style = MoMoType.caption, color = palette.muted)
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -729,53 +1150,101 @@ private fun connectionColor(status: ConnectionState): Color {
 }
 
 @Composable
-private fun TasksDialog(works: List<ConversationWork>, onDismiss: () -> Unit) {
+private fun TasksDialog(
+    store: ConversationStore,
+    state: ConversationState,
+    onPreviewAttachment: (AgentAttachment) -> Unit = {},
+    onDismiss: () -> Unit,
+) {
     val palette = LocalMoMoPalette.current
-    var selectedID by rememberSaveable { mutableStateOf<String?>(null) }
-    val selected = works.firstOrNull { it.id == selectedID }
+    var selectedWork by remember { mutableStateOf<ConversationWork?>(null) }
+    val overview = state.workOverview
+    val allActive = overview?.active ?: state.works
+    val allRecent = overview?.recent.orEmpty()
+    val allSkipped = overview?.skipped.orEmpty()
+
     GlassDialog(
-        onDismiss = { if (selected != null) selectedID = null else onDismiss() },
-        title = stringResource(if (selected != null) R.string.chat_task_detail else R.string.chat_tasks),
+        onDismiss = {
+            if (selectedWork != null) {
+                selectedWork = null
+                store.closeWorkDetail()
+            } else {
+                onDismiss()
+            }
+        },
+        title = stringResource(if (selectedWork != null) R.string.chat_task_detail else R.string.chat_tasks),
         confirmLabel = stringResource(
-            if (selected != null) R.string.chat_task_back else R.string.chat_notice_ok,
+            if (selectedWork != null) R.string.chat_task_back else R.string.chat_notice_ok,
         ),
-        onConfirm = if (selected != null) ({ selectedID = null }) else null,
+        onConfirm = if (selectedWork != null) ({
+            selectedWork = null
+            store.closeWorkDetail()
+        }) else null,
     ) {
-        if (selected != null) {
-            TaskDetail(selected)
-        } else if (works.isEmpty()) {
+        val currentWork = selectedWork
+        if (currentWork != null) {
+            TaskDetail(
+                work = currentWork,
+                detail = state.workDetail?.takeIf { it.id == currentWork.id },
+                loading = state.workDetailLoading,
+                onPreviewAttachment = onPreviewAttachment,
+                onCancel = { store.cancelWork(currentWork) },
+            )
+        } else if (state.workOverviewLoading && allActive.isEmpty() && allRecent.isEmpty()) {
+            Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = palette.muted)
+            }
+        } else if (allActive.isEmpty() && allRecent.isEmpty() && allSkipped.isEmpty()) {
             Text(stringResource(R.string.chat_no_tasks), color = palette.muted)
         } else {
-            LazyColumn(modifier = Modifier.height(280.dp)) {
-                items(works, key = { it.id }) { work ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { selectedID = work.id }
-                            .padding(horizontal = 4.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Text(
-                                text = taskTitle(work),
-                                style = MoMoType.section,
-                                color = palette.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = taskHintLabel(taskHint(work)),
-                                style = MoMoType.metadata,
-                                color = palette.muted,
-                            )
-                        }
-                        Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = palette.muted)
+            LazyColumn(modifier = Modifier.height(320.dp)) {
+                if (allActive.isNotEmpty()) {
+                    item(key = "hdr-active") {
+                        Text(
+                            stringResource(R.string.chat_tasks_active),
+                            style = MoMoType.caption,
+                            color = palette.muted,
+                            modifier = Modifier.padding(vertical = 6.dp),
+                        )
                     }
-                    HorizontalDivider(color = palette.line)
+                    items(allActive, key = { "a:${it.id}" }) { work ->
+                        TaskRow(work) {
+                            selectedWork = work
+                            store.openWorkDetail(work.id)
+                        }
+                    }
+                }
+                if (allRecent.isNotEmpty()) {
+                    item(key = "hdr-recent") {
+                        Text(
+                            stringResource(R.string.chat_tasks_recent),
+                            style = MoMoType.caption,
+                            color = palette.muted,
+                            modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
+                        )
+                    }
+                    items(allRecent, key = { "r:${it.id}" }) { work ->
+                        TaskRow(work) {
+                            selectedWork = work
+                            store.openWorkDetail(work.id)
+                        }
+                    }
+                }
+                if (allSkipped.isNotEmpty()) {
+                    item(key = "hdr-skipped") {
+                        Text(
+                            stringResource(R.string.chat_tasks_skipped),
+                            style = MoMoType.caption,
+                            color = palette.muted,
+                            modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
+                        )
+                    }
+                    items(allSkipped, key = { "s:${it.id}" }) { work ->
+                        TaskRow(work) {
+                            selectedWork = work
+                            store.openWorkDetail(work.id)
+                        }
+                    }
                 }
             }
         }
@@ -783,13 +1252,126 @@ private fun TasksDialog(works: List<ConversationWork>, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun TaskDetail(work: ConversationWork) {
+private fun TaskRow(work: ConversationWork, onClick: () -> Unit) {
     val palette = LocalMoMoPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(taskTitle(work), style = MoMoType.subheading, color = palette.ink)
-        Text(taskHintLabel(taskHint(work)), style = MoMoType.section, color = palette.ink)
-        work.summary?.takeIf { it.isNotBlank() }?.let {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = taskTitle(work),
+                style = MoMoType.section,
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = taskHintLabel(taskHint(work)),
+                style = MoMoType.metadata,
+                color = palette.muted,
+            )
+        }
+        Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = palette.muted)
+    }
+    HorizontalDivider(color = palette.line)
+}
+
+@Composable
+private fun TaskDetail(
+    work: ConversationWork,
+    detail: com.momoagent.android.data.ConversationWorkDetail?,
+    loading: Boolean,
+    onPreviewAttachment: (AgentAttachment) -> Unit = {},
+    onCancel: () -> Unit,
+) {
+    val palette = LocalMoMoPalette.current
+    Column(
+        modifier = Modifier
+            .heightIn(max = 420.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(detail?.title?.takeIf { it.isNotBlank() } ?: taskTitle(work), style = MoMoType.subheading, color = palette.ink)
+        Text(detail?.statusLabel?.takeIf { it.isNotBlank() } ?: taskHintLabel(taskHint(work)), style = MoMoType.section, color = palette.ink)
+        detail?.sourceTitle?.takeIf { it.isNotBlank() }?.let { src ->
+            Text(src, style = MoMoType.caption, color = palette.muted)
+        }
+        detail?.attentionQuestion?.takeIf { it.isNotBlank() }?.let { question ->
+            Surface(
+                color = palette.failure.copy(alpha = 0.08f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(question, style = MoMoType.body, color = palette.ink, modifier = Modifier.padding(10.dp))
+            }
+        }
+        val summary = detail?.summary?.takeIf { it.isNotBlank() } ?: work.summary?.takeIf { it.isNotBlank() }
+        summary?.let {
             Text(it, style = MoMoType.body, color = palette.muted)
+        }
+        if (loading) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.muted)
+        }
+        if (detail != null && detail.todos.isNotEmpty()) {
+            Text(stringResource(R.string.chat_task_todos), style = MoMoType.caption, color = palette.muted)
+            detail.todos.forEach { todo ->
+                val done = todo.status in setOf("completed", "done")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = if (done) Icons.Filled.CheckCircle else Icons.Outlined.Circle,
+                        contentDescription = null,
+                        tint = if (done) palette.success else palette.muted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(todo.content, style = MoMoType.metadata, color = if (done) palette.muted else palette.ink)
+                }
+            }
+        }
+        if (detail != null && detail.attachments.isNotEmpty()) {
+            Text(stringResource(R.string.chat_task_deliverables), style = MoMoType.caption, color = palette.muted)
+            detail.attachments.forEach { att ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.surface)
+                        .clickable { onPreviewAttachment(att) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Filled.Description, null, tint = palette.ink, modifier = Modifier.size(16.dp))
+                    Text(
+                        att.name,
+                        style = MoMoType.metadata,
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(Icons.Filled.ChevronRight, null, tint = palette.muted, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+        if (detail != null && detail.activities.isNotEmpty()) {
+            Text(stringResource(R.string.chat_task_activities), style = MoMoType.caption, color = palette.muted)
+            detail.activities.takeLast(8).forEach { act ->
+                Text("· ${act.title}", style = MoMoType.metadata, color = palette.ink)
+            }
+        }
+        if (detail != null && detail.matchedRules.isNotEmpty()) {
+            Text(detail.matchedRules.joinToString(" · "), style = MoMoType.caption, color = palette.muted)
         }
         work.createdAt?.takeIf { it > 0 }?.let { created ->
             Text(
@@ -797,6 +1379,14 @@ private fun TaskDetail(work: ConversationWork) {
                 style = MoMoType.metadata,
                 color = palette.muted,
             )
+        }
+        val canCancel = (detail?.cancellable ?: work.cancellable) == true &&
+            work.cancelRequested != true &&
+            work.state in setOf("queued", "running", "finalizing")
+        if (canCancel) {
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.chat_task_cancel), color = palette.failure)
+            }
         }
     }
 }
@@ -901,17 +1491,206 @@ private fun formatTime(epochSeconds: Double): String =
         .format(Date((epochSeconds * 1_000).toLong()))
 
 @Composable
+private fun PendingControlCards(
+    state: ConversationState,
+    onRespond: (AgentRun, AgentControl, String) -> Unit,
+    onResolveUnknown: (AgentRun) -> Unit,
+    onRetryReport: (ConversationWork) -> Unit,
+    onOpenDesktop: () -> Unit,
+) {
+    val palette = LocalMoMoPalette.current
+    val controlRuns = state.runs.values
+        .filter { !it.isTerminal && !it.pendingControls.isNullOrEmpty() }
+        .sortedBy { it.createdAt ?: 0.0 }
+    val unknownRuns = state.runs.values
+        .filter { it.status == "unknown" && !it.admissionID.isNullOrBlank() && it.executionGeneration != null }
+    val retryableWorks = state.works
+        .filter { it.reportRetryAvailable == true && it.state != "unknown" && it.reportState != "unknown" }
+
+    if (controlRuns.isEmpty() && unknownRuns.isEmpty() && retryableWorks.isEmpty()) return
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        controlRuns.forEach { run ->
+            run.pendingControls.orEmpty().forEach { control ->
+                val inFlight = "${run.runID}:${control.promptID}" in state.controlsInFlight
+                val isComputer = run.waitReason in setOf("computer", "computer_human") || control.kind == "computer"
+                var clarifyText by remember(run.runID, control.promptID) { mutableStateOf("") }
+                GlassSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(14.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isComputer) Icons.Filled.Computer else Icons.Filled.Handyman,
+                                contentDescription = null,
+                                tint = palette.ink,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = stringResource(
+                                    when {
+                                        isComputer -> R.string.chat_control_computer_title
+                                        control.kind == "approval" -> R.string.chat_control_approval_title
+                                        else -> R.string.chat_control_clarify_title
+                                    },
+                                ),
+                                style = MoMoType.section,
+                                color = palette.ink,
+                            )
+                        }
+                        val detail = control.question?.takeIf { it.isNotBlank() }
+                            ?: control.prompt?.takeIf { it.isNotBlank() }
+                            ?: control.command?.takeIf { it.isNotBlank() }
+                        if (detail != null) {
+                            SelectionContainer {
+                                Text(detail, style = MoMoType.metadata, color = palette.muted)
+                            }
+                        }
+                        when {
+                            isComputer -> {
+                                Button(onClick = onOpenDesktop) {
+                                    Text(stringResource(R.string.chat_control_open_desktop))
+                                }
+                            }
+                            control.kind == "approval" -> {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { onRespond(run, control, "deny") },
+                                        enabled = !inFlight,
+                                    ) {
+                                        Text(stringResource(R.string.chat_control_deny))
+                                    }
+                                    val allowChoices = control.choices.orEmpty()
+                                    if (allowChoices.isEmpty() || "once" in allowChoices) {
+                                        Button(
+                                            onClick = { onRespond(run, control, "once") },
+                                            enabled = !inFlight,
+                                        ) {
+                                            Text(stringResource(R.string.chat_control_allow_once))
+                                        }
+                                    }
+                                    if ("always" in allowChoices || "session" in allowChoices) {
+                                        val choice = if ("always" in allowChoices) "always" else "session"
+                                        OutlinedButton(
+                                            onClick = { onRespond(run, control, choice) },
+                                            enabled = !inFlight,
+                                        ) {
+                                            Text(stringResource(R.string.chat_control_allow_always))
+                                        }
+                                    }
+                                }
+                            }
+                            else -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = clarifyText,
+                                        onValueChange = { clarifyText = it },
+                                        placeholder = { Text(stringResource(R.string.chat_control_clarify_hint)) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val answer = clarifyText.trim()
+                                            if (answer.isNotEmpty()) {
+                                                onRespond(run, control, answer)
+                                                clarifyText = ""
+                                            }
+                                        },
+                                        enabled = !inFlight && clarifyText.isNotBlank(),
+                                    ) {
+                                        Text(stringResource(R.string.chat_send))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unknownRuns.forEach { run ->
+            val inFlight = "resolve:${run.runID}" in state.controlsInFlight
+            GlassSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_control_unknown_hint),
+                        style = MoMoType.caption,
+                        color = palette.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { onResolveUnknown(run) },
+                        enabled = !inFlight,
+                    ) {
+                        Text(stringResource(R.string.chat_control_resolve))
+                    }
+                }
+            }
+        }
+        retryableWorks.forEach { work ->
+            val inFlight = "retry:${work.id}" in state.controlsInFlight
+            GlassSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = work.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_control_retry_report_hint),
+                        style = MoMoType.caption,
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { onRetryReport(work) },
+                        enabled = !inFlight,
+                    ) {
+                        Text(stringResource(R.string.chat_control_retry_report))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChatBanners(
     state: ConversationState,
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
+    onDismissStall: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
     val failure = state.failure
     when {
         failure != null -> Banner(
-            text = stringResource(R.string.chat_load_failed),
+            text = failure.ifBlank { stringResource(R.string.chat_load_failed) },
             color = palette.failure,
             action = stringResource(R.string.chat_retry),
             onAction = onRefresh,
@@ -931,6 +1710,12 @@ private fun ChatBanners(
             color = palette.muted,
             action = stringResource(R.string.chat_retry),
             onAction = onRefresh,
+        )
+        (state.lastStall?.durationMs ?: 0) >= 2_500 -> Banner(
+            text = stringResource(R.string.chat_host_stall_notice, state.lastStall!!.durationMs),
+            color = palette.muted,
+            action = stringResource(R.string.chat_dismiss),
+            onAction = onDismissStall,
         )
     }
 }
@@ -967,37 +1752,6 @@ private fun Banner(
     }
 }
 
-@Composable
-private fun AttachmentPreviewDialog(item: AgentAttachment, onClose: () -> Unit) {
-    val palette = LocalMoMoPalette.current
-    val image = remember(item.preview) {
-        item.preview?.let { value ->
-            runCatching {
-                val bytes = Base64.decode(value, Base64.NO_WRAP)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            }.getOrNull()
-        }
-    }
-    GlassDialog(
-        onDismiss = onClose,
-        title = stringResource(R.string.attachment_preview),
-    ) {
-        if (image != null) {
-            Image(
-                bitmap = image.asImageBitmap(),
-                contentDescription = item.name,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(280.dp)
-                    .clip(RoundedCornerShape(16.dp)),
-            )
-        } else {
-            Text(item.name, color = palette.muted)
-        }
-    }
-}
-
 private fun findAttachment(state: ConversationState, id: String): AgentAttachment? {
     if (id.isEmpty()) return null
     state.messages.asSequence().flatMap { it.attachments.orEmpty().asSequence() }
@@ -1013,48 +1767,137 @@ private fun copyText(context: Context, value: String) {
 }
 
 private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
-    val resolver = context.contentResolver
-    val mime = resolver.getType(uri) ?: throw IllegalArgumentException("unknown type")
-    if (mime !in setOf("image/jpeg", "image/png")) throw IllegalArgumentException("unsupported image")
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-        ?: throw IllegalArgumentException("cannot read image")
-    if (bytes.isEmpty() || bytes.size > 1_048_576) throw IllegalArgumentException("image too large")
-    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    val decoded = decodeScaledImage(context, uri, maxSide = 1536)
         ?: throw IllegalArgumentException("cannot decode image")
-    val preview = previewJpeg(bitmap) ?: throw IllegalArgumentException("cannot preview image")
-    if (preview.size > 64_000) throw IllegalArgumentException("preview too large")
+    val encoded = compressJpegToLimit(decoded, maxBytes = 1_048_576, fallbackMaxSide = 1024)
+        ?: throw IllegalArgumentException("image too large")
+    val preview = previewJpeg(decoded) ?: throw IllegalArgumentException("cannot preview image")
+    val baseName = displayName(context, uri, "image.jpg")
+    val normalizedName = if (baseName.contains('.')) {
+        baseName.substringBeforeLast('.') + ".jpg"
+    } else {
+        "$baseName.jpg"
+    }
     return AgentAttachment(
         id = UUID.randomUUID().toString().lowercase(),
-        name = displayName(context, uri, "image"),
+        name = normalizedName,
         kind = "image",
-        mediaType = mime,
-        byteCount = bytes.size,
-        data = Base64.encodeToString(bytes, Base64.NO_WRAP),
+        mediaType = "image/jpeg",
+        byteCount = encoded.size,
+        data = Base64.encodeToString(encoded, Base64.NO_WRAP),
         preview = Base64.encodeToString(preview, Base64.NO_WRAP),
     )
 }
 
+private fun decodeScaledImage(context: Context, uri: Uri, maxSide: Int): Bitmap? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val w = info.size.width
+            val h = info.size.height
+            val longest = maxOf(w, h)
+            if (longest > maxSide && longest > 0) {
+                val scale = maxSide.toFloat() / longest.toFloat()
+                decoder.setTargetSize(
+                    (w * scale).toInt().coerceAtLeast(1),
+                    (h * scale).toInt().coerceAtLeast(1),
+                )
+            }
+        }
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    var sample = 1
+    while (longest > 0 && (longest / sample) > maxSide * 2) {
+        sample *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val bitmap = context.contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, decodeOpts)
+    } ?: return null
+    val currentMax = maxOf(bitmap.width, bitmap.height)
+    if (currentMax <= maxSide) return bitmap
+    val scale = maxSide.toFloat() / currentMax.toFloat()
+    return bitmap.scale(
+        (bitmap.width * scale).toInt().coerceAtLeast(1),
+        (bitmap.height * scale).toInt().coerceAtLeast(1),
+    )
+}
+
+private fun compressJpegToLimit(source: Bitmap, maxBytes: Int, fallbackMaxSide: Int): ByteArray? {
+    val candidates = mutableListOf(source)
+    val longest = maxOf(source.width, source.height)
+    if (longest > fallbackMaxSide) {
+        val scale = fallbackMaxSide.toFloat() / longest.toFloat()
+        candidates += source.scale(
+            (source.width * scale).toInt().coerceAtLeast(1),
+            (source.height * scale).toInt().coerceAtLeast(1),
+        )
+    }
+    for (candidate in candidates) {
+        for (quality in intArrayOf(72, 60, 48, 36, 28)) {
+            val output = ByteArrayOutputStream()
+            candidate.compress(Bitmap.CompressFormat.JPEG, quality, output)
+            if (output.size() <= maxBytes) return output.toByteArray()
+        }
+    }
+    return null
+}
+
+private val SUPPORTED_TEXT_EXTENSIONS = setOf(
+    "txt", "md", "markdown", "html", "htm", "json", "csv", "tsv", "xml", "yaml", "yml",
+    "toml", "ini", "cfg", "conf", "log", "kt", "kts", "java", "swift", "py", "js", "jsx",
+    "ts", "tsx", "c", "h", "cpp", "hpp", "cc", "go", "rs", "rb", "php", "sh", "bash", "zsh",
+    "sql", "css", "scss", "gradle", "properties", "env",
+)
+
 private fun documentAttachment(context: Context, uri: Uri): AgentAttachment {
     val resolver = context.contentResolver
     val name = displayName(context, uri, "document")
-    val mime = resolver.getType(uri).orEmpty()
+    val mime = resolver.getType(uri).orEmpty().lowercase()
     val extension = name.substringAfterLast('.', "").lowercase()
-    if (mime.isNotEmpty() && !mime.startsWith("text/") &&
-        extension !in setOf("txt", "md", "markdown", "html", "htm")
-    ) {
+    if (mime.startsWith("image/") || extension in setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif")) {
+        return imageAttachment(context, uri)
+    }
+    val supportedMime = mime.startsWith("text/") ||
+        mime == "application/json" ||
+        mime == "application/xml" ||
+        mime == "application/javascript" ||
+        mime == "application/x-yaml" ||
+        mime == "text/csv"
+    if (!supportedMime && extension !in SUPPORTED_TEXT_EXTENSIONS) {
         throw IllegalArgumentException("unsupported document")
     }
-    val text = resolver.openInputStream(uri)?.use { it.readBytes() }?.toString(Charsets.UTF_8)
-        ?: throw IllegalArgumentException("cannot read document")
-    if (text.isBlank()) throw IllegalArgumentException("empty document")
-    val byteCount = text.toByteArray(Charsets.UTF_8).size
-    if (byteCount > 256_000) throw IllegalArgumentException("document too large")
+    val maxBytes = 256_000
+    val rawBytes = resolver.openInputStream(uri)?.use { input ->
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8_192)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) throw IllegalArgumentException("document too large")
+            out.write(buf, 0, read)
+        }
+        out.toByteArray()
+    } ?: throw IllegalArgumentException("cannot read document")
+    val text = rawBytes.toString(Charsets.UTF_8)
+    if (text.isBlank() || text.indexOf('\u0000') >= 0) throw IllegalArgumentException("unsupported document")
+    val resolvedMime = when {
+        extension in setOf("html", "htm") || mime.contains("html") -> "text/html"
+        extension in setOf("md", "markdown") || mime.contains("markdown") -> "text/markdown"
+        mime.isNotBlank() -> mime
+        else -> "text/plain"
+    }
     return AgentAttachment(
         id = UUID.randomUUID().toString().lowercase(),
         name = name,
         kind = "document",
-        mediaType = mime.ifBlank { "text/plain" },
-        byteCount = byteCount,
+        mediaType = resolvedMime,
+        byteCount = rawBytes.size,
         text = text,
     )
 }
@@ -1070,7 +1913,7 @@ private fun displayName(context: Context, uri: Uri, fallback: String): String {
 
 private fun previewJpeg(source: Bitmap): ByteArray? {
     var bitmap = source
-    val maxSide = 512
+    val maxSide = 160
     val scale = minOf(1f, maxSide.toFloat() / maxOf(source.width, source.height))
     if (scale < 1f) {
         bitmap = source.scale(

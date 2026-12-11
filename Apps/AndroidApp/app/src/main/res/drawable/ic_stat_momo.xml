@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome status bar notification icon: simple MoMo pebble silhouette with open eyes -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,3C6.8,3 3,6.9 3,12.2C3,17.4 6.8,21 12,21C17.2,21 21,17.4 21,12.2C21,6.9 17.2,3 12,3ZM9,13.5C8.17,13.5 7.5,12.72 7.5,11.75C7.5,10.78 8.17,10 9,10C9.83,10 10.5,10.78 10.5,11.75C10.5,12.72 9.83,13.5 9,13.5ZM15,13.5C14.17,13.5 13.5,12.72 13.5,11.75C13.5,10.78 14.17,10 15,10C15.83,10 16.5,10.78 16.5,11.75C16.5,12.72 15.83,13.5 15,13.5Z" />
+</vector>

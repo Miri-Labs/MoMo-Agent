@@ -56,7 +56,7 @@ class ContextStoreTest {
         assertEquals("w-s1", state.sources.first().windows.single().id)
         val first = server.takeRequest()
         val second = server.takeRequest()
-        assertTrue(first.path.orEmpty().contains("/v1/sources?limit=200&summarize=1"))
+        assertTrue(first.path.orEmpty().contains("/v1/sources?limit=200"))
         assertTrue(second.path.orEmpty().contains("after=s1"))
     }
 

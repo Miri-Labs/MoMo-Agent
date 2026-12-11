@@ -1,5 +1,6 @@
 package com.momoagent.android.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -14,10 +15,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,12 +30,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.momoagent.android.R
+import com.momoagent.android.capture.CaptureLiveState
+import com.momoagent.android.remote.AudioUploadState
 import com.momoagent.android.remote.ConnectionState
+import com.momoagent.android.remote.TodayStore
 import com.momoagent.android.remote.toAttachment
 
 @Composable
@@ -41,6 +50,7 @@ fun MainScreen(viewModel: AppViewModel) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var discussFailure by rememberSaveable { mutableStateOf<String?>(null) }
+    var notebookTarget by rememberSaveable { mutableStateOf<String?>(null) }
 
     if (settings) {
         androidx.activity.compose.BackHandler { settings = false }
@@ -55,15 +65,23 @@ fun MainScreen(viewModel: AppViewModel) {
         return
     }
 
+    val palette = LocalMoMoPalette.current
+    val appContext = LocalContext.current
     val conversation = viewModel.conversationStore
+    val today = viewModel.todayStore
     val context = viewModel.contextStore
+    val audioPlayback = viewModel.audioPlayback
+    val captureState by viewModel.captureState.collectAsStateWithLifecycle()
+    val uploadState = viewModel.audioUploadCoordinator?.state?.collectAsStateWithLifecycle()?.value
+        ?: AudioUploadState()
     val discussUnavailable = stringResource(R.string.transcripts_discuss_unavailable)
     val discussLimit = stringResource(R.string.transcripts_reference_limit)
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     val tabs = listOf(
         Icons.Filled.ChatBubbleOutline to stringResource(R.string.chat_tab),
-        Icons.Filled.Article to stringResource(R.string.transcripts_tab),
+        Icons.Outlined.WbSunny to stringResource(R.string.today_tab),
+        Icons.AutoMirrored.Filled.Article to stringResource(R.string.transcripts_tab),
         Icons.Filled.Psychology to stringResource(R.string.memory_tab),
     )
 
@@ -76,14 +94,14 @@ fun MainScreen(viewModel: AppViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 24.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     GlassTabBar(
                         items = tabs,
                         selected = tab,
                         onSelect = { tab = it },
-                        modifier = Modifier.widthIn(max = 360.dp),
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 400.dp),
                     )
                 }
             }
@@ -94,42 +112,110 @@ fun MainScreen(viewModel: AppViewModel) {
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            when (tab) {
-                0 -> if (conversation != null) {
+            // Keep ChatScreen (and its WebView) mounted across tab switches to avoid cold-reloading WebView.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (tab == 0) 1f else 0f)
+                    .alpha(if (tab == 0) 1f else 0f),
+            ) {
+                if (conversation != null) {
                     ChatScreen(
                         store = conversation,
                         contextStore = context,
+                        isTabActive = tab == 0,
+                        captureState = captureState,
+                        uploadState = uploadState,
+                        onStartCapture = viewModel::startCapture,
+                        onStopCapture = viewModel::stopCapture,
+                        onRetryUploads = viewModel::retryAudioUploads,
                         onSettings = { settings = true },
-                        onOpenTranscripts = { tab = 1 },
-                        onOpenMemory = { tab = 2 },
+                        onOpenTranscripts = { tab = 2 },
+                        onOpenMemory = { path ->
+                            notebookTarget = path
+                            tab = 3
+                        },
                     )
                 } else {
                     EmptyChat(
+                        captureState = captureState,
+                        uploadState = uploadState,
+                        onStartCapture = viewModel::startCapture,
+                        onStopCapture = viewModel::stopCapture,
+                        onRetryUploads = viewModel::retryAudioUploads,
                         onStartPairing = { viewModel.advance(SetupStep.Connect) },
                         onSettings = { settings = true },
-                        onOpenTranscripts = { tab = 1 },
+                        onOpenTranscripts = { tab = 2 },
                     )
                 }
-                1 -> TranscriptsScreen(
-                    contextStore = context,
-                    onConnect = { viewModel.advance(SetupStep.Connect) },
-                    onSettings = { settings = true },
-                    onDiscuss = { selection ->
-                        val store = conversation
-                        if (store == null) {
-                            discussFailure = discussUnavailable
-                        } else if (!store.setRecordingAttachment(selection.toAttachment())) {
-                            discussFailure = discussLimit
-                        } else {
-                            tab = 0
-                        }
-                    },
-                )
-                else -> MemoryScreen(
-                    contextStore = context,
-                    onConnect = { viewModel.advance(SetupStep.Connect) },
-                    onSettings = { settings = true },
-                )
+            }
+            if (tab != 0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(2f)
+                        .background(palette.canvas),
+                ) {
+                    when (tab) {
+                        1 -> TodayScreen(
+                            todayStore = today,
+                            onConnect = { viewModel.advance(SetupStep.Connect) },
+                            onSettings = { settings = true },
+                            onDispatchTodo = { item ->
+                                conversation?.prefillDraft(
+                                    TodayStore.buildDelegatePrompt(
+                                        item = item,
+                                        prefix = appContext.getString(R.string.today_delegate_prompt_prefix),
+                                    ),
+                                )
+                                tab = 0
+                            },
+                            onOpenMemory = { path ->
+                                notebookTarget = path
+                                tab = 3
+                            },
+                            onOpenTranscripts = { tab = 2 },
+                        )
+                        2 -> TranscriptsScreen(
+                            contextStore = context,
+                            audioPlayback = audioPlayback,
+                            dayStartHour = viewModel.dayStartHour,
+                            captureState = captureState,
+                            uploadState = uploadState,
+                            onStartCapture = viewModel::startCapture,
+                            onStopCapture = viewModel::stopCapture,
+                            onRetryUploads = viewModel::retryAudioUploads,
+                            onConnect = { viewModel.advance(SetupStep.Connect) },
+                            onSettings = { settings = true },
+                            onDiscuss = { selection ->
+                                val store = conversation
+                                if (store == null) {
+                                    discussFailure = discussUnavailable
+                                } else if (!store.setRecordingAttachment(selection.toAttachment())) {
+                                    discussFailure = discussLimit
+                                } else {
+                                    tab = 0
+                                }
+                            },
+                        )
+                        else -> MemoryScreen(
+                            contextStore = context,
+                            audioPlayback = audioPlayback,
+                            targetPath = notebookTarget,
+                            onTargetConsumed = { notebookTarget = null },
+                            onOpenTranscripts = { tab = 2 },
+                            onInstructMemory = { memory ->
+                                val target = memory.path?.takeIf { it.isNotBlank() } ?: memory.id
+                                conversation?.prefillDraft(
+                                    appContext.getString(R.string.memory_ask_momo_prompt, target),
+                                )
+                                tab = 0
+                            },
+                            onConnect = { viewModel.advance(SetupStep.Connect) },
+                            onSettings = { settings = true },
+                        )
+                    }
+                }
             }
         }
     }
@@ -145,7 +231,16 @@ fun MainScreen(viewModel: AppViewModel) {
 }
 
 @Composable
-private fun EmptyChat(onStartPairing: () -> Unit, onSettings: () -> Unit, onOpenTranscripts: () -> Unit) {
+private fun EmptyChat(
+    captureState: CaptureLiveState,
+    uploadState: AudioUploadState,
+    onStartCapture: () -> Unit,
+    onStopCapture: () -> Unit,
+    onRetryUploads: () -> Unit,
+    onStartPairing: () -> Unit,
+    onSettings: () -> Unit,
+    onOpenTranscripts: () -> Unit,
+) {
     val palette = LocalMoMoPalette.current
     var showingStatus by rememberSaveable { mutableStateOf(false) }
     Column(
@@ -178,6 +273,8 @@ private fun EmptyChat(onStartPairing: () -> Unit, onSettings: () -> Unit, onOpen
                         active = !showingStatus,
                     )
                     CaptureStatusBadge(
+                        captureState = captureState,
+                        uploadState = uploadState,
                         onClick = { showingStatus = true },
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -196,6 +293,11 @@ private fun EmptyChat(onStartPairing: () -> Unit, onSettings: () -> Unit, onOpen
     if (showingStatus) {
         CaptureStatusDialog(
             status = ConnectionState.Unavailable,
+            captureState = captureState,
+            uploadState = uploadState,
+            onStartCapture = onStartCapture,
+            onStopCapture = onStopCapture,
+            onRetryUploads = onRetryUploads,
             onOpenTranscripts = {
                 showingStatus = false
                 onOpenTranscripts()

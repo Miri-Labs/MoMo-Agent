@@ -67,7 +67,7 @@
     <string name="chat_dismiss">关闭</string>
     <string name="chat_retry">重试</string>
     <string name="chat_notice_ok">知道了</string>
-    <string name="chat_attachment_invalid">只支持不超过 1 MB 的 JPEG/PNG 图片，以及不超过 256 KB 的纯文本文件。</string>
+    <string name="chat_attachment_invalid">无法处理该附件。图片会自动缩放压缩，纯文本文件支持不超过 256 KB。</string>
     <string name="chat_attachment_limit">最多添加 4 个附件。</string>
     <string name="chat_desktop">电脑桌面</string>
     <string name="desktop_close">关闭电脑桌面</string>
@@ -251,4 +251,245 @@
     <string name="desktop_scroll_hint">拖动可滚动 Mac 画面</string>
     <string name="desktop_screen_permission">在 Mac 的「隐私与安全性」中允许 MoMo Agent 录制屏幕。</string>
     <string name="desktop_input_permission">在 Mac 的「隐私与安全性」中允许 MoMo Agent 使用辅助功能，即可接管。</string>
+
+    <string name="connect_relay_hint">通过端到端加密中继连接 Mac，手机无需登录 Tailscale。</string>
+    <string name="today_tab">今日</string>
+    <string name="today_title">今日</string>
+    <string name="today_empty_disconnected">连接 Mac 后可查看每日简报、今日待办与延伸阅读。</string>
+    <string name="today_return_today">回到今日</string>
+    <string name="today_previous_edition">前一期</string>
+    <string name="today_next_edition">后一期</string>
+    <string name="today_reading_count">%1$d 篇阅读</string>
+    <string name="today_action_regenerate">按最新进展更新今日刊</string>
+    <string name="today_action_refresh_todos">重新梳理工作与生活待办</string>
+    <string name="today_action_refresh_reading">换一批「与你关心有关」</string>
+    <string name="today_action_sync">同步最新状态</string>
+    <string name="today_loading">正在读取这一期…</string>
+    <string name="today_failed">无法加载今日刊。</string>
+    <string name="today_status_updating">更新中</string>
+    <string name="today_status_archive">往期</string>
+    <string name="today_status_updated_at">更新于 %1$s</string>
+    <string name="today_edition_empty">今天这期还没出炉</string>
+    <string name="today_edition_empty_hint">Mac 收集到当天录音、日程或记忆后会自动整理。</string>
+    <string name="today_generate_now">立即生成今日刊</string>
+    <string name="today_generating">正在生成…</string>
+    <string name="today_section_rhythm">状态与节律</string>
+    <string name="today_section_pulse">今日脉络</string>
+    <string name="today_section_todos">今日待办</string>
+    <string name="today_todos_extract">梳理</string>
+    <string name="today_todos_reextract">重新梳理</string>
+    <string name="today_todos_refreshing">梳理中…</string>
+    <string name="today_todos_empty">今天还没有待办事项。</string>
+    <string name="today_todo_work">工作</string>
+    <string name="today_todo_life">生活</string>
+    <string name="today_todos_aging">之前未完成 %1$d</string>
+    <string name="today_todo_renew">拉回今日</string>
+    <string name="today_todo_delegate">交给 MoMo</string>
+    <string name="today_todo_hint_complete">%1$s · 标为完成</string>
+    <string name="today_todo_add">添加待办</string>
+    <string name="today_todo_title_hint">待办内容</string>
+    <string name="today_todo_detail_hint">补充说明（可选）</string>
+    <string name="today_section_reading">与你关心有关</string>
+    <string name="today_reading_discover">发现阅读</string>
+    <string name="today_reading_more">换一批</string>
+    <string name="today_reading_curating">策展中…</string>
+    <string name="today_reading_curating_hint">正在结合你近期的录音、日志与关心线索挑选延伸阅读…</string>
+    <string name="today_reading_empty">暂时没有延伸阅读推荐。</string>
+    <string name="today_reading_minutes">%1$d 分钟</string>
+    <string name="today_reading_opened">已读</string>
+
+    <string name="chat_copy_title">消息操作</string>
+    <string name="chat_copy_message">复制整条消息</string>
+    <string name="chat_copy_code">复制代码块</string>
+    <string name="chat_voice_recording">正在录音，点击完成发送给 Mac 转写…</string>
+    <string name="chat_voice_transcribing">Mac 正在转写语音…</string>
+    <string name="chat_voice_done">完成</string>
+    <string name="chat_voice_too_short">录音时间太短，请再试一次。</string>
+    <string name="chat_voice_failed">语音转写失败，请检查 Mac 语音模型与连接状态。</string>
+    <string name="chat_voice_permission_denied">需要麦克风权限才能使用语音输入。</string>
+    <string name="chat_tasks_active">进行中</string>
+    <string name="chat_tasks_recent">近期记录</string>
+    <string name="chat_tasks_skipped">已跳过</string>
+    <string name="chat_task_activities">执行步骤</string>
+    <string name="chat_task_cancel">停止任务</string>
+
+    <string name="attachment_rendered">渲染预览</string>
+    <string name="attachment_source">查看源码</string>
+
+    <string name="illustrations_strip_title">今日手账贴纸</string>
+    <string name="illustrations_share">分享贴纸</string>
+    <string name="illustrations_delete">删除</string>
+
+    <string name="transcripts_audio_play">播放原音</string>
+    <string name="transcripts_audio_stop">停止播放</string>
+
+    <string name="memory_forget_title">忘记这条记忆？</string>
+    <string name="memory_forget_body">删除后 MoMo 将不再在后续对话中使用这条记忆。</string>
+    <string name="memory_forget_action">忘记</string>
+
+    <string name="desktop_keyboard">键盘</string>
+    <string name="desktop_keyboard_hint">输入要发送到 Mac 的文字</string>
+
+    <string name="settings_alternate_routes">备用路由</string>
+    <string name="settings_general">通用</string>
+    <string name="settings_chat_mode">对话模式</string>
+    <string name="settings_chat_mode_standard">标准</string>
+    <string name="settings_chat_mode_creator">创作者</string>
+    <string name="settings_illustrations">生活插画</string>
+    <string name="settings_illustrations_enable">自动生成每日插画</string>
+    <string name="settings_illustrations_retry">重新入队失败插画</string>
+
+    <string name="capture_notification_channel">持续录音</string>
+    <string name="capture_notification_title">MoMo Agent 正在录音</string>
+    <string name="capture_notification_body">正在采集音频并同步到 Mac 转写</string>
+    <string name="capture_notification_chunks">正在录音 · 已封口 %1$d 段</string>
+    <string name="capture_start">开始录音</string>
+    <string name="capture_stop">停止录音</string>
+    <string name="capture_status_recording">正在持续录音</string>
+    <string name="capture_status_recording_body">正在以 60 秒分段持续录制音频 · 本次已封口 %1$d 段。</string>
+    <string name="capture_status_idle">未在录音</string>
+    <string name="capture_status_idle_body">可在手机端开启持续录音，分段加密上传至 Mac 进行高精度转写与整理。</string>
+    <string name="capture_sync_uploading">正在上传至 Mac · 剩余 %1$d 段</string>
+    <string name="capture_sync_pending">%1$d 段录音待上传</string>
+    <string name="capture_sync_transcribing">Mac 正在转写 · 队列 %1$d 段</string>
+    <string name="capture_sync_retry_hint">上传暂停</string>
+
+    <string name="today_pending_sync">待同步</string>
+
+    <string name="transcripts_share">分享</string>
+    <string name="transcripts_generate_summary">生成总结</string>
+    <string name="transcripts_summary_requested">已向 Mac 请求生成总结。</string>
+    <string name="transcripts_retranscribe">重新转写</string>
+    <string name="transcripts_retranscribe_requested">已向 Mac 提交重新转写任务。</string>
+
+    <string name="illustrations_tab_sticker">贴纸</string>
+    <string name="illustrations_tab_trail">足迹</string>
+
+    <string name="memory_dream_action">整理记忆</string>
+    <string name="memory_dream_started">已向 Mac 提交记忆整理任务。</string>
+    <string name="memory_folder_root">总览</string>
+    <string name="memory_folder_projects">项目</string>
+    <string name="memory_folder_people">人物</string>
+    <string name="memory_folder_topics">主题</string>
+    <string name="memory_folder_journal">日志</string>
+    <string name="memory_instruct_edit">让 MoMo 修改</string>
+
+    <string name="settings_runtime_epoch">运行代际</string>
+    <string name="settings_host_stall">Mac 最近卡顿</string>
+    <string name="settings_probe_routes">测速并切换最优路由</string>
+    <string name="settings_capture">录音与同步</string>
+    <string name="settings_capture_state">录音状态</string>
+    <string name="settings_capture_pending">待上传分段</string>
+    <string name="settings_capture_mac_queue">Mac 转写队列</string>
+    <string name="settings_capture_retry_sync">立即同步录音</string>
+    <string name="settings_unpair_mac_note">如需在 Mac 侧吊销授权，请在 Mac 版 MoMo Agent 设置 → 设备中移除。</string>
+
+    <string name="attachment_camera">拍照</string>
+    <string name="chat_control_allow_always">始终允许</string>
+    <string name="chat_control_allow_once">允许一次</string>
+    <string name="chat_control_approval_title">需要授权确认</string>
+    <string name="chat_control_clarify_hint">输入回复…</string>
+    <string name="chat_control_clarify_title">MoMo 需要你补充信息</string>
+    <string name="chat_control_computer_title">需要你接管电脑操作</string>
+    <string name="chat_control_deny">拒绝</string>
+    <string name="chat_control_open_desktop">打开远程桌面</string>
+    <string name="chat_control_resolve">核对状态</string>
+    <string name="chat_control_retry_report">重试汇报</string>
+    <string name="chat_control_retry_report_hint">后台任务已完成，但结果汇报失败。</string>
+    <string name="chat_control_unknown_hint">有一条最近发送的消息需要与 Mac 核对状态。</string>
+    <string name="chat_host_stall_notice">Mac 事件循环卡顿 %1$d ms</string>
+    <string name="chat_task_deliverables">交付文件</string>
+    <string name="chat_task_todos">任务清单</string>
+
+    <string name="connectors_connected">已连接。</string>
+    <string name="connectors_disconnect">断开连接</string>
+    <string name="connectors_email">邮箱</string>
+    <string name="connectors_feishu">飞书</string>
+    <string name="connectors_feishu_mac_hint">请在 Mac 版 MoMo Agent 中完成飞书授权或重连。</string>
+    <string name="connectors_items">%1$d 条记录</string>
+    <string name="connectors_not_connected">未连接</string>
+    <string name="connectors_oauth_opened">请在浏览器中完成授权，状态将自动刷新。</string>
+    <string name="connectors_pending">等待授权</string>
+    <string name="connectors_replace_key">更换密钥</string>
+    <string name="connectors_set_api_key">保存 API 密钥</string>
+    <string name="connectors_sync_now">立即同步</string>
+    <string name="connectors_synced">同步完成。</string>
+
+    <string name="desktop_keyboard_close">收起键盘</string>
+    <string name="desktop_trackpad_hint">拖动移动光标 · 轻点左键 · 长按拖动拖拽 · 双指滚动或右键</string>
+    <string name="desktop_trackpad_mode">触控板</string>
+
+    <string name="illustrations_delete_confirm">确定永久删除这张每日贴纸吗？</string>
+    <string name="memory_ask_momo_prompt">请帮我修改这条记忆（%1$s）：</string>
+
+    <string name="settings_connectors">外部连接器</string>
+    <string name="settings_day_start_all">00:00（全天）</string>
+    <string name="settings_day_start_hour">每日起始时间</string>
+    <string name="settings_device_telemetry">向 Mac 同步手机状态</string>
+    <string name="settings_device_telemetry_sync">立即上报设备状态</string>
+    <string name="settings_force_unpair">强制本地移除</string>
+    <string name="settings_force_unpair_body">将不联系 Mac，直接清除本机配对凭证、本地录音分段与所有缓存。</string>
+    <string name="settings_illustrations_interval">贴纸生成间隔</string>
+    <string name="settings_mac_speech">Mac 语音与转写设置</string>
+    <string name="settings_personal_data">个人数据与集成</string>
+    <string name="settings_probe_failed">路由测速失败。</string>
+    <string name="settings_probe_none">当前没有可用的备选路由。</string>
+    <string name="settings_probe_optimal">当前已是最优路由（%1$s）。</string>
+    <string name="settings_probe_switched">已切换至 %1$s（%2$s）。</string>
+    <string name="settings_speakers">说话人与声纹管理</string>
+    <string name="settings_storage">存储空间</string>
+
+    <string name="speaker_assign_title">标注说话人</string>
+    <string name="speaker_enroll_voiceprint">同时将该片段录入声纹样本</string>
+    <string name="speaker_new_name_hint">输入新说话人名称</string>
+    <string name="speaker_not_this_person">不是 %1$s</string>
+    <string name="speaker_rejected">已清除该说话人标注。</string>
+    <string name="speaker_scope_session">整段对话</string>
+    <string name="speaker_scope_turn">仅此句</string>
+    <string name="speaker_unknown">未知说话人</string>
+    <string name="speaker_updated">已更新说话人。</string>
+
+    <string name="speakers_add">新建说话人</string>
+    <string name="speakers_delete_profile">删除档案</string>
+    <string name="speakers_empty">暂无声纹档案。点击右上角新建，或在转录详情中点击说话人标签标注。</string>
+    <string name="speakers_enrolled_ok">声纹样本已录入。</string>
+    <string name="speakers_enrolling">正在上传声纹样本…</string>
+    <string name="speakers_mark_owner">设为本人（我）</string>
+    <string name="speakers_profile_stats">%1$d 条样本 · 有效音频 %2$s</string>
+    <string name="speakers_record_sample">录制声纹样本</string>
+    <string name="speakers_rematch_all">重新匹配全部转录</string>
+    <string name="speakers_rematch_done">重匹配完成 · 更新 %1$d 条片段。</string>
+    <string name="speakers_rematching">正在 Mac 上重新匹配声纹…</string>
+    <string name="speakers_stop_record_sample">停止并录入</string>
+
+    <string name="speech_auto_transcribe">自动转写新上传录音</string>
+    <string name="speech_engine_status">Mac 转写引擎</string>
+    <string name="speech_hotwords">自定义热词（逗号分隔）</string>
+    <string name="speech_hotwords_hint">人名、项目名、专有名词…</string>
+    <string name="speech_language">语言偏好</string>
+    <string name="speech_queue_summary">队列 %1$d · 已完成 %2$d · 失败 %3$d</string>
+    <string name="speech_retention">原音保留期限</string>
+    <string name="speech_retention_days">%1$d 天</string>
+    <string name="speech_retention_forever">永久保留</string>
+    <string name="speech_speaker_threshold">声纹锁定阈值：%1$s</string>
+    <string name="speech_storage_summary">%1$s · 共 %2$d 段录音</string>
+    <string name="speech_vad_threshold">语音检测阈值（VAD）：%1$s</string>
+
+    <string name="storage_cache">临时缓存</string>
+    <string name="storage_device_free">手机剩余可用空间</string>
+    <string name="storage_ledger">上传台账数据库</string>
+    <string name="storage_policy_note">已上传并经 Mac 确认的本地录音会在 64 MB 缓存上限内自动清理，不影响已同步到 Mac 的原音与转录。</string>
+    <string name="storage_recordings">本地录音分段</string>
+    <string name="storage_total">MoMo Agent 本地总占用</string>
+
+    <string name="today_delegate_prompt_prefix">请帮我跟进这项待办：</string>
+    <string name="today_reading_save">收藏阅读</string>
+
+    <string name="transcripts_early_morning_fold">%1$s 之前 · %2$d 段</string>
+    <string name="transcripts_share_end">结束</string>
+    <string name="transcripts_share_range_hint">将所选时间段内已有的转录文字导出为单个 Markdown 文件并分享。</string>
+    <string name="transcripts_share_range_invalid">结束时间必须晚于开始时间。</string>
+    <string name="transcripts_share_range_title">分享转录</string>
+    <string name="transcripts_share_start">开始</string>
+    <string name="transcripts_summary_card_title">总结</string>
 </resources>

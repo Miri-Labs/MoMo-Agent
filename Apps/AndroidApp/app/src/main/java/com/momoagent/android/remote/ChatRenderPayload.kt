@@ -4,7 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
-/** Wire format consumed by the iPhone renderer copied into assets/chat. */
+/** Wire format consumed by the iPhone v0.8.38 Web renderer copied into assets/chat. */
 @Serializable
 data class ChatRenderPayload(
     val sessionID: String,
@@ -15,8 +15,20 @@ data class ChatRenderPayload(
     val canRegenerate: Boolean = false,
     val contextState: String = "idle",
     val waitingForReply: Boolean? = null,
+    val focus: RenderFocus? = null,
+    val firstUnreadMessageID: String? = null,
+    val chatEntryReady: Boolean = true,
+    val hasOlderMessages: Boolean = false,
+    val loadingOlderMessages: Boolean = false,
+    val olderMessagesError: String? = null,
     val readingPosition: JsonObject? = null,
     val appearance: RenderAppearance,
+)
+
+@Serializable
+data class RenderFocus(
+    val requestID: String,
+    val messageID: String,
 )
 
 @Serializable
@@ -37,6 +49,7 @@ data class RenderMessage(
     val sentAtMs: Double? = null,
     val delivery: String? = null,
     val deliveryError: String? = null,
+    val deliveryAction: String? = null,
 )
 
 @Serializable

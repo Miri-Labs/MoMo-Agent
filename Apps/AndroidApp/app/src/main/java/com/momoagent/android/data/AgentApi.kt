@@ -1,6 +1,7 @@
 package com.momoagent.android.data
 
 import java.io.IOException
+import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -17,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartReader
 import okhttp3.OkHttpClient
@@ -26,81 +28,291 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import okio.Pipe
+import okio.buffer
 
 /**
- * HTTP and SSE client for the Mac access boundary.
+ * HTTP, SSE, multipart, and `relay-e2e/v1` client for the Mac v0.8.38 access boundary.
  *
- * The wire contract is owned by the Swift `MoMoAgentClient` package. Keep field
- * names and routes identical; the Mac accepts no arbitrary proxy target.
+ * The wire contract is owned by Mac `access_server.py`, `superagent_gateway.py`,
+ * `context_server.py`, and Swift `MoMoAgentClient`. All requests route transparently
+ * through `RelayTransport` when `network == "relay"` and direct/pinned OkHttp otherwise.
  */
-class AgentApi {
+class AgentApi(
+    http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build(),
+    relay: RelayTransport? = null,
+) {
+    private val http: OkHttpClient = http.newBuilder()
+        .addInterceptor(StrictCleartextGuardInterceptor)
+        .build()
+    private val relay: RelayTransport = relay ?: RelayTransport(this.http)
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         encodeDefaults = true
         explicitNulls = false
     }
-    private val mediaType = "application/json; charset=utf-8".toMediaType()
-
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
-
+    private val jsonNoDefaults = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        encodeDefaults = false
+        explicitNulls = false
+    }
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
 
+    // ── Pairing & Route Identity ─────────────────────────────────────────────
+
+    fun pairIdentity(route: ConnectionRoute): PairIdentityResponse =
+        executeJson(
+            method = "GET",
+            fullUrl = join(route.baseURL, "pair/identity"),
+            headers = emptyMap(),
+            network = route.network,
+            endpoint = route.baseURL,
+            relayCode = route.relayCode,
+            tlsSHA256 = route.tlsSHA256,
+            timeoutMs = 6_000L,
+        )
+
     fun pairRequest(invitation: PairingInvitation, name: String, credential: String): PairingReceipt {
-        val body = json.encodeToString(PairRequestBody(invitation.invitationID, name))
-        val request = Request.Builder()
-            .url(join(invitation.endpoint, "pair/requests"))
-            .header("Authorization", "Bearer $credential")
-            .header("Content-Type", "application/json")
-            .post(body.toRequestBody(mediaType))
-            .build()
-        return execute(request, clientFor(invitation.tlsSHA256))
+        val body = json.encodeToString(PairRequestBody(invitation.invitationID, name)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(invitation.endpoint, "pair/requests"),
+            headers = mapOf(
+                "Authorization" to "Bearer $credential",
+                "Content-Type" to "application/json",
+            ),
+            body = body,
+            network = invitation.network,
+            endpoint = invitation.endpoint,
+            relayCode = invitation.relayCode,
+            tlsSHA256 = invitation.tlsSHA256,
+        )
     }
 
-    fun pairStatus(invitation: PairingInvitation, id: String, credential: String): PairingReceipt {
-        val request = Request.Builder()
-            .url(join(invitation.endpoint, "pair/requests/$id"))
-            .header("Authorization", "Bearer $credential")
-            .get()
-            .build()
-        return execute(request, clientFor(invitation.tlsSHA256))
+    fun pairStatus(invitation: PairingInvitation, id: String, credential: String): PairingReceipt =
+        executeJson(
+            method = "GET",
+            fullUrl = join(invitation.endpoint, "pair/requests/$id"),
+            headers = mapOf("Authorization" to "Bearer $credential"),
+            network = invitation.network,
+            endpoint = invitation.endpoint,
+            relayCode = invitation.relayCode,
+            tlsSHA256 = invitation.tlsSHA256,
+        )
+
+    fun capabilities(
+        connection: AgentConnection,
+        credential: String,
+        timeoutMs: Long = 15_000L,
+    ): AgentCapabilities =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "v1/capabilities"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = timeoutMs,
+        )
+
+    fun revoke(connection: AgentConnection, credential: String) {
+        executeJson<RevokeResponse>(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "pair/revoke"),
+            headers = mapOf(
+                "Authorization" to "Bearer $credential",
+                "Content-Type" to "application/json",
+            ),
+            body = "{}".toByteArray(Charsets.UTF_8),
+            connection = connection,
+        )
     }
 
-    fun capabilities(connection: AgentConnection, credential: String): AgentCapabilities {
-        val request = authenticated(connection, credential, join(connection.baseURL, "v1/capabilities"))
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
-    }
+    // ── Shared Conversation ──────────────────────────────────────────────────
 
-    fun conversationSnapshot(connection: AgentConnection, credential: String): ConversationSnapshot {
-        val request = authenticated(connection, credential, join(connection.baseURL, "momo/v1/conversation/snapshot"))
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
-    }
+    fun conversationSnapshot(connection: AgentConnection, credential: String): ConversationSnapshot =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/snapshot"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
 
     fun snapshot(connection: AgentConnection, credential: String): ConversationSnapshot =
         conversationSnapshot(connection, credential)
+
+    fun conversationMessagesBefore(
+        connection: AgentConnection,
+        credential: String,
+        before: Int,
+        limit: Int = 50,
+    ): ConversationPage {
+        val clamped = limit.coerceIn(1, 100)
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/messages?before=$before&limit=$clamped"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+    }
+
+    fun markConversationRead(connection: AgentConnection, credential: String, throughSeq: Int) {
+        val body = json.encodeToString(ConversationReadBody(throughSeq)).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/read"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun conversationMode(connection: AgentConnection, credential: String): ChatModeBody =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/mode"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+
+    fun setConversationMode(connection: AgentConnection, credential: String, mode: String): ChatModeBody {
+        val body = json.encodeToString(ChatModeBody(mode)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/mode"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun conversationWorks(
+        connection: AgentConnection,
+        credential: String,
+        limit: Int = 15,
+    ): ConversationWorkOverview {
+        val clamped = limit.coerceIn(1, 50)
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/works?limit=$clamped"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+    }
+
+    fun conversationWorkDetail(
+        connection: AgentConnection,
+        credential: String,
+        workID: String,
+    ): ConversationWorkDetail =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+
+    fun cancelConversationWork(
+        connection: AgentConnection,
+        credential: String,
+        workID: String,
+        operationID: String,
+        executionGeneration: Int,
+        targetRunID: String? = null,
+    ): WorkCancelResponse {
+        val body = jsonNoDefaults.encodeToString(
+            WorkCancelBody(
+                operationID = operationID,
+                executionGeneration = executionGeneration,
+                targetRunID = targetRunID,
+            ),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/cancel"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to operationID),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun retryWorkReport(
+        connection: AgentConnection,
+        credential: String,
+        workID: String,
+        operationID: String,
+    ) {
+        val body = json.encodeToString(WorkReportRetryBody(operationID)).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/report-retry"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to operationID),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun respondControl(
+        connection: AgentConnection,
+        credential: String,
+        runID: String,
+        control: AgentControl,
+        executionGeneration: Int,
+        answer: String,
+    ) {
+        val isApproval = control.kind == "approval"
+        val body = if (isApproval) {
+            json.encodeToString(ControlApprovalBody(control.promptID, executionGeneration, answer))
+        } else {
+            json.encodeToString(ControlClarifyBody(control.promptID, executionGeneration, answer))
+        }.toByteArray(Charsets.UTF_8)
+        val suffix = if (isApproval) "approval" else "clarify"
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "v1/runs/${encodeSegment(runID)}/$suffix"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun resolveUnknownRun(
+        connection: AgentConnection,
+        credential: String,
+        runID: String,
+        admissionID: String,
+        executionGeneration: Int,
+    ) {
+        val body = json.encodeToString(
+            ResolveUnknownBody(admissionID, executionGeneration),
+        ).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "v1/runs/${encodeSegment(runID)}/resolve-unknown"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
 
     fun subscribe(
         connection: AgentConnection,
         credential: String,
         after: Int,
     ): Flow<ConversationEvent> {
-        val request = authenticated(
-            connection,
-            credential,
-            join(connection.baseURL, "momo/v1/conversation/subscribe") + "?after=$after",
-        )
-            .header("Accept", "text/event-stream")
-            .get()
-            .build()
-        return events(request, streamClientFor(connection.tlsSHA256))
-            .map { json.decodeFromString<ConversationEvent>(it) }
+        val url = join(connection.baseURL, "momo/v1/conversation/subscribe?after=$after&domains=1")
+        val headers = authHeaders(connection, credential) + ("Accept" to "text/event-stream")
+        return openSse(
+            method = "GET",
+            fullUrl = url,
+            headers = headers,
+            body = null,
+            connection = connection,
+        ).map { json.decodeFromString<ConversationEvent>(it) }
     }
 
     fun sendMessage(
@@ -117,13 +329,23 @@ class AgentApi {
                 intent = "new",
                 attachments = attachments.takeIf { it.isNotEmpty() },
             ),
+        ).toByteArray(Charsets.UTF_8)
+        val timeoutMs = if (body.size > 32 * 1024) {
+            minOf(90_000L, maxOf(45_000L, 30_000L + body.size * 1_000L / 4_096L))
+        } else {
+            30_000L
+        }
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/messages"),
+            headers = authHeaders(connection, credential) + mapOf(
+                "Idempotency-Key" to operationID,
+                "Accept" to "application/json",
+            ),
+            body = body,
+            connection = connection,
+            timeoutMs = timeoutMs,
         )
-        val request = authenticated(connection, credential, join(connection.baseURL, "momo/v1/conversation/messages"))
-            .header("Idempotency-Key", operationID)
-            .header("Accept", "application/json")
-            .post(body.toRequestBody(mediaType))
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
     }
 
     fun submitMessage(
@@ -132,55 +354,318 @@ class AgentApi {
         content: String,
         operationID: String,
     ): Flow<AgentRunEvent> {
-        val body = json.encodeToString(MessageBody(operationID, content))
-        val request = authenticated(connection, credential, join(connection.baseURL, "momo/v1/conversation/messages"))
-            .header("Accept", "text/event-stream")
-            .post(body.toRequestBody(mediaType))
-            .build()
-        return events(request, streamClientFor(connection.tlsSHA256))
-            .map { json.decodeFromString<AgentRunEvent>(it) }
+        val body = json.encodeToString(MessageBody(operationID, content)).toByteArray(Charsets.UTF_8)
+        return openSse(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/messages"),
+            headers = authHeaders(connection, credential) + mapOf(
+                "Idempotency-Key" to operationID,
+                "Accept" to "text/event-stream",
+            ),
+            body = body,
+            connection = connection,
+        ).map { json.decodeFromString<AgentRunEvent>(it) }
     }
 
-    fun revoke(connection: AgentConnection, credential: String) {
-        val request = Request.Builder()
-            .url(join(connection.baseURL, "pair/revoke"))
-            .header("Authorization", "Bearer $credential")
-            .header("Content-Type", "application/json")
-            .post("{}".toRequestBody(mediaType))
-            .build()
-        execute<RevokeResponse>(request, clientFor(connection.tlsSHA256))
+    // ── Today / Briefing / Todos / Interest Reading ──────────────────────────
+
+    fun todayEditions(
+        connection: AgentConnection,
+        credential: String,
+        limit: Int = 30,
+    ): TodayEditionsResponse {
+        val clamped = limit.coerceIn(1, 90)
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/editions?limit=$clamped"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
     }
 
-    fun contextStatus(connection: AgentConnection, credential: String): ContextStatus {
-        val request = authenticated(connection, credential, join(connection.dataURL, "v1/status"))
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
+    fun todayEdition(
+        connection: AgentConnection,
+        credential: String,
+        day: String? = null,
+        prefetch: Boolean = false,
+    ): TodayEdition {
+        val path = if (day.isNullOrBlank()) {
+            "momo/v1/briefing/edition"
+        } else {
+            "momo/v1/briefing/edition?day=${URLEncoder.encode(day, "UTF-8")}"
+        }
+        val headers = authHeaders(connection, credential) +
+            if (prefetch) mapOf("X-MoMo-Prefetch" to "1") else emptyMap()
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, path),
+            headers = headers,
+            connection = connection,
+        )
     }
+
+    fun regenerateBriefing(
+        connection: AgentConnection,
+        credential: String,
+        silent: Boolean = true,
+    ): BriefingRegenerateResponse {
+        val body = json.encodeToString(BriefingRegenerateBody(silent = silent)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/regenerate"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 120_000L,
+        )
+    }
+
+    fun toggleTodayTodo(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        id: String,
+        completed: Boolean,
+    ): TodayTodoResponse {
+        val body = jsonNoDefaults.encodeToString(
+            TodayTodoActionBody(day = day, id = id, completed = completed),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/toggle"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun delegateTodayTodo(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        id: String,
+    ): TodayTodoResponse {
+        val body = jsonNoDefaults.encodeToString(TodayTodoActionBody(day = day, id = id)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/delegate"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun confirmTodayTodo(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        id: String,
+    ): TodayTodoResponse {
+        val body = jsonNoDefaults.encodeToString(TodayTodoActionBody(day = day, id = id)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/confirm"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun renewTodayTodo(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        id: String,
+    ): TodayTodoResponse {
+        val body = jsonNoDefaults.encodeToString(TodayTodoActionBody(day = day, id = id)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/renew"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun addTodayTodo(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        category: String,
+        title: String,
+        detail: String? = null,
+        due: String? = null,
+    ): TodayTodoResponse {
+        val body = jsonNoDefaults.encodeToString(
+            TodayTodoAddBody(day = day, category = category, title = title, detail = detail, due = due),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/add"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun dismissTodayTodo(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        id: String,
+    ): TodayTodoDismissResponse {
+        val body = jsonNoDefaults.encodeToString(TodayTodoActionBody(day = day, id = id)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/dismiss"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun refreshTodayTodos(
+        connection: AgentConnection,
+        credential: String,
+        day: String? = null,
+        wait: Boolean = false,
+    ): TodayTodosRefreshResponse {
+        val body = json.encodeToString(TodayRefreshBody(day = day, wait = wait)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/refresh"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = if (wait) 120_000L else 30_000L,
+        )
+    }
+
+    fun refreshInterestReading(
+        connection: AgentConnection,
+        credential: String,
+        day: String? = null,
+        wait: Boolean = false,
+    ): InterestReadingRefreshResponse {
+        val body = json.encodeToString(TodayRefreshBody(day = day, wait = wait)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/reading/refresh"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = if (wait) 120_000L else 30_000L,
+        )
+    }
+
+    fun sendInterestReadingFeedback(
+        connection: AgentConnection,
+        credential: String,
+        day: String?,
+        item: InterestReadingItem,
+        action: String,
+    ): InterestReadingFeedbackResponse {
+        val body = jsonNoDefaults.encodeToString(
+            InterestReadingFeedbackBody(
+                day = day,
+                itemID = item.id,
+                title = item.title,
+                url = item.url,
+                topicSlug = item.topicSlug,
+                action = action,
+            ),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/reading/feedback"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun downloadReadingImage(
+        connection: AgentConnection,
+        credential: String,
+        filename: String,
+    ): ByteArray =
+        executeBytes(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/briefing/reading/image/${encodeSegment(filename)}"),
+            headers = mapOf("Authorization" to "Bearer $credential"),
+            connection = connection,
+            timeoutMs = 20_000L,
+        )
+
+    // ── Context, Memories, Transcripts, Life Illustrations & Audio ───────────
+
+    fun contextStatus(connection: AgentConnection, credential: String): ContextStatus =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/status"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
 
     fun contextMemories(
         connection: AgentConnection,
         credential: String,
         after: String? = null,
         revision: Long? = null,
+        sinceRevision: Long? = null,
         limit: Int = 200,
     ): MemoryPage {
         val query = buildString {
             append("?limit=").append(limit)
             if (after != null) append("&after=").append(URLEncoder.encode(after, "UTF-8"))
             if (revision != null) append("&revision=").append(revision)
+            if (sinceRevision != null) append("&since_revision=").append(sinceRevision)
         }
-        val request = authenticated(connection, credential, join(connection.dataURL, "v1/memories$query"))
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/memories$query"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
     }
 
+    fun forgetMemory(
+        connection: AgentConnection,
+        credential: String,
+        id: String,
+        operationID: String,
+        baseRevision: Long,
+    ): MemoryForgetResponse {
+        val body = json.encodeToString(
+            MemoryForgetBody(id = id, operationID = operationID, baseRevision = baseRevision),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/memories/forget"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to operationID),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun triggerMemoryDream(connection: AgentConnection, credential: String): MemoryDreamResponse =
+        executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/memories/dream"),
+            headers = authHeaders(connection, credential),
+            body = "{}".toByteArray(Charsets.UTF_8),
+            connection = connection,
+        )
+
     fun searchRecordings(connection: AgentConnection, credential: String, term: String): List<RecordingMatch> {
-        val url = join(connection.dataURL, "v1/recordings/search")
-        val request = authenticated(connection, credential, url)
-            .post(json.encodeToString(mapOf("query" to term)).toRequestBody(mediaType)).build()
-        return execute<RecordingSearchResponse>(request, clientFor(connection.tlsSHA256)).matches
+        val body = json.encodeToString(mapOf("query" to term)).toByteArray(Charsets.UTF_8)
+        return executeJson<RecordingSearchResponse>(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/recordings/search"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        ).matches
     }
 
     fun contextSources(
@@ -190,17 +675,15 @@ class AgentApi {
         limit: Int = 200,
     ): SourcePage {
         val query = buildString {
-            append("?limit=").append(limit).append("&summarize=1")
+            append("?limit=").append(limit)
             if (after != null) append("&after=").append(URLEncoder.encode(after, "UTF-8"))
         }
-        val request = authenticated(
-            connection,
-            credential,
-            join(connection.dataURL, "v1/sources$query"),
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/sources$query"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
         )
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
     }
 
     fun contextSource(
@@ -212,18 +695,715 @@ class AgentApi {
     ): SourceTextPage {
         val path = "v1/source?source_id=${URLEncoder.encode(source.id, "UTF-8")}" +
             "&revision=${URLEncoder.encode(source.revision, "UTF-8")}&offset=$offset&limit=$limit"
-        val request = authenticated(connection, credential, join(connection.dataURL, path))
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, path),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
     }
 
-    fun desktopStatus(connection: AgentConnection, credential: String): DesktopStatus {
-        val request = authenticated(connection, credential, join(connection.baseURL, "desktop/v1/status"))
-            .get()
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
+    fun lifeIllustrationSettings(
+        connection: AgentConnection,
+        credential: String,
+    ): LifeIllustrationSettings =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/life-illustrations/settings"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+
+    fun updateLifeIllustrationSettings(
+        connection: AgentConnection,
+        credential: String,
+        enabled: Boolean? = null,
+        intervalHours: Int? = null,
+    ): LifeIllustrationSettings {
+        val body = jsonNoDefaults.encodeToString(
+            LifeIllustrationSettingsUpdate(enabled = enabled, intervalHours = intervalHours),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/life-illustrations/settings"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
     }
+
+    fun retryLifeIllustrations(
+        connection: AgentConnection,
+        credential: String,
+    ): LifeIllustrationSettings =
+        executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/life-illustrations/retry"),
+            headers = authHeaders(connection, credential),
+            body = "{}".toByteArray(Charsets.UTF_8),
+            connection = connection,
+        )
+
+    fun lifeIllustrationManifest(
+        connection: AgentConnection,
+        credential: String,
+        cursor: String = "0",
+        limit: Int = 100,
+    ): LifeIllustrationManifest {
+        val path = "v1/life-illustrations/manifest?cursor=${URLEncoder.encode(cursor, "UTF-8")}&limit=${limit.coerceIn(1, 200)}"
+        return executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, path),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+    }
+
+    fun downloadLifeIllustrationAsset(
+        connection: AgentConnection,
+        credential: String,
+        sha256: String,
+    ): ByteArray =
+        executeBytes(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/life-illustrations/assets/${encodeSegment(sha256)}"),
+            headers = mapOf("Authorization" to "Bearer $credential"),
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+
+    fun deleteLifeIllustration(
+        connection: AgentConnection,
+        credential: String,
+        id: String,
+    ) {
+        val body = json.encodeToString(LifeIllustrationDeleteBody(id)).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/life-illustrations/delete"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
+    }
+
+    fun dictateAudio(
+        connection: AgentConnection,
+        credential: String,
+        audioBytes: ByteArray,
+        filename: String = "dictate.m4a",
+        contentType: String = "audio/mp4",
+        idempotencyKey: String,
+    ): DictationResponse =
+        executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/speech/dictate"),
+            headers = mapOf(
+                "Authorization" to "Bearer $credential",
+                "Content-Type" to contentType,
+                "X-MoMo-Filename" to filename,
+                "Idempotency-Key" to idempotencyKey,
+            ),
+            body = audioBytes,
+            connection = connection,
+            timeoutMs = 60_000L,
+        )
+
+    fun sourceAudioChunks(
+        connection: AgentConnection,
+        credential: String,
+        sourceID: String,
+    ): SourceAudioChunksResponse =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/audio/chunks?source_id=${URLEncoder.encode(sourceID, "UTF-8")}"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
+
+    fun downloadAudioClip(
+        connection: AgentConnection,
+        credential: String,
+        chunkID: String,
+        startUs: Long,
+        endUs: Long,
+    ): ByteArray {
+        val path = "v1/audio/clip?chunk_id=${URLEncoder.encode(chunkID, "UTF-8")}&start_us=$startUs&end_us=$endUs"
+        return executeBytes(
+            method = "GET",
+            fullUrl = join(connection.dataURL, path),
+            headers = mapOf("Authorization" to "Bearer $credential"),
+            connection = connection,
+            timeoutMs = 30_000L,
+        )
+    }
+
+    fun downloadAudioStream(
+        connection: AgentConnection,
+        credential: String,
+        chunkID: String? = null,
+        sourceID: String? = null,
+        at: Double? = null,
+    ): ByteArray {
+        val path = buildString {
+            append("v1/audio/stream?")
+            if (!chunkID.isNullOrBlank()) {
+                append("chunk_id=").append(URLEncoder.encode(chunkID, "UTF-8"))
+            } else {
+                append("source_id=").append(URLEncoder.encode(sourceID.orEmpty(), "UTF-8"))
+                if (at != null) append("&at=").append(at)
+            }
+        }
+        return executeBytes(
+            method = "GET",
+            fullUrl = join(connection.dataURL, path),
+            headers = mapOf("Authorization" to "Bearer $credential"),
+            connection = connection,
+            timeoutMs = 45_000L,
+        )
+    }
+
+    fun uploadAudioChunk(
+        connection: AgentConnection,
+        credential: String,
+        meta: AudioChunkUploadMeta,
+        audioBytes: ByteArray,
+    ): AudioChunkUploadResponse {
+        val metaJson = json.encodeToString(meta.copy(byteSize = null))
+        val encodedMeta = java.util.Base64.getEncoder().encodeToString(metaJson.toByteArray(Charsets.UTF_8))
+        val contentType = if (meta.codec.lowercase() in setOf("wav", "pcm", "pcmint16", "pcmfloat32")) {
+            "audio/wav"
+        } else {
+            "audio/mp4"
+        }
+        val idempotency = "chunk-${meta.chunkID.lowercase()}-${meta.sha256.take(16)}"
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/audio/chunks"),
+            headers = mapOf(
+                "Authorization" to "Bearer $credential",
+                "Content-Type" to contentType,
+                "X-MoMo-Chunk-Meta" to encodedMeta,
+                "Idempotency-Key" to idempotency,
+            ),
+            body = audioBytes,
+            connection = connection,
+            timeoutMs = 60_000L,
+        )
+    }
+
+    fun uploadAudioChunksBatch(
+        connection: AgentConnection,
+        credential: String,
+        items: List<Pair<AudioChunkUploadMeta, ByteArray>>,
+    ): AudioChunkBatchResponse {
+        require(items.isNotEmpty() && items.size <= 64) { "Batch size must be 1..64" }
+        val manifest = AudioChunkBatchManifest(
+            chunks = items.map { (meta, bytes) -> meta.copy(byteSize = bytes.size) },
+        )
+        val manifestBytes = json.encodeToString(manifest).toByteArray(Charsets.UTF_8)
+        require(manifestBytes.size in 1..262_144) { "Invalid batch manifest size" }
+        val framed = java.io.ByteArrayOutputStream(4 + manifestBytes.size + items.sumOf { it.second.size })
+        framed.write(
+            java.nio.ByteBuffer.allocate(4)
+                .order(java.nio.ByteOrder.BIG_ENDIAN)
+                .putInt(manifestBytes.size)
+                .array(),
+        )
+        framed.write(manifestBytes)
+        items.forEach { (_, bytes) -> framed.write(bytes) }
+        val hashPrefix = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(manifestBytes)
+            .take(12)
+            .joinToString("") { "%02x".format(it) }
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/audio/chunks/batch"),
+            headers = mapOf(
+                "Authorization" to "Bearer $credential",
+                "Content-Type" to "application/octet-stream",
+                "Idempotency-Key" to "batch-$hashPrefix",
+            ),
+            body = framed.toByteArray(),
+            connection = connection,
+            timeoutMs = 90_000L,
+        )
+    }
+
+    fun audioChunkBatchStatus(
+        connection: AgentConnection,
+        credential: String,
+        chunkIDs: List<String>,
+        verifyFiles: Boolean = false,
+    ): AudioChunkBatchStatusResponse {
+        val body = json.encodeToString(
+            AudioChunkBatchStatusRequest(chunkIDs = chunkIDs, verifyFiles = verifyFiles),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/audio/chunks/batch-status"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to "bstatus-${chunkIDs.hashCode()}"),
+            body = body,
+            connection = connection,
+            timeoutMs = 20_000L,
+        )
+    }
+
+    fun transcriptionStatus(
+        connection: AgentConnection,
+        credential: String,
+    ): TranscriptionStatusResponse =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/transcription/status"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+
+    fun requestRetranscribe(
+        connection: AgentConnection,
+        credential: String,
+        sourceID: String,
+        onlyFailed: Boolean = true,
+        idempotencyKey: String = "retranscribe-${java.util.UUID.randomUUID()}",
+    ) {
+        val body = json.encodeToString(RetranscribeRequest(sourceID, onlyFailed)).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/transcription/retranscribe"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to idempotencyKey),
+            body = body,
+            connection = connection,
+            timeoutMs = 30_000L,
+        )
+    }
+
+    fun requestRecordingSummary(
+        connection: AgentConnection,
+        credential: String,
+        libraryID: String,
+        windowID: String,
+        revision: String,
+        text: String,
+        userRequested: Boolean = true,
+    ): RemoteSummaryReceipt {
+        val body = json.encodeToString(
+            SummaryCreateRequest(libraryID, windowID, revision, text, userRequested),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/summaries"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 45_000L,
+        )
+    }
+
+    fun lookupRecordingSummaries(
+        connection: AgentConnection,
+        credential: String,
+        libraryID: String,
+        revisions: Map<String, String>,
+    ): Map<String, CompletedRecordingSummary> {
+        val body = json.encodeToString(SummaryLookupRequest(libraryID.lowercase(), revisions))
+            .toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/summaries/lookup"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to "sum-lookup-${java.util.UUID.randomUUID()}"),
+            body = body,
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+    }
+
+    fun recordingSummary(
+        connection: AgentConnection,
+        credential: String,
+        summaryID: String,
+    ): RemoteSummaryReceipt =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/summaries?id=${URLEncoder.encode(summaryID, "UTF-8")}"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+
+    // ── Mac Speech Settings & Voiceprints ────────────────────────────────────
+
+    fun speechSettings(
+        connection: AgentConnection,
+        credential: String,
+    ): MacSpeechSettings =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/speech/settings"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+
+    fun updateSpeechSettings(
+        connection: AgentConnection,
+        credential: String,
+        settings: MacSpeechSettings,
+    ): MacSpeechSettings {
+        val body = json.encodeToString(settings).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "PATCH",
+            fullUrl = join(connection.dataURL, "v1/speech/settings"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 20_000L,
+        )
+    }
+
+    fun voiceprintProfiles(
+        connection: AgentConnection,
+        credential: String,
+        compact: Boolean = false,
+    ): List<VoiceprintProfile> {
+        val suffix = if (compact) "v1/voiceprints/profiles?compact=1" else "v1/voiceprints/profiles"
+        return executeJson<VoiceprintProfilesResponse>(
+            method = "GET",
+            fullUrl = join(connection.dataURL, suffix),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 15_000L,
+        ).profiles
+    }
+
+    fun voiceprintProfile(
+        connection: AgentConnection,
+        credential: String,
+        profileID: String,
+    ): VoiceprintProfile =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/profiles/${encodeSegment(profileID)}"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+
+    fun createVoiceprintProfile(
+        connection: AgentConnection,
+        credential: String,
+        name: String,
+        isOwner: Boolean = false,
+        aliases: List<String> = emptyList(),
+        notes: String = "",
+    ): VoiceprintProfile {
+        val body = json.encodeToString(
+            VoiceprintCreateUpdateBody(name = name, isOwner = isOwner, aliases = aliases, notes = notes),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/profiles"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+    }
+
+    fun updateVoiceprintProfile(
+        connection: AgentConnection,
+        credential: String,
+        profileID: String,
+        name: String,
+        isOwner: Boolean,
+        aliases: List<String> = emptyList(),
+        notes: String = "",
+    ): VoiceprintProfile {
+        val body = json.encodeToString(
+            VoiceprintCreateUpdateBody(name = name, isOwner = isOwner, aliases = aliases, notes = notes),
+        ).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "PATCH",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/profiles/${encodeSegment(profileID)}"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+    }
+
+    fun deleteVoiceprintProfile(
+        connection: AgentConnection,
+        credential: String,
+        profileID: String,
+    ) {
+        executeIgnoringBody(
+            method = "DELETE",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/profiles/${encodeSegment(profileID)}"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+    }
+
+    fun enrollVoiceprintSample(
+        connection: AgentConnection,
+        credential: String,
+        profileID: String,
+        audioBytes: ByteArray,
+        filename: String = "sample.m4a",
+    ): VoiceprintSampleEnrollResponse {
+        val contentType = if (filename.lowercase().endsWith(".wav")) "audio/wav" else "audio/mp4"
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/profiles/${encodeSegment(profileID)}/samples"),
+            headers = mapOf(
+                "Authorization" to "Bearer $credential",
+                "Content-Type" to contentType,
+                "X-MoMo-Filename" to filename,
+                "X-MoMo-Device-Kind" to "android",
+            ),
+            body = audioBytes,
+            connection = connection,
+            timeoutMs = 90_000L,
+        )
+    }
+
+    fun deleteVoiceprintSample(
+        connection: AgentConnection,
+        credential: String,
+        profileID: String,
+        sampleID: String,
+    ) {
+        executeIgnoringBody(
+            method = "DELETE",
+            fullUrl = join(
+                connection.dataURL,
+                "v1/voiceprints/profiles/${encodeSegment(profileID)}/samples/${encodeSegment(sampleID)}",
+            ),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+    }
+
+    fun downloadVoiceprintSampleAudio(
+        connection: AgentConnection,
+        credential: String,
+        profileID: String,
+        sampleID: String,
+    ): ByteArray =
+        executeBytes(
+            method = "GET",
+            fullUrl = join(
+                connection.dataURL,
+                "v1/voiceprints/profiles/${encodeSegment(profileID)}/samples/${encodeSegment(sampleID)}/audio",
+            ),
+            headers = mapOf("Authorization" to "Bearer $credential"),
+            connection = connection,
+            timeoutMs = 30_000L,
+        )
+
+    fun bindTranscriptSpeaker(
+        connection: AgentConnection,
+        credential: String,
+        request: VoiceprintBindRequest,
+    ): VoiceprintBindResponse {
+        val body = json.encodeToString(request).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/bind-transcript"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+    }
+
+    fun rejectSpeakerMatch(
+        connection: AgentConnection,
+        credential: String,
+        request: VoiceprintRejectRequest,
+    ): VoiceprintRejectResponse {
+        val body = json.encodeToString(request).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/reject"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 25_000L,
+        )
+    }
+
+    fun rematchVoiceprints(
+        connection: AgentConnection,
+        credential: String,
+        profileIDs: List<String>? = null,
+    ): VoiceprintRematchSummary {
+        val body = json.encodeToString(VoiceprintRematchRequest(profileIDs)).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/voiceprints/rematch"),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to "rematch-${java.util.UUID.randomUUID()}"),
+            body = body,
+            connection = connection,
+            timeoutMs = 60_000L,
+        )
+    }
+
+    fun ackSpeakers(
+        connection: AgentConnection,
+        credential: String,
+        ids: List<String>,
+    ) {
+        val body = json.encodeToString(SpeakersAckBody(ids)).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/speakers/ack"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+    }
+
+    // ── Connectors (Email / Feishu) & Device Telemetry ───────────────────────
+
+    fun connectorsStatus(
+        connection: AgentConnection,
+        credential: String,
+    ): ConnectorsStatusSnapshot =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.dataURL, "v1/connectors"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+            timeoutMs = 30_000L,
+        )
+
+    fun updateEmailConnectorKey(
+        connection: AgentConnection,
+        credential: String,
+        apiKey: String,
+    ) {
+        val body = json.encodeToString(mapOf("api_key" to apiKey)).toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/connectors/email/key"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 90_000L,
+        )
+    }
+
+    fun startEmailConnectorOAuth(
+        connection: AgentConnection,
+        credential: String,
+        provider: String,
+    ): String {
+        val body = json.encodeToString(mapOf("provider" to provider, "client" to "android"))
+            .toByteArray(Charsets.UTF_8)
+        return executeJson<EmailConnectorOAuthStartResponse>(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/connectors/email/oauth/start"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 90_000L,
+        ).authorizeURL
+    }
+
+    fun checkEmailConnectorOAuth(
+        connection: AgentConnection,
+        credential: String,
+    ): EmailConnectorOAuthCheck =
+        executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/connectors/email/oauth/check"),
+            headers = authHeaders(connection, credential),
+            body = "{}".toByteArray(Charsets.UTF_8),
+            connection = connection,
+            timeoutMs = 90_000L,
+        )
+
+    fun syncConnector(
+        connection: AgentConnection,
+        credential: String,
+        connector: String,
+    ): String? {
+        val body = json.encodeToString(mapOf("connector" to connector)).toByteArray(Charsets.UTF_8)
+        return executeJson<ConnectorSyncResponse>(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/connectors/sync"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 120_000L,
+        ).results[connector]?.error
+    }
+
+    fun disconnectConnector(
+        connection: AgentConnection,
+        credential: String,
+        connector: String,
+        clearData: Boolean = false,
+    ) {
+        val body = json.encodeToString(ConnectorDisconnectBody(connector, clearData))
+            .toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/connectors/disconnect"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 90_000L,
+        )
+    }
+
+    fun syncDeviceTelemetry(
+        connection: AgentConnection,
+        credential: String,
+        snapshot: DeviceTelemetrySnapshot,
+    ): DeviceTelemetryReceipt {
+        val body = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.dataURL, "v1/device-telemetry"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 15_000L,
+        )
+    }
+
+    // ── Mac Remote Desktop (v2 WebRTC + v1 MJPEG fallback) ───────────────────
+
+    fun desktopVideoOffer(
+        connection: AgentConnection,
+        credential: String,
+        offer: DesktopVideoSignal,
+    ): DesktopVideoSignal {
+        val body = json.encodeToString(offer).toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "desktop/v2/offer"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+            timeoutMs = 20_000L,
+        )
+    }
+
+    fun desktopStatus(connection: AgentConnection, credential: String): DesktopStatus =
+        executeJson(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "desktop/v1/status"),
+            headers = authHeaders(connection, credential),
+            connection = connection,
+        )
 
     fun desktopControl(
         connection: AgentConnection,
@@ -233,10 +1413,14 @@ class AgentApi {
         requestID: String? = null,
     ): DesktopStatus {
         val body = json.encodeToString(DesktopControlBody(session = session, requestID = requestID))
-        val request = authenticated(connection, credential, join(connection.baseURL, "desktop/v1/$operation"))
-            .post(body.toRequestBody(mediaType))
-            .build()
-        return execute(request, clientFor(connection.tlsSHA256))
+            .toByteArray(Charsets.UTF_8)
+        return executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "desktop/v1/$operation"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
     }
 
     fun desktopInput(
@@ -247,10 +1431,14 @@ class AgentApi {
         eventID: String,
     ) {
         val body = json.encodeToString(DesktopInputBody(session = session, eventID = eventID, event = event))
-        val request = authenticated(connection, credential, join(connection.baseURL, "desktop/v1/input"))
-            .post(body.toRequestBody(mediaType))
-            .build()
-        executeIgnoringBody(request, clientFor(connection.tlsSHA256))
+            .toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "desktop/v1/input"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
     }
 
     fun desktopFrameAck(
@@ -260,17 +1448,91 @@ class AgentApi {
         sequence: Int,
     ) {
         val body = json.encodeToString(DesktopFrameReceipt(streamID = streamID, sequence = sequence))
-        val request = authenticated(connection, credential, join(connection.baseURL, "desktop/v1/frame-ack"))
-            .post(body.toRequestBody(mediaType))
-            .build()
-        executeIgnoringBody(request, clientFor(connection.tlsSHA256))
+            .toByteArray(Charsets.UTF_8)
+        executeIgnoringBody(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "desktop/v1/frame-ack"),
+            headers = authHeaders(connection, credential),
+            body = body,
+            connection = connection,
+        )
     }
 
     fun desktopFrames(connection: AgentConnection, credential: String): Flow<DesktopPicture> = callbackFlow {
-        val request = authenticated(connection, credential, join(connection.baseURL, "desktop/v1/frames"))
-            .header("Accept", "multipart/x-mixed-replace")
-            .get()
-            .build()
+        val fullUrl = join(connection.baseURL, "desktop/v1/frames")
+        val headers = authHeaders(connection, credential) + ("Accept" to "multipart/x-mixed-replace")
+        if (connection.network == "relay") {
+            val relayCode = connection.relayCode ?: throw IOException("Missing relay code")
+            val pipe = Pipe(1024 * 1024)
+            var stream: RelayStream? = null
+            val worker = launch(Dispatchers.IO) {
+                try {
+                    val opened = relay.openStream(
+                        endpoint = connection.baseURL,
+                        relayCode = relayCode,
+                        method = "GET",
+                        path = relativePathAndQuery(fullUrl),
+                        headers = headers,
+                    )
+                    stream = opened
+                    if (opened.status !in 200..299) {
+                        val err = collectStreamText(opened)
+                        throw AgentHttpException(opened.status, err.take(512))
+                    }
+                    val boundary = extractMultipartBoundary(opened.headers["content-type"])
+                        ?: throw IOException("Missing multipart boundary")
+                    var pumpError: Exception? = null
+                    val pump = launch(Dispatchers.IO) {
+                        try {
+                            val sink = pipe.sink.buffer()
+                            for (chunk in opened.chunks) {
+                                sink.write(chunk)
+                                sink.flush()
+                            }
+                            sink.close()
+                        } catch (error: CancellationException) {
+                            pipe.cancel()
+                        } catch (error: Exception) {
+                            pumpError = error
+                            pipe.cancel()
+                        }
+                    }
+                    val reader = MultipartReader(pipe.source.buffer(), boundary)
+                    try {
+                        while (isActive) {
+                            val part = reader.nextPart() ?: break
+                            val streamID = part.headers["X-Stream-ID"].orEmpty()
+                            val sequence = part.headers["X-Frame-Sequence"]?.toIntOrNull() ?: 0
+                            val bytes = part.body.readByteArray()
+                            if (streamID.isEmpty() || sequence <= 0 || bytes.size !in 5..(512 * 1024)) {
+                                throw IOException("Invalid desktop frame")
+                            }
+                            trySend(DesktopPicture(bytes, streamID, sequence))
+                        }
+                    } catch (error: Exception) {
+                        throw pumpError ?: error
+                    }
+                    pump.cancel()
+                    pumpError?.let { throw it }
+                    close()
+                } catch (error: CancellationException) {
+                    close()
+                } catch (error: Exception) {
+                    close(error)
+                } finally {
+                    stream?.close()
+                    pipe.cancel()
+                }
+            }
+            awaitClose {
+                stream?.close()
+                pipe.cancel()
+                worker.cancel()
+            }
+            return@callbackFlow
+        }
+
+        val request = buildOkHttpRequest("GET", fullUrl, headers, null)
         val call = streamClientFor(connection.tlsSHA256).newCall(request)
         val worker = launch(Dispatchers.IO) {
             try {
@@ -306,16 +1568,238 @@ class AgentApi {
         }
     }.buffer(Channel.CONFLATED)
 
-    private fun authenticated(connection: AgentConnection, credential: String, url: String): Request.Builder =
-        Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $credential")
-            .header("X-Hermes-Session-Key", "momo:${connection.assistantID.lowercase()}")
-            .header("Content-Type", "application/json")
+    fun closeTransports() {
+        relay.closeAll()
+    }
 
-    private fun clientFor(fingerprint: String?): OkHttpClient {
-        if (fingerprint == null) return http
-        return clients.getOrPut(fingerprint) { pinnedClient(http, fingerprint) }
+    // ── Transport Internals ──────────────────────────────────────────────────
+
+    private fun authHeaders(connection: AgentConnection, credential: String): Map<String, String> =
+        mapOf(
+            "Authorization" to "Bearer $credential",
+            "X-MoMo-Session-Key" to "momo:${connection.assistantID.lowercase()}",
+            "Content-Type" to "application/json",
+        )
+
+    private inline fun <reified T> executeJson(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray? = null,
+        connection: AgentConnection,
+        timeoutMs: Long = 30_000L,
+    ): T = executeJson(
+        method = method,
+        fullUrl = fullUrl,
+        headers = headers,
+        body = body,
+        network = connection.network,
+        endpoint = connection.baseURL,
+        relayCode = connection.relayCode,
+        tlsSHA256 = connection.tlsSHA256,
+        timeoutMs = timeoutMs,
+    )
+
+    private inline fun <reified T> executeJson(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray? = null,
+        network: String?,
+        endpoint: String,
+        relayCode: String?,
+        tlsSHA256: String?,
+        timeoutMs: Long = 30_000L,
+    ): T {
+        val raw = executeBytes(
+            method = method,
+            fullUrl = fullUrl,
+            headers = headers,
+            body = body,
+            network = network,
+            endpoint = endpoint,
+            relayCode = relayCode,
+            tlsSHA256 = tlsSHA256,
+            timeoutMs = timeoutMs,
+        )
+        return json.decodeFromString(raw.toString(Charsets.UTF_8))
+    }
+
+    private fun executeIgnoringBody(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray? = null,
+        connection: AgentConnection,
+        timeoutMs: Long = 30_000L,
+    ) {
+        executeBytes(
+            method = method,
+            fullUrl = fullUrl,
+            headers = headers,
+            body = body,
+            connection = connection,
+            timeoutMs = timeoutMs,
+        )
+    }
+
+    private fun executeBytes(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray? = null,
+        connection: AgentConnection,
+        timeoutMs: Long = 30_000L,
+    ): ByteArray = executeBytes(
+        method = method,
+        fullUrl = fullUrl,
+        headers = headers,
+        body = body,
+        network = connection.network,
+        endpoint = connection.baseURL,
+        relayCode = connection.relayCode,
+        tlsSHA256 = connection.tlsSHA256,
+        timeoutMs = timeoutMs,
+    )
+
+    private fun executeBytes(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray? = null,
+        network: String?,
+        endpoint: String,
+        relayCode: String?,
+        tlsSHA256: String?,
+        timeoutMs: Long = 30_000L,
+    ): ByteArray {
+        if (network == "relay") {
+            val code = relayCode ?: throw IOException("Missing relay code")
+            val response = relay.execute(
+                endpoint = endpoint,
+                relayCode = code,
+                method = method,
+                path = relativePathAndQuery(fullUrl),
+                headers = headers,
+                body = body,
+                timeoutMs = timeoutMs,
+            )
+            if (response.status !in 200..299) {
+                throw AgentHttpException(
+                    response.status,
+                    response.body.toString(Charsets.UTF_8).take(512),
+                )
+            }
+            return response.body
+        }
+        val request = buildOkHttpRequest(method, fullUrl, headers, body)
+        val client = clientFor(tlsSHA256, timeoutMs)
+        client.newCall(request).execute().use { response ->
+            val bytes = response.body?.bytes() ?: ByteArray(0)
+            if (!response.isSuccessful) {
+                throw AgentHttpException(response.code, bytes.toString(Charsets.UTF_8).take(512))
+            }
+            return bytes
+        }
+    }
+
+    private fun openSse(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray?,
+        connection: AgentConnection,
+    ): Flow<String> {
+        if (connection.network == "relay") {
+            val relayCode = connection.relayCode ?: throw IOException("Missing relay code")
+            return callbackFlow {
+                var stream: RelayStream? = null
+                val worker = launch(Dispatchers.IO) {
+                    try {
+                        val opened = relay.openStream(
+                            endpoint = connection.baseURL,
+                            relayCode = relayCode,
+                            method = method,
+                            path = relativePathAndQuery(fullUrl),
+                            headers = headers,
+                            body = body,
+                        )
+                        stream = opened
+                        if (opened.status !in 200..299) {
+                            val err = collectStreamText(opened)
+                            throw AgentHttpException(opened.status, err.take(512))
+                        }
+                        val parser = SseLineParser { data -> trySend(data) }
+                        for (chunk in opened.chunks) {
+                            parser.feed(chunk)
+                        }
+                        parser.finish()
+                        close()
+                    } catch (error: CancellationException) {
+                        close()
+                    } catch (error: Exception) {
+                        close(error)
+                    } finally {
+                        stream?.close()
+                    }
+                }
+                awaitClose {
+                    stream?.close()
+                    worker.cancel()
+                }
+            }
+        }
+        val request = buildOkHttpRequest(method, fullUrl, headers, body)
+        val client = streamClientFor(connection.tlsSHA256)
+        return callbackFlow {
+            val listener = object : EventSourceListener() {
+                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                    trySend(data)
+                }
+
+                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                    close(t ?: AgentHttpException(response?.code ?: 0, "Stream failed with HTTP ${response?.code}"))
+                }
+
+                override fun onClosed(eventSource: EventSource) {
+                    close()
+                }
+            }
+            val source = EventSources.createFactory(client).newEventSource(request, listener)
+            awaitClose { source.cancel() }
+        }
+    }
+
+    private fun buildOkHttpRequest(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray?,
+    ): Request {
+        val builder = Request.Builder().url(fullUrl)
+        headers.forEach { (key, value) -> builder.header(key, value) }
+        val mediaType = (headers["Content-Type"] ?: "application/json; charset=utf-8").toMediaType()
+        when (method.uppercase()) {
+            "GET" -> builder.get()
+            "POST" -> builder.post((body ?: ByteArray(0)).toRequestBody(mediaType))
+            "PATCH" -> builder.patch((body ?: ByteArray(0)).toRequestBody(mediaType))
+            "DELETE" -> if (body != null) builder.delete(body.toRequestBody(mediaType)) else builder.delete()
+            else -> builder.method(method, body?.toRequestBody(mediaType))
+        }
+        return builder.build()
+    }
+
+    private fun clientFor(fingerprint: String?, timeoutMs: Long = 30_000L): OkHttpClient {
+        val base = if (fingerprint == null) {
+            http
+        } else {
+            clients.getOrPut(fingerprint) { pinnedClient(http, fingerprint) }
+        }
+        return if (timeoutMs == 30_000L) {
+            base
+        } else {
+            base.newBuilder().readTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
+        }
     }
 
     private fun streamClientFor(fingerprint: String?): OkHttpClient =
@@ -323,43 +1807,97 @@ class AgentApi {
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
 
-    private fun events(request: Request, client: OkHttpClient): Flow<String> = callbackFlow {
-        val listener = object : EventSourceListener() {
-            override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                trySend(data)
-            }
-
-            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                close(t ?: IOException("Stream failed with HTTP ${response?.code}"))
-            }
-
-            override fun onClosed(eventSource: EventSource) {
-                close()
-            }
+    private suspend fun collectStreamText(stream: RelayStream): String {
+        val sb = StringBuilder()
+        for (chunk in stream.chunks) {
+            if (sb.length < 1_024) sb.append(chunk.toString(Charsets.UTF_8))
         }
-        val source = EventSources.createFactory(client).newEventSource(request, listener)
-        awaitClose { source.cancel() }
+        return sb.toString()
     }
 
-    private fun executeIgnoringBody(request: Request, client: OkHttpClient = http) {
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw AgentHttpException(response.code, response.body?.string()?.take(512).orEmpty())
+    private fun relativePathAndQuery(fullUrl: String): String {
+        val uri = URI(fullUrl)
+        val path = uri.rawPath.orEmpty().ifEmpty { "/" }
+        val query = uri.rawQuery
+        return if (query.isNullOrEmpty()) path else "$path?$query"
+    }
+
+    private fun extractMultipartBoundary(contentType: String?): String? {
+        if (contentType.isNullOrBlank()) return null
+        val match = Regex("""boundary=([^;\s]+)""", RegexOption.IGNORE_CASE).find(contentType) ?: return null
+        return match.groupValues[1].trim('"')
+    }
+
+    private fun encodeSegment(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    private fun join(base: String, path: String): String =
+        base.trimEnd('/') + "/" + path.trimStart('/')
+}
+
+internal class SseLineParser(private val onData: (String) -> Unit) {
+    private val lineBytes = java.io.ByteArrayOutputStream()
+    private val dataLines = mutableListOf<String>()
+
+    fun feed(chunk: ByteArray) {
+        for (byte in chunk) {
+            if (byte == '\n'.code.toByte()) {
+                val raw = lineBytes.toByteArray().toString(Charsets.UTF_8).removeSuffix("\r")
+                lineBytes.reset()
+                processLine(raw)
+            } else {
+                lineBytes.write(byte.toInt() and 0xFF)
             }
         }
     }
 
-    private inline fun <reified T> execute(request: Request, client: OkHttpClient = http): T {
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw AgentHttpException(response.code, body.take(512))
-            }
-            return json.decodeFromString(body)
+    fun finish() {
+        if (lineBytes.size() > 0) {
+            val raw = lineBytes.toByteArray().toString(Charsets.UTF_8).removeSuffix("\r")
+            lineBytes.reset()
+            processLine(raw)
+        }
+        flushEvent()
+    }
+
+    private fun processLine(line: String) {
+        if (line.isEmpty()) {
+            flushEvent()
+            return
+        }
+        if (line.startsWith(":")) return
+        if (line.startsWith("data:")) {
+            val value = line.substring(5).let { if (it.startsWith(" ")) it.substring(1) else it }
+            dataLines += value
         }
     }
 
-    private fun join(base: String, path: String): String = base.trimEnd('/') + "/" + path.trimStart('/')
+    private fun flushEvent() {
+        if (dataLines.isEmpty()) return
+        val payload = dataLines.joinToString("\n")
+        dataLines.clear()
+        onData(payload)
+    }
 }
 
 class AgentHttpException(val status: Int, message: String) : IOException("HTTP $status: $message")
+
+/**
+ * Enforces strict transport encryption in both Debug and Release builds while still
+ * allowing WireGuard-encrypted Tailscale routes (`http://100.64.0.0/10:8767`) and
+ * loopback (`127.0.0.1`, `localhost`, `::1`).
+ */
+internal object StrictCleartextGuardInterceptor : Interceptor {
+    fun isCleartextAllowed(scheme: String, host: String, port: Int): Boolean {
+        if (!scheme.equals("http", ignoreCase = true)) return true
+        return PairingCode.isLoopback(host) || (PairingCode.isTailnetHost(host) && port == 8767)
+    }
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val url = chain.request().url
+        if (!isCleartextAllowed(url.scheme, url.host, url.port)) {
+            throw IOException("Cleartext HTTP blocked for ${url.host}:${url.port} (only loopback or Tailscale :8767 permitted)")
+        }
+        return chain.proceed(chain.request())
+    }
+}
