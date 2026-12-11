@@ -30,6 +30,8 @@ from .policies import (
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
     format_escalations_as_momo_choices,
+    redact_host_grant_tokens,
+    redact_host_grant_tokens_in_payload,
     sanitize_model_momo_choices,
 )
 from .auth import (
@@ -126,6 +128,8 @@ __all__ = [
     "parse_agy_models_output",
     "parse_agy_usage_json",
     "record_quota_notice_if_exhausted",
+    "redact_host_grant_tokens",
+    "redact_host_grant_tokens_in_payload",
     "run_agy_curator_loop",
     "run_agy_gateway",
     "sanitize_model_momo_choices",

@@ -55,6 +55,28 @@ class PermissionPolicy(Protocol):
 _CONFIRM_PREFIX = "我确认授权执行这一项："
 _GRANT_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 _CONFIRM_REPLY_RE = re.compile(r"^\[#([0-9a-f]{12})\]\s+(.+)$")
+_HOST_GRANT_TOKEN_RE = re.compile(r"\[#[0-9a-f]{12}\]")
+_REDACTED_GRANT_TOKEN = "[#redacted]"
+
+
+def redact_host_grant_tokens(text: str) -> str:
+    """Mask host-minted `[#<12-hex>]` confirmation tokens before returning conversation/evidence text to ACP."""
+    if not text or "[#" not in text:
+        return text
+    return _HOST_GRANT_TOKEN_RE.sub(_REDACTED_GRANT_TOKEN, text)
+
+
+def redact_host_grant_tokens_in_payload(value: Any) -> Any:
+    """Recursively mask host `[#<12-hex>]` tokens across strings, lists, tuples, and dicts."""
+    if isinstance(value, str):
+        return redact_host_grant_tokens(value)
+    if isinstance(value, list):
+        return [redact_host_grant_tokens_in_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_host_grant_tokens_in_payload(item) for item in value)
+    if isinstance(value, dict):
+        return {k: redact_host_grant_tokens_in_payload(v) for k, v in value.items()}
+    return value
 
 
 def _normalize_grant_target(target: str) -> str:
@@ -1048,28 +1070,31 @@ _SAFE_BOOLEAN_SHORT_FLAGS: dict[str, frozenset[str]] = {
     "tail": frozenset({"q", "v", "r"}),
     "wc": frozenset({"l", "w", "c", "m", "L"}),
     "pwd": frozenset({"L", "P"}),
-    "grep": frozenset({"i", "n", "H", "h", "l", "L", "c", "v", "w", "x", "F", "E", "P", "o", "q", "s", "a", "I", "r", "b", "u", "Z", "z"}),
+    "grep": frozenset({"i", "n", "H", "h", "l", "L", "c", "v", "w", "x", "F", "E", "P", "o", "q", "s", "a", "I", "r", "b", "u", "Z", "z", "p"}),
     "rg": frozenset({"i", "s", "S", "n", "N", "H", "I", "l", "c", "v", "w", "x", "F", "a", "u", "q", "o", "P", "U", "0", "b", "p", "z", "h", "V"}),
-    "diff": frozenset({"u", "c", "q", "r", "N", "s", "i", "E", "Z", "b", "w", "B", "a", "t", "T", "d", "n", "y", "p", "l"}),
+    "diff": frozenset({"u", "c", "q", "N", "s", "i", "E", "Z", "b", "w", "B", "a", "t", "T", "d", "n", "y", "p", "l"}),
     "stat": frozenset({"x", "s", "r", "q", "n"}),
     "file": frozenset({"b", "i", "I", "k", "n", "p", "r", "s", "z", "Z", "0", "h"}),
-    "cp": frozenset({"r", "R", "p", "a", "f", "i", "n", "v", "P"}),
+    "cp": frozenset({"p", "f", "i", "n", "v", "P"}),
     "mv": frozenset({"f", "i", "n", "v", "u"}),
     "mkdir": frozenset({"p", "v"}),
     "touch": frozenset({"a", "c", "m", "h"}),
     "echo": frozenset({"n", "e", "E"}),
     "printf": frozenset(),
-    "git": frozenset({"a", "r", "v", "s", "b", "w", "q", "i"}),
+    "git": frozenset({"a", "r", "v", "s", "b", "w", "q", "i", "u", "M"}),
 }
 
-# Explicit symlink-following flags that could traverse symlinks pointing outside the isolated worktree.
+# Explicit symlink-following or recursive-dereferencing flags that could traverse symlinks
+# pointing outside the isolated worktree (covering both macOS BSD and GNU tool semantics).
 _FORBIDDEN_SYMLINK_FLAGS: dict[str, frozenset[str]] = {
     "rg": frozenset({"-L", "--follow"}),
-    "grep": frozenset({"-R", "--dereference-recursive"}),
-    "ls": frozenset({"-L", "-H", "--dereference", "--dereference-command-line"}),
-    "cp": frozenset({"-L", "-H", "--dereference"}),
+    "grep": frozenset({"-R", "-S", "-O", "--dereference-recursive"}),
+    "ls": frozenset({"-L", "-H", "--dereference", "--dereference-command-line", "--dereference-command-line-symlink-to-dir"}),
+    "cp": frozenset({"-r", "-R", "-a", "-L", "-H", "--recursive", "--archive", "--dereference", "--copy-contents"}),
+    "diff": frozenset({"-r", "--recursive", "-S", "--starting-file"}),
     "stat": frozenset({"-L", "--dereference"}),
     "file": frozenset({"-L", "--dereference"}),
+    "wc": frozenset({"--files0-from"}),
 }
 
 # Separated single-char path-taking flags whose immediately following token MUST be path-validated
@@ -1085,10 +1110,26 @@ _SINGLE_CHAR_PATH_FLAGS: dict[str, frozenset[str]] = {
     "file": frozenset({"f", "m"}),
 }
 
+# Separated single-char non-path value flags permitted as standalone 2-char options (`-n 20`, `-e pat`, etc.).
+_SAFE_VALUE_SHORT_FLAGS: dict[str, frozenset[str]] = {
+    "head": frozenset({"n", "c"}),
+    "tail": frozenset({"n", "c"}),
+    "grep": frozenset({"e", "m", "A", "B", "C"}),
+    "rg": frozenset({"e", "g", "t", "T", "m", "A", "B", "C", "M"}),
+    "diff": frozenset({"U", "C", "I", "F", "L", "x", "D"}),
+    "stat": frozenset({"f", "t"}),
+    "mkdir": frozenset({"m"}),
+    "touch": frozenset({"t", "d"}),
+    "git": frozenset({"n", "U", "S", "G"}),
+}
+
 
 def _validate_safe_command_options(base_cmd: str, tokens: Sequence[str]) -> tuple[bool, str]:
-    """Reject symlink-following flags and any combined/attached short options not strictly boolean."""
+    """Reject symlink-following flags, unallowlisted standalone short flags, and non-boolean short clusters."""
     safe_bools = _SAFE_BOOLEAN_SHORT_FLAGS.get(base_cmd, frozenset())
+    safe_values = _SAFE_VALUE_SHORT_FLAGS.get(base_cmd, frozenset())
+    path_flags = _SINGLE_CHAR_PATH_FLAGS.get(base_cmd, frozenset())
+    allowed_standalone = safe_bools | safe_values | path_flags
     forbidden_sym = _FORBIDDEN_SYMLINK_FLAGS.get(base_cmd, frozenset())
     end_of_opts = False
     for tok in tokens[1:]:
@@ -1101,19 +1142,29 @@ def _validate_safe_command_options(base_cmd: str, tokens: Sequence[str]) -> tupl
             continue
         flag_name = tok.split("=", 1)[0] if tok.startswith("--") else tok
         if flag_name in forbidden_sym:
-            return False, f"Symlink-following flag '{tok}' on '{base_cmd}' requires confirmation."
-        if not tok.startswith("--") and len(tok) > 2:
-            if base_cmd in ("head", "tail", "git") and tok[1:].isdigit():
-                continue
-            if base_cmd in ("head", "tail") and tok[1] in ("n", "c") and tok[2:].isdigit():
-                continue
-            if base_cmd == "git" and tok[1] == "n" and tok[2:].isdigit():
-                continue
-            if not all(ch in safe_bools for ch in tok[1:]):
-                return (
-                    False,
-                    f"Combined or attached short option '{tok}' on '{base_cmd}' is not allowlisted; pass separate flags or confirm.",
-                )
+            return False, f"Symlink-following or recursive flag '{tok}' on '{base_cmd}' requires confirmation."
+        if not tok.startswith("--"):
+            if len(tok) == 2:
+                ch = tok[1]
+                if base_cmd in ("head", "tail", "git") and ch.isdigit():
+                    continue
+                if ch not in allowed_standalone:
+                    return (
+                        False,
+                        f"Short option '{tok}' on '{base_cmd}' is not allowlisted; confirm before running.",
+                    )
+            else:
+                if base_cmd in ("head", "tail", "git") and tok[1:].isdigit():
+                    continue
+                if base_cmd in ("head", "tail") and tok[1] in ("n", "c") and tok[2:].isdigit():
+                    continue
+                if base_cmd == "git" and tok[1] == "n" and tok[2:].isdigit():
+                    continue
+                if not all(ch in safe_bools for ch in tok[1:]):
+                    return (
+                        False,
+                        f"Combined or attached short option '{tok}' on '{base_cmd}' is not allowlisted; pass separate flags or confirm.",
+                    )
     return True, ""
 
 
@@ -1712,7 +1763,8 @@ class ScopedWorktreePolicy:
             # Inspect EVERY positional arg (including bare-name symlinks!), `--opt=/path`, and `-qf/path`
             # against `arg_base_cwd`, secrets, `.git/` write protection, and `allowed_bases`.
             is_mutating_cmd = base_cmd in _SAFE_WORKTREE_MUTATING_CMDS
-            for arg in _extract_candidate_arg_paths(tokens[1:], base_cmd=base_cmd):
+            candidate_args = _extract_candidate_arg_paths(tokens[1:], base_cmd=base_cmd)
+            for arg in candidate_args:
                 if (is_mutating_cmd and _is_write_protected_path(arg, base_cwd=arg_base_cwd)) or _is_sensitive_path(arg, base_cwd=arg_base_cwd):
                     return self._deny_with_escalation(
                         tool_call=tool_call,
@@ -1730,6 +1782,75 @@ class ScopedWorktreePolicy:
                         reason=f"Command targets path outside isolated worktree: {arg}",
                         command_or_path=cmd,
                     )
+
+            # macOS/GNU `diff` dereferences symlinks inside compared directories even without `-r`
+            # unless `--no-dereference` is explicitly present.
+            if base_cmd == "diff":
+                opts_before_dd: list[str] = []
+                for t in tokens[1:]:
+                    if t == "--":
+                        break
+                    opts_before_dd.append(t)
+                if "--no-dereference" not in opts_before_dd:
+                    for arg in candidate_args:
+                        cand = Path(_normalize_candidate_path(arg)).expanduser()
+                        if not cand.is_absolute():
+                            cand = arg_base_cwd / cand
+                        with contextlib.suppress(OSError):
+                            if os.path.isdir(os.path.realpath(str(cand))):
+                                if granted := self._try_consume_grant(cmd, options):
+                                    return granted
+                                return self._deny_with_escalation(
+                                    tool_call=tool_call,
+                                    options=options,
+                                    reason=f"Directory diff on '{arg}' without --no-dereference may follow symlinks and requires confirmation.",
+                                    command_or_path=cmd,
+                                )
+
+            # Guard `cp src dst_dir` when `dst_dir/<src_name>` is an existing symlink escaping the worktree.
+            if base_cmd == "cp" and len(candidate_args) >= 2:
+                dst_arg = candidate_args[-1]
+                src_args = candidate_args[:-1]
+                for i_tok, t in enumerate(tokens[1:]):
+                    if t == "--":
+                        break
+                    if t == "-t" and i_tok + 2 < len(tokens):
+                        dst_arg = tokens[i_tok + 2]
+                        src_args = [a for a in candidate_args if a != dst_arg]
+                        break
+                    if t.startswith("--target-directory="):
+                        dst_arg = t.split("=", 1)[1]
+                        src_args = [a for a in candidate_args if a != dst_arg]
+                        break
+                dst_cand = Path(_normalize_candidate_path(dst_arg)).expanduser()
+                if not dst_cand.is_absolute():
+                    dst_cand = arg_base_cwd / dst_cand
+                with contextlib.suppress(OSError):
+                    dst_real = os.path.realpath(str(dst_cand))
+                    if os.path.isdir(dst_real):
+                        for src in src_args:
+                            src_name = Path(_normalize_candidate_path(src)).name
+                            if not src_name:
+                                continue
+                            dst_entry = os.path.join(dst_real, src_name)
+                            if _is_write_protected_path(dst_entry):
+                                return self._deny_with_escalation(
+                                    tool_call=tool_call,
+                                    options=options,
+                                    reason=f"Copy destination resolves to protected/sensitive path: {src_name}",
+                                    command_or_path=cmd,
+                                    record_grant_pending=False,
+                                )
+                            if not _path_is_within(dst_entry, self.worktree_root):
+                                if granted := self._try_consume_grant(cmd, options):
+                                    return granted
+                                return self._deny_with_escalation(
+                                    tool_call=tool_call,
+                                    options=options,
+                                    reason=f"Copy destination '{src_name}' inside '{dst_arg}' resolves outside isolated worktree.",
+                                    command_or_path=cmd,
+                                )
+
             return PermissionDecision(
                 allow=True,
                 reason=f"Scoped worktree command '{base_cmd}' permitted.",
@@ -1783,10 +1904,62 @@ class ScopedWorktreePolicy:
         )
 
 
-_MD_CONTAINER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*")
+_MD_CONTAINER_MARKERS_RE = re.compile(r"^(?:[ ]{0,3}(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*")
+_MD_ANY_CONTAINER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*")
 _OPENING_FENCE_RE = re.compile(r"^(`{3,}|~{3,})[ \t]*(.*)$")
 _CM_BACKSLASH_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _RAW_HTML_PRE_CODE_RE = re.compile(r"<pre\b[^>]*>[\s\S]*?<code\b[^>]*>[\s\S]*?</pre>", re.IGNORECASE)
+
+
+def _leading_indent_columns(text: str) -> tuple[int, str]:
+    """Return `(indent_columns, rest)` measuring spaces and 4-column CommonMark tab stops."""
+    cols = 0
+    pos = 0
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        if text[pos] == "\t":
+            cols += 4 - (cols % 4)
+        else:
+            cols += 1
+        pos += 1
+    return cols, text[pos:]
+
+
+def _match_fence_opener(line: str) -> tuple[str, str, int, str, str, str, bool] | None:
+    """Parse a Markdown fenced code block opener line with asymmetric fail-closed indent rules.
+
+    Returns `(prefix, fence_char, fence_len, info, raw_lang, decoded_lang, valid_non_choice_indent)`:
+    - Non-`momo-choices` fences ONLY open when indentation after container markers (`>`, list markers)
+      is `<= 3` columns (CommonMark: 4+ spaces or a leading tab is an indented code block, never a fence!).
+    - `momo-choices` fences match at ANY indentation (including nested list continuations at 4+ spaces)
+      so no parser differential can ever hide a real `momo-choices` block from sanitization.
+    """
+    m_strict = _MD_CONTAINER_MARKERS_RE.match(line)
+    strict_prefix = m_strict.group(0) if m_strict else ""
+    indent_cols, strict_rest = _leading_indent_columns(line[len(strict_prefix) :])
+    m_strict_open = _OPENING_FENCE_RE.match(strict_rest)
+    if m_strict_open and indent_cols <= 3:
+        fence_str = m_strict_open.group(1)
+        fence_char = fence_str[0]
+        info = m_strict_open.group(2)
+        if not (fence_char == "`" and "`" in info):
+            raw_lang, decoded_lang = _normalize_fence_lang(info)
+            return strict_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, True
+
+    m_any = _MD_ANY_CONTAINER_PREFIX_RE.match(line)
+    any_prefix = m_any.group(0) if m_any else ""
+    any_rest = line[len(any_prefix) :]
+    m_any_open = _OPENING_FENCE_RE.match(any_rest)
+    if m_any_open:
+        fence_str = m_any_open.group(1)
+        fence_char = fence_str[0]
+        info = m_any_open.group(2)
+        if not (fence_char == "`" and "`" in info):
+            raw_lang, decoded_lang = _normalize_fence_lang(info)
+            if decoded_lang in ("momo-choices", "language-momo-choices"):
+                return any_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, False
+
+    return None
 
 
 def _strip_blockquote_depth(line: str, depth: int) -> tuple[bool, str]:
@@ -1880,27 +2053,20 @@ def sanitize_model_momo_choices(text: str) -> str:
     total = len(lines)
     while idx < total:
         line = lines[idx]
-        m_prefix = _MD_CONTAINER_PREFIX_RE.match(line)
-        prefix = m_prefix.group(0) if m_prefix else ""
-        rest = line[len(prefix) :]
-        m_open = _OPENING_FENCE_RE.match(rest)
-        if not m_open:
+        opened = _match_fence_opener(line)
+        if opened is None:
             out.append(line)
             idx += 1
             continue
 
-        fence_str = m_open.group(1)
-        fence_char = fence_str[0]
-        fence_len = len(fence_str)
-        info = m_open.group(2)
-        if fence_char == "`" and "`" in info:
-            out.append(line)
-            idx += 1
-            continue
-
-        raw_lang, decoded_lang = _normalize_fence_lang(info)
-        bq_depth = prefix.count(">")
+        prefix, fence_char, fence_len, _info, raw_lang, decoded_lang, valid_non_choice = opened
         is_momo_choice = decoded_lang in ("momo-choices", "language-momo-choices")
+        if not is_momo_choice and not valid_non_choice:
+            out.append(line)
+            idx += 1
+            continue
+
+        bq_depth = prefix.count(">")
         closing_re = re.compile(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
 
         orig_block: list[str] = [line]
@@ -1919,6 +2085,12 @@ def sanitize_model_momo_choices(text: str) -> str:
                 orig_block.append(cur)
                 idx += 1
                 break
+            if not is_momo_choice:
+                # Defense-in-depth: never allow a non-`momo-choices` fence state to swallow a line
+                # whose container-stripped decoded info string opens a `momo-choices` block.
+                nested = _match_fence_opener(cur)
+                if nested is not None and nested[5] in ("momo-choices", "language-momo-choices"):
+                    break
             orig_block.append(cur)
             body_lines.append(inner)
             idx += 1

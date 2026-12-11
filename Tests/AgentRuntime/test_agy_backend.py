@@ -2496,6 +2496,107 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((snap, fp), ("", ""))
         self.assertTrue(any("memory snapshot" in line for line in cm.output))
 
+    async def test_round8_mcp_and_cli_redact_host_grant_tokens_and_agy_provider_scope(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from types import SimpleNamespace
+        from backends.agy.mcp_bridge import execute_memory_mcp_op, handle_mcp_jsonrpc
+        import momo_cli
+        import provider_notice as pn
+
+        secret_gid = "abcdef012345"
+        secret_gid_2 = "0123456789ab"
+        leaked_reply = f"我确认授权执行这一项：[#{secret_gid}] git push origin main"
+        card_content = (
+            "```momo-choices\n"
+            + json.dumps(
+                {"title": "确认", "options": [{"label": "允许执行：git push origin main", "reply": leaked_reply}]},
+                ensure_ascii=False,
+            )
+            + "\n```"
+        )
+
+        # 1. Seed a fake gateway whose _run_memory_tool_op returns assistant messages / evidence containing live grant_id tokens.
+        class _FakeGrantGateway:
+            data = self.data
+
+            def _run_memory_tool_op(self, op: str, args: dict, *, session_id: str = "") -> dict:
+                if op == "session_search":
+                    return {
+                        "matches": [
+                            {"role": "assistant", "content": card_content},
+                            {"role": "user", "content": leaked_reply},
+                        ]
+                    }
+                if op == "read_memory_evidence":
+                    return {"id": "ev-1", "text": f"historical confirmation [#{secret_gid_2}] done"}
+                if op == "read_daily_evidence":
+                    return {"review_id": args.get("review_id"), "page": 1, "items": [{"text": f"msg [#{secret_gid}]"}]}
+                if op == "search_memory":
+                    return {"hits": [{"snippet": f"snippet [#{secret_gid_2}]"}]}
+                return {}
+
+        fake_gw = _FakeGrantGateway()
+
+        # Verify momo_session_search, momo_search_memory, momo_read_memory_evidence, and momo_read_daily_evidence
+        # ALL redact `[#<12-hex>]` to `[#redacted]` over handle_mcp_jsonrpc and execute_memory_mcp_op!
+        for tool_name, tool_args, sid in (
+            ("momo_session_search", {"query": "git push"}, ""),
+            ("momo_search_memory", {"query": "confirmation"}, ""),
+            ("momo_read_memory_evidence", {"id": "ev-1", "revision": "r1"}, ""),
+            ("momo_read_daily_evidence", {"review_id": "rev-1", "page": 1}, "momo-review-r8"),
+        ):
+            with self.subTest(mcp_tool=tool_name):
+                reply = await handle_mcp_jsonrpc(
+                    fake_gw,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": tool_args},
+                    },
+                    read_only=True,
+                    session_id=sid,
+                )
+                assert reply is not None
+                raw_text = reply["result"]["content"][0]["text"]
+                self.assertNotIn(secret_gid, raw_text)
+                self.assertNotIn(secret_gid_2, raw_text)
+                self.assertIn("[#redacted]", raw_text)
+
+        direct_sess = execute_memory_mcp_op(
+            lambda op, args: fake_gw._run_memory_tool_op(op, args),
+            "momo_session_search",
+            {"query": "git push"},
+        )
+        self.assertNotIn(secret_gid, json.dumps(direct_sess, ensure_ascii=False))
+        self.assertIn("[#redacted]", json.dumps(direct_sess, ensure_ascii=False))
+
+        # 2. Sibling check: momo_cli._cmd_conversation also redacts `[#<grant_id>]` from conversation.sqlite!
+        conv_db = self.data / "runtime/conversation.sqlite"
+        conv_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(str(conv_db))) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY, id TEXT, role TEXT, content TEXT, created_at REAL, run_id TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO messages(seq, id, role, content, created_at, run_id) VALUES (1, 'm1', 'assistant', ?, 1700000000.0, 'r1')",
+                (card_content,),
+            )
+            conn.commit()
+        cli_conv = momo_cli._cmd_conversation(self.data, SimpleNamespace(limit=10))
+        cli_text = json.dumps(cli_conv, ensure_ascii=False)
+        self.assertNotIn(secret_gid, cli_text)
+        self.assertIn("[#redacted]", cli_text)
+
+        # 3. AGY provider_scope stays "agy" even if a stale OPENAI_BASE_URL exists in profile/.env!
+        profile = self.data / "profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / "config.yaml").write_text(json.dumps({"model": {"provider": "agy", "default": "gemini-4-neon-high"}}), encoding="utf-8")
+        (profile / ".env").write_text("OPENAI_BASE_URL=https://legacy.example/v1\n", encoding="utf-8")
+        self.assertEqual(pn.provider_scope(self.data, "agy"), "agy")
+        self.assertEqual(pn.provider_scope(self.data), "agy")
+
 
 if __name__ == "__main__":
     unittest.main()

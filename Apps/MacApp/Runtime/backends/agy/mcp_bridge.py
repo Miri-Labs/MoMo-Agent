@@ -21,9 +21,21 @@ from types import SimpleNamespace
 from typing import Any
 
 from apple_pim import PIM_OPS, PIM_WRITE_OPS
-from .policies import DREAM_MCP_READ_TOOLS, MOMO_MCP_READONLY_TOOLS
+from .policies import (
+    DREAM_MCP_READ_TOOLS,
+    MOMO_MCP_READONLY_TOOLS,
+    redact_host_grant_tokens,
+    redact_host_grant_tokens_in_payload,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+
+_GRANT_REDACT_TOOLS: frozenset[str] = frozenset({
+    "momo_session_search",
+    "momo_search_memory",
+    "momo_read_memory_evidence",
+    "momo_read_daily_evidence",
+})
 
 _PIM_READ_OPS = sorted(PIM_OPS - set(PIM_WRITE_OPS))
 _PIM_WRITE_OPS = sorted(PIM_WRITE_OPS)
@@ -425,7 +437,10 @@ def execute_memory_mcp_op(
                     if isinstance(sub, dict):
                         merged.update(sub)
                 return merged
-    return op_runner(host_op, args)
+    result = op_runner(host_op, args)
+    if name in _GRANT_REDACT_TOOLS:
+        return redact_host_grant_tokens_in_payload(result)
+    return result
 
 
 async def _execute_mcp_tool(
@@ -523,6 +538,8 @@ def _mcp_tool_result_reply(
     max_result_chars: int = 32000,
 ) -> dict[str, Any]:
     text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    # Defense-in-depth: never expose host-only `[#<grant_id>]` confirmation tokens to ACP via any MCP response.
+    text = redact_host_grant_tokens(text)
     return {
         "jsonrpc": "2.0",
         "id": req_id,

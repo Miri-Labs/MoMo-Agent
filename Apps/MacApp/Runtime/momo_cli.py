@@ -33,6 +33,18 @@ sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 
 from superagent_runtime import classify_transcript_span
 
+_HOST_GRANT_TOKEN_RE = re.compile(r"\[#[0-9a-f]{12}\]")
+
+
+def _redact_host_grant_tokens(value):
+    if isinstance(value, str):
+        return _HOST_GRANT_TOKEN_RE.sub("[#redacted]", value) if "[#" in value else value
+    if isinstance(value, list):
+        return [_redact_host_grant_tokens(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_host_grant_tokens(v) for k, v in value.items()}
+    return value
+
 
 def _speaker_role(is_owner: bool | None) -> str:
     if is_owner is True:
@@ -373,12 +385,12 @@ def _cmd_memories(data: Path, args: argparse.Namespace) -> dict:
 
 def _cmd_search_memory(data: Path, args: argparse.Namespace) -> dict:
     from memory_search import MemorySearch
-    return MemorySearch(data).search(args.query, args.alternative_query, args.kind, args.limit)
+    return _redact_host_grant_tokens(MemorySearch(data).search(args.query, args.alternative_query, args.kind, args.limit))
 
 
 def _cmd_read_memory_evidence(data: Path, args: argparse.Namespace) -> dict:
     from memory_search import MemorySearch
-    return MemorySearch(data).read(args.id, args.revision, args.offset, args.limit)
+    return _redact_host_grant_tokens(MemorySearch(data).read(args.id, args.revision, args.offset, args.limit))
 
 
 def _cmd_remember(data: Path, args: argparse.Namespace) -> dict:
@@ -569,6 +581,8 @@ def _cmd_conversation(data: Path, args: argparse.Namespace) -> dict:
         messages = []
         for row in reversed(rows):
             item = dict(row)
+            if isinstance(item.get("content"), str):
+                item["content"] = _redact_host_grant_tokens(item["content"])
             item["created_at_local"] = _local_dt(item.get("created_at"))
             messages.append(item)
         return {"current_local_time": _local_dt(time.time()), "messages": messages}
