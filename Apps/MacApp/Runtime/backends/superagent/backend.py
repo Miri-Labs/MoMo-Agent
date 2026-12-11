@@ -14,7 +14,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from backends.direct_http import DirectHttpOneshotRunner, run_direct_http_curator_loop
-from backends.protocols import AuthProvider, AuthStatus, BackendCapabilities, ModelSetupError, QuotaSnapshot
+from backends.protocols import (
+    AuthProvider,
+    AuthStatus,
+    BackendCapabilities,
+    IllustrationGenerator,
+    ModelSetupError,
+    QuotaSnapshot,
+)
 from provider_notice import classify_provider_issue
 
 
@@ -291,6 +298,11 @@ class SuperAgentBackend:
 
     def oneshot_runner(self, data_dir: Path) -> DirectHttpOneshotRunner:
         return DirectHttpOneshotRunner(Path(data_dir))
+
+    def illustration_generator(self, data_dir: Path) -> IllustrationGenerator:
+        import life_illustration_generator
+
+        return life_illustration_generator.CodexIllustrationGenerator(Path(data_dir))
 
     def run_curator_loop(
         self,

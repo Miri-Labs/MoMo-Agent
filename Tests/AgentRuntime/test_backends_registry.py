@@ -18,6 +18,7 @@ from backends import (
     AuthStatus,
     AutoBackend,
     BackendCapabilities,
+    IllustrationGenerator,
     OneshotRequest,
     OneshotResponse,
     OneshotRunner,
@@ -53,8 +54,11 @@ class BackendsRegistryTests(unittest.TestCase):
             backend = AutoBackend.from_provider(name)
             self.assertIsInstance(backend, RuntimeBackend)
             self.assertIsInstance(backend.capabilities, BackendCapabilities)
+            self.assertTrue(backend.capabilities.supports_life_illustrations)
             runner = backend.oneshot_runner(self.data)
             self.assertIsInstance(runner, OneshotRunner)
+            illust = backend.illustration_generator(self.data)
+            self.assertIsInstance(illust, IllustrationGenerator)
 
         for provider_key in ("codex", "claude", "agy"):
             auth = AutoBackend.auth_provider(provider_key)
@@ -138,6 +142,9 @@ class BackendsRegistryTests(unittest.TestCase):
             def oneshot_runner(self, data_dir: Path):
                 return _DummyRunner()
 
+            def illustration_generator(self, data_dir: Path):
+                return None
+
             def run_curator_loop(self, *args, **kwargs):
                 return '{"related_reading": []}'
 
@@ -155,6 +162,14 @@ class BackendsRegistryTests(unittest.TestCase):
             self.assertEqual(resp.text, "echo:ping")
             self.assertEqual(model_setup.catalog("dummy"), ["dummy-1"])
             self.assertTrue(model_setup.account("dummy")["connected"])
+            # Backend returning None for illustration_generator falls back safely to CodexIllustrationGenerator.
+            from life_illustration_generator import CodexIllustrationGenerator
+
+            fallback_gen = AutoBackend.illustration_generator(self.data)
+            self.assertIsInstance(fallback_gen, CodexIllustrationGenerator)
+            avail = fallback_gen.availability()
+            self.assertFalse(avail["supported"])
+            self.assertEqual(avail["service_status"], "unsupported_provider")
         finally:
             unregister_backend("dummy-test")
 

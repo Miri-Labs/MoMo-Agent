@@ -108,10 +108,10 @@ def _cmd_life_illustrations(data: Path, args: argparse.Namespace) -> dict:
         with opener.open(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
     from life_illustrations import LifeIllustrations
-    from life_illustration_generator import CodexIllustrationGenerator
+    from life_illustration_generator import create_illustration_generator
     queue = LifeIllustrations(data)
     try:
-        return dict(settings=queue.settings(CodexIllustrationGenerator(data).availability()),
+        return dict(settings=queue.settings(create_illustration_generator(data).availability()),
                     **queue.status(args.after, args.limit))
     finally:
         queue.close()

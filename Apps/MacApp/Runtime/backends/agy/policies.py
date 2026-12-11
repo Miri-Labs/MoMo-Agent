@@ -1,8 +1,8 @@
 """Deterministic client-side permission policies, shell lexer, and single-use grants for AGY ACP.
 
 Split cleanly from `acp_client.py` so every security gate (`DenyAllPolicy`, `McpOnlyPolicy`,
-`ReadOnlyPolicy`, `ScopedWorktreePolicy`), command validator, and `momo-choices` escalation
-formatter can be audited in one self-contained module.
+`ImageGeneratorOnlyPolicy`, `ReadOnlyPolicy`, `ScopedWorktreePolicy`), command validator, and
+`momo-choices` escalation formatter can be audited in one self-contained module.
 """
 from __future__ import annotations
 
@@ -1342,6 +1342,111 @@ class McpOnlyPolicy:
             allow=False,
             reason=f"MCP-only policy denied non-MCP tool '{name}'.",
             option_id=_pick_option_id(options, allow=False),
+        )
+
+
+_IMAGE_GEN_FORBIDDEN_KEYS = frozenset({
+    "CommandLine",
+    "command_line",
+    "command",
+    "cmd",
+    "Path",
+    "path",
+    "TargetFile",
+    "target_file",
+    "FilePath",
+    "file_path",
+    "AbsolutePath",
+    "ServerName",
+    "server_name",
+    "ToolName",
+    "tool_name",
+})
+
+
+class ImageGeneratorOnlyPolicy:
+    """Fail-closed policy allowing ONLY `invoke_subagent` with `TypeName == 'image-generator'` via `allow_once`.
+
+    Denies ALL shell commands, file reads/writes/edits, MCP tools, web search, workflows, swarms,
+    `define_subagent`, and any other subagent `TypeName` (`self`, `research`, etc.), always with
+    `escalation=None` and NEVER selecting `allow_always`.
+    """
+
+    def evaluate(
+        self,
+        tool_call: dict[str, Any],
+        options: list[dict[str, Any]],
+    ) -> PermissionDecision:
+        name = str(tool_call.get("name") or "").strip().lower()
+        kind = str(tool_call.get("kind") or "").strip().lower()
+        if name != "invoke_subagent" or kind in {"execute", "edit", "write", "delete", "mcp"}:
+            return PermissionDecision(
+                allow=False,
+                reason=f"Image-generator-only policy denied tool '{name or kind or 'tool'}'.",
+                option_id=_pick_option_id(options, allow=False),
+                escalation=None,
+            )
+
+        raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+        args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
+        for mapping in (raw_input, args):
+            if any(k in mapping for k in _IMAGE_GEN_FORBIDDEN_KEYS):
+                return PermissionDecision(
+                    allow=False,
+                    reason="Image-generator-only policy rejected unexpected keys in invoke_subagent.",
+                    option_id=_pick_option_id(options, allow=False),
+                    escalation=None,
+                )
+
+        type_values: list[str] = []
+        for mapping in (raw_input, args):
+            for key in ("TypeName", "type_name"):
+                if key in mapping:
+                    val = mapping.get(key)
+                    if not isinstance(val, str):
+                        return PermissionDecision(
+                            allow=False,
+                            reason="Image-generator-only policy rejected non-string TypeName.",
+                            option_id=_pick_option_id(options, allow=False),
+                            escalation=None,
+                        )
+                    type_values.append(val.strip())
+
+        if not type_values or any(v != "image-generator" for v in type_values):
+            reported = type_values[0] if type_values else ""
+            return PermissionDecision(
+                allow=False,
+                reason=f"Image-generator-only policy rejected invoke_subagent TypeName '{reported}'.",
+                option_id=_pick_option_id(options, allow=False),
+                escalation=None,
+            )
+
+        for mapping in (raw_input, args):
+            for key in ("Workspace", "workspace"):
+                if key in mapping and mapping.get(key) is not None:
+                    ws = str(mapping.get(key) or "").strip().lower()
+                    if ws and ws != "inherit":
+                        return PermissionDecision(
+                            allow=False,
+                            reason=f"Image-generator-only policy rejected Workspace '{ws}'.",
+                            option_id=_pick_option_id(options, allow=False),
+                            escalation=None,
+                        )
+
+        opt_id = _pick_option_id(options, allow=True)
+        if options and opt_id is None:
+            return PermissionDecision(
+                allow=False,
+                reason="Image-generator-only policy found no non-persistent allow_once option.",
+                option_id=_pick_option_id(options, allow=False),
+                escalation=None,
+            )
+        return PermissionDecision(
+            allow=True,
+            reason="Built-in image-generator subagent permitted once.",
+            option_id=opt_id,
+            escalation=None,
         )
 
 

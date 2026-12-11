@@ -8,6 +8,7 @@ from typing import Any
 
 from backends.protocols import AuthProvider, BackendCapabilities
 from .auth import AgyAuthProvider
+from .illustrations import AgyIllustrationGenerator
 from .oneshot import AgyOneshotRunner, run_agy_curator_loop
 
 
@@ -21,7 +22,7 @@ class AgyBackend:
         supports_oneshot=True,
         supports_dream=True,
         supports_proactive=True,
-        supports_life_illustrations=False,
+        supports_life_illustrations=True,
         requires_api_key=False,
         subscription_providers=("agy",),
     )
@@ -37,6 +38,9 @@ class AgyBackend:
 
     def oneshot_runner(self, data_dir: Path) -> AgyOneshotRunner:
         return AgyOneshotRunner(Path(data_dir))
+
+    def illustration_generator(self, data_dir: Path) -> AgyIllustrationGenerator:
+        return AgyIllustrationGenerator(Path(data_dir))
 
     def run_curator_loop(
         self,

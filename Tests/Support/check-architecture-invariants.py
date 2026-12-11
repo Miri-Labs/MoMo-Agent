@@ -1436,6 +1436,38 @@ def main() -> int:
         bool(m_ro_tools and "momo_read_daily_evidence" not in m_ro_tools.group(0)),
         "backends/agy/policies.py: MOMO_MCP_READONLY_TOOLS must NOT expose momo_read_daily_evidence (strictly confined to active momo-review-* Dream sessions)",
     )
+    img_policy_body = ""
+    try:
+        pol_ast = ast.parse(agy_policies, filename="policies.py")
+        for node in pol_ast.body:
+            if isinstance(node, ast.ClassDef) and node.name == "ImageGeneratorOnlyPolicy":
+                img_policy_body = ast.get_source_segment(agy_policies, node) or ""
+                break
+    except SyntaxError as exc:
+        FAILURES.append(f"backends/agy/policies.py: syntax error during AST invariant check: {exc}")
+    img_policy_code = img_policy_body.split('"""', 2)[-1] if '"""' in img_policy_body else img_policy_body
+    check(
+        bool(
+            img_policy_body
+            and '"invoke_subagent"' in img_policy_code
+            and '"image-generator"' in img_policy_code
+            and "_pick_option_id(options, allow=True)" in img_policy_code
+            and "allow_always" not in img_policy_code
+            and "ImageGeneratorOnlyPolicy" in agy_acp
+        ),
+        "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy must restrict to invoke_subagent TypeName='image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
+    )
+    agy_illust = read("Apps/MacApp/Runtime/backends/agy/illustrations.py")
+    check(
+        "ImageGeneratorOnlyPolicy()" in agy_illust
+        and "McpOnlyPolicy(" in agy_illust
+        and "EphemeralMcpHttpServer(" in agy_illust
+        and "background_provider_request(" in agy_illust
+        and "is_relative_to(" in agy_illust
+        and "is_symlink()" in agy_illust
+        and "allow_always" not in agy_illust,
+        "backends/agy/illustrations.py: must enforce ImageGeneratorOnlyPolicy, native EphemeralMcpHttpServer + McpOnlyPolicy, background_provider_request cooldowns, and strict brain_root/symlink containment without allow_always",
+    )
     momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
     try:
         momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
