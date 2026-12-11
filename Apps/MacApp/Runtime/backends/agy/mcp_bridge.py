@@ -389,9 +389,10 @@ _MEMORY_OP_MAP: dict[str, str] = {
     "momo_relabel_speakers": "relabel_recording_speakers",
 }
 
-def dream_readonly_tool_specs() -> list[dict[str, Any]]:
+def dream_readonly_tool_specs(*, include_daily_evidence: bool = True) -> list[dict[str, Any]]:
     """Return the read-only MCP tool schemas exposed to Dream curation sessions."""
-    return [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in DREAM_MCP_READ_TOOLS]
+    allowed = DREAM_MCP_READ_TOOLS if include_daily_evidence else (DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"})
+    return [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed]
 
 
 def execute_memory_mcp_op(
@@ -510,6 +511,55 @@ async def _execute_mcp_tool(
     raise ValueError(f"Unknown MoMo MCP tool: {name}")
 
 
+def _mcp_error_reply(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _mcp_tool_result_reply(
+    req_id: Any,
+    payload: Any,
+    *,
+    is_error: bool = False,
+    max_result_chars: int = 32000,
+) -> dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": text[:max_result_chars]}],
+            "isError": is_error,
+        },
+    }
+
+
+def _mcp_static_reply(
+    method: str,
+    req_id: Any,
+    *,
+    server_name: str,
+    tool_specs: Sequence[dict[str, Any]],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Handle shared MCP JSON-RPC lifecycle methods (`notifications/*`, `server/discover`, `initialize`, `tools/list`)."""
+    if method.startswith("notifications/"):
+        return True, None
+    if method == "server/discover":
+        return True, {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "initialize":
+        return True, {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": server_name, "version": "1.0.0"},
+            },
+        }
+    if method == "tools/list":
+        return True, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(tool_specs)}}
+    return False, None
+
+
 async def handle_mcp_jsonrpc(
     gateway: Any,
     body: dict[str, Any],
@@ -533,23 +583,6 @@ async def handle_mcp_jsonrpc(
     method = str(body.get("method") or "").strip()
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
 
-    if method.startswith("notifications/"):
-        return None
-
-    if method == "server/discover":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "momo-host-mcp", "version": "1.0.0"},
-            },
-        }
-
     is_review_session = bool(session_id and session_id.startswith("momo-review-"))
     is_transcript_session = bool(session_id and session_id.startswith("momo-transcript-"))
     if read_only:
@@ -566,48 +599,32 @@ async def handle_mcp_jsonrpc(
             if s["name"] != "momo_read_daily_evidence" or is_review_session
         )
 
-    if method == "tools/list":
-        specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": specs}}
+    scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
+    handled, static_reply = _mcp_static_reply(
+        method,
+        req_id,
+        server_name="momo-host-mcp",
+        tool_specs=scoped_specs,
+    )
+    if handled:
+        return static_reply
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
         tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         if tool_name not in allowed_tools:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32003,
-                    "message": f"Tool '{tool_name}' is forbidden in the current MCP capability scope",
-                },
-            }
+            return _mcp_error_reply(
+                req_id,
+                -32003,
+                f"Tool '{tool_name}' is forbidden in the current MCP capability scope",
+            )
         try:
             res = await _execute_mcp_tool(gateway, tool_name, tool_args, session_id=session_id)
-            text = json.dumps(res, ensure_ascii=False)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": text[:32000]}],
-                    "isError": False,
-                },
-            }
+            return _mcp_tool_result_reply(req_id, res, is_error=False)
         except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
-                    "isError": True,
-                },
-            }
+            return _mcp_tool_result_reply(req_id, {"error": str(exc)}, is_error=True)
 
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    return _mcp_error_reply(req_id, -32601, f"Method not found: {method}")
 
 
 def dispatch_mcp_jsonrpc_sync(
@@ -623,65 +640,32 @@ def dispatch_mcp_jsonrpc_sync(
     method = str(body.get("method") or "").strip()
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
 
-    if method.startswith("notifications/"):
-        return None
-
-    if method == "server/discover":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": server_name, "version": "1.0.0"},
-            },
-        }
-
-    if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(tool_specs)}}
+    handled, static_reply = _mcp_static_reply(
+        method,
+        req_id,
+        server_name=server_name,
+        tool_specs=tool_specs,
+    )
+    if handled:
+        return static_reply
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
         tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         allowed = {str(s.get("name") or "").strip() for s in tool_specs if isinstance(s, dict)}
         if tool_name not in allowed:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32003,
-                    "message": f"Tool '{tool_name}' is not permitted on this MCP server",
-                },
-            }
+            return _mcp_error_reply(
+                req_id,
+                -32003,
+                f"Tool '{tool_name}' is not permitted on this MCP server",
+            )
         try:
             res = call_tool(tool_name, tool_args)
-            text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": text[:max_result_chars]}],
-                    "isError": False,
-                },
-            }
+            return _mcp_tool_result_reply(req_id, res, is_error=False, max_result_chars=max_result_chars)
         except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
-                    "isError": True,
-                },
-            }
+            return _mcp_tool_result_reply(req_id, {"error": str(exc)}, is_error=True, max_result_chars=max_result_chars)
 
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    return _mcp_error_reply(req_id, -32601, f"Method not found: {method}")
 
 
 class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):

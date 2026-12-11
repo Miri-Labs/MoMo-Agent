@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import tempfile
 import threading
 import time
 from typing import Any
@@ -22,18 +23,24 @@ from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_con
 from superagent_gateway import SuperAgentGateway
 from superagent_runtime import MOMO_PROMPT_CONFIG, REPOSITORY
 from .acp_client import (
+    DREAM_MCP_READ_TOOLS,
     AcpError,
     AgyAcpClient,
     OneTimeGrantStore,
     ScopedWorktreePolicy,
-    _normalize_grant_target,
     format_escalations_as_momo_choices,
     sanitize_model_momo_choices,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
-from .dream import AgyDreamRunner
-from .mcp_bridge import handle_mcp_jsonrpc
-from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, AgyOneshotRunner, close_shared_oneshot_pool
+from .dream import AgyDreamRunner, DreamReadGuard
+from .mcp_bridge import _mcp_tool_result_reply, handle_mcp_jsonrpc
+from .oneshot import (
+    DEFAULT_ONESHOT_MODEL,
+    AgyAcpPool,
+    AgyOneshotRunner,
+    apply_reasoning_effort_suffix,
+    close_shared_oneshot_pool,
+)
 from .triage import AgyTriageRunner, AgyWorkerRunner, WorkerTrace
 
 log = logging.getLogger("momo.agy_gateway")
@@ -56,8 +63,16 @@ def _materialize_momo_cli(data: Path, python_executable: Path) -> Path:
         "#!/bin/sh\n"
         f'exec "{python_executable}" "{target}" --data-dir "{data}" "$@"\n'
     )
-    cli_path.write_text(script, encoding="utf-8")
-    cli_path.chmod(0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".momo-cli-", suffix=".tmp", dir=str(cli_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(tmp_name, 0o700)
+        os.replace(tmp_name, cli_path)
+    except Exception:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
     return cli_path
 
 
@@ -152,6 +167,7 @@ class AgyGateway(SuperAgentGateway):
         self._proactive_tasks: set[asyncio.Task[Any]] = set()
         self._proactive_sem = asyncio.Semaphore(1)
         self._worker_traces: dict[str, WorkerTrace] = {}
+        self._dream_read_guards: dict[str, DreamReadGuard] = {}
         self._cached_state = {
             "backend": "agy",
             "status": "ready",
@@ -192,7 +208,8 @@ class AgyGateway(SuperAgentGateway):
             return web.json_response({"error": "forbidden"}, status=403)
         try:
             body = await request.json()
-        except Exception:
+        except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+            log.debug("AGY MCP request JSON parse error: %s", exc)
             return web.json_response(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
                 status=400,
@@ -213,7 +230,34 @@ class AgyGateway(SuperAgentGateway):
             ):
                 return web.json_response({"error": "forbidden"}, status=403)
             mem_sid = raw_mem_sid
-            if hb := getattr(self, "_memory_review_heartbeats", {}).get(mem_sid):
+            guards = getattr(self, "_dream_read_guards", None)
+            if guards is None:
+                guards = {}
+                self._dream_read_guards = guards
+            guard = guards.get(mem_sid)
+            if guard is None and mem_sid.startswith("momo-review-"):
+                guard = DreamReadGuard()
+                guards[mem_sid] = guard
+            method = str(body.get("method") or "").strip()
+            refresh_hb = guard is None or not guard.stalled
+            if method == "tools/call":
+                params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                tool_name = str(params.get("name") or "").strip()
+                tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                allowed_for_sid = (
+                    DREAM_MCP_READ_TOOLS
+                    if mem_sid.startswith("momo-review-")
+                    else (DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"})
+                )
+                if tool_name not in allowed_for_sid:
+                    refresh_hb = False
+                elif guard is not None:
+                    allowed, reason = guard.check_read(tool_name, tool_args)
+                    if not allowed:
+                        return web.json_response(
+                            _mcp_tool_result_reply(body.get("id"), {"error": reason}, is_error=True)
+                        )
+            if refresh_hb and (hb := getattr(self, "_memory_review_heartbeats", {}).get(mem_sid)):
                 hb()
         reply = await handle_mcp_jsonrpc(self, body, read_only=read_only, session_id=mem_sid)
         if reply is None:
@@ -258,7 +302,7 @@ class AgyGateway(SuperAgentGateway):
 
         sections: list[str] = []
         fp_parts: list[str] = []
-        with suppress(Exception):
+        try:
             mem = MoMoMemory(self.data)
             for fname in ("USER.md", "MEMORY.md"):
                 fpath = mem.memories_dir / fname
@@ -268,6 +312,8 @@ class AgyGateway(SuperAgentGateway):
                     content = fpath.read_text(encoding="utf-8").strip()
                     if content:
                         sections.append(f"## {fname}\n{content[:4000]}")
+        except Exception as exc:
+            log.warning("AGY failed reading memory snapshot: %s", exc)
         return "\n\n".join(sections), "|".join(fp_parts)
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
@@ -328,8 +374,10 @@ class AgyGateway(SuperAgentGateway):
             if self._chat_client is not None and self._chat_client.alive:
                 return self._chat_client, False
             if self._chat_client is not None:
-                with suppress(Exception):
+                try:
                     self._chat_client.close()
+                except Exception as exc:
+                    log.debug("AGY failed closing dead warm chat client: %s", exc)
             client = self._make_client(workspace)
             client.start()
             self._chat_client = client
@@ -342,8 +390,10 @@ class AgyGateway(SuperAgentGateway):
             self._chat_client = None
             self._chat_client_model = ""
         if client is not None:
-            with suppress(Exception):
+            try:
                 client.close()
+            except Exception as exc:
+                log.debug("AGY failed closing warm chat client during reset: %s", exc)
 
     def _persist_chat_sessions_on_loop(self) -> None:
         """Persist main chat session ID & work session map strictly on the asyncio event-loop thread."""
@@ -420,10 +470,12 @@ class AgyGateway(SuperAgentGateway):
             self._main_chat_session_id = str(main_row[0]).strip()
         sess_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_chat_sessions_json'").fetchone()
         if sess_row and sess_row[0]:
-            with suppress(Exception):
+            try:
                 loaded = json.loads(str(sess_row[0]))
                 if isinstance(loaded, dict):
                     self._work_sessions = {str(k): str(v) for k, v in loaded.items() if k and v}
+            except (ValueError, TypeError) as exc:
+                log.warning("AGY failed parsing persisted agy_chat_sessions_json; resetting map: %s", exc)
 
         if self._manage_acp:
             self._tasks.append(asyncio.create_task(self._agy_dispatch_loop()))
@@ -441,14 +493,16 @@ class AgyGateway(SuperAgentGateway):
 
     def _close_acp_resources(self) -> None:
         self._reset_warm_chat_client()
-        with suppress(Exception):
-            self._summary_pool.close()
-        with suppress(Exception):
-            self._long_oneshot_pool.close()
-        with suppress(Exception):
-            self._triage_pool.close()
-        with suppress(Exception):
-            close_shared_oneshot_pool(self.data)
+        for label, closer in (
+            ("summary_pool", self._summary_pool.close),
+            ("long_oneshot_pool", self._long_oneshot_pool.close),
+            ("triage_pool", self._triage_pool.close),
+            ("shared_oneshot_pool", lambda: close_shared_oneshot_pool(self.data)),
+        ):
+            try:
+                closer()
+            except Exception as exc:
+                log.debug("AGY shutdown cleanup error (%s): %s", label, exc)
 
     # ── Direct /v1/runs (Recording summary, Morning briefing, Dream) ───────────
 
@@ -466,7 +520,8 @@ class AgyGateway(SuperAgentGateway):
 
         # Isolate long-running oneshots (e.g. Weekly Wrapped at 320s) from recording summaries/briefings.
         target_pool = self._long_oneshot_pool if float(timeout) > 180.0 else self._summary_pool
-        runner = AgyOneshotRunner(self.data, pool=target_pool, model=self.model_name)
+        resolved_model = apply_reasoning_effort_suffix(self.model_name, reasoning_effort)
+        runner = AgyOneshotRunner(self.data, pool=target_pool, model=resolved_model)
         return runner.complete(
             OneshotRequest(
                 prompt=prompt,
@@ -475,7 +530,7 @@ class AgyGateway(SuperAgentGateway):
                 timeout_seconds=timeout,
                 reasoning_effort=reasoning_effort,
                 stop=stop,
-                model=self.model_name,
+                model=resolved_model,
             )
         ).text
 
@@ -494,6 +549,8 @@ class AgyGateway(SuperAgentGateway):
         added_here = bool(session_id and session_id not in self._active_memory_sessions)
         if added_here:
             self._active_memory_sessions.add(session_id)
+        guard = DreamReadGuard()
+        self._dream_read_guards[session_id] = guard
         try:
             # Dedicated ephemeral ACP client (pool=None, add_dirs=()) + read-only Host MCP + fast/light Gemini model.
             runner = AgyDreamRunner(
@@ -506,9 +563,11 @@ class AgyGateway(SuperAgentGateway):
                 mcp_servers=self._mcp_servers(read_only=True, memory_session_id=session_id),
                 base_system_prompt=base_system_prompt,
                 model=DEFAULT_ONESHOT_MODEL,
+                read_guard=guard,
             )
             return runner.run(session_id, prompt, stop=stop, heartbeat=heartbeat)
         finally:
+            self._dream_read_guards.pop(session_id, None)
             if added_here:
                 self._active_memory_sessions.discard(session_id)
 
@@ -577,11 +636,13 @@ class AgyGateway(SuperAgentGateway):
     async def handle_conversation(self, request: web.Request) -> web.Response | web.StreamResponse:
         resp = await super().handle_conversation(request)
         if request.method == "GET" and request.match_info.get("tail") == "" and isinstance(resp, web.Response) and resp.status == 200 and resp.text:
-            with suppress(Exception):
+            try:
                 payload = json.loads(resp.text)
                 if isinstance(payload, dict):
                     payload["engine"] = "agy"
                     return web.json_response(payload)
+            except (ValueError, TypeError) as exc:
+                log.warning("AGY failed decoding conversation payload for engine tag: %s", exc)
         return resp
 
     async def handle_get_proactive(self, request: web.Request) -> web.Response:
@@ -852,8 +913,14 @@ class AgyGateway(SuperAgentGateway):
         ticket_id = ""
         try:
             if wait_for_prior is not None:
-                with suppress(Exception):
+                try:
                     await asyncio.wait_for(asyncio.shield(wait_for_prior), timeout=10.0)
+                except asyncio.TimeoutError:
+                    log.warning("AGY steer timed out waiting for prior turn (%s) after 10s", run_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.debug("AGY prior steered turn ended with error (%s): %s", run_id, exc)
 
             async with self._main_session_lock:
                 # Re-read run status on event loop in case it was cancelled or steered while queued.
@@ -943,7 +1010,13 @@ class AgyGateway(SuperAgentGateway):
                                 client.set_model(target_sid, desired_model)
                                 self._chat_client_model = desired_model
                                 active_sid = target_sid
-                            except Exception:
+                            except Exception as exc:
+                                log.warning(
+                                    "AGY failed resuming session %s (model=%s); resetting to fresh session: %s",
+                                    target_sid,
+                                    desired_model,
+                                    exc,
+                                )
                                 active_sid = ""
                         else:
                             active_sid = target_sid
@@ -1024,9 +1097,11 @@ class AgyGateway(SuperAgentGateway):
                         await asyncio.to_thread(self._reset_warm_chat_client)
                     notice = self._record_provider_issue(exc, provider="agy")
                     if notice is None and "quota" in str(exc).lower():
-                        with suppress(Exception):
+                        try:
                             quota = await asyncio.to_thread(AgyAuthProvider().quota)
                             notice = record_quota_notice_if_exhausted(self.data, quota)
+                        except Exception as qexc:
+                            log.warning("AGY quota lookup failed after chat error (%s): %s", run_id, qexc)
                     err_msg = notice["short_error"] if notice else "Antigravity 执行失败，请稍后重试。"
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
                     with self.bridge.db:
@@ -1038,8 +1113,10 @@ class AgyGateway(SuperAgentGateway):
                     self.publish_live_state()
         except asyncio.CancelledError:
             stop_ev.set()
-            with suppress(Exception):
+            try:
                 self._mark_chat_run_cancelled(run_id, ticket_id=ticket_id)
+            except Exception as cexc:
+                log.debug("AGY failed marking chat run %s cancelled during cleanup: %s", run_id, cexc)
             raise
         finally:
             self._active_stops.pop(run_id, None)
@@ -1048,6 +1125,31 @@ class AgyGateway(SuperAgentGateway):
             cur = self._active_work_turns.get(work_id)
             if cur is not None and cur[0] == run_id:
                 self._active_work_turns.pop(work_id, None)
+
+    def _record_failed_proactive_deposit(
+        self,
+        *,
+        ticket_id: str,
+        title: str,
+        thread_id: str,
+        now_iso: str,
+        summary: str,
+    ) -> None:
+        clipped = summary[:300]
+        self._upsert_ticket(
+            {
+                "id": ticket_id,
+                "title": title,
+                "state": "ended",
+                "strength": "inferred",
+                "threads": [f"momo:{thread_id}"],
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
+                "summary": clipped,
+                "ended": {"outcome": "failed", "at": now_iso, "reason": clipped},
+            }
+        )
+        self.publish_live_state()
 
     async def _dispatch_proactive_guarded(self, trig: dict[str, Any]) -> None:
         async with self._proactive_sem:
@@ -1118,23 +1220,16 @@ class AgyGateway(SuperAgentGateway):
             note = decision.deposit_note
             path = str(note.get("path") or "").strip()
             content = str(note.get("content") or "").strip()
+            thread_id = str(trig["thread_id"])
             if not path or not content or ".." in path or path.startswith("/"):
-                err_summary = f"静默沉淀参数无效，已跳过：{path or '(empty)'}"
                 log.warning("AGY proactive deposit skipped invalid payload (%s): path=%r", trig_id, path)
-                self._upsert_ticket(
-                    {
-                        "id": ticket_id,
-                        "title": decision.title,
-                        "state": "ended",
-                        "strength": "inferred",
-                        "threads": [f"momo:{trig['thread_id']}"],
-                        "createdAt": now_iso,
-                        "updatedAt": now_iso,
-                        "summary": err_summary[:300],
-                        "ended": {"outcome": "failed", "at": now_iso, "reason": err_summary[:300]},
-                    }
+                self._record_failed_proactive_deposit(
+                    ticket_id=ticket_id,
+                    title=decision.title,
+                    thread_id=thread_id,
+                    now_iso=now_iso,
+                    summary=f"静默沉淀参数无效，已跳过：{path or '(empty)'}",
                 )
-                self.publish_live_state()
                 return
             try:
                 write_res = await asyncio.to_thread(
@@ -1149,40 +1244,24 @@ class AgyGateway(SuperAgentGateway):
                 )
             except Exception as exc:
                 log.warning("AGY proactive deposit failed writing %s (%s): %s", path, trig_id, exc)
-                err_summary = f"静默沉淀写入失败（{path}）：{exc}"
-                self._upsert_ticket(
-                    {
-                        "id": ticket_id,
-                        "title": decision.title,
-                        "state": "ended",
-                        "strength": "inferred",
-                        "threads": [f"momo:{trig['thread_id']}"],
-                        "createdAt": now_iso,
-                        "updatedAt": now_iso,
-                        "summary": err_summary[:300],
-                        "ended": {"outcome": "failed", "at": now_iso, "reason": err_summary[:300]},
-                    }
+                self._record_failed_proactive_deposit(
+                    ticket_id=ticket_id,
+                    title=decision.title,
+                    thread_id=thread_id,
+                    now_iso=now_iso,
+                    summary=f"静默沉淀写入失败（{path}）：{exc}",
                 )
-                self.publish_live_state()
                 return
             if not isinstance(write_res, dict) or write_res.get("success") is not True:
                 err_detail = str(write_res.get("error") if isinstance(write_res, dict) else write_res or "unknown error")
                 log.warning("AGY proactive deposit write returned failure for %s (%s): %s", path, trig_id, err_detail)
-                err_summary = f"静默沉淀写入失败（{path}）：{err_detail}"
-                self._upsert_ticket(
-                    {
-                        "id": ticket_id,
-                        "title": decision.title,
-                        "state": "ended",
-                        "strength": "inferred",
-                        "threads": [f"momo:{trig['thread_id']}"],
-                        "createdAt": now_iso,
-                        "updatedAt": now_iso,
-                        "summary": err_summary[:300],
-                        "ended": {"outcome": "failed", "at": now_iso, "reason": err_summary[:300]},
-                    }
+                self._record_failed_proactive_deposit(
+                    ticket_id=ticket_id,
+                    title=decision.title,
+                    thread_id=thread_id,
+                    now_iso=now_iso,
+                    summary=f"静默沉淀写入失败（{path}）：{err_detail}",
                 )
-                self.publish_live_state()
                 return
             summary = f"[deposited] {decision.reason or f'已静默更新 {path}'}"
             self._upsert_ticket(
@@ -1265,12 +1344,14 @@ class AgyGateway(SuperAgentGateway):
                 self._record_worker_trace(ticket_id, tr)
 
             try:
+                conv_scope = f"conv:{self.store.identity['id']}"
                 res = await asyncio.to_thread(
                     worker.run_task,
                     ticket_id=ticket_id,
                     title=decision.title,
                     scope=decision.worker_scope or decision.reason,
                     context_text=text,
+                    grant_scope_id=conv_scope,
                     stop=stop_ev,
                     on_trace=_on_trace,
                 )
@@ -1278,11 +1359,6 @@ class AgyGateway(SuperAgentGateway):
                     self._record_worker_trace(ticket_id, res.trace)
                 outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
                 self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=res.summary)
-                if res.escalations:
-                    conv_scope = f"conv:{self.store.identity['id']}"
-                    for esc in res.escalations:
-                        if target := _normalize_grant_target(esc.command_or_path or esc.title):
-                            self._grant_store.record_pending(conv_scope, target)
                 if res.status == "completed" and res.reply_text:
                     self._deliver_outbound(
                         {
@@ -1297,9 +1373,11 @@ class AgyGateway(SuperAgentGateway):
                     self.publish_live_state()
             except asyncio.CancelledError:
                 stop_ev.set()
-                with suppress(Exception):
+                try:
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
                     self.publish_live_state()
+                except Exception as cexc:
+                    log.debug("AGY failed updating cancelled worker ticket %s: %s", ticket_id, cexc)
                 raise
             except Exception as exc:
                 log.warning("AGY proactive worker failed (%s): %s", ticket_id, exc)

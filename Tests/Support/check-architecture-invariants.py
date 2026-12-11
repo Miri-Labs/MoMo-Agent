@@ -27,13 +27,38 @@ def check(condition: bool, message: str) -> None:
         FAILURES.append(message)
 
 
-def _ast_references_data_root(node: ast.AST) -> bool:
+_SENSITIVE_DATA_VAR_NAMES = frozenset({
+    "data",
+    "_data",
+    "data_dir",
+    "_data_dir",
+    "agent_data",
+    "_agent_data",
+    "momo_data",
+    "_momo_data",
+})
+_SENSITIVE_DATA_ATTR_NAMES = frozenset({"data", "data_dir", "_data", "_data_dir"})
+
+
+def _ast_references_data_root(node: ast.AST, tainted_vars: frozenset[str] = frozenset()) -> bool:
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in ("data_dir", "_data_dir"):
+        if isinstance(sub, ast.Name) and (sub.id in _SENSITIVE_DATA_VAR_NAMES or sub.id in tainted_vars):
             return True
-        if isinstance(sub, ast.Attribute) and sub.attr in ("data", "data_dir", "_data", "_data_dir") and isinstance(sub.value, ast.Name):
+        if isinstance(sub, ast.Attribute) and sub.attr in _SENSITIVE_DATA_ATTR_NAMES:
             return True
     return False
+
+
+def _extract_assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_extract_assigned_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.extend(_extract_assigned_names(target.value))
+    return names
 
 
 def _walk_without_nested_stmts(node: ast.AST):
@@ -45,7 +70,12 @@ def _walk_without_nested_stmts(node: ast.AST):
 
 
 def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
-    """AST-based check ensuring `backends/agy/` never passes data_dir / self.data via `add_dirs=` or `--add-dir`."""
+    """AST-based check ensuring `backends/agy/` never passes data roots via `add_dirs=` or `--add-dir`.
+
+    Tracks bare sensitive data-dir names (`data`, `data_dir`, `agent_data`, `momo_data`),
+    chained attribute accesses (`self.gateway.data`, `gw.data_dir`), intra-function local
+    variable aliases (`dirs = (self.data,); ... add_dirs=dirs`), and raw `--add-dir` flags.
+    """
     tree = ast.parse(source, filename=rel)
     docstring_ids: set[int] = set()
     for node in ast.walk(tree):
@@ -55,67 +85,112 @@ def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
                 docstring_ids.add(id(first.value))
 
     violations: list[str] = []
-
-    # 1. Inspect every `add_dirs=` keyword arg (recursing through tuples, lists, calls, comprehensions, etc.)
-    #    and every direct assignment to `add_dirs` / `_add_dirs`.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if kw.arg == "add_dirs" and _ast_references_data_root(kw.value):
-                    lineno = getattr(kw, "lineno", node.lineno)
-                    violations.append(
-                        f"{rel}:L{lineno}: add_dirs= must NEVER reference self.data / self.data_dir / data_dir (exposes api-key/auth.json/.env)"
-                    )
-        elif isinstance(node, ast.Assign):
-            targets = [t for tgt in node.targets for t in (tgt.elts if isinstance(tgt, (ast.Tuple, ast.List)) else (tgt,))]
-            if any(
-                (isinstance(t, ast.Name) and t.id in ("add_dirs", "_add_dirs"))
-                or (isinstance(t, ast.Attribute) and t.attr in ("add_dirs", "_add_dirs"))
-                for t in targets
-            ) and _ast_references_data_root(node.value):
-                violations.append(
-                    f"{rel}:L{node.lineno}: assignment to add_dirs must NEVER reference self.data / self.data_dir / data_dir"
-                )
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            t = node.target
-            if (
-                (isinstance(t, ast.Name) and t.id in ("add_dirs", "_add_dirs"))
-                or (isinstance(t, ast.Attribute) and t.attr in ("add_dirs", "_add_dirs"))
-            ) and _ast_references_data_root(node.value):
-                violations.append(
-                    f"{rel}:L{node.lineno}: assignment to add_dirs must NEVER reference self.data / self.data_dir / data_dir"
-                )
-
-    # 2. Inspect every non-docstring `"--add-dir"` literal across all statement blocks.
     is_acp_client = rel.endswith("/acp_client.py") or rel == "acp_client.py"
-    for parent in ast.walk(tree):
-        for _, field_val in ast.iter_fields(parent):
-            if not (isinstance(field_val, list) and field_val and all(isinstance(x, ast.stmt) for x in field_val)):
+
+    def _is_add_dirs_target(target: ast.AST) -> bool:
+        return (
+            (isinstance(target, ast.Name) and target.id in ("add_dirs", "_add_dirs"))
+            or (isinstance(target, ast.Attribute) and target.attr in ("add_dirs", "_add_dirs"))
+        )
+
+    def _inspect_block(stmts: list[ast.stmt], tainted: set[str]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.ClassDef):
+                _inspect_block(stmt.body, set())
                 continue
-            for idx, stmt in enumerate(field_val):
-                stmt_nodes = list(_walk_without_nested_stmts(stmt))
-                add_dir_nodes = [
-                    n
-                    for n in stmt_nodes
-                    if isinstance(n, ast.Constant)
-                    and isinstance(n.value, str)
-                    and "--add-dir" in n.value
-                    and id(n) not in docstring_ids
-                ]
-                if not add_dir_nodes:
-                    continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Inherit outer tainted locals so closures aliasing outer data roots are caught too.
+                _inspect_block(stmt.body, set(tainted))
+                continue
+
+            stmt_nodes = list(_walk_without_nested_stmts(stmt))
+            cur_tainted = frozenset(tainted)
+
+            # 1. Check `add_dirs=` keyword args, walrus aliases, and list `.append`/`.extend` tainting.
+            for node in stmt_nodes:
+                if isinstance(node, ast.NamedExpr) and _ast_references_data_root(node.value, cur_tainted):
+                    tainted.add(node.target.id)
+                    cur_tainted = frozenset(tainted)
+                elif isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "add_dirs" and _ast_references_data_root(kw.value, cur_tainted):
+                            lineno = getattr(kw, "lineno", node.lineno)
+                            violations.append(
+                                f"{rel}:L{lineno}: add_dirs= must NEVER reference data roots (exposes api-key/auth.json/.env)"
+                            )
+                    if (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("append", "extend")
+                        and isinstance(node.func.value, ast.Name)
+                        and any(_ast_references_data_root(arg, cur_tainted) for arg in node.args)
+                    ):
+                        tainted.add(node.func.value.id)
+                        cur_tainted = frozenset(tainted)
+
+            # 2. Check direct assignments to `add_dirs`/`_add_dirs` AND propagate local aliases.
+            if isinstance(stmt, ast.Assign):
+                targets = [t for tgt in stmt.targets for t in (tgt.elts if isinstance(tgt, (ast.Tuple, ast.List)) else (tgt,))]
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if any(_is_add_dirs_target(t) for t in targets):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    for tgt in stmt.targets:
+                        tainted.update(_extract_assigned_names(tgt))
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+            elif isinstance(stmt, ast.AugAssign):
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+
+            # 3. Check every non-docstring `"--add-dir"` literal in the statement (and paired next statement).
+            add_dir_nodes = [
+                n
+                for n in stmt_nodes
+                if isinstance(n, ast.Constant)
+                and isinstance(n.value, str)
+                and "--add-dir" in n.value
+                and id(n) not in docstring_ids
+            ]
+            if add_dir_nodes:
                 lineno = getattr(add_dir_nodes[0], "lineno", getattr(stmt, "lineno", 0))
                 if not is_acp_client:
                     violations.append(
                         f"{rel}:L{lineno}: raw '--add-dir' literal outside acp_client.py is forbidden; use add_dirs=()"
                     )
-                    continue
-                next_stmt_nodes = list(_walk_without_nested_stmts(field_val[idx + 1])) if idx + 1 < len(field_val) else []
-                if any(_ast_references_data_root(n) for n in (*stmt_nodes, *next_stmt_nodes)):
-                    violations.append(
-                        f"{rel}:L{lineno}: '--add-dir' must NEVER pass self.data / self.data_dir / data_dir"
-                    )
+                else:
+                    next_stmt_nodes = list(_walk_without_nested_stmts(stmts[idx + 1])) if idx + 1 < len(stmts) else []
+                    tainted_now = frozenset(tainted)
+                    if any(_ast_references_data_root(n, tainted_now) for n in (*stmt_nodes, *next_stmt_nodes)):
+                        violations.append(
+                            f"{rel}:L{lineno}: '--add-dir' must NEVER pass data roots"
+                        )
 
+            # 4. Recurse into nested control-flow statement blocks sharing this scope's local taint set.
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list) and sub and all(isinstance(x, ast.stmt) for x in sub):
+                    _inspect_block(sub, tainted)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _inspect_block(handler.body, tainted)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _inspect_block(case.body, tainted)
+
+    _inspect_block(tree.body, set())
     return violations
 
 

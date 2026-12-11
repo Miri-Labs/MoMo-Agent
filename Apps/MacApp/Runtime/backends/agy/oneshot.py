@@ -23,6 +23,18 @@ from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_MAX_SESSIONS_PER_CLIENT = 32
+_VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+
+
+def apply_reasoning_effort_suffix(model_id: str, reasoning_effort: str | None) -> str:
+    """Map an explicit `reasoning_effort` onto an AGY model ID carrying a known effort suffix."""
+    effort = str(reasoning_effort or "").strip().lower()
+    if effort not in _VALID_REASONING_EFFORTS:
+        return model_id
+    for suffix in ("-xhigh", "-high", "-medium", "-low"):
+        if model_id.endswith(suffix):
+            return f"{model_id[: -len(suffix)]}-{effort}"
+    return model_id
 
 
 def extract_json_payload(raw_text: str, *, prefer_object: bool = False) -> Any:
@@ -316,19 +328,20 @@ class AgyOneshotRunner:
         self._pool = pool
         self._explicit_model = model
 
-    def _resolve_model(self, request_model: str) -> str:
+    def _resolve_model(self, request_model: str, reasoning_effort: str | None = None) -> str:
         if request_model.strip():
-            return request_model.strip()
-        if self._explicit_model.strip():
-            return self._explicit_model.strip()
-        _, cfg_model = read_configured_model(self.data_dir)
-        return cfg_model or DEFAULT_ONESHOT_MODEL
+            base = request_model.strip()
+        elif self._explicit_model.strip():
+            base = self._explicit_model.strip()
+        else:
+            _, cfg_model = read_configured_model(self.data_dir)
+            base = cfg_model or DEFAULT_ONESHOT_MODEL
+        return apply_reasoning_effort_suffix(base, reasoning_effort)
 
     def complete(self, request: OneshotRequest) -> OneshotResponse:
-        # ACP `session/prompt` exposes no per-turn `reasoning_effort` or `max_tokens` knobs
-        # (thinking effort is selected via the Gemini model ID suffix, e.g. `-high`/`-medium`),
-        # so `request.reasoning_effort` and `request.max_tokens` are intentionally no-ops here.
-        model = self._resolve_model(request.model)
+        # ACP `session/prompt` selects thinking effort via the model ID suffix (`-low`/`-medium`/`-high`/`-xhigh`);
+        # `max_tokens` has no ACP per-turn knob.
+        model = self._resolve_model(request.model, request.reasoning_effort)
         pool = self._pool or shared_oneshot_pool(self.data_dir)
         policy = DenyAllPolicy()
         total_timeout = float(request.timeout_seconds or 90.0)
@@ -385,6 +398,9 @@ class AgyOneshotRunner:
                 except ValueError as exc:
                     last_err = str(exc)
                 if attempt == 0 and (request.stop is None or not request.stop.is_set()):
+                    repair_rem = deadline - time.monotonic()
+                    if repair_rem <= 0.0:
+                        raise AcpTimeoutError(f"AGY oneshot deadline exhausted before JSON repair ({total_timeout:.1f}s)")
                     repair = client.prompt(
                         sid,
                         (
@@ -392,7 +408,7 @@ class AgyOneshotRunner:
                             "Output ONLY the corrected raw JSON matching the schema, with no code fences or extra text."
                         ),
                         policy=policy,
-                        timeout=min(45.0, float(request.timeout_seconds or 90.0)),
+                        timeout=min(45.0, repair_rem),
                         stop=request.stop,
                     )
                     raw_text = repair.text

@@ -41,7 +41,7 @@ from .auth import (
     record_quota_notice_if_exhausted,
 )
 from .backend import AgyBackend
-from .dream import AgyDreamRunner, validate_dream_proposal
+from .dream import AgyDreamRunner, DreamReadGuard, validate_dream_proposal
 from .mcp_bridge import (
     MOMO_MCP_TOOL_SPECS,
     EphemeralMcpHttpServer,
@@ -102,6 +102,7 @@ __all__ = [
     "DEFAULT_AGY_MODELS",
     "DREAM_MCP_READ_TOOLS",
     "DenyAllPolicy",
+    "DreamReadGuard",
     "EphemeralMcpHttpServer",
     "EscalationRecord",
     "McpOnlyPolicy",

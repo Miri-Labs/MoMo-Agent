@@ -9,10 +9,12 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 import contextlib
 from dataclasses import dataclass
+import html
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import threading
 import time
 from typing import Any, Protocol
@@ -27,6 +29,7 @@ class EscalationRecord:
     title: str
     reason: str
     command_or_path: str = ""
+    grant_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,8 @@ class PermissionPolicy(Protocol):
 
 
 _CONFIRM_PREFIX = "我确认授权执行这一项："
+_GRANT_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+_CONFIRM_REPLY_RE = re.compile(r"^\[#([0-9a-f]{12})\]\s+(.+)$")
 
 
 def _normalize_grant_target(target: str) -> str:
@@ -59,15 +64,18 @@ def _normalize_grant_target(target: str) -> str:
 class OneTimeGrantStore:
     """Scoped, expiring, single-use confirmation grant store backing `momo-choices` escalations.
 
-    Only targets previously recorded as a policy escalation for a scope (`work_id` / `ticket_id`)
-    can be promoted via user reply confirmation, preventing unrequested prompt-injected approvals.
+    Each pending escalation is bound to an unpredictable host-side `grant_id` (`secrets.token_hex(6)`)
+    that is NEVER exposed to the ACP model, `PermissionDecision.reason`, or tool output. Only user
+    confirmations echoing the exact `[#<grant_id>] <target>` minted by the host can promote a pending
+    escalation into a single-use grant, closing prompt-injected or spoofed `momo-choices` bypasses.
     """
 
     def __init__(self, *, default_ttl: float = 600.0) -> None:
         self._lock = threading.Lock()
         self._default_ttl = float(default_ttl)
+        # (scope_id, grant_id, normalized_target) -> expires_at monotonic
+        self._pending: dict[tuple[str, str, str], float] = {}
         # (scope_id, normalized_target) -> expires_at monotonic
-        self._pending: dict[tuple[str, str], float] = {}
         self._grants: dict[tuple[str, str], float] = {}
 
     def _prune_locked(self, now: float) -> None:
@@ -76,14 +84,19 @@ class OneTimeGrantStore:
             for k in expired:
                 store.pop(k, None)
 
-    def record_pending(self, scope_id: str, target: str, *, ttl: float | None = None) -> None:
+    def record_pending(self, scope_id: str, target: str, *, ttl: float | None = None) -> str:
         norm = _normalize_grant_target(target)
         if not scope_id or not norm:
-            return
+            return ""
         now = time.monotonic()
+        exp = now + float(ttl if ttl is not None else self._default_ttl)
+        grant_id = secrets.token_hex(6)
         with self._lock:
             self._prune_locked(now)
-            self._pending[(scope_id, norm)] = now + float(ttl if ttl is not None else self._default_ttl)
+            while (scope_id, grant_id, norm) in self._pending:
+                grant_id = secrets.token_hex(6)
+            self._pending[(scope_id, grant_id, norm)] = exp
+        return grant_id
 
     def grant_once(self, scope_id: str, target: str, *, ttl: float | None = None) -> None:
         norm = _normalize_grant_target(target)
@@ -95,7 +108,11 @@ class OneTimeGrantStore:
             self._grants[(scope_id, norm)] = now + float(ttl if ttl is not None else self._default_ttl)
 
     def approve_from_user_reply(self, scope_id: str, user_text: str, *, ttl: float | None = None) -> list[str]:
-        """Promote user-confirmed pending escalations into single-use grants for `scope_id`."""
+        """Promote user-confirmed pending escalations into single-use grants for `scope_id`.
+
+        Requires an exact `[#<grant_id>] <target>` immediately after `_CONFIRM_PREFIX` matching
+        a live entry in `self._pending` for `(scope_id, grant_id, norm_target)`.
+        """
         if not scope_id or _CONFIRM_PREFIX not in (user_text or ""):
             return []
         approved: list[str] = []
@@ -106,15 +123,34 @@ class OneTimeGrantStore:
                 stripped = line.strip()
                 if not stripped.startswith(_CONFIRM_PREFIX):
                     continue
-                target = _normalize_grant_target(stripped[len(_CONFIRM_PREFIX) :])
+                rest = stripped[len(_CONFIRM_PREFIX) :].strip()
+                match = _CONFIRM_REPLY_RE.match(rest)
+                if not match:
+                    continue
+                grant_id = match.group(1)
+                target = _normalize_grant_target(match.group(2))
                 if not target:
                     continue
-                key = (scope_id, target)
-                if key in self._pending:
-                    self._pending.pop(key, None)
-                    self._grants[key] = now + float(ttl if ttl is not None else self._default_ttl)
+                pending_key = (scope_id, grant_id, target)
+                if pending_key in self._pending:
+                    self._pending.pop(pending_key, None)
+                    # Clear any duplicate pending tokens for the same (scope_id, target) to prevent replay.
+                    for stale_key in [k for k in self._pending if k[0] == scope_id and k[2] == target]:
+                        self._pending.pop(stale_key, None)
+                    self._grants[(scope_id, target)] = now + float(ttl if ttl is not None else self._default_ttl)
                     approved.append(target)
         return approved
+
+    def has_grant(self, scope_id: str, target: str) -> bool:
+        """Return True if a valid unconsumed single-use grant exists for `(scope_id, target)`."""
+        norm = _normalize_grant_target(target)
+        if not scope_id or not norm:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            exp = self._grants.get((scope_id, norm))
+            return exp is not None and exp > now
 
     def consume(self, scope_id: str, target: str) -> bool:
         """Consume a valid single-use grant once; returns False if absent or expired."""
@@ -127,6 +163,20 @@ class OneTimeGrantStore:
             key = (scope_id, norm)
             exp = self._grants.pop(key, None)
             return exp is not None and exp > now
+
+    def consume_all(self, scope_id: str, targets: Sequence[str]) -> bool:
+        """Atomically verify and consume valid single-use grants for every target, or consume none."""
+        norms = list(dict.fromkeys(_normalize_grant_target(t) for t in targets))
+        if not scope_id or not norms or any(not n for n in norms):
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            if not all((scope_id, n) in self._grants and self._grants[(scope_id, n)] > now for n in norms):
+                return False
+            for n in norms:
+                self._grants.pop((scope_id, n), None)
+            return True
 
 
 def _pick_option_id(options: list[dict[str, Any]], *, allow: bool) -> str | None:
@@ -328,8 +378,17 @@ _SENSITIVE_PATH_PARTS = frozenset({
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
+    "id_dsa",
     "authorized_keys",
 })
+
+_SAFE_ENV_TEMPLATES = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+})
+
+_SENSITIVE_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
 
 
 def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
@@ -340,11 +399,15 @@ def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
         resolved = Path(os.path.realpath(str(candidate)))
     except (OSError, ValueError):
         return True
-    parts_lower = {p.lower() for p in resolved.parts}
-    name_lower = resolved.name.lower()
-    if name_lower in _SENSITIVE_PATH_PARTS or bool(parts_lower & _SENSITIVE_PATH_PARTS):
-        return True
-    if name_lower.endswith((".pem", ".key", ".p12")):
+    for part in resolved.parts:
+        part_lower = part.lower()
+        if part_lower in _SENSITIVE_PATH_PARTS:
+            return True
+        if part_lower.startswith(".env.") and part_lower not in _SAFE_ENV_TEMPLATES:
+            return True
+        if part_lower.startswith(_SENSITIVE_KEY_PREFIXES):
+            return True
+    if resolved.name.lower().endswith((".pem", ".key", ".p12")):
         return True
     return False
 
@@ -372,19 +435,24 @@ def _compile_raw_sensitive_target_re() -> re.Pattern[str]:
     if plain_parts:
         plain_alt = "|".join(re.escape(p) for p in plain_parts)
         branches.append(rf"(?<![A-Za-z0-9_])(?:{plain_alt})(?![A-Za-z0-9_])")
+    branches.append(r"(?<![A-Za-z0-9_])id_(?:rsa|ed25519|ecdsa|dsa)")
     branches.append(r"[/\\]cookies(?![A-Za-z0-9_])")
     branches.append(r"\.(?:pem|key|p12)(?![A-Za-z0-9_])")
     return re.compile("|".join(branches), re.IGNORECASE)
 
 
 _RAW_SENSITIVE_TARGET_RE = _compile_raw_sensitive_target_re()
+_RAW_QUOTE_BACKSLASH_RE = re.compile(r"['\"\\]")
 
 
 def _raw_command_touches_sensitive_target(cmd: str) -> bool:
-    """Return True if raw command text references any sensitive credential/key or `.git` internal target."""
+    """Return True if raw command text (or quote/backslash-normalized text) references a sensitive target or `.git`."""
     if not cmd:
         return False
-    return bool(_RAW_SENSITIVE_TARGET_RE.search(cmd))
+    if _RAW_SENSITIVE_TARGET_RE.search(cmd):
+        return True
+    unquoted = _RAW_QUOTE_BACKSLASH_RE.sub("", cmd)
+    return unquoted != cmd and bool(_RAW_SENSITIVE_TARGET_RE.search(unquoted))
 
 
 def _path_is_within(path_str: str, root: Path, *, base_cwd: Path | None = None) -> bool:
@@ -969,13 +1037,89 @@ def _is_permitted_momo_cli_write(cmd: str, momo_cli_path: Path | None) -> tuple[
     return False, ""
 
 
-# Genuine path-taking short flags across the allowed local utilities (`grep/rg/file -f`, `cp/mv -t`, `file -m`, `-o`, `-C`).
-_SHORT_PATH_FLAGS = frozenset({"o", "f", "C", "t", "m"})
+# Per-command allowlist of safe, no-argument, non-symlink-following boolean short flags.
+# Any combined short cluster (`-xy...`, len > 2) containing a character outside its command's set
+# (such as path-taking `-f`, `-X`, `-O`, `-r`, `-t`, `-m`, `-C` or attached values like `-of<path>`)
+# is rejected so the caller must pass separated flags (`-o -f <path>`) whose path token is validated normally.
+_SAFE_BOOLEAN_SHORT_FLAGS: dict[str, frozenset[str]] = {
+    "ls": frozenset({"a", "A", "l", "h", "1", "r", "t", "S", "d", "F", "G", "R", "i", "n", "s", "p", "m", "U", "u", "c", "P"}),
+    "cat": frozenset({"n", "b", "s", "e", "t", "v", "u", "E", "T", "A"}),
+    "head": frozenset({"q", "v"}),
+    "tail": frozenset({"q", "v", "r"}),
+    "wc": frozenset({"l", "w", "c", "m", "L"}),
+    "pwd": frozenset({"L", "P"}),
+    "grep": frozenset({"i", "n", "H", "h", "l", "L", "c", "v", "w", "x", "F", "E", "P", "o", "q", "s", "a", "I", "r", "b", "u", "Z", "z"}),
+    "rg": frozenset({"i", "s", "S", "n", "N", "H", "I", "l", "c", "v", "w", "x", "F", "a", "u", "q", "o", "P", "U", "0", "b", "p", "z", "h", "V"}),
+    "diff": frozenset({"u", "c", "q", "r", "N", "s", "i", "E", "Z", "b", "w", "B", "a", "t", "T", "d", "n", "y", "p", "l"}),
+    "stat": frozenset({"x", "s", "r", "q", "n"}),
+    "file": frozenset({"b", "i", "I", "k", "n", "p", "r", "s", "z", "Z", "0", "h"}),
+    "cp": frozenset({"r", "R", "p", "a", "f", "i", "n", "v", "P"}),
+    "mv": frozenset({"f", "i", "n", "v", "u"}),
+    "mkdir": frozenset({"p", "v"}),
+    "touch": frozenset({"a", "c", "m", "h"}),
+    "echo": frozenset({"n", "e", "E"}),
+    "printf": frozenset(),
+    "git": frozenset({"a", "r", "v", "s", "b", "w", "q", "i"}),
+}
+
+# Explicit symlink-following flags that could traverse symlinks pointing outside the isolated worktree.
+_FORBIDDEN_SYMLINK_FLAGS: dict[str, frozenset[str]] = {
+    "rg": frozenset({"-L", "--follow"}),
+    "grep": frozenset({"-R", "--dereference-recursive"}),
+    "ls": frozenset({"-L", "-H", "--dereference", "--dereference-command-line"}),
+    "cp": frozenset({"-L", "-H", "--dereference"}),
+    "stat": frozenset({"-L", "--dereference"}),
+    "file": frozenset({"-L", "--dereference"}),
+}
+
+# Separated single-char path-taking flags whose immediately following token MUST be path-validated
+# (even if that following token starts with `-`).
+_SINGLE_CHAR_PATH_FLAGS: dict[str, frozenset[str]] = {
+    "grep": frozenset({"f"}),
+    "rg": frozenset({"f"}),
+    "diff": frozenset({"X"}),
+    "git": frozenset({"C", "O"}),
+    "touch": frozenset({"r"}),
+    "cp": frozenset({"t"}),
+    "mv": frozenset({"t"}),
+    "file": frozenset({"f", "m"}),
+}
+
+
+def _validate_safe_command_options(base_cmd: str, tokens: Sequence[str]) -> tuple[bool, str]:
+    """Reject symlink-following flags and any combined/attached short options not strictly boolean."""
+    safe_bools = _SAFE_BOOLEAN_SHORT_FLAGS.get(base_cmd, frozenset())
+    forbidden_sym = _FORBIDDEN_SYMLINK_FLAGS.get(base_cmd, frozenset())
+    end_of_opts = False
+    for tok in tokens[1:]:
+        if end_of_opts:
+            continue
+        if tok == "--":
+            end_of_opts = True
+            continue
+        if not tok.startswith("-") or tok == "-":
+            continue
+        flag_name = tok.split("=", 1)[0] if tok.startswith("--") else tok
+        if flag_name in forbidden_sym:
+            return False, f"Symlink-following flag '{tok}' on '{base_cmd}' requires confirmation."
+        if not tok.startswith("--") and len(tok) > 2:
+            if base_cmd in ("head", "tail", "git") and tok[1:].isdigit():
+                continue
+            if base_cmd in ("head", "tail") and tok[1] in ("n", "c") and tok[2:].isdigit():
+                continue
+            if base_cmd == "git" and tok[1] == "n" and tok[2:].isdigit():
+                continue
+            if not all(ch in safe_bools for ch in tok[1:]):
+                return (
+                    False,
+                    f"Combined or attached short option '{tok}' on '{base_cmd}' is not allowlisted; pass separate flags or confirm.",
+                )
+    return True, ""
 
 
 def _extract_candidate_arg_paths(tokens: Sequence[str], *, base_cmd: str = "") -> list[str]:
-    """Extract every path-like value from command arguments, including `--opt=/path`, `-o/path`, and `-qf../path`."""
-    path_flags = _SHORT_PATH_FLAGS | ({"r"} if base_cmd == "touch" else set())
+    """Extract every path-like value from command arguments (`--opt=/path`, separated `-f <path>`, and positionals)."""
+    path_flags = _SINGLE_CHAR_PATH_FLAGS.get(base_cmd, frozenset())
     found: list[str] = []
     end_of_opts = False
     idx = 0
@@ -996,23 +1140,12 @@ def _extract_candidate_arg_paths(tokens: Sequence[str], *, base_cmd: str = "") -
                 found.append(val)
             idx += 1
             continue
-        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
-            chars = tok[1:]
-            matched_path_flag = False
-            for pos, ch in enumerate(chars):
-                if ch in path_flags:
-                    matched_path_flag = True
-                    suffix = chars[pos + 1 :]
-                    if suffix:
-                        found.append(suffix)
-                    elif idx + 1 < n:
-                        found.append(tokens[idx + 1])
-                    break
-            if not matched_path_flag and len(tok) > 2:
-                rest = tok[2:]
-                if any(ch in rest for ch in ("/", ".", "~")):
-                    found.append(rest)
-            idx += 1
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) == 2 and tok[1] in path_flags:
+            if idx + 1 < n:
+                found.append(tokens[idx + 1])
+                idx += 2
+            else:
+                idx += 1
             continue
         if not tok.startswith("-"):
             found.append(tok)
@@ -1086,16 +1219,6 @@ def _validate_safe_git_command(
             cand = Path(_normalize_candidate_path(target)).expanduser()
             effective_cwd = cand if cand.is_absolute() else (effective_cwd / cand)
             idx += 2
-            continue
-        if tok.startswith("-C") and len(tok) > 2:
-            target = tok[3:] if tok.startswith("-C=") else tok[2:]
-            if _is_sensitive_path(target, base_cwd=effective_cwd):
-                return False, f"Git targets sensitive path: {Path(target).name}", effective_cwd
-            if not any(_path_is_within(target, r, base_cwd=effective_cwd) for r in allowed_roots):
-                return False, f"Git -C targets path outside allowed workspace: {target}", effective_cwd
-            cand = Path(_normalize_candidate_path(target)).expanduser()
-            effective_cwd = cand if cand.is_absolute() else (effective_cwd / cand)
-            idx += 1
             continue
         if tok.startswith("-"):
             # Reject ALL other leading global flags (e.g. `--namespace`, `-p`, `--paginate`, `--git-dir`).
@@ -1241,7 +1364,13 @@ class ReadOnlyPolicy:
                     reason=f"Read-only policy denied tool '{title}' with no verifiable target path.",
                     option_id=_pick_option_id(options, allow=False),
                 )
-            base_cwd = _extract_tool_cwd(tool_call) or (self.allowed_read_roots[0] if self.allowed_read_roots else None)
+            if not self.allowed_read_roots:
+                return PermissionDecision(
+                    allow=False,
+                    reason=f"Read-only policy denied tool '{title}' with empty allowed_read_roots.",
+                    option_id=_pick_option_id(options, allow=False),
+                )
+            base_cwd = _extract_tool_cwd(tool_call) or self.allowed_read_roots[0]
             for p in paths:
                 if _is_sensitive_path(p, base_cwd=base_cwd):
                     return PermissionDecision(
@@ -1249,7 +1378,7 @@ class ReadOnlyPolicy:
                         reason=f"Read-only policy blocked access to sensitive path: {Path(p).name}",
                         option_id=_pick_option_id(options, allow=False),
                     )
-                if self.allowed_read_roots and not any(_path_is_within(p, root, base_cwd=base_cwd) for root in self.allowed_read_roots):
+                if not any(_path_is_within(p, root, base_cwd=base_cwd) for root in self.allowed_read_roots):
                     return PermissionDecision(
                         allow=False,
                         reason=f"Read-only policy blocked read outside allowed workspace: {p}",
@@ -1297,12 +1426,32 @@ class ScopedWorktreePolicy:
         self.grant_store = grant_store
         self.scope_id = str(scope_id or "").strip()
 
+    def _has_grant(self, target: str) -> bool:
+        if not self.grant_store or not self.scope_id or not target:
+            return False
+        if _raw_command_touches_sensitive_target(target):
+            return False
+        return self.grant_store.has_grant(self.scope_id, target)
+
     def _try_consume_grant(self, target: str, options: list[dict[str, Any]]) -> PermissionDecision | None:
         if not self.grant_store or not self.scope_id or not target:
             return None
         if _raw_command_touches_sensitive_target(target):
             return None
         if self.grant_store.consume(self.scope_id, target):
+            return PermissionDecision(
+                allow=True,
+                reason="Permitted by single-use user confirmation grant.",
+                option_id=_pick_option_id(options, allow=True),
+            )
+        return None
+
+    def _try_consume_all_grants(self, targets: Sequence[str], options: list[dict[str, Any]]) -> PermissionDecision | None:
+        if not self.grant_store or not self.scope_id or not targets:
+            return None
+        if any(_raw_command_touches_sensitive_target(t) for t in targets):
+            return None
+        if self.grant_store.consume_all(self.scope_id, targets):
             return PermissionDecision(
                 allow=True,
                 reason="Permitted by single-use user confirmation grant.",
@@ -1330,14 +1479,16 @@ class ScopedWorktreePolicy:
         kind = str(tool_call.get("kind") or "").strip() or "unknown"
         title = str(tool_call.get("title") or name).strip()[:120]
         target = _normalize_grant_target(command_or_path)[:1024]
+        grant_id = ""
         if self.grant_store and self.scope_id and (target or title):
-            self.grant_store.record_pending(self.scope_id, target or title)
+            grant_id = self.grant_store.record_pending(self.scope_id, target or title)
         esc = EscalationRecord(
             tool_name=name,
             kind=kind,
             title=title,
             reason=reason,
             command_or_path=target,
+            grant_id=grant_id,
         )
         return PermissionDecision(
             allow=False,
@@ -1402,16 +1553,17 @@ class ScopedWorktreePolicy:
                         command_or_path=p,
                         record_grant_pending=False,
                     )
-            for p in paths:
-                if not _path_is_within(p, self.worktree_root, base_cwd=base_cwd):
-                    if granted := self._try_consume_grant(p, options):
-                        continue
-                    return self._deny_with_escalation(
-                        tool_call=tool_call,
-                        options=options,
-                        reason=f"Blocked write outside isolated worktree: {p}",
-                        command_or_path=p,
-                    )
+            outside_paths = [p for p in paths if not _path_is_within(p, self.worktree_root, base_cwd=base_cwd)]
+            if outside_paths:
+                if granted := self._try_consume_all_grants(outside_paths, options):
+                    return granted
+                missing = next((p for p in outside_paths if not self._has_grant(p)), outside_paths[0])
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=f"Blocked write outside isolated worktree: {missing}",
+                    command_or_path=missing,
+                )
             return PermissionDecision(
                 allow=True,
                 reason="File mutation within isolated worktree permitted.",
@@ -1497,6 +1649,17 @@ class ScopedWorktreePolicy:
                     tool_call=tool_call,
                     options=options,
                     reason=f"Command '{tokens[0]}' is outside worktree allowlist and needs confirmation.",
+                    command_or_path=cmd,
+                )
+
+            opts_ok, opts_reason = _validate_safe_command_options(base_cmd, tokens)
+            if not opts_ok:
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=opts_reason,
                     command_or_path=cmd,
                 )
 
@@ -1593,15 +1756,19 @@ class ScopedWorktreePolicy:
                         command_or_path=p,
                         record_grant_pending=False,
                     )
-                if not any(_path_is_within(p, root, base_cwd=base_cwd) for root in read_roots):
-                    if granted := self._try_consume_grant(p, options):
-                        continue
-                    return self._deny_with_escalation(
-                        tool_call=tool_call,
-                        options=options,
-                        reason=f"Blocked read outside allowed workspace: {p}",
-                        command_or_path=p,
-                    )
+            outside_reads = [
+                p for p in paths if not any(_path_is_within(p, root, base_cwd=base_cwd) for root in read_roots)
+            ]
+            if outside_reads:
+                if granted := self._try_consume_all_grants(outside_reads, options):
+                    return granted
+                missing = next((p for p in outside_reads if not self._has_grant(p)), outside_reads[0])
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=f"Blocked read outside allowed workspace: {missing}",
+                    command_or_path=missing,
+                )
             return PermissionDecision(
                 allow=True,
                 reason="Read-only tool permitted.",
@@ -1616,10 +1783,34 @@ class ScopedWorktreePolicy:
         )
 
 
-_MOMO_CHOICES_FENCE_RE = re.compile(
-    r"(?P<fence>`{3,}|~{3,})[ \t]*momo-choices[^\n]*\r?\n(?P<body>[\s\S]*?)(?:\r?\n[ \t]*(?P=fence)[`~]*[ \t]*(?=\r?$|\n)|\Z)",
-    re.IGNORECASE | re.MULTILINE,
-)
+_MD_CONTAINER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*")
+_OPENING_FENCE_RE = re.compile(r"^(`{3,}|~{3,})[ \t]*(.*)$")
+_CM_BACKSLASH_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
+_RAW_HTML_PRE_CODE_RE = re.compile(r"<pre\b[^>]*>[\s\S]*?<code\b[^>]*>[\s\S]*?</pre>", re.IGNORECASE)
+
+
+def _strip_blockquote_depth(line: str, depth: int) -> tuple[bool, str]:
+    """Strip up to `depth` leading Markdown blockquote `>` markers; returns `(matched_depth, rest)`."""
+    rest = line
+    matched = 0
+    while matched < depth:
+        m = re.match(r"^[ \t]*>[ \t]?", rest)
+        if not m:
+            return False, line
+        rest = rest[m.end() :]
+        matched += 1
+    return True, rest
+
+
+def _normalize_fence_lang(info: str) -> tuple[str, str]:
+    """Return `(raw_lang_token, decoded_lang_token)` decoding CommonMark escapes and HTML entities."""
+    raw_token = (info or "").strip().split(None, 1)[0] if (info or "").strip() else ""
+    if not raw_token:
+        return "", ""
+    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", raw_token)
+    decoded = html.unescape(decoded)
+    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", decoded).strip().lower()
+    return raw_token.lower(), decoded
 
 
 def _choice_option_forges_confirm_prefix(entry: Any) -> bool:
@@ -1633,47 +1824,122 @@ def _choice_option_forges_confirm_prefix(entry: Any) -> bool:
     return False
 
 
-def sanitize_model_momo_choices(text: str) -> str:
-    """Strip any model-authored `momo-choices` option attempting to forge `_CONFIRM_PREFIX`.
+def _sanitize_momo_choices_block(
+    orig_lines: list[str],
+    body_lines: list[str],
+    *,
+    obfuscated_info: bool,
+) -> tuple[bool, list[str]]:
+    """Validate and sanitize one matched `momo-choices` fence block (fail-closed on malformed/obfuscated)."""
+    if obfuscated_info:
+        return True, []
+    body = "\n".join(body_lines).strip()
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError):
+        return True, []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("options"), list):
+        return True, []
+    orig_options = parsed["options"]
+    kept = [opt for opt in orig_options if not _choice_option_forges_confirm_prefix(opt)]
+    if len(kept) == len(orig_options):
+        return False, orig_lines
+    if not kept:
+        return True, []
+    updated = dict(parsed)
+    updated["options"] = kept
+    return True, ["```momo-choices", json.dumps(updated, ensure_ascii=False), "```"]
 
-    Prevents a prompt-injected model from binding a deceptive label to a real pending
-    `OneTimeGrantStore` confirmation reply. Host-generated escalation cards MUST be
-    appended AFTER calling this function.
+
+def sanitize_model_momo_choices(text: str) -> str:
+    """Strip any model-authored `momo-choices` block attempting to forge `_CONFIRM_PREFIX` or obfuscate fence syntax.
+
+    Handles CommonMark blockquotes/lists, backslash escapes (`momo\\-choices`), HTML entities
+    (`momo&#45;choices`), JSON `\\uXXXX` escapes, malformed/unparseable choice blocks (fail-closed),
+    and raw `<pre><code class="language-momo-choices">` HTML tags. Host-generated escalation cards
+    MUST be appended AFTER calling this function.
     """
-    if not text or "momo-choices" not in text.lower():
+    if not text:
         return text
 
     modified = False
 
-    def _replace(match: re.Match[str]) -> str:
+    def _strip_raw_html_choice(match: re.Match[str]) -> str:
         nonlocal modified
-        body = (match.group("body") or "").strip()
-        try:
-            parsed = json.loads(body)
-        except (ValueError, TypeError):
-            if _CONFIRM_PREFIX in body:
-                modified = True
-                return ""
-            return match.group(0)
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("options"), list):
-            if _CONFIRM_PREFIX in body:
-                modified = True
-                return ""
-            return match.group(0)
-        orig_options = parsed["options"]
-        kept = [opt for opt in orig_options if not _choice_option_forges_confirm_prefix(opt)]
-        if len(kept) == len(orig_options):
-            return match.group(0)
-        modified = True
-        if not kept:
+        raw_html = match.group(0)
+        if "momo-choices" in html.unescape(raw_html).lower():
+            modified = True
             return ""
-        updated = dict(parsed)
-        updated["options"] = kept
-        return "```momo-choices\n" + json.dumps(updated, ensure_ascii=False) + "\n```"
+        return raw_html
 
-    cleaned = _MOMO_CHOICES_FENCE_RE.sub(_replace, text)
+    working = _RAW_HTML_PRE_CODE_RE.sub(_strip_raw_html_choice, text)
+
+    lines = working.splitlines()
+    out: list[str] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        m_prefix = _MD_CONTAINER_PREFIX_RE.match(line)
+        prefix = m_prefix.group(0) if m_prefix else ""
+        rest = line[len(prefix) :]
+        m_open = _OPENING_FENCE_RE.match(rest)
+        if not m_open:
+            out.append(line)
+            idx += 1
+            continue
+
+        fence_str = m_open.group(1)
+        fence_char = fence_str[0]
+        fence_len = len(fence_str)
+        info = m_open.group(2)
+        if fence_char == "`" and "`" in info:
+            out.append(line)
+            idx += 1
+            continue
+
+        raw_lang, decoded_lang = _normalize_fence_lang(info)
+        bq_depth = prefix.count(">")
+        is_momo_choice = decoded_lang in ("momo-choices", "language-momo-choices")
+        closing_re = re.compile(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+
+        orig_block: list[str] = [line]
+        body_lines: list[str] = []
+        idx += 1
+        while idx < total:
+            cur = lines[idx]
+            if bq_depth > 0:
+                ok_bq, inner = _strip_blockquote_depth(cur, bq_depth)
+                if not ok_bq:
+                    break
+            else:
+                inner = cur
+            stripped_inner = inner.lstrip(" \t")
+            if closing_re.match(stripped_inner):
+                orig_block.append(cur)
+                idx += 1
+                break
+            orig_block.append(cur)
+            body_lines.append(inner)
+            idx += 1
+
+        if not is_momo_choice:
+            out.extend(orig_block)
+            continue
+
+        obfuscated = raw_lang != "momo-choices"
+        block_changed, replacement = _sanitize_momo_choices_block(
+            orig_block,
+            body_lines,
+            obfuscated_info=obfuscated,
+        )
+        if block_changed:
+            modified = True
+        out.extend(replacement)
+
     if not modified:
         return text
+    cleaned = "\n".join(out)
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
@@ -1684,10 +1950,13 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
     options: list[dict[str, str]] = []
     seen_labels: set[str] = set()
     for esc in escalations[:3]:
+        grant_id = str(esc.grant_id or "").strip()
+        if not _GRANT_ID_RE.match(grant_id):
+            continue
         target = _normalize_grant_target(esc.command_or_path or esc.title)
         if not target:
             continue
-        # Show the full single-line normalized command/path matching OneTimeGrantStore.record_pending.
+        # Keep user-visible label clean while binding the reply to the host-only `grant_id`.
         label = f"允许执行：{target}"
         if label in seen_labels:
             continue
@@ -1695,7 +1964,7 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
         options.append({
             "label": label,
             "detail": esc.reason[:80],
-            "reply": f"{_CONFIRM_PREFIX}{target}",
+            "reply": f"{_CONFIRM_PREFIX}[#{grant_id}] {target}",
         })
     if not options:
         return ""

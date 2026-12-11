@@ -298,7 +298,7 @@ class AgyWorkerRunner:
         self._env = dict(env) if env is not None else None
         self._add_dirs = tuple(Path(d) for d in add_dirs)
         self._mcp_servers = tuple(mcp_servers)
-        self._grant_store = grant_store
+        self._grant_store = grant_store if grant_store is not None else OneTimeGrantStore()
         self._worktrees_root = Path(worktrees_root) if worktrees_root is not None else (self.data_dir / "agy/worktrees")
         self._explicit_model = model
 
@@ -315,6 +315,7 @@ class AgyWorkerRunner:
         title: str,
         scope: str,
         context_text: str = "",
+        grant_scope_id: str = "",
         stop: threading.Event | None = None,
         on_trace: Callable[[WorkerTrace], None] | None = None,
     ) -> WorkerResult:
@@ -349,13 +350,14 @@ class AgyWorkerRunner:
                 "遇到此类场景时请直接用清晰精炼的中文总结当前已核实的结论，并用 ```momo-choices 卡片请用户一键确认。"
             ),
         ])
+        effective_grant_scope = str(grant_scope_id or "").strip() or tid
         policy = ScopedWorktreePolicy(
             worktree_root,
             momo_cli_path=self.momo_cli_path,
             allowed_read_roots=(self.data_dir / "workspace",),
             allow_momo_cli_writes=True,
             grant_store=self._grant_store,
-            scope_id=tid,
+            scope_id=effective_grant_scope,
         )
 
         worker_env = dict(self._env) if self._env is not None else {}
