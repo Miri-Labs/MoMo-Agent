@@ -11,6 +11,10 @@ on:
         description: "Recreate GitHub Release even if v<MARKETING_VERSION> already exists"
         type: boolean
         default: false
+      build_mac:
+        description: "Build, notarize & publish Mac Release (disable to run TestFlight upload only)"
+        type: boolean
+        default: true
       upload_testflight:
         description: "Also archive & upload iOS + Watch build to TestFlight"
         type: boolean
@@ -29,6 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
+      should_release_mac: ${{ steps.check.outputs.should_release_mac }}
       version: ${{ steps.check.outputs.version }}
       build: ${{ steps.check.outputs.build }}
       tag: ${{ steps.check.outputs.tag }}
@@ -48,24 +53,38 @@ jobs:
           echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-          FORCE="${{ inputs.force_republish || 'false' }}"
-          if [ "$FORCE" = "true" ] || ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          FORCE="false"
+          BUILD_MAC="true"
+          UPLOAD_TF="true"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            FORCE="${{ inputs.force_republish }}"
+            BUILD_MAC="${{ inputs.build_mac }}"
+            UPLOAD_TF="${{ inputs.upload_testflight }}"
+          fi
+          echo "upload_testflight=${UPLOAD_TF}" >> "$GITHUB_OUTPUT"
+
+          RELEASE_EXISTS=false
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            RELEASE_EXISTS=true
+          fi
+
+          if [ "$BUILD_MAC" = "true" ] && { [ "$FORCE" = "true" ] || [ "$RELEASE_EXISTS" = "false" ]; }; then
+            echo "should_release_mac=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release_mac=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$FORCE" = "true" ] || [ "$RELEASE_EXISTS" = "false" ] || { [ "$BUILD_MAC" = "false" ] && [ "$UPLOAD_TF" = "true" ]; }; then
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "Release ${TAG} already exists; skipping."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "upload_testflight=${{ inputs.upload_testflight }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "upload_testflight=true" >> "$GITHUB_OUTPUT"
-          fi
-
   release-mac:
     name: Build, Notarize & Publish Mac Release
     needs: check-version
-    if: needs.check-version.outputs.should_release == 'true'
+    if: needs.check-version.outputs.should_release_mac == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     outputs:
@@ -484,6 +503,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
+          set -euo pipefail
           cat > "$RUNNER_TEMP/ReleaseArchive.xcconfig" <<EOF
           DEVELOPMENT_TEAM = ${TEAM_ID}
           CODE_SIGN_STYLE = Manual
@@ -519,19 +539,28 @@ jobs:
           </plist>
           EOF
 
-          xcodebuild archive \
+          if ! xcodebuild archive \
             -project MoMoAgent.xcodeproj \
             -scheme MoMoAgent \
             -configuration Release \
             -destination "generic/platform=iOS" \
             -derivedDataPath "$RUNNER_TEMP/dd-ios" \
             -xcconfig "$RUNNER_TEMP/ReleaseArchive.xcconfig" \
-            -archivePath "$RUNNER_TEMP/MoMoAgent.xcarchive" | tail -n 30
+            -archivePath "$RUNNER_TEMP/MoMoAgent.xcarchive" > "$RUNNER_TEMP/ios-archive.log" 2>&1; then
+            grep -E "error:|ARCHIVE FAILED|The following build commands failed:" -A 2 "$RUNNER_TEMP/ios-archive.log" | tail -n 60 || true
+            tail -n 40 "$RUNNER_TEMP/ios-archive.log"
+            exit 1
+          fi
+          tail -n 20 "$RUNNER_TEMP/ios-archive.log"
 
-          xcodebuild -exportArchive \
+          if ! xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/MoMoAgent.xcarchive" \
             -exportPath "$RUNNER_TEMP/ios-export" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" | tail -n 20
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" > "$RUNNER_TEMP/ios-export.log" 2>&1; then
+            tail -n 60 "$RUNNER_TEMP/ios-export.log"
+            exit 1
+          fi
+          tail -n 20 "$RUNNER_TEMP/ios-export.log"
 
           KEYS_DIR="$RUNNER_TEMP/asc-keys"
           mkdir -p "$KEYS_DIR"
@@ -642,7 +671,7 @@ jobs:
   sync-website:
     name: Update momoagent.im download links
     needs: [check-version, release-mac]
-    if: needs.check-version.outputs.should_release == 'true'
+    if: needs.check-version.outputs.should_release_mac == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch release metadata to WatchMyLife-web
