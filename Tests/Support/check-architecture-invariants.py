@@ -1488,6 +1488,39 @@ def main() -> int:
         "RemoteTaskStore + ChatRenderSnapshot + Android ConversationStore: failed outbox messages must anchor via afterMessageSeq (with chronological fallback) instead of appending below newer confirmed messages",
     )
 
+    # 36. First-principles iOS concurrency hygiene: zero blocking FFI on Swift cooperative pool,
+    #     nonisolated Tailnet streaming, off-MainActor HealthKit collection queries, feedback-loop-free
+    #     PhoneSources sync, and zero per-keystroke Task allocation in RemoteTaskStore.setDraft
+    tailscale_node_swift = read("Vendor/TailscaleKit/swift/TailscaleKit/TailscaleNode.swift")
+    check(
+        "Task.detached" not in tailscale_node_swift
+        and "TsnetMoMoStreamOpenAsync(" in tailscale_node_swift
+        and "TsnetMoMoStreamReadAsync(" in tailscale_node_swift
+        and "blockingFFIQueue" in tailscale_node_swift
+        and "//export TsnetMoMoStreamOpenAsync" in direct_go
+        and "//export TsnetMoMoStreamReadAsync" in direct_go
+        and "private nonisolated static func makeDirectChunkStream(" in embedded_tailnet
+        and "TailscaleNode.create(" in embedded_tailnet,
+        "TailscaleKit & EmbeddedTailnet: must never run blocking CGo FFI inside Task.detached on Swift's cooperative pool; hot-path streams must use goroutine-backed async callbacks and nonisolated chunk unfolding",
+    )
+    sources_read_body = phone_sources_reader.split("func read(", 1)[1].split("private nonisolated static func queryCalendarRecords", 1)[0]
+    check(
+        "updateMonitoring()" not in sources_read_body
+        and "guard didAppend else { return }" in phone_sources_reader
+        and "lastLocationRequestAt" in phone_sources_reader
+        and "lastSyncedDigest" in sources_sync_swift
+        and "handleSourceChange(" in sources_sync_swift,
+        "PhoneSourcesReader & PhoneSourcesSync: read(.visits) must not call updateMonitoring(), didUpdateLocations must only notify on actual appends, and PhoneSourcesSync must coalesce per-kind changes with content-digest idempotency",
+    )
+    check(
+        "private nonisolated static func readSnapshotOffMain(" in health_reader_swift
+        and "HKStatisticsCollectionQuery(" in health_reader_swift
+        and "lastSyncedDigest" in health_sync_swift
+        and "draftSaveWorkItem: DispatchWorkItem?" in remote_store
+        and "draftSaveTask" not in remote_store,
+        "PhoneHealthReader/Sync & RemoteTaskStore: HealthKit reads must run off MainActor via HKStatisticsCollectionQuery with digest idempotency, and RemoteTaskStore.setDraft must debounce via DispatchWorkItem without per-keystroke Task allocation",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

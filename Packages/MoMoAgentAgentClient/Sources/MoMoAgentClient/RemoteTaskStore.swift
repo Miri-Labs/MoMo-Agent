@@ -277,7 +277,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var serialSubmissionInFlight = false
     @ObservationIgnored private var cachedCapabilities: (value: AgentCapabilities, until: Date)?
     @ObservationIgnored private var loadingCapabilities: Task<AgentCapabilities, Error>?
-    @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var draftSaveWorkItem: DispatchWorkItem?
     @ObservationIgnored private var draftDirty = false
     @ObservationIgnored private var draftRevision: UInt64 = 0
     @ObservationIgnored private var outboxRevision: UInt64 = 0
@@ -1116,20 +1116,23 @@ public final class RemoteTaskStore {
             draftExternalRevision &+= 1
         }
         draftDirty = true
-        draftSaveTask?.cancel()
-        draftSaveTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard let self else { return }
-            self.draftSaveTask = nil
-            guard self.draftDirty else { return }
-            self.persistDraftInBackground()
+        draftSaveWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.draftSaveWorkItem = nil
+                guard self.draftDirty else { return }
+                self.persistDraftInBackground()
+            }
         }
+        draftSaveWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: workItem)
     }
 
     private func persistDraftInBackground() {
         let currentDraft = draft
         let rev = draftRevision
-        draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+        draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
         draftWriter.stage(currentDraft, revision: rev)
         draftWriter.scheduleBackgroundDrain { [weak self] error in
             Task { @MainActor [weak self] in
@@ -1143,8 +1146,8 @@ public final class RemoteTaskStore {
     }
 
     public func flushDraft() {
-        draftSaveTask?.cancel()
-        draftSaveTask = nil
+        draftSaveWorkItem?.cancel()
+        draftSaveWorkItem = nil
         do {
             if draftDirty {
                 try draftWriter.writeSync(draft, revision: draftRevision)
@@ -1171,8 +1174,8 @@ public final class RemoteTaskStore {
     }
 
     private func flushPendingPersistence() {
-        draftSaveTask?.cancel()
-        draftSaveTask = nil
+        draftSaveWorkItem?.cancel()
+        draftSaveWorkItem = nil
         checkpointSaveTask?.cancel()
         checkpointSaveTask = nil
         do {
@@ -1233,7 +1236,7 @@ public final class RemoteTaskStore {
             guard lifetime == generation else { return }
             draftWriter.clearIfNotNewer(than: sidecar.draftRevision)
             if draftRevision == sidecar.draftRevision {
-                draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+                draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
             }
             let merged = draftAttachments == startingAttachments ? combined : (draftAttachments + additions)
             if merged != combined {
@@ -2789,7 +2792,7 @@ public final class RemoteTaskStore {
         if asyncOffMain {
             outboxWriter.stage(sidecar)
             draftWriter.clearIfNotNewer(than: nextDraftRev)
-            draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+            draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
             outboxWriter.scheduleBackgroundDrain { [weak self] error in
                 Task { @MainActor [weak self] in
                     if let error {
@@ -2805,7 +2808,7 @@ public final class RemoteTaskStore {
         do {
             try outboxWriter.writeSync(sidecar)
             draftWriter.clearIfNotNewer(than: nextDraftRev)
-            draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+            draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
             failures[.storage] = nil
             scheduleCheckpointSave()
         } catch {
@@ -2826,7 +2829,7 @@ public final class RemoteTaskStore {
             self.tasks = sanitizedTasks
         }
         journalWriter.stage(doc, generation: gen)
-        draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+        draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
         checkpointSaveTask?.cancel(); checkpointSaveTask = nil; journalDirty = false
         let draftWriter = self.draftWriter
         let outboxWriter = self.outboxWriter
@@ -2876,7 +2879,7 @@ public final class RemoteTaskStore {
             if sanitizedTasks != self.tasks, tasks == self.tasks {
                 self.tasks = sanitizedTasks
             }
-            draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+            draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
             checkpointSaveTask?.cancel(); checkpointSaveTask = nil; journalDirty = false
             failures[.storage] = nil
         } catch { failures[.storage] = error.localizedDescription; throw error }
