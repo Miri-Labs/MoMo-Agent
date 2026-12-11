@@ -47,6 +47,13 @@ from conversation_store import ProductStore, collect_deliverable_attachments
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
+    BackgroundProviderPaused,
+    require_background_provider,
+    background_provider_hold,
+    background_provider_request,
+    provider_scope,
+    background_issue_kind,
+    check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
     provider_display_label,
@@ -359,6 +366,8 @@ class BridgeStore:
             self.db.execute("ALTER TABLE triggers ADD COLUMN chat_mode TEXT")
         if "span_ids" not in {row[1] for row in self.db.execute("PRAGMA table_info(source_watermarks)")}:
             self.db.execute("ALTER TABLE source_watermarks ADD COLUMN span_ids TEXT")
+        if "provider_issue" not in {row[1] for row in self.db.execute("PRAGMA table_info(api_runs)")}:
+            self.db.execute("ALTER TABLE api_runs ADD COLUMN provider_issue TEXT")
         path.chmod(0o600)
 
     def chat_mode(self) -> str:
@@ -636,6 +645,7 @@ class SuperAgentGateway:
         self._weekly_wrapped_task: asyncio.Task | None = None
         self._weekly_wrapped_stop: threading.Event | None = None
         self._weekly_wrapped_last_attempt: dict[str, float] = {}
+        self._transcript_scan_deferred = False
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
@@ -976,6 +986,7 @@ class SuperAgentGateway:
         self.bridge_secret = instance["bridge_secret"]
         self.model_name = instance["model_id"]
         self.dsh_provider = instance["dsh_provider"]
+        self.dsh_provider_scope = provider_scope(self.data, self.dsh_provider, base_url=instance.get("base_url"))
         self.dsh_work_dir = instance["work_dir"]
         workspace_dir = self.data / "workspace"
         workspace_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1182,7 +1193,7 @@ class SuperAgentGateway:
         )
 
     def _recover_interrupted_tickets(self, state: dict, tickets: list[dict]) -> None:
-        if not self.dsh_ready or state.get("paused"):
+        if not self.dsh_ready or state.get("paused") or self._background_hold():
             return
         for ticket in tickets:
             if ticket.get("state") != "open" or ticket.get("ended") or ticket.get("attention"):
@@ -1326,14 +1337,35 @@ class SuperAgentGateway:
         return read_provider_notice(self.data)
 
     def _active_provider_hint(self) -> str:
-        if self.dsh_provider and self.dsh_provider != "openai":
-            return self.dsh_provider
+        if scope := getattr(self, "dsh_provider_scope", None):
+            return scope
+        active = getattr(self, "dsh_provider", "")
+        if active and active != "openai":
+            return active
         with suppress(Exception):
             cfg = json.loads((profile_directory(self.data) / "config.yaml").read_text(encoding="utf-8"))
             model_cfg = cfg.get("model") if isinstance(cfg, dict) else {}
             if isinstance(model_cfg, dict) and model_cfg.get("provider"):
                 return str(model_cfg["provider"])
-        return self.dsh_provider or ""
+        return active or ""
+
+    def _background_provider(self):
+        from model_setup import load_config
+        selected = load_config(self.data).get("model") or {}
+        return provider_scope(self.data, selected.get("provider") or self._active_provider_hint(),
+                              base_url=selected.get("base_url"))
+
+    def _background_hold(self):
+        return background_provider_hold(self.data, self._background_provider())
+
+    def _provider_wait_response(self):
+        hold = self._background_hold()
+        if hold:
+            return web.json_response(
+                {"error": {"code": "provider_wait", "kind": hold["kind"]}},
+                status=429, headers={"Retry-After": str(max(1, int(hold["until"] - time.time())))},
+            )
+        return None
 
     def _record_provider_issue(
         self,
@@ -2101,6 +2133,8 @@ class SuperAgentGateway:
                 return now.date().isoformat()
             return now.date().isoformat() if now.hour >= read_day_start_hour(self.data) else None
 
+        if self._background_hold():
+            return None
         day = due_day()
         if not day:
             return None
@@ -2155,6 +2189,7 @@ class SuperAgentGateway:
                         markdown = normalized
                         generated_ok = True
                 except Exception as exc:
+                    self._record_provider_issue(exc)
                     log.warning("Morning briefing using recent evidence after %s", type(exc).__name__)
             if silent and not generated_ok:
                 # Never overwrite a good existing edition with a terse fallback during silent daytime updates.
@@ -2208,6 +2243,8 @@ class SuperAgentGateway:
     async def handle_regenerate_briefing(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        if (wait := self._provider_wait_response()) is not None:
+            return wait
         silent = False
         if request.can_read_body:
             raw = await request.read()
@@ -2227,6 +2264,8 @@ class SuperAgentGateway:
         return self._weekly_wrapped_task is not None and not self._weekly_wrapped_task.done()
 
     def _maybe_schedule_weekly_wrapped(self) -> asyncio.Task | None:
+        if self._background_hold():
+            return None
         if self._stopping or self._is_weekly_wrapped_running():
             return None
         import weekly_wrapped
@@ -2334,6 +2373,7 @@ class SuperAgentGateway:
                 timeout=360.0,
             )
         except Exception as exc:
+            self._record_provider_issue(exc)
             log.warning("Weekly wrapped LLM generation failed for %s: %s", resolved_edition, type(exc).__name__)
             return {"ok": False, "error": f"llm_failed:{type(exc).__name__}"}
 
@@ -2439,6 +2479,8 @@ class SuperAgentGateway:
     async def handle_generate_weekly_wrapped(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        if (wait := self._provider_wait_response()) is not None:
+            return wait
         body: dict = {}
         if request.can_read_body:
             raw = await request.read()
@@ -2574,6 +2616,8 @@ class SuperAgentGateway:
             log.debug("Skipping background interest reading / todos check", exc_info=True)
 
     def _schedule_today_todos(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+        if self._background_hold():
+            return None
         if self._stopping:
             return None
         if self._is_today_todos_running():
@@ -2597,6 +2641,7 @@ class SuperAgentGateway:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._record_provider_issue(exc)
                 log.warning("Today todos extraction failed for %s: %s", day, exc)
                 return None
 
@@ -2605,6 +2650,8 @@ class SuperAgentGateway:
         return task
 
     def _schedule_interest_reading(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+        if self._background_hold():
+            return None
         if self._stopping:
             return None
         if self._is_interest_reading_running():
@@ -2637,6 +2684,7 @@ class SuperAgentGateway:
                 raise
             except Exception as exc:
                 stop_evt.set()
+                self._record_provider_issue(exc)
                 log.warning("Interest reading generation failed for %s: %s", day, exc)
                 return None
 
@@ -2645,6 +2693,8 @@ class SuperAgentGateway:
         return task
 
     def _schedule_reading_cover_backfill(self, day: str) -> asyncio.Task | None:
+        if self._background_hold():
+            return None
         if self._stopping or self._is_interest_reading_running():
             return None
         if self._reading_cover_backfill_task is not None and not self._reading_cover_backfill_task.done():
@@ -2675,6 +2725,7 @@ class SuperAgentGateway:
                 raise
             except Exception as exc:
                 stop_evt.set()
+                self._record_provider_issue(exc)
                 log.warning("Reading cover backfill failed for %s: %s", day, exc)
                 return 0
 
@@ -2869,6 +2920,8 @@ class SuperAgentGateway:
     async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        if (wait := self._provider_wait_response()) is not None:
+            return wait
         import interest_reading
 
         body: dict = {}
@@ -2900,6 +2953,8 @@ class SuperAgentGateway:
     async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        if (wait := self._provider_wait_response()) is not None:
+            return wait
         import interest_reading
 
         body: dict = {}
@@ -3145,6 +3200,11 @@ class SuperAgentGateway:
         return bool(text and cls._MOMO_WAKE_RE.search(text))
 
     def flush_pending_transcripts(self, *, force: bool = False, now: float | None = None) -> list[str]:
+        if getattr(self, "_transcript_scan_deferred", False):
+            if self._background_hold():
+                return []
+            self._transcript_scan_deferred = False
+            return self.ingest_context_sources(force_flush=force, now=now)
         if not self._pending_transcript_sources:
             return []
         ref_now = time.time() if now is None else float(now)
@@ -3172,13 +3232,13 @@ class SuperAgentGateway:
 
     async def _transcript_buffer_flush_loop(self) -> None:
         while not self._stopping:
-            if not self._pending_transcript_sources:
+            if not self._pending_transcript_sources and not self._transcript_scan_deferred:
                 self._pending_transcript_event.clear()
                 if not self._pending_transcript_sources:
                     await self._pending_transcript_event.wait()
                     continue
             await asyncio.sleep(self._transcript_window_config().tick_seconds)
-            if self._stopping or not self._pending_transcript_sources:
+            if self._stopping:
                 continue
             try:
                 emitted = self.flush_pending_transcripts()
@@ -3202,6 +3262,10 @@ class SuperAgentGateway:
         context_dir = self.data / "context"
         if not (context_dir / "context.sqlite").is_file():
             self._pending_transcript_sources.clear()
+            return []
+        if self._background_hold():
+            self._transcript_scan_deferred = True
+            self._pending_transcript_event.set()
             return []
         from context_store import ContextStore
 
@@ -3566,34 +3630,44 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_request", "message": "input is required"}}, status=400)
         idem = request.headers.get("Idempotency-Key", "").strip() or None
         now = time.time()
+        blocked = self._provider_wait_response()
         if idem:
             existing = self.bridge.db.execute("SELECT * FROM api_runs WHERE idempotency_key=?", (idem,)).fetchone()
             if existing:
-                ex_run_id = existing["run_id"]
-                ex_status = existing["status"]
-                ex_age = now - float(existing["updated_at"] or existing["created_at"] or 0.0)
-                active_sets = getattr(self, "_active_api_runs", set())
-                if not self._is_memory_review_run(session_id, prompt) and (
-                    ex_status == "failed" or (ex_status in ("started", "queued", "running") and ex_run_id not in active_sets and ex_age > 5.0)
-                ):
+                ex_run_id, ex_status = existing["run_id"], existing["status"]
+                session_id = payload.get("session_id") or existing["session_id"]
+                if existing["session_id"] != session_id:
+                    return web.json_response({"error": {"code": "operation_conflict"}}, status=409)
+                if payload.get("resume_failed_at") is not None:
+                    # Replay the original payload. A lost recovery ACK cannot reopen a later failure.
+                    prompt = existing["input_text"]
+                elif existing["input_text"] != prompt and session_id.startswith("momo-summary-"):
+                    return web.json_response({"error": {"code": "operation_conflict"}}, status=409)
+                resumable = ex_status == "failed" and (existing["provider_issue"] or background_issue_kind(existing["error_text"]))
+                resume = resumable and payload.get("resume_failed_at") == existing["updated_at"]
+                # Non-summary direct clients also retry ordinary failures using their original key.
+                ordinary_retry = (not resumable and ex_status == "failed"
+                                  and not session_id.startswith("momo-summary-")
+                                  and not self._is_memory_review_run(session_id, prompt))
+                if resume or ordinary_retry:
+                    if blocked is not None:
+                        return blocked
                     with self.bridge.db:
                         self.bridge.db.execute(
-                            "UPDATE api_runs SET session_id=?, input_text=?, status='started', output_text=NULL, error_text=NULL, updated_at=? WHERE run_id=?",
-                            (session_id, prompt, now, ex_run_id),
+                            "UPDATE api_runs SET status='started',output_text=NULL,error_text=NULL,provider_issue=NULL,updated_at=? WHERE run_id=?",
+                            (now, ex_run_id),
                         )
                     asyncio.create_task(self._execute_direct_api_run(ex_run_id, prompt, session_id=session_id))
-                    return web.json_response(
-                        {"run_id": ex_run_id, "session_id": session_id, "status": "started"},
-                        status=202,
-                    )
-                return web.json_response(
-                    {"run_id": ex_run_id, "session_id": existing["session_id"], "status": ex_status},
-                    status=202,
-                )
+                    ex_status = "started"
+                return web.json_response({"run_id": ex_run_id, "session_id": session_id, "status": ex_status}, status=202)
+        if blocked is not None:
+            return blocked
+        if payload.get("resume_failed_at") is not None:
+            return web.json_response({"error": {"code": "missing_failed_run"}}, status=409)
         run_id = "run_sa_" + uuid.uuid4().hex
         with self.bridge.db:
             self.bridge.db.execute(
-                "INSERT INTO api_runs VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO api_runs(run_id,idempotency_key,session_id,input_text,status,output_text,error_text,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 (run_id, idem, session_id, prompt, "started", None, None, now, now),
             )
         asyncio.create_task(self._execute_direct_api_run(run_id, prompt, session_id=session_id))
@@ -3625,6 +3699,7 @@ class SuperAgentGateway:
                     "updated_at": row["updated_at"],
                     "output": row["output_text"],
                     "error": err_text,
+                    "provider_issue": (row["provider_issue"] or background_issue_kind(err_text)) if status == "failed" else None,
                 }
             )
         chat_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -3716,7 +3791,9 @@ class SuperAgentGateway:
         self._active_api_runs.add(run_id)
         stop_review = threading.Event()
         is_mem_review = self._is_memory_review_run(session_id, prompt)
+        run_provider = self._background_provider()
         try:
+            require_background_provider(self.data, run_provider)
             if is_mem_review:
                 loop = asyncio.get_running_loop()
                 async with asyncio.timeout(360) as idle_timeout:
@@ -3747,19 +3824,25 @@ class SuperAgentGateway:
                     "UPDATE api_runs SET status='completed', output_text=?, updated_at=? WHERE run_id=?",
                     (text, time.time(), run_id),
                 )
-            self._clear_provider_notice_if_recovered()
+            self._clear_provider_notice_if_recovered(run_provider)
         except Exception as exc:
             log.warning("Direct /v1/runs execution failed (%s): %s", run_id, exc or repr(exc))
-            notice = self._record_provider_issue(exc)
-            err_code = notice["short_error"] if notice else "execution_failed"
+            notice = self._record_provider_issue(exc, provider=run_provider)
+            if isinstance(exc, BackgroundProviderPaused):
+                err_code = {"quota": "额度已用完", "rate_limit": "当前请求较忙",
+                            "unavailable": "model_unavailable", "auth": "登录状态已过期"}[exc.hold["kind"]]
+            elif notice:
+                err_code = notice["short_error"]
+            else:
+                err_code = "model_unavailable" if background_issue_kind(exc) == "unavailable" else "execution_failed"
             if isinstance(exc, RepeatedToolRead):
                 err_code = STALLED_REVIEW
             elif isinstance(exc, InvalidReviewReceipt):
                 err_code = InvalidReviewReceipt.code
             with self.bridge.db:
                 self.bridge.db.execute(
-                    "UPDATE api_runs SET status='failed', error_text=?, updated_at=? WHERE run_id=?",
-                    (err_code, time.time(), run_id),
+                    "UPDATE api_runs SET status='failed', error_text=?, provider_issue=?, updated_at=? WHERE run_id=?",
+                    (err_code, background_issue_kind(exc), time.time(), run_id),
                 )
             if notice is not None:
                 with suppress(Exception):
@@ -4404,6 +4487,8 @@ class SuperAgentGateway:
 
         llm = resolve_superagent_llm(self.data)
         provider = llm["dsh_provider"]
+        scope = provider_scope(self.data, provider, base_url=llm["base_url"])
+        require_background_provider(self.data, scope)
         model_id = llm["model_id"]
         system_prompt, tool_specs, run_tool = self._build_memory_review_session(session_id)
 
@@ -4419,6 +4504,7 @@ class SuperAgentGateway:
             return result
 
         def check_round():
+            require_background_provider(self.data, scope)
             check_active()
             check_read_progress(messages)
             if heartbeat is not None:
@@ -4461,7 +4547,7 @@ class SuperAgentGateway:
 
             token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
             is_oauth = _is_oauth_token(token)
-            with build_anthropic_client(token, llm["base_url"], timeout=120) as client:
+            with background_provider_request(self.data, scope), build_anthropic_client(token, llm["base_url"], timeout=120) as client:
                 while True:
                     check_round()
                     kwargs = build_anthropic_kwargs(
@@ -4516,14 +4602,14 @@ class SuperAgentGateway:
             from agent.process_bootstrap import build_keepalive_http_client
 
             token = llm["env"]["MOMO_LLM_API_KEY"]
-            client_kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=1)
+            client_kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
             transport = build_keepalive_http_client(base_url=llm["base_url"])
             if transport is not None:
                 client_kwargs["http_client"] = transport
             apply_required_codex_headers(client_kwargs, access_token=token, base_url=llm["base_url"])
             client_ctx = OpenAI(**client_kwargs)
         else:
-            client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90)
+            client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90, max_retries=0)
 
         from urllib.parse import urlsplit
 
@@ -4531,7 +4617,7 @@ class SuperAgentGateway:
             provider == "openai-codex"
             or (urlsplit(str(llm.get("base_url") or "")).hostname or "").lower() == "api.openai.com"
         )
-        with client_ctx as client:
+        with background_provider_request(self.data, scope), client_ctx as client:
             if use_responses_api:
                 from agent.auxiliary_client import _CodexCompletionsAdapter
 

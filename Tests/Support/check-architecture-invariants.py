@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import ast
 import re
 import sys
 
@@ -202,6 +203,21 @@ def main() -> int:
     m416 = re.search(r"send_response\(416\)[\s\S]{0,240}end_headers\(\)", ctx)
     check(bool(m416 and "Content-Length" in m416.group(0)),
           "context_server.py: HTTP 416 response must send explicit Content-Length for HTTP/1.1 keep-alive")
+
+    # Direct background OpenAI clients must give retry ownership to the durable queue.
+    for file in (
+        "Runtime/superagent_gateway.py",
+        "Runtime/backends/direct_http/oneshot.py",
+        "Context/interest_reading.py",
+        "Runtime/life_illustration_generator.py",
+    ):
+        module = ast.parse(read("Apps/MacApp/" + file))
+        for node in ast.walk(module):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "OpenAI":
+                if any(arg.arg is None for arg in node.keywords):
+                    continue  # Configured kwargs also carry provider-specific headers and transports.
+                check(any(arg.arg == "max_retries" and isinstance(arg.value, ast.Constant) and arg.value.value == 0
+                          for arg in node.keywords), f"{file}:{node.lineno}: background OpenAI client must disable SDK retries")
 
     # 2. Voiceprint schema init caching (avoid per-request executescript)
     vp = read("Apps/MacApp/Context/voiceprint_store.py")
@@ -506,7 +522,9 @@ def main() -> int:
     check("timeline-cache-v1.json" in timeline_model
           and "func preloadAdjacentDays(" in timeline_model
           and "loaded.archive == currentRevision" in timeline_model
-          and "queueSummaries(filtered, reload: false)" in timeline_model,
+          and "hydrateCachedSummaries(for: filtered)" in timeline_model
+          and "queueSummaries([value])" in timeline_model
+          and not re.search(r"queueSummaries\((?:filtered|(?:currentW|w)indows)\b", timeline_model),
           "TimelineModel.swift: must persist local timeline-cache-v1.json, preload adjacent days, reuse unchanged day in loadWindow, and avoid full-day reload storm on summary completion")
     check("awaitRemoteSync: Bool = false" in phone_runtime,
           "PhoneRuntime.swift: refresh() must default awaitRemoteSync=false so cold start and foreground resume never block local transcripts on DERP")

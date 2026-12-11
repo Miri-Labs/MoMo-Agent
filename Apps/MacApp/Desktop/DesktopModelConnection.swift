@@ -100,6 +100,7 @@ struct DesktopModelAccount: Decodable, Sendable {
     let models: [String]
     let loginAvailable: Bool
     let quota: DesktopModelQuota?
+    var clearedNoticeID: String? = nil
 }
 
 extension DesktopModelProvider: Decodable {}
@@ -197,7 +198,7 @@ extension DesktopModel {
         }
     }
 
-    func modelCommand(_ command: String, provider: DesktopModelProvider, timeout: TimeInterval? = nil) async throws -> DesktopModelAccount {
+    func modelCommand(_ command: String, provider: DesktopModelProvider, timeout: TimeInterval? = nil, verifiedEndpoint: (url: URL, started: Date)? = nil) async throws -> DesktopModelAccount {
         try Task.checkCancellation()
         let loginID = modelLogin?.id
         let process = Process()
@@ -206,6 +207,10 @@ extension DesktopModel {
         process.arguments = isolation + ["-X", "pycache_prefix=" + dataDirectory.appendingPathComponent("runtime/bytecode").path,
                              repository.appendingPathComponent("Apps/MacApp/Runtime/model_setup.py").path,
                              command, "--provider", provider.rawValue, "--data-dir", dataDirectory.path]
+        if let verifiedEndpoint {
+            process.arguments? += ["--base-url", verifiedEndpoint.url.absoluteString,
+                                   "--probe-started", String(verifiedEndpoint.started.timeIntervalSince1970)]
+        }
         if command == "verify" { process.arguments? += ["--model", modelName] }
         if command == "login", let flow = modelLogin?.flow { process.arguments? += ["--flow", flow.rawValue] }
         process.environment = ProcessInfo.processInfo.environment.filter {

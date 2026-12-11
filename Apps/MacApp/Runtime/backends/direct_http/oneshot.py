@@ -20,10 +20,19 @@ def run_direct_http_oneshot(
     request: OneshotRequest,
 ) -> OneshotResponse:
     """Execute a single-turn completion via Codex Responses, Anthropic Messages, or OpenAI Chat Completions."""
+    from provider_notice import (
+        background_provider_request,
+        check_stream_failure,
+        provider_scope,
+        require_background_provider,
+    )
     from superagent_runtime import resolve_superagent_llm
 
-    llm = resolve_superagent_llm(Path(data_dir))
+    data = Path(data_dir)
+    llm = resolve_superagent_llm(data)
     provider = llm["dsh_provider"]
+    scope = provider_scope(data, provider, base_url=llm["base_url"])
+    require_background_provider(data, scope)
     model_id = request.model or llm["model_id"]
     timeout = float(request.timeout_seconds or 60.0)
     instructions = request.instructions or request.system_prompt or "Follow the user prompt accurately."
@@ -34,7 +43,7 @@ def run_direct_http_oneshot(
         from agent.process_bootstrap import build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
-        kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=timeout, max_retries=1)
+        kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=timeout, max_retries=0)
         transport = build_keepalive_http_client(base_url=llm["base_url"])
         if transport is not None:
             kwargs["http_client"] = transport
@@ -48,12 +57,13 @@ def run_direct_http_oneshot(
         )
         if request.reasoning_effort:
             create_kwargs["reasoning"] = {"effort": request.reasoning_effort}
-        with OpenAI(**kwargs) as client:
+        with background_provider_request(data, scope), OpenAI(**kwargs) as client:
             with client.responses.create(**create_kwargs) as stream:
                 chunks: list[str] = []
                 for event in stream:
                     if request.stop is not None and request.stop.is_set():
                         raise InterruptedError("cancelled")
+                    check_stream_failure(event)
                     if event.type == "response.output_text.delta":
                         chunks.append(event.delta)
                 return OneshotResponse(text="".join(chunks).strip(), model=model_id)
@@ -76,7 +86,7 @@ def run_direct_http_oneshot(
             is_oauth=_is_oauth_token(token),
             base_url=llm["base_url"],
         )
-        with build_anthropic_client(token, llm["base_url"], timeout=timeout) as client:
+        with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=timeout) as client:
             resp = client.messages.create(**kwargs)
         text = "".join(getattr(block, "text", "") for block in resp.content).strip()
         return OneshotResponse(text=text, model=model_id)
@@ -87,7 +97,12 @@ def run_direct_http_oneshot(
     if request.system_prompt:
         messages.append({"role": "system", "content": request.system_prompt})
     messages.append({"role": "user", "content": request.prompt})
-    with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=timeout) as client:
+    with background_provider_request(data, scope), OpenAI(
+        api_key=llm["env"]["MOMO_LLM_API_KEY"],
+        base_url=llm["base_url"],
+        timeout=timeout,
+        max_retries=0,
+    ) as client:
         resp = client.chat.completions.create(
             model=model_id,
             messages=messages,
@@ -109,10 +124,14 @@ def run_direct_http_curator_loop(
     stop: threading.Event | None = None,
 ) -> str:
     """Bounded multi-turn direct-HTTP tool loop for Today Interest Reading curation."""
+    from provider_notice import background_provider_request, provider_scope, require_background_provider
     from superagent_runtime import resolve_superagent_llm
 
-    llm = resolve_superagent_llm(Path(data_dir))
+    data = Path(data_dir)
+    llm = resolve_superagent_llm(data)
     provider = llm["dsh_provider"]
+    scope = provider_scope(data, provider, base_url=llm["base_url"])
+    require_background_provider(data, scope)
     model_id = llm["model_id"]
 
     messages: list[dict[str, Any]] = [
@@ -197,6 +216,7 @@ def run_direct_http_curator_loop(
         return [x for x in ordered if x is not None]
 
     def check_stop() -> None:
+        require_background_provider(data, scope)
         if stop is not None and stop.is_set():
             raise RuntimeError("interest reading generation cancelled")
 
@@ -206,7 +226,7 @@ def run_direct_http_curator_loop(
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
         is_oauth = _is_oauth_token(token)
-        with build_anthropic_client(token, llm["base_url"], timeout=90) as client:
+        with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=90) as client:
             for round_idx in range(max_rounds):
                 check_stop()
                 tools_for_turn = tools if round_idx < max_rounds - 1 else None
@@ -256,20 +276,20 @@ def run_direct_http_curator_loop(
         from agent.process_bootstrap import build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
-        client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=1)
+        client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
         transport = build_keepalive_http_client(base_url=llm["base_url"])
         if transport is not None:
             client_kwargs["http_client"] = transport
         apply_required_codex_headers(client_kwargs, access_token=token, base_url=llm["base_url"])
         client_ctx = OpenAI(**client_kwargs)
     else:
-        client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90)
+        client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90, max_retries=0)
 
     use_responses_api = (
         provider == "openai-codex"
         or (urllib.parse.urlsplit(str(llm.get("base_url") or "")).hostname or "").lower() == "api.openai.com"
     )
-    with client_ctx as client:
+    with background_provider_request(data, scope), client_ctx as client:
         if use_responses_api:
             from agent.auxiliary_client import _CodexCompletionsAdapter
 

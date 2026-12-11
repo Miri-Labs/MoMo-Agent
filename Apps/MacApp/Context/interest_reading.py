@@ -2609,6 +2609,7 @@ def _make_subscribed_cover_generator(
         log.debug("CodexIllustrationGenerator unavailable for reading covers", exc_info=True)
         return None
 
+    from provider_notice import BackgroundProviderPaused
     gen = CodexIllustrationGenerator(data_dir)
     try:
         avail = gen.availability()
@@ -2629,6 +2630,8 @@ def _make_subscribed_cover_generator(
                 topic_slug=str(item.get("topic_slug") or ""),
                 request_id=f"reading-cover-{item_id}",
             )
+        except BackgroundProviderPaused:
+            raise
         except Exception as exc:
             log.warning("Subscribed cover generation failed for %s: %s", item_id, exc)
             return None
@@ -2658,13 +2661,19 @@ def fill_missing_covers(
         return 0
 
     filled = 0
+    from provider_notice import BackgroundProviderPaused
+    paused = threading.Event()
     update_lock = threading.Lock()
 
     def _run_one(idx: int) -> tuple[int, str | None]:
-        if stop is not None and stop.is_set():
+        if paused.is_set() or (stop is not None and stop.is_set()):
             return idx, None
         item = items[idx]
-        raw_bytes = cover_generator(item)
+        try:
+            raw_bytes = cover_generator(item)
+        except BackgroundProviderPaused:
+            paused.set()
+            return idx, None
         if not raw_bytes:
             return idx, None
         item_id = str(item.get("id") or f"item_{idx}")
