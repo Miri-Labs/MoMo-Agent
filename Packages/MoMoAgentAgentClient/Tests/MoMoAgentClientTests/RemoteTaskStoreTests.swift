@@ -591,6 +591,33 @@ final class RemoteTaskStoreTests: XCTestCase {
         XCTAssertEqual(reopened.draftAttachments.first?.data, payload)
         XCTAssertEqual(reopened.draftAttachments.last?.preview, preview)
     }
+
+    func testNonTransientPrepareSubmissionFailureStopsAutoRetryUntilExplicitCheckAgain() async throws {
+        let state = DeliveryScenario()
+        DeliveryProtocol.install(state)
+        let (file, connection, client, store) = try setup()
+        store.setDraft("帮我推进这项待办：[原音](momoagent://source/3833295f-368f-4ded-8da8-d2e6f65a04f2/e1dda964-7f96-4f1c-856b-cb97bc4b23c0)")
+        let id = try store.enqueue()
+        var preparations = 0
+        store.prepareSubmission = { _ in
+            preparations += 1
+            throw NSError(domain: "SyncError", code: 1, userInfo: [NSLocalizedDescriptionKey: "引用的录音稿已变化，请从转录页重新选择，任务尚未发送。"])
+        }
+        for _ in 0..<3 { await store.refresh() }
+        XCTAssertEqual(preparations, 1, "A non-transient delivery failure must not spin-retry on every foreground poll")
+        XCTAssertTrue(store.tasks.first?.deliveryFailed == true)
+        XCTAssertTrue(state.submissions.isEmpty)
+
+        // Reopening after a fix/restart must not silently auto-send an already failed task without user retry.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        reopened.prepareSubmission = { _ in }
+        await reopened.refresh()
+        XCTAssertTrue(state.submissions.isEmpty, "Failed task must wait for explicit user retry rather than silently sending on refresh")
+
+        await reopened.checkAgain(id: id)
+        XCTAssertEqual(state.submissions.count, 1, "Explicit checkAgain must submit the previously failed task")
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {

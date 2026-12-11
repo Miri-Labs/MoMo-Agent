@@ -732,19 +732,32 @@ final class PhoneContextSync {
                 }
             }
         }
+        guard hasSourceLinks else { return }
         let expression = try NSRegularExpression(pattern: "momoagent://source/[^\\s)\\]>]+")
+        var syncedInlineSessions: Set<UUID> = []
         for match in expression.matches(in: input, range: NSRange(input.startIndex..., in: input)) {
-            guard let range = Range(match.range, in: input), let url = URLComponents(string: String(input[range])) else { throw SyncError.sourceChanged }
-            let parts = url.path.split(separator: "/"), query = url.queryItems ?? []
-            guard parts.count == 2, let session = UUID(uuidString: String(parts[0])), let span = UUID(uuidString: String(parts[1])),
-                  let version = query.first(where: { $0.name == "version" })?.value.flatMap(Int64.init),
-                  let generation = query.first(where: { $0.name == "generation" })?.value.flatMap(Int64.init) else { throw SyncError.sourceChanged }
+            guard let range = Range(match.range, in: input),
+                  let url = URLComponents(string: String(input[range])) else { continue }
+            let parts = url.path.split(separator: "/")
+            guard let firstPart = parts.first, let session = UUID(uuidString: String(firstPart)) else { continue }
+            guard syncedInlineSessions.insert(session).inserted else { continue }
             if macOwnedSessions.contains(session) { continue }
-            let recording = try await archive.recordingSummary(sessionID: session)
-            let source = try await stage(recording)
-            guard source.envelope.version >= version, source.envelope.generation == generation,
-                  source.envelope.spans.contains(where: { $0.id == span.uuidString.lowercased() }) else { throw SyncError.sourceChanged }
-            try await deliver(source)
+            do {
+                let recording = try await archive.recordingSummary(sessionID: session)
+                let source = try await stage(recording)
+                if source.receipt == nil {
+                    try await deliver(source)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if AgentTransportFailure.isCancelled(error) { throw CancellationError() }
+                // Inline `momoagent://source/...` links in free-form text (Today todos, quoted replies,
+                // memory excerpts) are best-effort sync hints, never strict recording attachments:
+                // missing query params, Mac-owned/deleted sessions, or updated transcripts must never
+                // block sending the user's message.
+                continue
+            }
         }
     }
 
