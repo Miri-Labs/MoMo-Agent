@@ -563,6 +563,34 @@ final class RemoteTaskStoreTests: XCTestCase {
         XCTAssertEqual(reopenedAfterConsolidation.tasks.last?.run?.runID, "run-one")
         _ = store
     }
+
+    func testAddAttachmentsAsyncPersistsOffMainActorAndSurvivesReload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(
+            workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+            baseURL: URL(string: "https://agent.test")!
+        )
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "secret", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+
+        let payload = Data(repeating: 0xAB, count: 64 * 1024)
+        let preview = Data(repeating: 0xCD, count: 4 * 1024)
+        let photo1 = AgentAttachment(name: "photo1.jpg", kind: .image, mediaType: "image/jpeg", byteCount: payload.count, data: payload, preview: preview)
+        let photo2 = AgentAttachment(name: "photo2.jpg", kind: .image, mediaType: "image/jpeg", byteCount: payload.count, data: payload, preview: preview)
+
+        try await store.addAttachmentsAsync([photo1, photo2])
+        XCTAssertEqual(store.draftAttachments.map(\.id), [photo1.id, photo2.id])
+        XCTAssertEqual(store.outboxSidecarWriteCount, 1)
+
+        // Cold reopen before consolidation must recover both attachments from tasks.json.outbox.
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopened.draftAttachments.map(\.id), [photo1.id, photo2.id])
+        XCTAssertEqual(reopened.draftAttachments.first?.data, payload)
+        XCTAssertEqual(reopened.draftAttachments.last?.preview, preview)
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {

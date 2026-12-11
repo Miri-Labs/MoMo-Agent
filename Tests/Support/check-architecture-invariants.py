@@ -242,6 +242,25 @@ def main() -> int:
         check(f"'{route}'" in access or f'"{route}"' in access,
               f"access_server.py: missing phone-link.log route for {route}")
 
+    # 8b. Dynamic bijection: every exact static route in TailnetDiagnostics.category(_:) must match
+    #     access_server.py public_application routes (and vice versa), preventing one-sided observability drift.
+    m_diag_cat = re.search(r"static func category\(_ url: URL\?\) -> String\? \{([\s\S]*?)^\s*default:", diag, re.M)
+    m_access_routes = re.search(r"routes = \{([\s\S]*?)\}", access)
+    check(bool(m_diag_cat and m_access_routes),
+          "TailnetDiagnostics.swift / access_server.py: could not locate route observability allowlists")
+    if m_diag_cat and m_access_routes:
+        diag_exact = set(re.findall(r'case "(/[^"]+)":', m_diag_cat.group(1)))
+        access_exact = set(re.findall(r"""['"](/[^'"]+)['"]""", m_access_routes.group(1)))
+        check(len(diag_exact) >= 20 and diag_exact == access_exact,
+              f"TailnetDiagnostics.swift vs access_server.py route observability mismatch: "
+              f"only_in_swift={sorted(diag_exact - access_exact)}, only_in_mac={sorted(access_exact - diag_exact)}")
+
+    # 8c. Chat renderer raw-HTML escape invariant: marked.use must keep escaping raw HTML tokens so
+    #     model output cannot inject live <pre><code class="language-momo-choices"> or raw DOM tags.
+    chat_js_early = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    check("html(token) { return escape(token.text); }" in chat_js_early,
+          "chat.js: marked renderer must escape raw HTML tokens via html(token) { return escape(token.text); }")
+
     # 9. Retention reclaim must require verified upload_state = 'uploaded' + remote_sha256 + j.state = 'complete'
     retention = read("Packages/MoMoAgentKit/Sources/MoMoArchive/Retention.swift")
     check("func pruneUploadedMacAudio(" in retention
@@ -496,8 +515,13 @@ def main() -> int:
           and "isScrollEnabled = shouldScroll" not in composer_surface
           and "supportsAdaptiveImageGlyph = false" in composer_surface
           and "guard !isMarked else { return }" in composer_surface
-          and "private func scheduleFocus(" in composer_surface,
-          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
+          and "private func scheduleFocus(" in composer_surface
+          and "contentBottomConstraint" in composer_surface
+          and "contentHost.view.bottomAnchor.constraint(equalTo: composerBar.topAnchor" not in composer_surface
+          and "preferredAssetRepresentationMode = .current" in composer_surface
+          and "withThrowingTaskGroup" in composer_surface
+          and "addAttachmentsAsync(" in composer_surface,
+          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, decoupled contentHost (no keyboard/composer frame resize), concurrent native-format photo import, off-MainActor addAttachmentsAsync, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
     check("NonFocusableAvatarWKWebView" in personal_agent_brand
           and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
           "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
@@ -1270,7 +1294,31 @@ def main() -> int:
         "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
     )
 
-    # 33. Pluggable AGY ACP security invariants & momo_cli.py allow_abbrev=False enforcement
+    # 33. Horizontal day-pager prepend anti-blank alignment + fresh-install audio restore & gzip invariants
+    check(
+        "expectedContentWidth" in library_view_swift
+        and "page.scrollTo(x: targetX)" in library_view_swift
+        and "Task { @MainActor in\n                        syncPagerToSelectedDayIfNeeded()" in library_view_swift
+        and "expectedContentWidth" in today_view_swift
+        and "scrollPosition.scrollTo(x: targetX)" in today_view_swift,
+        "LibraryView & TodayMagazineView: horizontal day pagers must verify contentWidth against days.count, defer geometry sync off-frame, and align via deterministic scrollTo(x:) when earlier days are prepended",
+    )
+    speech_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")
+    check(
+        "try? await client.sourceAudioChunks(" not in uploader
+        and "fetchRemoteAudioChunksForRestore(" in uploader
+        and "macRestoredPlaceholderSessions(" in uploader
+        and "upgradeRestoredSessionAudioChunks(" in uploader
+        and "public func sourceAudioChunks(sourceID: String, timeout: TimeInterval = 30)" in speech_client_swift
+        and "bypassDataChannel: true" in speech_client_swift.split("public func sourceAudioChunks(")[1][:400],
+        "AudioUploadCoordinator & SpeechBackendClient: sourceAudioChunks must set explicit timeout + bypassDataChannel, never swallow cancellation/transport failures via try?, and self-heal unverified placeholder sessions",
+    )
+    check(
+        "path == '/context/v1/audio/chunks' and request.method == 'GET'" in access,
+        "access_server.py: GET /context/v1/audio/chunks must enable gzip compression so full-day chunk lists stay well below Relay 512 KB cap",
+    )
+
+    # 34. Pluggable AGY ACP security invariants & momo_cli.py allow_abbrev=False enforcement
     agy_acp = read("Apps/MacApp/Runtime/backends/agy/acp_client.py")
     m_build_cmd = re.search(r"def _build_command\(self\)\s*->\s*list\[str\]:[\s\S]{0,1600}?\n        return cmd", agy_acp)
     check(

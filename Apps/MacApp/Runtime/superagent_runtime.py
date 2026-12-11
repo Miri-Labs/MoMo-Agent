@@ -395,10 +395,45 @@ def _atomic_private(path: Path, text: str, mode: int = 0o600) -> None:
     temporary.replace(path)
 
 
+def bundled_node() -> Path | None:
+    manifest = REPOSITORY / "runtime-manifest.json"
+    if not manifest.exists():
+        return None
+    executable = REPOSITORY / "node/bin/node"
+    if not os.access(executable, os.X_OK):
+        return None
+    return executable
+
+
+def bundled_superagent_dir() -> Path | None:
+    manifest = REPOSITORY / "runtime-manifest.json"
+    if not manifest.exists():
+        return None
+    runner = REPOSITORY / "superagent"
+    marker = runner / "prepared.json"
+    binary = runner / "node_modules/.bin/dsh"
+    installed_bundle = runner / "node_modules/dsh-superagent/lib/index.js"
+    if not marker.is_file() or not os.access(binary, os.X_OK) or not installed_bundle.is_file():
+        return None
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    fingerprint = superagent_fingerprint()
+    if _superagent_identity(record) != _superagent_identity(fingerprint):
+        return None
+    if hashlib.sha256(installed_bundle.read_bytes()).hexdigest() != fingerprint["bundle_sha256"]:
+        return None
+    return runner
+
+
 def node_environment(base_env: dict[str, str]) -> dict[str, str]:
-    """Ensure Finder-launched desktop processes resolve Homebrew/local node, pnpm, and env proxies."""
+    """Ensure Finder-launched desktop processes resolve bundled Node first, then local node/pnpm and env proxies."""
     env = dict(base_env)
-    extra_paths = [
+    extra_paths: list[str] = []
+    if (embedded := bundled_node()) is not None:
+        extra_paths.append(str(embedded.parent))
+    extra_paths.extend([
         str(Path.home() / ".local/bin"),
         str(Path.home() / "Library/pnpm"),
         str(Path.home() / ".local/share/pnpm"),
@@ -408,7 +443,7 @@ def node_environment(base_env: dict[str, str]) -> dict[str, str]:
         "/bin",
         "/usr/sbin",
         "/sbin",
-    ]
+    ])
     existing = [entry for entry in env.get("PATH", "").split(":") if entry]
     merged: list[str] = []
     for item in [*extra_paths, *existing]:
@@ -462,7 +497,13 @@ def superagent_runner_dir(data: Path) -> Path:
     return Path(data) / "runtime/superagent"
 
 
+def active_superagent_runner_dir(data: Path) -> Path:
+    return bundled_superagent_dir() or superagent_runner_dir(data)
+
+
 def prepared_dsh_binary(data: Path) -> Path:
+    if (embedded := bundled_superagent_dir()) is not None:
+        return embedded / "node_modules/.bin/dsh"
     runner = superagent_runner_dir(data)
     marker = runner / "prepared.json"
     binary = runner / "node_modules/.bin/dsh"
@@ -517,7 +558,10 @@ def prepare_superagent(
     base_env: dict[str, str],
     progress: Callable[[str], None] = lambda phase: None,
 ) -> None:
-    """Install @deepseek-ai/dsh + Vendor/SuperAgent into <data>/runtime/superagent."""
+    """Use the bundled SuperAgent runtime if present, else install @deepseek-ai/dsh + Vendor/SuperAgent."""
+    if bundled_node() is not None and bundled_superagent_dir() is not None:
+        progress("ready")
+        return
     env = node_environment(base_env)
     node = shutil.which("node", path=env["PATH"])
     pnpm = shutil.which("pnpm", path=env["PATH"])
@@ -805,9 +849,9 @@ def prepare_dsh_instance(
     )
     _atomic_private(cli_wrapper, cli_script, 0o700)
 
-    # Keep plugin-manager installs in the user's profile. The prepared runner owns
+    # Keep plugin-manager installs in the user's profile. The prepared (or bundled) runner owns
     # the bundled SuperAgent, while DSH resolves base and web from its installation.
-    installed = superagent_runner_dir(data) / "node_modules"
+    installed = active_superagent_runner_dir(data) / "node_modules"
     manifest = profile_dir / "package.json"
     bundles = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-superagent"]
     package = json.loads(manifest.read_text()) if manifest.exists() else {"name": "dsh-profile-momo", "private": True}
@@ -831,9 +875,13 @@ def prepare_dsh_instance(
         if (len(parts) != 1 and not scoped) or any(part in ("", ".", "..") for part in parts):
             raise ValueError(f"Invalid package name in Harness profile: {name}")
         entry = modules / name
-        if not entry.exists() and not entry.is_symlink() and (name == "dsh-superagent" or (installed / name).exists()):
+        target = installed / name
+        if name == "dsh-superagent" and entry.is_symlink():
+            if os.readlink(entry) != str(target):
+                entry.unlink()
+        if not entry.exists() and not entry.is_symlink() and (name == "dsh-superagent" or target.exists()):
             entry.parent.mkdir(exist_ok=True)
-            entry.symlink_to(installed / name, target_is_directory=True)
+            entry.symlink_to(target, target_is_directory=True)
     if update_manifest or missing:
         _atomic_private(manifest, json.dumps(package, ensure_ascii=False, indent=2) + "\n", 0o600)
     if not (profile_dir / "cordis.yml").exists():

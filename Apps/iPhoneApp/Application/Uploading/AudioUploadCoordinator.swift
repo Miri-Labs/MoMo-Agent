@@ -1762,30 +1762,20 @@ final class AudioUploadCoordinator {
                 }.value
                 if !inputs.isEmpty {
                     if restoreIfMissing {
-                        let remoteChunks: [MacRemoteAudioChunkInput]
-                        if let chunkResponse = try? await client.sourceAudioChunks(sourceID: currentSource.id) {
-                            remoteChunks = chunkResponse.chunks.compactMap { item in
-                                guard item.exists, let cid = UUID(uuidString: item.chunkId) else { return nil }
-                                return MacRemoteAudioChunkInput(
-                                    chunkID: cid,
-                                    sequence: item.chunkSeq,
-                                    recordedAt: Date(timeIntervalSince1970: item.recordedAt),
-                                    durationSeconds: item.durationSec,
-                                    codec: item.codec,
-                                    byteCount: Int64(max(1, item.byteSize)),
-                                    existsOnMac: item.exists
-                                )
-                            }
-                        } else {
-                            remoteChunks = []
-                        }
+                        let remoteChunks = try await fetchRemoteAudioChunksForRestore(
+                            sourceID: currentSource.id,
+                            client: client,
+                            timeout: timeout
+                        )
+                        try Task.checkCancellation()
                         try await archive.restoreMacRemoteSession(
                             sessionID: sessionUUID,
                             remoteSourceID: currentSource.id,
                             spans: inputs,
                             remoteAudioChunks: remoteChunks,
                             macGeneration: macGen,
-                            macVersion: macVer
+                            macVersion: macVer,
+                            audioLookupConfirmed: true
                         )
                     } else {
                         try await archive.cacheMacRemoteTranscript(
@@ -2002,7 +1992,41 @@ final class AudioUploadCoordinator {
                 return
             }
 
-            // 2. Settle uploaded chunks (`done` / `silent` / `failed`, plus re-queue if Mac reports `uploaded: false`).
+            // 2. Self-heal any previously restored placeholder sessions whose initial audio-chunk lookup
+            // was interrupted before this fix; confirmed audio-less sessions are marked once and skipped thereafter.
+            if !quickBackground && !Task.isCancelled,
+               let placeholders = try? await archive.macRestoredPlaceholderSessions(limit: 8),
+               !placeholders.isEmpty {
+                for placeholder in placeholders {
+                    if Task.isCancelled { break }
+                    do {
+                        let remoteChunks = try await fetchRemoteAudioChunksForRestore(
+                            sourceID: placeholder.remoteSourceID,
+                            client: client,
+                            timeout: sourceTextTimeout
+                        )
+                        try Task.checkCancellation()
+                        if remoteChunks.isEmpty {
+                            try? await archive.markMacRestoredAudioUnavailable(sessionID: placeholder.sessionID)
+                        } else if try await archive.upgradeRestoredSessionAudioChunks(
+                            sessionID: placeholder.sessionID,
+                            remoteSourceID: placeholder.remoteSourceID,
+                            remoteAudioChunks: remoteChunks
+                        ) {
+                            pendingUIRefresh = true
+                        }
+                    } catch {
+                        if Task.isCancelled || AgentTransportFailure.isCancelled(error) { break }
+                        if case AgentClientError.http(401, _, _, _) = error {
+                            throw error
+                        }
+                        logger.debug("Deferred placeholder audio backfill for \(placeholder.remoteSourceID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        break
+                    }
+                }
+            }
+
+            // 3. Settle uploaded chunks (`done` / `silent` / `failed`, plus re-queue if Mac reports `uploaded: false`).
             // Only settle `"done"` for sessions whose transcripts are confirmed synced (or already present locally)
             // so pending recordings never vanish from the timeline before their transcript spans arrive.
             if !Task.isCancelled {
@@ -2084,6 +2108,34 @@ final class AudioUploadCoordinator {
 
         if pendingUIRefresh {
             await onTranscriptsUpdated()
+        }
+    }
+
+    private func fetchRemoteAudioChunksForRestore(
+        sourceID: String,
+        client: AgentClient,
+        timeout: TimeInterval
+    ) async throws -> [MacRemoteAudioChunkInput] {
+        do {
+            let chunkResponse = try await client.sourceAudioChunks(sourceID: sourceID, timeout: timeout)
+            return chunkResponse.chunks.compactMap { item in
+                guard item.exists, let cid = UUID(uuidString: item.chunkId) else { return nil }
+                return MacRemoteAudioChunkInput(
+                    chunkID: cid,
+                    sequence: item.chunkSeq,
+                    recordedAt: Date(timeIntervalSince1970: item.recordedAt),
+                    durationSeconds: item.durationSec,
+                    codec: item.codec,
+                    byteCount: Int64(max(1, item.byteSize)),
+                    existsOnMac: item.exists
+                )
+            }
+        } catch let error as AgentClientError {
+            if case .http(let status, _, _, _) = error, status == 404 || status == 405 || status == 501 {
+                // Legacy Mac servers without GET /context/v1/audio/chunks still restore searchable transcripts.
+                return []
+            }
+            throw error
         }
     }
 
