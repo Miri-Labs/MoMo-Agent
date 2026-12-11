@@ -5,6 +5,7 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 """
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import ast
 import re
@@ -27,6 +28,173 @@ def check(condition: bool, message: str) -> None:
         FAILURES.append(message)
 
 
+_SENSITIVE_DATA_VAR_NAMES = frozenset({
+    "data",
+    "_data",
+    "data_dir",
+    "_data_dir",
+    "agent_data",
+    "_agent_data",
+    "momo_data",
+    "_momo_data",
+})
+_SENSITIVE_DATA_ATTR_NAMES = frozenset({"data", "data_dir", "_data", "_data_dir"})
+
+
+def _ast_references_data_root(node: ast.AST, tainted_vars: frozenset[str] = frozenset()) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and (sub.id in _SENSITIVE_DATA_VAR_NAMES or sub.id in tainted_vars):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in _SENSITIVE_DATA_ATTR_NAMES:
+            return True
+    return False
+
+
+def _extract_assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_extract_assigned_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.extend(_extract_assigned_names(target.value))
+    return names
+
+
+def _walk_without_nested_stmts(node: ast.AST):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.stmt):
+            continue
+        yield from _walk_without_nested_stmts(child)
+
+
+def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
+    """AST-based check ensuring `backends/agy/` never passes data roots via `add_dirs=` or `--add-dir`.
+
+    Tracks bare sensitive data-dir names (`data`, `data_dir`, `agent_data`, `momo_data`),
+    chained attribute accesses (`self.gateway.data`, `gw.data_dir`), intra-function local
+    variable aliases (`dirs = (self.data,); ... add_dirs=dirs`), and raw `--add-dir` flags.
+    """
+    tree = ast.parse(source, filename=rel)
+    docstring_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docstring_ids.add(id(first.value))
+
+    violations: list[str] = []
+    is_acp_client = rel.endswith("/acp_client.py") or rel == "acp_client.py"
+
+    def _is_add_dirs_target(target: ast.AST) -> bool:
+        return (
+            (isinstance(target, ast.Name) and target.id in ("add_dirs", "_add_dirs"))
+            or (isinstance(target, ast.Attribute) and target.attr in ("add_dirs", "_add_dirs"))
+        )
+
+    def _inspect_block(stmts: list[ast.stmt], tainted: set[str]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.ClassDef):
+                _inspect_block(stmt.body, set())
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Inherit outer tainted locals so closures aliasing outer data roots are caught too.
+                _inspect_block(stmt.body, set(tainted))
+                continue
+
+            stmt_nodes = list(_walk_without_nested_stmts(stmt))
+            cur_tainted = frozenset(tainted)
+
+            # 1. Check `add_dirs=` keyword args, walrus aliases, and list `.append`/`.extend` tainting.
+            for node in stmt_nodes:
+                if isinstance(node, ast.NamedExpr) and _ast_references_data_root(node.value, cur_tainted):
+                    tainted.add(node.target.id)
+                    cur_tainted = frozenset(tainted)
+                elif isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "add_dirs" and _ast_references_data_root(kw.value, cur_tainted):
+                            lineno = getattr(kw, "lineno", node.lineno)
+                            violations.append(
+                                f"{rel}:L{lineno}: add_dirs= must NEVER reference data roots (exposes api-key/auth.json/.env)"
+                            )
+                    if (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("append", "extend")
+                        and isinstance(node.func.value, ast.Name)
+                        and any(_ast_references_data_root(arg, cur_tainted) for arg in node.args)
+                    ):
+                        tainted.add(node.func.value.id)
+                        cur_tainted = frozenset(tainted)
+
+            # 2. Check direct assignments to `add_dirs`/`_add_dirs` AND propagate local aliases.
+            if isinstance(stmt, ast.Assign):
+                targets = [t for tgt in stmt.targets for t in (tgt.elts if isinstance(tgt, (ast.Tuple, ast.List)) else (tgt,))]
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if any(_is_add_dirs_target(t) for t in targets):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    for tgt in stmt.targets:
+                        tainted.update(_extract_assigned_names(tgt))
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+            elif isinstance(stmt, ast.AugAssign):
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+
+            # 3. Check every non-docstring `"--add-dir"` literal in the statement (and paired next statement).
+            add_dir_nodes = [
+                n
+                for n in stmt_nodes
+                if isinstance(n, ast.Constant)
+                and isinstance(n.value, str)
+                and "--add-dir" in n.value
+                and id(n) not in docstring_ids
+            ]
+            if add_dir_nodes:
+                lineno = getattr(add_dir_nodes[0], "lineno", getattr(stmt, "lineno", 0))
+                if not is_acp_client:
+                    violations.append(
+                        f"{rel}:L{lineno}: raw '--add-dir' literal outside acp_client.py is forbidden; use add_dirs=()"
+                    )
+                else:
+                    next_stmt_nodes = list(_walk_without_nested_stmts(stmts[idx + 1])) if idx + 1 < len(stmts) else []
+                    tainted_now = frozenset(tainted)
+                    if any(_ast_references_data_root(n, tainted_now) for n in (*stmt_nodes, *next_stmt_nodes)):
+                        violations.append(
+                            f"{rel}:L{lineno}: '--add-dir' must NEVER pass data roots"
+                        )
+
+            # 4. Recurse into nested control-flow statement blocks sharing this scope's local taint set.
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list) and sub and all(isinstance(x, ast.stmt) for x in sub):
+                    _inspect_block(sub, tainted)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _inspect_block(handler.body, tainted)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _inspect_block(case.body, tainted)
+
+    _inspect_block(tree.body, set())
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -37,7 +205,12 @@ def main() -> int:
           "context_server.py: HTTP 416 response must send explicit Content-Length for HTTP/1.1 keep-alive")
 
     # Direct background OpenAI clients must give retry ownership to the durable queue.
-    for file in ("Runtime/superagent_gateway.py", "Context/interest_reading.py", "Runtime/life_illustration_generator.py"):
+    for file in (
+        "Runtime/superagent_gateway.py",
+        "Runtime/backends/direct_http/oneshot.py",
+        "Context/interest_reading.py",
+        "Runtime/life_illustration_generator.py",
+    ):
         module = ast.parse(read("Apps/MacApp/" + file))
         for node in ast.walk(module):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "OpenAI":
@@ -1214,7 +1387,7 @@ def main() -> int:
         "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
     )
 
-    # 31. Horizontal day-pager prepend anti-blank alignment + fresh-install audio restore & gzip invariants
+    # 33. Horizontal day-pager prepend anti-blank alignment + fresh-install audio restore & gzip invariants
     check(
         "expectedContentWidth" in library_view_swift
         and "page.scrollTo(x: targetX)" in library_view_swift
@@ -1237,6 +1410,64 @@ def main() -> int:
         "path == '/context/v1/audio/chunks' and request.method == 'GET'" in access,
         "access_server.py: GET /context/v1/audio/chunks must enable gzip compression so full-day chunk lists stay well below Relay 512 KB cap",
     )
+
+    # 34. Pluggable AGY ACP security invariants & momo_cli.py allow_abbrev=False enforcement
+    agy_acp = read("Apps/MacApp/Runtime/backends/agy/acp_client.py")
+    m_build_cmd = re.search(r"def _build_command\(self\)\s*->\s*list\[str\]:[\s\S]{0,1600}?\n        return cmd", agy_acp)
+    check(
+        bool(
+            m_build_cmd
+            and '"--sandbox"' in m_build_cmd.group(0)
+            and '"--disable-telemetry"' in m_build_cmd.group(0)
+            and '"--include-default-customizations=false"' in m_build_cmd.group(0)
+        ),
+        "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
+    )
+    agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
+    for py_file in sorted(agy_dir.glob("*.py")):
+        rel = py_file.relative_to(ROOT).as_posix()
+        try:
+            FAILURES.extend(_find_unsafe_add_dir_violations(py_file.read_text(encoding="utf-8"), rel))
+        except SyntaxError as exc:
+            FAILURES.append(f"{rel}: syntax error during AST add_dirs invariant check: {exc}")
+    agy_policies = read("Apps/MacApp/Runtime/backends/agy/policies.py")
+    m_ro_tools = re.search(r"MOMO_MCP_READONLY_TOOLS\s*:\s*frozenset\[str\]\s*=\s*frozenset\(\{[\s\S]*?\}\)", agy_policies)
+    check(
+        bool(m_ro_tools and "momo_read_daily_evidence" not in m_ro_tools.group(0)),
+        "backends/agy/policies.py: MOMO_MCP_READONLY_TOOLS must NOT expose momo_read_daily_evidence (strictly confined to active momo-review-* Dream sessions)",
+    )
+    momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
+    try:
+        momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
+        parser_calls = 0
+        subparser_calls = 0
+        missing_abbrev: list[str] = []
+        for node in ast.walk(momo_cli_ast):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if fn_name not in ("ArgumentParser", "add_parser"):
+                continue
+            if fn_name == "ArgumentParser":
+                parser_calls += 1
+            else:
+                subparser_calls += 1
+            has_false = any(
+                kw.arg == "allow_abbrev" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_false:
+                missing_abbrev.append(f"{fn_name}@L{node.lineno}")
+        check(
+            parser_calls >= 1 and subparser_calls >= 20 and not missing_abbrev,
+            f"momo_cli.py: ArgumentParser and every sub.add_parser() must explicitly set allow_abbrev=False (missing: {missing_abbrev})",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"momo_cli.py: syntax error during AST invariant check: {exc}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

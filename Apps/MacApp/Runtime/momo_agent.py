@@ -181,10 +181,10 @@ def dependency_identity(record: dict) -> dict:
 def prepare(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
-    from superagent_runtime import prepare_superagent
+    from backends import AutoBackend
 
     _prepare_base_python(data, lambda phase: progress(phase) if phase != "ready" else None)
-    prepare_superagent(data, child_environment(data), progress=progress)
+    AutoBackend.from_config(data).prepare(data, child_environment(data), progress=progress)
 
 
 def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
@@ -270,10 +270,14 @@ def gateway(data: Path) -> None:
 def run_gateway(data: Path) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
-    from superagent_gateway import run_superagent_gateway
+    from backends import AutoBackend
 
-    run_superagent_gateway(data, read_connection(data), python_executable=Path(sys.executable),
-                           base_env=child_environment(data))
+    AutoBackend.from_config(data).run_gateway(
+        data,
+        read_connection(data),
+        python_executable=Path(sys.executable),
+        base_env=child_environment(data),
+    )
 
 
 def atomic_private(path: Path, text: str) -> None:
@@ -304,18 +308,20 @@ def status(data: Path) -> None:
 def engine_command(data: Path, *, set_engine: str | None = None, proactive: str | None = None) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
+    from backends import AutoBackend
     from runtime_engine import read_engine_config, write_engine_config
     from superagent_runtime import prepared_dsh_binary
 
     read_connection(data)
     cfg = write_engine_config(data, engine=set_engine, proactive_mode=proactive) if (set_engine or proactive) else read_engine_config(data)
+    active_backend = AutoBackend.from_config(data).name
     superagent_ok = False
     try:
         prepared_dsh_binary(data)
         superagent_ok = True
     except Exception:
         superagent_ok = False
-    print(json.dumps({**cfg, "superagent_prepared": superagent_ok},
+    print(json.dumps({**cfg, "active_backend": active_backend, "superagent_prepared": superagent_ok},
                      ensure_ascii=False, indent=2))
 
 
@@ -325,8 +331,13 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--port", type=int, default=8765, help="Local API port for init")
     parser.add_argument("--progress", action="store_true", help="Emit preparation phase events for the desktop app")
-    parser.add_argument("--engine", choices=["superagent"], default=None, help="Select active agent engine")
-    parser.add_argument("--proactive", choices=["auto", "observe", "off"], default=None, help="SuperAgent proactive mode")
+    parser.add_argument(
+        "--engine",
+        choices=["superagent"],
+        default=None,
+        help="Legacy engine config value (runtime backend is selected from profile/config.yaml model.provider)",
+    )
+    parser.add_argument("--proactive", choices=["auto", "observe", "off"], default=None, help="Proactive evaluation mode")
     args = parser.parse_args()
     data = args.data_dir.expanduser().resolve()
     try:
