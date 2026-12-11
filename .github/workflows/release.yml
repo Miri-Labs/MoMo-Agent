@@ -95,6 +95,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
 
       - name: Verify required Apple signing & notarization secrets
         env:
@@ -350,6 +352,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
 
       - name: Check optional iOS TestFlight secrets
         id: has_ios
@@ -581,15 +585,17 @@ jobs:
           ASC_P8: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           BUILD: ${{ needs.check-version.outputs.build }}
         run: |
           uv run --no-project --with cryptography python3 - <<'PY'
-          import base64, json, os, time, urllib.error, urllib.request
+          import base64, json, os, re, subprocess, time, urllib.error, urllib.request
           from cryptography.hazmat.primitives import hashes, serialization
           from cryptography.hazmat.primitives.asymmetric import ec, utils
 
           APP_ID = "6845394740"
           BETA_GROUP_ID = "1ee8db52-a5c8-4c8c-917e-dd889bb01971"
+          VERSION = os.environ["VERSION"]
           BUILD = os.environ["BUILD"]
 
           def b64u(b: bytes) -> str:
@@ -613,6 +619,43 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   raw = resp.read()
                   return json.loads(raw) if raw else {}
+
+          def collect_whats_new() -> dict[str, str]:
+              highlights: list[str] = []
+              try:
+                  out = subprocess.check_output(
+                      ["git", "log", "--no-merges", "-n", "12", "--pretty=%s"],
+                      text=True,
+                      timeout=10,
+                  )
+                  for line in out.splitlines():
+                      msg = line.strip()
+                      if not msg or re.search(r"bump version|chore\(release\)", msg, re.I):
+                          continue
+                      highlights.append(msg)
+                      if len(highlights) >= 5:
+                          break
+              except Exception:
+                  pass
+
+              if highlights:
+                  bullets = "\n".join(f"• {item}" for item in highlights)
+                  en_bullets = "\n".join(f"- {item}" for item in highlights)
+              else:
+                  bullets = "• 性能与稳定性优化，改善 iPhone、Apple Watch 与 Mac 协同体验"
+                  en_bullets = "- Stability and performance improvements across iPhone, Apple Watch, and Mac sync."
+
+              zh = (
+                  f"MoMo Agent v{VERSION}（Build {BUILD}）测试更新：\n"
+                  f"{bullets}\n"
+                  f"• 建议同步更新 Mac 端至 v{VERSION}，欢迎通过 TestFlight 截屏或邮件反馈问题"
+              )[:3800]
+              en = (
+                  f"MoMo Agent v{VERSION} (Build {BUILD}):\n"
+                  f"{en_bullets}\n"
+                  f"- Pair with MoMo Agent Mac v{VERSION} for full transcription, memory, and agent features."
+              )[:3800]
+              return {"zh-Hans": zh, "en-US": en}
 
           build_obj = None
           for attempt in range(40):
@@ -640,6 +683,52 @@ jobs:
                   "data": {"type": "builds", "id": build_id, "attributes": {"usesNonExemptEncryption": False}}
               })
               print("Set usesNonExemptEncryption=false")
+
+          # Populate zh-Hans and en-US TestFlight What's New before submitting for Beta Review.
+          try:
+              existing_locs = api("GET", f"/v1/builds/{build_id}/betaBuildLocalizations").get("data", [])
+              by_locale = {loc["attributes"].get("locale"): loc for loc in existing_locs}
+              for locale, notes in collect_whats_new().items():
+                  current = by_locale.get(locale)
+                  if current:
+                      if not (current.get("attributes", {}).get("whatsNew") or "").strip():
+                          api("PATCH", f"/v1/betaBuildLocalizations/{current['id']}", {
+                              "data": {
+                                  "type": "betaBuildLocalizations",
+                                  "id": current["id"],
+                                  "attributes": {"whatsNew": notes},
+                              }
+                          })
+                          print(f"Updated betaBuildLocalization ({locale}) for build {BUILD}")
+                  else:
+                      api("POST", "/v1/betaBuildLocalizations", {
+                          "data": {
+                              "type": "betaBuildLocalizations",
+                              "attributes": {"locale": locale, "whatsNew": notes},
+                              "relationships": {"build": {"data": {"type": "builds", "id": build_id}}},
+                          }
+                      })
+                      print(f"Created betaBuildLocalization ({locale}) for build {BUILD}")
+          except urllib.error.HTTPError as exc:
+              print(f"Beta localization update status {exc.code}: {exc.read().decode(errors='replace')}")
+
+          # Detach stale unapproved older builds from the public group while keeping approved live builds.
+          try:
+              group_builds = api("GET", f"/v1/betaGroups/{BETA_GROUP_ID}/builds?limit=20").get("data", [])
+              other_ids = [b["id"] for b in group_builds if b["id"] != build_id]
+              if other_ids:
+                  details = api("GET", f"/v1/buildBetaDetails?filter[build]={','.join(other_ids)}&limit=50").get("data", [])
+                  state_by_id = {d["id"]: d.get("attributes", {}).get("externalBuildState") for d in details}
+                  stale = [
+                      {"type": "builds", "id": bid}
+                      for bid in other_ids
+                      if state_by_id.get(bid) != "BETA_APPROVED"
+                  ]
+                  if stale:
+                      api("DELETE", f"/v1/betaGroups/{BETA_GROUP_ID}/relationships/builds", {"data": stale})
+                      print(f"Detached {len(stale)} stale unapproved build(s) from public beta group")
+          except urllib.error.HTTPError as exc:
+              print(f"Stale build cleanup status {exc.code}: {exc.read().decode(errors='replace')}")
 
           try:
               api("POST", f"/v1/betaGroups/{BETA_GROUP_ID}/relationships/builds", {
