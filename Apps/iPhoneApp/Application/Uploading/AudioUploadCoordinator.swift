@@ -196,7 +196,7 @@ final class AudioUploadCoordinator {
         batchEndpointSupported = nil
         consecutiveTransportOutages = 0
         resetAdaptiveSizing()
-        Task { [weak self] in
+        Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await self.refreshCounts()
             // Sync latest Mac transcripts FIRST before launching bulk 200 KB audio uploads so
@@ -206,7 +206,7 @@ final class AudioUploadCoordinator {
                 self.requestUpload()
             }
         }
-        pollTask = Task { [weak self] in
+        pollTask = Task(priority: .utility) { [weak self] in
             // Let the startup Task above complete its initial transcript pull first so foreground
             // entry never double-fires `/context/v1/sources`.
             try? await Task.sleep(for: .seconds(8))
@@ -226,7 +226,7 @@ final class AudioUploadCoordinator {
                 let last = self.lastSyncedTranscriptsAt ?? .distantPast
                 let shouldSyncTranscripts = Date().timeIntervalSince(last) >= syncInterval
                 if shouldSyncTranscripts && self.syncTask == nil {
-                    Task { [weak self] in
+                    Task(priority: .utility) { [weak self] in
                         await self?.syncRemoteTranscriptsFromMac()
                     }
                 }
@@ -322,7 +322,7 @@ final class AudioUploadCoordinator {
         }
         let token = UUID()
         uploadTaskToken = token
-        uploadTask = Task { [weak self] in
+        uploadTask = Task(priority: .utility) { [weak self] in
             guard let self else { return nil }
             defer {
                 if self.uploadTaskToken == token {
@@ -1572,7 +1572,7 @@ final class AudioUploadCoordinator {
         }
         let syncToken = UUID()
         syncTaskToken = syncToken
-        let task = Task { [weak self] in
+        let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
                 if self.syncTaskToken == syncToken {

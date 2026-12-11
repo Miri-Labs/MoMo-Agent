@@ -1115,7 +1115,7 @@ final class PhoneRemoteAgent {
         if hasBackgroundBudget(minimumSeconds: 8),
            let health,
            health.shouldRefreshOpportunistically(minimumInterval: 15 * 60) {
-            await health.refresh()
+            await health.refresh(skipIfUnchanged: true)
         }
         guard !Task.isCancelled, store?.canContactServer != false else { return }
         if hasBackgroundBudget(minimumSeconds: 8), let sources {

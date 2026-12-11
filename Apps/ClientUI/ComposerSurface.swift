@@ -1176,7 +1176,10 @@ final class ComposerUITextView: UITextView {
         keyboardType = .default
         returnKeyType = .default
         autocorrectionType = .default
-        spellCheckingType = .default
+        spellCheckingType = .no
+        if #available(iOS 17.0, *) {
+            inlinePredictionType = .no
+        }
         smartDashesType = .default
         smartQuotesType = .default
 
@@ -1308,7 +1311,7 @@ final class ComposerUITextView: UITextView {
     }
 
     func fittedBoxHeight(forWidth width: CGFloat) -> CGFloat {
-        guard width > 1 else { return minBoxHeight }
+        guard width > 1, textStorage.length > 0 else { return minBoxHeight }
         let maxHeight = maxBoxHeight()
         let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         return min(maxHeight, max(minBoxHeight, ceil(fitting)))
@@ -1977,9 +1980,11 @@ final class NativeChatComposerBarView: UIView,
             _ = voice.failure
             _ = voice.permissionDenied
         } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.observationGeneration == generation else { return }
-                self.scheduleObservedSync(generation: generation)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.observationGeneration == generation else { return }
+                    self.scheduleObservedSync(generation: generation)
+                }
             }
         }
     }

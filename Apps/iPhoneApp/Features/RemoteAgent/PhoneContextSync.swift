@@ -418,7 +418,7 @@ final class PhoneContextSync {
     func foreground() {
         guard polling == nil, !authenticationRequired else { return }
         recordingSummaries?.foreground()
-        polling = Task { [weak self] in
+        polling = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshMemories(minimumInterval: 10)
                 let interval = self?.foregroundPollInterval ?? .seconds(45)
@@ -537,7 +537,7 @@ final class PhoneContextSync {
             return
         }
         let owner = UUID(); reviewGeneration = owner
-        reviewTask = Task { [weak self] in
+        reviewTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { if self.reviewGeneration == owner { self.reviewTask = nil } }
             await self.refreshMemoryReview(owner: owner)
