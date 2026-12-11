@@ -1,151 +1,121 @@
 # MoMo Agent for Android
 
-Version 0.6.1. This is the iPhone app's Android port, not a second design:
-the welcome/connection/chat structure, chat renderer, avatar, wordmark, receipts,
-composer and settings follow the iPhone client. It talks to the Mac hub over the
-existing access contract; the Mac keeps running the Agent and the memory vault.
+Version **0.8.38** (`versionCode 10`). Production Android port aligned with the
+Mac & iPhone `v0.8.38` client: four-tab layout (`Chat`, `Today`, `Transcripts`,
+`Memory`), shared `v0.8.38` Web chat renderer and animated MoMo Avatar,
+end-to-end encrypted WebSocket Relay (`relay-e2e/v1`), parallel multi-route
+racing, continuous background audio capture to Mac CoreML, speaker voiceprints,
+Mac speech settings, connectors, and WebRTC `desktop/v2` remote desktop control
+with MJPEG fallback.
+
 ## Flow
 
 ```text
-Welcome experience → Connection flow → Chat / Transcripts / Memory tabs → Desktop / Settings
+Welcome experience → Pairing (QR / Manual) → Chat / Today / Transcripts / Memory → Desktop / Settings
 ```
 
-- Welcome: the same three scenarios and copy as the iPhone introduction, marked
-  as a future demo. Context, request, reply and result appear in order, while one
-  live avatar moves from the listening area to the reply and ready page instead
-  of creating a WebView per stage. Skip moves to the ready page; pairing starts
-  only from its button. Brand SVGs are pre-rendered to tintable PNGs because
-  AndroidSVG clipped the outlined wordmark and the still on device.
-- Connection: scan the Mac pairing QR; pending pairing survives restarts and
-  resumes on foreground. A manual connection form lives in Settings.
-- Chat: the iPhone's Web renderer is reused from `assets/chat`, fed by the same
-  snapshot fields (Markdown, tools, attachments, `已送达`/`已读`, waiting dots).
-  The avatar, settings and task/desktop controls float over the scroll view;
-  the composer has its own space below the conversation. The tab bar hides while
-  the IME is open so the composer sits above the keyboard. The avatar's capture
-  badge reports the recording device instead of the Mac connection; because
-  Android cannot observe the Apple Watch yet, it states that the watch status is
-  unknown and links to Transcripts. The avatar is a single instance whether the
-  conversation is empty or has messages, so the first message shrinks and moves
-  the same WebView instead of reloading it. Recording and memory citations open
-  inside the app, with explicit messages for deleted or changed sources. Task
-  rows map protocol states to readable actions and open a detail view.
-- Transcripts: a day/window timeline grouped by recording day with previous/next
-  day, a date picker and full-text search. A recording with several windows
-  produces one row per window; opening a row scrolls the detail to that window.
-  Details render each span's time and known speaker, load every server page
-  instead of stopping at 12,000 characters, and offer "Ask about this section"
-  as a removable recording-reference attachment. The reference keeps the current
-  draft and other attachments, replaces an earlier reference, and sends only the
-  selected window's spans through the same `application/vnd.momo.recording-reference`
-  contract as the iPhone. Android has no local recording/ASR yet; local
-  transcripts are a separate slice.
-- Memory: read-only long-term memory from the Mac context API. Notes show their
-  folder path, and search matches the directory, file name, kind and body.
-- Settings: Mac connection state, reconnect, re-pair, manual configuration,
-  network route/address, version and unpair. Unpair first calls `POST /pair/revoke`
-  so the Mac also drops the device grant; the local credential is cleared only
-  after the Mac confirms (401/404 is treated as already revoked).
-
-## Pairing modes
-
-- `lan`: the Mac's self-signed TLS endpoint; the app pins the `tls_sha256`
-  fingerprint from the QR and rejects plaintext or public LAN addresses.
-- `tailscale`: an embedded-Tailscale `http://100.64.0.0/10:8767` invitation; the
-  phone must have the system Tailscale app signed into the same tailnet.
-- `relay`: intentionally rejected in this preview.
-
-The debug build allows cleartext only for the Tailscale system-VPN case; the
-release network policy must be narrowed before shipping (tracked in the todos).
-
-## Chat contract
-
-- `GET /momo/v1/conversation/snapshot` loads server messages, runs, background
-  work, message states and provider notices.
-- `GET /momo/v1/conversation/subscribe?after=` keeps a cursor-based SSE
-  subscription with reconnect backoff.
-- `POST /momo/v1/conversation/messages` sends `{operation_id, content, intent}`
-  plus optional attachments; optimistic messages are replaced by the server echo.
-- Receipts resolve to `delivered`/`read` from message states and run generation;
-  the Web renderer owns the three-dot waiting bubble.
-- Attachments: images (JPEG/PNG, 1 MB, 64 KB preview) and plain text documents
-  (256 KB), up to four.
+- **Welcome & Pairing**: Three interactive scenarios with a single animated
+  Avatar, QR scanner supporting `relay`, `tailscale`, direct `https`, and
+  pinned-TLS `lan`, plus manual configuration, `momoagent://` deep links, and
+  dark cold-launch splash theming. Credentials and outbox checkpoints are stored
+  in a native `AndroidKeyStore` AES-256-GCM vault (`KeystoreVault.kt`) with
+  in-memory key caching. Transport encryption is enforced via
+  `StrictCleartextGuardInterceptor` (allowing only HTTPS, loopback, and
+  WireGuard-encrypted Tailscale `http://100.64.0.0/10:8767`).
+- **Chat**: Keeps the `v0.8.38` Web renderer (`assets/chat`, Chrome 83
+  compatible) mounted across tab switches with `onRenderProcessGone` recovery,
+  streaming `patchTailMessage` updates, live tool execution blocks, interactive
+  control cards (approval allow-once/always/deny, clarify input, computer
+  handoff, unknown-run reconcile, work report retry), `&domains=1`
+  invalidations, upward `before=` pagination, `/conversation/read` read cursors,
+  `momo-choices` quick replies, long-press copy menu, background works
+  overview/detail (including checklists & deliverable previews)/cancel, chat mode
+  (`/mode`), Mac CoreML voice dictation, camera capture + multi-photo picker +
+  document import, and sandboxed HTML/Markdown/Weekly Story attachment previews.
+- **Today**: Single-RTT `/momo/v1/briefing/edition` magazine with `HorizontalPager`
+  day switching, `X-MoMo-Prefetch: 1` neighbor prefetch, async cold-start disk
+  cache restoration, persistent FIFO offline outbox (`TodayOutboxOp`) with
+  server ID reconciliation for offline-added todos, work/life todos with
+  delegation to MoMo, curated reading with bookmarking & cover images, and
+  clickable `momoagent://memory/` & `momoagent://source/` references.
+- **Continuous Capture, Transcripts & Voiceprints**: Foreground microphone
+  service (`CaptureForegroundService`, `START_NOT_STICKY`, bounded WakeLock,
+  AudioFocus pause/resume, orphan recovery, 60s 16 kHz mono 24 kbps AAC-LC M4A
+  chunks) backed by a singleton WAL-mode SQLite ledger (`AudioChunkLedger`) and
+  AIMD upload coordinator (`AudioUploadCoordinator`, 64 MB local retention
+  budget). Transcripts group by Mac natural calendar day with collapsible
+  early-morning `dayStartHour` fold, full-text search, seekable speed-adjustable
+  `AudioMiniPlayerBar` (`/chunks` + `/clip` + `/stream`), custom cross-day
+  Markdown export via system Share Sheet, live summary lookup/polling card,
+  retranscription, inline speaker attribution, and daily Life Illustration
+  stickers (background decoding, delete confirmation, Mercator-corrected route
+  trail).
+- **Memory**: Hierarchical folder tree (`root`, `projects`, `people`, `topics`,
+  `journal`), disk-cached `since_revision` delta sync (`removed_ids`), full-screen
+  rendered Markdown viewer with in-app `[[wiki-link]]` navigation, source/render
+  toggle, copy/share, `409` retry, forget action, Dream trigger, evidence audio
+  playback, and "Ask MoMo to edit".
+- **Settings & Integrations**: Route diagnostics & benchmarking, Mac CoreML
+  Speech Settings (`/context/v1/speech/settings`), Speakers & Voiceprints Roster
+  management (create/delete/record/play/rematch), External Connectors (Email via
+  Composio OAuth + Feishu), Device Telemetry Sync, local Storage Usage
+  breakdown, and forced local unpair with full local wipe.
+- **Remote Desktop**: Prefers `desktop/v2` WebRTC (`POST /desktop/v2/offer`,
+  HEVC/H.264 `TextureView`-backed `WebRtcTextureViewRenderer`, ordered
+  `"momo-desktop-v1"` control channel, and unordered zero-retransmit
+  `"momo-desktop-fast-v1"` hover/scroll channel) with automatic fallback to
+  `desktop/v1` MJPEG. Supports Direct, Trackpad (relative cursor + 2-finger
+  scroll/right-click), and Scroll modes, smooth 1×–6× pinch-to-zoom & pan, and a
+  non-blocking docked live keyboard bar with Mac modifiers (`⌘`, `⌃`, `⌥`, `⇧`),
+  arrows, and shortcuts.
+- **Localization**: Full parity across English (`values`), Simplified Chinese
+  (`values-zh-rCN`), Japanese (`values-ja`), and Korean (`values-ko`) — **454
+  keys** in every locale.
 
 ## Source layout
 
 ```text
-app/src/main/assets/chat/        # copied iPhone Web renderer + avatar
-app/src/main/assets/brand/       # Pebble wordmarks and MoMoStill SVG
+app/src/main/assets/chat/        # v0.8.38 Web renderer + Chrome 83 compat & avatar
+app/src/main/assets/brand/       # Pebble wordmarks and MoMoStill
 app/src/main/java/com/momoagent/android/
-├── data/                        # wire models, HTTP/SSE, pinned TLS, Keystore
-├── remote/                      # PairingManager, ConversationStore, ContextStore
-└── ui/                          # Welcome, Connection, Chat, Memory, Transcripts, Settings
+├── capture/                     # CaptureForegroundService + CaptureController
+├── data/                        # AgentApi, AgentModels, RelayCipher/Transport,
+│                                # ConnectionRoutes, KeystoreVault, AudioChunkLedger
+├── remote/                      # PairingManager, ConversationStore, TodayStore,
+│                                # ContextStore, AudioUploadCoordinator, AudioPlaybackManager,
+│                                # DeviceTelemetrySync, DesktopRtcClient/Store
+└── ui/                          # Welcome, Connect, Main (4 tabs), Chat, Today,
+                                 # Transcripts, LifeIllustrationStrip, Memory,
+                                 # Desktop, Settings, SettingsSubScreens
 ```
-
-The renderer and brand assets are copied from the iPhone target so both clients
-render the same content. Update both when the iPhone Web renderer changes.
-For Android, transform the shared `vendor/marked.js` with esbuild 0.25.12
-(`--target=chrome83 --minify --legal-comments=inline`), wrap the output in an IIFE to isolate compiler helpers, retain the upstream
-license header and update the Android vendor manifest hash. The WebView
-compatibility script runs before the renderer and avatar.
 
 ## Build and verify
 
+Use JDK 21 and Android SDK 35:
+
 ```sh
 cd Apps/AndroidApp
-gradle :app:assembleDebug
-gradle :app:testDebugUnitTest
-gradle :app:lintDebug
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:lintVitalRelease :app:assembleDebug :app:assembleRelease
 ```
 
-Version 0.6.1 (versionCode 9) builds with SDK 35 and passes all 59 JVM tests.
+Verified on `v0.8.38` (`versionCode 10`):
+- **91/91 JVM unit tests pass** (including live bidirectional Python
+  `Apps/MacApp/Access/relay_crypto.py` ↔ Kotlin `RelayCipher` interop, strict
+  Tailscale cleartext guard, route TLS fingerprint preservation, Mac v0.8.38
+  controls/speech/voiceprints/connectors/telemetry wire contracts, AIMD batch
+  audio upload & verified file reclaim, offline Today outbox replay + server ID
+  reconciliation, cross-day Markdown export, Keystore vault, parallel 500ms
+  route racer, incremental memory delta sync, and WebRTC SDP sanitization).
+- **`lintDebug` & `lintVitalRelease`**: 0 errors.
+- **Architecture invariants**: `python3 Tests/Support/check-architecture-invariants.py` passes.
+- **APKs**: `app/build/outputs/apk/debug/app-debug.apk` and R8-minified
+  `app/build/outputs/apk/release/app-release-unsigned.apk`.
 
-In the previous 0.6.0 verification, `assembleDebug` produced `app-debug.apk` (`com.momoagent.android`,
-version 0.6.0, versionCode 8, minSdk 26, targetSdk 35); 57/57 JVM tests passed;
-lint reported 0 errors and 30 warnings. A Xiaomi 25098PN5AC (Android 17) run
-against a paired Mac verified the header size, capture badge/dialog, bottom
-navigation, light/dark appearance and avatar greeting. Welcome playback, chat
-link dialogs and task details still need targeted checks.
+## Remaining items
 
-The Settings header and About row read `BuildConfig.VERSION_NAME`; the
-`0.1.0` fallback is gone. The Welcome and Connect screens also show the version
-at the bottom. If a phone keeps displaying an old version after an install, the
-old package is still the one running: uninstall it and install the new APK
-(unpairing is local to the phone; scan the Mac QR to pair again).
-
-## Mac desktop
-
-The chat header's desktop button opens a full-screen viewer backed by
-`GET /desktop/v1/frames`, the Mac's multipart JPEG stream. Only two
-unacknowledged pictures are allowed, so the client acknowledges each rendered
-frame with `POST /desktop/v1/frame-ack`. Taps, double taps, drags, scroll mode
-and right clicks are normalized to image coordinates and sent through
-`POST /desktop/v1/input`; input coordinates ignore letterboxing.
-
-"Take control" claims the Mac desktop lease (`claim`), heartbeats every five
-seconds (`heartbeat`) and releases it on exit (`release`). Without a claim the
-viewer stays read-only. Screen Recording or Accessibility permissions are
-checked by the Mac when claiming; failures stay visible in the viewer instead
-of falling back to the old "not available" dialog. Each queued input records the
-frame generation and control session it belongs to; a lost frame stream, a
-background transition or a lease change invalidates that queue, so a click based
-on an old picture cannot arrive after the stream recovers.
-
-## Interface
-
-The Android client uses the shared neutral canvas, paper, ink and divider colors
-in light and dark mode. Transcripts and memories use reading rows. Navigation,
-the composer and the connection status dialog use a paper fill and a thin outline.
-The desktop viewer fits the Mac frame above its controls in portrait and places
-the tools beside the frame in wide landscape windows.
-
-## Known gaps
-
-- Local recording, on-device ASR, speaker diarization and local transcripts.
-- Watch/earphone capture observation (the Android badge reports the unknown
-  state), life illustrations and dream briefing cards.
-- Chat voice dictation, push notifications, relay transport and an iOS LAN client.
-- Release signing and a narrowed production network policy.
+- Release signing keystore, ABI splits / AAB packaging, and GitHub Actions CI build job.
+- Live end-to-end physical Android device + running Mac `v0.8.38` walkthrough.
+- Future cross-platform extensions: FCM push (requires Mac backend support), Android Health Connect / Calendar / Location sources, and tile-backed map trails.
 
 ## License
 

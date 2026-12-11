@@ -8,9 +8,24 @@ import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ContextSource
 import com.momoagent.android.data.ContextSpan
 import com.momoagent.android.data.ContextWindow
+import com.momoagent.android.data.LifeIllustrationItem
+import com.momoagent.android.data.LifeIllustrationSettings
+import com.momoagent.android.data.MemoryDreamResponse
 import com.momoagent.android.data.RecordingLink
+import com.momoagent.android.data.VoiceprintBindRequest
+import com.momoagent.android.data.VoiceprintBindResponse
+import com.momoagent.android.data.VoiceprintProfile
+import com.momoagent.android.data.VoiceprintRejectRequest
+import com.momoagent.android.data.VoiceprintRejectResponse
 import com.momoagent.android.data.parseAgentLink
+import java.io.File
 import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,11 +33,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
@@ -60,9 +78,15 @@ sealed interface MemoryLinkResult {
 
 data class ContextState(
     val memories: List<ContextMemory> = emptyList(),
+    val memoriesRevision: Long = 0L,
     val sources: List<ContextSource> = emptyList(),
+    val illustrations: List<LifeIllustrationItem> = emptyList(),
+    val illustrationSettings: LifeIllustrationSettings? = null,
+    val voiceprintProfiles: List<VoiceprintProfile> = emptyList(),
+    val windowSummaries: Map<String, String> = emptyMap(),
     val memoriesLoading: Boolean = true,
     val sourcesLoading: Boolean = true,
+    val illustrationsLoading: Boolean = false,
     val memoriesFailure: String? = null,
     val sourcesFailure: String? = null,
     val detail: TranscriptDetail? = null,
@@ -74,26 +98,56 @@ data class ContextState(
     val searchFailure: String? = null,
 )
 
-/** Read-only view of the Mac context APIs used by the Memory and Transcripts tabs. */
+@Serializable
+private data class ContextDiskCache(
+    val memoriesRevision: Long = 0L,
+    val memories: List<ContextMemory> = emptyList(),
+    val sources: List<ContextSource> = emptyList(),
+    val illustrations: List<LifeIllustrationItem> = emptyList(),
+)
+
+/** View of the Mac v0.8.38 context APIs used by Memory, Transcripts, Life Illustrations, and Settings. */
 class ContextStore(
     private val api: AgentApi,
     private val scope: CoroutineScope,
-    private val connection: AgentConnection,
+    connection: AgentConnection,
     private val credential: String,
+    private val cacheFile: File? = null,
 ) {
+    @Volatile
+    private var connection: AgentConnection = connection
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+
     private val _state = MutableStateFlow(ContextState())
     val state: StateFlow<ContextState> = _state
     private var memoriesJob: Job? = null
     private var sourcesJob: Job? = null
+    private var illustrationsJob: Job? = null
     private var detailJob: Job? = null
     private var searchJob: Job? = null
     private var detailRequest = 0
     private var searchGeneration = 0
     private val fullSources = LinkedHashMap<String, TranscriptDetail>()
+    private val illustrationImages = ConcurrentHashMap<String, ByteArray>()
+    private val persistMutex = Mutex()
+    private val restoreJob: Job?
+
+    init {
+        restoreJob = if (cacheFile != null) {
+            scope.launch(Dispatchers.IO) { restoreCache() }
+        } else {
+            null
+        }
+    }
+
+    fun updateConnection(next: AgentConnection) {
+        connection = next
+    }
 
     fun loadAll() {
         loadMemories()
         loadSources()
+        loadIllustrations()
     }
 
     fun refresh() = loadAll()
@@ -101,18 +155,166 @@ class ContextStore(
     fun loadMemories() {
         memoriesJob?.cancel()
         memoriesJob = scope.launch {
+            restoreJob?.join()
             _state.update { it.copy(memoriesLoading = true, memoriesFailure = null) }
             try {
-                val items = fetchMemories()
+                val (items, rev) = fetchMemoriesWithRevision(
+                    cachedRevision = _state.value.memoriesRevision.takeIf { it > 0L && _state.value.memories.isNotEmpty() },
+                    cachedItems = _state.value.memories,
+                )
                 _state.update {
-                    it.copy(memories = items, memoriesLoading = false, memoriesFailure = null)
+                    it.copy(
+                        memories = items,
+                        memoriesRevision = rev,
+                        memoriesLoading = false,
+                        memoriesFailure = null,
+                    )
                 }
+                persistCache()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 _state.update { it.copy(memoriesLoading = false, memoriesFailure = error.message) }
             }
         }
+    }
+
+    fun forgetMemory(memory: ContextMemory) {
+        scope.launch {
+            try {
+                val opID = UUID.randomUUID().toString().lowercase()
+                val baseRevision = maxOf(memory.revision, _state.value.memoriesRevision)
+                withContext(Dispatchers.IO) {
+                    api.forgetMemory(connection, credential, memory.id, opID, baseRevision)
+                }
+                _state.update { current ->
+                    current.copy(memories = current.memories.filterNot { it.id == memory.id })
+                }
+                loadMemories()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(memoriesFailure = error.message) }
+            }
+        }
+    }
+
+    suspend fun triggerDream(): Result<MemoryDreamResponse> = try {
+        val response = withContext(Dispatchers.IO) { api.triggerMemoryDream(connection, credential) }
+        Result.success(response)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    fun loadIllustrations() {
+        illustrationsJob?.cancel()
+        illustrationsJob = scope.launch {
+            _state.update { it.copy(illustrationsLoading = true) }
+            try {
+                val items = fetchIllustrations()
+                val settings = runCatching {
+                    withContext(Dispatchers.IO) { api.lifeIllustrationSettings(connection, credential) }
+                }.getOrNull()
+                _state.update {
+                    it.copy(
+                        illustrations = items,
+                        illustrationSettings = settings ?: it.illustrationSettings,
+                        illustrationsLoading = false,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                _state.update { it.copy(illustrationsLoading = false) }
+            }
+        }
+    }
+
+    fun updateIllustrationEnabled(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                val updated = withContext(Dispatchers.IO) {
+                    api.updateLifeIllustrationSettings(connection, credential, enabled = enabled)
+                }
+                _state.update { it.copy(illustrationSettings = updated) }
+            }
+        }
+    }
+
+    fun updateIllustrationInterval(intervalHours: Int) {
+        scope.launch {
+            runCatching {
+                val updated = withContext(Dispatchers.IO) {
+                    api.updateLifeIllustrationSettings(connection, credential, intervalHours = intervalHours)
+                }
+                _state.update { it.copy(illustrationSettings = updated) }
+            }
+        }
+    }
+
+    fun retryIllustrations() {
+        scope.launch {
+            runCatching {
+                val updated = withContext(Dispatchers.IO) {
+                    api.retryLifeIllustrations(connection, credential)
+                }
+                _state.update { it.copy(illustrationSettings = updated) }
+            }
+        }
+    }
+
+    fun deleteIllustration(id: String) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.deleteLifeIllustration(connection, credential, id) }
+                _state.update { current ->
+                    current.copy(illustrations = current.illustrations.filterNot { it.id == id })
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Keep existing state on error.
+            }
+        }
+    }
+
+    suspend fun loadIllustrationImage(sha256: String): ByteArray? {
+        if (sha256.length != 64) return null
+        illustrationImages[sha256]?.let { return it }
+        return try {
+            val bytes = withContext(Dispatchers.IO) {
+                api.downloadLifeIllustrationAsset(connection, credential, sha256)
+            }
+            if (illustrationImages.size > 48) {
+                illustrationImages.keys.firstOrNull()?.let(illustrationImages::remove)
+            }
+            illustrationImages[sha256] = bytes
+            bytes
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun fetchIllustrations(): List<LifeIllustrationItem> {
+        val byID = LinkedHashMap<String, LifeIllustrationItem>()
+        var cursor = "0"
+        var pages = 0
+        while (pages < 20) {
+            pages += 1
+            val page = withContext(Dispatchers.IO) {
+                api.lifeIllustrationManifest(connection, credential, cursor = cursor, limit = 100)
+            }
+            for (item in page.items) {
+                if (item.deleted) byID.remove(item.id) else byID[item.id] = item
+            }
+            if (!page.hasMore || page.nextCursor == cursor || page.items.isEmpty()) break
+            cursor = page.nextCursor
+        }
+        return byID.values.sortedByDescending { it.windowStart }
     }
 
     fun loadSources() {
@@ -124,6 +326,7 @@ class ContextStore(
                 _state.update {
                     it.copy(sources = items, sourcesLoading = false, sourcesFailure = null)
                 }
+                persistCache()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -132,20 +335,316 @@ class ContextStore(
         }
     }
 
-    private suspend fun fetchMemories(): List<ContextMemory> {
-        val items = mutableListOf<ContextMemory>()
-        var cursor: String? = null
-        var revision: Long? = null
-        do {
-            val page = withContext(Dispatchers.IO) {
-                api.contextMemories(connection, credential, after = cursor, revision = revision, limit = 200)
+    suspend fun requestRetranscribe(sourceID: String): Result<Unit> = try {
+        withContext(Dispatchers.IO) {
+            api.requestRetranscribe(connection, credential, sourceID, onlyFailed = false)
+        }
+        Result.success(Unit)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    fun lookupWindowSummary(detail: TranscriptDetail) {
+        val window = detail.window ?: return
+        val libID = detail.source.id.substringBefore('/')
+        if (libID.isBlank() || detail.source.revision.isBlank()) return
+        scope.launch {
+            runCatching {
+                val found = withContext(Dispatchers.IO) {
+                    api.lookupRecordingSummaries(
+                        connection = connection,
+                        credential = credential,
+                        libraryID = libID,
+                        revisions = mapOf(window.id to detail.source.revision),
+                    )
+                }
+                val text = found[window.id]?.text?.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    _state.update { it.copy(windowSummaries = it.windowSummaries + (window.id to text)) }
+                }
             }
-            if (revision == null) revision = page.revision
-            items += page.items
-            cursor = page.nextCursor
-            if (page.items.isEmpty()) break
-        } while (cursor != null && items.size < 20_000)
-        return items
+        }
+    }
+
+    suspend fun requestWindowSummary(detail: TranscriptDetail): Result<String> {
+        val window = detail.window ?: return Result.failure(IllegalStateException("Missing window"))
+        val libID = detail.source.id.substringBefore('/')
+        val text = detail.text.takeIf { it.isNotBlank() }
+            ?: detail.spans.joinToString("\n") { it.text }
+        if (text.isBlank()) return Result.failure(IllegalStateException("Empty transcript"))
+        return try {
+            var receipt = withContext(Dispatchers.IO) {
+                api.requestRecordingSummary(
+                    connection = connection,
+                    credential = credential,
+                    libraryID = libID,
+                    windowID = window.id,
+                    revision = detail.source.revision,
+                    text = text,
+                    userRequested = true,
+                )
+            }
+            if (receipt.text.isNullOrBlank() && receipt.id.isNotBlank() && receipt.state != "failed") {
+                repeat(15) {
+                    delay(2_000L)
+                    val polled = runCatching {
+                        withContext(Dispatchers.IO) { api.recordingSummary(connection, credential, receipt.id) }
+                    }.getOrNull() ?: return@repeat
+                    receipt = polled
+                    if (!polled.text.isNullOrBlank() || polled.state in setOf("done", "failed")) {
+                        return@repeat
+                    }
+                }
+            }
+            val finalText = receipt.text?.takeIf { it.isNotBlank() }
+            if (finalText != null) {
+                _state.update { it.copy(windowSummaries = it.windowSummaries + (window.id to finalText)) }
+            }
+            loadSources()
+            if (receipt.state == "failed" && !receipt.error.isNullOrBlank()) {
+                Result.failure(IOException(receipt.error))
+            } else {
+                Result.success(finalText ?: receipt.state)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
+
+    fun loadVoiceprintProfiles() {
+        scope.launch {
+            runCatching {
+                val profiles = withContext(Dispatchers.IO) {
+                    api.voiceprintProfiles(connection, credential, compact = true)
+                }
+                _state.update { it.copy(voiceprintProfiles = profiles) }
+            }
+        }
+    }
+
+    suspend fun bindTranscriptSpeaker(request: VoiceprintBindRequest): Result<VoiceprintBindResponse> = try {
+        val res = withContext(Dispatchers.IO) { api.bindTranscriptSpeaker(connection, credential, request) }
+        fullSources.remove(request.sourceID)
+        loadVoiceprintProfiles()
+        loadSources()
+        val currentDetail = _state.value.detail
+        if (currentDetail != null && currentDetail.source.id == request.sourceID) {
+            openSource(currentDetail.source, currentDetail.window)
+        }
+        Result.success(res)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    suspend fun rejectTranscriptSpeaker(request: VoiceprintRejectRequest): Result<VoiceprintRejectResponse> = try {
+        val res = withContext(Dispatchers.IO) { api.rejectSpeakerMatch(connection, credential, request) }
+        fullSources.remove(request.sourceID)
+        loadSources()
+        val currentDetail = _state.value.detail
+        if (currentDetail != null && currentDetail.source.id == request.sourceID) {
+            openSource(currentDetail.source, currentDetail.window)
+        }
+        Result.success(res)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    /**
+     * Generates a single Markdown document containing available transcripts for the selected day,
+     * preserving timestamps and speakers without waiting for unfinished processing (`AGENTS.md` 2026-10-20).
+     */
+    suspend fun buildDayTranscriptMarkdown(
+        dayISO: String,
+        sources: List<ContextSource>,
+        meLabel: String,
+    ): String = buildRangeTranscriptMarkdown(
+        titleLabel = dayISO,
+        startEpochSec = null,
+        endEpochSec = null,
+        sources = sources,
+        meLabel = meLabel,
+    )
+
+    /**
+     * Generates a single Markdown document for an arbitrary (including cross-day) time range,
+     * preserving date + timestamps and speaker labels without raw audio (`AGENTS.md` 2026-10-20).
+     */
+    suspend fun buildRangeTranscriptMarkdown(
+        titleLabel: String,
+        startEpochSec: Double?,
+        endEpochSec: Double?,
+        sources: List<ContextSource>,
+        meLabel: String,
+    ): String {
+        val dateTimeFmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+        val timeFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss")
+        val zone = java.time.ZoneId.systemDefault()
+        val multiDay = startEpochSec != null && endEpochSec != null &&
+            java.time.Instant.ofEpochSecond(startEpochSec.toLong()).atZone(zone).toLocalDate() !=
+            java.time.Instant.ofEpochSecond(endEpochSec.toLong()).atZone(zone).toLocalDate()
+        val activeFmt = if (multiDay) dateTimeFmt else timeFmt
+        val sb = StringBuilder()
+        sb.append("# MoMo Agent · ").append(titleLabel).append("\n\n")
+        val candidateSources = sources.distinctBy { it.id }
+            .filter { source ->
+                if (startEpochSec == null && endEpochSec == null) return@filter true
+                val s = startEpochSec ?: Double.NEGATIVE_INFINITY
+                val e = endEpochSec ?: Double.POSITIVE_INFINITY
+                if (source.windows.isNotEmpty()) {
+                    source.windows.any { w ->
+                        val ws = w.recordedAt ?: source.recordedAt ?: return@any true
+                        val we = w.endAt ?: ws
+                        we >= s && ws <= e
+                    }
+                } else {
+                    val ts = source.recordedAt ?: return@filter true
+                    ts in s..e
+                }
+            }
+            .sortedBy { it.recordedAt ?: 0.0 }
+        for (source in candidateSources) {
+            val detail = runCatching { loadFullSource(source) }.getOrNull()
+            val filteredSpans = detail?.spans.orEmpty().filter { span ->
+                val ts = span.recordedAt ?: source.recordedAt ?: 0.0
+                (startEpochSec == null || ts >= startEpochSec) && (endEpochSec == null || ts <= endEpochSec)
+            }
+            if (startEpochSec != null && endEpochSec != null && detail != null && detail.spans.isNotEmpty() && filteredSpans.isEmpty()) {
+                continue
+            }
+            val startLabel = (filteredSpans.firstOrNull()?.recordedAt ?: source.recordedAt)?.let {
+                java.time.Instant.ofEpochSecond(it.toLong()).atZone(zone).format(activeFmt)
+            } ?: ""
+            sb.append("## ").append(startLabel.ifBlank { source.id }).append("\n\n")
+            source.summary?.takeIf { it.isNotBlank() }?.let { summary ->
+                sb.append("> ").append(summary.replace("\n", "\n> ")).append("\n\n")
+            }
+            if (filteredSpans.isNotEmpty()) {
+                for (span in filteredSpans) {
+                    val ts = span.recordedAt?.let {
+                        java.time.Instant.ofEpochSecond(it.toLong()).atZone(zone).format(activeFmt)
+                    } ?: ""
+                    val speaker = span.speaker?.takeIf { it.isNotBlank() }
+                        ?: if (span.isOwner == true) meLabel else null
+                    sb.append("- ")
+                    if (ts.isNotEmpty()) sb.append("`").append(ts).append("` ")
+                    if (!speaker.isNullOrBlank()) sb.append("**").append(speaker).append("**: ")
+                    sb.append(span.text.trim()).append("\n")
+                }
+                sb.append("\n")
+            } else if (detail != null && detail.text.isNotBlank()) {
+                sb.append(detail.text.trim()).append("\n\n")
+            } else if (!source.preview.isNullOrBlank()) {
+                sb.append(source.preview.trim()).append("\n\n")
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun restoreCache() {
+        val file = cacheFile ?: return
+        if (!file.exists()) return
+        runCatching {
+            val cached = json.decodeFromString<ContextDiskCache>(file.readText())
+            _state.update {
+                it.copy(
+                    memories = cached.memories,
+                    memoriesRevision = cached.memoriesRevision,
+                    sources = cached.sources,
+                    illustrations = cached.illustrations,
+                    memoriesLoading = cached.memories.isEmpty(),
+                    sourcesLoading = cached.sources.isEmpty(),
+                )
+            }
+        }
+    }
+
+    private fun persistCache() {
+        val file = cacheFile ?: return
+        scope.launch(Dispatchers.IO) {
+            restoreJob?.join()
+            persistMutex.withLock {
+                runCatching {
+                    val current = _state.value
+                    file.parentFile?.mkdirs()
+                    val tmp = File(file.parentFile, file.name + ".tmp")
+                    tmp.writeText(
+                        json.encodeToString(
+                            ContextDiskCache(
+                                memoriesRevision = current.memoriesRevision,
+                                memories = current.memories,
+                                sources = current.sources,
+                                illustrations = current.illustrations,
+                            ),
+                        ),
+                    )
+                    tmp.renameTo(file)
+                }
+            }
+        }
+    }
+
+    private suspend fun fetchMemories(): List<ContextMemory> = fetchMemoriesWithRevision().first
+
+    private suspend fun fetchMemoriesWithRevision(
+        cachedRevision: Long? = null,
+        cachedItems: List<ContextMemory> = emptyList(),
+    ): Pair<List<ContextMemory>, Long> {
+        var attempt = 0
+        while (true) {
+            attempt += 1
+            try {
+                val items = mutableListOf<ContextMemory>()
+                var cursor: String? = null
+                var revision: Long? = null
+                var isDelta = false
+                val removed = mutableSetOf<String>()
+                do {
+                    val page = withContext(Dispatchers.IO) {
+                        api.contextMemories(
+                            connection = connection,
+                            credential = credential,
+                            after = cursor,
+                            revision = revision,
+                            sinceRevision = if (cursor == null) cachedRevision else null,
+                            limit = 200,
+                        )
+                    }
+                    if (revision == null) {
+                        revision = page.revision
+                        if (cachedRevision != null && page.baseRevision == cachedRevision) {
+                            isDelta = true
+                            page.removedIDs?.let(removed::addAll)
+                        }
+                    }
+                    items += page.items
+                    cursor = page.nextCursor
+                    if (page.items.isEmpty()) break
+                } while (cursor != null && items.size < 20_000)
+                val finalItems = if (isDelta) {
+                    val byID = LinkedHashMap<String, ContextMemory>()
+                    cachedItems.forEach { if (it.id !in removed) byID[it.id] = it }
+                    items.forEach { byID[it.id] = it }
+                    byID.values.toList()
+                } else {
+                    items
+                }
+                return finalItems to revision
+            } catch (error: AgentHttpException) {
+                if (error.status == 409 && attempt < 4) {
+                    delay(150)
+                    continue
+                }
+                throw error
+            }
+        }
     }
 
     private suspend fun fetchSources(): List<ContextSource> {
@@ -346,8 +845,15 @@ class ContextStore(
                     matches.map { match ->
                         val source = byID[match.sourceID]?.takeIf { it.revision == match.sourceRevision }
                             ?: ContextSource(id = match.sourceID, revision = match.sourceRevision, recordedAt = match.recordedAt)
-                        val window = ContextWindow(id = match.spanID, sourceID = source.id, sourceRevision = source.revision,
-                            recordedAt = match.recordedAt, offset = match.offset, end = match.end)
+                        val window = ContextWindow(
+                            id = match.spanID,
+                            sourceID = source.id,
+                            sourceRevision = source.revision,
+                            recordedAt = match.recordedAt,
+                            offset = match.offset,
+                            end = match.end,
+                            totalCharacters = (match.end - match.offset).coerceAtLeast(0),
+                        )
                         TranscriptSearchHit(source, window, listOfNotNull(match.speaker, match.text).joinToString(" · "))
                     }
                 } catch (error: com.momoagent.android.data.AgentHttpException) {

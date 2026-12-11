@@ -67,7 +67,7 @@
     <string name="chat_dismiss">Dismiss</string>
     <string name="chat_retry">Retry</string>
     <string name="chat_notice_ok">OK</string>
-    <string name="chat_attachment_invalid">Only JPEG/PNG images up to 1 MB and plain text files up to 256 KB are supported.</string>
+    <string name="chat_attachment_invalid">Could not process this attachment. Images are resized automatically; text files support up to 256 KB.</string>
     <string name="chat_attachment_limit">You can attach up to 4 items.</string>
     <string name="chat_desktop">Desktop</string>
     <string name="desktop_close">Close desktop</string>
@@ -251,4 +251,245 @@
     <string name="desktop_scroll_hint">Drag to scroll the Mac screen</string>
     <string name="desktop_screen_permission">Allow Screen Recording for MoMo Agent in the privacy settings on your Mac.</string>
     <string name="desktop_input_permission">Allow Accessibility for MoMo Agent in the privacy settings on your Mac to take control.</string>
+
+    <string name="connect_relay_hint">Connect to your Mac over an end-to-end encrypted relay without signing in to Tailscale.</string>
+    <string name="today_tab">Today</string>
+    <string name="today_title">Today</string>
+    <string name="today_empty_disconnected">Connect your Mac to view daily briefings, todos, and curated reading.</string>
+    <string name="today_return_today">Today</string>
+    <string name="today_previous_edition">Previous edition</string>
+    <string name="today_next_edition">Next edition</string>
+    <string name="today_reading_count">%1$d reads</string>
+    <string name="today_action_regenerate">Regenerate today’s briefing</string>
+    <string name="today_action_refresh_todos">Refresh work and life todos</string>
+    <string name="today_action_refresh_reading">Refresh curated reading</string>
+    <string name="today_action_sync">Sync latest status</string>
+    <string name="today_loading">Loading this edition…</string>
+    <string name="today_failed">Could not load Today.</string>
+    <string name="today_status_updating">Updating</string>
+    <string name="today_status_archive">Archive</string>
+    <string name="today_status_updated_at">Updated %1$s</string>
+    <string name="today_edition_empty">Today’s edition is not ready yet</string>
+    <string name="today_edition_empty_hint">Your Mac compiles an edition once recordings, schedule, or memories arrive.</string>
+    <string name="today_generate_now">Generate edition now</string>
+    <string name="today_generating">Generating…</string>
+    <string name="today_section_rhythm">Rhythm &amp; energy</string>
+    <string name="today_section_pulse">Today’s pulse</string>
+    <string name="today_section_todos">Today’s todos</string>
+    <string name="today_todos_extract">Extract</string>
+    <string name="today_todos_reextract">Refresh</string>
+    <string name="today_todos_refreshing">Refreshing…</string>
+    <string name="today_todos_empty">No todos for today yet.</string>
+    <string name="today_todo_work">Work</string>
+    <string name="today_todo_life">Life</string>
+    <string name="today_todos_aging">Earlier open · %1$d</string>
+    <string name="today_todo_renew">Bring to today</string>
+    <string name="today_todo_delegate">Hand to MoMo</string>
+    <string name="today_todo_hint_complete">%1$s · Mark done</string>
+    <string name="today_todo_add">Add todo</string>
+    <string name="today_todo_title_hint">Todo title</string>
+    <string name="today_todo_detail_hint">Notes (optional)</string>
+    <string name="today_section_reading">Related reading</string>
+    <string name="today_reading_discover">Discover</string>
+    <string name="today_reading_more">More</string>
+    <string name="today_reading_curating">Curating…</string>
+    <string name="today_reading_curating_hint">Selecting reading related to your recent recordings and interests…</string>
+    <string name="today_reading_empty">No related reading yet.</string>
+    <string name="today_reading_minutes">%1$d min</string>
+    <string name="today_reading_opened">Read</string>
+
+    <string name="chat_copy_title">Message</string>
+    <string name="chat_copy_message">Copy message</string>
+    <string name="chat_copy_code">Copy code block</string>
+    <string name="chat_voice_recording">Recording… tap Done to transcribe on Mac.</string>
+    <string name="chat_voice_transcribing">Transcribing on Mac…</string>
+    <string name="chat_voice_done">Done</string>
+    <string name="chat_voice_too_short">Recording was too short. Try again.</string>
+    <string name="chat_voice_failed">Voice dictation failed. Check your Mac speech engine and connection.</string>
+    <string name="chat_voice_permission_denied">Microphone permission is required for voice input.</string>
+    <string name="chat_tasks_active">Active</string>
+    <string name="chat_tasks_recent">Recent</string>
+    <string name="chat_tasks_skipped">Skipped</string>
+    <string name="chat_task_activities">Activity</string>
+    <string name="chat_task_cancel">Stop task</string>
+
+    <string name="attachment_rendered">Rendered</string>
+    <string name="attachment_source">Source</string>
+
+    <string name="illustrations_strip_title">Daily stickers</string>
+    <string name="illustrations_share">Share sticker</string>
+    <string name="illustrations_delete">Delete</string>
+
+    <string name="transcripts_audio_play">Play audio</string>
+    <string name="transcripts_audio_stop">Stop audio</string>
+
+    <string name="memory_forget_title">Forget this memory?</string>
+    <string name="memory_forget_body">MoMo will stop using this memory in future conversations.</string>
+    <string name="memory_forget_action">Forget</string>
+
+    <string name="desktop_keyboard">Keyboard</string>
+    <string name="desktop_keyboard_hint">Type text to send to your Mac</string>
+
+    <string name="settings_alternate_routes">Alternate routes</string>
+    <string name="settings_general">General</string>
+    <string name="settings_chat_mode">Conversation mode</string>
+    <string name="settings_chat_mode_standard">Standard</string>
+    <string name="settings_chat_mode_creator">Creator</string>
+    <string name="settings_illustrations">Life illustrations</string>
+    <string name="settings_illustrations_enable">Generate daily stickers</string>
+    <string name="settings_illustrations_retry">Retry failed stickers</string>
+
+    <string name="capture_notification_channel">Audio recording</string>
+    <string name="capture_notification_title">MoMo Agent is recording</string>
+    <string name="capture_notification_body">Capturing audio for Mac transcription</string>
+    <string name="capture_notification_chunks">Recording · %1$d segments saved</string>
+    <string name="capture_start">Start recording</string>
+    <string name="capture_stop">Stop recording</string>
+    <string name="capture_status_recording">Recording active</string>
+    <string name="capture_status_recording_body">Recording continuous 60-second audio segments · %1$d saved this session.</string>
+    <string name="capture_status_idle">Not recording</string>
+    <string name="capture_status_idle_body">Start continuous audio capture on this phone to sync and transcribe on your Mac.</string>
+    <string name="capture_sync_uploading">Uploading to Mac · %1$d remaining</string>
+    <string name="capture_sync_pending">%1$d segments waiting to upload</string>
+    <string name="capture_sync_transcribing">Mac transcribing · %1$d in queue</string>
+    <string name="capture_sync_retry_hint">Upload paused</string>
+
+    <string name="today_pending_sync">Pending sync</string>
+
+    <string name="transcripts_share">Share</string>
+    <string name="transcripts_generate_summary">Generate summary</string>
+    <string name="transcripts_summary_requested">Summary requested on Mac.</string>
+    <string name="transcripts_retranscribe">Retranscribe</string>
+    <string name="transcripts_retranscribe_requested">Retranscription queued on Mac.</string>
+
+    <string name="illustrations_tab_sticker">Sticker</string>
+    <string name="illustrations_tab_trail">Trail</string>
+
+    <string name="memory_dream_action">Run memory consolidation</string>
+    <string name="memory_dream_started">Memory consolidation queued on Mac.</string>
+    <string name="memory_folder_root">Overview</string>
+    <string name="memory_folder_projects">Projects</string>
+    <string name="memory_folder_people">People</string>
+    <string name="memory_folder_topics">Topics</string>
+    <string name="memory_folder_journal">Journal</string>
+    <string name="memory_instruct_edit">Ask MoMo to edit</string>
+
+    <string name="settings_runtime_epoch">Runtime epoch</string>
+    <string name="settings_host_stall">Last Mac stall</string>
+    <string name="settings_probe_routes">Benchmark &amp; switch best route</string>
+    <string name="settings_capture">Audio capture</string>
+    <string name="settings_capture_state">Recording</string>
+    <string name="settings_capture_pending">Pending uploads</string>
+    <string name="settings_capture_mac_queue">Mac transcription queue</string>
+    <string name="settings_capture_retry_sync">Sync audio now</string>
+    <string name="settings_unpair_mac_note">To revoke this phone from your Mac, remove it in Mac MoMo Agent Settings → Devices.</string>
+
+    <string name="attachment_camera">Take photo</string>
+    <string name="chat_control_allow_always">Always allow</string>
+    <string name="chat_control_allow_once">Allow once</string>
+    <string name="chat_control_approval_title">Permission requested</string>
+    <string name="chat_control_clarify_hint">Type your answer…</string>
+    <string name="chat_control_clarify_title">MoMo needs your input</string>
+    <string name="chat_control_computer_title">Computer handoff requested</string>
+    <string name="chat_control_deny">Deny</string>
+    <string name="chat_control_open_desktop">Open desktop</string>
+    <string name="chat_control_resolve">Check status</string>
+    <string name="chat_control_retry_report">Retry summary</string>
+    <string name="chat_control_retry_report_hint">A background task finished, but reporting its result failed.</string>
+    <string name="chat_control_unknown_hint">A recent message needs status reconciliation with your Mac.</string>
+    <string name="chat_host_stall_notice">Mac event loop stalled for %1$d ms</string>
+    <string name="chat_task_deliverables">Deliverables</string>
+    <string name="chat_task_todos">Checklist</string>
+
+    <string name="connectors_connected">Connected.</string>
+    <string name="connectors_disconnect">Disconnect</string>
+    <string name="connectors_email">Email</string>
+    <string name="connectors_feishu">Feishu / Lark</string>
+    <string name="connectors_feishu_mac_hint">Connect or re-authorize Feishu in MoMo Agent on your Mac.</string>
+    <string name="connectors_items">%1$d items</string>
+    <string name="connectors_not_connected">Not connected</string>
+    <string name="connectors_oauth_opened">Complete authorization in the browser; status refreshes automatically.</string>
+    <string name="connectors_pending">Pending authorization</string>
+    <string name="connectors_replace_key">Update key</string>
+    <string name="connectors_set_api_key">Save API key</string>
+    <string name="connectors_sync_now">Sync now</string>
+    <string name="connectors_synced">Sync finished.</string>
+
+    <string name="desktop_keyboard_close">Hide keyboard</string>
+    <string name="desktop_trackpad_hint">Drag to move cursor · tap to click · hold &amp; drag to drag · two fingers to scroll or right-click</string>
+    <string name="desktop_trackpad_mode">Trackpad</string>
+
+    <string name="illustrations_delete_confirm">Delete this daily sticker permanently?</string>
+    <string name="memory_ask_momo_prompt">Please help me update this memory note (%1$s): </string>
+
+    <string name="settings_connectors">Connectors</string>
+    <string name="settings_day_start_all">00:00 (All day)</string>
+    <string name="settings_day_start_hour">Day start hour</string>
+    <string name="settings_device_telemetry">Sync phone status to Mac</string>
+    <string name="settings_device_telemetry_sync">Sync phone status now</string>
+    <string name="settings_force_unpair">Force remove locally</string>
+    <string name="settings_force_unpair_body">This removes saved credentials, local audio recordings, and caches from this phone without contacting your Mac.</string>
+    <string name="settings_illustrations_interval">Sticker interval</string>
+    <string name="settings_mac_speech">Mac speech &amp; transcription</string>
+    <string name="settings_personal_data">Personal data &amp; integrations</string>
+    <string name="settings_probe_failed">Could not probe routes.</string>
+    <string name="settings_probe_none">No alternate routes are reachable right now.</string>
+    <string name="settings_probe_optimal">Already using the fastest route (%1$s).</string>
+    <string name="settings_probe_switched">Switched to %1$s (%2$s).</string>
+    <string name="settings_speakers">Speakers &amp; voiceprints</string>
+    <string name="settings_storage">Storage usage</string>
+
+    <string name="speaker_assign_title">Assign speaker</string>
+    <string name="speaker_enroll_voiceprint">Also enroll this clip as a voiceprint sample</string>
+    <string name="speaker_new_name_hint">New speaker name</string>
+    <string name="speaker_not_this_person">Not %1$s</string>
+    <string name="speaker_rejected">Speaker cleared.</string>
+    <string name="speaker_scope_session">Whole session</string>
+    <string name="speaker_scope_turn">This turn only</string>
+    <string name="speaker_unknown">Unknown speaker</string>
+    <string name="speaker_updated">Speaker updated.</string>
+
+    <string name="speakers_add">Add speaker</string>
+    <string name="speakers_delete_profile">Delete profile</string>
+    <string name="speakers_empty">No speaker profiles yet. Add someone or tap a speaker label in any transcript.</string>
+    <string name="speakers_enrolled_ok">Voiceprint sample enrolled.</string>
+    <string name="speakers_enrolling">Uploading voiceprint sample…</string>
+    <string name="speakers_mark_owner">Mark as Me (owner)</string>
+    <string name="speakers_profile_stats">%1$d samples · %2$s clean audio</string>
+    <string name="speakers_record_sample">Record voice sample</string>
+    <string name="speakers_rematch_all">Rematch all transcripts</string>
+    <string name="speakers_rematch_done">Rematch complete · %1$d segments updated.</string>
+    <string name="speakers_rematching">Rematching transcripts on Mac…</string>
+    <string name="speakers_stop_record_sample">Stop &amp; enroll</string>
+
+    <string name="speech_auto_transcribe">Auto-transcribe incoming audio</string>
+    <string name="speech_engine_status">Mac transcription engine</string>
+    <string name="speech_hotwords">Custom hotwords (comma-separated)</string>
+    <string name="speech_hotwords_hint">Names, projects, jargon…</string>
+    <string name="speech_language">Language hint</string>
+    <string name="speech_queue_summary">%1$d queued · %2$d done · %3$d failed</string>
+    <string name="speech_retention">Raw audio retention</string>
+    <string name="speech_retention_days">%1$d days</string>
+    <string name="speech_retention_forever">Keep forever</string>
+    <string name="speech_speaker_threshold">Speaker lock threshold: %1$s</string>
+    <string name="speech_storage_summary">%1$s across %2$d chunks</string>
+    <string name="speech_vad_threshold">Voice activity threshold: %1$s</string>
+
+    <string name="storage_cache">Temporary caches</string>
+    <string name="storage_device_free">Device free space</string>
+    <string name="storage_ledger">Upload ledger database</string>
+    <string name="storage_policy_note">Uploaded recordings are cleaned up automatically once confirmed by your Mac and kept within the 64 MB local retention budget.</string>
+    <string name="storage_recordings">Local recordings</string>
+    <string name="storage_total">Total MoMo Agent data</string>
+
+    <string name="today_delegate_prompt_prefix">Please help me follow up on this todo:</string>
+    <string name="today_reading_save">Save reading</string>
+
+    <string name="transcripts_early_morning_fold">Before %1$s · %2$d segments</string>
+    <string name="transcripts_share_end">End</string>
+    <string name="transcripts_share_range_hint">Export available transcripts in this time range as a single Markdown file.</string>
+    <string name="transcripts_share_range_invalid">End time must be after start time.</string>
+    <string name="transcripts_share_range_title">Share transcripts</string>
+    <string name="transcripts_share_start">Start</string>
+    <string name="transcripts_summary_card_title">Summary</string>
 </resources>

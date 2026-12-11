@@ -58,6 +58,7 @@ fun Composer(
     onDraftChange: (String) -> Unit,
     onAdd: () -> Unit,
     onRemove: (String) -> Unit,
+    onPreview: (AgentAttachment) -> Unit = {},
     onSend: () -> Unit,
     onMic: () -> Unit,
     modifier: Modifier = Modifier,
@@ -79,7 +80,11 @@ fun Composer(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                 ) {
                     items(attachments, key = { it.id }) { item ->
-                        AttachmentChip(item = item, onRemove = { onRemove(item.id) })
+                        AttachmentChip(
+                            item = item,
+                            onPreview = { onPreview(item) },
+                            onRemove = { onRemove(item.id) },
+                        )
                     }
                 }
             }
@@ -112,16 +117,19 @@ fun Composer(
                         }
                     },
                 )
+                IconButton(onClick = onMic) {
+                    Icon(
+                        Icons.Filled.Mic,
+                        contentDescription = stringResource(R.string.chat_voice),
+                        tint = palette.muted,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
                 if (canSend) {
                     IconButton(onClick = onSend) {
                         Icon(Icons.Filled.ArrowUpward, contentDescription = stringResource(R.string.chat_send),
                             tint = palette.canvas,
                             modifier = Modifier.background(palette.ink, CircleShape).padding(9.dp).size(20.dp))
-                    }
-                } else {
-                    IconButton(onClick = onMic) {
-                        Icon(Icons.Filled.Mic, contentDescription = stringResource(R.string.chat_voice),
-                            tint = palette.muted, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -130,7 +138,11 @@ fun Composer(
 }
 
 @Composable
-private fun AttachmentChip(item: AgentAttachment, onRemove: () -> Unit) {
+private fun AttachmentChip(
+    item: AgentAttachment,
+    onPreview: () -> Unit,
+    onRemove: () -> Unit,
+) {
     val palette = LocalMoMoPalette.current
     val image = remember(item.preview) { decodePreview(item.preview) }
     if (image != null) {
@@ -141,7 +153,8 @@ private fun AttachmentChip(item: AgentAttachment, onRemove: () -> Unit) {
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(56.dp)
-                    .clip(RoundedCornerShape(12.dp)),
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onPreview),
             )
             Box(
                 modifier = Modifier
@@ -171,6 +184,7 @@ private fun AttachmentChip(item: AgentAttachment, onRemove: () -> Unit) {
                 .clip(RoundedCornerShape(12.dp))
                 .background(palette.surface.copy(alpha = 0.65f))
                 .border(0.75.dp, palette.line.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+                .clickable(onClick = onPreview)
                 .padding(start = 10.dp, end = 4.dp),
         ) {
             Icon(

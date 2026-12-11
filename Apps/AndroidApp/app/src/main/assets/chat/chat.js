@@ -2,6 +2,7 @@
   'use strict';
   const t = (key, ...args) => globalThis.MoMoChatLocalization ? MoMoChatLocalization.text(key, ...args) : key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? ''));
   const core = MoMoChatCore, root = document.querySelector('#transcript');
+  const historyLoader = document.querySelector('#history-loader');
   const working = document.querySelector('#working');
   const responseSlot = document.querySelector('#response-slot');
   const activityMark = working.querySelector('.activity-mark');
@@ -13,8 +14,41 @@
   let previousActivity = 'idle';
   let reduced = false, pageSuspended = false, userScrolling = false, wheelScrolling = false, wheelTimer;
   let restoring = null, restoreEpoch = 0, readingTimer = null, lastReading = null;
-  let focusedRequest = null;
+  let focusedRequest = null, openingChat = false, newMessageBelow = null;
+  let entryGuard = null, entryGuardEpoch = 0, entryGuardSettleDeadline = 0;
+  let lastEntryKind = 'bottom', lastEntryMessageID = null;
+  let hasUserScrolled = false, lastHeaderInset = null;
+  let loadingOlder = false, loadingOlderTimer = null, loadOlderDebounce = null;
+  let pendingPrependAnchor = null;
+  let internalScrollDepth = 0;
+  const nativeScrollTo = window.scrollTo.bind(window);
+  function internalScrollTo(top) {
+    internalScrollDepth += 1;
+    try { nativeScrollTo({ top, behavior: 'auto' }); }
+    finally { internalScrollDepth -= 1; }
+  }
+  window.scrollTo = function(...args) {
+    if (internalScrollDepth === 0) {
+      hasUserScrolled = true;
+      openingChat = false;
+      cancelScrollIntent();
+    }
+    const result = nativeScrollTo(...args);
+    if (internalScrollDepth === 0) {
+      const height = currentScrollHeight();
+      const near = Math.ceil(window.scrollY + window.innerHeight) >= Math.floor(height - 8);
+      pin.pinned = near;
+      pin.top = window.scrollY;
+    }
+    return result;
+  };
+  let jumpMotion = null;
+  const jump = document.querySelector('#jump');
+  let lastJumpHidden = jump.hidden, lastJumpText = jump.textContent, lastJumpHasNew = false, lastJumpAria = jump.getAttribute('aria-label') || '';
+  let cachedScrollHeight = 0;
+  let bubbleSyncFrame = null, bubbleSyncTimer = null, lastBubbleRegionsSig = null;
   let referenceNowMs = Date.now(), previousTurnCount = -1;
+  const choiceSpecs = new Map(), choiceStates = new Map();
   const post = (type, value) => window.webkit?.messageHandlers?.chat?.postMessage({ type, value });
   const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   core.installRecordingSourceLinks(marked);
@@ -74,6 +108,68 @@
     document.documentElement.dataset.activityAnimating = String(active);
     brandMotion.update(visibleActivity && phase !== 'waiting', reduced || motionPreference.matches);
   }
+  function getChoiceState(id) {
+    let state = choiceStates.get(id);
+    if (!state) { state = { selected: new Set(), status: 'open', sentText: '' }; choiceStates.set(id, state); }
+    return state;
+  }
+  function renderChoiceCard(card, spec) {
+    const state = getChoiceState(spec.id);
+    card.dataset.choiceId = spec.id;
+    card.dataset.multi = spec.multi ? 'true' : 'false';
+    card.dataset.status = state.status;
+    card.replaceChildren();
+    if (spec.title) card.append(element('div', 'momo-choice-title', spec.title));
+    if (state.status === 'submitted') {
+      const done = element('div', 'momo-choice-done');
+      done.append(element('span', 'momo-choice-done-badge', t('已发送')));
+      done.append(element('span', 'momo-choice-done-text', state.sentText.replace(/\n+/g, ' · ')));
+      card.append(done);
+      return;
+    }
+    if (state.status === 'dismissed') {
+      card.append(element('div', 'momo-choice-dismissed', t('已跳过')));
+      return;
+    }
+    const list = element('div', 'momo-choice-list');
+    spec.options.forEach((opt, idx) => {
+      const picked = state.selected.has(idx);
+      const row = element('button', 'momo-choice-opt');
+      row.type = 'button';
+      row.dataset.action = 'choiceToggle';
+      row.dataset.choiceId = spec.id;
+      row.dataset.index = String(idx);
+      row.setAttribute('aria-pressed', picked ? 'true' : 'false');
+      if (picked) row.classList.add('selected');
+      const box = element('span', spec.multi ? 'momo-choice-box' : 'momo-choice-radio', picked && spec.multi ? '✓' : '');
+      const copy = element('span', 'momo-choice-copy');
+      copy.append(element('span', 'momo-choice-label', opt.label));
+      if (opt.detail) copy.append(element('span', 'momo-choice-detail', opt.detail));
+      row.append(box, copy);
+      list.append(row);
+    });
+    card.append(list);
+    const actions = element('div', 'momo-choice-actions');
+    const count = state.selected.size;
+    const submitText = spec.multi && count > 0 ? `${spec.submitLabel} (${count})` : spec.submitLabel;
+    const submitBtn = element('button', 'momo-choice-submit', submitText);
+    submitBtn.type = 'button';
+    submitBtn.dataset.action = 'choiceSubmit';
+    submitBtn.dataset.choiceId = spec.id;
+    submitBtn.disabled = count === 0;
+    const dismissBtn = element('button', 'momo-choice-dismiss', spec.dismissLabel);
+    dismissBtn.type = 'button';
+    dismissBtn.dataset.action = 'choiceDismiss';
+    dismissBtn.dataset.choiceId = spec.id;
+    actions.append(submitBtn, dismissBtn);
+    card.append(actions);
+  }
+  function buildChoiceCard(spec) {
+    choiceSpecs.set(spec.id, spec);
+    const card = element('div', 'momo-choice-card');
+    renderChoiceCard(card, spec);
+    return card;
+  }
   function sanitized(html) {
     const template = document.createElement('template');
     template.innerHTML = DOMPurify.sanitize(html, {
@@ -88,8 +184,15 @@
       table.replaceWith(wrapper); wrapper.append(table);
     });
     template.content.querySelectorAll('pre').forEach(pre => {
+      const code = pre.querySelector('code'), language = (code?.className.replace('language-','') || 'text').trim();
+      if (language.toLowerCase() === 'momo-choices' && code) {
+        const spec = core.parseChoiceSpec(code.textContent || '');
+        if (spec) {
+          pre.replaceWith(buildChoiceCard(spec));
+          return;
+        }
+      }
       const wrapper = element('div','code-wrap'), header = element('div','code-head');
-      const code = pre.querySelector('code'), language = code?.className.replace('language-','') || 'text';
       if (code && hljs.getLanguage(language)) {
         code.innerHTML = DOMPurify.sanitize(hljs.highlight(code.textContent,{ language,ignoreIllegals:true }).value,
           { USE_PROFILES:{ html:true } });
@@ -186,7 +289,7 @@
     const summary = element('summary'), label = element('span','process-label');
     const body = element('div','process-steps'), receipts = element('div','action-results');
     summary.append(label,element('span','chevron','›'));
-    summary.addEventListener('click',() => { stopRestoring(); pin.pinned = false; });
+    summary.addEventListener('click',() => { cancelScrollIntent(); pin.pinned = false; });
     disclosure.append(summary,body); node.append(disclosure,receipts);
     return { node, disclosure, summary, label, body, receipts, completed:false, cards:new Map(), steps:new Map() };
   }
@@ -243,7 +346,7 @@
         if (reasoning) summary.append(element('span','process-title'),element('span','chevron','›'));
         else summary.append(element('span','step-icon'),element('span','step-label'),element('span','badge'),element('span','chevron','›'));
         node.append(summary);
-        summary.addEventListener('click',() => { item.touched = true; pin.pinned = false; });
+        summary.addEventListener('click',() => { item.touched = true; cancelScrollIntent(); pin.pinned = false; });
         node.append(content);
         node.dataset.step = step.id;
         item = { node, content, signature:null, touched:false }; view.steps.set(step.id,item);
@@ -311,22 +414,30 @@
       previousTurnCount = items.length;
     }
     let previousMarkerSentAtMs = null;
-    let receiptIndex = items.length - 1;
-    while (receiptIndex >= 0 && items[receiptIndex].role !== 'user') receiptIndex--;
+    const receiptIndex = items.findLastIndex(turn => turn.role === 'user');
     const finishing = items.some((turn,index) => core.replyFinished(turn,latest.busy && index === items.length - 1) &&
       [...(views.get(turn.id)?.pieces.values() || [])].some(piece => piece.type === 'process' && !piece.completed));
-    const anchor = finishing && !pin.pinned && !restoring && !userScrolling && !wheelScrolling ?
+    const firstNode = root.firstElementChild;
+    const firstNodeSourceIds = firstNode ? JSON.parse(firstNode.dataset.sourceIds || '[]') : [];
+    const prepending = !hydrated && items.length > 0 && firstNode && firstNode.dataset.message !== items[0].id &&
+      items.some(turn => turn.id === firstNode.dataset.message
+        || (firstNodeSourceIds.length > 0 && turn.messageIDs.some(id => firstNodeSourceIds.includes(id))));
+    const loaderWillChange = historyLoader ? willHistoryLoaderChange() : false;
+    const shouldPreserveAnchor = ((prepending || loaderWillChange) && !pin.pinned)
+      || (finishing && !pin.pinned && !restoring && !entryGuard && !userScrolling && !wheelScrolling);
+    const anchor = shouldPreserveAnchor ?
       [...root.querySelectorAll('.md-chunk,.user-bubble,.system-action-card')].find(node => {
         const rect = node.getBoundingClientRect(); return rect.height > 0 && rect.bottom > headerInset() && rect.top < innerHeight;
       }) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
+    syncHistoryLoader();
     let collapsed = false;
     const replacingOutgoing = [...views.keys()].some(id => id.startsWith('outgoing-'));
     items.forEach((turn,index) => {
       kept.add(turn.id); let view = views.get(turn.id);
       if (!view) {
         const node = element('article',`turn ${turn.role}`), parts = element('div','parts');
-        if (!hydrated && turn.role === 'assistant') node.classList.add('assistant-enter');
+        if (!hydrated && !prepending && turn.role === 'assistant') node.classList.add('assistant-enter');
         node.dataset.message = turn.id;
         if (turn.role !== 'system') node.setAttribute('aria-label',turn.role === 'user' ? t("你") : t("助理"));
         node.append(parts); view = { node, parts, pieces:new Map(), actions:null, timestamp:null, sentAtMs:null }; views.set(turn.id,view);
@@ -393,25 +504,36 @@
             nodes.push(attachments);
           }
           const bubble = element('div','user-bubble',turn.text);
-          if (!hydrated && firstBubble && !replacingOutgoing) bubble.classList.add('user-enter');
+          bubble.dataset.bubbleId = `${turn.id}:user`;
+          bubble.dataset.copyText = turn.text;
+          if (!hydrated && !prepending && firstBubble && !replacingOutgoing) bubble.classList.add('user-enter');
           if (turn.text) {
             const row = element('div','user-message-row'); row.append(bubble);
-            view.userRow = row;
             nodes.push(row);
           }
           view.parts.replaceChildren(...nodes);
         }
-        // Delivery metadata patches the existing bubble; it must never restart its entrance animation.
-        let retry = view.userRow?.querySelector('.delivery-retry');
-        if (turn.delivery === 'failed' && view.userRow) {
-          if (!retry) {
-            retry = element('button','delivery-retry'); retry.type = 'button'; retry.append(element('span','delivery-symbol','!'));
-            retry.setAttribute('aria-label',t('发送失败，点击重试'));
+        // Patch delivery details separately to preserve the bubble and attachment cards.
+        let failure = view.parts.querySelector('.delivery-failure');
+        if (turn.delivery === 'failed') {
+          if (!failure) {
+            failure = element('div','delivery-failure');
+            failure.setAttribute('data-markdown-copy','exclude');
+            const reason = element('span','delivery-error');
+            const retry = element('button','delivery-retry');
+            retry.type = 'button';
             retry.addEventListener('click',() => post('retryMessage',{turnID:retry.dataset.turn,sessionID:latest.sessionID}));
-            view.userRow.append(retry);
+            failure.append(reason, retry);
+            view.parts.insertBefore(failure,view.parts.querySelector('.read-receipt'));
           }
-          retry.dataset.turn = turn.turnID; retry.title = turn.deliveryError || t('发送失败');
-        } else { retry?.remove(); }
+          const [reason,retry] = failure.children;
+          const error = turn.deliveryError || t('发送失败');
+          const action = turn.deliveryAction || t('重试');
+          if (reason.textContent !== error) reason.textContent = error;
+          if (retry.textContent !== action) retry.textContent = action;
+          retry.dataset.turn = turn.turnID;
+          retry.setAttribute('aria-label',turn.deliveryAction || t('发送失败，点击重试'));
+        } else { failure?.remove(); }
         // Dots keeps the receipt independent of the outgoing bubble and animates
         // only its opacity (initial:false). Its reserved space must not reflow history.
         let receipt = view.parts.querySelector('.read-receipt');
@@ -430,83 +552,135 @@
           view.parts.replaceChildren(element('div','run-status',turn.text));
         }
       } else {
-        const ids = new Set();
-        turn.parts.forEach((part,position) => {
-          ids.add(part.id); let piece = view.pieces.get(part.id);
-          if (!piece) {
-            piece = part.type === 'text' ? makeProse(part,hydrated) : processView(part);
-            piece.node.dataset.part = part.id; piece.type = part.type; view.pieces.set(part.id,piece);
-          }
-          if (part.type === 'text') {
-            piece.target = part.text; piece.streaming = part.streaming;
-            piece.shown = piece.target;
-            patchMarkdown(piece,piece.shown,piece.streaming,!hydrated);
-          } else {
-            const toolStillRunning = part.steps.some(step => step.tool && ['running','pending'].includes(step.tool.state));
-            collapsed = updateProcess(piece,part,busy && (position === turn.parts.length - 1 || toolStillRunning),completed) || collapsed;
-          }
-          if (view.parts.children[position] !== piece.node) view.parts.insertBefore(piece.node,view.parts.children[position] || null);
-          piece.node.dataset.sourceMessage = part.messageID || '';
-        });
-        for (const [id,piece] of view.pieces) if (!ids.has(id)) { piece.node.remove(); view.pieces.delete(id); }
-        if (turn.attachments.length) {
-          const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));
-          if (view.attachmentSignature !== attachmentSignature) {
-            view.attachmentSignature = attachmentSignature;
-            if (!view.assistantAttachments) {
-              view.assistantAttachments = element('div','assistant-attachments');
-              view.assistantAttachments.setAttribute('data-markdown-copy','exclude');
-              view.node.insertBefore(view.assistantAttachments, view.actions || null);
-            }
-            const cards = [];
-            for (const item of turn.attachments) {
-              const card = element('button','assistant-attachment');
-              card.type = 'button';
-              const nameText = item.name || t("附件");
-              const fmtRaw = String(item.format || '').trim();
-              const fmtLower = fmtRaw.toLowerCase();
-              if (fmtLower) card.dataset.format = fmtLower;
-              card.setAttribute('aria-label',t("预览{0}", nameText));
-              card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
-              const badge = element('span','assistant-attachment-badge',fmtRaw || t("文件"));
-              const info = element('span','assistant-attachment-info');
-              info.append(
-                element('span','assistant-attachment-name',nameText),
-                element('span','assistant-attachment-meta',item.size ? `${item.size} · ${t("点击查看")}` : t("点击查看"))
-              );
-              const chevron = element('span','assistant-attachment-chevron','›');
-              chevron.setAttribute('aria-hidden','true');
-              card.append(badge, info, chevron);
-              cards.push(card);
-            }
-            view.assistantAttachments.replaceChildren(...cards);
-          }
-        } else if (view.assistantAttachments) {
-          view.assistantAttachments.remove();
-          view.assistantAttachments = null;
-          view.attachmentSignature = null;
-        }
-        if (!view.actions) {
-          view.actions = element('div','actions');
-          view.actions.append(replyButton(t("重新生成回复"),'regenerate','<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="M16 7a6.3 6.3 0 1 0 .2 5M16 3.5V7h-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'),element('span','end-status'));
-          view.node.append(view.actions);
-        }
-        view.actions.hidden = turn.state === 'streaming' || !turn.text || (latest.canRegenerate === false && !['failed','truncated'].includes(turn.state));
-        view.actions.querySelector('[data-action=regenerate]').disabled = latest.busy;
-        view.actions.querySelector('[data-action=regenerate]').hidden = latest.canRegenerate === false;
-        view.actions.dataset.message = turn.messageID;
-        view.actions.dataset.text = turn.text;
-        view.actions.querySelector('.end-status').textContent = { failed:t("回复中断"), truncated:t("已达到回复长度上限") }[turn.state] || '';
+        collapsed = patchAssistantTurn(view, turn, busy, completed, hydrated || prepending) || collapsed;
       }
       if (root.children[index] !== view.node) root.insertBefore(view.node,root.children[index] || null);
     });
     for (const [id,view] of views) if (!kept.has(id)) { view.node.remove(); views.delete(id); }
-    if (collapsed && anchor?.isConnected) {
+    cachedScrollHeight = 0;
+    if ((collapsed || prepending || loaderWillChange) && anchor?.isConnected) {
       const top = scrollY + anchor.getBoundingClientRect().top - anchorTop;
-      window.scrollTo({top:Math.max(0,Math.min(maximumScrollTop(),top)),behavior:'auto'});
+      internalScrollTo(Math.max(0,Math.min(maximumScrollTop(true),top)));
       pin.top = scrollY;
+      if (prepending && !pin.pinned) {
+        pendingPrependAnchor = { node: anchor, top: anchorTop, framesLeft: 2 };
+      }
     }
-    const last = items.at(-1), activity = core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState);
+    syncResponseFooter(items.at(-1), core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState));
+  }
+  function desiredHistoryLoaderState() {
+    if (!latest || !latest.hasOlderMessages) return { kind: 'hidden', text: '' };
+    if (latest.loadingOlderMessages) return { kind: 'loading', text: '' };
+    if (latest.olderMessagesError) return { kind: 'error', text: String(latest.olderMessagesError) };
+    return { kind: 'hidden', text: '' };
+  }
+  function willHistoryLoaderChange() {
+    if (!historyLoader) return false;
+    const next = desiredHistoryLoaderState();
+    return historyLoader.dataset.state !== next.kind || (historyLoader.dataset.error || '') !== next.text;
+  }
+  function syncHistoryLoader() {
+    if (!historyLoader) return;
+    const next = desiredHistoryLoaderState();
+    if (historyLoader.dataset.state === next.kind && (historyLoader.dataset.error || '') === next.text) return;
+    historyLoader.dataset.state = next.kind;
+    historyLoader.dataset.error = next.text;
+    if (next.kind === 'hidden') {
+      historyLoader.hidden = true;
+      historyLoader.replaceChildren();
+      return;
+    }
+    historyLoader.hidden = false;
+    if (next.kind === 'loading') {
+      const spinner = element('span', 'history-spinner');
+      spinner.setAttribute('aria-hidden', 'true');
+      historyLoader.replaceChildren(spinner);
+    } else {
+      const msg = element('span', 'history-error-text', next.text);
+      const retry = element('button', 'history-retry', t('重试'));
+      retry.type = 'button';
+      retry.dataset.action = 'loadOlder';
+      historyLoader.replaceChildren(msg, retry);
+    }
+  }
+  function patchAssistantTurn(view, turn, busy, completed, hydrated) {
+    let collapsed = false;
+    const ids = new Set();
+    turn.parts.forEach((part,position) => {
+      ids.add(part.id); let piece = view.pieces.get(part.id);
+      if (!piece) {
+        piece = part.type === 'text' ? makeProse(part,hydrated) : processView(part);
+        piece.node.dataset.part = part.id; piece.type = part.type; view.pieces.set(part.id,piece);
+      }
+      if (part.type === 'text') {
+        piece.target = part.text; piece.streaming = part.streaming;
+        piece.shown = piece.target;
+        piece.node.dataset.bubbleId = `${turn.id}:${part.id}`;
+        piece.node.dataset.messageId = turn.messageID || '';
+        piece.node.dataset.copyText = part.text;
+        patchMarkdown(piece,piece.shown,piece.streaming,!hydrated);
+      } else {
+        const toolStillRunning = part.steps.some(step => step.tool && ['running','pending'].includes(step.tool.state));
+        collapsed = updateProcess(piece,part,busy && (position === turn.parts.length - 1 || toolStillRunning),completed) || collapsed;
+      }
+      if (view.parts.children[position] !== piece.node) view.parts.insertBefore(piece.node,view.parts.children[position] || null);
+      piece.node.dataset.sourceMessage = part.messageID || '';
+    });
+    for (const [id,piece] of view.pieces) if (!ids.has(id)) { piece.node.remove(); view.pieces.delete(id); }
+    if (turn.attachments.length) {
+      const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));
+      if (view.attachmentSignature !== attachmentSignature) {
+        view.attachmentSignature = attachmentSignature;
+        if (!view.assistantAttachments) {
+          view.assistantAttachments = element('div','assistant-attachments');
+          view.assistantAttachments.setAttribute('data-markdown-copy','exclude');
+          view.node.insertBefore(view.assistantAttachments, view.actions || null);
+        }
+        const cards = [];
+        for (const item of turn.attachments) {
+          const card = element('button','assistant-attachment');
+          card.type = 'button';
+          const nameText = item.name || t("附件");
+          const fmtRaw = String(item.format || '').trim();
+          const fmtLower = fmtRaw.toLowerCase();
+          if (fmtLower) card.dataset.format = fmtLower;
+          card.setAttribute('aria-label',t("预览{0}", nameText));
+          card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
+          const badge = element('span','assistant-attachment-badge',fmtRaw || t("文件"));
+          const info = element('span','assistant-attachment-info');
+          info.append(
+            element('span','assistant-attachment-name',nameText),
+            element('span','assistant-attachment-meta',item.size ? `${item.size} · ${t("点击查看")}` : t("点击查看"))
+          );
+          const chevron = element('span','assistant-attachment-chevron','›');
+          chevron.setAttribute('aria-hidden','true');
+          card.append(badge, info, chevron);
+          cards.push(card);
+        }
+        view.assistantAttachments.replaceChildren(...cards);
+      }
+    } else if (view.assistantAttachments) {
+      view.assistantAttachments.remove();
+      view.assistantAttachments = null;
+      view.attachmentSignature = null;
+    }
+    if (!view.actions) {
+      view.actions = element('div','actions');
+      view.actions.append(
+        replyButton(t("重新生成回复"),'regenerate','<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="M16 7a6.3 6.3 0 1 0 .2 5M16 3.5V7h-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'),
+        element('span','end-status')
+      );
+      view.node.append(view.actions);
+    }
+    view.actions.hidden = turn.state === 'streaming' || !turn.text || (latest.canRegenerate === false && !['failed','truncated'].includes(turn.state));
+    view.actions.querySelector('[data-action=regenerate]').disabled = latest.busy;
+    view.actions.querySelector('[data-action=regenerate]').hidden = latest.canRegenerate === false;
+    view.actions.dataset.message = turn.messageID;
+    view.actions.dataset.text = turn.text;
+    view.actions.querySelector('.end-status').textContent = { failed:t("回复中断"), truncated:t("已达到回复长度上限") }[turn.state] || '';
+    return collapsed;
+  }
+  function syncResponseFooter(last, activity) {
     const replyBusy = latest.busy && !latest.stopped && activity !== 'idle';
     const contextLabel = core.contextActivityLabel(activity);
     const waiting = latest.waitingForReply ?? (activity === 'waiting');
@@ -531,6 +705,32 @@
     previousActivity = activity;
     follow();
   }
+  function patchTailMessage(tailMessage) {
+    if (!latest || !Array.isArray(latest.messages) || !latest.messages.length || !tailMessage || tailMessage.role !== 'assistant') {
+      if (latest && tailMessage) renderTurns(false);
+      return false;
+    }
+    const lastIdx = latest.messages.length - 1;
+    latest.messages[lastIdx] = tailMessage;
+    let tailStart = lastIdx;
+    while (tailStart > 0 && latest.messages[tailStart - 1].role === 'assistant' && latest.messages[tailStart - 1].turnID === tailMessage.turnID) {
+      tailStart--;
+    }
+    const tailTurns = core.turns(latest.messages.slice(tailStart));
+    const turn = tailTurns.length === 1 ? tailTurns[0] : null;
+    const view = turn ? views.get(turn.id) : null;
+    if (!turn || !view || root.lastElementChild !== view.node) {
+      renderTurns(false);
+      return false;
+    }
+    view.node.dataset.sourceIds = JSON.stringify(turn.messageIDs);
+    const currentBusy = latest.busy;
+    const completed = core.replyFinished(turn, currentBusy);
+    patchAssistantTurn(view, turn, currentBusy && !completed, completed, false);
+    cachedScrollHeight = 0;
+    syncResponseFooter(turn, core.responseActivity([turn], latest.busy && !latest.stopped, latest.stopped ? 'idle' : latest.contextState));
+    return true;
+  }
   function updateWaiting(key, afterTool) {
     if (waitingTimer !== null) { clearTimeout(waitingTimer); waitingTimer = null; }
     if (key !== waitingKey) { waitingKey = key; waitingSince = performance.now(); }
@@ -539,66 +739,275 @@
     working.querySelector('.working-label').textContent = seconds >= 10 ? t("仍在等待回复 · {0} 秒", seconds) : afterTool ? t("正在整理回复") : t("正在准备回复");
     if (!document.hidden && !pageSuspended) waitingTimer = setTimeout(() => updateWaiting(key,afterTool),1000);
   }
+  function entryGuardTargetTop(guard) {
+    if (!guard) return null;
+    const maximum = maximumScrollTop(true);
+    if (guard.kind === 'message') {
+      const anchor = messageAnchor(guard.messageID);
+      if (!anchor) return null;
+      return Math.max(0, Math.min(maximum, scrollY + anchor.getBoundingClientRect().top - headerInset() - 16));
+    }
+    return maximum;
+  }
+  function applyEntryGuardNow() {
+    if (!entryGuard || userScrolling || wheelScrolling) return false;
+    const top = entryGuardTargetTop(entryGuard);
+    if (top === null) return false;
+    internalScrollTo(top);
+    const maximum = maximumScrollTop();
+    pin.top = window.scrollY;
+    pin.pinned = entryGuard.kind === 'bottom' || maximum - window.scrollY <= 8;
+    if (window.scrollY > 8) {
+      post('syncEntryScroll', { top: window.scrollY, maximum, epoch: entryGuard.epoch });
+    }
+    return Math.abs(window.scrollY - top) <= 8 || maximum <= 8;
+  }
+  function armEntryGuard(kind, messageID = null) {
+    if (userScrolling || wheelScrolling) return;
+    const epoch = ++entryGuardEpoch;
+    lastEntryKind = kind;
+    lastEntryMessageID = kind === 'message' ? messageID : null;
+    entryGuardSettleDeadline = performance.now() + 600;
+    entryGuard = { kind, messageID, epoch, fontsReady: false, settledFrames: 0, attempts: 0 };
+    applyEntryGuardNow();
+    document.fonts.ready.then(() => {
+      if (!entryGuard || entryGuard.epoch !== epoch) return;
+      entryGuard.fontsReady = true;
+      follow();
+    });
+    follow();
+  }
   function follow() {
     if (frame !== null) return;
-    frame = requestAnimationFrame(() => {
+    frame = requestAnimationFrame(now => {
       frame = null;
+      cachedScrollHeight = document.documentElement.scrollHeight;
       if (restoring && !userScrolling && !wheelScrolling) {
         restoreReadingPosition();
+      } else if (entryGuard && !userScrolling && !wheelScrolling) {
+        const guard = entryGuard;
+        guard.attempts += 1;
+        const targetTop = entryGuardTargetTop(guard);
+        if (targetTop === null) {
+          entryGuard = null;
+        } else {
+          const nearTarget = Math.abs(window.scrollY - targetTop) <= 8;
+          if (!nearTarget) {
+            guard.settledFrames = 0;
+            internalScrollTo(targetTop);
+          } else if (guard.fontsReady) {
+            guard.settledFrames += 1;
+          }
+          const maximum = maximumScrollTop();
+          pin.top = window.scrollY;
+          pin.pinned = guard.kind === 'bottom' || maximum - window.scrollY <= 8;
+          if ((guard.fontsReady && guard.settledFrames >= 2) || guard.attempts >= 24) {
+            if (window.scrollY > 8) {
+              post('syncEntryScroll', { top: window.scrollY, maximum, epoch: guard.epoch });
+            }
+            entryGuard = null;
+            updateJump();
+            saveReadingPosition();
+            syncBubbleRegions();
+            return;
+          }
+          updateJump();
+          syncBubbleRegions();
+          follow();
+          return;
+        }
+      } else if (pendingPrependAnchor && !pin.pinned && !userScrolling && !wheelScrolling) {
+        const saved = pendingPrependAnchor;
+        if (!saved.node?.isConnected) {
+          pendingPrependAnchor = null;
+        } else {
+          const drift = saved.node.getBoundingClientRect().top - saved.top;
+          if (Math.abs(drift) >= 1) {
+            internalScrollTo(Math.max(0, Math.min(maximumScrollTop(true), scrollY + drift)));
+            pin.top = window.scrollY;
+          }
+          saved.framesLeft -= 1;
+          if (saved.framesLeft <= 0) pendingPrependAnchor = null;
+          else follow();
+        }
       } else if (pin.pinned && !userScrolling) {
-        window.scrollTo({ top:maximumScrollTop(), behavior:'auto' });
+        let top = maximumScrollTop();
+        if (jumpMotion) {
+          // Use the current bottom on every frame so streaming and viewport resizes
+          // share the button's scroll instead of issuing a competing jump.
+          if (jumpMotion.start == null) jumpMotion.start = now;
+          const progress = reduced || motionPreference.matches ? 1 : Math.min(1,(now - jumpMotion.start) / jumpMotion.duration);
+          const eased = progress * progress * (3 - 2 * progress);
+          top = jumpMotion.from + (top - jumpMotion.from) * eased;
+          if (progress === 1) jumpMotion = null;
+        }
+        internalScrollTo(top);
         pin.top = window.scrollY;
+        if (jumpMotion) { follow(); return; }
       }
-      document.querySelector('#jump').hidden = pin.pinned || maximumScrollTop() - scrollY <= 8;
+      updateJump();
       scheduleReadingPosition();
+      syncBubbleRegions();
     });
   }
   function headerInset() { return latest?.appearance?.headerInset || 0; }
-  function maximumScrollTop() {
-    return Math.max(0,document.documentElement.scrollHeight - window.innerHeight);
+  let bottomInsetPx = 0;
+  function visibleViewportBottom() { return Math.max(headerInset(), window.innerHeight - bottomInsetPx); }
+  function setBottomInset(px) {
+    const next = Number.isFinite(px) ? Math.max(0, Math.round(px)) : 0;
+    if (next === bottomInsetPx) return;
+    bottomInsetPx = next;
+    document.documentElement.style.setProperty('--bottom-inset', `${next}px`);
+    cachedScrollHeight = 0;
+    if (pin.pinned && !userScrolling && !restoring && !entryGuard) {
+      cachedScrollHeight = document.documentElement.scrollHeight;
+      internalScrollTo(maximumScrollTop());
+      pin.top = window.scrollY;
+    }
+    updateJump();
+  }
+  function currentScrollHeight() {
+    if (cachedScrollHeight <= 0) cachedScrollHeight = document.documentElement.scrollHeight;
+    return cachedScrollHeight;
+  }
+  function maximumScrollTop(fresh = false) {
+    if (fresh) cachedScrollHeight = document.documentElement.scrollHeight;
+    return Math.max(0, currentScrollHeight() - window.innerHeight);
   }
   function restoreReadingPosition() {
     if (!restoring) return;
     const anchor = restoring.anchorID && [...root.children].find(node => node.dataset.message === restoring.anchorID);
-    const maximum = maximumScrollTop();
+    const maximum = maximumScrollTop(true);
     const top = restoring.following ? maximum :
       anchor ? scrollY + anchor.getBoundingClientRect().top - headerInset() - restoring.anchorOffset : restoring.top;
     // WebKit's native scroll update can apply the requested value after the DOM
     // has already clamped it. Never request a position outside this layout.
-    window.scrollTo({ top:Math.max(0,Math.min(maximum,top)), behavior:'auto' });
+    internalScrollTo(Math.max(0,Math.min(maximum,top)));
     pin.pinned = restoring.following;
     pin.top = scrollY;
   }
-  function stopRestoring() { restoring = null; restoreEpoch++; }
+  function cancelScrollIntent() {
+    restoring = null; restoreEpoch++;
+    entryGuard = null; entryGuardEpoch++; entryGuardSettleDeadline = 0;
+    post('cancelEntryScroll', { epoch: entryGuardEpoch });
+    if (jumpMotion) {
+      jumpMotion = null;
+      pin.top = scrollY;
+      pin.pinned = maximumScrollTop() - scrollY <= 8;
+      updateJump();
+    }
+  }
+  function messageAnchor(id) {
+    const row = [...root.children].find(node => JSON.parse(node.dataset.sourceIds || '[]').includes(id));
+    return row && ([...row.querySelectorAll('[data-source-message]')].find(node => node.dataset.sourceMessage === id) || row);
+  }
+  function showMessage(id, guardEntry = false) {
+    const anchor = messageAnchor(id);
+    if (!anchor) return false;
+    cancelScrollIntent(); pin.pinned = false;
+    if (guardEntry) {
+      armEntryGuard('message', id);
+      return true;
+    }
+    internalScrollTo(Math.max(0,Math.min(maximumScrollTop(),scrollY + anchor.getBoundingClientRect().top - headerInset() - 16)));
+    pin.top = scrollY;
+    if (maximumScrollTop() - scrollY <= 8) pin.pinned = true;
+    scheduleReadingPosition();
+    return true;
+  }
   function focusNotification(target) {
     if (!target || target.requestID === focusedRequest) return;
-    const row = [...root.children].find(node => JSON.parse(node.dataset.sourceIds || '[]').includes(target.messageID));
-    if (!row) return; // Replay/history may not have reached the requested message yet.
-    const anchor = [...row.querySelectorAll('[data-source-message]')].find(node => node.dataset.sourceMessage === target.messageID) || row;
-    stopRestoring(); pin.pinned = false;
-    window.scrollTo({ top: Math.max(0, Math.min(maximumScrollTop(), scrollY + anchor.getBoundingClientRect().top - headerInset() - 16)), behavior: 'auto' });
-    pin.top = scrollY; focusedRequest = target.requestID;
-    scheduleReadingPosition();
+    openingChat = false;
+    if (showMessage(target.messageID)) focusedRequest = target.requestID;
+  }
+  function openChat() {
+    // A tab return (or a recreated WebView with a session bookmark) resumes
+    // reading. A notification or the explicit jump button has its own intent.
+    if (!latest || latest.focus || (!pin.pinned && !entryGuard)) return;
+    openingChat = true; lastReading = null;
+    cancelScrollIntent();
+    pin.pinned = true;
+    applyChatEntry();
+    if (!entryGuard && pin.pinned) armEntryGuard('bottom');
+    else follow();
+  }
+  function applyChatEntry() {
+    if (!openingChat) return;
+    if (latest.firstUnreadMessageID && showMessage(latest.firstUnreadMessageID, true)) {
+      openingChat = false;
+    } else if (latest.chatEntryReady !== false && latest.messages.length && !latest.firstUnreadMessageID) {
+      openingChat = false;
+    }
+  }
+  function updateJump() {
+    const nextHidden = pin.pinned || maximumScrollTop() - scrollY <= 8;
+    if (nextHidden !== lastJumpHidden) {
+      jump.hidden = nextHidden;
+      lastJumpHidden = nextHidden;
+    }
+    const visibleBottom = visibleViewportBottom();
+    if (nextHidden || (newMessageBelow && messageAnchor(newMessageBelow)?.getBoundingClientRect().bottom <= visibleBottom)) newMessageBelow = null;
+    const hasNew = Boolean(newMessageBelow);
+    const label = hasNew ? t('新消息') : '';
+    const nextText = label ? label + ' ↓' : '↓';
+    if (nextText !== lastJumpText) {
+      jump.textContent = nextText;
+      lastJumpText = nextText;
+    }
+    if (hasNew !== lastJumpHasNew) {
+      jump.classList.toggle('has-new', hasNew);
+      lastJumpHasNew = hasNew;
+    }
+    const nextAria = label || t('回到最新消息');
+    if (nextAria !== lastJumpAria) {
+      jump.setAttribute('aria-label', nextAria);
+      lastJumpAria = nextAria;
+    }
+  }
+  function firstVisibleTurnIndex(children, minBottom) {
+    let lo = 0, hi = children.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (children[mid].getBoundingClientRect().bottom <= minBottom) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
   function saveReadingPosition() {
     clearTimeout(readingTimer); readingTimer = null;
-    if (!latest || session === 'new' || restoring) return;
+    if (!latest || session === 'new' || restoring || jumpMotion || openingChat || entryGuard) return;
     const top = scrollY;
     // Preserve the last settled position during native overscroll. Do not turn
     // an out-of-bounds visible offset into a seemingly valid persisted anchor.
     if (top < 0 || top > maximumScrollTop()) { scheduleReadingPosition(); return; }
-    const anchor = [...root.children].find(node => node.getBoundingClientRect().bottom > headerInset());
-    const visibleMessageIDs = [...root.children].filter(node => {
-      const rect = node.getBoundingClientRect();
-      return rect.height > 0 && rect.bottom > headerInset() && rect.bottom <= innerHeight;
-    }).flatMap(node => JSON.parse(node.dataset.sourceIds || '[]')).slice(-500);
-    const value = { sessionID:session, following:pin.pinned, top, visibleMessageIDs,
-      anchorID:anchor?.dataset.message || null, anchorOffset:anchor ? anchor.getBoundingClientRect().top - headerInset() : 0 };
+    const children = root.children;
+    const minBottom = headerInset();
+    const visibleBottom = visibleViewportBottom();
+    const startIdx = firstVisibleTurnIndex(children, minBottom);
+    const anchor = startIdx < children.length ? children[startIdx] : null;
+    const visibleMessageIDs = [];
+    for (let i = startIdx; i < children.length; i++) {
+      const row = children[i];
+      const rect = row.getBoundingClientRect();
+      if (rect.top >= visibleBottom) break;
+      if (rect.bottom <= minBottom) continue;
+      const ends = new Map();
+      for (const part of row.querySelectorAll('[data-source-message]')) {
+        if (part.dataset.sourceMessage && part.getBoundingClientRect().height > 0) ends.set(part.dataset.sourceMessage,part);
+      }
+      for (const id of JSON.parse(row.dataset.sourceIds || '[]')) {
+        const bottom = ends.get(id)?.getBoundingClientRect().bottom ?? rect.bottom;
+        if (bottom > minBottom && bottom <= visibleBottom) visibleMessageIDs.push(id);
+      }
+    }
+    const value = { sessionID:session, following:pin.pinned, top, visibleMessageIDs:visibleMessageIDs.slice(-500),
+      anchorID:anchor?.dataset.message || null, anchorOffset:anchor ? anchor.getBoundingClientRect().top - minBottom : 0 };
     const encoded = JSON.stringify(value);
     if (encoded !== lastReading) { lastReading = encoded; post('readingPosition',value); }
   }
   function scheduleReadingPosition() {
-    if (readingTimer === null) readingTimer = setTimeout(saveReadingPosition,150);
+    if (readingTimer !== null) clearTimeout(readingTimer);
+    readingTimer = setTimeout(saveReadingPosition, 180);
   }
   function render(snapshot) {
     if (snapshot.locale && snapshot.locale !== latest?.locale) {
@@ -606,12 +1015,25 @@
       document.documentElement.lang = snapshot.locale;
       document.title = t('聊天');
       root.setAttribute('aria-label', t('聊天记录'));
-      document.querySelector('#jump').setAttribute('aria-label', t('回到最新消息'));
+      lastJumpAria = t('回到最新消息');
+      jump.setAttribute('aria-label', lastJumpAria);
       views.clear(); root.replaceChildren();
+      cachedScrollHeight = 0;
       previousTurnCount = -1; referenceNowMs = Date.now();
     }
-    if (snapshot.sessionID !== session) {
+    const sessionChanged = snapshot.sessionID !== session;
+    if (sessionChanged) {
+      jumpMotion = null;
+      if (bubbleSyncTimer !== null) { clearTimeout(bubbleSyncTimer); bubbleSyncTimer = null; }
+      lastBubbleRegionsSig = null;
       saveReadingPosition();
+      newMessageBelow = null; openingChat = false;
+      entryGuard = null; entryGuardEpoch++; entryGuardSettleDeadline = 0;
+      lastEntryKind = 'bottom'; lastEntryMessageID = null;
+      hasUserScrolled = false; lastHeaderInset = null;
+      loadingOlder = false; clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
+      clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
+      pendingPrependAnchor = null;
       session = snapshot.sessionID; views.clear(); root.replaceChildren(); pin.reset(); first = true; focusedRequest = null;
       previousTurnCount = -1; referenceNowMs = Date.now();
       previousBusy = false; previousStopped = false; previousActivity = 'idle';
@@ -627,63 +1049,395 @@
         })));
       }
     }
+    const previousFirstID = !sessionChanged && !first && latest?.messages?.length ? latest.messages[0].id : null;
+    const previousMessageCount = !sessionChanged && !first && latest?.messages?.length ? latest.messages.length : 0;
+    const lastIncoming = snapshot.messages.findLast(message => message.role === 'assistant');
+    if (!pin.pinned && latest?.sessionID === session && lastIncoming &&
+        !latest.messages.some(message => message.id === lastIncoming.id)) newMessageBelow = lastIncoming.id;
     latest = snapshot; reduced = !!snapshot.appearance.reduceMotion;
+    const nextInset = headerInset();
+    const insetChanged = lastHeaderInset !== null && Math.abs(lastHeaderInset - nextInset) > 0.5;
+    lastHeaderInset = nextInset;
     document.documentElement.dataset.dark = String(snapshot.appearance.dark);
     document.documentElement.dataset.reduceMotion = String(reduced);
     document.documentElement.dataset.largeType = String(snapshot.appearance.scale > 1.4);
     const isDesktop = !!snapshot.appearance.desktopHeader;
     document.documentElement.toggleAttribute('data-desktop', isDesktop);
-    document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && headerInset() > 0);
-    document.documentElement.style.setProperty('--header-inset', headerInset() + 'px');
+    document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && nextInset > 0);
+    document.documentElement.style.setProperty('--header-inset', nextInset + 'px');
     document.documentElement.style.setProperty('--scale',Math.max(.8,Math.min(3.2,snapshot.appearance.scale)));
+    const wasFirst = first;
     renderTurns(first); first = false;
-    focusNotification(snapshot.focus);
+    const prependedOlderPage = previousFirstID !== null && snapshot.messages.length > previousMessageCount && snapshot.messages[0]?.id !== previousFirstID;
+    if (prependedOlderPage || !snapshot.hasOlderMessages || (!snapshot.loadingOlderMessages && snapshot.olderMessagesError)) {
+      loadingOlder = false;
+      clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
+    }
+    if (snapshot.focus) {
+      focusNotification(snapshot.focus);
+    } else {
+      applyChatEntry();
+      if (!restoring && !entryGuard) {
+        if (pin.pinned && (wasFirst || (insetChanged && !hasUserScrolled))) {
+          armEntryGuard('bottom');
+        } else if (insetChanged && !hasUserScrolled && lastEntryMessageID) {
+          armEntryGuard('message', lastEntryMessageID);
+        }
+      }
+    }
+    // Dots parity: if the loaded window does not fill the viewport yet, automatically fetch one more older page.
+    if (snapshot.hasOlderMessages && !snapshot.loadingOlderMessages && !snapshot.olderMessagesError && !loadingOlder &&
+        !restoring && currentScrollHeight() <= window.innerHeight + 1) {
+      queueMicrotask(() => {
+        if (latest?.hasOlderMessages && !latest.loadingOlderMessages && !latest.olderMessagesError && !loadingOlder &&
+            document.documentElement.scrollHeight <= window.innerHeight + 1) {
+          requestOlderMessages();
+        }
+      });
+    }
   }
+  function collectBubbleRegions() {
+    if (!latest) return [];
+    const vh = window.innerHeight;
+    const docRect = document.documentElement.getBoundingClientRect();
+    const ox = docRect.left, oy = docRect.top;
+    const regions = [];
+    const children = root.children;
+    const startIdx = firstVisibleTurnIndex(children, -300);
+    for (let i = startIdx; i < children.length; i++) {
+      const row = children[i];
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.top > vh + 300) break;
+      if (rowRect.bottom < -300) continue;
+      for (const node of row.querySelectorAll('.user-bubble[data-copy-text], .assistant .prose[data-copy-text]')) {
+        const r = node.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.bottom < -300 || r.top > vh + 300) continue;
+        const copyText = node.dataset.copyText || '';
+        if (!copyText) continue;
+        const codeBlocks = [];
+        for (const wrap of node.querySelectorAll('.code-wrap')) {
+          const cr = wrap.getBoundingClientRect();
+          const code = wrap.querySelector('code')?.textContent || '';
+          if (cr.width > 0 && cr.height > 0 && code) {
+            codeBlocks.push({ x: cr.left - ox, y: cr.top - oy, vpX: cr.left, vpY: cr.top, width: cr.width, height: cr.height, text: code });
+          }
+        }
+        const links = [];
+        for (const el of node.querySelectorAll('a, button, summary')) {
+          const lr = el.getBoundingClientRect();
+          if (lr.width > 0 && lr.height > 0) {
+            links.push({ x: lr.left - ox, y: lr.top - oy, vpX: lr.left, vpY: lr.top, width: lr.width, height: lr.height });
+          }
+        }
+        regions.push({
+          id: node.dataset.bubbleId || '',
+          messageID: node.dataset.messageId || '',
+          isUser: node.classList.contains('user-bubble'),
+          x: r.left - ox,
+          y: r.top - oy,
+          vpX: r.left,
+          vpY: r.top,
+          width: r.width,
+          height: r.height,
+          copyText,
+          codeBlocks,
+          links
+        });
+      }
+    }
+    return regions;
+  }
+  function flushBubbleRegions() {
+    if (!latest) return;
+    const regions = collectBubbleRegions();
+    const sig = JSON.stringify(regions.map(item => [item.id, Math.round(item.vpX), Math.round(item.vpY), Math.round(item.width), Math.round(item.height), item.copyText.length]));
+    if (sig !== lastBubbleRegionsSig) {
+      lastBubbleRegionsSig = sig;
+      post('bubbleRegions', regions);
+    }
+  }
+  function syncBubbleRegions(delayMs = 0) {
+    if (delayMs > 0) {
+      if (bubbleSyncTimer !== null) clearTimeout(bubbleSyncTimer);
+      bubbleSyncTimer = setTimeout(() => {
+        bubbleSyncTimer = null;
+        syncBubbleRegions(0);
+      }, delayMs);
+      return;
+    }
+    if (bubbleSyncFrame !== null) return;
+    bubbleSyncFrame = requestAnimationFrame(() => {
+      bubbleSyncFrame = null;
+      flushBubbleRegions();
+    });
+  }
+  function setBubbleHidden(id, hidden) {
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"');
+    const node = root.querySelector(`[data-bubble-id="${escaped}"]`);
+    if (node) {
+      if (hidden) node.setAttribute('data-context-hidden', 'true');
+      else node.removeAttribute('data-context-hidden');
+    }
+  }
+  function extractBubbleSelectionLayout(id) {
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"');
+    const bubble = root.querySelector(`[data-bubble-id="${escaped}"]`);
+    if (!bubble) return null;
+    const docRect = document.documentElement.getBoundingClientRect();
+    const ox = docRect.left, oy = docRect.top;
+    const br = bubble.getBoundingClientRect();
+    const approxLen = (bubble.textContent || '').length;
+    const groupWords = approxLen > 3500;
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+      acceptNode(cur) {
+        if (cur.nodeType === 1) {
+          if (cur.matches('.code-head,[data-markdown-copy="exclude"]')) return NodeFilter.FILTER_REJECT;
+          return cur.tagName === 'BR' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        }
+        if (!cur.nodeValue) return NodeFilter.FILTER_REJECT;
+        if (cur.parentElement?.closest('.code-head,[data-markdown-copy="exclude"]')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const range = document.createRange();
+    let fullText = '';
+    const boxes = [];
+    let cur;
+    let lastBlock = null;
+    const isAsciiTokenChar = code => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+    while ((cur = walker.nextNode())) {
+      if (cur.nodeType === 1) {
+        if (fullText && !fullText.endsWith('\n')) fullText += '\n';
+        continue;
+      }
+      const val = cur.nodeValue;
+      const inPre = Boolean(cur.parentElement?.closest('pre,code,.user-bubble'));
+      if (!inPre && !val.trim() && val.includes('\n')) continue;
+      const block = cur.parentElement?.closest('p,li,h1,h2,h3,h4,h5,h6,pre,blockquote,tr,div.md-chunk,div.user-bubble') || bubble;
+      if (lastBlock && block !== lastBlock && fullText && !fullText.endsWith('\n')) {
+        fullText += '\n';
+      }
+      lastBlock = block;
+      let i = 0;
+      const n = val.length;
+      while (i < n) {
+        const c0 = val.charCodeAt(i);
+        if (c0 === 10 || c0 === 13) {
+          fullText += val[i];
+          i += 1;
+          continue;
+        }
+        let step = (c0 >= 0xD800 && c0 <= 0xDBFF && i + 1 < n) ? 2 : 1;
+        if (groupWords && step === 1 && isAsciiTokenChar(c0)) {
+          while (i + step < n && step < 24 && isAsciiTokenChar(val.charCodeAt(i + step))) step += 1;
+        }
+        const startUTF16 = fullText.length;
+        fullText += val.slice(i, i + step);
+        const endUTF16 = fullText.length;
+        range.setStart(cur, i);
+        range.setEnd(cur, i + step);
+        const clientRects = range.getClientRects();
+        for (let k = 0; k < clientRects.length; k++) {
+          const r = clientRects[k];
+          if (r.width > 0 && r.height > 0) {
+            boxes.push(
+              startUTF16,
+              endUTF16,
+              Math.round((r.left - ox) * 2) / 2,
+              Math.round((r.top - oy) * 2) / 2,
+              Math.round(r.width * 2) / 2,
+              Math.round(r.height * 2) / 2
+            );
+          }
+        }
+        i += step;
+      }
+    }
+    if (!fullText || !boxes.length) return null;
+    return {
+      id,
+      isUser: bubble.classList.contains('user-bubble'),
+      docX: br.left - ox,
+      docY: br.top - oy,
+      width: br.width,
+      height: br.height,
+      text: fullText,
+      boxes
+    };
+  }
+  document.addEventListener('pointerdown', event => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const bubble = target.closest('.user-bubble[data-copy-text], .assistant .prose[data-copy-text]');
+    if (!bubble) {
+      post('pressedBubble', { hit: false, selectedText: (window.getSelection()?.toString() || '').trim() });
+      return;
+    }
+    const docRect = document.documentElement.getBoundingClientRect();
+    const r = bubble.getBoundingClientRect();
+    post('pressedBubble', {
+      hit: true,
+      id: bubble.dataset.bubbleId || '',
+      messageID: bubble.dataset.messageId || '',
+      isUser: bubble.classList.contains('user-bubble'),
+      isLink: Boolean(target.closest('a,button,summary')),
+      docX: r.left - docRect.left,
+      docY: r.top - docRect.top,
+      dx: r.left - event.clientX,
+      dy: r.top - event.clientY,
+      vpX: r.left,
+      vpY: r.top,
+      width: r.width,
+      height: r.height,
+      copyText: bubble.dataset.copyText || '',
+      codeText: target.closest('.code-wrap')?.querySelector('code')?.textContent || '',
+      selectedText: (window.getSelection()?.toString() || '').trim()
+    });
+  }, { passive: true });
   document.addEventListener('click',event => {
     const anchor = event.target.closest('a');
     if (anchor) { event.preventDefault(); post('link',anchor.getAttribute('href')); return; }
     const action = event.target.closest('button[data-action]');
     if (!action) return;
+    if (action.dataset.action === 'loadOlder') {
+      requestOlderMessages();
+      return;
+    }
     if (action.dataset.action === 'regenerate') {
       if (!latest.busy) post('regenerate',{ sessionID:session, messageID:action.closest('.actions')?.dataset.message });
       return;
     }
-    const value = action.dataset.action === 'copy-code' ? action.closest('.code-wrap').querySelector('code')?.textContent :
-      action.closest('.actions')?.dataset.text;
-    if (value != null) {
-      post('copy',value); const original = [...action.childNodes].map(node => node.cloneNode(true));
-      action.innerHTML = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="m5 10 3.2 3.2L15 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-      action.setAttribute('aria-label',t("已复制"));
-      setTimeout(() => { if (action.isConnected) { action.replaceChildren(...original); action.setAttribute('aria-label',action.dataset.action === 'copy-code' ? t("复制代码") : t("复制回复")); } },1000);
+    if (action.dataset.action === 'choiceToggle') {
+      const cid = action.dataset.choiceId, idx = Number(action.dataset.index);
+      const spec = choiceSpecs.get(cid), card = action.closest('.momo-choice-card');
+      if (!spec || !card || !Number.isInteger(idx)) return;
+      const state = getChoiceState(cid);
+      if (state.status !== 'open') return;
+      if (spec.multi) {
+        if (state.selected.has(idx)) state.selected.delete(idx);
+        else state.selected.add(idx);
+      } else {
+        state.selected = new Set([idx]);
+      }
+      renderChoiceCard(card, spec);
+      return;
+    }
+    if (action.dataset.action === 'choiceSubmit') {
+      const cid = action.dataset.choiceId, spec = choiceSpecs.get(cid), card = action.closest('.momo-choice-card');
+      if (!spec || !card) return;
+      const state = getChoiceState(cid);
+      if (state.status !== 'open' || state.selected.size === 0) return;
+      const text = core.formatChoiceReply(spec, [...state.selected]);
+      if (!text) return;
+      state.status = 'submitted';
+      state.sentText = text;
+      renderChoiceCard(card, spec);
+      post('quickReply', { sessionID: session, text });
+      return;
+    }
+    if (action.dataset.action === 'choiceDismiss') {
+      const cid = action.dataset.choiceId, spec = choiceSpecs.get(cid), card = action.closest('.momo-choice-card');
+      if (!spec || !card) return;
+      const state = getChoiceState(cid);
+      state.status = 'dismissed';
+      renderChoiceCard(card, spec);
+      return;
     }
   });
-  function scrollToBottom() { stopRestoring(); pin.pinned = true; follow(); }
-  document.querySelector('#jump').addEventListener('click',scrollToBottom);
+  function scrollToBottom(animate = false) {
+    openingChat = false;
+    cancelScrollIntent();
+    pin.pinned = true;
+    const distance = maximumScrollTop() - scrollY;
+    if (animate && !reduced && !motionPreference.matches && distance > 8) {
+      jumpMotion = { from:scrollY, start:null, duration:Math.min(460,220 + distance / 10) };
+      updateJump();
+    }
+    follow();
+  }
+  jump.addEventListener('click',() => { hasUserScrolled = true; scrollToBottom(true); });
+  function requestOlderMessages() {
+    if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || loadingOlder) return;
+    loadingOlder = true;
+    clearTimeout(loadingOlderTimer);
+    loadingOlderTimer = setTimeout(() => { loadingOlder = false; loadingOlderTimer = null; }, 2500);
+    post('loadOlder', { sessionID: session, count: latest.messages.length });
+  }
+  function scheduleLoadOlderIfNeeded() {
+    clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
+    if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || latest.olderMessagesError || loadingOlder) return;
+    if (first || restoring || jumpMotion || entryGuard || openingChat || pin.pinned) return;
+    if (window.scrollY > 200) return;
+    // Dots parity: 100ms debounce near top (<= 200px) prevents burst multi-page fetches during momentum flicks.
+    loadOlderDebounce = setTimeout(() => {
+      loadOlderDebounce = null;
+      if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || latest.olderMessagesError || loadingOlder) return;
+      if (first || restoring || jumpMotion || entryGuard || openingChat || pin.pinned) return;
+      if (window.scrollY > 200) return;
+      requestOlderMessages();
+    }, 100);
+  }
   window.addEventListener('scroll',() => {
-    if (restoring) return;
+    if (internalScrollDepth > 0 || restoring || jumpMotion) return;
+    if (entryGuard) {
+      if (!userScrolling && !wheelScrolling) follow();
+      return;
+    }
+    if (!hasUserScrolled && !userScrolling && !wheelScrolling &&
+        window.scrollY <= 1 && pin.top > 100 && performance.now() < entryGuardSettleDeadline) {
+      armEntryGuard(lastEntryKind, lastEntryMessageID);
+      return;
+    }
     // Native scroll updates can return to an older offset before settling at the
     // requested bottom. Observe both directions so reaching that bottom restores
     // following; upward movement away from it still releases the reading position.
-    pin.observe(window.scrollY,window.innerHeight,document.documentElement.scrollHeight);
-    document.querySelector('#jump').hidden = pin.pinned;
+    pin.observe(window.scrollY,window.innerHeight,currentScrollHeight());
+    updateJump();
     scheduleReadingPosition();
+    scheduleLoadOlderIfNeeded();
   },{ passive:true });
-  window.addEventListener('scrollend',saveReadingPosition,{ passive:true });
-  window.addEventListener('wheel',() => { stopRestoring(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
-  window.addEventListener('touchstart',() => { stopRestoring(); userScrolling = true; },{ passive:true });
-  window.addEventListener('keydown',stopRestoring);
+  window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
+  window.addEventListener('wheel',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
+  window.addEventListener('keydown',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); });
   const finishTouch = () => { userScrolling = false; };
   window.addEventListener('touchend',finishTouch,{ passive:true });
   window.addEventListener('touchcancel',finishTouch,{ passive:true });
+  let hadDesktopSelection = false;
   document.addEventListener('selectionchange',() => {
-    if (window.getSelection()?.isCollapsed && latest) renderTurns(false);
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) {
+      hadDesktopSelection = true;
+      return;
+    }
+    if (hadDesktopSelection && latest) {
+      hadDesktopSelection = false;
+      renderTurns(false);
+    }
   });
-  new ResizeObserver(follow).observe(document.body);
+  function handleViewportResize() {
+    cachedScrollHeight = 0;
+    if (frame === null) {
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        cachedScrollHeight = document.documentElement.scrollHeight;
+        if (pin.pinned && !userScrolling && !restoring && !entryGuard) {
+          internalScrollTo(maximumScrollTop());
+          pin.top = window.scrollY;
+        }
+        updateJump();
+        scheduleReadingPosition();
+        // Coalesce bubble-region IPC until keyboard animation settles instead of posting every frame.
+        syncBubbleRegions(140);
+      });
+    }
+  }
+  new ResizeObserver(() => { cachedScrollHeight = 0; follow(); }).observe(document.body);
   // A growing native composer/keyboard resizes the viewport, not necessarily the body.
-  window.addEventListener('resize',follow);
-  window.visualViewport?.addEventListener('resize',follow);
+  window.addEventListener('resize', handleViewportResize);
+  window.visualViewport?.addEventListener('resize', handleViewportResize);
   document.addEventListener('visibilitychange',() => {
-    if (document.hidden) saveReadingPosition();
+    if (document.hidden) { jumpMotion = null; saveReadingPosition(); }
     syncActivityMotion();
     if (!document.hidden && latest) {
       for (const view of views.values()) for (const piece of view.pieces.values()) {
@@ -695,16 +1449,29 @@
   motionPreference.addEventListener('change',syncActivityMotion);
   function suspend() {
     pageSuspended = true;
+    jumpMotion = null;
+    if (bubbleSyncTimer !== null) { clearTimeout(bubbleSyncTimer); bubbleSyncTimer = null; }
     brandMotion.suspend();
     saveReadingPosition(); working.dataset.animating = 'false';
     document.documentElement.dataset.activityAnimating = 'false';
     if (waitingTimer !== null) { clearTimeout(waitingTimer); waitingTimer = null; }
+  }
+  function setSuspended(value) {
+    const next = !!value;
+    if (pageSuspended === next) return;
+    if (next) {
+      suspend();
+    } else {
+      pageSuspended = false;
+      brandMotion.resume();
+      syncActivityMotion();
+    }
   }
   window.addEventListener('pagehide',suspend);
   window.addEventListener('pageshow',() => {
     pageSuspended = false; brandMotion.resume();
     if (latest) renderTurns(false); else syncActivityMotion();
   });
-  window.MoMoChat = { render, scrollToBottom, saveReadingPosition, suspend };
+  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
   post('ready',true);
 })();

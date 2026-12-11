@@ -1,0 +1,285 @@
+package com.momoagent.android.data
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class RelayCipherAndTransportTest {
+    private val testCode = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    private lateinit var server: MockWebServer
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun routingTokenMatchesPythonRelayCryptoGoldenVector() {
+        assertTrue(RelayCipher.isValidRelayCode(testCode))
+        assertFalse(RelayCipher.isValidRelayCode("short"))
+        assertFalse(RelayCipher.isValidRelayCode("a".repeat(44)))
+        assertEquals("vzbvVADkpwvtGy9smuRm7g", RelayCipher.routingToken(testCode))
+    }
+
+    @Test
+    fun handshakeSealOpenAndReplayProtectionWork() {
+        val initiator = RelayCipher(testCode)
+        val responder = TestRelayResponder(testCode)
+
+        val clientHi = initiator.startHandshake()
+        val serverHi = responder.acceptClientHi(clientHi)
+        val clientOk = initiator.finishHandshake(serverHi)
+        responder.verifyClientOk(clientOk)
+
+        val c2sWire = initiator.seal("""{"t":"hreq","id":"1"}""".toByteArray(Charsets.UTF_8))
+        assertEquals("""{"t":"hreq","id":"1"}""", responder.openFromClient(c2sWire).toString(Charsets.UTF_8))
+
+        val s2cWire = responder.sealToClient("""{"t":"hend","id":"1"}""".toByteArray(Charsets.UTF_8))
+        assertEquals("""{"t":"hend","id":"1"}""", initiator.open(s2cWire).toString(Charsets.UTF_8))
+
+        assertThrows(SecurityException::class.java) {
+            initiator.open(s2cWire)
+        }
+    }
+
+    @Test
+    fun wrongRelayCodeFailsHandshakeAuthentication() {
+        val initiator = RelayCipher(testCode)
+        val wrongCode = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+        val responder = TestRelayResponder(wrongCode)
+
+        val clientHi = initiator.startHandshake()
+        val serverHi = responder.acceptClientHi(clientHi)
+        assertThrows(SecurityException::class.java) {
+            initiator.finishHandshake(serverHi)
+        }
+    }
+
+    @Test
+    fun agentApiRoutesSnapshotAndSseThroughRelayTransport() = runBlocking {
+        val responder = TestRelayResponder(testCode)
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = false; explicitNulls = false }
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (!responder.ready) {
+                        val reply = responder.handleHandshakeText(text)
+                        if (reply != null) webSocket.send(reply)
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val plain = responder.openFromClient(bytes.toByteArray()).toString(Charsets.UTF_8)
+                    val req = json.decodeFromString(RelayFrame.serializer(), plain)
+                    when {
+                        req.t == "hreq" && req.path == "/momo/v1/conversation/snapshot" -> {
+                            sendRelayResponse(
+                                webSocket,
+                                responder,
+                                json,
+                                req.id!!,
+                                200,
+                                mapOf("content-type" to "application/json"),
+                                listOf("""{"conversation_id":"conv-relay","cursor":5,"messages":{"data":[{"id":"m1","seq":1,"role":"user","content":"你好"}],"has_more":true},"runs":[]}""".toByteArray(Charsets.UTF_8)),
+                            )
+                        }
+                        req.t == "hreq" && req.path?.startsWith("/momo/v1/conversation/subscribe") == true -> {
+                            // Deliberately split a multi-byte UTF-8 Chinese string across two chunks!
+                            val event1 = "data: {\"conversation_id\":\"conv-relay\",\"kind\":\"ready\",\"head_cursor\":5}\n\n"
+                            val event2 = "data: {\"conversation_id\":\"conv-relay\",\"kind\":\"resource.changed\",\"resource\":\"today\"}\n\n"
+                            val event3 = "data: {\"conversation_id\":\"conv-relay\",\"cursor\":6,\"kind\":\"message.created\",\"message\":{\"id\":\"m2\",\"seq\":2,\"role\":\"assistant\",\"content\":\"中文分片测试\"}}\n\n"
+                            val allBytes = (event1 + event2 + event3).toByteArray(Charsets.UTF_8)
+                            val splitIdx = allBytes.size - 12
+                            sendRelayResponse(
+                                webSocket,
+                                responder,
+                                json,
+                                req.id!!,
+                                200,
+                                mapOf("content-type" to "text/event-stream"),
+                                listOf(
+                                    allBytes.copyOfRange(0, splitIdx),
+                                    allBytes.copyOfRange(splitIdx, allBytes.size),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }),
+        )
+
+        val api = AgentApi()
+        val base = server.url("/").toString().trimEnd('/')
+        val conn = AgentConnection(
+            workspaceID = "w",
+            assistantID = "a",
+            instanceID = "i",
+            baseURL = base,
+            dataURL = "$base/context",
+            eventTransport = "sse",
+            network = "relay",
+            relayCode = testCode,
+        )
+
+        val snapshot = api.conversationSnapshot(conn, "secret-token")
+        assertEquals("conv-relay", snapshot.conversationID)
+        assertEquals(5, snapshot.cursor)
+        assertTrue(snapshot.messages.hasMore)
+        assertEquals("你好", snapshot.messages.data.single().content)
+
+        val events = api.subscribe(conn, "secret-token", after = 5).take(3).toList()
+        assertEquals("ready", events[0].kind)
+        assertEquals(5, events[0].headCursor)
+        assertEquals("resource.changed", events[1].kind)
+        assertEquals("today", events[1].resource)
+        assertEquals("message.created", events[2].kind)
+        assertEquals("中文分片测试", events[2].message?.content)
+
+        val req = server.takeRequest()
+        assertEquals("/c/vzbvVADkpwvtGy9smuRm7g/__alma_e2e__", req.path)
+        api.closeTransports()
+    }
+
+    private fun sendRelayResponse(
+        ws: WebSocket,
+        responder: TestRelayResponder,
+        json: Json,
+        id: String,
+        status: Int,
+        headers: Map<String, String>,
+        chunks: List<ByteArray>,
+    ) {
+        val hres = json.encodeToString(RelayFrame(t = "hres", id = id, status = status, headers = headers))
+        ws.send(responder.sealToClient(hres.toByteArray(Charsets.UTF_8)).toByteString())
+        for (chunk in chunks) {
+            val hchunk = json.encodeToString(
+                RelayFrame(t = "hchunk", id = id, b = Base64.getEncoder().encodeToString(chunk)),
+            )
+            ws.send(responder.sealToClient(hchunk.toByteArray(Charsets.UTF_8)).toByteString())
+        }
+        val hend = json.encodeToString(RelayFrame(t = "hend", id = id))
+        ws.send(responder.sealToClient(hend.toByteArray(Charsets.UTF_8)).toByteString())
+    }
+}
+
+/** Minimal responder mirroring `Apps/MacApp/Access/relay_crypto.py` for JVM tests. */
+private class TestRelayResponder(private val code: String) {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false; explicitNulls = false }
+    private val random = SecureRandom()
+    private var c2s: SecretKeySpec? = null
+    private var s2c: SecretKeySpec? = null
+    private var confirmI: ByteArray? = null
+    private var sent = 0L
+    private var received = -1L
+    var ready = false
+        private set
+
+    fun handleHandshakeText(text: String): String? =
+        if (c2s == null) acceptClientHi(text) else {
+            verifyClientOk(text)
+            null
+        }
+
+    fun acceptClientHi(clientHiText: String): String {
+        val frame = json.decodeFromString(RelayHandshakeMessage.serializer(), clientHiText)
+        require(frame.t == "hi")
+        val peerPubRaw = RelayCipher.b64uDecode(frame.epk!!)
+        val peerNonce = RelayCipher.b64uDecode(frame.n!!)
+        val gen = KeyPairGenerator.getInstance("EC")
+        gen.initialize(ECGenParameterSpec("secp256r1"), random)
+        val pair = gen.generateKeyPair()
+        val ownPubRaw = RelayCipher.encodeUncompressedPoint(pair.public as ECPublicKey)
+        val ownNonce = ByteArray(16).also(random::nextBytes)
+        val peerPub = RelayCipher.decodeUncompressedPoint(peerPubRaw, (pair.public as ECPublicKey).params)
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(pair.private)
+        ka.doPhase(peerPub, true)
+        val shared = ka.generateSecret()
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(RelayCipher.PROTOCOL)
+        digest.update(peerPubRaw)
+        digest.update(ownPubRaw)
+        digest.update(peerNonce)
+        digest.update(ownNonce)
+        val transcript = digest.digest()
+        val salt = code.toByteArray(Charsets.UTF_8)
+        c2s = SecretKeySpec(RelayCipher.hkdfSha256(shared, salt, "c2s|".toByteArray() + transcript, 32), "AES")
+        s2c = SecretKeySpec(RelayCipher.hkdfSha256(shared, salt, "s2c|".toByteArray() + transcript, 32), "AES")
+        val confirmR = RelayCipher.hkdfSha256(shared, salt, "confirm-r|".toByteArray() + transcript, 32)
+        confirmI = RelayCipher.hkdfSha256(shared, salt, "confirm-i|".toByteArray() + transcript, 32)
+        return json.encodeToString(
+            RelayHandshakeMessage(
+                t = "hi",
+                epk = RelayCipher.b64uEncode(ownPubRaw),
+                n = RelayCipher.b64uEncode(ownNonce),
+                cr = RelayCipher.b64uEncode(confirmR),
+            ),
+        )
+    }
+
+    fun verifyClientOk(clientOkText: String) {
+        val frame = json.decodeFromString(RelayHandshakeMessage.serializer(), clientOkText)
+        require(frame.t == "ok")
+        val ci = RelayCipher.b64uDecode(frame.ci!!)
+        if (!MessageDigest.isEqual(ci, confirmI)) throw SecurityException("Bad ci")
+        ready = true
+    }
+
+    @Synchronized
+    fun sealToClient(plain: ByteArray): ByteArray {
+        val iv = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN).putInt(0).putLong(sent++).array()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, s2c, GCMParameterSpec(128, iv))
+        val sealed = cipher.doFinal(plain)
+        return iv + sealed
+    }
+
+    @Synchronized
+    fun openFromClient(wire: ByteArray): ByteArray {
+        val counter = ByteBuffer.wrap(wire, 4, 8).order(ByteOrder.BIG_ENDIAN).long
+        require(counter > received)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, c2s, GCMParameterSpec(128, wire.copyOfRange(0, 12)))
+        val plain = cipher.doFinal(wire, 12, wire.size - 12)
+        received = counter
+        return plain
+    }
+}

@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-    </domain-config>
+    <!--
+        Tailscale WireGuard routes use http://100.64.0.0/10:8767, and Android's
+        network_security_config XML cannot express CIDR ranges in <domain-config>.
+        Cleartext restriction is strictly enforced in AgentApi (StrictCleartextGuardInterceptor):
+        only loopback and Tailscale CGNAT (100.64.0.0/10:8767) may use plain HTTP;
+        all other hosts require HTTPS/WSS, and WebViews set blockNetworkLoads=true.
+    -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>
