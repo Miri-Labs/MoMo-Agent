@@ -6,6 +6,10 @@ headers, tokens, and stack traces never leave the local runtime process.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+import math
+import hashlib
 import fcntl
 import json
 import os
@@ -14,6 +18,7 @@ import re
 import tempfile
 import time
 import uuid
+from urllib.parse import urlsplit
 
 PROVIDER_NOTICE_REL = "runtime/provider-notice.json"
 NOTICE_COALESCE_SECONDS = 120.0
@@ -110,17 +115,63 @@ _RATE_LIMIT_PATTERNS = (
     r"\bresource[_\s-]*exhausted\b",
     r"请求过于频繁",
     r"触发限流",
+    r"当前请求较忙",
 )
 
 _HTTP_STATUS_RE = re.compile(
-    r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|429|529)\b",
+    r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|429|502|503|504|529)\b",
     re.IGNORECASE,
 )
 
 
 def canonical_provider(provider: str | None) -> str:
     raw = str(provider or "").strip().lower()
+    if raw.startswith("custom:"):
+        return "custom"
     return _PROVIDER_CANONICAL.get(raw, raw or "unknown")
+
+
+def custom_base_url(provider, model, dotenv):
+    return str(model.get("base_url") or dotenv.get("OPENAI_BASE_URL")
+               or ("https://api.deepseek.com/v1" if provider == "deepseek" else "")).strip()
+
+
+def provider_scope(data_dir, provider=None, *, base_url=None):
+    """Use subscription identity or a digest of the effective custom endpoint (no credentials)."""
+    if provider and re.fullmatch(r"custom:[0-9a-f]{64}", provider):
+        return provider
+    family = canonical_provider(provider)
+    if family in ("openai-codex", "anthropic"):
+        return family
+    if not base_url:
+        from model_setup import load_config, profile_directory
+        from superagent_runtime import _parse_dotenv
+        model = load_config(Path(data_dir)).get("model") or {}
+        configured = str(model.get("provider") or "").strip().lower()
+        if not provider or family == "unknown":
+            family = canonical_provider(configured)
+        if family in ("openai-codex", "anthropic", "unknown"):
+            return family
+        # The runtime also accepts OPENAI_BASE_URL from the active profile.
+        dotenv = {} if model.get("base_url") else _parse_dotenv(profile_directory(Path(data_dir)) / ".env")
+        base_url = custom_base_url(configured or family, model, dotenv)
+    if not base_url:
+        return family
+    try:
+        parsed = urlsplit(base_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return family
+    if not host or parsed.scheme not in ("http", "https"):
+        return family
+    if ":" in host:
+        host = "[" + host + "]"
+    scheme = parsed.scheme.lower()
+    if port and (scheme, port) not in (("http", 80), ("https", 443)):
+        host += f":{port}"
+    endpoint = f"{scheme}://{host}{parsed.path.rstrip('/')}"
+    return "custom:" + hashlib.sha256(endpoint.encode()).hexdigest()
 
 
 def provider_display_label(provider: str | None) -> str:
@@ -253,6 +304,214 @@ def classify_provider_issue(
     return None
 
 
+# Provider availability outlives the dismissible UI banner and is scoped to the provider.
+_BACKOFF_SECONDS = {"auth": 86400, "quota": 86400, "rate_limit": 60, "unavailable": 300}
+
+
+def background_issue_kind(error, *, provider="", status_code=None):
+    if isinstance(error, BackgroundProviderPaused):
+        return error.hold["kind"]
+    notice = classify_provider_issue(error, provider=provider, status_code=status_code)
+    if notice and notice["kind"] in _BACKOFF_SECONDS:
+        return notice["kind"]
+    text, status = _extract_error_signals(error, status_code)
+    if status in (502, 503, 504) or re.search(
+        r"model[_ -](?:unavailable|not[_ -](?:found|available))|模型(?:暂时)?不可用|service unavailable", text, re.I
+    ):
+        return "unavailable"
+    return None
+
+
+def _provider_deadline(error, now):
+    text, _ = _extract_error_signals(error, None)
+    for key in ("resets_at", "reset_at", "resets_in_seconds", "retry_after_seconds"):
+        match = re.search(r"""['"]?""" + key + r"""['"]?\s*[:=]\s*['"]?([0-9eET:+.Z-]+)""", text, re.I)
+        if not match:
+            continue
+        value = match[1]
+        try:
+            seconds = float(value)
+            if key in ("resets_in_seconds", "retry_after_seconds"):
+                seconds += now
+            elif seconds >= 1e17:
+                seconds /= 1e9
+            elif seconds >= 1e14:
+                seconds /= 1e6
+            elif seconds >= 1e11:
+                seconds /= 1e3
+        except ValueError:
+            try:
+                seconds = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError):
+                continue
+        if math.isfinite(seconds) and now < seconds <= now + 14 * 86400:
+            return seconds
+    headers = getattr(getattr(error, "response", None), "headers", None) or getattr(error, "headers", {})
+    retry_after = (headers or {}).get("retry-after") or (headers or {}).get("Retry-After")
+    if retry_after:
+        try:
+            deadline = now + float(retry_after)
+        except (TypeError, ValueError):
+            try:
+                deadline = parsedate_to_datetime(retry_after).timestamp()
+            except (TypeError, ValueError, OverflowError):
+                return None
+        if math.isfinite(deadline) and now < deadline <= now + 14 * 86400:
+            return deadline
+    return None
+
+
+def provider_refusal(error):
+    """A refusal before gateway admission can safely release the replay deadline."""
+    from urllib.error import HTTPError
+    if not isinstance(error, HTTPError) or error.code != 429:
+        return None
+    try:
+        details = json.loads(error.read(2048))["error"]
+        return details["kind"] if details["code"] == "provider_wait" else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def check_stream_failure(event):
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    if field(event, "type") in ("response.failed", "error"):
+        def serialize(value):
+            if hasattr(value, "model_dump_json"):
+                return json.loads(value.model_dump_json())
+            return vars(value) if hasattr(value, "__dict__") else str(value)
+
+        error = RuntimeError("Provider stream failed")
+        # Keep nested error metadata and outer reset fields local to classification.
+        failure = field(field(event, "response"), "error") or field(event, "error")
+        error.body = json.loads(json.dumps({"error": failure, "event": event}, default=serialize, ensure_ascii=False))
+        for obj in (failure, event):
+            status = field(obj, "status_code") or field(obj, "status")
+            if isinstance(status, int):
+                error.status_code = status
+                break
+        raise error
+
+
+def _valid_hold(value, key, now):
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str) or value["kind"] not in _BACKOFF_SECONDS:
+        return None
+    until = value.get("until")
+    if type(until) not in (float, int) or not now < until <= now + 14 * 86400:
+        return None
+    return {"kind": value["kind"], "provider": key, "until": until}
+
+
+def _holds_path(data_dir):
+    return Path(data_dir) / "runtime/background-provider-holds.json"
+
+
+def background_provider_hold(data_dir, provider, now=None):
+    now = time.time() if now is None else now
+    key = provider_scope(data_dir, provider)
+    path = _holds_path(data_dir)
+    holds = _read_state(path)
+    if key in holds:
+        return _valid_hold(holds[key], key, now)
+    notice_path = _notice_path(data_dir)
+    old = _current_notice(_read_state(notice_path))
+    if old and (old.get("scope") or old["provider"]) == key:
+        return _notice_hold(old, key, now)
+    legacy_keys = holds.keys() - {"openai-codex", "anthropic", "unknown"}
+    legacy_notice = old and not old.get("scope") and old["provider"] not in ("openai-codex", "anthropic")
+    if not key.startswith("custom:") or (not any(not k.startswith("custom:") for k in legacy_keys) and not legacy_notice):
+        return None
+    # Historical custom holds lacked an address. Bind one once to the configured endpoint.
+    if key != provider_scope(data_dir):
+        return None
+    from model_setup import load_config
+    name = (load_config(Path(data_dir)).get("model") or {}).get("provider")
+    aliases = {canonical_provider(name), "custom", "momo-custom"}
+    with contextlib.suppress(OSError), _notice_lock(notice_path):
+        holds = _read_state(path)
+        if key in holds:
+            return _valid_hold(holds[key], key, now)
+        state = _read_state(notice_path)
+        old = _current_notice(state)
+        candidates = [_valid_hold(holds.get(alias), key, now) for alias in aliases]
+        if old and not old.get("scope") and old["provider"] in aliases:
+            candidates.append(_notice_hold(old, key, now))
+            _write_private_json(notice_path, {**state, "scope": key})
+        valid = [hold for hold in candidates if hold]
+        if valid:
+            for alias in aliases:
+                holds.pop(alias, None)
+            holds[key] = max(valid, key=lambda hold: hold["until"])
+            _write_private_json(path, holds)
+            return holds[key]
+    return None
+
+
+def _notice_hold(notice, key, now):
+    kind = notice["kind"]
+    if kind in _BACKOFF_SECONDS:
+        return _valid_hold({"kind": kind, "until": notice["updated_at"] + _BACKOFF_SECONDS[kind]}, key, now)
+    return None
+
+
+class BackgroundProviderPaused(RuntimeError):
+    def __init__(self, hold):
+        super().__init__(hold["kind"])
+        self.hold = hold
+
+
+def require_background_provider(data_dir, provider):
+    hold = background_provider_hold(data_dir, provider)
+    if hold:
+        raise BackgroundProviderPaused(hold)
+
+
+@contextlib.contextmanager
+def background_provider_request(data_dir, scope):
+    """Attribute failures to the route that actually sent the request, even after a settings change."""
+    require_background_provider(data_dir, scope)
+    try:
+        yield
+    except BackgroundProviderPaused:
+        raise
+    except Exception as error:
+        if background_issue_kind(error):
+            record_provider_issue(data_dir, error, provider=scope)
+            hold = background_provider_hold(data_dir, scope)
+            if hold:
+                raise BackgroundProviderPaused(hold) from error
+        raise
+
+
+def record_background_hold(data_dir, error, *, provider, status_code=None, now=None):
+    with contextlib.suppress(OSError), _notice_lock(_notice_path(data_dir)):
+        return _record_background_hold_locked(data_dir, error, provider=provider, status_code=status_code, now=now)
+    return None
+
+
+def _record_background_hold_locked(data_dir, error, *, provider, status_code=None, now=None):
+    now = time.time() if now is None else now
+    if isinstance(error, BackgroundProviderPaused):
+        return error.hold
+    kind = background_issue_kind(error, provider=provider, status_code=status_code)
+    if kind is None:
+        return None
+    key = provider_scope(data_dir, provider)
+    path = _holds_path(data_dir)
+    deadline = _provider_deadline(error, now)
+    holds = _read_state(path)
+    old = _valid_hold(holds.get(key), key, now)
+    until = deadline or now + _BACKOFF_SECONDS[kind]
+    if old and (old["until"] >= until or (old["kind"] == kind and deadline is None)):
+        kind, until = old["kind"], old["until"]
+    hold = {"kind": kind, "provider": key, "until": until, "observed_at": now}
+    holds[key] = hold
+    _write_private_json(path, holds)
+    return hold
+
+
 def _notice_path(data_dir: Path) -> Path:
     return Path(data_dir) / PROVIDER_NOTICE_REL
 
@@ -302,6 +561,7 @@ def _current_notice(raw: dict) -> dict | None:
     except (KeyError, TypeError, ValueError):
         return None
     return {
+        **({"scope": raw["scope"]} if isinstance(raw.get("scope"), str) else {}),
         "id": raw["id"],
         "kind": raw["kind"],
         "provider": raw["provider"],
@@ -332,7 +592,7 @@ def _quota_episodes(state: dict, current: dict | None) -> dict:
                 episodes[provider] = entry
     # Carry an already dismissed ID across upgrades from the single-notice format.
     if current and current["kind"] == "quota":
-        episodes[current["provider"]] = {"id": current["id"], "created_at": current["created_at"]}
+        episodes[current.get("scope") or current["provider"]] = {"id": current["id"], "created_at": current["created_at"]}
     return episodes
 
 
@@ -347,24 +607,28 @@ def record_provider_issue(
 ) -> dict | None:
     ref_now = float(now if now is not None else time.time())
     classified = classify_provider_issue(raw_error, provider=provider, status_code=status_code, now=ref_now)
-    if classified is None:
-        return None
-
     path = _notice_path(data_dir)
+    if isinstance(raw_error, BackgroundProviderPaused):
+        return None
     with contextlib.suppress(OSError), _notice_lock(path):
+        key = provider_scope(data_dir, provider or (classified or {}).get("provider"))
+        _record_background_hold_locked(data_dir, raw_error, provider=key, status_code=status_code, now=ref_now)
+        if classified is None:
+            return None
+        classified["scope"] = key
         state = _read_state(path)
         current = _current_notice(state)
         episodes = _quota_episodes(state, current)
         if classified["kind"] == "quota":
-            episode = episodes.get(classified["provider"])
+            episode = episodes.get(key)
             # A successful lightweight request can briefly clear the status while
             # other requests still hit quota. Keep the first reminder for the day.
             if episode and (not episode.get("recovered") or ref_now - episode["created_at"] < QUOTA_REMINDER_INTERVAL):
                 classified["id"] = episode["id"]
                 classified["created_at"] = episode["created_at"]
-            episodes[classified["provider"]] = {"id": classified["id"], "created_at": classified["created_at"]}
+            episodes[key] = {"id": classified["id"], "created_at": classified["created_at"]}
         elif (
-            current and current["provider"] == classified["provider"] and current["kind"] == classified["kind"]
+            current and (current.get("scope") or current["provider"]) == key and current["kind"] == classified["kind"]
             and ref_now - current["updated_at"] <= coalesce_seconds
         ):
             classified["id"] = current["id"]
@@ -385,14 +649,14 @@ def clear_provider_notice(data_dir: Path, *, provider: str | None = None) -> boo
             state = _read_state(path)
             current = _current_notice(state)
             episodes = _quota_episodes(state, current)
-            canon = canonical_provider(provider)
+            canon = provider_scope(data_dir, provider)
             recovered = False
             for key in {canon, "unknown"}:
                 episode = episodes.get(key)
                 if episode and not episode.get("recovered"):
                     episode["recovered"] = True
                     recovered = True
-            if current and current["provider"] in (canon, "unknown"):
+            if current and (current.get("scope") or current["provider"]) in (canon, "unknown"):
                 current = None
             elif not recovered:
                 return False
@@ -403,3 +667,47 @@ def clear_provider_notice(data_dir: Path, *, provider: str | None = None) -> boo
             return True
     except OSError:
         return False
+
+
+
+def clear_verified_provider(data_dir, provider, *, base_url=None, probe_started=None):
+    """Clear only a verified route under the same lock as error ingestion."""
+    key = provider_scope(data_dir, provider, base_url=base_url)
+    # Before settings replace the active endpoint, bind any legacy unscoped hold to it.
+    previous = provider_scope(data_dir)
+    if previous != key and previous.startswith("custom:"):
+        background_provider_hold(data_dir, previous)
+    notice_path = _notice_path(data_dir)
+    holds_path = _holds_path(data_dir)
+    with _notice_lock(notice_path):
+        notice = _read_state(notice_path)
+        holds = _read_state(holds_path)
+        legacy = {key}
+        if key.startswith("custom:") and key == provider_scope(data_dir):
+            from model_setup import load_config
+            configured = (load_config(Path(data_dir)).get("model") or {}).get("provider")
+            legacy.update(("custom", "momo-custom", canonical_provider(configured)))
+        current = _current_notice(notice)
+        if probe_started is not None:
+            # A failure observed since the probe began can be newer than its successful reply.
+            for alias in legacy:
+                entry = holds.get(alias)
+                observed = entry.get("observed_at") if isinstance(entry, dict) else None
+                if isinstance(observed, (int, float)) and observed >= probe_started:
+                    return None
+            if current and (current.get("scope") or current["provider"]) in legacy and current["updated_at"] >= probe_started:
+                return None
+        cleared_id = None
+        episodes = _quota_episodes(notice, current)
+        for alias in legacy:
+            holds.pop(alias, None)
+            episodes.pop(alias, None)
+        if current and (current.get("scope") or current["provider"]) in legacy:
+            cleared_id = current["id"]
+            current = None
+        # Write the banner first: even if writing the holds file fails, no stale notice can revive it.
+        if notice:
+            _write_private_json(notice_path, {**(current or {}), "quota_episodes": episodes})
+        if holds_path.exists():
+            _write_private_json(holds_path, holds)
+        return cleared_id
