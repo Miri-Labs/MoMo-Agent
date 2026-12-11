@@ -2598,31 +2598,40 @@ def prune_old_briefing_images(image_dir: Path, *, max_age_days: int = IMAGE_RETE
 
 def _make_subscribed_cover_generator(
     data_dir: Path,
+    *,
+    stop: threading.Event | None = None,
 ) -> Callable[[dict[str, Any]], bytes | None] | None:
-    """Build a cover-image generator backed by the user's signed-in Codex subscription, or None if unavailable."""
+    """Build a cover-image generator backed by the active subscription backend (Codex or Antigravity), or None if unavailable."""
+    import inspect
+
     runtime_dir = Path(__file__).resolve().parents[1] / "Runtime"
     if runtime_dir.is_dir() and str(runtime_dir) not in sys.path:
         sys.path.insert(0, str(runtime_dir))
     try:
-        from life_illustration_generator import CodexIllustrationGenerator
+        from life_illustration_generator import create_illustration_generator
     except Exception:
-        log.debug("CodexIllustrationGenerator unavailable for reading covers", exc_info=True)
+        log.debug("Illustration generator factory unavailable for reading covers", exc_info=True)
         return None
 
     from provider_notice import BackgroundProviderPaused
-    gen = CodexIllustrationGenerator(data_dir)
+    gen = create_illustration_generator(data_dir)
     try:
         avail = gen.availability()
     except Exception:
-        log.debug("Checking Codex subscription availability for reading covers failed", exc_info=True)
+        log.debug("Checking subscription availability for reading covers failed", exc_info=True)
         return None
     if not avail.get("supported"):
         return None
 
+    supports_stop = False
+    if stop is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            supports_stop = "stop" in inspect.signature(gen.generate_reading_cover).parameters
+
     def _generate_one(item: dict[str, Any]) -> bytes | None:
         item_id = str(item.get("id") or "").strip() or "item"
         try:
-            return gen.generate_reading_cover(
+            kwargs: dict[str, Any] = dict(
                 title=str(item.get("title") or ""),
                 hook=str(item.get("hook") or ""),
                 reason=str(item.get("reason") or ""),
@@ -2630,6 +2639,9 @@ def _make_subscribed_cover_generator(
                 topic_slug=str(item.get("topic_slug") or ""),
                 request_id=f"reading-cover-{item_id}",
             )
+            if supports_stop and stop is not None:
+                kwargs["stop"] = stop
+            return gen.generate_reading_cover(**kwargs)
         except BackgroundProviderPaused:
             raise
         except Exception as exc:
@@ -3292,7 +3304,7 @@ def generate_interest_reading(
     # Fall back to subscribed-account editorial cover generation for any card that lacked a real cover photo.
     resolved_cover_gen = cover_generator
     if resolved_cover_gen is None and llm_runner is None:
-        resolved_cover_gen = _make_subscribed_cover_generator(base)
+        resolved_cover_gen = _make_subscribed_cover_generator(base, stop=stop)
 
     if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
         filled = fill_missing_covers(
@@ -3324,7 +3336,7 @@ def backfill_missing_reading_covers(
     status, raw_items = store.load_raw_edition_items(target_day)
     if status != "ready" or not raw_items:
         return 0
-    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base)
+    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=stop)
     if resolved_cover_gen is None:
         return 0
     return fill_missing_covers(

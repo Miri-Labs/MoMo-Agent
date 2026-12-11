@@ -152,8 +152,35 @@ class OneshotRunner(Protocol):
 
 
 @runtime_checkable
+class IllustrationGenerator(Protocol):
+    """Backend-owned scene extraction, timeline life illustrations, and reading covers."""
+
+    def availability(self) -> dict[str, Any]: ...
+
+    def prepare(self, evidence: Any) -> str: ...
+
+    def generate(
+        self,
+        brief: str,
+        request_id: str,
+        remember_response: Callable[[str], None],
+    ) -> bytes: ...
+
+    def generate_reading_cover(
+        self,
+        *,
+        title: str,
+        hook: str = "",
+        reason: str = "",
+        source: str = "",
+        topic_slug: str = "",
+        request_id: str | None = None,
+    ) -> bytes: ...
+
+
+@runtime_checkable
 class RuntimeBackend(Protocol):
-    """Full MoMo runtime backend composing auth, oneshot, curator, preparation, and gateway."""
+    """Full MoMo runtime backend composing auth, oneshot, illustrations, curator, preparation, and gateway."""
 
     name: str
     capabilities: BackendCapabilities
@@ -161,6 +188,8 @@ class RuntimeBackend(Protocol):
     def auth_provider(self, provider: str) -> AuthProvider: ...
 
     def oneshot_runner(self, data_dir: Path) -> OneshotRunner: ...
+
+    def illustration_generator(self, data_dir: Path) -> IllustrationGenerator | None: ...
 
     def run_curator_loop(
         self,

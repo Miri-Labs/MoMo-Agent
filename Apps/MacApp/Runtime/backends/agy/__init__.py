@@ -23,6 +23,7 @@ from .policies import (
     MOMO_MCP_WRITE_TOOLS,
     DenyAllPolicy,
     EscalationRecord,
+    ImageGeneratorOnlyPolicy,
     McpOnlyPolicy,
     OneTimeGrantStore,
     PermissionDecision,
@@ -44,6 +45,11 @@ from .auth import (
 )
 from .backend import AgyBackend
 from .dream import AgyDreamRunner, DreamReadGuard, validate_dream_proposal
+from .illustrations import (
+    SCENE_MEMORY_MCP_TOOLS,
+    AgyIllustrationGenerator,
+    clear_availability_cache,
+)
 from .mcp_bridge import (
     MOMO_MCP_TOOL_SPECS,
     EphemeralMcpHttpServer,
@@ -95,6 +101,7 @@ __all__ = [
     "AgyBackend",
     "AgyDreamRunner",
     "AgyGateway",
+    "AgyIllustrationGenerator",
     "AgyOneshotRunner",
     "AgyTriageRunner",
     "AgyWorkerRunner",
@@ -107,6 +114,7 @@ __all__ = [
     "DreamReadGuard",
     "EphemeralMcpHttpServer",
     "EscalationRecord",
+    "ImageGeneratorOnlyPolicy",
     "McpOnlyPolicy",
     "MOMO_MCP_NETWORK_READ_TOOLS",
     "MOMO_MCP_READONLY_TOOLS",
@@ -115,10 +123,12 @@ __all__ = [
     "OneTimeGrantStore",
     "PermissionDecision",
     "ReadOnlyPolicy",
+    "SCENE_MEMORY_MCP_TOOLS",
     "ScopedWorktreePolicy",
     "TriageDecision",
     "WorkerResult",
     "WorkerTrace",
+    "clear_availability_cache",
     "dream_readonly_tool_specs",
     "ensure_isolated_agy_cli_dir",
     "extract_json_payload",

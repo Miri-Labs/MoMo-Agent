@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable, TypeVar
 
-from .protocols import AuthProvider, RuntimeBackend
+from .protocols import AuthProvider, IllustrationGenerator, RuntimeBackend
 
 T = TypeVar("T")
 
@@ -176,3 +176,17 @@ class AutoBackend:
             raise KeyError(f"Unsupported subscription auth provider: {provider!r}")
         backend_name, _ = entry
         return cls.from_provider(backend_name).auth_provider(key)
+
+    @classmethod
+    def illustration_generator(cls, data_dir: Path) -> IllustrationGenerator:
+        """Resolve the configured backend's IllustrationGenerator, falling back to CodexIllustrationGenerator."""
+        data_path = Path(data_dir)
+        backend = cls.from_config(data_path)
+        factory = getattr(backend, "illustration_generator", None)
+        if callable(factory):
+            generator = factory(data_path)
+            if generator is not None:
+                return generator
+        import life_illustration_generator
+
+        return life_illustration_generator.CodexIllustrationGenerator(data_path)

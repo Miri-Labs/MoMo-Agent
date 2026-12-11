@@ -183,8 +183,8 @@ class ContextService:
                         illustrations.reconcile(store)
                         suffix = url.path.removeprefix('/v1/life-illustrations/')
                         if suffix in ('settings', 'retry', 'regenerate'):
-                            from life_illustration_generator import CodexIllustrationGenerator
-                            availability = CodexIllustrationGenerator(service.data).availability()
+                            from life_illustration_generator import create_illustration_generator
+                            availability = create_illustration_generator(service.data).availability()
                         if self.command == 'POST':
                             size = int(self.headers.get('Content-Length', '0'))
                             if size > 4096 or (suffix != 'retry' and size <= 0):
@@ -916,8 +916,8 @@ class ContextService:
             store = ContextStore(self.directory)
             illustrations = LifeIllustrations(self.data)
             try:
-                from life_illustration_generator import CodexIllustrationGenerator
-                generator = CodexIllustrationGenerator(self.data)
+                from life_illustration_generator import create_illustration_generator
+                generator = create_illustration_generator(self.data)
                 if generator.availability()['supported']:
                     illustrations.scan(store)
                     manual = self.illustration_manual.is_set()

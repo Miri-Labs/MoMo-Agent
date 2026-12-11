@@ -377,6 +377,10 @@ class AgyAuthProvider:
                             "当前 Antigravity CLI 未提供 Google 订阅 OAuth 登录方式，请升级 agy 后在终端运行 `agy` 登录。"
                         )
                 client.authenticate(method_id=method_id, timeout=280.0, stop=stop_ev)
+                with contextlib.suppress(Exception):
+                    from .illustrations import clear_availability_cache
+
+                    clear_availability_cache()
             except AcpTimeoutError as exc:
                 raise TimeoutError("Antigravity 登录已超时，请重试。") from exc
             except AcpError as exc:
@@ -479,6 +483,10 @@ class AgyAuthProvider:
                         client.close_session(sid, timeout=rem_close)
                 if not turn.text.strip():
                     raise ModelSetupError("Antigravity 没有完成连接验证，请重试。")
+                with contextlib.suppress(Exception):
+                    from .illustrations import clear_availability_cache
+
+                    clear_availability_cache()
             except ModelSetupError:
                 raise
             except Exception as exc:
