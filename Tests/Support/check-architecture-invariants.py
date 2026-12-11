@@ -1469,6 +1469,25 @@ def main() -> int:
     except SyntaxError as exc:
         FAILURES.append(f"momo_cli.py: syntax error during AST invariant check: {exc}")
 
+    # 35. Inline source-link non-blocking submission, non-transient retry stop & anchored failed-message ordering
+    prepare_submission_body = phone_context_sync.split("func prepareSubmission(", 1)[1].split("func tombstoneMacSession(", 1)[0]
+    android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
+    check(
+        "throw SyncError.sourceChanged" not in prepare_submission_body
+        and "if source.receipt == nil" in prepare_submission_body
+        and "(!task.needsReview && connectionState != .unavailable)" not in remote_store
+        and "(!task.deliveryFailed || task.backgroundMessageIDs != nil)" in remote_store,
+        "PhoneContextSync & RemoteTaskStore: inline momoagent://source/ links in text must never throw SyncError.sourceChanged or redundantly re-POST synced sources, and deliverPending must never auto-retry permanently failed tasks",
+    )
+    check(
+        "var afterMessageSeq: Int? = nil" in remote_store
+        and "insertedFailedBuckets" in chat_snapshot
+        and "func failedInsertionIndex(" in chat_snapshot
+        and "val afterMessageSeq: Int? = null" in android_conv_store
+        and "insertedFailedBuckets" in android_conv_store,
+        "RemoteTaskStore + ChatRenderSnapshot + Android ConversationStore: failed outbox messages must anchor via afterMessageSeq (with chronological fallback) instead of appending below newer confirmed messages",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

@@ -33,6 +33,9 @@ public struct RemoteTask: Codable, Sendable, Identifiable, Equatable {
     public fileprivate(set) var targetGeneration: Int?
     public fileprivate(set) var finishedAt: Date?
     public fileprivate(set) var attachments: [AgentAttachment]? = nil
+    /// Highest shared-conversation server `seq` known on this device when the task was enqueued,
+    /// anchoring failed deliveries in their original timeline slot even when clocks skew.
+    public fileprivate(set) var afterMessageSeq: Int? = nil
 
     public var isFinished: Bool { run?.isTerminal == true }
     public var isPending: Bool { !isFinished && steeringRecovered != true }
@@ -1297,8 +1300,19 @@ public final class RemoteTaskStore {
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard (hasText || !attachments.isEmpty), text.utf8.count <= 16_384 else { throw StoreError.invalidSubmission }
         if !attachments.isEmpty { try AgentAttachment.validate(attachments) }
+        let maxSharedSeq = messages.lazy.filter { $0.sourceSession == nil }.map(\.seq).max()
+        let anchorSeq: Int? = if let maxSharedSeq {
+            max(messageCursor, maxSharedSeq)
+        } else if messageCursor > 0 {
+            messageCursor
+        } else if initialMessagesSynced {
+            0
+        } else {
+            nil
+        }
         var task = RemoteTask(id: UUID(), sessionID: sharedSessionID, input: text, createdAt: now(),
-                              attachments: attachments.isEmpty ? nil : attachments)
+                              attachments: attachments.isEmpty ? nil : attachments,
+                              afterMessageSeq: anchorSeq)
         if consumingDraft && attachments.isEmpty {
             task.targetWorkID = steeringTarget?.workID
             task.targetRunID = steeringTarget?.runID; task.targetGeneration = steeringTarget?.executionGeneration
@@ -1547,6 +1561,7 @@ public final class RemoteTaskStore {
             do {
                 try update(id) {
                     $0.lastError = nil
+                    $0.retryableDeliveryError = nil
                     if awaitingUpgrade {
                         $0.needsReview = false
                         $0.deliveryFailure = nil
@@ -1853,7 +1868,7 @@ public final class RemoteTaskStore {
                 && !attempted.contains(task.id)
                 && (!laneBusy || allowedWhileBusy)
                 && (canSubmitConcurrently(task) || !serialSubmissionInFlight)
-                && (!task.deliveryFailed || (!task.needsReview && connectionState != .unavailable) || task.backgroundMessageIDs != nil)
+                && (!task.deliveryFailed || task.backgroundMessageIDs != nil)
                 && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
         }) {
             guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
