@@ -1386,34 +1386,50 @@ public final class RemoteTaskStore {
         guard canContactServer, !serverIsThrottling else { return }
         let generation = lifetime
         if let catchingUpInbox {
-            let readSucceeded = await catchingUpInbox.value
-            // A page requested on resume can predate the reply that caused this tap.
-            // Check once more only after a successful joined read missed the target.
-            if readSucceeded, generation == lifetime, !Task.isCancelled,
-               let throughMessageID, !messages.contains(where: { $0.id == throughMessageID }) {
-                await catchUpInbox()
-            }
-            return
+            _ = await catchingUpInbox.value
+            guard let throughMessageID, generation == lifetime, !Task.isCancelled,
+                  canContactServer, !serverIsThrottling, connectionState != .unavailable else { return }
+            // A joined page may predate the tap or lack the run state for a row it delivered.
+            if let row = messages.first(where: { $0.id == throughMessageID }),
+               row.runID == nil || sharedRuns.contains(where: { $0.runID == row.runID && $0.isTerminal }) { return }
         }
+        guard await readInbox(preferSnapshot: throughMessageID != nil), let throughMessageID else { return }
+        // A delayed notification may be older than the snapshot tail. Bound work for stale IDs.
+        for _ in 0..<3 {
+            guard generation == lifetime, !Task.isCancelled, let before = olderMessagesBefore,
+                  !messages.contains(where: { $0.id == throughMessageID }) else { return }
+            if !(await loadOlderPage(limit: 100)), before == olderMessagesBefore { return }
+        }
+    }
+
+    private var hasUnsettledInboxRuns: Bool {
+        sharedRuns.contains { !$0.isTerminal } || tasks.contains {
+            !$0.isFinished && ($0.run != nil || $0.firstAttemptAt != nil)
+        }
+    }
+
+    private func readInboxSnapshot() async throws -> Bool {
+        let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationSnapshot() }
+        guard canContactServer, !serverIsThrottling else { return false }
+        if eventCursor.map({ snapshot.cursor > $0 }) ?? true {
+            // A concurrent cold subscription may have started replay while this read was in flight.
+            try applyConversationSnapshot(snapshot, preservingReplay: eventCursor != nil || messageCursor != 0)
+        }
+        return true
+    }
+
+    private func readInbox(preferSnapshot: Bool) async -> Bool {
+        if let catchingUpInbox { return await catchingUpInbox.value }
+        let generation = lifetime
         let task = Task { [weak self] in
             guard let self else { return false }
             defer { if lifetime == generation { catchingUpInbox = nil } }
             await discoverConversation(bestEffort: true)
-            guard !Task.isCancelled, canContactServer, !serverIsThrottling, let conversation else { return false }
+            guard !Task.isCancelled, canContactServer, !serverIsThrottling, conversation != nil else { return false }
             do {
                 let emptyInbox = eventCursor == nil && messageCursor == 0
-                let unsettledRuns = sharedRuns.contains { !$0.isTerminal } || tasks.contains {
-                    !$0.isFinished && ($0.run?.isTerminal == false || ($0.run == nil && $0.firstAttemptAt != nil))
-                }
-                if conversation.capabilities.conversationEvents == true, emptyInbox || unsettledRuns {
-                    // Read messages and runs from the same checkpoint so a final reply never arrives
-                    // on top of the previous partial text or live controls for that run.
-                    let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationSnapshot() }
-                    guard canContactServer, !serverIsThrottling else { return false }
-                    if eventCursor.map({ snapshot.cursor > $0 }) ?? true {
-                        try applyConversationSnapshot(snapshot, preservingReplay: !emptyInbox)
-                    }
-                    return true
+                if supportsCursorPagination, preferSnapshot || emptyInbox || hasUnsettledInboxRuns {
+                    return try await readInboxSnapshot()
                 }
                 // Bound the extra foreground traffic; SSE still handles a longer backlog.
                 for _ in 0..<3 {
@@ -1422,6 +1438,10 @@ public final class RemoteTaskStore {
                     let page = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationMessages(after: after) }
                     guard canContactServer, !serverIsThrottling else { return false }
                     try Self.validateMessagePage(page, after: after)
+                    // SSE may have exposed a partial reply or controls since this page was requested.
+                    if supportsCursorPagination, !page.data.isEmpty, hasUnsettledInboxRuns {
+                        return try await readInboxSnapshot()
+                    }
                     if messageCursor != after {
                         if messageCursor > after, messageCursor < page.nextCursor || page.hasMore { continue }
                         return true
@@ -1445,7 +1465,7 @@ public final class RemoteTaskStore {
             }
         }
         catchingUpInbox = task
-        _ = await task.value
+        return await task.value
     }
 
     /// A system wake reads one snapshot. Foreground observation owns streaming and the outbox.
@@ -2610,7 +2630,7 @@ public final class RemoteTaskStore {
             do {
                 let clampedLimit = max(1, min(100, limit))
                 let page = try await client.conversationMessages(before: before, limit: clampedLimit)
-                guard let self, self.lifetime == generation else { return false }
+                guard let self, self.lifetime == generation, self.olderMessagesBefore == before else { return false }
                 try Task.checkCancellation()
                 guard page.data.allSatisfy({ $0.seq < before }),
                       !page.hasMore || (page.nextCursor < before && !page.data.isEmpty) else {

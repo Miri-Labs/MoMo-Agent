@@ -99,10 +99,106 @@ import XCTest
         XCTAssertEqual(store.eventCursor, cursor)
         let streams = await wire.streams
         XCTAssertTrue(streams.isEmpty)
-        let inboxReads = await wire.requests.filter {
-            $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "GET"
-        }
-        XCTAssertEqual(inboxReads.count, 2)
+        let reads = await wire.requests.compactMap { request in
+            request.httpMethod == "GET" ? request.url?.lastPathComponent : nil
+        }.filter { ["messages", "snapshot"].contains($0) }
+        XCTAssertEqual(reads, ["snapshot", "messages", "snapshot"])
+    }
+
+    func testColdNotificationPreservesReplayWhenSubscriptionSnapshotWins() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        await wire.holdSnapshots([1, 2])
+        await wire.setHoldSubscriptionHandshake(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 1 }
+        await wire.appendMessage("tapped reply")
+        let lastID = await wire.lastMessageID()
+        let target = try XCTUnwrap(lastID)
+        let root = await wire.root
+        await wire.pushRun(["run_id": "other", "session_id": root, "status": "running"])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": "other", "delta": "still streaming"])
+        let tap = Task { await store.catchUpInbox(throughMessageID: target) }
+        try await eventually { await wire.snapshots == 2 }
+
+        await wire.holdSnapshots([2])
+        try await eventually { await wire.subscriptions == [1] }
+        await wire.holdSnapshots([])
+        await tap.value
+        XCTAssertEqual(store.messages.last?.id, target)
+        XCTAssertEqual(store.eventCursor, 1)
+        await wire.setHoldSubscriptionHandshake(false)
+        try await eventually { store.sharedRunReplies["other"]?.partial == "still streaming" }
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+    }
+
+    func testNotificationFindsOlderTargetOutsideColdSnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(100)
+        await wire.appendMessage("tapped reply")
+        let target = await wire.lastMessageID()
+        await wire.seed(51)
+
+        await store.catchUpInbox(throughMessageID: try XCTUnwrap(target))
+
+        XCTAssertEqual(store.messages.first { $0.id == target }?.content, "tapped reply")
+        XCTAssertEqual(store.messageCursor, 152)
+        XCTAssertEqual(store.eventCursor, 152)
+        XCTAssertTrue(store.hasOlderMessages)
+        let historyReads = await wire.requests.filter { $0.url?.query?.contains("before=") == true }
+        XCTAssertEqual(historyReads.count, 1)
+    }
+
+    func testNotificationReachesTargetBeyondForegroundPageBudget() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        await wire.seed(301)
+        await wire.appendMessage("tapped reply")
+        let target = await wire.lastMessageID()
+        await wire.appendMessage("newer reply")
+
+        await store.catchUpInbox(throughMessageID: try XCTUnwrap(target))
+
+        XCTAssertEqual(store.messages.first { $0.id == target }?.content, "tapped reply")
+        XCTAssertEqual(store.messages.last?.content, "newer reply")
+        XCTAssertEqual(store.eventCursor, cursor)
+    }
+
+    func testNotificationSettlesRunReplayedDuringJoinedPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "other-device"
+        await wire.appendMessage("question", role: "user", run: run)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "waiting_for_approval",
+                            "pending_controls": [["prompt_id": "old", "kind": "approval", "choices": ["once", "deny"]]]])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run, "delta": "partial"])
+        await wire.pauseReplayHere()
+        await wire.appendMessage("final", run: run)
+        let target = await wire.lastMessageID()
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "completed"])
+        await wire.setHoldInboxPage(true)
+        let foregroundRead = Task { await store.catchUpInbox() }
+        try await eventually { await wire.inboxPageIsHeld }
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.sharedRunReplies[run]?.partial == "partial" }
+        XCTAssertEqual(store.sharedRuns.first?.pendingControls?.first?.promptID, "old")
+        let cursor = store.eventCursor
+
+        let release = Task { await wire.setHoldInboxPage(false) }
+        await store.catchUpInbox(throughMessageID: try XCTUnwrap(target))
+        await release.value
+        await foregroundRead.value
+
+        XCTAssertEqual(store.messages.map(\.content), ["question", "final"])
+        XCTAssertEqual(store.sharedRuns.first?.status, "completed")
+        XCTAssertNil(store.sharedRuns.first?.pendingControls)
+        XCTAssertNil(store.sharedRunReplies[run])
+        XCTAssertEqual(store.eventCursor, cursor)
     }
 
     func testInboxCatchUpKeepsCacheOfflineAndCanRetry() async throws {
@@ -967,12 +1063,16 @@ private actor LiveWire: AgentTransport {
     var runs: [[String: Any]] = []
     var streams: [UUID: AsyncThrowingStream<Data, Error>.Continuation] = [:]
     var snapshots = 0, detached = 0
+    private var heldSnapshots: Set<Int> = []
+    func holdSnapshots(_ numbers: Set<Int>) { heldSnapshots = numbers }
     var betweenSnapshot = false, rejection: Int?, throttle: String?
     var lostReceipt = false, postError: URLError.Code?
     var postRejection: Int?
     var delayedHandshake = false
     func delaySubscriptionHandshake() { delayedHandshake = true }
     private var holdSubscriptionHandshake = false
+    private var replayThrough: Int?
+    func pauseReplayHere() { replayThrough = events.count }
     func setHoldSubscriptionHandshake(_ hold: Bool) { holdSubscriptionHandshake = hold }
     var failedSubscription = false
     var socketSubscribeFailure: URLError.Code?
@@ -1051,11 +1151,13 @@ private actor LiveWire: AgentTransport {
         }
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
+            let number = snapshots
             let tail = Array(messages.suffix(50))
             let result = try json(["conversation_id":conversationID,"cursor":events.count,
                 "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":messages.count>50],
                 "runs":runs,"background_work":[],"message_states":[:]])
             if betweenSnapshot { betweenSnapshot = false; appendMessage("between snapshot and subscribe") }
+            while heldSnapshots.contains(number) { try await Task.sleep(for: .milliseconds(5)) }
             return result
         }
         if path == "/momo/v1/conversation/subscribe" {
@@ -1078,7 +1180,7 @@ private actor LiveWire: AgentTransport {
             let id = UUID(), (stream, c) = AsyncThrowingStream<Data, Error>.makeStream()
             streams[id] = c; c.onTermination = { _ in Task { await self.remove(id) } }
             c.yield(frame(["conversation_id":conversationID,"kind":"ready"]))
-            for event in events where (event["cursor"] as! Int) > after { c.yield(frame(event)) }
+            for event in events.prefix(replayThrough ?? events.count) where (event["cursor"] as! Int) > after { c.yield(frame(event)) }
             return AgentByteStream(status:200,contentType:"text/event-stream",chunks:stream)
         }
         if path == "/momo/v1/conversation/messages", request.httpMethod == "POST" {
