@@ -485,7 +485,7 @@ struct ClientAttachmentPreview: View {
     }
 
     @ViewBuilder private var content: some View {
-        if let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
+        if attachment.kind == .image, let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
             GeometryReader { geometry in
                 image.resizable().scaledToFit()
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -516,6 +516,9 @@ struct ClientAttachmentPreview: View {
             VStack(spacing: 8) {
                 Text(attachment.name).phoneText(.heading)
                 Text(attachment.displaySize).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                if attachment.data != nil && exportURL != nil {
+                    Text("可分享或导出原文件").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
