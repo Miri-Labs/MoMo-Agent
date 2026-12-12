@@ -21,25 +21,48 @@ _DELIVERABLE_DOC_TYPES = {
     '.csv': 'text/csv',
     '.json': 'application/json',
     '.txt': 'text/plain',
+    '.tsv': 'text/tab-separated-values',
 }
 _DELIVERABLE_IMAGE_TYPES = {
     '.png': 'image/png',
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
+    '.avif': 'image/avif',
 }
-_AUTO_SCAN_EXTENSIONS = ('.html', '.htm', '.md', '.markdown', '.csv', '.png', '.jpg', '.jpeg')
+_DELIVERABLE_BINARY_TYPES = {
+    '.pdf': 'application/pdf',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.zip': 'application/zip',
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+    '.wav': 'audio/wav',
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+}
+# New types require an explicit reference so incidental build/media artifacts aren't sent.
+_AUTO_SCAN_PRIORITY = {'.html': 0, '.htm': 0, '.md': 1, '.markdown': 1, '.csv': 2, '.png': 3, '.jpg': 3, '.jpeg': 3}
+_DELIVERABLE_EXTENSIONS = _DELIVERABLE_DOC_TYPES.keys() | _DELIVERABLE_IMAGE_TYPES.keys() | _DELIVERABLE_BINARY_TYPES.keys()
+_FILE_SUFFIX = r"\.(?:" + "|".join(re.escape(ext[1:]) for ext in sorted(_DELIVERABLE_EXTENSIONS)) + r")(?![\w~%/?#=&-]|\.[\w.])"
 _IGNORED_FILENAMES = frozenset({
     'memory.md', 'user.md', 'package.json', 'pnpm-lock.yaml', 'package-lock.json',
     'tsconfig.json', 'cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml',
 })
 _IGNORED_DIRNAMES = frozenset({'.git', 'node_modules', '__pycache__', '.venv', 'venv', 'attachments'})
+_PATH_START = r"(?<![\w/$:.%?&=#~+-])"
 _ABS_PATH_PATTERN = re.compile(
-    r"""(?P<path>(?:\$DSH_SUPERAGENT_MOMO_WORKSPACE|/(?:Users|private|var|tmp|Volumes))/[^\s`"'<>()\[\]{}，。；：！？）》】]+)"""
+    _PATH_START + r"""(?P<path>(?:\$DSH_SUPERAGENT_MOMO_WORKSPACE|/(?:Users|private|var|tmp|Volumes))/[^\s`"'<>()\[\]{}，。；：！？）》】]+)"""
 )
 _REL_FILE_PATTERN = re.compile(
-    r"""(?<![A-Za-z0-9_/:.-])(?P<rel>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_\u4e00-\u9fff.-]+\.(?:html?|md|markdown|csv|json|txt|png|jpe?g))""",
+    _PATH_START + rf"(?P<rel>(?:[\w.-]+/)*[\w.-]+{_FILE_SUFFIX})",
     re.IGNORECASE,
 )
+_QUOTED_PATH_PATTERN = re.compile(r"`([^`\r\n]+)`|\]\(<([^<>\r\n]+)>\)")
 
 
 def _strip_path_punctuation(raw: str) -> str:
@@ -88,7 +111,7 @@ def collect_deliverable_attachments(
     def _is_allowed_file(candidate: Path, *, allow_aux_doc: bool) -> Path | None:
         try:
             rp = candidate.expanduser().resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return None
         if not rp.is_file():
             return None
@@ -101,13 +124,8 @@ def collect_deliverable_attachments(
         if rp.name.startswith('.') or rp.name.lower() in _IGNORED_FILENAMES:
             return None
         ext = rp.suffix.lower()
-        if ext in _DELIVERABLE_IMAGE_TYPES:
-            return rp
-        if ext in _DELIVERABLE_DOC_TYPES:
-            if not allow_aux_doc and ext not in _AUTO_SCAN_EXTENSIONS:
-                return None
-            return rp
-        return None
+        supported = _DELIVERABLE_EXTENSIONS if allow_aux_doc else _AUTO_SCAN_PRIORITY
+        return rp if ext in supported else None
 
     ordered_files: list[Path] = []
     seen_paths: set[Path] = set()
@@ -123,7 +141,7 @@ def collect_deliverable_attachments(
             prefix = alias + "/"
             if prefix in body:
                 for m in re.finditer(
-                    re.escape(prefix) + r"""(?P<subpath>[^\r\n`"'<>()\[\]{}，。；：！？）》】]+\.(?:html?|md|markdown|csv|json|txt|png|jpe?g))""",
+                    _PATH_START + re.escape(prefix) + r"""(?P<subpath>[^\r\n`"'<>()\[\]{}，。；：！？）》】]+?""" + _FILE_SUFFIX + ")",
                     body,
                     re.IGNORECASE,
                 ):
@@ -138,19 +156,25 @@ def collect_deliverable_attachments(
             _add(_is_allowed_file(cand, allow_aux_doc=True))
 
         search_bases = [*resolved_extra_dirs, *resolved_roots]
-        for m in _REL_FILE_PATTERN.finditer(body):
-            rel = _strip_path_punctuation(m.group("rel")).lstrip("/")
-            if not rel or ".." in Path(rel).parts:
-                continue
+
+        def _add_relative(raw: str) -> None:
+            rel = Path(raw)
+            if raw.startswith(("$", "~")) or ":" in raw or rel.is_absolute() or ".." in rel.parts:
+                return
             for base in search_bases:
                 found = _is_allowed_file(base / rel, allow_aux_doc=True)
                 if found is not None:
                     _add(found)
                     break
 
-    # Scan ticket-specific directories (depth <= 2) for generated .html / .md deliverables.
+        # Local names with spaces can use inline code or Markdown link syntax.
+        for match in _QUOTED_PATH_PATTERN.finditer(body):
+            _add_relative((match[1] or match[2]).strip())
+        for match in _REL_FILE_PATTERN.finditer(_QUOTED_PATH_PATTERN.sub(" ", body)):
+            _add_relative(match["rel"])
+
+    # Scan ticket-specific directories (depth <= 2) for legacy deliverables.
     extra_candidates: list[tuple[int, float, Path]] = []
-    ext_priority = {'.html': 0, '.htm': 0, '.md': 1, '.markdown': 1, '.csv': 2, '.png': 3, '.jpg': 3, '.jpeg': 3}
     for ed in resolved_extra_dirs:
         try:
             entries = [ed, *[child for child in ed.iterdir() if child.is_dir() and not child.name.startswith('.') and child.name.lower() not in _IGNORED_DIRNAMES]]
@@ -169,7 +193,7 @@ def collect_deliverable_attachments(
                     mtime = rp.stat().st_mtime
                 except OSError:
                     continue
-                extra_candidates.append((ext_priority.get(rp.suffix.lower(), 9), -mtime, rp))
+                extra_candidates.append((_AUTO_SCAN_PRIORITY[rp.suffix.lower()], -mtime, rp))
 
     extra_candidates.sort(key=lambda item: (item[0], item[1]))
     for _, _, rp in extra_candidates:
@@ -200,8 +224,11 @@ def collect_deliverable_attachments(
             if st.st_size > max_text_bytes or total_text_bytes + st.st_size > max_text_bytes * 2:
                 continue
             try:
-                raw_bytes = rp.read_bytes()
+                with rp.open('rb') as stream:
+                    raw_bytes = stream.read(max_text_bytes + 1)
             except OSError:
+                continue
+            if len(raw_bytes) > max_text_bytes:
                 continue
             decoded = raw_bytes.decode("utf-8", errors="replace")
             if not decoded.strip():
@@ -220,25 +247,28 @@ def collect_deliverable_attachments(
                     "text": decoded,
                 }
             )
-        elif ext in _DELIVERABLE_IMAGE_TYPES:
+        else:
+            # Binary deliverables share the existing bounded inline image transport.
             if st.st_size > max_image_bytes:
                 continue
             try:
-                raw_bytes = rp.read_bytes()
+                with rp.open('rb') as stream:
+                    raw_bytes = stream.read(max_image_bytes + 1)
             except OSError:
                 continue
-            if not raw_bytes:
+            if not 0 < len(raw_bytes) <= max_image_bytes:
                 continue
+            image_type = _DELIVERABLE_IMAGE_TYPES.get(ext)
             b64 = base64.b64encode(raw_bytes).decode("ascii")
             item = {
                 "id": att_id,
                 "name": rp.name,
-                "kind": "image",
-                "media_type": _DELIVERABLE_IMAGE_TYPES[ext],
+                "kind": "image" if image_type else "document",
+                "media_type": image_type or _DELIVERABLE_BINARY_TYPES[ext],
                 "byte_count": len(raw_bytes),
                 "data": b64,
             }
-            if len(raw_bytes) <= 64_000:
+            if image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000:
                 item["preview"] = b64
             attachments.append(item)
 
