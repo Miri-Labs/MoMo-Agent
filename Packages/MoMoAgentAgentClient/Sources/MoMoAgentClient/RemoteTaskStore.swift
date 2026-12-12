@@ -265,7 +265,7 @@ public final class RemoteTaskStore {
     }
 
     @ObservationIgnored private var loadingOlderMessages: Task<Bool, Never>?
-    @ObservationIgnored private var catchingUpInbox: Task<Void, Never>?
+    @ObservationIgnored private var catchingUpInbox: Task<Bool, Never>?
     public private(set) var eventCursor: Int?
     private var olderMessagesBefore: Int?
     public var hasOlderMessages: Bool { olderMessagesBefore != nil }
@@ -1382,15 +1382,24 @@ public final class RemoteTaskStore {
     }
 
     /// A best-effort read for phone resume and notification taps, independent of outbox delivery.
-    public func catchUpInbox() async {
+    public func catchUpInbox(throughMessageID: String? = nil) async {
         guard canContactServer, !serverIsThrottling else { return }
-        if let catchingUpInbox { return await catchingUpInbox.value }
+        let generation = lifetime
+        if let catchingUpInbox {
+            let readSucceeded = await catchingUpInbox.value
+            // A page requested on resume can predate the reply that caused this tap.
+            // Check once more only after a successful joined read missed the target.
+            if readSucceeded, generation == lifetime, !Task.isCancelled,
+               let throughMessageID, !messages.contains(where: { $0.id == throughMessageID }) {
+                await catchUpInbox()
+            }
+            return
+        }
         let task = Task { [weak self] in
-            guard let self else { return }
-            let generation = lifetime
+            guard let self else { return false }
             defer { if lifetime == generation { catchingUpInbox = nil } }
             await discoverConversation(bestEffort: true)
-            guard !Task.isCancelled, canContactServer, !serverIsThrottling, let conversation else { return }
+            guard !Task.isCancelled, canContactServer, !serverIsThrottling, let conversation else { return false }
             do {
                 let emptyInbox = eventCursor == nil && messageCursor == 0
                 let unsettledRuns = sharedRuns.contains { !$0.isTerminal } || tasks.contains {
@@ -1400,21 +1409,22 @@ public final class RemoteTaskStore {
                     // Read messages and runs from the same checkpoint so a final reply never arrives
                     // on top of the previous partial text or live controls for that run.
                     let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationSnapshot() }
-                    guard canContactServer, !serverIsThrottling,
-                          eventCursor.map({ snapshot.cursor > $0 }) ?? true else { return }
-                    try applyConversationSnapshot(snapshot, preservingReplay: !emptyInbox)
-                    return
+                    guard canContactServer, !serverIsThrottling else { return false }
+                    if eventCursor.map({ snapshot.cursor > $0 }) ?? true {
+                        try applyConversationSnapshot(snapshot, preservingReplay: !emptyInbox)
+                    }
+                    return true
                 }
                 // Bound the extra foreground traffic; SSE still handles a longer backlog.
                 for _ in 0..<3 {
-                    guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
+                    guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return false }
                     let after = messageCursor
                     let page = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationMessages(after: after) }
-                    guard canContactServer, !serverIsThrottling else { return }
+                    guard canContactServer, !serverIsThrottling else { return false }
                     try Self.validateMessagePage(page, after: after)
                     if messageCursor != after {
                         if messageCursor > after, messageCursor < page.nextCursor || page.hasMore { continue }
-                        return
+                        return true
                     }
                     if !page.data.isEmpty {
                         let previous = messages
@@ -1425,15 +1435,17 @@ public final class RemoteTaskStore {
                     }
                     failures[.synchronization] = nil
                     markConnectionReady()
-                    if !page.hasMore { return }
+                    if !page.hasMore { return true }
                 }
+                return true
             } catch {
                 // Best effort: keep cached rows and let the existing connection/replay logic recover.
                 if error is StoreError { failures[.synchronization] = connectionErrorDescription(error) }
+                return false
             }
         }
         catchingUpInbox = task
-        await task.value
+        _ = await task.value
     }
 
     /// A system wake reads one snapshot. Foreground observation owns streaming and the outbox.

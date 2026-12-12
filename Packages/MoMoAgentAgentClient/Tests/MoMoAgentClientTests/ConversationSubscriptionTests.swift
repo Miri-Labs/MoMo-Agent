@@ -72,6 +72,39 @@ import XCTest
         XCTAssertFalse(requests.contains { $0.httpMethod == "POST" })
     }
 
+    func testNotificationCatchUpReadsAgainIfJoinedPagePredatesReply() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        await wire.setHoldInboxPage(true)
+        await wire.setHoldSubscriptionHandshake(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions == [cursor] }
+        let foregroundRead = Task { await store.catchUpInbox() }
+        try await eventually { await wire.inboxPageIsHeld }
+        await wire.appendMessage("tap target")
+        let lastMessageID = await wire.lastMessageID()
+        let target = try XCTUnwrap(lastMessageID)
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+
+        // Both callers enter the main-actor method before the joined read can finish.
+        let release = Task { await wire.setHoldInboxPage(false) }
+        await store.catchUpInbox(throughMessageID: target)
+        await release.value
+        await foregroundRead.value
+
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "tap target"])
+        XCTAssertEqual(store.eventCursor, cursor)
+        let streams = await wire.streams
+        XCTAssertTrue(streams.isEmpty)
+        let inboxReads = await wire.requests.filter {
+            $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "GET"
+        }
+        XCTAssertEqual(inboxReads.count, 2)
+    }
+
     func testInboxCatchUpKeepsCacheOfflineAndCanRetry() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.appendMessage("cached")
@@ -943,6 +976,10 @@ private actor LiveWire: AgentTransport {
     func setHoldSubscriptionHandshake(_ hold: Bool) { holdSubscriptionHandshake = hold }
     var failedSubscription = false
     var socketSubscribeFailure: URLError.Code?
+    private var holdInboxPage = false
+    private(set) var inboxPageIsHeld = false
+    func setHoldInboxPage(_ hold: Bool) { holdInboxPage = hold }
+    func lastMessageID() -> String? { messages.last?["id"] as? String }
     private var inboxReadFailure: URLError.Code?
     func failNextInboxRead(with code: URLError.Code) { inboxReadFailure = code }
     var linkDown = false
@@ -1071,7 +1108,13 @@ private actor LiveWire: AgentTransport {
             let limit = max(1, min(100, query.first(where: { $0.name == "limit" })?.value.flatMap(Int.init) ?? 100))
             if let after = query.first(where: { $0.name == "after" })?.value.flatMap(Int.init) {
                 let all = messages.filter { ($0["seq"] as! Int) > after }, page = Array(all.prefix(limit))
-                return try json(["data":page,"next_cursor":page.last?["seq"] ?? after,"has_more":all.count>limit])
+                let response = try json(["data":page,"next_cursor":page.last?["seq"] ?? after,"has_more":all.count>limit])
+                if holdInboxPage {
+                    inboxPageIsHeld = true
+                    defer { inboxPageIsHeld = false }
+                    while holdInboxPage { try await Task.sleep(for: .milliseconds(5)) }
+                }
+                return response
             }
             let before = Int(query.first(where: { $0.name == "before" })!.value!)!
             let all = messages.filter { ($0["seq"] as! Int) < before }, page = Array(all.suffix(limit))

@@ -149,7 +149,7 @@ final class PhoneNotifications {
             agent.connectionManager.wakeIfBackedOff()
             if target.kind == "final" {
                 agent.prewarmForLaunch()
-                await store.catchUpInbox()
+                await store.catchUpInbox(throughMessageID: target.messageID)
             } else {
                 await store.refresh(userInitiated: true)
             }
