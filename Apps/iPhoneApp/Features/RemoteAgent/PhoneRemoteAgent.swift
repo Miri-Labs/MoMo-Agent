@@ -1232,6 +1232,13 @@ final class PhoneRemoteAgent {
             // Start SSE and outbox delivery in parallel with probeMac() instead of waiting
             // sequentially behind ensureForegroundReady() + GET /v1/capabilities.
             store.foreground()
+            if store.eventCursor != nil {
+                // Cold observation already starts with a snapshot; a warm resume otherwise relies on SSE replay.
+                Task { [weak self] in
+                    guard let self, active, self.store === store else { return }
+                    await store.catchUpInbox()
+                }
+            }
         }
         onSummariesChanged?()
     }

@@ -69,8 +69,12 @@ extension AgentClient {
                 var attemptedStream = false
                 do {
                     if needsSnapshot {
+                        let before = cursor()
                         let value = try await client.conversationSnapshot()
-                        try Task.checkCancellation(); try snapshot(value); needsSnapshot = false
+                        try Task.checkCancellation()
+                        // A notification read may have initialized the inbox while this request was in flight.
+                        if cursor() == before { try snapshot(value) }
+                        needsSnapshot = false
                     }
                     guard let after = cursor() else { throw RemoteTaskStore.StoreError.invalidResponse }
                     attemptedStream = true
@@ -87,9 +91,10 @@ extension AgentClient {
                 if attemptedStream && Self.canUseSnapshot(after: failure) {
                     // Losing the stream alone does not establish whether the Mac is reachable.
                     do {
+                        let before = cursor()
                         let value = try await client.conversationSnapshot()
                         try Task.checkCancellation()
-                        try snapshot(value)
+                        if cursor() == before { try snapshot(value) }
                         snapshotRecovered = true
                     } catch {
                         guard !Task.isCancelled else { return }

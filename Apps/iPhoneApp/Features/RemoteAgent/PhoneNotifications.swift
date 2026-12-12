@@ -145,9 +145,14 @@ final class PhoneNotifications {
         focusedTarget = target
         navigationRevision += 1
         Task {
-            guard let agent else { return }
+            guard let agent, let store = agent.store, target.matches(store.connection) else { return }
             agent.connectionManager.wakeIfBackedOff()
-            await agent.store?.refresh(userInitiated: true)
+            if target.kind == "final" {
+                agent.prewarmForLaunch()
+                await store.catchUpInbox(throughMessageID: target.messageID)
+            } else {
+                await store.refresh(userInitiated: true)
+            }
             await restoreTarget()
         }
     }
