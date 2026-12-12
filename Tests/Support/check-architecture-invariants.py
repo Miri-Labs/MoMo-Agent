@@ -432,10 +432,11 @@ def main() -> int:
         check(not sync_direct_await,
               "AudioUploadCoordinator.swift: pollTask must not synchronously await syncRemoteTranscriptsFromMac()")
 
-    # 8. Audio route observability in BOTH TailnetDiagnostics.swift and access_server.py
+    # 8. Media route observability in BOTH TailnetDiagnostics.swift and access_server.py
     diag = read("Apps/ClientUI/Network/TailnetDiagnostics.swift")
     access = read("Apps/MacApp/Access/access_server.py")
     for route in (
+        "/momo/v1/conversation/attachment",
         "/context/v1/audio/chunks",
         "/context/v1/audio/chunks/batch",
         "/context/v1/audio/chunks/batch-status",

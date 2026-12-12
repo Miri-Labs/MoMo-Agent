@@ -1615,7 +1615,7 @@ struct DesktopChat: View {
                 await model.loadContextIfStale(maxAge: 15)
             }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment, store: model.taskStore)
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }

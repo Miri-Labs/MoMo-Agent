@@ -1601,6 +1601,8 @@ final class ChatRendererTests: XCTestCase {
             byteCount: 256,
             text: "# 竞品对比方案\n\n| 方向 | 切入壁垒 |\n| --- | --- |\n| 个人上下文硬件 | 持续记忆与主动合成 |"
         )
+        let videoCard = AgentAttachment(name: "demo.mp4", kind: .document, mediaType: "video/mp4",
+                                        byteCount: 6_000_000, assetSHA256: String(repeating: "a", count: 64))
         let reply = AgentChatMessage(
             id: "proactive-reply",
             turnID: "proactive-turn",
@@ -1608,7 +1610,8 @@ final class ChatRendererTests: XCTestCase {
             blocks: [
                 .init(id: "proactive-prose", content: .text("已为你整理好创业路线图原型与竞品对比文档。")),
                 .init(id: htmlDoc.id.uuidString, content: .attachment(htmlDoc)),
-                .init(id: mdDoc.id.uuidString, content: .attachment(mdDoc))
+                .init(id: mdDoc.id.uuidString, content: .attachment(mdDoc)),
+                .init(id: videoCard.id.uuidString, content: .attachment(videoCard))
             ],
             state: .complete
         )
@@ -1616,17 +1619,18 @@ final class ChatRendererTests: XCTestCase {
         var openedIDs: [UUID] = []
         renderer.coordinator.attachment = { openedIDs.append($0) }
         renderer.render([reply], canRegenerate: false)
-        try await renderer.wait("document.querySelectorAll('.assistant-attachment').length === 2")
+        try await renderer.wait("document.querySelectorAll('.assistant-attachment').length === 3")
         try await renderer.check("document.querySelector('.assistant-attachment[data-format=html] .assistant-attachment-badge')?.textContent === 'HTML'")
         try await renderer.check("document.querySelector('.assistant-attachment[data-format=md] .assistant-attachment-badge')?.textContent === 'MD'")
         try await renderer.check("!document.body.textContent.includes('切换视角') && !document.body.textContent.includes('切入壁垒')")
 
-        _ = try await renderer.web.evaluateJavaScript("document.querySelectorAll('.assistant-attachment')[0].click(); document.querySelectorAll('.assistant-attachment')[1].click(); true")
+        try await renderer.check("document.querySelector('.assistant-attachment[data-format=mp4] .assistant-attachment-badge')?.textContent === 'MP4'")
+        _ = try await renderer.web.evaluateJavaScript("document.querySelectorAll('.assistant-attachment').forEach(card => card.click()); true")
         for _ in 0..<40 {
-            if openedIDs.count == 2 { break }
+            if openedIDs.count == 3 { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        XCTAssertEqual(openedIDs, [htmlDoc.id, mdDoc.id])
+        XCTAssertEqual(openedIDs, [htmlDoc.id, mdDoc.id, videoCard.id])
 
         // Verify SandboxedDocumentWebView renders both interactive HTML and GFM Markdown cleanly.
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -1654,6 +1658,7 @@ final class ChatRendererTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(25))
         }
         let verifiedHTMLWeb = try XCTUnwrap(htmlWeb)
+        XCTAssertTrue(verifiedHTMLWeb.configuration.allowsInlineMediaPlayback)
         _ = try await verifiedHTMLWeb.evaluateJavaScript("document.querySelector('#toggle').click(); true")
         let clicked = try await verifiedHTMLWeb.evaluateJavaScript("document.body.dataset.clicked") as? String
         XCTAssertEqual(clicked, "yes")

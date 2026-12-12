@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -10,6 +11,53 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         return try AgentClient(baseURL: URL(string: "http://127.0.0.1:8765")!, credential: "test-secret",
                                assistantID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
                                configuration: configuration, transport: transport)
+    }
+
+    func testFetchAttachmentRestoresVideoAndHTMLFromSyncedMetadata() async throws {
+        let client = try client()
+        for (name, mime, body) in [("clip.mp4", "video/mp4", "synthetic video bytes"),
+                                   ("viewer.html", "text/html", "<video controls></video>")] {
+            let bytes = Data(body.utf8)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let card = try JSONDecoder().decode(AgentAttachment.self, from: Data("""
+                {"id":"\(UUID())","name":"\(name)","kind":"document","media_type":"\(mime)",
+                 "byte_count":\(bytes.count),"asset_sha256":"\(digest)"}
+                """.utf8))
+            let restored = try JSONDecoder().decode(AgentAttachment.self, from: JSONEncoder().encode(card))
+            XCTAssertEqual(restored, card)
+            XCTAssertThrowsError(try AgentAttachment.validate([card]))
+            APIStub.state.reset(status: 200, body: body)
+            let loaded = try await client.fetchAttachment(restored)
+            XCTAssertEqual(loaded.id, card.id)
+            XCTAssertEqual(loaded.isMP4Video, mime == "video/mp4")
+            XCTAssertEqual(loaded.data, mime == "video/mp4" ? bytes : nil)
+            XCTAssertEqual(loaded.text, mime == "text/html" ? body : nil)
+            let request = try XCTUnwrap(APIStub.state.requests().first)
+            XCTAssertEqual(request.url?.path, "/momo/v1/conversation/attachment")
+            XCTAssertEqual(request.url?.query, "sha256=" + digest)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-secret")
+
+            APIStub.state.reset(status: 200, body: String(repeating: "x", count: bytes.count))
+            do {
+                _ = try await client.fetchAttachment(card)
+                XCTFail("Corrupt bytes must never reach the preview")
+            } catch AttachmentError.invalid {}
+        }
+    }
+
+    func testFetchAttachmentDownloadsSixMiBVideoOverTheExclusiveTransport() async throws {
+        let chunk = Data(repeating: 0xa5, count: 32 * 1024)
+        let chunks = Array(repeating: chunk, count: 192)
+        let expected = Data(chunks.joined())
+        let digest = SHA256.hash(data: expected).map { String(format: "%02x", $0) }.joined()
+        let card = AgentAttachment(name: "clip.mp4", kind: .document, mediaType: "video/mp4",
+                                   byteCount: expected.count, assetSHA256: digest)
+        let transport = ByteStub(status: 200, chunks: chunks, contentType: "application/octet-stream",
+                                 requiresExclusiveRouting: true)
+        let item = try await client(transport: transport).fetchAttachment(card)
+        XCTAssertEqual(item.data, expected)
+        let request = await transport.request
+        XCTAssertEqual(request?.url?.query, "sha256=" + digest)
     }
 
     func testTranscriptionStatusTimesOutDuringTransportSetup() async throws {
@@ -287,9 +335,12 @@ private actor ByteStub: AgentTransport {
     let chunks: [Data]
     let contentType: String
     let fails: Bool
+    let requiresExclusiveRouting: Bool
     var request: URLRequest?
     var http = false
-    init(status: Int, chunks: [Data], contentType: String = "application/json", fails: Bool = false) {
+    init(status: Int, chunks: [Data], contentType: String = "application/json", fails: Bool = false,
+         requiresExclusiveRouting: Bool = false) {
+        self.requiresExclusiveRouting = requiresExclusiveRouting
         self.status = status; self.chunks = chunks; self.contentType = contentType; self.fails = fails
     }
     func useHTTP() { http = true }

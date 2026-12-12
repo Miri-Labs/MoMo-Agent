@@ -419,7 +419,7 @@ def public_application(service):
     routes = {'/v1/capabilities', '/pair/identity', '/momo/v1/conversation',
               '/momo/v1/conversation/snapshot', '/momo/v1/conversation/subscribe',
               '/momo/v1/conversation/messages', '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
-              '/momo/v1/conversation/works',
+              '/momo/v1/conversation/works', '/momo/v1/conversation/attachment',
               '/momo/v1/briefing/reading',
               '/momo/v1/briefing/editions',
               '/momo/v1/briefing/edition',

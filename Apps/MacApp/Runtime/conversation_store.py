@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 from aiohttp import web
@@ -27,7 +28,12 @@ _DELIVERABLE_IMAGE_TYPES = {
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
 }
-_AUTO_SCAN_EXTENSIONS = ('.html', '.htm', '.md', '.markdown', '.csv', '.png', '.jpg', '.jpeg')
+# Raw downloads share the existing 8 MiB response budget with other paired transports.
+_MAX_DELIVERABLE_BYTES = 8 * 1024 * 1024
+_DELIVERABLE_MEDIA_TYPES = {**_DELIVERABLE_DOC_TYPES, **_DELIVERABLE_IMAGE_TYPES, '.mp4': 'video/mp4'}
+_FILE_EXTENSIONS = '|'.join(ext[1:] for ext in _DELIVERABLE_MEDIA_TYPES)
+_SCAN_PRIORITY = {'.html': 0, '.htm': 0, '.mp4': 0, '.md': 1, '.markdown': 1, '.csv': 2,
+                  '.png': 3, '.jpg': 3, '.jpeg': 3}
 _IGNORED_FILENAMES = frozenset({
     'memory.md', 'user.md', 'package.json', 'pnpm-lock.yaml', 'package-lock.json',
     'tsconfig.json', 'cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml',
@@ -37,7 +43,7 @@ _ABS_PATH_PATTERN = re.compile(
     r"""(?P<path>(?:\$DSH_SUPERAGENT_MOMO_WORKSPACE|/(?:Users|private|var|tmp|Volumes))/[^\s`"'<>()\[\]{}，。；：！？）》】]+)"""
 )
 _REL_FILE_PATTERN = re.compile(
-    r"""(?<![A-Za-z0-9_/:.-])(?P<rel>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_\u4e00-\u9fff.-]+\.(?:html?|md|markdown|csv|json|txt|png|jpe?g))""",
+    rf"""(?<![A-Za-z0-9_/:.-])(?P<rel>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_\u4e00-\u9fff.-]+\.(?:{_FILE_EXTENSIONS}))""",
     re.IGNORECASE,
 )
 
@@ -52,6 +58,7 @@ def collect_deliverable_attachments(
     allowed_roots: list[Path] | tuple[Path, ...],
     extra_dirs: list[Path] | tuple[Path, ...] = (),
     source_key: str = "",
+    asset_directory: Path | None = None,
     max_items: int = 4,
     max_text_bytes: int = 512_000,
     max_image_bytes: int = 1_048_576,
@@ -101,13 +108,8 @@ def collect_deliverable_attachments(
         if rp.name.startswith('.') or rp.name.lower() in _IGNORED_FILENAMES:
             return None
         ext = rp.suffix.lower()
-        if ext in _DELIVERABLE_IMAGE_TYPES:
-            return rp
-        if ext in _DELIVERABLE_DOC_TYPES:
-            if not allow_aux_doc and ext not in _AUTO_SCAN_EXTENSIONS:
-                return None
-            return rp
-        return None
+        supported = _DELIVERABLE_MEDIA_TYPES if allow_aux_doc else _SCAN_PRIORITY
+        return rp if ext in supported else None
 
     ordered_files: list[Path] = []
     seen_paths: set[Path] = set()
@@ -123,7 +125,7 @@ def collect_deliverable_attachments(
             prefix = alias + "/"
             if prefix in body:
                 for m in re.finditer(
-                    re.escape(prefix) + r"""(?P<subpath>[^\r\n`"'<>()\[\]{}，。；：！？）》】]+\.(?:html?|md|markdown|csv|json|txt|png|jpe?g))""",
+                    re.escape(prefix) + rf"""(?P<subpath>[^\r\n`"'<>()\[\]{{}}，。；：！？）》】]+\.(?:{_FILE_EXTENSIONS}))""",
                     body,
                     re.IGNORECASE,
                 ):
@@ -148,9 +150,8 @@ def collect_deliverable_attachments(
                     _add(found)
                     break
 
-    # Scan ticket-specific directories (depth <= 2) for generated .html / .md deliverables.
+    # Scan ticket-specific directories (depth <= 2) for generated deliverables.
     extra_candidates: list[tuple[int, float, Path]] = []
-    ext_priority = {'.html': 0, '.htm': 0, '.md': 1, '.markdown': 1, '.csv': 2, '.png': 3, '.jpg': 3, '.jpeg': 3}
     for ed in resolved_extra_dirs:
         try:
             entries = [ed, *[child for child in ed.iterdir() if child.is_dir() and not child.name.startswith('.') and child.name.lower() not in _IGNORED_DIRNAMES]]
@@ -169,7 +170,7 @@ def collect_deliverable_attachments(
                     mtime = rp.stat().st_mtime
                 except OSError:
                     continue
-                extra_candidates.append((ext_priority.get(rp.suffix.lower(), 9), -mtime, rp))
+                extra_candidates.append((_SCAN_PRIORITY[rp.suffix.lower()], -mtime, rp))
 
     extra_candidates.sort(key=lambda item: (item[0], item[1]))
     for _, _, rp in extra_candidates:
@@ -196,6 +197,36 @@ def collect_deliverable_attachments(
                 f"momo-deliverable:{source_key}:{rp}:{st.st_mtime_ns}:{st.st_size}",
             )
         )
+        if ext == ".mp4" or (ext in ('.html', '.htm') and st.st_size > max_text_bytes):
+            if asset_directory is None or st.st_size > _MAX_DELIVERABLE_BYTES:
+                continue
+            try:
+                with rp.open('rb') as stream:
+                    payload = stream.read(_MAX_DELIVERABLE_BYTES + 1)
+            except OSError:
+                continue
+            if not 0 < len(payload) <= _MAX_DELIVERABLE_BYTES:
+                continue
+            if ext != ".mp4":
+                try:
+                    if payload.decode("utf-8").isspace():
+                        continue
+                except UnicodeDecodeError:
+                    continue
+            digest = hashlib.sha256(payload).hexdigest()
+            asset_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target = asset_directory / digest
+            if not target.exists():
+                with tempfile.TemporaryDirectory(dir=asset_directory) as staging:
+                    temporary = Path(staging) / digest
+                    temporary.write_bytes(payload)
+                    temporary.replace(target)
+            attachments.append({
+                "id": att_id, "name": rp.name, "kind": "document",
+                "media_type": _DELIVERABLE_MEDIA_TYPES[ext],
+                "byte_count": len(payload), "asset_sha256": digest,
+            })
+            continue
         if ext in _DELIVERABLE_DOC_TYPES:
             if st.st_size > max_text_bytes or total_text_bytes + st.st_size > max_text_bytes * 2:
                 continue

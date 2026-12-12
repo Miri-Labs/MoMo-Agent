@@ -1,3 +1,4 @@
+import AVKit
 import Foundation
 import ImageIO
 import PDFKit
@@ -485,7 +486,13 @@ struct ClientAttachmentPreview: View {
     }
 
     @ViewBuilder private var content: some View {
-        if let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
+        if attachment.isMP4Video {
+            if let exportURL {
+                AttachmentVideoPlayer(url: exportURL)
+            } else {
+                Text("无法读取内容，请重试。")
+            }
+        } else if let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
             GeometryReader { geometry in
                 image.resizable().scaledToFit()
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -561,11 +568,66 @@ private struct StoryActivityShareSheet: UIViewControllerRepresentable {
 }
 #endif
 
+private struct AttachmentVideoPlayer: View {
+    let url: URL
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .accessibilityIdentifier("attachmentPreview.videoPlayer")
+            .onAppear { player = AVPlayer(url: url) }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
+    }
+}
+
+private struct DownloadableAttachmentPreview: View {
+    let attachment: AgentAttachment
+    let store: RemoteTaskStore?
+    @Environment(\.dismiss) private var dismiss
+    @State private var loaded: AgentAttachment?
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        if attachment.assetSHA256 == nil {
+            ClientAttachmentPreview(attachment: attachment)
+        } else if let loaded {
+            ClientAttachmentPreview(attachment: loaded)
+        } else {
+            VStack(spacing: 12) {
+                if failed {
+                    Text("无法读取内容，请重试。")
+                    Button("重试") {
+                        failed = false
+                        attempt += 1
+                    }
+                } else {
+                    ProgressView("正在读取附件…")
+                }
+                Button("关闭") { dismiss() }
+            }
+            .task(id: attempt) {
+                do {
+                    guard let store else { throw URLError(.notConnectedToInternet) }
+                    let item = try await store.fetchAttachment(attachment)
+                    try Task.checkCancellation()
+                    loaded = item
+                } catch {
+                    if !Task.isCancelled { failed = true }
+                }
+            }
+        }
+    }
+}
+
 extension View {
     /// Presents immersive Story HTML attachments full-screen on iOS and borderless-chrome on macOS,
     /// while presenting standard documents and images in the regular preview sheet.
     @ViewBuilder
-    func clientAttachmentPreviewPresenter(_ attachment: Binding<AgentAttachment?>) -> some View {
+    func clientAttachmentPreviewPresenter(_ attachment: Binding<AgentAttachment?>, store: RemoteTaskStore?) -> some View {
         #if os(iOS)
         let storyBinding = Binding<AgentAttachment?>(
             get: { attachment.wrappedValue?.isImmersiveStory == true ? attachment.wrappedValue : nil },
@@ -589,9 +651,9 @@ extension View {
         )
         self
             .fullScreenCover(item: storyBinding) { ClientAttachmentPreview(attachment: $0) }
-            .sheet(item: sheetBinding) { ClientAttachmentPreview(attachment: $0) }
+            .sheet(item: sheetBinding) { DownloadableAttachmentPreview(attachment: $0, store: store) }
         #else
-        self.sheet(item: attachment) { ClientAttachmentPreview(attachment: $0) }
+        self.sheet(item: attachment) { DownloadableAttachmentPreview(attachment: $0, store: store) }
         #endif
     }
 }
@@ -663,10 +725,12 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
         if case .markdown = mode {
             configuration.userContentController.add(context.coordinator, name: "doc")
         }
+        #if os(iOS)
+        configuration.allowsInlineMediaPlayback = true
+        #endif
         if isStory {
             configuration.userContentController.add(context.coordinator, name: "story")
             #if os(iOS)
-            configuration.allowsInlineMediaPlayback = true
             configuration.mediaTypesRequiringUserActionForPlayback = []
             #endif
         }

@@ -586,6 +586,7 @@ class SuperAgentGateway:
         self.base_env = node_environment(base_env)
         self.manage_dsh = manage_dsh
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
+        self.attachment_assets = self.data / "runtime/conversation-assets"
         self.store = ProductStore(self.data / "runtime/conversation.sqlite", connection)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
@@ -5793,6 +5794,16 @@ class SuperAgentGateway:
                 if after < 0 or not 1 <= limit <= 100:
                     raise ValueError("Invalid run cursor")
                 return web.json_response(self.run_page(after, limit))
+            if request.method == "GET" and suffix == "/attachment":
+                digest = request.query.get("sha256", "")
+                if list(request.query) != ["sha256"] or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    raise ValueError("Invalid attachment digest")
+                asset = self.attachment_assets / digest
+                try:
+                    payload = await asyncio.to_thread(asset.read_bytes)
+                except FileNotFoundError:
+                    raise web.HTTPNotFound()
+                return web.Response(body=payload, content_type="application/octet-stream", headers={"Cache-Control": "no-store"})
             if request.method == "GET" and suffix == "/snapshot":
                 if request.query:
                     raise ValueError("Invalid snapshot query")
@@ -6662,6 +6673,7 @@ class SuperAgentGateway:
         return collect_deliverable_attachments(
             combined_text,
             allowed_roots=allowed_roots,
+            asset_directory=self.attachment_assets,
             extra_dirs=extra_dirs,
             source_key=source_key,
         )

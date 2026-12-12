@@ -1,6 +1,7 @@
+import CryptoKit
 import Foundation
 
-/// A locally prepared attachment. Only explicit send admits its content to the selected provider.
+/// A chat attachment. Large assistant deliverables carry a digest until opened.
 public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     public enum Kind: String, Codable, Sendable { case image, document }
     public struct RecordingReference: Codable, Equatable, Sendable {
@@ -44,24 +45,29 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     public let kind: Kind
     public let mediaType: String
     public let byteCount: Int
+    public let assetSHA256: String?
     public let data: Data?
     public let text: String?
     public let preview: Data?
     public let recording: RecordingReference?
 
     public init(id: UUID = UUID(), name: String, kind: Kind, mediaType: String, byteCount: Int,
-                data: Data? = nil, text: String? = nil, preview: Data? = nil, recording: RecordingReference? = nil) {
+                data: Data? = nil, text: String? = nil, preview: Data? = nil, recording: RecordingReference? = nil,
+                assetSHA256: String? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.mediaType = mediaType
         self.byteCount = byteCount; self.data = data; self.text = text; self.preview = preview
+        self.assetSHA256 = assetSHA256
         self.recording = recording
     }
 
     private enum CodingKeys: String, CodingKey {
+        case assetSHA256 = "asset_sha256"
         case id, name, kind, mediaType, media_type, byteCount, byte_count, data, text, preview, recording
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        assetSHA256 = try container.decodeIfPresent(String.self, forKey: .assetSHA256)
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         kind = try container.decode(Kind.self, forKey: .kind)
@@ -83,6 +89,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(assetSHA256, forKey: .assetSHA256)
         try container.encode(id, forKey: .id)
         try container.encode(name, forKey: .name)
         try container.encode(kind, forKey: .kind)
@@ -98,7 +105,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         guard attachments.count <= 4, Set(attachments.map(\.id)).count == attachments.count,
               attachments.compactMap(\.recording).count <= 1 else { throw AttachmentError.invalid }
         for item in attachments {
-            guard !item.name.isEmpty, item.name.utf8.count <= 256,
+            guard item.assetSHA256 == nil, !item.name.isEmpty, item.name.utf8.count <= 256,
                   !item.name.contains(where: { $0.isNewline || $0 == "\0" }),
                   (item.recording == nil ? item.byteCount > 0 : item.byteCount == 0),
                   (item.preview?.count ?? 0) <= 64_000 else { throw AttachmentError.invalid }
@@ -118,6 +125,8 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         }
         guard attachments.reduce(0, { $0 + ($1.text?.utf8.count ?? 0) }) <= 256_000 else { throw AttachmentError.invalid }
     }
+
+    public var isMP4Video: Bool { kind == .document && mediaType == "video/mp4" }
 
     public var isHTMLDocument: Bool {
         guard kind == .document else { return false }
@@ -153,3 +162,25 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
 }
 
 public enum AttachmentError: Error { case invalid }
+
+extension AgentClient {
+    func fetchAttachment(_ item: AgentAttachment) async throws -> AgentAttachment {
+        guard let digest = item.assetSHA256, digest.utf8.count == 64,
+              digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              (1...8 * 1024 * 1024).contains(item.byteCount),
+              item.isMP4Video || item.isHTMLDocument else { throw AttachmentError.invalid }
+        let bytes = try await rawRequest(path: ["momo", "v1", "conversation", "attachment"],
+                                         query: [URLQueryItem(name: "sha256", value: digest)],
+                                         bypassDataChannel: true)
+        guard bytes.count == item.byteCount,
+              SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest
+        else { throw AttachmentError.invalid }
+        if item.isMP4Video {
+            return AgentAttachment(id: item.id, name: item.name, kind: item.kind, mediaType: item.mediaType,
+                                   byteCount: item.byteCount, data: bytes)
+        }
+        guard let text = String(data: bytes, encoding: .utf8) else { throw AttachmentError.invalid }
+        return AgentAttachment(id: item.id, name: item.name, kind: item.kind, mediaType: item.mediaType,
+                               byteCount: item.byteCount, text: text)
+    }
+}
