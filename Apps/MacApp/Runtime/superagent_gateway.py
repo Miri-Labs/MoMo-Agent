@@ -1921,7 +1921,7 @@ class SuperAgentGateway:
                     if recent_notice and (now - float(recent_notice.get("updated_at", 0))) <= 180.0:
                         err = recent_notice["short_error"]
                     else:
-                        err = "模型切换或连接中断导致任务未完成，请重新发送。"
+                        err = "等待回复超时，请重新发送。"
             if (new_status, ticket_id, wait_reason, err) != (row["status"], row["ticket_id"], row["wait_reason"], row["error"]):
                 with self.bridge.db:
                     self.bridge.db.execute(
