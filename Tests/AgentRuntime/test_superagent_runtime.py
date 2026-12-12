@@ -2333,6 +2333,37 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
+                # Statusless token errors must name the active service and its recovery action.
+                cases = (
+                    ("openai-codex", "Codex 登录状态已过期"),
+                    ("anthropic", "Claude 登录状态已过期"),
+                    ("custom", "自定义 API 密钥不可用"),
+                )
+                for turn, (provider, expected) in enumerate(cases, start=10):
+                    with self.subTest(provider=provider):
+                        gateway.dsh_provider = provider
+                        expired_run = await (await client.post(
+                            "/momo/v1/conversation/messages", headers=auth,
+                            json={"operation_id": str(uuid.uuid4()), "content": "检查登录"},
+                        )).json()
+                        await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)
+                        trigger = trig_row(expired_run["run_id"])
+                        gateway._apply_dsh_projections({
+                            "health": base_health,
+                            "orchestratorError": {
+                                "sessionId": "orchestrator-test", "turn": turn, "seq": turn * 4,
+                                "at": iso_at(float(trigger["polled_at"]) + 0.5),
+                                "code": "PI_AI_ERROR",
+                                "message": "Provided authentication token is expired. Please try signing in again.",
+                                "triggerIds": [trigger["id"]],
+                            },
+                        }, [], [])
+                        failed = run_row(expired_run["run_id"])
+                        self.assertEqual(failed["status"], "failed")
+                        self.assertEqual(failed["execution_generation"], 1)
+                        self.assertIn(expected, failed["error"])
+                        self.assertIn("「设置 → 模型」", failed["error"])
+
     async def test_live_transcript_windowed_coalescing_wake_fast_path_and_origin_scoping(self) -> None:
         import time
         from aiohttp.test_utils import TestClient, TestServer
