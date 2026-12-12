@@ -91,9 +91,10 @@ extension AgentClient {
                 if attemptedStream && Self.canUseSnapshot(after: failure) {
                     // Losing the stream alone does not establish whether the Mac is reachable.
                     do {
+                        let before = cursor()
                         let value = try await client.conversationSnapshot()
                         try Task.checkCancellation()
-                        try snapshot(value)
+                        if cursor() == before { try snapshot(value) }
                         snapshotRecovered = true
                     } catch {
                         guard !Task.isCancelled else { return }

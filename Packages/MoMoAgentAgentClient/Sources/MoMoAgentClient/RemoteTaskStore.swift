@@ -1381,7 +1381,7 @@ public final class RemoteTaskStore {
         }
     }
 
-    /// A one-shot read for phone resume and notification taps. It leaves SSE replay and the outbox alone.
+    /// A best-effort read for phone resume and notification taps, independent of outbox delivery.
     public func catchUpInbox() async {
         guard canContactServer, !serverIsThrottling else { return }
         if let catchingUpInbox { return await catchingUpInbox.value }
@@ -1389,22 +1389,33 @@ public final class RemoteTaskStore {
             guard let self else { return }
             let generation = lifetime
             defer { if lifetime == generation { catchingUpInbox = nil } }
-            await discoverConversation()
+            await discoverConversation(bestEffort: true)
             guard !Task.isCancelled, canContactServer, !serverIsThrottling, let conversation else { return }
             do {
-                if eventCursor == nil, messageCursor == 0, conversation.capabilities.conversationEvents == true {
-                    let snapshot = try await request(source: "inboxCatchUp") { try await client.conversationSnapshot() }
-                    guard canContactServer, eventCursor == nil, messageCursor == 0 else { return }
-                    try applyConversationSnapshot(snapshot)
+                let emptyInbox = eventCursor == nil && messageCursor == 0
+                let unsettledRuns = sharedRuns.contains { !$0.isTerminal } || tasks.contains {
+                    !$0.isFinished && ($0.run?.isTerminal == false || ($0.run == nil && $0.firstAttemptAt != nil))
+                }
+                if conversation.capabilities.conversationEvents == true, emptyInbox || unsettledRuns {
+                    // Read messages and runs from the same checkpoint so a final reply never arrives
+                    // on top of the previous partial text or live controls for that run.
+                    let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationSnapshot() }
+                    guard canContactServer, !serverIsThrottling,
+                          eventCursor.map({ snapshot.cursor > $0 }) ?? true else { return }
+                    try applyConversationSnapshot(snapshot, preservingReplay: !emptyInbox)
                     return
                 }
                 // Bound the extra foreground traffic; SSE still handles a longer backlog.
                 for _ in 0..<3 {
                     guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
                     let after = messageCursor
-                    let page = try await request(source: "inboxCatchUp") { try await client.conversationMessages(after: after) }
-                    guard canContactServer, messageCursor == after else { return }
+                    let page = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationMessages(after: after) }
+                    guard canContactServer, !serverIsThrottling else { return }
                     try Self.validateMessagePage(page, after: after)
+                    if messageCursor != after {
+                        if messageCursor > after, messageCursor < page.nextCursor || page.hasMore { continue }
+                        return
+                    }
                     if !page.data.isEmpty {
                         let previous = messages
                         do { try mergeConversationMessages(page.data, fromHistory: true) }
@@ -1412,6 +1423,7 @@ public final class RemoteTaskStore {
                         let saved = persistInBackground()
                         outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, saved)
                     }
+                    failures[.synchronization] = nil
                     markConnectionReady()
                     if !page.hasMore { return }
                 }
@@ -1563,7 +1575,9 @@ public final class RemoteTaskStore {
                 } else if subscription.isConnected, !isRefreshing {
                     isRefreshing = true
                     defer { isRefreshing = false }
-                    if let snapshot = try? await request(source: "recoveryProbe", { try await client.conversationSnapshot() }) {
+                    let before = eventCursor
+                    if let snapshot = try? await request(source: "recoveryProbe", { try await client.conversationSnapshot() }),
+                       eventCursor == before {
                         try? applyConversationSnapshot(snapshot)
                     }
                 }
@@ -1639,10 +1653,10 @@ public final class RemoteTaskStore {
         } catch { record(error, id: id) }
     }
 
-    private func discoverConversation(refreshContract: Bool = false) async {
+    private func discoverConversation(refreshContract: Bool = false, bestEffort: Bool = false) async {
         guard conversation == nil || refreshContract else { return }
         do {
-            let found = try await request { try await client.conversation() }
+            let found = try await request(bestEffort: bestEffort) { try await client.conversation() }
             guard found.assistantID == connection.assistantID, found.instanceID == connection.instanceID,
                   found.sessionID == sharedSessionID else { throw StoreError.invalidResponse }
             guard found.capabilities.sharedConversation, found.capabilities.serverOwnedCompletion else { throw StoreError.unsupportedServer }
@@ -1659,7 +1673,7 @@ public final class RemoteTaskStore {
         } catch {
             // Legacy journals remain readable and reconcile their original run identities.
             // They never create a hidden completion turn on the client's behalf.
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+            if bestEffort || AgentTransportFailure.isCancelled(error) { return }
             refreshConversationOnRecovery = conversation != nil
             if case AgentClientError.http(let status, _, _, _) = error, [404, 405, 501].contains(status) {
                 markUnavailable(error, operation: #function)
@@ -2287,6 +2301,13 @@ public final class RemoteTaskStore {
     @discardableResult
     private func applyLiveRun(_ run: AgentRun) throws -> UUID? {
         guard !run.runID.isEmpty else { throw StoreError.invalidResponse }
+        if !run.isTerminal,
+           let saved = sharedRuns.first(where: { $0.runID == run.runID })
+                ?? tasks.first(where: { $0.run?.runID == run.runID })?.run,
+           saved.status == "completed", (run.executionGeneration ?? 0) <= (saved.executionGeneration ?? 0) {
+            // A completed run learned from the inbox can be ahead of the stream replay.
+            return nil
+        }
         if let index = sharedRuns.firstIndex(where: { $0.runID == run.runID }) {
             if sharedRuns[index] != run { sharedRuns[index] = run }
         } else { sharedRuns.append(run) }
@@ -2339,7 +2360,7 @@ public final class RemoteTaskStore {
         if olderMessagesError != nil { olderMessagesError = nil }
     }
 
-    private func applyConversationSnapshot(_ value: ConversationSnapshot, persistImmediately: Bool = false) throws {
+    private func applyConversationSnapshot(_ value: ConversationSnapshot, persistImmediately: Bool = false, preservingReplay: Bool = false) throws {
         guard value.conversationID == conversation?.conversationID, value.cursor >= 0 else { throw StoreError.invalidResponse }
         let oldMessages = messages, oldRuns = sharedRuns, oldTasks = tasks, oldWork = backgroundWork
         let oldReplies = sharedRunReplies, oldRecovered = recoveredSupplements
@@ -2386,9 +2407,15 @@ public final class RemoteTaskStore {
                     olderMessagesBefore = nil
                 }
             }
-            sharedRuns.removeAll { !$0.isTerminal }
-            for run in value.runs { try applyLiveRun(run) }
-            applyLiveWork(value.backgroundWork, states: value.messageStates, notice: value.providerNotice)
+            if preservingReplay {
+                // Settle completed runs alongside their final rows, but let SSE deliver live work
+                // and in-flight deltas. A snapshot has no partial tokens for other active runs.
+                for run in value.runs where run.status == "completed" { try applyLiveRun(run) }
+            } else {
+                sharedRuns.removeAll { !$0.isTerminal }
+                for run in value.runs { try applyLiveRun(run) }
+                applyLiveWork(value.backgroundWork, states: value.messageStates, notice: value.providerNotice)
+            }
             if supportsCursorPagination {
                 let prunedRuns = Self.pruneSharedRuns(
                     sharedRuns,
@@ -2403,14 +2430,14 @@ public final class RemoteTaskStore {
                 }
             }
             // A new event namespace must not compare against old per-run sequence numbers.
-            if eventCursor == nil {
+            if eventCursor == nil && !preservingReplay {
                 for index in tasks.indices where tasks[index].isPending { tasks[index].reply = nil }
                 sharedRunReplies.removeAll()
             } else {
                 pruneSharedRunReplies()
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
-            eventCursor = value.cursor
+            if !preservingReplay { eventCursor = value.cursor }
             if persistImmediately {
                 try persist(tasks: tasks, draft: draft)
             } else {
@@ -2426,7 +2453,7 @@ public final class RemoteTaskStore {
             throw error
         }
         finishConfirmedPost()
-        initialMessagesSynced = true
+        if !preservingReplay { initialMessagesSynced = true }
         liveConnectionConfirmed()
     }
 
@@ -2937,7 +2964,7 @@ public final class RemoteTaskStore {
         } catch { failures[.storage] = error.localizedDescription; throw error }
     }
 
-    private func request<T>(source: StaticString = #function, _ operation: () async throws -> T) async throws -> T {
+    private func request<T>(source: StaticString = #function, bestEffort: Bool = false, _ operation: () async throws -> T) async throws -> T {
         guard canContactServer else { throw CancellationError() }
         let generation = lifetime
         let confirmation = connectionConfirmation
@@ -2949,6 +2976,15 @@ public final class RemoteTaskStore {
             return value
         } catch {
             guard generation == lifetime else { throw CancellationError() }
+            if bestEffort {
+                // Passive reads must not put the outbox or live stream into link backoff.
+                // Still enforce an explicit server throttle, pairing revocation or incompatible protocol.
+                if case AgentClientError.http(let status, _, _, let retryAfter) = error,
+                   [401, 403, 405, 426, 429, 501].contains(status) || (retryAfter ?? 0) > 0 {
+                    recordConnectionFailure(error, operation: source)
+                }
+                throw error
+            }
             // When the live SSE stream is actively connected in this foreground session,
             // a single slow RPC timeout (e.g. large attachment POST or read receipt) must
             // retry per-operation without flipping global chat connectionState to "disconnected".
@@ -3006,9 +3042,9 @@ public final class RemoteTaskStore {
                 onAuthenticationRequired?()
                 return
             }
-            transient = status == 408 || status == 429 || (500...599).contains(status) && status != 501
             delay = retryAfter
             serverLimited = status == 429 || (retryAfter ?? 0) > 0
+            transient = serverLimited || status == 408 || (500...599).contains(status) && status != 501
             if [403, 405, 426, 501].contains(status) { markUnavailable(error, operation: operation); return }
         }
         if transient {

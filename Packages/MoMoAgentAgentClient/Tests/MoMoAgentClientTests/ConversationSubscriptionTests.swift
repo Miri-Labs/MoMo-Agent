@@ -86,6 +86,69 @@ import XCTest
         XCTAssertEqual(store.messages.map(\.content), ["cached", "reply while offline"])
     }
 
+    func testCatchUpSocketFailureDoesNotBackOffPendingSends() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        XCTAssertEqual(store.connectionState, .ready)
+        await wire.failNextInboxRead(with: .networkConnectionLost)
+
+        await store.catchUpInbox()
+
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertNil(store.nextConnectionAttempt)
+        store.setDraft("send despite catch-up failure")
+        let id = try store.enqueue()
+        await store.refresh()
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == id })?.admittedAt)
+    }
+
+    func testNotificationCatchUpSettlesStreamingReplyBeforeLiveHandshake() async throws {
+        let (wire, store, file, client) = try fixture()
+        await wire.keepPostStreaming()
+        store.foreground()
+        try await eventually { await wire.streams.count == 1 }
+        store.setDraft("start while open")
+        let id = try store.enqueue()
+        await store.refresh(userInitiated: true)
+        let run = try XCTUnwrap(store.tasks.first(where: { $0.id == id })?.run)
+        try await eventually { store.tasks.first(where: { $0.id == id })?.reply?.partial == "first token" }
+        store.background()
+        try await eventually { await wire.streams.isEmpty }
+        let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        let cursor = try XCTUnwrap(restored.eventCursor)
+        XCTAssertEqual(restored.tasks.first(where: { $0.id == id })?.reply?.partial, "first token")
+
+        let root = await wire.root
+        await wire.pushRun(["run_id": run.runID, "session_id": root, "status": "running"])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run.runID, "delta": "old partial"])
+        await wire.appendMessage("final reply", run: run.runID)
+        await wire.pushRun(["run_id": run.runID, "session_id": root, "status": "completed"])
+        await wire.pushRun(["run_id": "other-run", "session_id": root, "status": "running"])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": "other-run", "delta": "keep this live text"])
+        await wire.setHoldSubscriptionHandshake(true)
+        restored.foreground()
+        defer { restored.background() }
+        try await eventually { await wire.subscriptions == [0, cursor] }
+
+        await restored.catchUpInbox()
+
+        let openStreams = await wire.streams.count
+        XCTAssertEqual(openStreams, 0)
+        XCTAssertEqual(restored.messages.last?.content, "final reply")
+        XCTAssertTrue(restored.tasks.first(where: { $0.id == id })?.run?.isTerminal == true)
+        XCTAssertTrue(restored.sharedRuns.first(where: { $0.runID == run.runID })?.isTerminal == true,
+                      "Both run sources that gate the live bubble must be terminal")
+        XCTAssertNil(restored.sharedRunReplies[run.runID])
+        XCTAssertEqual(restored.eventCursor, cursor)
+
+        await wire.setHoldSubscriptionHandshake(false)
+        try await eventually { restored.sharedRunReplies["other-run"]?.partial == "keep this live text" }
+        await wire.appendMessage("after reconnect")
+        try await eventually { restored.messages.last?.content == "after reconnect" }
+        XCTAssertEqual(restored.messages.filter { $0.content == "final reply" }.count, 1)
+        XCTAssertTrue(restored.tasks.first(where: { $0.id == id })?.run?.isTerminal == true)
+    }
+
     func testColdNotificationCatchUpUsesLatestSnapshotWithoutStartingLiveStream() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.seed(301)
@@ -880,6 +943,8 @@ private actor LiveWire: AgentTransport {
     func setHoldSubscriptionHandshake(_ hold: Bool) { holdSubscriptionHandshake = hold }
     var failedSubscription = false
     var socketSubscribeFailure: URLError.Code?
+    private var inboxReadFailure: URLError.Code?
+    func failNextInboxRead(with code: URLError.Code) { inboxReadFailure = code }
     var linkDown = false
     var badSubscriptionContentType = false
     private var delayResponses = false
@@ -1001,6 +1066,7 @@ private actor LiveWire: AgentTransport {
             return try json(receipt)
         }
         if path == "/momo/v1/conversation/messages", request.httpMethod == "GET" {
+            if let code = inboxReadFailure { inboxReadFailure = nil; throw URLError(code) }
             let query = URLComponents(url: request.url!, resolvingAgainstBaseURL:false)!.queryItems!
             let limit = max(1, min(100, query.first(where: { $0.name == "limit" })?.value.flatMap(Int.init) ?? 100))
             if let after = query.first(where: { $0.name == "after" })?.value.flatMap(Int.init) {
