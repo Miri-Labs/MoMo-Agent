@@ -265,6 +265,7 @@ public final class RemoteTaskStore {
     }
 
     @ObservationIgnored private var loadingOlderMessages: Task<Bool, Never>?
+    @ObservationIgnored private var catchingUpInbox: Task<Void, Never>?
     public private(set) var eventCursor: Int?
     private var olderMessagesBefore: Int?
     public var hasOlderMessages: Bool { olderMessagesBefore != nil }
@@ -1380,6 +1381,49 @@ public final class RemoteTaskStore {
         }
     }
 
+    /// A one-shot read for phone resume and notification taps. It leaves SSE replay and the outbox alone.
+    public func catchUpInbox() async {
+        guard canContactServer, !serverIsThrottling else { return }
+        if let catchingUpInbox { return await catchingUpInbox.value }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let generation = lifetime
+            defer { if lifetime == generation { catchingUpInbox = nil } }
+            await discoverConversation()
+            guard !Task.isCancelled, canContactServer, !serverIsThrottling, let conversation else { return }
+            do {
+                if eventCursor == nil, messageCursor == 0, conversation.capabilities.conversationEvents == true {
+                    let snapshot = try await request(source: "inboxCatchUp") { try await client.conversationSnapshot() }
+                    guard canContactServer, eventCursor == nil, messageCursor == 0 else { return }
+                    try applyConversationSnapshot(snapshot)
+                    return
+                }
+                // Bound the extra foreground traffic; SSE still handles a longer backlog.
+                for _ in 0..<3 {
+                    guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
+                    let after = messageCursor
+                    let page = try await request(source: "inboxCatchUp") { try await client.conversationMessages(after: after) }
+                    guard canContactServer, messageCursor == after else { return }
+                    try Self.validateMessagePage(page, after: after)
+                    if !page.data.isEmpty {
+                        let previous = messages
+                        do { try mergeConversationMessages(page.data, fromHistory: true) }
+                        catch { messages = previous; messageCursor = after; throw error }
+                        let saved = persistInBackground()
+                        outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, saved)
+                    }
+                    markConnectionReady()
+                    if !page.hasMore { return }
+                }
+            } catch {
+                // Best effort: keep cached rows and let the existing connection/replay logic recover.
+                if error is StoreError { failures[.synchronization] = connectionErrorDescription(error) }
+            }
+        }
+        catchingUpInbox = task
+        await task.value
+    }
+
     /// A system wake reads one snapshot. Foreground observation owns streaming and the outbox.
     @discardableResult public func refreshInboxInBackground() async throws -> Bool {
         guard observing == nil else { return false }
@@ -1406,6 +1450,7 @@ public final class RemoteTaskStore {
         confirmedInCurrentForeground = false
         subscription?.stop(); subscription = nil
         loadingOlderMessages?.cancel(); loadingOlderMessages = nil
+        catchingUpInbox?.cancel(); catchingUpInbox = nil
         isLoadingOlderMessages = false
         warming?.cancel(); warming = nil
         lifetime = UUID()
@@ -1626,15 +1671,22 @@ public final class RemoteTaskStore {
         }
     }
 
+    private static func validateMessagePage(_ page: ConversationPage, after cursor: Int) throws {
+        guard page.data.allSatisfy({ $0.seq > cursor }),
+              zip(page.data, page.data.dropFirst()).allSatisfy({ $0.seq < $1.seq }),
+              page.nextCursor == (page.data.last?.seq ?? cursor),
+              !page.hasMore || !page.data.isEmpty else { throw StoreError.invalidResponse }
+    }
+
     private func receiveSharedMessages() async {
         guard conversation != nil else { return }
         do {
             while !Task.isCancelled {
-                let page = try await request { try await client.conversationMessages(after: messageCursor) }
-                guard page.data.allSatisfy({ $0.seq > messageCursor }),
-                      zip(page.data, page.data.dropFirst()).allSatisfy({ $0.seq < $1.seq }),
-                      page.nextCursor == (page.data.last?.seq ?? messageCursor),
-                      !page.hasMore || !page.data.isEmpty else { throw StoreError.invalidResponse }
+                let after = messageCursor
+                let page = try await request { try await client.conversationMessages(after: after) }
+                // Another read (or SSE) may have already advanced this cursor.
+                if messageCursor != after { continue }
+                try Self.validateMessagePage(page, after: after)
                 if page.data.isEmpty { initialMessagesSynced = true; break }
                 let oldMessages = messages, oldCursor = messageCursor
                 let known = Set(messages.map(\.id))

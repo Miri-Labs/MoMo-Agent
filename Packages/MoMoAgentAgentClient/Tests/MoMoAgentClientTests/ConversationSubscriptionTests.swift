@@ -41,6 +41,65 @@ import XCTest
         try await eventually { restored.messages.count == 2 }
     }
 
+    func testInboxCatchUpFillsCachedChatBeforeLiveHandshakeAndDedupesReplay() async throws {
+        let (wire, store, file, client) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        store.setDraft("keep this draft")
+        await wire.appendMessage("notification reply")
+        await wire.setHoldSubscriptionHandshake(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions == [cursor] }
+
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+        await store.catchUpInbox()
+        let openStreams = await wire.streams.count
+        XCTAssertEqual(openStreams, 0)
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "notification reply"])
+        XCTAssertEqual(store.eventCursor, cursor, "Message catch-up must not consume SSE replay")
+        XCTAssertEqual(store.acknowledgedReadSequence, 0)
+
+        await wire.setHoldSubscriptionHandshake(false)
+        try await eventually { (store.eventCursor ?? 0) > cursor }
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "notification reply"])
+        store.background()
+        let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(restored.messages.map(\.content), ["cached", "notification reply"])
+        XCTAssertEqual(restored.draft, "keep this draft")
+        let requests = await wire.requests
+        XCTAssertFalse(requests.contains { $0.httpMethod == "POST" })
+    }
+
+    func testInboxCatchUpKeepsCacheOfflineAndCanRetry() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("reply while offline")
+        await wire.setLinkDown(true)
+        await store.catchUpInbox()
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+
+        await wire.setLinkDown(false)
+        await store.catchUpInbox()
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "reply while offline"])
+    }
+
+    func testColdNotificationCatchUpUsesLatestSnapshotWithoutStartingLiveStream() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(301)
+        await wire.appendMessage("notification reply")
+
+        await store.catchUpInbox()
+
+        XCTAssertEqual(store.messages.last?.content, "notification reply")
+        XCTAssertTrue(store.hasOlderMessages)
+        let snapshots = await wire.snapshots, subscriptions = await wire.subscriptions
+        XCTAssertEqual(snapshots, 1)
+        XCTAssertTrue(subscriptions.isEmpty)
+    }
+
     func testMultipleMessagesShareSubscriptionAndLateReceiptCannotRegressPushedCompletion() async throws {
         let (wire, store, _, _) = try fixture()
         store.foreground(); defer { store.background() }
@@ -817,6 +876,8 @@ private actor LiveWire: AgentTransport {
     var postRejection: Int?
     var delayedHandshake = false
     func delaySubscriptionHandshake() { delayedHandshake = true }
+    private var holdSubscriptionHandshake = false
+    func setHoldSubscriptionHandshake(_ hold: Bool) { holdSubscriptionHandshake = hold }
     var failedSubscription = false
     var socketSubscribeFailure: URLError.Code?
     var linkDown = false
@@ -898,6 +959,7 @@ private actor LiveWire: AgentTransport {
         if path == "/momo/v1/conversation/subscribe" {
             let after = Int(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!.first!.value!)!
             subscriptions.append(after)
+            while holdSubscriptionHandshake { try await Task.sleep(for: .milliseconds(5)) }
             if delayedHandshake { try await Task.sleep(for: .milliseconds(100)) }
             if let code = socketSubscribeFailure { socketSubscribeFailure = nil; throw URLError(code) }
             if failedSubscription { failedSubscription = false; throw InterruptedTransport.closed }
