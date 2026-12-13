@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -676,6 +677,87 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_snapshot_pages_runs_without_advancing_the_event_anchor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            conn = momo_agent.initialize(data, 19830)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            session = gateway.store.identity['root']
+            old_operation = str(uuid.uuid4())
+            gateway.store.accept(old_operation, 'old supplement', 'owner', target='run-0', generation=1, work_id=session)
+            with gateway.store.db:
+                gateway.store.db.execute("UPDATE inputs SET delivery_state='not_applied' WHERE operation_id=?", (old_operation,))
+            with gateway.bridge.db:
+                gateway.bridge.db.executemany('''INSERT INTO chat_runs(run_id,session_id,work_id,title,status,created_at,updated_at,operation_id)
+                    VALUES(?,?,?,?,?,?,?,?)''', (
+                    (f'run-{n}', session, f'work-{n}', '研究资料和计划回顾' * 7, 'started' if n == 0 else 'completed', n, n,
+                     old_operation if n == 1 else None) for n in range(7000)
+                ))
+                plan = gateway.bridge.db.execute("EXPLAIN QUERY PLAN SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC")
+                self.assertIn('USING INDEX chat_runs_active_seq', ' '.join(row[3] for row in plan))
+
+            archive = base64.b64encode(b'x' * (3 * 1024**2)).decode()
+            attachment = {'kind': 'file', 'id': 'archive', 'name': 'report.zip', 'data': archive}
+            image = {'kind': 'image', 'id': 'image', 'name': 'chart.png', 'data': base64.b64encode(b'x' * 1024**2).decode()}
+            ids = [gateway.store.append_assistant(str(n), 'delivery', n, attachments=attachments)
+                   for n, attachments in enumerate(([attachment], [attachment, image]))]
+            path = '/momo/v1/conversation'
+            auth = {'Authorization': f'Bearer {gateway.api_key}'}
+            anchor = gateway.store.events.cursor
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                async def get(suffix):
+                    response = await client.get(path + suffix, headers=auth)
+                    self.assertEqual(response.status, 200)
+                    raw = await response.read()
+                    self.assertLessEqual(len(raw), 8 * 1024**2)
+                    return json.loads(raw)
+
+                initial = await get('/snapshot')
+                self.assertEqual(initial['cursor'], anchor)
+                self.assertEqual(gateway.store.events.cursor, anchor, 'Reading a snapshot must not publish historic runs')
+                self.assertEqual(initial['runs'][0]['run_id'], 'run-0', 'Legacy cold clients still see older active work')
+                self.assertEqual(initial['runs'][-1]['run_id'], 'run-6999')
+                message_page = initial['messages']
+                self.assertTrue(message_page['has_more'])
+                self.assertEqual([r['id'] for r in message_page['data']], ids[-1:])
+                self.assertEqual(message_page['data'][0]['attachments'][0]['data'], archive)
+                continuation = initial['runs_before']
+                recovered = {r['run_id'] for r in initial['runs']}
+                # Mutations in between independent HTTP pages must replay after the first response's anchor.
+                appended = gateway.store.append_assistant('raced', 'written during pagination', 3)
+                states = dict(initial['message_states'])
+                while continuation is not None:
+                    suffix = f'/snapshot?runs_before={continuation}'
+                    self.assertIsNotNone(permitted_route('GET', path + suffix))
+                    page = await get(suffix)
+                    self.assertEqual(page['messages']['data'], [])
+                    self.assertTrue(page['runs'])
+                    recovered.update(r['run_id'] for r in page['runs'])
+                    states.update(page['message_states'])
+                    next_cursor = page.get('runs_before')
+                    if next_cursor is not None:
+                        self.assertLess(next_cursor, continuation)
+                    continuation = next_cursor
+                self.assertEqual(recovered, {f'run-{n}' for n in range(7000)})
+                self.assertEqual(states, {'user-' + old_operation: 'not_applied'})
+                self.assertEqual([e['message']['id'] for e in gateway.store.events.after(anchor)], [appended])
+                older = await get(f"/messages?before={message_page['next_cursor']}")
+                self.assertEqual([r['id'] for r in older['data']], ['user-' + old_operation, ids[0]])
+                self.assertEqual(older['data'][0]['delivery_state'], 'not_applied')
+                self.assertEqual(older['data'][1]['attachments'][0]['data'], archive)
+                self.assertFalse(older['has_more'])
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&runs_before=2'))
+                # A legacy single message past the soft page limit is still readable
+                # losslessly when its actual UTF-8 representation fits the transport.
+                text = '归' * (2200 * 1024)
+                gateway.store.append_legacy('legacy:large-text', 'assistant', text, 4, None, session)
+                legacy = await get('/snapshot')
+                [message] = legacy['messages']['data']
+                self.assertEqual(len(message['content']), len(text))
+                self.assertEqual(message['content'], text)
+                self.assertTrue(legacy['messages']['has_more'])
+
     async def test_long_recording_reference_preserves_exact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
@@ -2263,6 +2345,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 outside_attempt = collect_deliverable_attachments(
                     f"参考 /etc/hosts 与 {html_path}",
                     allowed_roots=[data / "workspace"],
+                    extra_dirs=[deliverable_dir],
                     source_key="sec-check",
                 )
                 self.assertIsNotNone(outside_attempt)
@@ -2291,13 +2374,33 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
 
+                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (3 * 1024 * 1024 + 1))
+                (deliverable_dir / "notes.pdf").write_bytes(b"%PDF-1.7")
+                async with client.post(
+                    "/momo/internal/superagent/outbound",
+                    headers=bridge_headers,
+                    json={
+                        "id": "out-startup-binary-deliverable",
+                        "kind": "reply",
+                        "channel": {"source": "momo", "id": seg_poll_1["events"][0]["thread_id"]},
+                        "ticket_id": "tkt_startup123456",
+                        "text": "附件：[下载](notes.pdf)\n附件：[下载](clip.mp4)",
+                    },
+                ) as reply:
+                    self.assertEqual(reply.status, 200)
+                messages = await (await client.get("/momo/v1/conversation/messages", headers=auth)).json()
+                delivery = messages['data'][-1]
+                self.assertIn('单文件超过 3 MiB', delivery['content'])
+                self.assertIn('clip.mp4', delivery['content'])
+                self.assertNotIn('附件：[下载]', delivery['content'])
+                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf'])
+
+                (deliverable_dir / "notes.pdf").write_bytes(b'%PDF-1.7 replaced')
                 startup_detail = await (
                     await client.get("/momo/v1/conversation/work/superagent%3Atkt_startup123456", headers=auth)
                 ).json()
-                self.assertEqual(
-                    [a["name"] for a in startup_detail["attachments"]],
-                    ["startup-roadmap.html", "market-research.md"],
-                )
+                self.assertEqual(startup_detail["attachments"], delivery['attachments'])
+                self.assertIn('clip.mp4', startup_detail['summary'])
             finally:
                 await client.close()
 

@@ -319,6 +319,7 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
                 atts = collect_deliverable_attachments(
                     f"完整文件见 `{report_path}`。",
                     allowed_roots=[data / "workspace"],
+                    extra_dirs=[ticket_dir],
                     source_key="space-test",
                 )
                 self.assertIsNotNone(atts)

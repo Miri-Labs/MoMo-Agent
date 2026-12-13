@@ -43,7 +43,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ProductStore, collect_deliverable_attachments
+from conversation_store import ProductStore, collect_deliverable_attachments, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -321,6 +321,8 @@ class BridgeStore:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS chat_runs_active_seq ON chat_runs(seq)
+                WHERE status IN ('queued','started','waiting_for_input');
             CREATE TABLE IF NOT EXISTS outbound_receipts(
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -604,7 +606,8 @@ class SuperAgentGateway:
         self.base_env = node_environment(base_env)
         self.manage_dsh = manage_dsh
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
-        self.store = ProductStore(self.data / "runtime/conversation.sqlite", connection)
+        self._conversation_db_path = self.data / "runtime/conversation.sqlite"
+        self.store = ProductStore(self._conversation_db_path, connection)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
         if self.manage_dsh:
@@ -5699,6 +5702,27 @@ class SuperAgentGateway:
         if detail_ticket is None and run_row is None:
             return None
 
+        msg_row = None
+        if run_row is not None and (detail_ticket is None or run_row["status"] == "completed"):
+            # The detail endpoint runs off the event loop; keep the writer connection on its own thread.
+            db_uri = self._conversation_db_path.absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(db_uri, uri=True)) as reader:
+                reader.row_factory = sqlite3.Row
+                msg_row = reader.execute(
+                    "SELECT * FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq DESC LIMIT 1",
+                    (run_row["run_id"],),
+                ).fetchone()
+        if msg_row is not None and detail_ticket is not None:
+            source_key = msg_row["source_key"] or ""
+            outbound = self.bridge.db.execute(
+                "SELECT kind FROM outbound_receipts WHERE id=? AND message_id=?",
+                (source_key.removeprefix("superagent:"), msg_row["id"]),
+            ).fetchone() if source_key.startswith("superagent:") and not source_key.startswith("superagent:attention-") else None
+            if not outbound or outbound["kind"] != "reply":
+                # Ticket reconciliation can mark the run complete before outbox delivery.
+                msg_row = None
+        committed = self.store._format_message(msg_row) if msg_row else None
+
         if detail_ticket is not None:
             tid = str(detail_ticket.get("id") or ticket_id or "")
             projected = self._project_ticket_work(detail_ticket, allow_ended=False) or self._project_ticket_work(
@@ -5764,17 +5788,24 @@ class SuperAgentGateway:
                 tid, is_active=is_active
             )
             workspace_path = str(detail_ticket.get("directory") or session_cwd or "").strip() or None
-            deliverables = self._collect_ticket_attachments(
-                ticket_id=tid,
-                ticket=detail_ticket,
-                text=summary,
-                extra_cwd=session_cwd,
-                source_key=f"work-detail:{tid}",
-            )
-
             from life_pulse import is_deposited_summary
 
             deposited_done = is_deposited_summary(summary)
+            if committed is not None:
+                # A published delivery is immutable, including an empty attachment list.
+                deliverables = committed.get("attachments")
+                summary = committed["content"]
+            else:
+                delivery_errors: list[str] = []
+                deliverables = self._collect_ticket_attachments(
+                    ticket_id=tid,
+                    ticket=detail_ticket,
+                    text=summary,
+                    extra_cwd=session_cwd,
+                    source_key=f"work-detail:{tid}",
+                    delivery_errors=delivery_errors,
+                )
+                summary = "\n\n".join(filter(None, [strip_delivery_directives(summary or ""), *delivery_errors])) or None
             status_labels = {
                 "queued": "排队等待执行",
                 "running": "正在等待你的确认" if attention_question else "正在执行",
@@ -5823,11 +5854,7 @@ class SuperAgentGateway:
             ).fetchone()
             if trow:
                 trig_preview = self._clean_trigger_excerpt(str(trow["text"]))
-        msg_row = self.store.db.execute(
-            "SELECT * FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq DESC LIMIT 1",
-            (run_row["run_id"],),
-        ).fetchone()
-        msg_attachments = self.store._format_message(msg_row).get("attachments", []) if msg_row else []
+        msg_attachments = committed.get("attachments", []) if committed else []
         st = proj["status"]
         return {
             "id": str(run_row["work_id"]),
@@ -5862,11 +5889,12 @@ class SuperAgentGateway:
             "SELECT * FROM chat_runs WHERE seq > ? ORDER BY seq ASC LIMIT ?",
             (after, limit + 1),
         ).fetchall()
-        runs = [self._project_chat_run(r) for r in rows[:limit]]
+        page = rows[:limit]
+        runs = [self._project_chat_run(r) for r in page]
         return {
             "data": runs,
             "background_work": self.background_work() if include_work else [],
-            "message_states": self.store.message_states() if include_work else {},
+            "message_states": self.store.message_states([r["operation_id"] for r in page if r["operation_id"]]) if include_work else {},
             "provider_notice": self.current_provider_notice() if include_work else None,
             "next_cursor": int(rows[min(limit, len(rows)) - 1]["seq"]) if rows else after,
             "has_more": len(rows) > limit,
@@ -5903,15 +5931,75 @@ class SuperAgentGateway:
         )
         return state
 
-    def live_snapshot(self) -> dict:
-        state = self.publish_live_state()
-        top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0]
-        return {
+    def live_snapshot(self, runs_before: int | None = None) -> dict:
+        # Snapshot reads must not republish the entire conversation log. Events after
+        # this anchor are replayed even if auxiliary run pages are read in between.
+        initial = runs_before is None
+        top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0] if initial else 0
+        messages = self.store.page(before=top + 1, limit=50) if initial else {"data": [], "next_cursor": 0, "has_more": False}
+        snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
-            "messages": self.store.page(before=top + 1, limit=50),
-            **state,
+            "messages": messages,
+            "runs": [],
+            "background_work": self.background_work() if initial else [],
+            "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
+            "provider_notice": self.current_provider_notice() if initial else None,
         }
+        limit = 8 * 1024 * 1024  # buffered Swift and RTC response ceiling
+        size = self.store.wire_size(snapshot)
+        budget = limit - size - len(',"runs_before":9223372036854775807')
+        if budget < 0:
+            raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=limit - budget)
+        if initial:
+            runs_before = self.bridge.db.execute("SELECT coalesce(max(seq),0)+1 FROM chat_runs").fetchone()[0]
+        selected = {}
+        states = snapshot["message_states"]
+
+        def add(row, delivery):
+            nonlocal budget
+            if row["seq"] in selected:
+                return True
+            run = self._project_chat_run(row)
+            message_id = "user-" + row["operation_id"] if row["operation_id"] else None
+            state = delivery.get(message_id) if message_id and message_id not in states else None
+            cost = self.store.wire_size(run) + bool(selected)
+            if state is not None:
+                cost += self.store.wire_size({message_id: state}) - 2 + bool(states)
+            if cost > budget:
+                return False
+            budget -= cost
+            selected[row["seq"]] = run
+            if state is not None:
+                states[message_id] = state
+            return True
+
+        # Keep active runs visible to older clients on the first page. If they are
+        # outside the contiguous recent suffix, upgraded readers deduplicate them.
+        def scan(query, parameters, *, contiguous):
+            nonlocal runs_before
+            cursor = self.bridge.db.execute(query, parameters)
+            try:
+                while rows := cursor.fetchmany(500):
+                    delivery = self.store.message_states([row["operation_id"] for row in rows if row["operation_id"]])
+                    for row in rows:
+                        if not add(row, delivery):
+                            if contiguous:
+                                if not initial and not selected:
+                                    raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=limit - budget + self.store.wire_size(self._project_chat_run(row)))
+                                snapshot["runs_before"] = runs_before
+                            return
+                        if contiguous:
+                            runs_before = row["seq"]
+            finally:
+                cursor.close()
+
+        if initial:
+            scan("SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC",
+                 (), contiguous=False)
+        scan("SELECT * FROM chat_runs WHERE seq < ? ORDER BY seq DESC", (runs_before,), contiguous=True)
+        snapshot["runs"] = [selected[seq] for seq in sorted(selected)]
+        return snapshot
 
     async def handle_conversation(self, request: web.Request) -> web.Response | web.StreamResponse:
         if (refused := self._check_bearer(request)) is not None:
@@ -5960,7 +6048,7 @@ class SuperAgentGateway:
                 before = int(before) if before is not None else None
                 if not 1 <= limit <= 100 or after < 0 or (before is not None and before < 1):
                     raise ValueError("Invalid cursor")
-                return web.json_response(self.store.page(after, before, limit))
+                return web.json_response(self.store.page(after, before, limit), dumps=self.store.wire_json)
             if request.method == "GET" and suffix == "/runs":
                 if set(request.query) - {"after", "limit"}:
                     raise ValueError("Invalid run cursor")
@@ -5970,9 +6058,14 @@ class SuperAgentGateway:
                     raise ValueError("Invalid run cursor")
                 return web.json_response(self.run_page(after, limit))
             if request.method == "GET" and suffix == "/snapshot":
+                runs_before = None
                 if request.query:
-                    raise ValueError("Invalid snapshot query")
-                return web.json_response(self.live_snapshot())
+                    if list(request.query) != ["runs_before"]:
+                        raise ValueError("Invalid snapshot query")
+                    runs_before = int(request.query["runs_before"])
+                    if not 0 < runs_before <= 2**63 - 1:
+                        raise ValueError("Invalid snapshot run cursor")
+                return web.json_response(self.live_snapshot(runs_before), dumps=self.store.wire_json)
             if request.method == "GET" and suffix == "/subscribe":
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":
@@ -6869,9 +6962,17 @@ class SuperAgentGateway:
         text: str | None = None,
         extra_cwd: str | None = None,
         source_key: str = "",
+        delivery_errors: list[str] | None = None,
+        delivery_cwd: Path | None = None,
+        legacy_since_ns: int | None = None,
     ) -> list[dict] | None:
         workspace_root = self.data / "workspace"
         work_root = self.dsh_work_dir
+        if delivery_cwd is not None:
+            return collect_deliverable_attachments(
+                text, allowed_roots=[workspace_root], source_key=source_key,
+                delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
+            )
         allowed_roots = [workspace_root, work_root]
         extra_dirs: list[Path] = []
         t_obj = ticket
@@ -6908,14 +7009,12 @@ class SuperAgentGateway:
                         for child in root.iterdir():
                             if child.is_dir() and (child.name == ticket_id or child.name.endswith(f"-{suffix}")):
                                 extra_dirs.append(child)
-        combined_text = text or ""
-        if isinstance(t_obj, dict) and t_obj.get("summary"):
-            combined_text = f"{combined_text}\n{t_obj['summary']}".strip()
         return collect_deliverable_attachments(
-            combined_text,
+            text,
             allowed_roots=allowed_roots,
             extra_dirs=extra_dirs,
             source_key=source_key,
+            delivery_errors=delivery_errors,
         )
 
     def _clean_outbound_reply_text(self, text: str, deliverables: list[dict] | None) -> str:
@@ -6951,7 +7050,7 @@ class SuperAgentGateway:
                 continue
             path_pat = rf"`?(?:{root_alt})/[^`\r\n]*?{re.escape(name)}`?"
             cleaned = re.sub(rf"\s*[：:]\s*{path_pat}(?P<end>[。！？.!?\s]*)$", lambda m: "。" if "。" in m.group("end") or "." in m.group("end") else m.group("end"), cleaned)
-            cleaned = re.sub(path_pat, f"「{name}」", cleaned)
+            cleaned = re.sub(path_pat, lambda _: f"「{name}」", cleaned)
         for idx, block in enumerate(saved_blocks):
             cleaned = cleaned.replace(f"__MOMO_CHOICE_BLOCK_{idx}__", block)
         return cleaned.strip() or text
@@ -6970,7 +7069,10 @@ class SuperAgentGateway:
                 return web.json_response({"error": "ticket_state_unavailable"}, status=503)
         return self._deliver_outbound(body)
 
-    def _deliver_outbound(self, body: dict) -> web.Response:
+    def _deliver_outbound(
+        self, body: dict, *, delivery_cwd: Path | None = None,
+        direct_run_id: str | None = None, legacy_since_ns: int | None = None,
+    ) -> web.Response:
         out_id = str(body.get("id") or "").strip()
         kind = str(body.get("kind") or "reply").strip()
         text = str(body.get("text") or "").strip()
@@ -6993,11 +7095,19 @@ class SuperAgentGateway:
                     """SELECT r.* FROM triggers t JOIN chat_runs r ON r.run_id=t.run_id
                        WHERE t.id=? AND t.thread_id=?""", (trig_lookup, channel_id),
                 ).fetchone()
+            elif direct_run_id:
+                # Several turns can share a work ID. AGY already knows which one replied.
+                linked_run = self.bridge.db.execute(
+                    "SELECT * FROM chat_runs WHERE run_id=? AND work_id=?",
+                    (direct_run_id, channel_id.removeprefix("chat:")),
+                ).fetchone()
             else:
                 linked_run = self.bridge.db.execute(
                     "SELECT * FROM chat_runs WHERE work_id=? ORDER BY seq LIMIT 1", (channel_id.removeprefix("chat:"),),
                 ).fetchone()
             if linked_run is None:
+                return web.json_response({"status": "gone"}, status=410)
+            if direct_run_id and (linked_run["run_id"] != direct_run_id or linked_run["ticket_id"] != ticket_id):
                 return web.json_response({"status": "gone"}, status=410)
         elif ticket_id:
             linked_run = self.bridge.db.execute(
@@ -7148,8 +7258,13 @@ class SuperAgentGateway:
             terminal_status = "failed" if isinstance(ended, dict) and ended.get("outcome") == "failed" else "completed"
         deliverables = None
         if not is_ack and not is_question:
-            deliverables = self._collect_ticket_attachments(ticket_id=ticket_id, text=text, source_key=f"superagent:{out_id}")
-            text = self._clean_outbound_reply_text(text, deliverables)
+            delivery_errors: list[str] = []
+            deliverables = self._collect_ticket_attachments(
+                ticket_id=ticket_id, text=text, source_key=f"superagent:{out_id}",
+                delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
+            )
+            text = self._clean_outbound_reply_text(strip_delivery_directives(text), deliverables)
+            text = "\n\n".join(filter(None, [text, *delivery_errors])) or "附件见下方。"
         msg_id = self.store.append_assistant(
             f"superagent:{out_id}",
             text,
