@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -463,6 +463,216 @@ class SharedContextAndMemoryCLITests(unittest.TestCase):
             notebook_items = MoMoMemory(data).list()["items"]
             self.assertEqual(len(notebook_items), 1)
             self.assertIn("三段式精简纪要", notebook_items[0]["text"])
+
+
+class ChatResultTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        self.connection = momo_agent.initialize(self.data, 19830)
+        self.open_gateway()
+
+    def open_gateway(self):
+        with patch("superagent_gateway._allocate_loopback_port", return_value=19840):
+            self.gateway = SuperAgentGateway(self.data, self.connection, python_executable=Path(sys.executable),
+                                             base_env=momo_agent.child_environment(self.data), manage_dsh=False)
+        self.addCleanup(self.gateway.bridge.close)
+        self.addCleanup(self.gateway.store.db.close)
+        self.db = self.gateway.bridge.db
+
+    async def submit(self, **extra):
+        body = {"operation_id": str(uuid.uuid4()), "content": "核对", **extra}
+        response = await self.gateway._handle_post_message(Mock(json=AsyncMock(return_value=body), headers={}))
+        turn = json.loads(response.body)
+        return self.db.execute("SELECT * FROM triggers WHERE run_id=?", (turn["run_id"],)).fetchone()
+
+    def send(self, trigger, **extra):
+        reply = {"ticket_id": "check", "id": trigger["id"], "text": "已核实。",
+                 "channel": {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}}
+        self.assertEqual(self.gateway._deliver_outbound({**reply, **extra}).status, 200)
+
+    def status(self, trigger):
+        return self.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (trigger["run_id"],)).fetchone()[0]
+
+    async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
+        ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
+        for owner, expected in (("other", "started"), ("check", "completed")):
+            parent = await self.submit()
+            steer = await self.submit(target_run_id=parent["run_id"])
+            self.send(steer, ticket_id=owner)
+            route = {"kind": "ignore", "triggerIds": [parent["id"]],
+                     "reason": [{"code": "routed", "values": {"ticket": "check"}}]}
+            self.gateway._apply_dsh_projections({}, [ticket], [route])
+            self.assertEqual(self.status(parent), expected)
+            self.assertEqual(self.status(steer), "completed")
+
+    async def test_sent_parent_result_does_not_settle_unread_steer_or_attachment(self):
+        parent = await self.submit()
+        steer = await self.submit(target_run_id=parent["run_id"])
+        attached = await self.submit()
+        for child in (steer, attached):
+            self.send(child, kind="acknowledgement", id="ack-" + child["id"])
+        self.send(parent)
+        ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual([self.status(t) for t in (parent, steer, attached)], ["completed", "started", "started"])
+        self.send(steer)
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual([self.status(t) for t in (steer, attached)], ["completed", "failed"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 3)
+
+    async def test_legacy_failed_answer_beats_fallback_and_survives_delayed_relay(self):
+        for late in (False, True):
+            turn = await self.submit()
+            self.send(turn, kind="acknowledgement", id="ack-" + turn["id"])
+            ticket = {"id": "check", "state": "ended", "strength": "explicit", "ended": {"outcome": "failed"},
+                      "pendingAnswerTriggerIds": [turn["id"]], "summary": "/private/internal"}
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+            self.assertEqual(self.status(turn), "started")
+            if late:
+                with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+                    self.gateway._apply_dsh_projections({}, [ticket], [])
+                self.assertEqual(self.status(turn), "failed")
+            for _ in range(2):
+                self.send(turn, result_outcome="failed", text="核实了两项。")
+            messages = [r[0] for r in self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq", (turn["run_id"],))]
+            self.assertEqual(messages[-1], "核实了两项。")
+            self.assertEqual(len(messages), 3 if late else 2)
+            self.assertEqual(self.status(turn), "failed")
+
+    async def test_pre_upgrade_failure_answer_already_in_outbox_survives_restart(self):
+        turn = await self.submit()
+        self.send(turn, kind="acknowledgement", id="ack")
+        self.gateway.bridge.close()
+        self.gateway.store.db.close()
+        self.open_gateway()
+        ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "failed", "by": "executor"}}
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(self.status(turn), "started")
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(self.status(turn), "failed")
+        self.assertEqual(self.gateway._deliver_outbound({
+            "ticket_id": "check", "id": "unrelated", "text": "旧转述",
+            "channel": {"thread": turn["thread_id"], "address": {"messageId": turn["message_id"]}},
+        }).status, 410)
+        # Before the upgrade, the answer had only its deterministic reply ID and no outcome field.
+        text = "已核实两项。"
+        key = json.dumps(["reply", turn["id"], text], ensure_ascii=False, separators=(",", ":"))
+        self.send(turn, id=hashlib.sha256(key.encode()).hexdigest()[:32], text=text)
+        self.assertEqual(self.status(turn), "failed")
+        self.assertEqual(self.gateway.store.db.execute("SELECT content FROM messages ORDER BY seq DESC LIMIT 1").fetchone()[0], text)
+
+    async def test_pre_upgrade_answer_keeps_observed_failure_after_reassignment(self):
+        turn = await self.submit()
+        self.send(turn, kind="acknowledgement", id="ack")
+        failed = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "failed", "by": "executor"}}
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [failed], [])
+        self.assertEqual(self.status(turn), "failed")
+        self.gateway.bridge.close()
+        self.gateway.store.db.close()
+        self.open_gateway()
+        running = {"id": "check", "state": "open", "strength": "explicit", "action": "running"}
+        self.gateway._apply_dsh_projections({}, [running], [])
+        text = "这次只核实了两项。"
+        key = json.dumps(["reply", turn["id"], text], ensure_ascii=False, separators=(",", ":"))
+        reply_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+        self.gateway._cached_tickets.append({**running, "id": "other"})
+        self.assertEqual(self.gateway._deliver_outbound({
+            "ticket_id": "other", "id": reply_id, "text": text,
+            "channel": {"thread": turn["thread_id"], "address": {"messageId": turn["message_id"]}},
+        }).status, 410)
+        for _ in range(2):
+            self.send(turn, id=reply_id, text=text)
+        self.assertEqual(self.status(turn), "failed")
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT count(*) FROM messages WHERE content=?", (text,)).fetchone()[0], 1)
+
+    async def test_multi_owner_fanout_waits_without_retry_until_handback(self):
+        turn = await self.submit()
+        with self.db:
+            self.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+            self.db.execute("UPDATE chat_runs SET updated_at=updated_at-300")
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        disposition = {"fanout": ["context", "one", "two"], "handbacks": []}
+
+        def fetch(port, method, path, **kwargs):
+            if path.endswith("/state"):
+                return {"health": {"assessment": idle, "relay": idle}}
+            if "/decisions?" in path:
+                return {"items": list(decisions)}
+            if "/threads/" in path:
+                return {"context": ["context"], "timeline": [{"id": turn["id"], "disposition": disposition}]}
+            if path.endswith("/tickets/two"):
+                return {"id": "two", "state": "open"}
+            return {"items": []}
+
+        with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+            for decisions in ([], [{"kind": "unavailable", "triggerIds": [turn["id"]]}]):
+                self.gateway._apply_dsh_projections(*self.gateway._fetch_dsh_snapshots())
+                self.assertEqual(tuple(self.db.execute(
+                    "SELECT ticket_id, execution_generation FROM chat_runs").fetchone()), (None, 1))
+                self.assertIn(self.status(turn), ("queued", "started"))
+            self.gateway.bridge.close()
+            self.gateway.store.db.close()
+            self.open_gateway()
+            with patch("superagent_gateway.time.time", return_value=time.time() + 301):
+                self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], decisions)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
+            disposition["handbacks"].append({"ticketId": "one"})
+            self.gateway._apply_dsh_projections(*self.gateway._fetch_dsh_snapshots())
+        self.assertEqual(tuple(self.db.execute(
+            "SELECT ticket_id, execution_generation, wait_reason FROM chat_runs").fetchone()), ("two", 1, None))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
+
+    async def test_batched_unavailable_routes_only_matching_trigger_and_recovers_other_fanout(self):
+        first, second = await self.submit(), await self.submit()
+        with self.db:
+            self.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        decision = {"kind": "unavailable", "triggerIds": [first["id"], second["id"]],
+                    "reason": [{"code": "routed", "triggerId": first["id"], "values": {"ticket": "one"}}]}
+        routes = self.gateway._decisions_by_trigger([{"kind": "unavailable", "triggerIds": [first["id"]]}, decision])
+        self.assertEqual(routes[first["id"]]["ticketId"], "one")
+        self.assertNotIn("ticketId", routes[second["id"]])
+
+        def fetch(port, method, path, **kwargs):
+            if path.endswith("/state"):
+                return {"health": {"assessment": idle, "relay": idle}}
+            if "/decisions?" in path:
+                return {"items": [decision]}
+            if "/threads/" in path:
+                return {"decisions": [decision], "timeline": [{"id": second["id"], "disposition": {"fanout": ["two"]}}]}
+            if path.endswith("/tickets/one"):
+                with urllib.error.HTTPError(path, 404, "gone", {}, None) as error:
+                    raise RuntimeError("retired") from error
+            if path.endswith("/tickets/two"):
+                return {"id": "two", "state": "open"}
+            return {"items": []}
+        with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+            self.gateway._apply_dsh_projections(*self.gateway._fetch_dsh_snapshots())
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            "SELECT ticket_id, execution_generation FROM chat_runs ORDER BY seq")], [("one", 1), ("two", 1)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 2)
+
+    async def test_delayed_result_keeps_original_outcome_after_resume(self):
+        first, second = await self.submit(), await self.submit()
+        running = {"id": "check", "state": "open", "action": "running"}
+        self.gateway._apply_dsh_projections({}, [running], [])
+        self.send(first, result_outcome="failed")
+        self.gateway._apply_dsh_projections({}, [running], [])
+        self.assertEqual(self.status(first), "failed")
+        self.gateway._apply_dsh_projections({}, [{"id": "check", "ended": {"outcome": "failed"}}], [])
+        self.send(second, result_outcome="completed")
+        self.assertEqual(self.status(second), "completed")
 
 
 class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):

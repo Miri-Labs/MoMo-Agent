@@ -66,9 +66,11 @@ export class Replies extends EnginePart {
     if (request.triggerId && !trigger) throw new UserError('unknownTrigger')
     const ticket = request.ticketId ? this.require(request.ticketId)
       : trigger ? this.repo.tickets.list().find(item => this.reaches(item, trigger)) : undefined
+    const outcome = ticket && ticketOutcome(ticket)
     if (request.purpose === 'result') {
-      const outcome = ticket && ticketOutcome(ticket)
-      const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === 'ready'
+      // A deferred PR close takes effect in the same transaction as the worker's ready report.
+      const reported = !!ticket && (liveTicket(ticket) || (request.durableChatResult && outcome === 'closed'))
+        && latestAssignment(ticket)?.report?.state === 'ready'
       const ready = outcome === 'merged' || outcome === 'completed' || outcome === 'dropped' || reported
       if (!ticket || !(ready || (request.durableChatResult && outcome === 'failed'))) throw new UserError('notReady')
       if (!request.durableChatResult && ticket.chatResultReplyId) {
@@ -90,18 +92,25 @@ export class Replies extends EnginePart {
       const status = this.options.outbox.status(resultId)
       if (status) return { id: resultId, status, reused: true }
     }
-    const id = attention ? key('attention-reply', attention.id) : request.durableChatResult && resultId
-      ? resultId : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    // Legacy failed reports authorize a separate, owner-facing answer. Never forward the internal summary.
+    const answers = ticket?.answers
+    const authorized = request.purpose === 'answer' && trigger && ticket && answers && answers.includes(trigger.id)
+    const failedAssignment = authorized && ticket.assignments.findLast(item => item.report?.failedAnswerTriggerId === trigger.id)
+    const failedAnswer = !!failedAssignment || (authorized && outcome === 'failed' && !ticket.chatResultReplyId
+      && !latestAssignment(ticket)?.report?.failedAnswerTriggerId)
+    const durable = (request.durableChatResult || failedAnswer) && resultId
+    const id = attention ? key('attention-reply', attention.id) : durable || key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)
-    const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
-    if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
+    if (request.purpose === 'answer' && ticket && !authorized && !existing) throw new UserError('noAnswer')
     // The worker's question can contain the only usable approval link or identity choices.
     const text = attention && channel.source === 'momo' && channel.address.stream === 'chat'
       && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text
     this.options.outbox.send({ id, channel, text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {},
+      ...durable ? { resultOutcome: failedAnswer || outcome === 'failed' ? 'failed' : 'completed' } : {},
       ...attention ? { attentionId: attention.id } : {} })
-    if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
-      ticket.answers = ticket.answers.filter(item => item !== trigger.id)
+    if (authorized) {
+      ticket.answers = answers.filter(item => item !== trigger.id)
+      if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id
       this.repo.tickets.save(ticket)
     }
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }

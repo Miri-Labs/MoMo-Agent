@@ -882,10 +882,12 @@ var Assignments = class extends EnginePart {
 		if (attention) ticket.attention = attention;
 		else delete ticket.attention;
 		if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id);
+		const finalFailure = report.state === "failed" && (report.finalFailure || report.answers) && !attention && explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId));
 		assignment.report = {
 			state: report.state,
 			summary: report.summary,
-			at
+			at,
+			...finalFailure && report.answers ? { failedAnswerTriggerId: report.answers } : {}
 		};
 		ticket.updatedAt = at;
 		if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers];
@@ -893,7 +895,7 @@ var Assignments = class extends EnginePart {
 		if (report.state === "blocked" || report.state === "failed") ticket.undelivered = ticket.undelivered.filter((id) => !automatic(ticket.inputs.find((input) => input.id === id)));
 		this.repo.tickets.save(ticket);
 		const ready = !ticket.follows?.length ? "completed" : this.tickets.followsDone(ticket)?.outcome;
-		const outcome = report.state === "failed" && (report.finalFailure || report.answers) && !attention && explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId)) ? "failed" : report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
+		const outcome = finalFailure ? "failed" : report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
 		if (outcome) this.tickets.end(ticketId, "executor", outcome, at);
 		return this.require(ticketId);
 	}
@@ -1569,9 +1571,9 @@ var Replies = class extends EnginePart {
 		const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : void 0;
 		if (request.triggerId && !trigger) throw new UserError("unknownTrigger");
 		const ticket = request.ticketId ? this.require(request.ticketId) : trigger ? this.repo.tickets.list().find((item) => this.reaches(item, trigger)) : void 0;
+		const outcome = ticket && ticketOutcome(ticket);
 		if (request.purpose === "result") {
-			const outcome = ticket && ticketOutcome(ticket);
-			const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === "ready";
+			const reported = !!ticket && (liveTicket(ticket) || request.durableChatResult && outcome === "closed") && latestAssignment(ticket)?.report?.state === "ready";
 			if (!ticket || !(outcome === "merged" || outcome === "completed" || outcome === "dropped" || reported || request.durableChatResult && outcome === "failed")) throw new UserError("notReady");
 			if (!request.durableChatResult && ticket.chatResultReplyId) {
 				const status = this.options.outbox.status(ticket.chatResultReplyId);
@@ -1597,10 +1599,14 @@ var Replies = class extends EnginePart {
 				reused: true
 			};
 		}
-		const id = attention ? key("attention-reply", attention.id) : request.durableChatResult && resultId ? resultId : key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
+		const answers = ticket?.answers;
+		const authorized = request.purpose === "answer" && trigger && ticket && answers && answers.includes(trigger.id);
+		const failedAssignment = authorized && ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id);
+		const failedAnswer = !!failedAssignment || authorized && outcome === "failed" && !ticket.chatResultReplyId && !latestAssignment(ticket)?.report?.failedAnswerTriggerId;
+		const durable = (request.durableChatResult || failedAnswer) && resultId;
+		const id = attention ? key("attention-reply", attention.id) : durable || key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
 		const existing = this.options.outbox.status(id);
-		const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id);
-		if (request.purpose === "answer" && !ready && !existing) throw new UserError("noAnswer");
+		if (request.purpose === "answer" && ticket && !authorized && !existing) throw new UserError("noAnswer");
 		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
 			id,
@@ -1608,10 +1614,12 @@ var Replies = class extends EnginePart {
 			text,
 			kind: "reply",
 			...ticket ? { ticketId: ticket.id } : {},
+			...durable ? { resultOutcome: failedAnswer || outcome === "failed" ? "failed" : "completed" } : {},
 			...attention ? { attentionId: attention.id } : {}
 		});
-		if (request.purpose === "answer" && ticket && trigger && ticket.answers?.includes(trigger.id)) {
-			ticket.answers = ticket.answers.filter((item) => item !== trigger.id);
+		if (authorized) {
+			ticket.answers = answers.filter((item) => item !== trigger.id);
+			if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id;
 			this.repo.tickets.save(ticket);
 		}
 		return {
@@ -3478,6 +3486,7 @@ function threadFacts(store, thread) {
 const ticketLine = (view, ticket) => ({
 	...ticketSummary(ticket),
 	...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
+	...ticket.ended?.outcome === "failed" && ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
 	threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
 });
 function threadTitle(store, thread) {
@@ -7399,14 +7408,10 @@ var Store = class {
 					reason: outcome
 				}
 			};
-			const { id, channel, text, kind, ticketId } = message;
+			const { id } = message;
 			const updated = this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'").run(JSON.stringify(settled), id);
 			if (!Number(updated.changes)) this.db.prepare("INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)").run(id, JSON.stringify({
-				id,
-				channel,
-				text,
-				kind,
-				...ticketId ? { ticketId } : {},
+				...message,
 				...settled
 			}));
 		},

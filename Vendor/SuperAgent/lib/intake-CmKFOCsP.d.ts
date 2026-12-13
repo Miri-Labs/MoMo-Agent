@@ -332,6 +332,7 @@ interface Assignment {
     state: ReportState;
     summary: string;
     at: string;
+    failedAnswerTriggerId?: string;
   };
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string;
@@ -613,6 +614,8 @@ interface OutboundMessage {
   kind: 'acknowledgement' | 'reply' | 'notice';
   ticketId?: string;
   attentionId?: string;
+  /** The chat turn's outcome at enqueue time, retained when a later turn resumes the ticket. */
+  resultOutcome?: 'completed' | 'failed';
 }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 type ReplyStatus = 'pending' | 'sent' | 'dropped';
