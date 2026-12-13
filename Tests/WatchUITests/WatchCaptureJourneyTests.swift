@@ -38,7 +38,7 @@ final class WatchCaptureJourneyTests: XCTestCase {
         attach(app, name: "watch-full-width-native-screen")
     }
 
-    func testRecordingInfoExplainsAutomaticSyncWithoutManualControl() throws {
+    func testEmptyRecordingQueueExplainsAutomaticSyncWithoutShowingRetry() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["MOMO_WATCH_TEST_RUN_ID"] = UUID().uuidString
