@@ -5,9 +5,11 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -678,6 +680,125 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reopened.chat_mode(), "creator")
             finally:
                 reopened.close()
+
+    async def test_failed_initial_and_retry_outbox_write_roll_back_run_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                path = "/momo/v1/conversation/messages"
+                body = {"operation_id": str(uuid.uuid4()), "content": "retry safely"}
+                await client.post("/momo/v1/conversation/mode", headers=auth, json={"mode": "creator"})
+                db = gateway.bridge.db
+                fail_insert = """CREATE TRIGGER reject_outbox AFTER INSERT ON triggers
+                    BEGIN SELECT RAISE(ABORT, 'injected outbox write failure'); END"""
+                db.execute(fail_insert)
+                self.assertEqual((await client.post(path, headers=auth, json=body)).status, 500)
+                self.assertIsNone(db.execute("SELECT * FROM chat_runs WHERE operation_id=?", (body["operation_id"],)).fetchone())
+                trigger_id = f"momo:user-{body['operation_id']}"
+                self.assertIsNone(db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone())
+                db.execute("DROP TRIGGER reject_outbox")
+                turn = await (await client.post(path, headers=auth, json=body)).json()
+                repeat = await (await client.post(path, headers=auth, json=body)).json()
+                self.assertEqual(turn["run_id"], repeat["run_id"])
+
+                def current():
+                    return db.execute("SELECT * FROM chat_runs WHERE run_id=?", (turn["run_id"],)).fetchone()
+
+                old = current()
+                trigger = db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone()
+                gateway._trigger_wakeup.clear()
+                db.execute(fail_insert)
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "injected outbox write failure"):
+                    gateway._requeue_chat_run_retry(old, trigger, time.time())
+                self.assertFalse(gateway._trigger_wakeup.is_set())
+                self.assertEqual(dict(current()), dict(old))
+                db.execute("DROP TRIGGER reject_outbox")
+                await client.post("/momo/v1/conversation/mode", headers=auth, json={"mode": "standard"})
+                gateway._requeue_chat_run_retry(old, trigger, time.time())
+                gateway._requeue_chat_run_retry(old, trigger, time.time())
+                self.assertEqual(current()["execution_generation"], 2)
+                self.assertTrue(gateway._trigger_wakeup.is_set())
+                events, _, _ = gateway.bridge.list_triggers(0)
+                self.assertEqual([(e["id"], e["chat_mode"]) for e in events], [(turn["message_id"] + "-r1", "creator")])
+                stale = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                    "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                })
+                self.assertEqual(stale.status, 409)
+                outbound = {"id": "stale-result", "text": "旧回复", "channel": {
+                    "thread": "chat:" + turn["work_id"], "address": {"messageId": turn["message_id"]},
+                }}
+                self.assertEqual(gateway._deliver_outbound(outbound).status, 410)
+                self.assertEqual(current()["status"], "queued")
+
+    async def test_cancelled_run_is_not_polled_or_completed_by_a_late_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                path = "/momo/v1/conversation/messages"
+                body = {"operation_id": str(uuid.uuid4()), "content": "cancel before poll"}
+                turn = await (await client.post(path, headers=auth, json=body)).json()
+                cancel = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                    "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                })
+                self.assertEqual(cancel.status, 200, await cancel.text())
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                polled = await (await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)).json()
+                self.assertEqual(polled["events"], [])
+                self.assertGreater(int(polled["next_cursor"]), 0)
+                late = await client.post("/momo/internal/superagent/outbound", headers=bridge, json={
+                    "id": "late-result", "text": "迟到结果", "channel": {
+                        "thread": "chat:" + turn["work_id"], "address": {"messageId": turn["message_id"]},
+                    },
+                })
+                self.assertEqual(late.status, 410)
+                run = gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (turn["run_id"],)).fetchone()
+                self.assertEqual((run["status"], run["cancel_requested"]), ("cancelled", 1))
+                self.assertIsNone(gateway.store.db.execute("SELECT 1 FROM messages WHERE role='assistant'").fetchone())
+                self.assertIsNone(gateway.bridge.db.execute("SELECT 1 FROM outbound_receipts WHERE id='late-result'").fetchone())
+                next_turn = await (await client.post(path, headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "new turn",
+                })).json()
+                next_poll = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={polled['next_cursor']}", headers=bridge,
+                )).json()
+                self.assertEqual([event["id"] for event in next_poll["events"]], [next_turn["message_id"]])
+
+    async def test_polled_then_cancelled_run_fences_pim_and_stops_late_bound_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "cancel after poll",
+                })).json()
+                await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)
+                result = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                    "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                })
+                self.assertEqual(result.status, 200)
+                decision = {"kind": "accept", "ticketId": "late-ticket", "triggerIds": ["momo:" + turn["message_id"]]}
+                ticket = {"id": "late-ticket", "state": "open", "decision": decision, "assignments": [{"id": "assignment"}]}
+                gateway.dsh_ready = True
+                with patch.object(gateway, "_computer_ticket", return_value=ticket), patch.object(gateway.pim, "call") as pim:
+                    blocked = await client.post("/momo/internal/superagent/pim", headers=bridge, json={
+                        "ticket_id": ticket["id"], "assignment_id": "assignment", "op": "create_reminder", "args": {},
+                    })
+                    self.assertEqual(blocked.status, 409)
+                    pim.assert_not_called()
+                with patch.object(gateway, "_stop_dsh_ticket", side_effect=[False, True]) as stop:
+                    self.assertEqual(await gateway._stop_late_cancelled_tickets([ticket], [decision]), {ticket["id"]})
+                    self.assertEqual(await gateway._stop_late_cancelled_tickets([ticket], [decision]), {ticket["id"]})
+                    self.assertEqual(await gateway._stop_late_cancelled_tickets([ticket], [decision]), set())
+                    self.assertEqual(stop.await_count, 2)
 
     async def test_two_dispatched_chat_tasks_can_reply_in_reverse_order(self):
         with tempfile.TemporaryDirectory() as tmp:

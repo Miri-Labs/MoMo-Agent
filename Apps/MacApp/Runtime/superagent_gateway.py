@@ -377,7 +377,11 @@ class BridgeStore:
     def close(self) -> None:
         self.db.close()
 
-    def enqueue_trigger(
+    def enqueue_trigger(self, **trigger) -> dict:
+        with self.db:
+            return self.insert_trigger_in_transaction(**trigger)
+
+    def insert_trigger_in_transaction(
         self,
         *,
         trigger_id: str,
@@ -397,46 +401,49 @@ class BridgeStore:
         chat_mode: str | None = None,
     ) -> dict:
         timestamp = at_iso or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        with self.db:
-            self.db.execute(
-                """INSERT OR IGNORE INTO triggers(
-                       id, kind, thread_id, message_id, source_id, title, actor_id, actor_name,
-                       addressed, human, observed, text, at_iso, run_id, chat_mode
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    trigger_id,
-                    kind,
-                    thread_id,
-                    message_id,
-                    source_id,
-                    title,
-                    actor_id,
-                    actor_name,
-                    int(addressed),
-                    int(human),
-                    int(observed),
-                    text,
-                    timestamp,
-                    run_id,
-                    chat_mode,
-                ),
-            )
+        self.db.execute(
+            """INSERT OR IGNORE INTO triggers(
+                   id, kind, thread_id, message_id, source_id, title, actor_id, actor_name,
+                   addressed, human, observed, text, at_iso, run_id, chat_mode
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                trigger_id,
+                kind,
+                thread_id,
+                message_id,
+                source_id,
+                title,
+                actor_id,
+                actor_name,
+                int(addressed),
+                int(human),
+                int(observed),
+                text,
+                timestamp,
+                run_id,
+                chat_mode,
+            ),
+        )
         row = self.db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone()
         return dict(row)
 
     def list_triggers(self, after: int, limit: int = 50) -> tuple[list[dict], str, list[str]]:
         rows = self.db.execute(
-            "SELECT * FROM triggers WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+            """SELECT t.*, (r.run_id IS NULL OR (r.cancel_requested=0 AND r.status!='cancelled'
+                   AND r.trigger_id=t.id)) AS deliverable
+               FROM triggers t LEFT JOIN chat_runs r ON r.run_id=t.run_id
+               WHERE t.seq > ? ORDER BY t.seq ASC LIMIT ?""",
             (after, limit),
         ).fetchall()
         if not rows:
-            top = self.db.execute("SELECT coalesce(max(seq), 0) FROM triggers").fetchone()[0]
-            return [], str(max(after, int(top))), []
+            return [], str(after), []
         now = time.time()
         polled_runs: list[str] = []
         items: list[dict] = []
         with self.db:
             for row in rows:
+                if not row["deliverable"]:
+                    continue
                 if row["polled_at"] is None:
                     self.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, row["seq"]))
                     if row["run_id"]:
@@ -718,6 +725,15 @@ class SuperAgentGateway:
                 if str(uuid.UUID(operation)) == operation and (path.is_file() or path.is_symlink()):
                     path.unlink(missing_ok=True)
         self._ensure_proactive_baseline()
+        # Older releases could acknowledge queued work without committing its trigger.
+        # The original prompt and mode may be missing; expose the failure rather than guessing and replaying.
+        with self.bridge.db:
+            self.bridge.db.execute(
+                """UPDATE chat_runs SET status='failed', cancellable=0, updated_at=?,
+                       error='这条消息未成功入队，请重新发送。'
+                   WHERE status='queued' AND ticket_id IS NULL AND trigger_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM triggers WHERE id=chat_runs.trigger_id)""", (time.time(),),
+            )
         with suppress(Exception):
             with self.bridge.db:
                 orphaned = self.bridge.db.execute(
@@ -1105,7 +1121,8 @@ class SuperAgentGateway:
                     if runtime_state == "error":
                         raise RuntimeError(f"DSH runtime reported error state: {fetched[0].get('health', {}).get('runtime')}")
                     self._dsh_consecutive_failures = 0
-                    await asyncio.to_thread(self._recover_interrupted_tickets, fetched[0], fetched[1])
+                    stopped = await self._stop_late_cancelled_tickets(fetched[1], fetched[2])
+                    await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in stopped])
                     self._apply_dsh_projections(*fetched)
                     await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
@@ -1192,7 +1209,7 @@ class SuperAgentGateway:
             )
         )
 
-    def _recover_interrupted_tickets(self, state: dict, tickets: list[dict]) -> None:
+    async def _recover_interrupted_tickets(self, state: dict, tickets: list[dict]) -> None:
         if not self.dsh_ready or state.get("paused") or self._background_hold():
             return
         for ticket in tickets:
@@ -1208,7 +1225,8 @@ class SuperAgentGateway:
                 detail = ticket
                 if not ticket.get("threads"):
                     with suppress(Exception):
-                        fetched = dsh_api_request(
+                        fetched = await asyncio.to_thread(
+                            dsh_api_request,
                             self.dsh_port,
                             "GET",
                             f"/orchestrator/api/tickets/{quote(tid, safe='')}",
@@ -1244,7 +1262,7 @@ class SuperAgentGateway:
             if ticket.get("action") not in ("failed", "blocked") or not (ticket.get("actions") or {}).get("retry"):
                 continue
             try:
-                result = dsh_api_request(self.dsh_port, "POST",
+                result = await asyncio.to_thread(dsh_api_request, self.dsh_port, "POST",
                     f"/orchestrator/api/tickets/{quote(tid, safe='')}/settle-failure",
                     {"updatedAt": ticket["updatedAt"], "assignments": ticket["assignments"],
                      "recover": self._can_recover_ticket(ticket)}, timeout=4.0)
@@ -1633,30 +1651,33 @@ class SuperAgentGateway:
 
     def _requeue_chat_run_retry(self, row: sqlite3.Row, trig_row: sqlite3.Row, now: float) -> None:
         gen = int(row["execution_generation"] or 1)
-        base_trig = str(row["trigger_id"]).split("-r")[0]
-        retry_trig_id = f"{base_trig}-r{gen}"
+        retry_trig_id = f"{trig_row['id']}-r{gen}"
         with self.bridge.db:
-            self.bridge.db.execute(
+            changed = self.bridge.db.execute(
                 """UPDATE chat_runs
                    SET trigger_id=?, status='queued', execution_generation=?, error=NULL, updated_at=?
-                   WHERE run_id=?""",
-                (retry_trig_id, gen + 1, now, row["run_id"]),
+                   WHERE run_id=? AND execution_generation=? AND trigger_id=?
+                       AND cancel_requested=0 AND ticket_id IS NULL AND status IN ('queued','started')""",
+                (retry_trig_id, gen + 1, now, row["run_id"], gen, trig_row["id"]),
+            ).rowcount
+            if not changed:
+                return
+            self.bridge.insert_trigger_in_transaction(
+                trigger_id=retry_trig_id,
+                kind=trig_row["kind"],
+                thread_id=trig_row["thread_id"],
+                message_id=f"{trig_row['message_id']}-r{gen}",
+                actor_id=trig_row["actor_id"],
+                actor_name=trig_row["actor_name"] or "User",
+                addressed=bool(trig_row["addressed"]),
+                human=bool(trig_row["human"]),
+                observed=bool(trig_row["observed"]),
+                text=trig_row["text"],
+                source_id=trig_row["source_id"],
+                title=trig_row["title"],
+                run_id=row["run_id"],
+                chat_mode=trig_row["chat_mode"],
             )
-        self.bridge.enqueue_trigger(
-            trigger_id=retry_trig_id,
-            kind=trig_row["kind"],
-            thread_id=trig_row["thread_id"],
-            message_id=f"{trig_row['message_id']}-r{gen}",
-            actor_id=trig_row["actor_id"],
-            actor_name=trig_row["actor_name"] or "User",
-            addressed=bool(trig_row["addressed"]),
-            human=bool(trig_row["human"]),
-            observed=bool(trig_row["observed"]),
-            text=trig_row["text"],
-            source_id=trig_row["source_id"],
-            title=trig_row["title"],
-            run_id=row["run_id"],
-        )
         self._trigger_wakeup.set()
         log.info("Auto-retrying interrupted chat run %s with %s", row["run_id"], retry_trig_id)
 
@@ -1899,10 +1920,10 @@ class SuperAgentGateway:
                     notice = _ensure_orch_notice(matched_orch_error)
                     gen = int(row["execution_generation"] or 1)
                     if not self._is_non_retryable_orchestrator_error(matched_orch_error, notice) and gen < 2:
+                        self._requeue_chat_run_retry(row, trig_row, now)
                         self._retried_orch_error_keys[(row["run_id"], matched_orch_error["key"])] = None
                         while len(self._retried_orch_error_keys) > 400:
                             self._retried_orch_error_keys.pop(next(iter(self._retried_orch_error_keys)))
-                        self._requeue_chat_run_retry(row, trig_row, now)
                         continue
                     new_status = "failed"
                     wait_reason = None
@@ -3724,21 +3745,10 @@ class SuperAgentGateway:
             return refused
         run_id = request.match_info["run_id"]
         chat_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-        if chat_row and chat_row["ticket_id"] and self.dsh_ready:
-            with suppress(Exception):
-                await asyncio.to_thread(
-                    dsh_api_request,
-                    self.dsh_port,
-                    "POST",
-                    f"/orchestrator/api/tickets/{chat_row['ticket_id']}/stop",
-                    {},
-                )
-        with self.bridge.db:
-            self.bridge.db.execute(
-                "UPDATE chat_runs SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=? WHERE run_id=?",
-                (time.time(), run_id),
-            )
-        self._finish_run_stream(run_id, "cancelled")
+        if chat_row:
+            if not self._persist_chat_cancellation(chat_row):
+                _conflict("run_not_cancellable")
+            await self._stop_dsh_ticket(chat_row["ticket_id"])
         return web.json_response({"run_id": run_id, "status": "cancelled"})
 
     @staticmethod
@@ -5977,34 +5987,33 @@ class SuperAgentGateway:
                         now,
                     ),
                 )
-            if intent == "steer":
-                with self.store.db:
-                    self.store.db.execute(
-                        "UPDATE inputs SET state='admitted', delivery_state='applied' WHERE operation_id=?",
-                        (operation,),
-                    )
-            else:
-                with self.store.db:
-                    self.store.db.execute("UPDATE inputs SET state='admitted' WHERE operation_id=?", (operation,))
-            if speaker_decision is not None:
-                with self.bridge.db:
+                if speaker_decision is not None:
                     self.bridge.db.execute("UPDATE chat_runs SET cancellable=0 WHERE run_id=?", (run_id,))
-            else:
-                self.bridge.enqueue_trigger(
-                    trigger_id=trigger_id,
-                    kind="chat",
-                    thread_id=thread_id,
-                    message_id=f"user-{operation}",
-                    actor_id="owner",
-                    actor_name="User",
-                    addressed=True,
-                    human=True,
-                    observed=False,
-                    text=prompt_text,
-                    run_id=run_id,
-                    chat_mode=mode,
-                )
+                else:
+                    self.bridge.insert_trigger_in_transaction(
+                        trigger_id=trigger_id,
+                        kind="chat",
+                        thread_id=thread_id,
+                        message_id=f"user-{operation}",
+                        actor_id="owner",
+                        actor_name="User",
+                        addressed=True,
+                        human=True,
+                        observed=False,
+                        text=prompt_text,
+                        run_id=run_id,
+                        chat_mode=mode,
+                    )
+            if speaker_decision is None:
                 self._trigger_wakeup.set()
+        # The user echo is in a separate database. A retried POST can repair admission
+        # after the bridge transaction committed without inserting a second trigger.
+        with self.store.db:
+            self.store.db.execute(
+                """UPDATE inputs SET state='admitted',
+                   delivery_state=CASE WHEN ?='steer' THEN 'applied' ELSE delivery_state END
+                   WHERE operation_id=? AND state='pending'""", (intent, operation),
+            )
         if speaker_decision is not None:
             self.store.append_assistant("speaker-decision:" + operation, speaker_decision["message"], time.time(), run_id=run_id)
         saved_run = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -6088,6 +6097,55 @@ class SuperAgentGateway:
         for queue in list(self._run_streams.pop(run_id, ())):
             queue.put_nowait(None)
 
+    def _persist_chat_cancellation(self, row: sqlite3.Row) -> bool:
+        if row["status"] == "cancelled":
+            return True
+        with self.bridge.db:
+            changed = self.bridge.db.execute(
+                """UPDATE chat_runs SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=?
+                   WHERE run_id=? AND execution_generation=? AND cancellable=1
+                       AND status IN ('queued','started','waiting_for_input')""",
+                (time.time(), row["run_id"], row["execution_generation"]),
+            ).rowcount
+        if changed:
+            self._finish_run_stream(row["run_id"], "cancelled")
+        return bool(changed)
+
+    async def _stop_dsh_ticket(self, ticket_id: str | None) -> bool:
+        if ticket_id and self.dsh_ready:
+            try:
+                reply = await asyncio.to_thread(
+                    dsh_api_request, self.dsh_port, "POST",
+                    f"/orchestrator/api/tickets/{quote(ticket_id, safe='')}/stop", {}, timeout=4.0,
+                )
+                return isinstance(reply, dict) and reply.get("stopped") is True
+            except (OSError, RuntimeError, ValueError) as exc:
+                log.warning("Could not stop cancelled SuperAgent ticket %s: %s", ticket_id, exc)
+        return False
+
+    async def _stop_late_cancelled_tickets(self, tickets: list[dict], decisions: list[dict]) -> set[str]:
+        # Polling may have handed the trigger off before cancellation. Stop newly accepted tickets
+        # when their exact origin becomes visible; an ignore/routed decision does not own the ticket.
+        open_ids = {t.get("id") for t in tickets if t.get("state") == "open" and not t.get("ended")}
+        cancelled: set[str] = set()
+        for decision in decisions:
+            tid = decision.get("ticketId")
+            if not isinstance(tid, str) or tid not in open_ids or tid in cancelled or decision.get("kind") != "accept":
+                continue
+            for trigger_id in decision.get("triggerIds") or ():
+                row = self.bridge.db.execute(
+                    """SELECT r.run_id FROM triggers t JOIN chat_runs r ON r.run_id=t.run_id
+                       WHERE t.id=? AND t.polled_at IS NOT NULL AND r.cancel_requested=1
+                           AND r.trigger_id=t.id AND r.ticket_id IS NULL""", (trigger_id,),
+                ).fetchone()
+                if row:
+                    cancelled.add(tid)
+                    if await self._stop_dsh_ticket(tid):
+                        with self.bridge.db:
+                            self.bridge.db.execute("UPDATE chat_runs SET ticket_id=? WHERE run_id=?", (tid, row["run_id"]))
+                    break
+        return cancelled
+
     async def _handle_cancel_work(self, ident: str, body: dict) -> web.Response:
         if set(body) - {"operation_id", "execution_generation", "target_run_id"} or type(body.get("execution_generation")) is not int:
             raise ValueError("Invalid cancellation")
@@ -6098,34 +6156,24 @@ class SuperAgentGateway:
         elif ident.startswith("proactive-"):
             ticket_id = ident.removeprefix("proactive-")
         run_row = self.bridge.db.execute(
-            "SELECT * FROM chat_runs WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?) ORDER BY seq DESC LIMIT 1",
-            (ident, body.get("target_run_id") or "", ticket_id or ""),
+            """SELECT * FROM chat_runs WHERE (work_id=? OR (ticket_id IS NOT NULL AND ticket_id=?))
+               AND (? IS NULL OR run_id=?) ORDER BY seq DESC LIMIT 1""",
+            (ident, ticket_id, body.get("target_run_id"), body.get("target_run_id")),
         ).fetchone()
-        if run_row and run_row["ticket_id"]:
-            ticket_id = run_row["ticket_id"]
-        if ticket_id and self.dsh_ready:
-            with suppress(Exception):
-                await asyncio.to_thread(
-                    dsh_api_request,
-                    self.dsh_port,
-                    "POST",
-                    f"/orchestrator/api/tickets/{ticket_id}/stop",
-                    {},
-                )
-                fetched = await asyncio.to_thread(self._fetch_dsh_snapshots)
-                self._apply_dsh_projections(*fetched)
-        elif ticket_id:
+        if run_row:
+            if run_row["execution_generation"] != body["execution_generation"]:
+                _conflict("stale_execution_generation")
+            if not self._persist_chat_cancellation(run_row):
+                _conflict("run_not_cancellable")
+            ticket_id = run_row["ticket_id"] or ticket_id
+        elif body.get("target_run_id"):
+            _conflict("target_run_not_found")
+        await self._stop_dsh_ticket(ticket_id)
+        if ticket_id and not self.dsh_ready:
             self._cached_tickets = [
                 {**t, "state": "ended", "ended": {"outcome": "stopped"}} if t.get("id") == ticket_id else t
                 for t in self._cached_tickets
             ]
-        if run_row:
-            with self.bridge.db:
-                self.bridge.db.execute(
-                    "UPDATE chat_runs SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=? WHERE run_id=?",
-                    (time.time(), run_row["run_id"]),
-                )
-            self._finish_run_stream(run_row["run_id"], "cancelled")
         self.publish_live_state()
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
 
@@ -6151,10 +6199,10 @@ class SuperAgentGateway:
             after = max(after, int(ext_row[0]))
         self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
         items, cursor, polled_runs = self.bridge.list_triggers(after)
-        if not items and wait_ms > 0:
+        if not items and int(cursor) == after and wait_ms > 0:
             self._trigger_wakeup.clear()
             items, cursor, polled_runs = self.bridge.list_triggers(after)
-            if not items:
+            if not items and int(cursor) == after:
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._trigger_wakeup.wait(), timeout=wait_ms / 1000.0)
                 self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
@@ -6218,6 +6266,7 @@ class SuperAgentGateway:
                 return web.json_response({"ok": ok, **res})
             ticket_id = str(body.get("ticket_id") or "").strip()
             assignment_id = body.get("assignment_id")
+            ticket = None
             if self.dsh_ready:
                 if not ticket_id:
                     raise PermissionError("Ticket is not running")
@@ -6235,6 +6284,21 @@ class SuperAgentGateway:
                 )
                 if not running or running.get("id") != assignment_id:
                     raise PermissionError("Ticket assignment is no longer running")
+            if ticket_id:
+                linked = self.bridge.db.execute(
+                    "SELECT status FROM chat_runs WHERE ticket_id=? ORDER BY seq DESC LIMIT 1", (ticket_id,),
+                ).fetchone()
+                if linked and linked["status"] == "cancelled":
+                    raise PermissionError("Chat run was cancelled")
+                decision = ticket.get("decision") if ticket else None
+                if isinstance(decision, dict) and decision.get("kind") == "accept":
+                    for trigger_id in decision.get("triggerIds") or ():
+                        origin = self.bridge.db.execute(
+                            """SELECT r.trigger_id, r.status FROM triggers t
+                               JOIN chat_runs r ON r.run_id=t.run_id WHERE t.id=?""", (trigger_id,),
+                        ).fetchone()
+                        if origin and (origin["trigger_id"] != trigger_id or origin["status"] == "cancelled"):
+                            raise PermissionError("Chat run was cancelled or superseded")
             if op in (_MEMORY_READ_OPS | _MEMORY_WRITE_OPS):
                 res = await asyncio.to_thread(self._run_memory_tool_op, op, args)
                 ok = bool(res.get("success", True)) and "error" not in res
@@ -6751,6 +6815,13 @@ class SuperAgentGateway:
             linked_run = self.bridge.db.execute(
                 "SELECT * FROM chat_runs WHERE ticket_id=? ORDER BY seq DESC LIMIT 1", (ticket_id,)
             ).fetchone()
+
+        if linked_run and (
+            linked_run["cancel_requested"] or linked_run["status"] == "cancelled"
+            or (chat_channel and address_msg_id and trig_lookup != linked_run["trigger_id"])
+        ):
+            # Do not publish (or repair an old push) for a cancelled or superseded trigger.
+            return web.json_response({"status": "gone"}, status=410)
 
         is_ack = kind == "acknowledgement"
         is_question = kind == "reply" and bool(body.get("attention_id"))
