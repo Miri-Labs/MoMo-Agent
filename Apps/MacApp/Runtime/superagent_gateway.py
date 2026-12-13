@@ -315,6 +315,7 @@ class BridgeStore:
                 wait_reason TEXT,
                 cancellable INTEGER NOT NULL DEFAULT 1,
                 cancel_requested INTEGER NOT NULL DEFAULT 0,
+                cancel_stop_confirmed INTEGER NOT NULL DEFAULT 0,
                 error TEXT,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
@@ -368,6 +369,8 @@ class BridgeStore:
             self.db.execute("ALTER TABLE source_watermarks ADD COLUMN span_ids TEXT")
         if "provider_issue" not in {row[1] for row in self.db.execute("PRAGMA table_info(api_runs)")}:
             self.db.execute("ALTER TABLE api_runs ADD COLUMN provider_issue TEXT")
+        if "cancel_stop_confirmed" not in {row[1] for row in self.db.execute("PRAGMA table_info(chat_runs)")}:
+            self.db.execute("ALTER TABLE chat_runs ADD COLUMN cancel_stop_confirmed INTEGER NOT NULL DEFAULT 0")
         path.chmod(0o600)
 
     def chat_mode(self) -> str:
@@ -1121,8 +1124,8 @@ class SuperAgentGateway:
                     if runtime_state == "error":
                         raise RuntimeError(f"DSH runtime reported error state: {fetched[0].get('health', {}).get('runtime')}")
                     self._dsh_consecutive_failures = 0
-                    stopped = await self._stop_late_cancelled_tickets(fetched[1], fetched[2])
-                    await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in stopped])
+                    cancelled = await self._reconcile_cancelled_tickets(fetched[1], fetched[2])
+                    await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
                     self._apply_dsh_projections(*fetched)
                     await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
@@ -3748,7 +3751,7 @@ class SuperAgentGateway:
         if chat_row:
             if not self._persist_chat_cancellation(chat_row):
                 _conflict("run_not_cancellable")
-            await self._stop_dsh_ticket(chat_row["ticket_id"])
+            await self._stop_cancelled_chat_ticket(chat_row["run_id"], chat_row["ticket_id"])
         return web.json_response({"run_id": run_id, "status": "cancelled"})
 
     @staticmethod
@@ -6123,27 +6126,47 @@ class SuperAgentGateway:
                 log.warning("Could not stop cancelled SuperAgent ticket %s: %s", ticket_id, exc)
         return False
 
-    async def _stop_late_cancelled_tickets(self, tickets: list[dict], decisions: list[dict]) -> set[str]:
-        # Polling may have handed the trigger off before cancellation. Stop newly accepted tickets
-        # when their exact origin becomes visible; an ignore/routed decision does not own the ticket.
+    async def _stop_cancelled_chat_ticket(self, run_id: str, ticket_id: str | None) -> None:
+        if not ticket_id:
+            return
+        row = self.bridge.db.execute(
+            "SELECT cancel_requested, cancel_stop_confirmed FROM chat_runs WHERE run_id=?", (run_id,),
+        ).fetchone()
+        if row and row["cancel_requested"] and not row["cancel_stop_confirmed"] and await self._stop_dsh_ticket(ticket_id):
+            with self.bridge.db:
+                self.bridge.db.execute(
+                    "UPDATE chat_runs SET cancel_stop_confirmed=1, ticket_id=coalesce(ticket_id, ?) WHERE run_id=?",
+                    (ticket_id, run_id),
+                )
+
+    async def _reconcile_cancelled_tickets(self, tickets: list[dict], decisions: list[dict]) -> set[str]:
+        # Polling may have handed the trigger off before cancellation. Bind only the exact
+        # accepted origin; an ignore/routed decision does not own the other ticket.
         open_ids = {t.get("id") for t in tickets if t.get("state") == "open" and not t.get("ended")}
+        if not open_ids:
+            return set()
+        pending = self.bridge.db.execute(
+            """SELECT r.run_id, r.ticket_id, t.id AS polled_trigger
+               FROM chat_runs r LEFT JOIN triggers t ON t.id=r.trigger_id AND t.run_id=r.run_id
+                   AND t.polled_at IS NOT NULL
+               WHERE r.cancel_requested=1 AND r.cancel_stop_confirmed=0 AND (r.ticket_id IS NULL
+                   OR NOT EXISTS (SELECT 1 FROM chat_runs newer WHERE newer.ticket_id=r.ticket_id AND newer.seq>r.seq))""",
+        ).fetchall()
+        accepted = {
+            trigger_id: d["ticketId"] for d in decisions
+            if d.get("kind") == "accept" and d.get("ticketId") in open_ids
+            for trigger_id in d.get("triggerIds") or ()
+        }
         cancelled: set[str] = set()
-        for decision in decisions:
-            tid = decision.get("ticketId")
-            if not isinstance(tid, str) or tid not in open_ids or tid in cancelled or decision.get("kind") != "accept":
+        for row in pending:
+            tid = row["ticket_id"] or accepted.get(row["polled_trigger"])
+            if tid not in open_ids or tid in cancelled:
                 continue
-            for trigger_id in decision.get("triggerIds") or ():
-                row = self.bridge.db.execute(
-                    """SELECT r.run_id FROM triggers t JOIN chat_runs r ON r.run_id=t.run_id
-                       WHERE t.id=? AND t.polled_at IS NOT NULL AND r.cancel_requested=1
-                           AND r.trigger_id=t.id AND r.ticket_id IS NULL""", (trigger_id,),
-                ).fetchone()
-                if row:
-                    cancelled.add(tid)
-                    if await self._stop_dsh_ticket(tid):
-                        with self.bridge.db:
-                            self.bridge.db.execute("UPDATE chat_runs SET ticket_id=? WHERE run_id=?", (tid, row["run_id"]))
-                    break
+            cancelled.add(tid)
+            if not row["ticket_id"]:
+                with self.bridge.db:
+                    self.bridge.db.execute("UPDATE chat_runs SET ticket_id=? WHERE run_id=?", (tid, row["run_id"]))
+            await self._stop_cancelled_chat_ticket(row["run_id"], tid)
         return cancelled
 
     async def _handle_cancel_work(self, ident: str, body: dict) -> web.Response:
@@ -6166,9 +6189,11 @@ class SuperAgentGateway:
             if not self._persist_chat_cancellation(run_row):
                 _conflict("run_not_cancellable")
             ticket_id = run_row["ticket_id"] or ticket_id
+            await self._stop_cancelled_chat_ticket(run_row["run_id"], ticket_id)
         elif body.get("target_run_id"):
             _conflict("target_run_not_found")
-        await self._stop_dsh_ticket(ticket_id)
+        else:
+            await self._stop_dsh_ticket(ticket_id)
         if ticket_id and not self.dsh_ready:
             self._cached_tickets = [
                 {**t, "state": "ended", "ended": {"outcome": "stopped"}} if t.get("id") == ticket_id else t

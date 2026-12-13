@@ -795,9 +795,33 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(blocked.status, 409)
                     pim.assert_not_called()
                 with patch.object(gateway, "_stop_dsh_ticket", side_effect=[False, True]) as stop:
-                    self.assertEqual(await gateway._stop_late_cancelled_tickets([ticket], [decision]), {ticket["id"]})
-                    self.assertEqual(await gateway._stop_late_cancelled_tickets([ticket], [decision]), {ticket["id"]})
-                    self.assertEqual(await gateway._stop_late_cancelled_tickets([ticket], [decision]), set())
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], [decision]), {ticket["id"]})
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], [decision]), {ticket["id"]})
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], [decision]), set())
+                    self.assertEqual(stop.await_count, 2)
+
+    async def test_linked_cancellation_retries_stop_after_transient_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "cancel linked",
+                })).json()
+                ticket = {"id": "linked-ticket", "state": "open"}
+                ack = gateway._deliver_outbound({"id": "linked-ack", "kind": "acknowledgement", "ticket_id": ticket["id"],
+                    "text": "已接收", "channel": {"thread": "chat:" + turn["work_id"], "address": {"messageId": turn["message_id"]}},
+                })
+                self.assertEqual(ack.status, 200)
+                with patch.object(gateway, "_stop_dsh_ticket", side_effect=[False, True]) as stop:
+                    response = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                        "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                    })
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], []), {ticket["id"]})
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], []), set())
                     self.assertEqual(stop.await_count, 2)
 
     async def test_two_dispatched_chat_tasks_can_reply_in_reverse_order(self):
