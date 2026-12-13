@@ -661,6 +661,11 @@ def main() -> int:
                 )
             # Strip single-line comments before scanning for active .maintainFramerate usage
             code_only = "\n".join(ln.split("//", 1)[0] for ln in text.splitlines())
+            if "normalizedHTML" in code_only:
+                for match in re.finditer(r"func\s+normalizedHTML\s*\(\s*_\s+(\w+)\s*:\s*String\s*\)[^{]*\{(.*?)\n    \}", code_only, re.S):
+                    source, body = match.groups()
+                    check(not re.search(rf"\b{source}\s*\.\s*(?:lowercased|range|trimmingCharacters)\s*\(", body),
+                          f"{rel}: inspect a bounded HTML header before scanning for preview metadata")
             if ".maintainFramerate" in code_only:
                 FAILURES.append(
                     f"{rel}: must not use .maintainFramerate degradation preference (crushes crisp desktop text to 360p under RTT jitter)"

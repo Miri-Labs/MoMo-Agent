@@ -92,7 +92,8 @@ def permitted_route(method, path):
         if method == 'POST' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suffix) and '..' not in suffix and not parts.query: return path, False, False
         if method == 'GET' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suffix) and '..' not in suffix and not parts.query: return path, False, False
         query = parse_qs(parts.query, keep_blank_values=True)
-        if method == 'GET' and suffix in ('','/push','/snapshot','/mode') and not parts.query: return path, False, False
+        if method == 'GET' and suffix in ('','/push','/mode') and not parts.query: return path, False, False
+        if method == 'GET' and suffix == '/snapshot' and (not parts.query or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())): return path, False, False
         if method == 'GET' and suffix == '/works' and set(query) <= {'limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
         if (
             method == 'GET'

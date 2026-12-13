@@ -266,6 +266,8 @@ public final class RemoteTaskStore {
 
     @ObservationIgnored private var loadingOlderMessages: Task<Bool, Never>?
     @ObservationIgnored private var catchingUpInbox: Task<Bool, Never>?
+    @ObservationIgnored private var snapshotRunHistory: Task<Void, Never>?
+    @ObservationIgnored private var snapshotRunsBefore: Int?
     public private(set) var eventCursor: Int?
     private var olderMessagesBefore: Int?
     public var hasOlderMessages: Bool { olderMessagesBefore != nil }
@@ -757,6 +759,7 @@ public final class RemoteTaskStore {
         var messageCursor: Int? = nil
         var eventCursor: Int? = nil
         var olderMessagesBefore: Int? = nil
+        var snapshotRunsBefore: Int? = nil
         var sharedRuns: [AgentRun]? = nil
         var backgroundWork: [ConversationWork]? = nil
         var workOverview: ConversationWorkOverview? = nil
@@ -931,6 +934,7 @@ public final class RemoteTaskStore {
             conversation = saved.conversation; messages = resolvedMessages; messageCursor = resolvedMessageCursor
             lastSeenMessageSequence = saved.lastSeenMessageSequence
             eventCursor = resolvedEventCursor; olderMessagesBefore = resolvedOlderBefore
+            snapshotRunsBefore = saved.snapshotRunsBefore
             sharedRuns = resolvedSharedRuns; backgroundWork = resolvedBackgroundWork
             workOverview = saved.workOverview
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
@@ -1495,6 +1499,7 @@ public final class RemoteTaskStore {
         subscription?.stop(); subscription = nil
         loadingOlderMessages?.cancel(); loadingOlderMessages = nil
         catchingUpInbox?.cancel(); catchingUpInbox = nil
+        snapshotRunHistory?.cancel(); snapshotRunHistory = nil
         isLoadingOlderMessages = false
         warming?.cancel(); warming = nil
         lifetime = UUID()
@@ -2318,8 +2323,12 @@ public final class RemoteTaskStore {
                     if fromHistory { messages[index] = message }
                     continue
                 }
-                if saved.runID != message.runID || saved.operationID != message.operationID || saved.deliveryState != message.deliveryState || (message.attachments != nil && saved.attachments != message.attachments) {
-                    messages[index] = message
+                if saved.runID != message.runID || saved.operationID != message.operationID
+                    || (message.deliveryState != nil && saved.deliveryState != message.deliveryState)
+                    || (message.attachments != nil && saved.attachments != message.attachments) {
+                    var updated = message
+                    updated.deliveryState = message.deliveryState ?? saved.deliveryState
+                    messages[index] = updated
                 }
             } else {
                 guard !sequences.contains(message.seq) else { throw StoreError.invalidResponse }
@@ -2397,6 +2406,7 @@ public final class RemoteTaskStore {
         let oldMessages = messages, oldRuns = sharedRuns, oldTasks = tasks, oldWork = backgroundWork
         let oldReplies = sharedRunReplies, oldRecovered = recoveredSupplements
         let oldCursor = eventCursor, oldMessageCursor = messageCursor, oldBefore = olderMessagesBefore
+        let oldRunsBefore = snapshotRunsBefore
         do {
             let snapshotMin = value.messages.data.map(\.seq).min()
             let localBridgesSnapshot = !oldMessages.isEmpty && snapshotMin != nil && oldMessageCursor >= snapshotMin! - 1
@@ -2439,13 +2449,21 @@ public final class RemoteTaskStore {
                     olderMessagesBefore = nil
                 }
             }
+            guard value.runs.allSatisfy({ !$0.runID.isEmpty }) else { throw StoreError.invalidResponse }
+            // A long snapshot can page in thousands of completed runs; filter those the
+            // hot journal would immediately prune before doing per-run task reconciliation.
+            let runs = supportsCursorPagination ? Self.pruneSharedRuns(
+                value.runs, messages: messages, tasks: tasks,
+                backgroundWork: preservingReplay ? backgroundWork : value.backgroundWork,
+                steeringTarget: steeringTarget, pendingCancellations: pendingCancellations
+            ) : value.runs
             if preservingReplay {
                 // Settle completed runs alongside their final rows, but let SSE deliver live work
                 // and in-flight deltas. A snapshot has no partial tokens for other active runs.
-                for run in value.runs where run.status == "completed" { try applyLiveRun(run) }
+                for run in runs where run.status == "completed" { try applyLiveRun(run) }
             } else {
                 sharedRuns.removeAll { !$0.isTerminal }
-                for run in value.runs { try applyLiveRun(run) }
+                for run in runs { try applyLiveRun(run) }
                 applyLiveWork(value.backgroundWork, states: value.messageStates, notice: value.providerNotice)
             }
             if supportsCursorPagination {
@@ -2470,6 +2488,7 @@ public final class RemoteTaskStore {
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
             if !preservingReplay { eventCursor = value.cursor }
+            snapshotRunsBefore = value.runsBefore
             if persistImmediately {
                 try persist(tasks: tasks, draft: draft)
             } else {
@@ -2482,11 +2501,52 @@ public final class RemoteTaskStore {
             messages = oldMessages; sharedRuns = oldRuns; tasks = oldTasks; backgroundWork = oldWork
             sharedRunReplies = oldReplies; recoveredSupplements = oldRecovered
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
+            snapshotRunsBefore = oldRunsBefore
             throw error
         }
         finishConfirmedPost()
         if !preservingReplay { initialMessagesSynced = true }
         liveConnectionConfirmed()
+        snapshotRunHistory?.cancel(); snapshotRunHistory = nil
+        if subscription?.isConnected == true { loadSnapshotRunHistory() }
+    }
+
+    private func loadSnapshotRunHistory() {
+        // Resume interrupted history independently of the durable SSE cursor.
+        guard snapshotRunHistory == nil, let before = snapshotRunsBefore,
+              let conversationID = conversation?.conversationID, let anchor = eventCursor else { return }
+        snapshotRunHistory = Task(priority: .utility) { [weak self, client] in
+            defer { if !Task.isCancelled { self?.snapshotRunHistory = nil } }
+            var next: Int? = before
+            while let cursor = next, !Task.isCancelled {
+                guard let page = try? await client.conversationSnapshot(runsBefore: cursor),
+                      !Task.isCancelled, page.conversationID == conversationID, page.cursor >= anchor,
+                      page.runs.allSatisfy({ !$0.runID.isEmpty }),
+                      let self, self.conversation?.conversationID == conversationID else { return }
+                self.applySnapshotRunHistory(page)
+                next = page.runsBefore
+                self.snapshotRunsBefore = next
+                self.scheduleCheckpointSave()
+            }
+        }
+    }
+
+    private func applySnapshotRunHistory(_ page: ConversationSnapshot) {
+        let existing = Set(sharedRuns.map(\.runID))
+        let relevant = Self.pruneSharedRuns(page.runs, messages: messages, tasks: tasks, backgroundWork: backgroundWork,
+            steeringTarget: steeringTarget, pendingCancellations: pendingCancellations, recentTerminalLimit: 0)
+        var changed = false
+        for run in relevant where !existing.contains(run.runID) {
+            _ = try? applyLiveRun(run)
+            changed = true
+        }
+        for index in messages.indices where messages[index].deliveryState == nil || messages[index].deliveryState == "pending" {
+            if let state = page.messageStates[messages[index].id], state != messages[index].deliveryState {
+                messages[index].deliveryState = state
+                changed = true
+            }
+        }
+        if changed { finishConfirmedPost() }
     }
 
     private func applyConversationEvent(_ value: ConversationEvent) throws {
@@ -2495,6 +2555,7 @@ public final class RemoteTaskStore {
             replayHead = value.headCursor
             initialMessagesSynced = (eventCursor ?? 0) >= (value.headCursor ?? 0)
             liveConnectionConfirmed()
+            loadSnapshotRunHistory()
             return
         }
         if value.kind == "heartbeat" { liveConnectionConfirmed(); return }
@@ -2832,6 +2893,7 @@ public final class RemoteTaskStore {
             messageCursor: messageCursor,
             eventCursor: eventCursor,
             olderMessagesBefore: persistedOlderBefore,
+            snapshotRunsBefore: snapshotRunsBefore,
             sharedRuns: persistedSharedRuns,
             backgroundWork: backgroundWork,
             workOverview: workOverview,

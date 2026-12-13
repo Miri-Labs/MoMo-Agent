@@ -5,11 +5,13 @@ struct ConversationSnapshot: Decodable, Sendable {
     let cursor: Int
     let messages: ConversationPage
     let runs: [AgentRun]
+    let runsBefore: Int?
     let backgroundWork: [ConversationWork]
     let messageStates: [String: String]
     let providerNotice: ProviderServiceNotice?
     enum CodingKeys: String, CodingKey {
         case cursor, messages, runs
+        case runsBefore = "runs_before"
         case conversationID = "conversation_id", backgroundWork = "background_work", messageStates = "message_states"
         case providerNotice = "provider_notice"
     }
@@ -37,8 +39,14 @@ struct ConversationEvent: Decodable, Sendable {
 }
 
 extension AgentClient {
-    func conversationSnapshot() async throws -> ConversationSnapshot {
-        try JSONDecoder().decode(ConversationSnapshot.self, from: await request(path: ["momo", "v1", "conversation", "snapshot"]))
+    func conversationSnapshot(runsBefore: Int? = nil) async throws -> ConversationSnapshot {
+        let query = runsBefore.map { [URLQueryItem(name: "runs_before", value: String($0))] } ?? []
+        let page = try JSONDecoder().decode(ConversationSnapshot.self, from: await request(
+            path: ["momo", "v1", "conversation", "snapshot"], query: query))
+        if let next = page.runsBefore {
+            guard next > 0, runsBefore.map({ next < $0 }) ?? true else { throw AgentClientError.invalidResponse }
+        }
+        return page
     }
 }
 

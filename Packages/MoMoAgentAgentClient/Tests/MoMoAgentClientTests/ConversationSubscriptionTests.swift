@@ -18,6 +18,64 @@ import XCTest
         while !(await condition()), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(2)) }
         let satisfied = await condition(); XCTAssertTrue(satisfied)
     }
+    func testSnapshotContinuesRunHistoryButSubscribesFromFirstPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "old-active", "session_id": root, "status": "running"])
+        await wire.pushRun(["run_id": "older", "session_id": root, "status": "completed"])
+        await wire.pushRun(["run_id": "newest", "session_id": root, "status": "running"])
+        await wire.appendMessage("first page", run: "older")
+        await wire.paginateSnapshot()
+        await wire.holdSnapshots([2])
+        await wire.commitDuringSnapshot()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 2 }
+        try await eventually { store.messages.last?.content == "between snapshot and subscribe" }
+        let subscriptions = await wire.subscriptions
+        XCTAssertEqual(subscriptions, [4])
+        XCTAssertEqual(store.messages.map(\.content), ["first page", "between snapshot and subscribe"])
+        XCTAssertEqual(store.eventCursor, 5, "Neither opening chat nor SSE may wait for run history")
+        await wire.pushRun(["run_id": "old-active", "session_id": root, "status": "completed"])
+        try await eventually { store.eventCursor == 6 }
+        await wire.holdSnapshots([])
+        try await eventually { store.sharedRuns.contains { $0.runID == "older" } }
+        XCTAssertEqual(store.sharedRuns.first { $0.runID == "old-active" }?.status, "completed")
+        XCTAssertEqual(store.eventCursor, 6)
+    }
+
+    func testBackgroundSnapshotResumesHistoryAfterReopenWithoutMovingSSEAnchor() async throws {
+        let (wire, store, file, client) = try fixture()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "older", "session_id": root, "status": "completed"])
+        await wire.appendMessage("delivery", run: "older")
+        await wire.paginateSnapshot()
+        _ = try await store.refreshInboxInBackground()
+        let reads = await wire.snapshots
+        XCTAssertEqual(reads, 1)
+        await wire.appendMessage("after snapshot")
+        let reopened = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        reopened.foreground()
+        defer { reopened.background() }
+        try await eventually { reopened.eventCursor == 3 }
+        try await eventually { reopened.sharedRuns.contains { $0.runID == "older" } }
+        let subscriptions = await wire.subscriptions
+        XCTAssertEqual(subscriptions, [2])
+        XCTAssertEqual(reopened.messages.map(\.content), ["delivery", "after snapshot"])
+    }
+
+    func testSnapshotRejectsNonAdvancingRunContinuation() async throws {
+        let (wire, _, _, client) = try fixture()
+        await wire.paginateSnapshot(repeatCursor: true)
+        let first = try await client.conversationSnapshot()
+        do {
+            _ = try await client.conversationSnapshot(runsBefore: try XCTUnwrap(first.runsBefore))
+            XCTFail("A repeated continuation must not loop or acknowledge a partial snapshot")
+        } catch AgentClientError.invalidResponse {}
+        let reads = await wire.snapshots
+        XCTAssertEqual(reads, 2)
+    }
+
     func testBackgroundRefreshPersistsUnreadReplyWithoutSendingDraftOrStartingSubscription() async throws {
         let (wire, store, file, client) = try fixture()
         store.setDraft("未发送的草稿")
@@ -1064,6 +1122,8 @@ private actor LiveWire: AgentTransport {
     var streams: [UUID: AsyncThrowingStream<Data, Error>.Continuation] = [:]
     var snapshots = 0, detached = 0
     private var heldSnapshots: Set<Int> = []
+    private var pagedSnapshot = false, repeatedRunCursor = false
+    func paginateSnapshot(repeatCursor: Bool = false) { pagedSnapshot = true; repeatedRunCursor = repeatCursor }
     func holdSnapshots(_ numbers: Set<Int>) { heldSnapshots = numbers }
     var betweenSnapshot = false, rejection: Int?, throttle: String?
     var lostReceipt = false, postError: URLError.Code?
@@ -1152,10 +1212,14 @@ private actor LiveWire: AgentTransport {
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
             let number = snapshots
-            let tail = Array(messages.suffix(50))
-            let result = try json(["conversation_id":conversationID,"cursor":events.count,
-                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":messages.count>50],
-                "runs":runs,"background_work":[],"message_states":[:]])
+            let continuation = request.url?.query == "runs_before=2"
+            let tail = continuation ? [] : Array(messages.suffix(50))
+            let pageRuns = !pagedSnapshot ? runs : continuation ? Array(runs.prefix(2)) : runs.filter { ($0["run_id"] as? String) != "older" }
+            var page: [String: Any] = ["conversation_id":conversationID,"cursor":events.count,
+                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":!continuation && messages.count>50],
+                "runs":pageRuns,"background_work":[],"message_states":[:]]
+            if pagedSnapshot && (!continuation || repeatedRunCursor) { page["runs_before"] = 2 }
+            let result = try json(page)
             if betweenSnapshot { betweenSnapshot = false; appendMessage("between snapshot and subscribe") }
             while heldSnapshots.contains(number) { try await Task.sleep(for: .milliseconds(5)) }
             return result
