@@ -40,25 +40,16 @@ extension AgentAttachment {
     }
 
     func writeTemporaryExportFile() -> URL? {
+        guard let payload = data ?? text.map({ Data($0.utf8) }) ?? preview else { return nil }
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("momo-attachment-preview-\(id.uuidString.lowercased())", isDirectory: true)
+            .appendingPathComponent("momo-attachment-preview-\(UUID().uuidString.lowercased())", isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)) != nil else { return nil }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let fileURL = directory.appendingPathComponent(safeExportFilename, isDirectory: false)
-            if let data {
-                try data.write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            if let text {
-                try Data(text.utf8).write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            if let preview {
-                try preview.write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            return nil
+            try payload.write(to: fileURL, options: .atomic)
+            return fileURL
         } catch {
+            try? FileManager.default.removeItem(at: directory)
             return nil
         }
     }
@@ -280,6 +271,7 @@ struct ClientAttachmentPreview: View {
     @Environment(\.openURL) private var openURL
     @State private var displayMode: DocumentDisplayMode = .preview
     @State private var exportURL: URL?
+    @State private var exportFailed = false
     #if os(iOS)
     @State private var storyShareItem: StoryShareSheetItem?
     #endif
@@ -411,6 +403,8 @@ struct ClientAttachmentPreview: View {
                         Label("分享", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityIdentifier("attachmentPreview.share")
+                } else {
+                    exportStatus
                 }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -426,7 +420,7 @@ struct ClientAttachmentPreview: View {
                 )
         }
         .background(MoMoPalette.canvas)
-        .onAppear { ensureExportFile() }
+        .task(id: attachment.id) { await prepareExportFile() }
         .onDisappear { cleanupExportFile() }
         #else
         NavigationStack {
@@ -460,21 +454,43 @@ struct ClientAttachmentPreview: View {
                         .accessibilityLabel("分享或导出文件")
                         .accessibilityIdentifier("attachmentPreview.share")
                     }
+                } else {
+                    ToolbarItem(placement: .topBarLeading) { exportStatus }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
             }
         }
-        .onAppear { ensureExportFile() }
+        .task(id: attachment.id) { await prepareExportFile() }
         .onDisappear { cleanupExportFile() }
         #endif
     }
 
-    private func ensureExportFile() {
-        if exportURL == nil {
-            exportURL = attachment.writeTemporaryExportFile()
+    @ViewBuilder private var exportStatus: some View {
+        if exportFailed {
+            Text("无法导出").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+        } else {
+            ProgressView().controlSize(.small).accessibilityLabel("正在准备导出")
         }
+    }
+
+    private func prepareExportFile() async {
+        guard !Task.isCancelled else { return }
+        cleanupExportFile()
+        exportFailed = false
+        let item = attachment
+        guard let url = await Task.detached(priority: .utility, operation: {
+            item.writeTemporaryExportFile()
+        }).value else {
+            if !Task.isCancelled { exportFailed = true }
+            return
+        }
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            return
+        }
+        exportURL = url
     }
 
     private func cleanupExportFile() {
@@ -618,18 +634,18 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
     var onStoryShareImage: ((String, Data) -> Void)? = nil
 
     static func normalizedHTML(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
+        let header = raw.prefix(4_096)
+        let lower = header.lowercased()
         let hasViewport = lower.contains("name=\"viewport\"") || lower.contains("name='viewport'") || lower.contains("name=viewport")
         if hasViewport { return raw }
         let injectedMeta = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        if let headRange = raw.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+        if let headRange = header.range(of: "<head\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = raw
             copy.insert(contentsOf: injectedMeta, at: headRange.upperBound)
             return copy
         }
         if lower.contains("<html"),
-           let htmlRange = raw.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+           let htmlRange = header.range(of: "<html\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = raw
             copy.insert(contentsOf: "<head>\(injectedMeta)</head>", at: htmlRange.upperBound)
             return copy

@@ -3,6 +3,7 @@
 DeepSeek Harness owns execution sessions.
 """
 import base64
+from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
@@ -48,21 +49,47 @@ _DELIVERABLE_BINARY_TYPES = {
 # New types require an explicit reference so incidental build/media artifacts aren't sent.
 _AUTO_SCAN_PRIORITY = {'.html': 0, '.htm': 0, '.md': 1, '.markdown': 1, '.csv': 2, '.png': 3, '.jpg': 3, '.jpeg': 3}
 _DELIVERABLE_EXTENSIONS = _DELIVERABLE_DOC_TYPES.keys() | _DELIVERABLE_IMAGE_TYPES.keys() | _DELIVERABLE_BINARY_TYPES.keys()
-_FILE_SUFFIX = r"\.(?:" + "|".join(re.escape(ext[1:]) for ext in sorted(_DELIVERABLE_EXTENSIONS)) + r")(?![\w~%/?#=&-]|\.[\w.])"
+_EXPLICIT_ONLY = _DELIVERABLE_EXTENSIONS - _AUTO_SCAN_PRIORITY.keys() - {'.json', '.txt'}
+# Leave room below the client's 8 MiB ceiling for JSON and snapshot metadata.
+_MESSAGE_PAGE_BYTES = 6 * 1024 * 1024
+_DELIVERABLE_WIRE_BYTES = _MESSAGE_PAGE_BYTES - 256 * 1024
+_BINARY_FILE_BYTES = 3 * 1024 * 1024
 _IGNORED_FILENAMES = frozenset({
     'memory.md', 'user.md', 'package.json', 'pnpm-lock.yaml', 'package-lock.json',
     'tsconfig.json', 'cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml',
 })
 _IGNORED_DIRNAMES = frozenset({'.git', 'node_modules', '__pycache__', '.venv', 'venv', 'attachments'})
 _PATH_START = r"(?<![\w/$:.%?&=#~+-])"
-_ABS_PATH_PATTERN = re.compile(
-    _PATH_START + r"""(?P<path>(?:\$DSH_SUPERAGENT_MOMO_WORKSPACE|/(?:Users|private|var|tmp|Volumes))/[^\s`"'<>()\[\]{}，。；：！？）》】]+)"""
+_WORKSPACE_VAR = '$DSH_SUPERAGENT_MOMO_WORKSPACE'
+_INLINE_CODE = re.compile(r"`([^`\r\n]+)`")
+# The new formats use a dedicated path-only line (or list item), never prose,
+# link labels, or a filename inferred from text inside a code block.
+_DELIVERY_PREFIX = r" {0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?附件[ \t]*[：:]"
+_DELIVERY_START = re.compile(_DELIVERY_PREFIX)
+_DELIVERY_LINE = re.compile(
+    _DELIVERY_PREFIX + r"[ \t]*(?:`([^`\r\n]+)`|\[[^\[\]\r\n]+\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))\))[ \t]*"
 )
-_REL_FILE_PATTERN = re.compile(
-    _PATH_START + rf"(?P<rel>(?:[\w.-]+/)*[\w.-]+{_FILE_SUFFIX})",
-    re.IGNORECASE,
-)
-_QUOTED_PATH_PATTERN = re.compile(r"`([^`\r\n]+)`|\]\(<([^<>\r\n]+)>\)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _reply_lines(text: str) -> Iterator[tuple[str, bool]]:
+    fence = None
+    for line in text.splitlines():
+        marker = _FENCE.match(line)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+            yield line, False
+        elif marker:
+            fence = marker[1]
+            yield line, False
+        else:
+            yield line, True
+
+
+def strip_delivery_directives(text: str) -> str:
+    # These are transport instructions, not clickable links in the chat transcript.
+    return '\n'.join(line for line, prose in _reply_lines(text) if not (prose and _DELIVERY_START.match(line))).strip()
 
 
 def _strip_path_punctuation(raw: str) -> str:
@@ -78,37 +105,57 @@ def collect_deliverable_attachments(
     max_items: int = 4,
     max_text_bytes: int = 512_000,
     max_image_bytes: int = 1_048_576,
+    max_binary_bytes: int = _BINARY_FILE_BYTES,
+    delivery_errors: list[str] | None = None,
+    delivery_cwd: Path | None = None,
+    legacy_since_ns: int | None = None,
 ) -> list[dict] | None:
-    """Resolve sandboxed workspace deliverable files (.html, .md, etc.) into AgentAttachment payloads."""
+    """Resolve exact declarations; auto-discover legacy artifacts only absent explicit intent."""
     resolved_roots: list[Path] = []
     root_aliases: list[tuple[str, Path]] = []
-    for root in allowed_roots:
+    workspace_root = None
+    for index, root in enumerate(allowed_roots):
         try:
             raw_root = Path(root)
             exp_root = raw_root.expanduser()
             r = exp_root.resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             continue
         if r.is_dir():
+            if index == 0:
+                workspace_root = r
             if r not in resolved_roots:
                 resolved_roots.append(r)
             for alias in (str(raw_root), str(exp_root), str(r)):
                 if alias and not any(a == alias for a, _ in root_aliases):
                     root_aliases.append((alias.rstrip("/"), r))
-    if not resolved_roots or max_items <= 0:
-        return None
 
-    workspace_root = resolved_roots[0]
-    resolved_extra_dirs: list[Path] = []
+    explicit_dirs: list[Path] = []
     for d in extra_dirs:
         try:
-            rd = Path(d).expanduser().resolve()
-        except OSError:
+            local_dir = Path(d).expanduser().absolute()
+            rd = local_dir.resolve()
+        except (OSError, RuntimeError, ValueError):
             continue
-        if rd.is_dir() and any(rd.is_relative_to(r) for r in resolved_roots) and rd not in resolved_extra_dirs:
-            resolved_extra_dirs.append(rd)
+        if not rd.is_dir() or rd in resolved_roots or rd in explicit_dirs:
+            continue
+        # An alias to another ticket (or the workspace itself) isn't a delivery root.
+        for alias, root in root_aliases:
+            alias_path = Path(alias).absolute()
+            if local_dir.is_relative_to(alias_path) and rd == root / local_dir.relative_to(alias_path):
+                explicit_dirs.append(rd)
+                break
 
-    def _is_allowed_file(candidate: Path, *, allow_aux_doc: bool) -> Path | None:
+    if delivery_cwd is not None:
+        # Direct chat shares the workspace, not a per-ticket output directory.
+        # It can declare exact files there, but never lists or scans the workspace.
+        explicit_dirs = [workspace_root] if workspace_root and delivery_cwd.absolute() in {
+            Path(alias).absolute() for alias, root in root_aliases if root == workspace_root
+        } else []
+
+    explicit_files: set[Path] = set()
+
+    def _is_allowed_file(candidate: Path, *, delivery: bool = False, legacy_path: bool = False) -> Path | None:
         try:
             rp = candidate.expanduser().resolve()
         except (OSError, RuntimeError, ValueError):
@@ -116,7 +163,7 @@ def collect_deliverable_attachments(
         if not rp.is_file():
             return None
         matched_root = next((r for r in resolved_roots if rp.is_relative_to(r)), None)
-        if matched_root is None:
+        if matched_root is None or rp != candidate:
             return None
         rel_parts = rp.relative_to(matched_root).parts
         if any(part.startswith('.') or part.lower() in _IGNORED_DIRNAMES for part in rel_parts[:-1]):
@@ -124,8 +171,13 @@ def collect_deliverable_attachments(
         if rp.name.startswith('.') or rp.name.lower() in _IGNORED_FILENAMES:
             return None
         ext = rp.suffix.lower()
-        supported = _DELIVERABLE_EXTENSIONS if allow_aux_doc else _AUTO_SCAN_PRIORITY
-        return rp if ext in supported else None
+        in_ticket = any(rp.is_relative_to(directory) for directory in explicit_dirs)
+        if delivery:
+            return rp if in_ticket and ext in _DELIVERABLE_EXTENSIONS else None
+        if legacy_path:
+            supported = _DELIVERABLE_EXTENSIONS - _EXPLICIT_ONLY
+            return rp if ext in supported and in_ticket else None
+        return rp if in_ticket and ext in _AUTO_SCAN_PRIORITY else None
 
     ordered_files: list[Path] = []
     seen_paths: set[Path] = set()
@@ -135,47 +187,80 @@ def collect_deliverable_attachments(
             seen_paths.add(p)
             ordered_files.append(p)
 
-    body = text or ""
-    if body:
-        for alias, r in root_aliases:
-            prefix = alias + "/"
-            if prefix in body:
-                for m in re.finditer(
-                    _PATH_START + re.escape(prefix) + r"""(?P<subpath>[^\r\n`"'<>()\[\]{}，。；：！？）》】]+?""" + _FILE_SUFFIX + ")",
-                    body,
-                    re.IGNORECASE,
-                ):
-                    _add(_is_allowed_file(r / _strip_path_punctuation(m.group("subpath")), allow_aux_doc=True))
-        for m in _ABS_PATH_PATTERN.finditer(body):
-            raw_p = _strip_path_punctuation(m.group("path"))
-            if raw_p.startswith("$DSH_SUPERAGENT_MOMO_WORKSPACE"):
-                sub = raw_p[len("$DSH_SUPERAGENT_MOMO_WORKSPACE") :].lstrip("/")
-                cand = workspace_root / sub if sub else workspace_root
-            else:
-                cand = Path(raw_p)
-            _add(_is_allowed_file(cand, allow_aux_doc=True))
+    def _note(problem: str) -> None:
+        if delivery_errors is not None and problem not in delivery_errors:
+            if len(delivery_errors) < 8:
+                delivery_errors.append(problem)
+            elif len(delivery_errors) == 8:
+                delivery_errors.append("还有其他附件未发送。")
 
-        search_bases = [*resolved_extra_dirs, *resolved_roots]
+    def _file_failure(path: Path, reason: str) -> None:
+        # Do not leak local paths or turn file names into Markdown/HTML.
+        name = ''.join(ch if ch.isalnum() or ch in ' .-_' else ' ' for ch in path.name[:80]).strip()
+        _note(f"附件「{name or '未命名文件'}」未发送：{reason}")
 
-        def _add_relative(raw: str) -> None:
-            rel = Path(raw)
-            if raw.startswith(("$", "~")) or ":" in raw or rel.is_absolute() or ".." in rel.parts:
+    # Match the known prefix as a unit, including spaces in "Application Support".
+    prefixes = [_WORKSPACE_VAR, *(alias for alias, _ in root_aliases)]
+    absolute_path = re.compile(
+        _PATH_START + "(?:" + "|".join(map(re.escape, prefixes)) + r""")/[^\s`"'<>()\[\]{}，。；：！？）》】]+"""
+    )
+    legacy_reference = False
+
+    def _resolve_reference(raw: str, *, delivery: bool) -> None:
+        nonlocal legacy_reference
+        if not delivery:
+            if not any(raw.startswith(prefix + '/') for prefix in prefixes):
                 return
-            for base in search_bases:
-                found = _is_allowed_file(base / rel, allow_aux_doc=True)
-                if found is not None:
-                    _add(found)
-                    break
+            # A missing named artifact must not enable a directory-wide fallback.
+            legacy_reference = True
+        path = Path(raw)
+        if path.suffix.lower() not in _DELIVERABLE_EXTENSIONS or ":" in raw or ".." in path.parts or "\x00" in raw:
+            if delivery:
+                _note("有附件未发送：路径或文件格式不受支持。")
+            return
+        if raw.startswith(_WORKSPACE_VAR + '/'):
+            candidates = [workspace_root.joinpath(*path.parts[1:])] if workspace_root else []
+        elif path.is_absolute():
+            candidates = [root / path.relative_to(alias) for alias, root in root_aliases if path.is_relative_to(alias)]
+        elif delivery and not raw.startswith(("$", "~")):
+            candidates = [directory / path for directory in explicit_dirs]
+        else:
+            candidates = []
+        matches = {p for candidate in candidates if (p := _is_allowed_file(candidate, delivery=delivery, legacy_path=not delivery)) is not None}
+        if len(matches) != 1:
+            if delivery:
+                reason = "当前任务目录中找不到唯一对应的文件。"
+                if not path.is_absolute() and not raw.startswith(("$", "~")):
+                    _file_failure(path, reason)
+                else:
+                    _note("有附件未发送：" + reason)
+            return
+        file = matches.pop()
+        explicit_files.add(file)
+        _add(file)
 
-        # Local names with spaces can use inline code or Markdown link syntax.
-        for match in _QUOTED_PATH_PATTERN.finditer(body):
-            _add_relative((match[1] or match[2]).strip())
-        for match in _REL_FILE_PATTERN.finditer(_QUOTED_PATH_PATTERN.sub(" ", body)):
-            _add_relative(match["rel"])
+    prose_lines = [line for line, prose in _reply_lines(text or "") if prose]
+    declared = any(_DELIVERY_START.match(line) for line in prose_lines)
+    for line in prose_lines:
+        if _DELIVERY_START.match(line):
+            if match := _DELIVERY_LINE.fullmatch(line):
+                path = next(value for value in match.groups() if value is not None)
+                _resolve_reference(path, delivery=True)
+            else:
+                _note("有附件未发送：请在单独一行用「附件：」标明准确路径。")
+            continue
+        # Compatibility: exact absolute paths only, never infer a file from a link
+        # label, surrounding prose, or a pasted ticket summary.
+        if declared or '[' in line or ']' in line:
+            continue
+        for quoted in _INLINE_CODE.finditer(line):
+            _resolve_reference(quoted[1], delivery=False)
+        for unquoted in absolute_path.finditer(_INLINE_CODE.sub(' ', line)):
+            _resolve_reference(_strip_path_punctuation(unquoted[0]), delivery=False)
 
     # Scan ticket-specific directories (depth <= 2) for legacy deliverables.
     extra_candidates: list[tuple[int, float, Path]] = []
-    for ed in resolved_extra_dirs:
+    for ed in (() if declared or legacy_reference or delivery_cwd is not None else explicit_dirs):
         try:
             entries = [ed, *[child for child in ed.iterdir() if child.is_dir() and not child.name.startswith('.') and child.name.lower() not in _IGNORED_DIRNAMES]]
         except OSError:
@@ -186,7 +271,7 @@ def collect_deliverable_attachments(
             except OSError:
                 continue
             for child in children:
-                rp = _is_allowed_file(child, allow_aux_doc=False)
+                rp = _is_allowed_file(child)
                 if rp is None or rp in seen_paths:
                     continue
                 try:
@@ -195,23 +280,49 @@ def collect_deliverable_attachments(
                     continue
                 extra_candidates.append((_AUTO_SCAN_PRIORITY[rp.suffix.lower()], -mtime, rp))
 
-    extra_candidates.sort(key=lambda item: (item[0], item[1]))
+    paths_by_name: dict[str, set[Path]] = {}
     for _, _, rp in extra_candidates:
-        _add(rp)
+        paths_by_name.setdefault(rp.name.casefold(), set()).add(rp)
+    extra_candidates.sort()
+    for _, _, rp in extra_candidates:
+        if len(paths_by_name[rp.name.casefold()]) == 1:
+            _add(rp)
+        else:
+            _note("有同名附件未自动发送：请标明要发送的准确路径。")
 
     if not ordered_files:
         return None
 
     attachments: list[dict] = []
     total_text_bytes = 0
+    wire_bytes = 2  # []
+    wire_limit = min(_DELIVERABLE_WIRE_BYTES, _MESSAGE_PAGE_BYTES - 64 * 1024 - len(json.dumps(text)))
+
+    def _append(item: dict) -> bool:
+        nonlocal wire_bytes
+        size = len(json.dumps(item)) + 2  # Full JSON encoding, plus list separator.
+        if wire_bytes + size > wire_limit:
+            return False
+        attachments.append(item)
+        wire_bytes += size
+        return True
+
     for rp in ordered_files:
         if len(attachments) >= max_items:
-            break
+            if rp in explicit_files:
+                _file_failure(rp, f"每条消息最多发送 {max_items} 个附件。")
+            continue
         try:
             st = rp.stat()
         except OSError:
+            _file_failure(rp, "文件无法读取。")
+            continue
+        # A resumed AGY session can mention an old absolute path in ordinary
+        # prose. Re-sending an unchanged file requires an explicit delivery line.
+        if not declared and legacy_since_ns is not None and st.st_mtime_ns < legacy_since_ns:
             continue
         if st.st_size <= 0:
+            _file_failure(rp, "文件为空。")
             continue
         ext = rp.suffix.lower()
         att_id = str(
@@ -220,45 +331,48 @@ def collect_deliverable_attachments(
                 f"momo-deliverable:{source_key}:{rp}:{st.st_mtime_ns}:{st.st_size}",
             )
         )
-        if ext in _DELIVERABLE_DOC_TYPES:
-            if st.st_size > max_text_bytes or total_text_bytes + st.st_size > max_text_bytes * 2:
-                continue
+        is_text = ext in _DELIVERABLE_DOC_TYPES
+        image_type = _DELIVERABLE_IMAGE_TYPES.get(ext)
+        limit = max_text_bytes if is_text else (max_image_bytes if image_type else max_binary_bytes)
+        too_large = "文本附件超过大小上限。" if is_text else f"单文件超过 {limit / 1048576:g} MiB 上限。"
+        if st.st_size > limit or (is_text and total_text_bytes + st.st_size > max_text_bytes * 2):
+            _file_failure(rp, too_large)
+            continue
+        try:
+            with rp.open('rb') as stream:
+                raw_bytes = stream.read(limit + 1)
+        except OSError:
+            _file_failure(rp, "文件无法读取。")
+            continue
+        if not raw_bytes or len(raw_bytes) > limit:
+            _file_failure(rp, too_large if raw_bytes else "文件为空。")
+            continue
+        if is_text:
             try:
-                with rp.open('rb') as stream:
-                    raw_bytes = stream.read(max_text_bytes + 1)
-            except OSError:
+                decoded = raw_bytes.decode('utf-8')
+            except UnicodeDecodeError:
+                _file_failure(rp, "文本不是 UTF-8，请转码后重试。")
                 continue
-            if len(raw_bytes) > max_text_bytes:
-                continue
-            decoded = raw_bytes.decode("utf-8", errors="replace")
             if not decoded.strip():
+                _file_failure(rp, "文件为空。")
                 continue
-            encoded_bytes = len(decoded.encode("utf-8"))
-            if encoded_bytes > max_text_bytes:
+            encoded_bytes = len(raw_bytes)
+            if total_text_bytes + encoded_bytes > max_text_bytes * 2:
+                _file_failure(rp, too_large)
                 continue
-            total_text_bytes += encoded_bytes
-            attachments.append(
-                {
-                    "id": att_id,
-                    "name": rp.name,
-                    "kind": "document",
-                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
-                    "byte_count": encoded_bytes,
-                    "text": decoded,
-                }
-            )
+            item = {
+                "id": att_id,
+                "name": rp.name,
+                "kind": "document",
+                "media_type": _DELIVERABLE_DOC_TYPES[ext],
+                "byte_count": encoded_bytes,
+                "text": decoded,
+            }
+            if _append(item):
+                total_text_bytes += encoded_bytes
+            else:
+                _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
         else:
-            # Binary deliverables share the existing bounded inline image transport.
-            if st.st_size > max_image_bytes:
-                continue
-            try:
-                with rp.open('rb') as stream:
-                    raw_bytes = stream.read(max_image_bytes + 1)
-            except OSError:
-                continue
-            if not 0 < len(raw_bytes) <= max_image_bytes:
-                continue
-            image_type = _DELIVERABLE_IMAGE_TYPES.get(ext)
             b64 = base64.b64encode(raw_bytes).decode("ascii")
             item = {
                 "id": att_id,
@@ -270,7 +384,8 @@ def collect_deliverable_attachments(
             }
             if image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000:
                 item["preview"] = b64
-            attachments.append(item)
+            if not _append(item):
+                _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
 
     return attachments or None
 
@@ -321,6 +436,7 @@ class ProductStore:
             if name not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
         self.db.executescript('''
+        CREATE INDEX IF NOT EXISTS messages_assistant_run_seq ON messages(run_id, seq) WHERE role='assistant';
         CREATE TABLE IF NOT EXISTS report_retries(operation_id TEXT PRIMARY KEY,event_key TEXT NOT NULL,attempt INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS completion_attempts(admission_id TEXT PRIMARY KEY,event_key TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS computer_calls(call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,work_id TEXT NOT NULL,
@@ -379,20 +495,51 @@ class ProductStore:
             item['confirmation'] = json.loads(confirmation)
         return item
 
-    def message_states(self):
-        # Small mutable projection, independent of the immutable message cursor. An
-        # already-read bubble can become not_applied without deletion or duplication.
-        return {'user-'+r['operation_id']:r['delivery_state'] for r in self.db.execute("SELECT operation_id,delivery_state FROM inputs WHERE intent='steer'")}
+    def message_states(self, operation_ids=None):
+        # An already-read bubble can become not_applied without deletion or duplication.
+        query = "SELECT operation_id,delivery_state FROM inputs WHERE intent='steer'"
+        if operation_ids is not None:
+            if not operation_ids:
+                return {}
+            query += ' AND operation_id IN (' + ','.join('?' for _ in operation_ids) + ')'
+        return {'user-'+r['operation_id']:r['delivery_state'] for r in self.db.execute(query, operation_ids or ())}
+
+    @staticmethod
+    def wire_json(value):
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+    @classmethod
+    def wire_size(cls, value):
+        return len(cls.wire_json(value).encode('utf-8'))
 
     def page(self, after=0, before=None, limit=100):
         comparator, cursor, order = ('<', before, 'DESC') if before is not None else ('>', after, 'ASC')
-        rows = self.db.execute(f'SELECT * FROM messages WHERE seq {comparator} ? ORDER BY seq {order} LIMIT ?',
-                               (cursor, limit + 1)).fetchall()
-        more = len(rows) > limit
-        rows = rows[:limit]
-        if before is not None: rows = rows[::-1]
-        data = [self._format_message(row) for row in rows]
-        return dict(data=data, next_cursor=(data[0 if before is not None else -1]['seq'] if data else cursor), has_more=more)
+        rows = self.db.execute(f"""SELECT m.*,i.delivery_state FROM messages m
+            LEFT JOIN inputs i ON i.operation_id=m.operation_id AND i.intent='steer'
+            WHERE m.seq {comparator} ? ORDER BY m.seq {order} LIMIT ?""", (cursor, limit + 1))
+        data = []
+        size, more = self.wire_size(dict(data=[], next_cursor=cursor, has_more=False)), False
+        try:
+            for row in rows:
+                if len(data) >= limit:
+                    more = True
+                    break
+                item = self._format_message(row)
+                if item['delivery_state'] is None:
+                    del item['delivery_state']
+                wire_size = self.wire_size(item) + bool(data) + len(str(item['seq'])) - len(str(cursor))
+                # Preserve an indivisible legacy row rather than silently skipping its sequence.
+                if data and size + wire_size > _MESSAGE_PAGE_BYTES:
+                    more = True
+                    break
+                data.append(item)
+                size += wire_size
+                cursor = item['seq']
+        finally:
+            rows.close()
+        if before is not None:
+            data.reverse()
+        return dict(data=data, next_cursor=cursor, has_more=more)
 
     def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None):
         attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None

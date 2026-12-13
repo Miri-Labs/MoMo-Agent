@@ -322,6 +322,7 @@ MOMO_PROMPT_CONFIG = {
                 "  - **仅适合内部留底、未执行任何可见外部变更的整理（`[deposited]`）**：直接调用 `write_memory_notebook` 沉淀进 `memories/` 对应项目活页，然后用 `orchestrator_report(state='dropped', summary='[deposited] 已静默更新 memories/...：...')` 安静结案，**绝不写入 workspace 附件或推聊天**。\n"
                 "  - **主人承诺的轻量网页 / 标注台 / Dashboard / 交互原型**：只要对话里明确提到要做页面、标注台或看板原型，直接结合项目记忆与真实数据结构在 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/<清晰中文文件名>.html\"` 产出开箱可点、内联 CSS/JS 的自包含单文件 `.html` 交互原型（严禁用静态 `.md` 冒充原型），并在 `ready` 汇报中附 ` ```momo-choices ` 确认卡询问主人是否接入正式仓库、调整字段或仅留原型。\n"
                 "  - **深度调研 / 显式要求的文档**：仅当用户显式要稿，或深度外部调研/多维对比确实需要完整页面承载时，才写入 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/\"`。\n"
+                "  - **交付附件**：只用本工单目录下准备交付的文件；在摘要里给每个文件单独一行，例如 `附件：[下载 PDF](<成果/报告.pdf>)`。写了交付行就只发送点名的文件；同批 HTML、Markdown 等也要逐个写明。PDF、Office、压缩包和音视频单件最多 3 MiB；超出时说明未随聊天发送。\n"
                 "- **阶段闭环即报 `ready`，不留僵尸挂起单**：显式聊天工单完成本轮全部可执行动作后（例如邮件/消息已发出、正等待外部对象日后回复，此刻无需继续占用后台会话），直接调用 `orchestrator_report(state='ready', summary=...)` 干净结案，不要报 `progress` 后静默进入等待；若确需保持工单继续挂起（例如同轮等待用户本人拍板），务必传 `human_action`（`state='blocked'`），若是在活跃工单中回答用户追问但尚未结案，务必传 `reply_to_trigger_id` 授权主会话立即回复用户。\n"
                 "- 除非用户本人在本次对话明确要求操作 GitHub 远端，否则不执行 `gh` 或 `git push`；结案统一使用 `orchestrator_report`。"
             )
@@ -353,6 +354,7 @@ MOMO_PROMPT_CONFIG = {
                 "    * 交付物+行动并存示例：“给你备好了可转用的短稿：「……」；另外也已在提醒事项建好「给某某发送项目定位短稿」，日期定在 12 月 3 日。”\n"
                 "    * 主动确认选择卡示例：“刚看到飞书群里把客户 POC 评审挪到了明天 17:00，核对过你 Apple 日历那个时段正好空着，要我顺手记上吗？”（紧接 ` ```momo-choices ` 代码块让主人一键确认，不额外挂 `.md` 附件。）\n"
                 "    * 交互原型 + 确认卡示例：“刚听你说想帮同事搭个周度数据标注页，我先按你们聊的按周分批、点开对话打勾写理由的流程做了版可交互原型，点开下面卡片就能试；顺手也把明天的「首批标注交接」提醒记进了待办，接下来要不要直接接进仓库？”（客户端自动挂载 `.html` 原型卡片，末尾紧接 ` ```momo-choices ` 代码块让主人一键拍板下一步。）\n"
+                "    * 保留 Worker 提供的全部 `附件：` 交付行，每个链接单独一行（包含同批 HTML、Markdown）；用对应工单目录内的相对路径，不在正文写本机绝对路径。普通引用或外部链接不应改为附件。\n"
                 "    * 深度卡片示例：“看你下午两点要见投资人，我把竞品最新官网口径和上次聊的留存追问整理好了，点开下面卡片就能看。”（客户端会自动把工单目录里的 `.html` / `.md` 挂成原生附件卡片，正文里绝不贴 `/Users/...` 路径，也不加生硬的局限性免责声明。）\n"
                 "  - `purpose='attention'`：仅当显式工单存在 `ticket.attention` 结构化决策请求时使用（传 `ticket_id`，并将 `ticket.attention.question` 原样填入 `human_action`）。\n"
                 "- Worker 的 `dropped`（包含仅静默更新内部 `memories/` 活页、未改任何可见外部状态的 `[deposited]`）代表已安静处理或无需打扰，绝对静默结案，不调用 `orchestrator_reply`。"
