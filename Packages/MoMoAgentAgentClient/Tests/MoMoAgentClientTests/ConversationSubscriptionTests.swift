@@ -106,6 +106,31 @@ import XCTest
         XCTAssertEqual(reads, ["snapshot", "messages", "snapshot"])
     }
 
+    func testLatestNotificationDoesNotWaitForSupersededTapSnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = store.eventCursor
+        await wire.holdSnapshots([2])
+        await wire.appendMessage("first tap")
+        let firstID = await wire.lastMessageID()
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(firstID))
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 2 }
+
+        await wire.appendMessage("newest tap")
+        let latestID = await wire.lastMessageID()
+        let latest = try XCTUnwrap(latestID)
+        store.requestNotificationCatchUp(throughMessageID: latest)
+
+        // Never release the old wire response: only the new tap can fetch the latest reply.
+        try await eventually { store.messages.last?.id == latest }
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "first tap", "newest tap"])
+        XCTAssertEqual(store.eventCursor, cursor)
+        let snapshots = await wire.snapshots
+        XCTAssertEqual(snapshots, 3)
+    }
+
     func testColdNotificationPreservesReplayWhenSubscriptionSnapshotWins() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.appendMessage("cached")

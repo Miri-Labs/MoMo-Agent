@@ -1390,6 +1390,9 @@ public final class RemoteTaskStore {
         if pendingNotificationMessageID != id {
             notificationCatchUp?.cancel()
             notificationCatchUp = nil
+            // A snapshot started for the previous tap may predate the reply we need now.
+            catchingUpNotificationInbox?.cancel()
+            catchingUpNotificationInbox = nil
             retryNotificationAfterRead = false
             pendingNotificationMessageID = id
         } else if notificationCatchUp != nil {
@@ -1473,7 +1476,7 @@ public final class RemoteTaskStore {
         let task = Task { [weak self] in
             guard let self else { return false }
             defer {
-                if lifetime == generation {
+                if lifetime == generation && !Task.isCancelled {
                     if preferSnapshot { catchingUpNotificationInbox = nil }
                     else { catchingUpInbox = nil }
                 }
