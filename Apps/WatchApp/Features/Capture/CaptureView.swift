@@ -308,10 +308,16 @@ struct CaptureView: View {
                         Text("手机资料库发生变化。确认后，仍在手表上的片段会传到这个资料库。")
                         Text("已经从手表清理的原音不会自动恢复。").font(.footnote).foregroundStyle(.secondary)
                         Button("使用新的手机资料库") { perform { try await runtime.confirmReceiverChange() } }
+                    } else if runtime.hasActionableAudio {
+                        Button("立即同步") { perform { await runtime.retryRecordingBacklog() } }
+                            .disabled(busy)
+                            .accessibilityIdentifier("capture.retrySync")
                     }
-                    Text("录音会自动同步，连接恢复后继续。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("capture.automaticSync")
+                    if runtime.pendingReceiver == nil, runtime.pendingChunkCount == 0 || runtime.hasActionableAudio {
+                        Text("录音会自动同步，连接恢复后继续。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("capture.automaticSync")
+                    }
                 }.padding()
             }
             .navigationTitle("录音信息")
