@@ -70,11 +70,13 @@ Assume every iPhone ↔ Mac round trip may traverse Tailscale DERP (`0.8s–2.5s
 
 - **Automated Enforcement (Local + CI)**:
   - Enable the tracked Git hook once per clone: `git config core.hooksPath .githooks`. Every `git push` automatically runs `python3 Tests/Support/check-architecture-invariants.py` (`~0.2s`).
-  - GitHub Actions (`.github/workflows/ci.yml`) runs both the static architecture invariants (including repo-wide Swift/Python pattern sweeps) and the core `Tests/AgentRuntime/` Python unit suite on every PR and push to `main`.
+  - GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/android-ci.yml`) runs static architecture invariants, core `Tests/AgentRuntime/` Python unit tests, SuperAgent + WebChat renderer checks, and Android unit tests + Debug Lint on matching PRs and pushes to `main`.
   - Keep every new check in `Tests/Support/check-architecture-invariants.py` falsifiable: confirm negative checks fail on the buggy pre-fix shape (match the invariant token rather than single-line formatting), verify AST/regex checks against synthetic variants (plain/indirect variables, chained attributes, multi-line calls), and ensure call-site checks match invocation sites rather than only a `func`/`def` declaration.
 - **Trust Boundaries & Parser-Differential Hygiene**:
   - Bind host-authorized confirmations (e.g. interactive `momo-choices` approval cards) to host-minted unpredictable per-pending tokens (`secrets.token_*`) never exposed to the model, rather than relying on a static confirmation prefix guarded by Markdown/HTML regex sanitization.
   - Enforce per-command CLI option rules rather than command-agnostic short-option heuristics, and verify frontend/backend parser assumptions against the real client renderer (`Tests/Support/chat-renderer-core.test.cjs` / `vendor/marked.js`) or target binary.
+- **Cross-Language Wire & State-Machine Verification**:
+  - Verify wire payloads, HTTP status mappings, and run/push state machines across Python (`Apps/MacApp/`), Swift (`Apps/`, `Packages/`), Kotlin (`Apps/AndroidApp/`), and WebView JS against the real peer parser/producer (via cross-runtime tests or direct source checks against `rtc_transport.py`, `superagent_gateway.py`, and `context_server.py`) rather than self-authored client mocks alone, and include `Apps/AndroidApp/` in cross-client sibling sweeps.
 - **Single-Source Provider Identity & Background-Admission Symmetry**:
   - Resolve canonical provider keys through one shared helper across all background schedulers and gateways (avoiding split-brain keys such as `deepseek` vs `momo-custom` vs `custom`), set `max_retries=0` on direct background SDK clients so quota/429 responses never amplify, and clear both the provider's background hold and any fallback notice together whenever credentials are re-verified.
 - **Live Production Health Audit (`momo-doctor.py`)**:
