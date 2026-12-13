@@ -328,6 +328,10 @@ class BridgeStore:
                 message_id TEXT,
                 created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pending_chat_failure_replies(
+                run_id TEXT PRIMARY KEY,
+                text TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS confirmation_episodes(
                 ticket_id TEXT PRIMARY KEY,
                 generation INTEGER NOT NULL,
@@ -754,6 +758,7 @@ class SuperAgentGateway:
         self.ingest_context_sources(force_flush=True)  # Recover committed sources once after downtime.
         self._tasks.append(asyncio.create_task(self._transcript_buffer_flush_loop()))
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
+        self._deliver_pending_chat_failure_replies()
         if self.manage_dsh:
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
@@ -1117,6 +1122,7 @@ class SuperAgentGateway:
 
     async def _reconcile_dsh_loop(self) -> None:
         while not self._stopping:
+            self._deliver_pending_chat_failure_replies()
             if self.dsh_ready:
                 try:
                     fetched = await asyncio.to_thread(self._fetch_dsh_snapshots)
@@ -1827,6 +1833,7 @@ class SuperAgentGateway:
         active_rows = self.bridge.db.execute(
             "SELECT * FROM chat_runs WHERE status IN ('queued', 'started', 'waiting_for_input')"
         ).fetchall()
+        terminal_runs = []
         for row in active_rows:
             trig_id = row["trigger_id"]
             dec = decisions_by_trigger.get(trig_id) if trig_id else None
@@ -1839,6 +1846,7 @@ class SuperAgentGateway:
             new_status = row["status"]
             wait_reason = row["wait_reason"]
             err = row["error"]
+            failure_reply = None
             if dec and dec.get("kind") == "ignore" and not ticket_id:
                 # Routing and delivery are independent. A routing decision alone cannot settle a chat turn,
                 # and an acknowledgement receipt alone must never prematurely settle a turn.
@@ -1883,6 +1891,10 @@ class SuperAgentGateway:
                     reason = self._extract_ticket_failure_text(ticket)
                     notice = self._record_provider_issue(reason)
                     err = notice["short_error"] if notice else ("无法完成。" + reason[:240] if reason else "无法完成。")
+                    if ticket_strength(ticket) != "inferred" and not row["cancel_requested"]:
+                        failure_reply = "这次交办的任务没能完成。"
+                        if notice and notice["kind"] == "rate_limit":
+                            failure_reply += "当时服务繁忙。"
                 elif ended_outcome in ("dropped",) or t_state in ("dropped",):
                     new_status = "completed"
                     wait_reason = None
@@ -1963,8 +1975,20 @@ class SuperAgentGateway:
                             row["run_id"],
                         ),
                     )
+                    if failure_reply:
+                        # Commit the receipt intent with the terminal status, before touching conversation storage.
+                        self.bridge.db.execute(
+                            """INSERT OR IGNORE INTO pending_chat_failure_replies(run_id, text)
+                               SELECT run_id, ? FROM triggers
+                               WHERE id=? AND run_id=? AND kind='chat' AND human=1 AND thread_id=?""",
+                            (failure_reply, trig_id, row["run_id"], f"chat:{row['work_id']}"),
+                        )
                 if new_status in ("completed", "failed", "cancelled"):
-                    self._finish_run_stream(row["run_id"], new_status)
+                    terminal_runs.append((row["run_id"], new_status))
+
+        self._deliver_pending_chat_failure_replies()
+        for run_id, status in terminal_runs:
+            self._finish_run_stream(run_id, status)
 
         for ticket in tickets_by_id.values():
             try:
@@ -1975,10 +1999,30 @@ class SuperAgentGateway:
                 # The durable ticket remains pending; retry next reconciliation without restarting DSH.
                 log.exception("Confirmation delivery failed for ticket %s", ticket["id"])
 
-    def _has_non_ack_reply(self, run_id: str) -> bool:
+    def _deliver_pending_chat_failure_replies(self) -> None:
+        pending = self.bridge.db.execute(
+            """SELECT p.*, r.status, r.cancel_requested, r.updated_at
+               FROM pending_chat_failure_replies p JOIN chat_runs r USING(run_id) ORDER BY r.seq"""
+        ).fetchall()
+        for row in pending:
+            run_id = row["run_id"]
+            try:
+                if row["status"] == "failed" and not row["cancel_requested"] and not self._has_non_ack_reply(run_id, exclude_questions=True):
+                    key = f"chat-failure:{run_id}"
+                    msg_id = self.store.append_assistant(key, row["text"], row["updated_at"], run_id=run_id)
+                    message = self.store.db.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+                    self.push.emit(f"terminal:{key}", "final", run_id=run_id, message=self.store._format_message(message))
+                    self._emit_run_stream(run_id, self._committed_chat_event(message))
+                with self.bridge.db:
+                    self.bridge.db.execute("DELETE FROM pending_chat_failure_replies WHERE run_id=?", (run_id,))
+            except (sqlite3.Error, OSError):
+                log.exception("Could not deliver chat failure receipt for %s; will retry delivery", run_id)
+
+    def _has_non_ack_reply(self, run_id: str, *, exclude_questions: bool = False) -> bool:
         msg_rows = self.store.db.execute(
-            "SELECT id FROM messages WHERE run_id=? AND role='assistant'",
-            (run_id,),
+            """SELECT id FROM messages WHERE run_id=? AND role='assistant'
+               AND coalesce(source_key, '') NOT GLOB 'chat-failure:*' AND (?=0 OR confirmation_json IS NULL)""",
+            (run_id, exclude_questions),
         ).fetchall()
         if not msg_rows:
             return False
@@ -2010,7 +2054,8 @@ class SuperAgentGateway:
         ).fetchone()
         latest_user_seq = int(latest_user[0]) if (latest_user and latest_user[0] is not None) else 0
         msg_rows = self.store.db.execute(
-            f"SELECT id FROM messages WHERE run_id IN ({placeholders}) AND role='assistant' AND seq > ?",
+            f"""SELECT id FROM messages WHERE run_id IN ({placeholders}) AND role='assistant' AND seq > ?
+                AND coalesce(source_key, '') NOT GLOB 'chat-failure:*'""",
             (*run_ids, latest_user_seq),
         ).fetchall()
         if not msg_rows:
