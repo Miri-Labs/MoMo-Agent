@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 import uuid
 
@@ -904,6 +905,190 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 history = await (await client.get(path, headers=auth)).json()
                 self.assertEqual([m["content"] for m in history["data"]], ["复查群里的进展", "可以沿用原身份只读吗？", "可以，只读", "已复查。"])
 
+    async def test_success_waits_for_outbox_and_retries_only_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "Synthetic check",
+                })).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                channel = {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}
+                decisions = [{"kind": "accept", "triggerId": trigger["id"], "ticketId": "check"}]
+                ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                          "ended": {"outcome": "completed"}, "resultDelivery": "pending"}
+                reply = {"id": "fixture-ready", "ticket_id": "check", "text": "已核对。", "channel": channel}
+                gateway._apply_dsh_projections({}, [ticket], decisions)
+                # After downtime the accepted ticket may be older than the recent-ended window.
+                with patch("superagent_gateway.dsh_api_request", side_effect=[{}, {"items": []}, {"items": []}, {"items": []}, ticket]) as api:
+                    _, fetched, _ = gateway._fetch_dsh_snapshots()
+                    self.assertEqual(fetched, [ticket])
+                    self.assertEqual(api.call_args.args[2], "/orchestrator/api/tickets/check")
+                with patch.object(gateway.push, "emit", side_effect=OSError("injected push interruption")), self.assertRaises(OSError):
+                    gateway._deliver_outbound(reply)
+                gateway._apply_dsh_projections({}, [ticket], decisions)
+                query = "SELECT status, execution_generation FROM chat_runs WHERE run_id=?"
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("started", 1))
+                for _ in range(2):
+                    self.assertEqual(gateway._deliver_outbound(reply).status, 200)
+                gateway._apply_dsh_projections({}, [ticket], decisions)  # Stale pending snapshot cannot reopen it.
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("completed", 1))
+                self.assertEqual(gateway.bridge.db.execute("SELECT COUNT(*) FROM triggers").fetchone()[0], 1)
+                self.assertEqual(gateway.store.db.execute("SELECT COUNT(*) FROM messages WHERE run_id=? AND role='assistant'", (run_id,)).fetchone()[0], 1)
+                self.assertEqual(gateway.store.db.execute("SELECT COUNT(*) FROM push_events WHERE event_key='terminal:superagent:fixture-ready'").fetchone()[0], 1)
+
+    async def test_result_delivery_recovers_unlinked_failure_after_both_pages_roll_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19830)
+
+            def open_gateway():
+                return SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                         base_env=momo_agent.child_environment(data), manage_dsh=False)
+
+            gateway = open_gateway()
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                turn = await (await client.post("/momo/v1/conversation/messages",
+                    headers={"Authorization": f"Bearer {gateway.api_key}"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "检查日历"})).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+                    gateway.bridge.db.execute("UPDATE chat_runs SET status='started', updated_at=updated_at-300")
+
+            gateway = open_gateway()
+            async with TestClient(TestServer(gateway.create_app())):
+                idle = {"state": "ready", "detail": "Nothing waiting"}
+                ticket = {"id": "check", "state": "ended", "strength": "explicit", "summary": "/private/internal",
+                          "ended": {"outcome": "failed"}, "resultDelivery": "pending"}
+                def fetch(port, method, path, **kwargs):
+                    self.assertEqual(method, "GET")
+                    if path.endswith("/state"):
+                        return {"health": {"assessment": idle, "relay": idle}}
+                    if "/decisions?" in path:
+                        return {"items": [], "next_offset": 40}
+                    if "/threads/" in path:
+                        self.assertIn("momo%3Achat%3A" + turn["work_id"], path)
+                        return {"decisions": [
+                            {"kind": "accept", "triggerIds": ["other"], "ticketId": "unrelated"},
+                            {"kind": "accept", "triggerIds": [trigger["id"]], "ticketId": "check"},
+                        ]}
+                    if path.endswith("/tickets/check"):
+                        return ticket
+                    return {"items": []}
+
+                with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+                    gateway._apply_dsh_projections(*gateway._fetch_dsh_snapshots())
+                query = "SELECT status, ticket_id, execution_generation FROM chat_runs WHERE run_id=?"
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("started", "check", 1))
+                self.assertEqual([m[0] for m in gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (run_id,))], [])
+                reply = {"id": "failure-outbox", "ticket_id": "check", "text": "日历服务未响应，未修改。",
+                         "channel": {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}}
+                for _ in range(2):
+                    self.assertEqual(gateway._deliver_outbound(reply).status, 200)
+                gateway._apply_dsh_projections({}, [ticket], [])
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("failed", "check", 1))
+                self.assertEqual(gateway.bridge.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
+                self.assertEqual([m[0] for m in gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (run_id,))], [reply["text"]])
+
+    async def test_result_delivery_direct_steer_and_parent_share_one_terminal_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                async def submit(**extra):
+                    return await (await client.post("/momo/v1/conversation/messages",
+                        headers={"Authorization": f"Bearer {gateway.api_key}"},
+                        json={"operation_id": str(uuid.uuid4()), "content": "核对", **extra})).json()
+                parent = await submit()
+                child = await submit(target_run_id=parent["run_id"], intent="steer", work_id=parent["work_id"])
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+                    gateway.bridge.db.execute("UPDATE chat_runs SET status='started', updated_at=updated_at-300")
+                    gateway.bridge.db.execute("UPDATE chat_runs SET ticket_id='check' WHERE run_id=?", (parent["run_id"],))
+                ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                          "ended": {"outcome": "failed", "reason": "workerResultMissing"}}
+
+                def fetch(port, method, path, **kwargs):
+                    if "/threads/" in path:
+                        return {"context": ["read-only"], "timeline": [
+                            {"id": "momo:" + child["message_id"], "disposition": {"fanout": ["read-only", "check"]}},
+                        ]}
+                    if path.endswith("/tickets/check"):
+                        return ticket
+                    return {"items": []}
+
+                with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+                    snapshots = gateway._fetch_dsh_snapshots()
+                for _ in range(2):
+                    gateway._apply_dsh_projections(*snapshots)
+                self.assertEqual([tuple(r) for r in gateway.bridge.db.execute(
+                    "SELECT status, execution_generation FROM chat_runs")], [("failed", 1), ("failed", 1)])
+                self.assertEqual([r[0] for r in gateway.store.db.execute(
+                    "SELECT run_id FROM messages WHERE role='assistant'")], [child["run_id"]])
+
+    async def test_result_delivery_dropped_or_missing_settles_once_despite_retired_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                runs = {}
+                for name in ("retired", "dropped", "legacy"):
+                    turn = await (await client.post("/momo/v1/conversation/messages",
+                        headers={"Authorization": f"Bearer {gateway.api_key}"},
+                        json={"operation_id": str(uuid.uuid4()), "content": name})).json()
+                    runs[name] = turn
+                    with gateway.bridge.db:
+                        gateway.bridge.db.execute("UPDATE chat_runs SET status='started', ticket_id=? WHERE run_id=?",
+                                                  (name, turn["run_id"]))
+
+                def fetch(port, method, path, **kwargs):
+                    if path.endswith("/retired"):
+                        with urllib.error.HTTPError(path, 404, "gone", {}, None) as error:
+                            raise RuntimeError("retired") from error
+                    if "/tickets/" in path:
+                        item = {"id": path.split("/")[-1], "state": "ended", "strength": "explicit",
+                                "ended": {"outcome": "completed"}}
+                        if item["id"] == "dropped":
+                            item["resultDelivery"] = "dropped"
+                        return item
+                    return {"items": []}
+
+                with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+                    snapshots = gateway._fetch_dsh_snapshots()
+                gateway._apply_dsh_projections(*snapshots)
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE chat_runs SET updated_at=updated_at-121")
+                for _ in range(2):
+                    gateway._apply_dsh_projections(*snapshots)
+                for name in ("dropped", "legacy"):
+                    turn = runs[name]
+                    self.assertEqual(gateway._deliver_outbound({"id": "late-" + name, "ticket_id": name,
+                        "text": "延迟的重复转述", "channel": {"thread": "chat:" + turn["work_id"],
+                        "address": {"messageId": turn["message_id"]}}}).status, 410)
+                self.assertEqual(gateway.bridge.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 3)
+                self.assertEqual([m[0] for m in gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' ORDER BY seq")],
+                    ["任务已完成，但结果未送达。", "任务已结束，但没有收到可确认的结果。"])
+                # A transient 404 is not terminal. Persistent loss must not cause a new assignment.
+                with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+                    gateway._apply_dsh_projections(*snapshots)
+                retired = runs["retired"]["run_id"]
+                self.assertEqual(tuple(gateway.bridge.db.execute(
+                    "SELECT status, execution_generation FROM chat_runs WHERE run_id=?", (retired,)).fetchone()), ("failed", 1))
+                self.assertEqual(gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (retired,)).fetchone()[0],
+                    "未能找回这次任务的结果。")
+
     async def test_chat_failure_receipt_is_routed_once_without_replaying_work(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "Agent"
@@ -916,6 +1101,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 cases = (
                     ("disconnect", "failed", "explicit", "Connection error /private/internal.log", "这次交办的任务没能完成。"),
                     ("overload", "failed", "explicit", "HTTP 529 overloaded", "这次交办的任务没能完成。当时服务繁忙。"),
+                    ("no-result", "failed", "explicit", "workerResultMissing", "这次任务已停止，但没有可确认的结果。"),
                     ("stopped", "stopped", "explicit", "", None),
                     ("dropped", "dropped", "explicit", "", None),
                     ("proactive", "failed", "inferred", "", None),
@@ -1067,7 +1253,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 # Even when decision is kind=ignore (routed) and ticket is idle without a real reply yet,
                 # an acknowledgement-only run MUST NOT settle to completed!
                 decision = {"kind": "ignore", "triggerIds": [trigger["id"]], "reason": [{"code": "routed", "values": {"ticket": "ticket-review"}}]}
-                open_idle_ticket = [{"id": "ticket-review", "state": "idle", "strength": "explicit"}]
+                open_idle_ticket = [{"id": "ticket-review", "state": "open", "stage": "idle", "strength": "explicit"}]
                 gateway._apply_dsh_projections(state, open_idle_ticket, [decision])
                 self.assertEqual(run_row()["status"], "started")
                 self.assertFalse(gateway._has_non_ack_reply(run_id))
@@ -1100,7 +1286,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "channel": {"thread": steer_trig["thread_id"], "address": {"messageId": steer_trig["message_id"]}},
                 }
                 self.assertEqual((await client.post("/momo/internal/superagent/outbound", headers=bridge, json=steer_reply)).status, 200)
-                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "idle", "strength": "explicit"}], [])
+                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "open", "stage": "idle", "strength": "explicit"}], [])
                 orig_status = gateway.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (orig_run,)).fetchone()[0]
                 self.assertEqual(orig_status, "completed")
 

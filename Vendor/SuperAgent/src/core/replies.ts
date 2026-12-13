@@ -13,7 +13,7 @@ import { EnginePart } from './part.ts'
  */
 export type ReplyRequest =
   | { purpose: 'acknowledgement'; ticketId: string; triggerId: string; text: string }
-  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string }
+  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string; durableChatResult?: true }
 /** A queued message: its id, whether it went out, and whether an earlier request had queued it already. */
 export interface Reply { id: string; status: ReplyStatus; reused: boolean }
 
@@ -70,19 +70,31 @@ export class Replies extends EnginePart {
       const outcome = ticket && ticketOutcome(ticket)
       const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === 'ready'
       const ready = outcome === 'merged' || outcome === 'completed' || outcome === 'dropped' || reported
-      if (!ticket || !ready) throw new UserError('notReady')
+      if (!ticket || !(ready || (request.durableChatResult && outcome === 'failed'))) throw new UserError('notReady')
+      if (!request.durableChatResult && ticket.chatResultReplyId) {
+        const status = this.options.outbox.status(ticket.chatResultReplyId)
+        if (status) return { id: ticket.chatResultReplyId, status, reused: true }
+      }
     }
     const attention = request.purpose === 'attention' ? ticket?.attention : undefined
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
-    const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
+    const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel
+      ?? (ticket ? this.resultChannel(ticket, request.durableChatResult) : undefined)
+    if (!channel) throw new UserError('noChannel')
+    const resultId = ticket && channel.source === 'momo' && channel.address.stream === 'chat'
+      ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '') : undefined
+    if (resultId && request.purpose === 'answer') {
+      const status = this.options.outbox.status(resultId)
+      if (status) return { id: resultId, status, reused: true }
+    }
+    const id = attention ? key('attention-reply', attention.id) : request.durableChatResult && resultId
+      ? resultId : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
-    const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
-    const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : undefined)
-    if (!channel) throw new UserError('noChannel')
     // The worker's question can contain the only usable approval link or identity choices.
     const text = attention && channel.source === 'momo' && channel.address.stream === 'chat'
       && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text
@@ -100,15 +112,18 @@ export class Replies extends EnginePart {
    * Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
    * cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
    */
-  private resultChannel(ticket: Ticket): ChannelRef | undefined {
+  private resultChannel(ticket: Ticket, latestTurn = false): ChannelRef | undefined {
     const origin = this.sourceChannel(ticket)
     if (origin?.source === 'momo' && origin.address.stream === 'chat') {
       for (let i = ticket.inputs.length - 1; i >= 0; i--) {
         const input = ticket.inputs[i]!
-        if (input.kind !== 'trigger') continue
+        if (input.kind !== 'trigger' || input.context) continue
+        // A later message can arrive while the worker is finalizing its previous turn.
+        if (latestTurn && (!input.readAt && !input.deliveredAt
+          || this.repo.triggers.disposition(input.triggerId)?.handbacks?.some(item => item.ticketId === ticket.id))) continue
         const latest = this.repo.triggers.get(input.triggerId)
         if (latest?.human && latest.channel?.source === 'momo' && latest.channel.address.stream === 'chat'
-          && latest.channel.thread !== origin.thread) {
+          && (latestTurn || latest.channel.thread !== origin.thread)) {
           return latest.channel
         }
       }

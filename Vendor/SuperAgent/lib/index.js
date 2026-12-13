@@ -688,6 +688,7 @@ var Tickets = class extends EnginePart {
 			createdAt: this.now()
 		};
 		ticket.assignments.push(assignment);
+		delete ticket.chatResultReplyId;
 		delete ticket.delivery;
 		return assignment;
 	}
@@ -748,6 +749,9 @@ var Tickets = class extends EnginePart {
 //#endregion
 //#region src/core/assignments.ts
 /** What the Executor and its workers report about the Assignments that run tickets. */
+function explicitMomoChat(ticket, origin) {
+	return ticket.mandate.strength === "explicit" && !!origin?.human && origin.channel?.source === "momo" && origin.channel.address.stream === "chat";
+}
 const RECOVERY_NOTE = "The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.";
 /**
 * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -803,11 +807,16 @@ var Assignments = class extends EnginePart {
 		for (const input of ticket.inputs) if (input.kind === "trigger" && inputIds.includes(input.id)) input.readAt ||= this.now();
 		this.repo.tickets.save(ticket);
 	}
-	turnEnded(ticketId, assignmentId) {
+	/** Commit idle and a missing-result end together, so restart cannot replay an exhausted worker. */
+	turnEnded(ticketId, assignmentId, exhausted) {
 		const ticket = this.running(ticketId, assignmentId);
-		if (!ticket) return;
-		runningAssignment(ticket).idleAt = this.now();
+		if (!ticket) return false;
+		const assignment = runningAssignment(ticket);
+		assignment.idleAt = this.now();
 		this.repo.tickets.save(ticket);
+		if (!exhausted || ticket.attention || ticket.delivery || ticket.undelivered.length || ticket.follows?.length || ticket.answers?.length || assignment.report && assignment.report.state !== "progress" || ticket.inputs.some((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === assignmentId && !input.readAt) || !explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))) return false;
+		this.tickets.end(ticketId, "executor", "failed", assignment.idleAt, "workerResultMissing");
+		return true;
 	}
 	deliveryFailed(ticketId, assignmentId, error) {
 		const ticket = this.running(ticketId, assignmentId);
@@ -829,12 +838,12 @@ var Assignments = class extends EnginePart {
 		if (!ticket || !running) return;
 		const report = running.report;
 		const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at;
-		if (!(!!report && [
+		if (!(!!report && !busy && (!!ticket.attention || [
 			"waiting",
 			"ready",
 			"blocked",
 			"failed"
-		].includes(report.state) && !busy)) this.tickets.restart(ticket, running, "hostRestarted", RECOVERY_NOTE);
+		].includes(report.state)))) this.tickets.restart(ticket, running, "hostRestarted", RECOVERY_NOTE);
 		else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running);
 	}
 	/**
@@ -884,7 +893,7 @@ var Assignments = class extends EnginePart {
 		if (report.state === "blocked" || report.state === "failed") ticket.undelivered = ticket.undelivered.filter((id) => !automatic(ticket.inputs.find((input) => input.id === id)));
 		this.repo.tickets.save(ticket);
 		const ready = !ticket.follows?.length ? "completed" : this.tickets.followsDone(ticket)?.outcome;
-		const outcome = report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
+		const outcome = report.state === "failed" && (report.finalFailure || report.answers) && !attention && explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId)) ? "failed" : report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
 		if (outcome) this.tickets.end(ticketId, "executor", outcome, at);
 		return this.require(ticketId);
 	}
@@ -1563,18 +1572,35 @@ var Replies = class extends EnginePart {
 		if (request.purpose === "result") {
 			const outcome = ticket && ticketOutcome(ticket);
 			const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === "ready";
-			if (!ticket || !(outcome === "merged" || outcome === "completed" || outcome === "dropped" || reported)) throw new UserError("notReady");
+			if (!ticket || !(outcome === "merged" || outcome === "completed" || outcome === "dropped" || reported || request.durableChatResult && outcome === "failed")) throw new UserError("notReady");
+			if (!request.durableChatResult && ticket.chatResultReplyId) {
+				const status = this.options.outbox.status(ticket.chatResultReplyId);
+				if (status) return {
+					id: ticket.chatResultReplyId,
+					status,
+					reused: true
+				};
+			}
 		}
 		const attention = request.purpose === "attention" ? ticket?.attention : void 0;
 		if (request.purpose === "attention" && (!attention || attention.question !== request.question)) throw new UserError("notAttention");
 		if (request.purpose === "answer" && !trigger?.human) throw new UserError("notQuestion");
-		const id = attention ? key("attention-reply", attention.id) : key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
+		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
+		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket, request.durableChatResult) : void 0);
+		if (!channel) throw new UserError("noChannel");
+		const resultId = ticket && channel.source === "momo" && channel.address.stream === "chat" ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : void 0;
+		if (resultId && request.purpose === "answer") {
+			const status = this.options.outbox.status(resultId);
+			if (status) return {
+				id: resultId,
+				status,
+				reused: true
+			};
+		}
+		const id = attention ? key("attention-reply", attention.id) : request.durableChatResult && resultId ? resultId : key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
 		const existing = this.options.outbox.status(id);
 		const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id);
 		if (request.purpose === "answer" && !ready && !existing) throw new UserError("noAnswer");
-		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
-		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
-		if (!channel) throw new UserError("noChannel");
 		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
 			id,
@@ -1602,13 +1628,14 @@ var Replies = class extends EnginePart {
 	* Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
 	* cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
 	*/
-	resultChannel(ticket) {
+	resultChannel(ticket, latestTurn = false) {
 		const origin = this.sourceChannel(ticket);
 		if (origin?.source === "momo" && origin.address.stream === "chat") for (let i = ticket.inputs.length - 1; i >= 0; i--) {
 			const input = ticket.inputs[i];
-			if (input.kind !== "trigger") continue;
+			if (input.kind !== "trigger" || input.context) continue;
+			if (latestTurn && (!input.readAt && !input.deliveredAt || this.repo.triggers.disposition(input.triggerId)?.handbacks?.some((item) => item.ticketId === ticket.id))) continue;
 			const latest = this.repo.triggers.get(input.triggerId);
-			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && latest.channel.thread !== origin.thread) return latest.channel;
+			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && (latestTurn || latest.channel.thread !== origin.thread)) return latest.channel;
 		}
 		return origin;
 	}
@@ -1818,10 +1845,8 @@ var Engine = class {
 		});
 	}
 	/** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
-	turnEnded(ticketId, assignmentId) {
-		this.repo.atomic(() => {
-			this.assignments.turnEnded(ticketId, assignmentId);
-		});
+	turnEnded(ticketId, assignmentId, exhausted = false) {
+		return this.repo.atomic(() => this.assignments.turnEnded(ticketId, assignmentId, exhausted));
 	}
 	/** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
 	deliveryFailed(ticketId, assignmentId, error) {
@@ -3452,6 +3477,7 @@ function threadFacts(store, thread) {
 }
 const ticketLine = (view, ticket) => ({
 	...ticketSummary(ticket),
+	...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
 	threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
 });
 function threadTitle(store, thread) {
@@ -5991,7 +6017,6 @@ var DshExecutor = class {
 		}
 		const current = live();
 		if (this.host.closing() || look.signal.aborted || !quiet && !limit.signal.aborted || !current || this.resuming.has(idle.id)) return;
-		if (quiet) this.host.engine.turnEnded(ticket.id, idle.id);
 		let stopped = "";
 		if (!quiet) {
 			const sessionId = workerSessionId(ticket.id), minutes = BACKGROUND_LIMIT_MS / 6e4;
@@ -6003,9 +6028,17 @@ var DshExecutor = class {
 			}
 			stopped = jobs.length ? `Background jobs ran ${minutes} minutes after the worker's turn ended and were killed: ${jobs.join(", ")}.` : `Subagents still ran ${minutes} minutes after the worker's turn ended.`;
 		}
-		if (handedOff(current)) return;
+		if (handedOff(current)) {
+			if (quiet) this.host.engine.turnEnded(ticket.id, idle.id);
+			return;
+		}
 		const last = agent.session.snapshotEvents().filter((event) => event.type === "assistant/message").at(-1);
-		const said = [last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "", stopped].filter(Boolean).join("\n\n");
+		const text = last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "";
+		const said = [text, stopped].filter(Boolean).join("\n\n");
+		if (quiet) {
+			const followup = !!text && current.inputs.some((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === idle.id);
+			if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !this.personal.has(ticket.id))) return;
+		}
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
 			const summary = said || before;
@@ -11599,6 +11632,7 @@ function executorTools(host, ticket) {
 					"dropped"
 				]),
 				summary: z.string().min(1),
+				result_text: z.string().trim().min(1).max(8e3).optional().describe("For explicit MoMo chat: required for ready, optional for a final failed report without an open question. This is the final message the owner sees; include verified actions, limitations, and any choice card, but no internal paths, diagnostics, or secrets."),
 				human_action: z.string().trim().min(1).max(1e3).nullish().describe("One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it."),
 				question_for_trigger_id: z.string().optional().describe("With human_action: the human message that raised the question, which is asked where that person wrote."),
 				pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
@@ -11607,10 +11641,12 @@ function executorTools(host, ticket) {
 			execute: async (args, signal) => {
 				const current = host.store.tickets.get(ticketId);
 				if (!current || !liveTicket(current)) throw new Error("Ticket ended (PR was closed or work finished); do not resume it");
-				if (current.mandate.strength === "explicit" && (args.state === "blocked" || args.state === "failed") && !args.human_action && !(current.attention && args.human_action === void 0) && !args.reply_to_trigger_id) {
-					const origin = host.store.triggers.get(current.origin.triggerId);
-					if (origin?.human && origin.channel?.source === "momo" && origin.channel.address.stream === "chat") throw new Error(`The person is waiting in chat. Diagnose what you can. If you need their input, put one question they can answer here in human_action. If no input is needed, give the verified partial result and blocker in summary with reply_to_trigger_id=${origin.id}.`);
-				}
+				const explicitChat = explicitMomoChat(current, host.store.triggers.get(current.origin.triggerId));
+				const waiting = args.human_action || current.attention && args.human_action === void 0;
+				const chatResult = explicitChat && (args.state === "ready" || args.state === "failed" && !waiting && !!args.result_text);
+				if (chatResult && !args.result_text) throw new Error("The task is not closed yet. Report ready again with result_text for the owner; do not repeat the work.");
+				if (args.result_text && !chatResult) throw new Error("result_text is only for ready or final failed on explicit MoMo chat tickets");
+				if (explicitChat && !chatResult && (args.state === "blocked" || args.state === "failed") && !waiting && !args.reply_to_trigger_id) throw new Error(`The person is waiting in chat. Diagnose what you can. If you need their input, put one question they can answer here in human_action. If no input is needed, give the verified partial result and blocker in summary with reply_to_trigger_id=${current.origin.triggerId}.`);
 				const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : void 0;
 				return host.store.atomic(() => {
 					const refused = pull && claimPull(host.github, ticketId, pull);
@@ -11619,10 +11655,28 @@ function executorTools(host, ticket) {
 						state: args.state,
 						summary: args.summary,
 						...args.human_action !== void 0 ? { question: args.human_action } : {},
+						...chatResult && args.state === "failed" ? { finalFailure: true } : {},
 						...args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {},
-						...args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}
+						...args.reply_to_trigger_id && !chatResult ? { answers: args.reply_to_trigger_id } : {}
 					};
 					const updated = host.engine.report(ticketId, report);
+					if (args.result_text) {
+						const reply = host.engine.reply({
+							purpose: "result",
+							ticketId,
+							text: args.result_text,
+							durableChatResult: true
+						});
+						host.store.tickets.save({
+							...updated,
+							chatResultReplyId: reply.id
+						});
+						return {
+							reported: true,
+							notification: "chat_outbox",
+							delivery: reply.status
+						};
+					}
 					const relay = reportRelay(updated, report);
 					if (relay) host.sessions.relay(relay.id, relay.text);
 					return {
@@ -12115,4 +12169,4 @@ async function apply(ctx, config) {
 	ctx.logger.info(runtime.configured() ? "dsh-superagent ready; the Superagent sidebar entry opens the management panel" : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ""}`);
 }
 //#endregion
-export { Config, Engine, MemoryRepositories, REASONS, USER_ERRORS, UserError, apply, canRetry, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };
+export { Config, Engine, MemoryRepositories, REASONS, USER_ERRORS, UserError, apply, canRetry, explicitMomoChat, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };
