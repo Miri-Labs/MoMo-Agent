@@ -2,11 +2,9 @@ name: Release Mac, TestFlight & Sync Website
 
 on:
   push:
-    branches: [main]
     # TestFlight uses a separate namespace from Mac's GitHub Release tags.
+    # Mac publishing and website sync require an explicit workflow dispatch.
     tags: ['testflight-v[0-9]+.[0-9]+.[0-9]+']
-    paths:
-      - Config/App.xcconfig
   workflow_dispatch:
     inputs:
       force_republish:
@@ -69,12 +67,8 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-          FORCE="false"
-          BUILD_MAC="true"
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            FORCE="${{ inputs.force_republish }}"
-            BUILD_MAC="${{ inputs.build_mac }}"
-          fi
+          FORCE="${{ inputs.force_republish }}"
+          BUILD_MAC="${{ inputs.build_mac }}"
 
           RELEASE_EXISTS=false
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
@@ -94,7 +88,7 @@ jobs:
   release-mac:
     name: Build, Notarize & Publish Mac Release
     needs: check-version
-    if: needs.check-version.outputs.should_release_mac == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.check-version.outputs.should_release_mac == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     outputs:
@@ -669,12 +663,12 @@ jobs:
               zh = (
                   f"MoMo Agent v{VERSION}（Build {BUILD}）测试更新：\n"
                   f"{bullets}\n"
-                  f"• 建议同步更新 Mac 端至 v{VERSION}，欢迎通过 TestFlight 截屏或邮件反馈问题"
+                  "• 欢迎通过 TestFlight 截屏或邮件反馈问题"
               )[:3800]
               en = (
                   f"MoMo Agent v{VERSION} (Build {BUILD}):\n"
                   f"{en_bullets}\n"
-                  f"- Pair with MoMo Agent Mac v{VERSION} for full transcription, memory, and agent features."
+                  "- Send feedback with a screenshot in TestFlight or by email."
               )[:3800]
               return {"zh-Hans": zh, "en-US": en}
 
@@ -781,7 +775,7 @@ jobs:
   sync-website:
     name: Update momoagent.im download links
     needs: [check-version, release-mac]
-    if: needs.check-version.outputs.should_release_mac == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.check-version.outputs.should_release_mac == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch release metadata to WatchMyLife-web
