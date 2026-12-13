@@ -2643,6 +2643,22 @@
         }
       }
     },
+    "配对 Mac 后才能接收推送通知。": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Pair with a Mac to receive push notifications." } },
+        "ja": { "stringUnit": { "state": "translated", "value": "プッシュ通知を受け取るには、Mac とペアリングしてください。" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "푸시 알림을 받으려면 Mac과 페어링하세요." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配对 Mac 后才能接收推送通知。" } }
+      }
+    },
+    "暂未获取 Mac 的推送状态。": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mac push status is not available yet." } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Mac のプッシュ通知の状態をまだ取得できていません。" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "아직 Mac의 푸시 알림 상태를 확인하지 못했습니다." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂未获取 Mac 的推送状态。" } }
+      }
+    },
     "Mac 尚未配置推送服务": {
       "localizations": {
         "en": {
