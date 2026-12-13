@@ -144,16 +144,16 @@ final class PhoneNotifications {
         guard agent?.store?.canContactServer != false, route.open(target, connection: agent?.connection) else { return }
         focusedTarget = target
         navigationRevision += 1
-        Task {
-            guard let agent, let store = agent.store, target.matches(store.connection) else { return }
-            agent.connectionManager.wakeIfBackedOff()
-            if target.kind == "final" {
-                agent.prewarmForLaunch()
-                await store.catchUpInbox(throughMessageID: target.messageID)
-            } else {
+        guard let agent, let store = agent.store, target.matches(store.connection) else { return }
+        agent.connectionManager.wakeIfBackedOff()
+        if target.kind == "final", let messageID = target.messageID {
+            agent.prewarmForLaunch()
+            store.requestNotificationCatchUp(throughMessageID: messageID)
+        } else {
+            Task {
                 await store.refresh(userInitiated: true)
+                await restoreTarget()
             }
-            await restoreTarget()
         }
     }
     func shouldSuppress(_ target: AgentNotificationTarget) -> Bool {

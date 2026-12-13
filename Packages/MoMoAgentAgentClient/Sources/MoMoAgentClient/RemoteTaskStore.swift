@@ -266,6 +266,10 @@ public final class RemoteTaskStore {
 
     @ObservationIgnored private var loadingOlderMessages: Task<Bool, Never>?
     @ObservationIgnored private var catchingUpInbox: Task<Bool, Never>?
+    @ObservationIgnored private var catchingUpNotificationInbox: Task<Bool, Never>?
+    @ObservationIgnored private var pendingNotificationMessageID: String?
+    @ObservationIgnored private var notificationCatchUp: Task<Void, Never>?
+    @ObservationIgnored private var retryNotificationAfterRead = false
     public private(set) var eventCursor: Int?
     private var olderMessagesBefore: Int?
     public var hasOlderMessages: Bool { olderMessagesBefore != nil }
@@ -1381,17 +1385,58 @@ public final class RemoteTaskStore {
         }
     }
 
+    /// Keeps the latest tap pending across a failed read, suspension, or same-Mac route change.
+    public func requestNotificationCatchUp(throughMessageID id: String) {
+        if pendingNotificationMessageID != id {
+            notificationCatchUp?.cancel()
+            notificationCatchUp = nil
+            retryNotificationAfterRead = false
+            pendingNotificationMessageID = id
+        } else if notificationCatchUp != nil {
+            return
+        }
+        retryPendingNotificationCatchUp()
+    }
+
+    /// Triggered by foreground entry and verified connection recovery, not a polling loop.
+    public func retryPendingNotificationCatchUp() {
+        guard let id = pendingNotificationMessageID, canContactServer, !serverIsThrottling else { return }
+        if notificationCatchUp != nil {
+            retryNotificationAfterRead = true
+            return
+        }
+        notificationCatchUp = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            repeat {
+                retryNotificationAfterRead = false
+                if !notificationMessageIsReady(id) { await catchUpInbox(throughMessageID: id) }
+                guard !Task.isCancelled else { return }
+                if notificationMessageIsReady(id) {
+                    pendingNotificationMessageID = nil
+                    break
+                }
+            } while retryNotificationAfterRead && canContactServer && !serverIsThrottling
+            notificationCatchUp = nil
+        }
+    }
+
+    private func notificationMessageIsReady(_ id: String) -> Bool {
+        guard let row = messages.first(where: { $0.id == id }) else { return false }
+        guard let runID = row.runID else { return true }
+        return !sharedRuns.contains { $0.runID == runID && !$0.isTerminal }
+            && !tasks.contains { $0.run?.runID == runID && !$0.isFinished }
+    }
+
     /// A best-effort read for phone resume and notification taps, independent of outbox delivery.
     public func catchUpInbox(throughMessageID: String? = nil) async {
-        guard canContactServer, !serverIsThrottling else { return }
+        guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
         let generation = lifetime
-        if let catchingUpInbox {
-            _ = await catchingUpInbox.value
-            guard let throughMessageID, generation == lifetime, !Task.isCancelled,
-                  canContactServer, !serverIsThrottling, connectionState != .unavailable else { return }
-            // A joined page may predate the tap or lack the run state for a row it delivered.
-            if let row = messages.first(where: { $0.id == throughMessageID }),
-               row.runID == nil || sharedRuns.contains(where: { $0.runID == row.runID && $0.isTerminal }) { return }
+        if let throughMessageID, let catchingUpNotificationInbox {
+            _ = await catchingUpNotificationInbox.value
+            guard generation == lifetime, !Task.isCancelled, canContactServer,
+                  !serverIsThrottling, connectionState != .unavailable else { return }
+            // An earlier targeted read may have started before this reply was committed.
+            if notificationMessageIsReady(throughMessageID) { return }
         }
         guard await readInbox(preferSnapshot: throughMessageID != nil), let throughMessageID else { return }
         // A delayed notification may be older than the snapshot tail. Bound work for stale IDs.
@@ -1419,11 +1464,20 @@ public final class RemoteTaskStore {
     }
 
     private func readInbox(preferSnapshot: Bool) async -> Bool {
-        if let catchingUpInbox { return await catchingUpInbox.value }
+        // A tap must not wait for an older passive page to complete. Passive callers can
+        // share a targeted read already in flight, but never the reverse.
+        if let existing = preferSnapshot ? catchingUpNotificationInbox : (catchingUpInbox ?? catchingUpNotificationInbox) {
+            return await existing.value
+        }
         let generation = lifetime
         let task = Task { [weak self] in
             guard let self else { return false }
-            defer { if lifetime == generation { catchingUpInbox = nil } }
+            defer {
+                if lifetime == generation {
+                    if preferSnapshot { catchingUpNotificationInbox = nil }
+                    else { catchingUpInbox = nil }
+                }
+            }
             await discoverConversation(bestEffort: true)
             guard !Task.isCancelled, canContactServer, !serverIsThrottling, conversation != nil else { return false }
             do {
@@ -1464,7 +1518,8 @@ public final class RemoteTaskStore {
                 return false
             }
         }
-        catchingUpInbox = task
+        if preferSnapshot { catchingUpNotificationInbox = task }
+        else { catchingUpInbox = task }
         return await task.value
     }
 
@@ -1495,6 +1550,9 @@ public final class RemoteTaskStore {
         subscription?.stop(); subscription = nil
         loadingOlderMessages?.cancel(); loadingOlderMessages = nil
         catchingUpInbox?.cancel(); catchingUpInbox = nil
+        catchingUpNotificationInbox?.cancel(); catchingUpNotificationInbox = nil
+        notificationCatchUp?.cancel(); notificationCatchUp = nil
+        retryNotificationAfterRead = false
         isLoadingOlderMessages = false
         warming?.cancel(); warming = nil
         lifetime = UUID()
@@ -1534,6 +1592,7 @@ public final class RemoteTaskStore {
         scheduleCheckpointSave()
         if wasObserving, canContactServer {
             foreground()
+            retryPendingNotificationCatchUp()
         }
     }
 
@@ -1541,6 +1600,7 @@ public final class RemoteTaskStore {
     /// ensuring no detached `.utility` write from this instance can ever overwrite the new store.
     public func retire() {
         background()
+        pendingNotificationMessageID = nil
         journalWriter.invalidate()
         draftWriter.invalidate()
         outboxWriter.invalidate()

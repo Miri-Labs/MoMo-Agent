@@ -72,7 +72,7 @@ import XCTest
         XCTAssertFalse(requests.contains { $0.httpMethod == "POST" })
     }
 
-    func testNotificationCatchUpReadsAgainIfJoinedPagePredatesReply() async throws {
+    func testNotificationCatchUpDoesNotWaitForAStalledForegroundPage() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.appendMessage("cached")
         try await store.refreshInboxInBackground()
@@ -89,13 +89,14 @@ import XCTest
         let target = try XCTUnwrap(lastMessageID)
         XCTAssertEqual(store.messages.map(\.content), ["cached"])
 
-        // Both callers enter the main-actor method before the joined read can finish.
-        let release = Task { await wire.setHoldInboxPage(false) }
-        await store.catchUpInbox(throughMessageID: target)
-        await release.value
-        await foregroundRead.value
-
+        let tap = Task { await store.catchUpInbox(throughMessageID: target) }
+        // Leave both the stale foreground page and live handshake blocked.
+        try await eventually { store.messages.last?.id == target }
         XCTAssertEqual(store.messages.map(\.content), ["cached", "tap target"])
+        await wire.setHoldInboxPage(false)
+        await foregroundRead.value
+        await tap.value
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
         XCTAssertEqual(store.eventCursor, cursor)
         let streams = await wire.streams
         XCTAssertTrue(streams.isEmpty)
@@ -167,7 +168,7 @@ import XCTest
         XCTAssertEqual(store.eventCursor, cursor)
     }
 
-    func testNotificationSettlesRunReplayedDuringJoinedPage() async throws {
+    func testNotificationSettlesRunWhileForegroundPageIsStalled() async throws {
         let (wire, store, _, _) = try fixture()
         try await store.refreshInboxInBackground()
         let root = await wire.root
@@ -189,10 +190,12 @@ import XCTest
         XCTAssertEqual(store.sharedRuns.first?.pendingControls?.first?.promptID, "old")
         let cursor = store.eventCursor
 
-        let release = Task { await wire.setHoldInboxPage(false) }
-        await store.catchUpInbox(throughMessageID: try XCTUnwrap(target))
-        await release.value
+        let targetID = try XCTUnwrap(target)
+        let tap = Task { await store.catchUpInbox(throughMessageID: targetID) }
+        try await eventually { store.messages.contains { $0.id == targetID } }
+        await wire.setHoldInboxPage(false)
         await foregroundRead.value
+        await tap.value
 
         XCTAssertEqual(store.messages.map(\.content), ["question", "final"])
         XCTAssertEqual(store.sharedRuns.first?.status, "completed")
@@ -213,6 +216,58 @@ import XCTest
         await wire.setLinkDown(false)
         await store.catchUpInbox()
         XCTAssertEqual(store.messages.map(\.content), ["cached", "reply while offline"])
+    }
+
+    func testNotificationRetriesTargetAfterOfflineTapWithoutWaitingForLiveReplay() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = store.eventCursor
+        await wire.appendMessage("tapped while offline")
+        let target = await wire.lastMessageID()
+        await wire.seed(60)
+        let requestsBeforeTap = await wire.requests.count
+        await wire.setLinkDown(true)
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(target))
+        try await eventually { await wire.requests.count > requestsBeforeTap }
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertNil(store.nextConnectionAttempt)
+
+        await wire.setLinkDown(false)
+        store.retryPendingNotificationCatchUp()
+        try await eventually { store.messages.contains { $0.id == target } }
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+        XCTAssertEqual(store.eventCursor, cursor)
+        let requests = await wire.requests
+        XCTAssertEqual(requests.filter { $0.url?.query?.contains("before=") == true }.count, 1)
+        XCTAssertTrue(requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+
+    func testNotificationRetriesWhenRouteRebindCancelsItsFirstSnapshot() async throws {
+        let (wire, store, _, client) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        await wire.appendMessage("tapped reply")
+        let target = await wire.lastMessageID()
+        await wire.setHoldSubscriptionHandshake(true)
+        await wire.holdSnapshots([2])
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions == [cursor] }
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(target))
+        try await eventually { await wire.snapshots == 2 }
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+
+        try store.rebindConnection(store.connection, client: client)
+        try await eventually { store.messages.contains { $0.id == target } }
+        let snapshots = await wire.snapshots
+        let streams = await wire.streams
+        XCTAssertEqual(snapshots, 3)
+        XCTAssertTrue(streams.isEmpty)
+        XCTAssertEqual(store.eventCursor, cursor)
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
     }
 
     func testCatchUpSocketFailureDoesNotBackOffPendingSends() async throws {
@@ -282,8 +337,10 @@ import XCTest
         let (wire, store, _, _) = try fixture()
         await wire.seed(301)
         await wire.appendMessage("notification reply")
+        let target = await wire.lastMessageID()
 
-        await store.catchUpInbox()
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(target))
+        try await eventually { store.messages.last?.id == target }
 
         XCTAssertEqual(store.messages.last?.content, "notification reply")
         XCTAssertTrue(store.hasOlderMessages)
