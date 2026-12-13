@@ -308,6 +308,7 @@ def handle_prompt(rid, params):
     elif "SEND_LEGACY_CHAT_DELIVERABLE" in text:
         cwd = pathlib.Path(sess["cwd"])
         (cwd / "legacy.md").write_text("# AGY updated notes", encoding="utf-8")
+        os.utime(cwd / "legacy.md", (1_700_000_000, 1_700_000_000))
         reply = f"说明：`{cwd / 'legacy.md'}`"
     elif "MENTION_PREVIOUS_CHAT_FILE" in text:
         cwd = pathlib.Path(sess["cwd"])
@@ -1119,13 +1120,17 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             stored = gw.store.db.execute("SELECT * FROM messages WHERE id=?", (message["id"],)).fetchone()
             self.assertEqual(gw.store._format_message(stored)["attachments"], message["attachments"])
 
-            legacy = await send("SEND_LEGACY_CHAT_DELIVERABLE")
+            # Straddle the fake ACP write without relying on filesystem clock granularity.
+            mtime_ns = 1_700_000_000 * 1_000_000_000
+            with patch("backends.agy.gateway.time", wraps=time) as clock:
+                clock.time_ns.side_effect = [mtime_ns - 1, mtime_ns + 1]
+                legacy = await send("SEND_LEGACY_CHAT_DELIVERABLE")
+                previous = await send("MENTION_PREVIOUS_CHAT_FILE")
             [notes] = legacy.get("attachments", [])
             self.assertEqual(notes["name"], "legacy.md")
             self.assertEqual(notes["text"], "# AGY updated notes")
             self.assertNotIn(str(workspace), legacy["content"])
 
-            previous = await send("MENTION_PREVIOUS_CHAT_FILE")
             self.assertFalse(previous.get("attachments"))
 
             # The same ACP session must not re-attach either result on an ordinary reply.
