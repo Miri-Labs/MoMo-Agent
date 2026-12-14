@@ -1,57 +1,44 @@
 <div align="center">
 
-<img src="docs/assets/readme-cover.jpg" width="480" alt="MoMo Agent，腕表、咖啡杯与钥匙环绕在字标旁" />
+<img src="docs/assets/readme-icon-rounded.png" width="64" alt="MoMo" />
 
 # MoMo Agent
 
-**让你的 AI 记得你离开电脑后聊过的事。**
+**让生活成为你的上下文。**
 
 [下载 Mac 版](https://momoagent.im/download/) · [iPhone 和 Apple Watch 公测](https://testflight.apple.com/join/CyXeY2MP) · [English](./README.md)
 
 </div>
 
-MoMo 是一款开源个人助手，运行在你的 Mac 上。用 Apple Watch 或连着蓝牙耳机的 iPhone 录下谈话，事后就能问 MoMo 当时怎么定的、谁答应了什么，还能回听原话。
+MoMo 是一款运行在 Mac 上的开源个人助手。用 Apple Watch 或蓝牙耳机录下谈话，MoMo 会记住你们的决定，主动跟进你答应的事。
 
-## 午饭时聊的需求，回到工位接着改
+## 午饭时聊的需求，回到工位就有了 PR 草稿
 
-假设你和同事在午饭时聊到新用户注册。征得对方同意后，你用 Apple Watch 录下了这段讨论。
-
-> **12:18　我**　「注册要走五步，太长了。只留邮箱和验证码吧。」
+> 「注册要走五步，太长了。只留邮箱和验证码吧。」
 >
-> **12:21　同事**　「那职业、团队规模、选模板都拿掉？」
+> 「那选模板也去掉？」
 >
-> **12:22　我**　「等等，模板得留。挪到建第一个项目时再选。」
+> 「等等，模板得留。挪到第一次建项目的时候。」
 
-回到工位，用 MoMo 把这几分钟的转录导出成 Markdown。检查内容后，把文件附到项目的 Codex 对话里，写一句话就够了。
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-zh.png" />
+  <img src="docs/assets/lunch-pr-zh.webp" width="100%" alt="场景演示。Apple Watch 记录午饭讨论，Mac 上的 MoMo 主动送来 PR 草稿。注册缩到两步，模板保留到首次新建项目时选择。" />
+</picture>
 
-> 按午饭时最后定的方案改注册流程。
+MoMo 把注册改成了两步，也记住了最后那句「等等」。点「新建项目」，模板还在。**你只需检查改动，决定是否发布 PR。**
 
-**真正的考验在注册之后。** 填邮箱、输验证码，两步完成注册。再点「新建项目」，这时才该看到模板选择器。饭桌上最后那句「等等」，决定了它该出现在哪里。
-
-<details>
-<summary><strong>用这段示例试试，或把自己的讨论交给 Codex</strong></summary>
-
-你可以把上面三句对话复制到一个 Markdown 文件里，在自己的测试项目里先让 Codex 列出改动计划。
-
-用自己的录音时，等转录完成后在 iPhone 上操作。
-
-1. 打开 **转录 → 分享 → 自选时间段**，设好起止时间。
-2. 点 **分享**，把 Markdown 文件发到 Mac，比如用隔空投送。
-3. 打开文件，删掉无关内容。MoMo 按段落开始时间筛选，会保留整段文字。
-4. 把检查过的文件附到 Codex 对话。你决定分享哪些内容，Codex 只需要这份文件。
-
-</details>
-
-![Apple Watch 录音，以及 iPhone 上的聊天、今日、转录与记忆](docs/assets/watch-and-iphone-zh.png)
+<sub>场景演示 · 使用 MoMo 的 Watch 界面和 Mac 客户端，讨论与 PR 均为示例数据。向 GitHub 推送或提交 PR 需要你明确确认。</sub>
 
 ## 第一次用 MoMo
 
-准备一台 Apple 芯片 Mac（macOS 15 或更高版本）和一部 iPhone（iOS 18 或更高版本）。录音可以用 Apple Watch（watchOS 10 或更高版本），也可以用兼容的蓝牙耳机。
+准备一台 Apple 芯片 Mac（macOS 15 或更高版本）和一部 iPhone（iOS 18 或更高版本）。请先征得在场人员同意。录音可以用 Apple Watch（watchOS 10 或更高版本），也可以用兼容的蓝牙耳机。
 
 1. **在 Mac 上安装。** 从[官网](https://momoagent.im/download/)或 [GitHub Releases](https://github.com/Miri-Labs/MoMo-Agent/releases/latest) 下载 `.dmg`，把 MoMo Agent 拖进「应用程序」。打开后按引导连接模型。首次使用需要下载约 1.41 GB 的[语音模型](./install.md#mac-speech-coreml-models)，可在「设置 → 声纹与转录」查看进度。
 2. **配对手机。** 用 [TestFlight](https://testflight.apple.com/join/CyXeY2MP) 安装移动端，用 iPhone 扫描 Mac 上的配对码，再到 Mac 上点「允许配对」。如果手表上没看到 MoMo Agent，在 iPhone 的 Watch App 里找到它，点「安装」。
 3. **自己录两句话。** 试试「周五给小林发初稿。等一下，改到周四下午。」保持 Mac 在线，等 iPhone 的「转录」里出现文字。
-4. **问一句，听一遍。** 打开对应时间段，点「围绕这段时间提问」，问「我最后定的是什么时候？」看看 MoMo 能否答出「周四下午」，再回听原话核对。
+4. **问一句，听一遍。** 在聊天里问「我最后定的是什么时候？」看看 MoMo 能否答出「周四下午」，再回听原话核对。
+
+![Apple Watch 录音，以及 iPhone 上的聊天、今日、转录与记忆](docs/assets/watch-and-iphone-zh.png)
 
 ## 过几天再问
 

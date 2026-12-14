@@ -1,57 +1,44 @@
 <div align="center">
 
-<img src="docs/assets/readme-cover.jpg" width="480" alt="MoMo Agent surrounded by a watch, coffee cup, and keys" />
+<img src="docs/assets/readme-icon-rounded.png" width="64" alt="MoMo" />
 
 # MoMo Agent
 
-**Give your AI a memory of conversations away from your desk.**
+**Make life your context.**
 
 [Download for Mac](https://momoagent.im/en/download/) · [iPhone & Apple Watch beta](https://testflight.apple.com/join/CyXeY2MP) · [简体中文](./README.zh-CN.md)
 
 </div>
 
-MoMo is an open-source personal agent that runs on your Mac. Record a conversation with your Apple Watch or Bluetooth earphones connected to your iPhone. Later, ask MoMo what you decided and who promised what. Replay the audio to check.
+MoMo is an open-source personal agent that runs on your Mac. Record a conversation with your Apple Watch or Bluetooth earphones. MoMo remembers what you decided and follows up on commitments.
 
-## From a lunch conversation to a code change
+## From lunch conversation to PR draft
 
-Imagine you’re talking about signup over lunch. With your teammate’s permission, you record the conversation on your Apple Watch.
-
-> **12:18 · Me**　“Five steps to sign up? Let's keep just the email address and verification code.”
+> “Five steps to sign up? Let’s keep just the email address and verification code.”
 >
-> **12:21 · Teammate**　“So we drop role, team size, and the template picker?”
+> “So we drop the template picker too?”
 >
-> **12:22 · Me**　“Wait, keep the templates. Let people choose one when they create their first project.”
+> “Wait, keep it. Show it when someone creates their first project.”
 
-Back at your desk, export those few minutes from MoMo as Markdown. Check the text and attach the file to your project's Codex chat. Then ask for one change.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-en.png" />
+  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. Apple Watch records the discussion. MoMo on Mac prepares a PR with two signup steps and a template picker for the first project." />
+</picture>
 
-> Update signup based on the final decision we made at lunch.
+You return to a PR draft from MoMo. It caught that last detail. Signup takes two steps. The template picker appears when you click **New project**. All that’s left is to review the changes and decide whether to open the PR.
 
-**The test is in the next click.** Signup takes two steps. Click **New project** and the template picker should still be there. That last sentence tells Codex where it belongs.
-
-<details>
-<summary><strong>Try this example or share your own discussion with Codex</strong></summary>
-
-The conversation above is fictional. Copy the three lines into a Markdown file and attach it to a Codex chat in a test project. Ask for a plan before you change any code.
-
-For your own recording, get everyone's permission first. Once MoMo finishes the transcript, use your iPhone to share it.
-
-1. Open **Transcripts → Share → Custom range**. Set the start and end times.
-2. Tap **Share**. Send the Markdown file to your Mac via AirDrop or another method.
-3. Check the file and remove unrelated details. MoMo includes each full paragraph that starts within the range.
-4. Attach the reviewed file to your Codex chat. You choose what to share. Codex only needs that file.
-
-</details>
-
-![Watch recording and the Chat, Today, Transcripts, and Memories tabs on iPhone](docs/assets/watch-and-iphone-en.png)
+<sub>Illustrative demo with MoMo’s Watch UI and Mac app. The conversation and PR are fictional. MoMo needs your explicit approval to push changes or open a PR on GitHub.</sub>
 
 ## Try MoMo for the first time
 
-You'll need an Apple silicon Mac with macOS 15 or later and an iPhone with iOS 18 or later. Use an Apple Watch with watchOS 10 or later or compatible Bluetooth earphones to record.
+You'll need an Apple silicon Mac with macOS 15 or later and an iPhone with iOS 18 or later. Ask everyone for permission before recording. Use an Apple Watch with watchOS 10 or later or compatible Bluetooth earphones to record.
 
 1. **Install the Mac app.** Download the `.dmg` from [our website](https://momoagent.im/en/download/) or [GitHub Releases](https://github.com/Miri-Labs/MoMo-Agent/releases/latest). Drag MoMo Agent to Applications. Open it and connect a model. The initial [speech model download](./install.md#mac-speech-coreml-models) takes about 1.41 GB. Check progress in the voiceprint and transcription settings.
 2. **Pair your phone.** Install the mobile app via [TestFlight](https://testflight.apple.com/join/CyXeY2MP). Scan the QR code on your Mac with your iPhone. Select **Approve Pairing** on the Mac. If MoMo Agent is missing from your watch, open the Watch app on your iPhone. Tap **Install** next to MoMo Agent.
 3. **Record a change of plan.** Try saying “I'll send Sam the draft on Friday. Actually, make that Thursday afternoon.” Keep the Mac online. Wait until the text appears in **Transcripts** on your iPhone.
-4. **Check the answer.** Open that time period and tap the question button. Ask “When did I finally decide to send the draft?” Look for “Thursday afternoon” and replay the audio to check.
+4. **Check the answer.** In chat, ask “When did I finally decide to send the draft?” Look for “Thursday afternoon” and replay the audio to check.
+
+![Watch recording and the Chat, Today, Transcripts, and Memories tabs on iPhone](docs/assets/watch-and-iphone-en.png)
 
 ## A few days later
 
