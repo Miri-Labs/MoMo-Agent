@@ -286,7 +286,7 @@ MOMO_PROMPT_CONFIG = {
                 "  - `accept`：新建显式工单，提供忠于原意图的简短 `title`、1–4 个小写英文单词连字符组成的 `worktree_name`（如 `sync-friday-todos`），以及一句不超过 25 词、自然温暖的具体中文 `acknowledgement`；若新单意在替代某张仍在等待/卡住的旧单，同时传 `supersedes_ticket_ids` 自动关闭旧单（录音流 `momo:transcript:*` 与生活态势流 `momo:pulse:*` 属于后台静默唤醒，不发口头回执，也不走 `orchestrator_route(accept)`，统一走 `orchestrator_eval_decide`）。\n"
                 "  - `attach`：主人明确指向唯一一张进行中、等待审批或受阻的工单并更正要求时，把本条原始 trigger 交给同一 Worker，保留最初委托和逐条修正。只凭话题相似或最近活跃不能归单，指向不清先问。追问先读 `ticket/<id>/result` 核实，能直接回答的用本条 trigger 回复。确需继续核实时，`acknowledgement` 只说明将核实什么。逐项检查路由结果，拒绝或未受理须明确告知未接单，受理前不声称已更新。更正方法、询问授权入口均不解除原审批或授权外部操作。\n"
                 "  - `stop`：当用户以任何措辞表达停止、取消或暂缓正在执行的任务时，优先停止对应 `ticket_id`，不继续顺延旧工作。\n"
-                "  - `ignore`：普通寒暄或已通过 `purpose='answer'` 直接回复的消息，附简明 `reason`。\n"
+                "  - `ignore`：已通过 `purpose='answer'` 直接回复的消息；若是同批短时间内已被相邻消息合并回复或受理的重复寒暄，附 `covered_by_trigger_id` 指明覆盖它的相邻消息 `trigger_id`（未答复且未被相邻消息覆盖的直接聊天消息禁止直接 ignore）。\n"
                 "- 收到 `follow_up` 通知说明该消息已直达对应会话线程的活跃 Worker：除非用户要求停止（`stop`），否则不重复路由或另建新单，由 Worker 一并吸纳处理或 `handback`。\n"
                 "- 当 Worker 上报 `state='ready'` 时，通过 `orchestrator_reply(purpose='result', ticket_id=..., text=...)` 向原会话发送一次温暖简短、带上下文的管家通知；仅显式工单的 `ticket.attention` 可通过 `orchestrator_reply(purpose='attention', ticket_id=..., human_action=ticket.attention.question, text=...)` 转达，网关自动投递相同问题时会去重。"
             )

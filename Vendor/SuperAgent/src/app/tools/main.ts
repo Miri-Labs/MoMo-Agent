@@ -22,7 +22,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions' | 'atomic' | 'replyStatus' | 'receipts' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly sessionManager: Pick<SessionManager, 'inspect' | 'maintain'>
@@ -57,6 +57,7 @@ const RouteItemSchema = z.object({
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   supersedes_ticket_ids: z.array(z.string().min(1)).max(10).nullish().describe('accept: optional open ticket IDs superseded and dropped.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
+  covered_by_trigger_id: z.string().min(1).nullish().describe('ignore (MoMo chat only): sibling trigger_id of a recent replied/accepted MoMo chat message that already covered this same-batch greeting or duplicate.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
@@ -70,6 +71,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   supersedes_ticket_ids: { check: z.array(z.string().min(1)).max(10), reads: ['accept'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
+  covered_by_trigger_id: { check: z.string().min(1), reads: ['ignore'], needs: [] },
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
@@ -171,6 +173,49 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'ignore': {
+      const incoming = host.store.triggers.get(item.trigger_id)
+      const directMomoChat = Boolean(
+        incoming?.source === 'momo' && incoming.meta.stream === 'chat'
+        && incoming.human && incoming.addressed === 'direct' && incoming.channel,
+      )
+      if (directMomoChat && incoming?.channel && !host.store.receipts.replied(incoming.channel)) {
+        const coveredById = item.covered_by_trigger_id?.trim()
+        if (!coveredById) {
+          return {
+            refused: 'Direct MoMo chat messages cannot be ignored without a reply: call orchestrator_reply(purpose="answer", trigger_id=...) first, accept/attach it to a ticket, or pass covered_by_trigger_id naming a recent replied/accepted MoMo chat message that already covered it.',
+          }
+        }
+        if (coveredById === incoming.id) {
+          return { refused: 'covered_by_trigger_id must name a different sibling MoMo chat trigger.' }
+        }
+        const sibling = host.store.triggers.get(coveredById)
+        const siblingIsMomoChat = Boolean(
+          sibling?.source === 'momo' && sibling.meta.stream === 'chat'
+          && sibling.human && sibling.addressed === 'direct' && sibling.channel,
+        )
+        const deltaMs = sibling ? Math.abs(Date.parse(incoming.at) - Date.parse(sibling.at)) : Number.POSITIVE_INFINITY
+        const siblingCovered = Boolean(
+          sibling && siblingIsMomoChat && Number.isFinite(deltaMs) && deltaMs <= 120_000
+          && (
+            (sibling.channel && host.store.receipts.replied(sibling.channel))
+            || host.store.tickets.list().some(
+              t => t.origin.triggerId === sibling.id
+                || t.origin.triggerIds.includes(sibling.id)
+                || t.inputs.some(input => input.kind === 'trigger' && input.triggerId === sibling.id),
+            )
+          ),
+        )
+        if (!siblingCovered) {
+          return {
+            refused: 'covered_by_trigger_id must name a recent MoMo chat user trigger (within 120s) that already has a reply or accepted ticket.',
+          }
+        }
+        const decision = host.engine.decide(item.trigger_id, {
+          kind: 'ignore',
+          reason: { code: 'coveredBy', values: { trigger: coveredById } },
+        })
+        return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      }
       const decision = host.engine.decide(item.trigger_id, { kind: 'ignore', reason: item.reason! })
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }

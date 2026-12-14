@@ -152,6 +152,11 @@
       "file": "src/app/tools/executor.ts, tests/tools.spec.ts, lib/",
       "reason": "Auto-authorize origin/active-turn answer on explicit MoMo chat worker waiting reports (without human_action or separate follow-up reply_to_trigger_id) so orchestrator can immediately relay PR creation and review milestones instead of hitting noAnswer or emitting empty replies.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent typecheck, test (63/63 active files, 1260 passed), and build; python3 -B Tests/Support/check-architecture-invariants.py and Tests/Support/run-agent-runtime-tests.py (383 tests OK)."
+    },
+    {
+      "file": "src/core/{replies,reasons}.ts, src/client/locales.ts, src/app/tools/main.ts, tests/tools.spec.ts, lib/",
+      "reason": "Fix two false-failure chat edge cases: (1) mark unlinked MoMo chat follow-ups attached via orchestrator_route(attach) as acceptedSteer once the worker has read the input and explicitly acknowledges it, preventing false '没有收到单独答复' timeouts when the combined final result settles the turn; (2) refuse orchestrator_route(kind='ignore') on unanswered direct MoMo chat triggers unless they already have a queued/sent reply or specify covered_by_trigger_id naming a verified recent (<=120s) replied/accepted/attached direct MoMo chat sibling, recording structured reason { code: 'coveredBy', values: { trigger } }.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped including tools.spec.ts + locales.spec.ts + docs.spec.ts, and tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py (73 tests OK)."
     }
   ]
 }

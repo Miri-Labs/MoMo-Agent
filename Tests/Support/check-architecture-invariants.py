@@ -2212,6 +2212,37 @@ def main() -> int:
         "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
+    # 40. DERP upload headroom, attachment lane isolation, honest receive-body 408 classification,
+    #     and direct MoMo chat ignore/unlinked-attach reply invariants
+    m_read_idle = re.search(r"ReadIdleTimeout:\s*(\d+)\s*\*\s*time\.Second", momo_bridge)
+    m_ping_timeout = re.search(r"PingTimeout:\s*(\d+)\s*\*\s*time\.Second", momo_bridge)
+    check(
+        bool(m_read_idle and int(m_read_idle.group(1)) >= 25)
+        and bool(m_ping_timeout and int(m_ping_timeout.group(1)) >= 15)
+        and '"attachments"' in momo_bridge
+        and re.search(r"\bcase\b[^\n]*\battachments\b", transport) is not None
+        and "self = .attachments" in transport,
+        "momo_client_bridge.go & EmbeddedTailnetTransport.swift: DERP HTTP/2 keepalive must allow ReadIdleTimeout >= 25s and PingTimeout >= 15s, and large chat attachment POSTs (> 32 KB) must isolate on the .attachments lane",
+    )
+    check(
+        re.search(r"""stage\s*==\s*['"]receive-body['"]""", access_py) is not None
+        and "status=408" in access_py
+        and re.search(r"""\(['"]POST['"],\s*['"]PATCH['"],\s*['"]PUT['"],\s*['"]DELETE['"]\)""", access_py) is not None
+        and "request[UPLOAD_STAGE] = 'receive-body'" in access_py,
+        "access_server.py: client disconnects during receive-body on body-bearing requests (including JSON/SSE chat messages) must log receive-body and return HTTP 408 instead of masking as 503 Mac Agent unavailable",
+    )
+    superagent_main_tools = read("Vendor/SuperAgent/src/app/tools/main.ts")
+    superagent_replies = read("Vendor/SuperAgent/src/core/replies.ts")
+    superagent_gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    check(
+        "covered_by_trigger_id" in superagent_main_tools
+        and "code: 'coveredBy'" in superagent_main_tools
+        and "def _covered_by_trigger_id(" in superagent_gateway_py
+        and "def _sibling_trigger_has_response(" in superagent_gateway_py
+        and "trigger.human && this.isMomoChat(trigger.channel)" in superagent_replies,
+        "SuperAgent & superagent_gateway.py: direct MoMo chat ignore must require a queued reply or verified covered_by_trigger_id (coveredBy), and unlinked attached MoMo chat follow-ups must record acceptedSteer after worker read + acknowledgement",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
