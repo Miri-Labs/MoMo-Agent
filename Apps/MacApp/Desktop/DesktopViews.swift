@@ -63,6 +63,7 @@ struct DesktopRoot: View {
                     online: model.status?.agentOnline == true,
                     busy: model.taskStore?.hasActiveTask == true,
                     memoryCount: model.vaultSnapshot.flatVisibleItems.count,
+                    updater: model.updater,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
@@ -228,6 +229,14 @@ struct DesktopRoot: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
+                .overlay(alignment: .bottomTrailing) {
+                    DesktopFloatingUpdateCard(updater: model.updater) {
+                        model.prepareForUpdateRestart()
+                    }
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 18)
+                }
+                .animation(.easeOut(duration: 0.18), value: model.updater.isFloatingCardVisible)
                 .padding(.trailing, 8)
                 .padding(.bottom, 8)
             }
@@ -532,6 +541,7 @@ private struct DesktopSidebarRail: View {
     let online: Bool
     let busy: Bool
     let memoryCount: Int
+    let updater: DesktopUpdater
     let onSelect: (String) -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
@@ -634,6 +644,20 @@ private struct DesktopSidebarRail: View {
                 .frame(width: 18, height: 1)
                 .padding(.bottom, 10)
                 .accessibilityHidden(true)
+
+            if updater.hasCollapsedOrPendingSidebarBadge {
+                let isReady: Bool = {
+                    if case .readyToInstall = updater.status { return true }
+                    return false
+                }()
+                DesktopSidebarUpdateButton(
+                    tooltip: updater.sidebarBadgeTooltip,
+                    ready: isReady
+                ) {
+                    updater.expandFloatingCard()
+                }
+                .padding(.bottom, 4)
+            }
 
             DesktopSidebarRailUtilityButton(
                 title: String(localized: "设置"),
@@ -2140,9 +2164,9 @@ struct DesktopSettings: View {
         return Page.allCases.filter { destination in
             let terms: [String]
             switch destination {
-            case .general: terms = [String(localized: "通用"), String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
+            case .general: terms = [String(localized: "通用"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "更新方式"), String(localized: "版本"), "Updates", String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
             case .controls: terms = [String(localized: "电脑控制"), String(localized: "屏幕与控制权限"), String(localized: "连接与权限")]
-            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "应用更新"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
+            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
             case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy"]
             case .speech: terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词")]
             case .pairing: terms = [String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问")]
@@ -2357,6 +2381,9 @@ struct DesktopSettings: View {
             .toggleStyle(.switch).controlSize(.small)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        DesktopUpdateSettingsSection(updater: model.updater) {
+            model.prepareForUpdateRestart()
+        }
     }
 
     @ViewBuilder private var controlPreferences: some View {
@@ -2437,9 +2464,6 @@ struct DesktopSettings: View {
                 settingsAction("运行组件", action: "准备", id: "settings.prepareRuntime", disabled: model.busy != nil) {
                     Task { await model.prepare() }
                 }
-            }
-            settingsAction("应用更新", action: "获取更新", id: "settings.getUpdates") {
-                NSWorkspace.shared.open(URL(string: "https://github.com/Miri-Labs/MoMo-Agent/releases/latest")!)
             }
             settingsAction("结果文件夹", action: "打开", id: "settings.openResults") { model.showFiles() }
             if let busy = model.busy { ProgressView(busy).controlSize(.small) }

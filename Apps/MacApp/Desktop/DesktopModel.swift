@@ -109,6 +109,8 @@ final class DesktopModel {
     var desktopHost: DesktopControlHost?
     var desktopFailure: String?
     let speechHost = MacSpeechHost()
+    let updater = DesktopUpdater()
+    @ObservationIgnored var onBeforeQuitForUpdate: (() -> Void)?
     var endpoint = ""
     var modelProvider = DesktopModelProvider.codex {
         didSet {
@@ -344,6 +346,9 @@ final class DesktopModel {
                 options: [.userInitiatedAllowingIdleSystemSleep],
                 reason: "Keep MoMo Agent Tailnet peer and background runtime responsive"
             )
+        }
+        updater.start(isPreview: isLivePreviewClient) { [weak self] in
+            self?.taskStore?.hasActiveTask == true
         }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -1595,9 +1600,15 @@ final class DesktopModel {
         catch { desktopFailure = error.localizedDescription }
     }
 
+    func prepareForUpdateRestart() {
+        onBeforeQuitForUpdate?()
+        shutdown()
+    }
+
     func shutdown() {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver); self.wakeObserver = nil }
         shuttingDown = true
+        updater.stop()
         relayCoordinator.markShuttingDown()
         pendingRelayReports.removeAll()
         for task in relayReportTasks.values { task.cancel() }
