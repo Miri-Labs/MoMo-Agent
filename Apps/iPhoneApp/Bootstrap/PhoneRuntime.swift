@@ -21,6 +21,7 @@ final class PhoneRuntime {
     let speechSettings: PhoneSpeechSettings
     let library: LibraryModel
     let earphone: EarphoneCaptureRuntime?
+    let updater: PhoneUpdater
     private(set) var failure: String?
     private(set) var statusFailure: String?
     private(set) var syncFailure: String?
@@ -54,6 +55,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var pendingSummariesRefresh = false
     @ObservationIgnored private var deferredLibraryTask: Task<Void, Never>?
     @ObservationIgnored private var deferredLibraryCompletionTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredUpdateCheckTask: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios", category: "LibraryRefresh")
 #if DEBUG
     @ObservationIgnored var uiTestConfiguration: PhoneUITestConfiguration?
@@ -66,10 +68,12 @@ final class PhoneRuntime {
         receiver: PhoneReceiveCoordinator,
         transport: WatchConnectivityTransport?,
         deviceID: UUID = UUID(),
-        earphone: EarphoneCaptureRuntime? = nil
+        earphone: EarphoneCaptureRuntime? = nil,
+        updater: PhoneUpdater = PhoneUpdater()
     ) throws {
         self.archive = archive
         self.earphone = earphone
+        self.updater = updater
         self.remoteAgent = remoteAgent
         self.playback = playback
         self.receiver = receiver
@@ -372,6 +376,7 @@ final class PhoneRuntime {
             await start()
         }
         guard ready, isForeground else { return }
+        scheduleDeferredUpdateCheck()
         // iOS only lets capture start in the foreground.
         await earphone?.foreground()
         transport?.allowControlReplay()
@@ -395,6 +400,17 @@ final class PhoneRuntime {
         }
         if !isChatTabActive {
             playback.requestWaveformPreparation()
+        }
+    }
+
+    private func scheduleDeferredUpdateCheck() {
+        guard updater.automaticChecksEnabled else { return }
+        deferredUpdateCheckTask?.cancel()
+        deferredUpdateCheckTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            guard let self, !Task.isCancelled, self.isForeground else { return }
+            self.deferredUpdateCheckTask = nil
+            self.updater.checkOnForegroundIfNeeded()
         }
     }
 
@@ -473,6 +489,8 @@ final class PhoneRuntime {
         deferredLibraryTask = nil
         deferredLibraryCompletionTask?.cancel()
         deferredLibraryCompletionTask = nil
+        deferredUpdateCheckTask?.cancel()
+        deferredUpdateCheckTask = nil
         audioMaintenanceFollowUp?.cancel()
         audioMaintenanceFollowUp = nil
         uploader.background()
@@ -485,6 +503,8 @@ final class PhoneRuntime {
         deferredLibraryTask = nil
         deferredLibraryCompletionTask?.cancel()
         deferredLibraryCompletionTask = nil
+        deferredUpdateCheckTask?.cancel()
+        deferredUpdateCheckTask = nil
         libraryPresentationDeferred = true
         uploader.background()
         remoteAgent.background()

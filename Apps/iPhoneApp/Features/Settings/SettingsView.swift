@@ -10,6 +10,7 @@ struct SettingsView: View {
     let speechSettings: PhoneSpeechSettings
     var illustrations: LifeIllustrationStore? = nil
     var earphone: EarphoneCaptureRuntime? = nil
+    var updater: PhoneUpdater? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
     @State private var versionTapCount = 0
     @State private var previewingWelcome = false
@@ -90,17 +91,30 @@ struct SettingsView: View {
                 settingsLink("储存空间", symbol: "internaldrive", id: "settings.storage") {
                     StorageUsageView(archive: archive)
                 }
-            } footer: {
-                Button {
-                    versionTapCount += 1
-                    if versionTapCount == 7 { versionTapCount = 0; previewingWelcome = true }
-                } label: {
-                    Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                if let updater {
+                    PhoneSettingsUpdateRow(updater: updater)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("settings.version")
+            } footer: {
+                VStack(spacing: 4) {
+                    if let failure = updater?.manualFailureMessage {
+                        Text(failure)
+                            .font(.footnote)
+                            .foregroundStyle(MoMoPalette.failure)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 4)
+                            .accessibilityIdentifier("settings.updates.failure")
+                    }
+                    Button {
+                        versionTapCount += 1
+                        if versionTapCount == 7 { versionTapCount = 0; previewingWelcome = true }
+                    } label: {
+                        Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.version")
+                }
             }
         }
         .listStyle(.insetGrouped)
