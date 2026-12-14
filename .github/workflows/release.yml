@@ -283,12 +283,13 @@ jobs:
           echo "dmg=${DMG}" >> "$GITHUB_OUTPUT"
           echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release & clean old app releases
+      - name: Publish GitHub Release
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check-version.outputs.version }}
           TAG: ${{ needs.check-version.outputs.tag }}
+          FORCE: ${{ inputs.force_republish }}
           DMG: ${{ steps.build.outputs.dmg }}
           ZIP: ${{ steps.build.outputs.zip }}
         run: |
@@ -316,24 +317,17 @@ jobs:
           - Commit: \`${GITHUB_SHA}\`
           EOF
 
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          if [ "$FORCE" = "true" ] && gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag
           fi
 
           gh release create "$TAG" \
             "$DMG" "$ZIP" \
             --repo "${{ github.repository }}" \
-            --target main \
+            --target "$GITHUB_SHA" \
             --title "MoMo Agent ${TAG}" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest
-
-          for old in $(gh release list --repo "${{ github.repository }}" --limit 20 --json tagName --jq '.[].tagName'); do
-            case "$old" in
-              "$TAG"|models-*) ;;
-              *) gh release delete "$old" --repo "${{ github.repository }}" --yes --cleanup-tag ;;
-            esac
-          done
 
           echo "dmg_mib=${DMG_MIB}" >> "$GITHUB_OUTPUT"
           echo "zip_mib=${ZIP_MIB}" >> "$GITHUB_OUTPUT"
@@ -727,24 +721,18 @@ jobs:
           except urllib.error.HTTPError as exc:
               print(f"Beta localization update status {exc.code}: {exc.read().decode(errors='replace')}")
 
-          # Detach stale unapproved older builds from the public group while keeping approved live builds.
-          try:
-              group_builds = api("GET", f"/v1/betaGroups/{BETA_GROUP_ID}/builds?limit=20").get("data", [])
-              other_ids = [b["id"] for b in group_builds if b["id"] != build_id]
-              if other_ids:
-                  details = api("GET", f"/v1/buildBetaDetails?filter[build]={','.join(other_ids)}&limit=50").get("data", [])
-                  state_by_id = {d["id"]: d.get("attributes", {}).get("externalBuildState") for d in details}
-                  stale = [
-                      {"type": "builds", "id": bid}
-                      for bid in other_ids
-                      if state_by_id.get(bid) != "BETA_APPROVED"
-                  ]
-                  if stale:
-                      api("DELETE", f"/v1/betaGroups/{BETA_GROUP_ID}/relationships/builds", {"data": stale})
-                      print(f"Detached {len(stale)} stale unapproved build(s) from public beta group")
-          except urllib.error.HTTPError as exc:
-              print(f"Stale build cleanup status {exc.code}: {exc.read().decode(errors='replace')}")
+          # Add only the new build. Earlier builds must remain available during review.
+          def group_builds():
+              path = f"/v1/betaGroups/{BETA_GROUP_ID}/builds?limit=20"
+              builds = {}
+              while path:
+                  page = api("GET", path)
+                  builds.update({b["id"]: b["attributes"]["version"] for b in page["data"]})
+                  path = (page.get("links", {}).get("next") or "").removeprefix("https://api.appstoreconnect.apple.com")
+              print(f"Public beta group builds: {sorted(builds.values())}", flush=True)
+              return builds
 
+          previous = group_builds()
           try:
               api("POST", f"/v1/betaGroups/{BETA_GROUP_ID}/relationships/builds", {
                   "data": [{"type": "builds", "id": build_id}]
@@ -763,6 +751,13 @@ jobs:
               print(f"Submitted build {BUILD} for TestFlight Beta Review")
           except urllib.error.HTTPError as exc:
               print(f"Beta review submit status {exc.code}: {exc.read().decode(errors='replace')}")
+
+          current = group_builds()
+          if missing := previous.keys() - current.keys():
+              raise SystemExit(f"Missing previous beta builds: {[previous[k] for k in missing]}")
+          if build_id not in current:
+              raise SystemExit(f"New build {BUILD} not found in public beta group")
+          print(f"Verified build {BUILD} and all {len(previous)} previous public beta builds")
           PY
 
       - name: Clean temporary keychain
