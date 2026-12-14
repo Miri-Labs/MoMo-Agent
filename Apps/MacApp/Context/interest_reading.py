@@ -1194,28 +1194,34 @@ class InterestReadingStore:
         cutoff = ts - days * 86400
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                """SELECT day, category, title, source, action
-                   FROM todo_feedback
-                   WHERE created_at >= ?
-                   ORDER BY created_at DESC LIMIT 36""",
+                """WITH effective AS (
+                       SELECT f.*, ROW_NUMBER() OVER (
+                           PARTITION BY f.item_id ORDER BY f.created_at DESC, f.id DESC
+                       ) AS item_rank
+                       FROM todo_feedback f JOIN today_todos t ON t.id = f.item_id
+                       WHERE f.created_at >= ?
+                         AND ((t.completed=1 AND t.dismissed=0 AND f.action='completed')
+                           OR (t.dismissed=1 AND t.completed=0 AND f.action='dismissed')
+                           OR (t.completed=0 AND t.dismissed=0
+                               AND f.action IN ('confirmed','delegated','manual_added','renewed')))
+                   )
+                   SELECT day, category, title, source, action
+                   FROM effective WHERE item_rank=1
+                   ORDER BY ROW_NUMBER() OVER (
+                       PARTITION BY action, category ORDER BY created_at DESC, id DESC
+                   ), created_at DESC, id DESC LIMIT 36""",
                 (cutoff,),
             ).fetchall()
         if not rows:
             return ""
 
-        counts = {"confirmed": 0, "delegated": 0, "completed": 0, "dismissed": 0, "manual_added": 0, "renewed": 0}
-        for r in rows:
-            act = r["action"]
-            if act in counts:
-                counts[act] += 1
-
         lines = [
-            f"=== 过去 {days} 天用户对待办清单的真实偏好反馈（必须学习并调整！） ===",
-            f"交互统计：确认收入 {counts['confirmed']} 条，交给 MoMo 做 {counts['delegated']} 条，手动补录 {counts['manual_added']} 条，拉回今日 {counts['renewed']} 条，已完成 {counts['completed']} 条，右滑删除忽略 {counts['dismissed']} 条。",
-            "学习规则：",
-            "- 用户「确认收入」「交给 MoMo 做」「手动补录」「拉回今日」「已完成」的事项代表用户真正认可的待办类型、颗粒度与分类方式；",
-            "- 用户「右滑删除」是强烈负反馈：说明这类事项太琐碎、不归类在这里、或用户不想被提醒，以后务必避开同类事项与相似粒度！",
-            "近期明细（新→旧）：",
+            f"=== 过去 {days} 天待办反馈样本（每项一次，按动作和类别均衡抽样，数量不代表偏好）===",
+            "- 先按语义去重：已完成或删除的同一事项不要换个说法再提。完成主要用于去重，不代表认可整类事项。",
+            "- 未处理、过期、系统替换、完成后又删除都不能用于推断偏好。单次删除只针对该事项，不推断类别偏好。",
+            "- 仅当多个不同事项反复被删除，才对相似且依据薄弱的候选轻微降权。确认、委派、手动补录和拉回仅供参考。",
+            "- 检查同一来源中被接受或完成的反例，不得整体屏蔽某个来源、人物或类别。",
+            "- 新证据优先：明确由用户负责、有具体交付物、截止时间或阻塞点时，优先考虑，历史偏好不能覆盖这些证据。",
         ]
         labels = {
             "confirmed": "确认收入",
@@ -1412,7 +1418,7 @@ class InterestReadingStore:
         return self._serialize_todo_row(updated) if updated is not None else None
 
     def delegate_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
-        """Confirm a todo and record a strong positive 'delegated' learning signal when handed to MoMo."""
+        """Confirm a todo and record its delegation to MoMo."""
         ts = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -3505,7 +3511,7 @@ def build_today_todos_prompt(
     excl_block = ""
     if dismissed_or_done:
         excl_lines = "\n".join(f"- {t}" for t in dismissed_or_done[:24])
-        excl_block = f"\n=== 近期用户已完成或已删除忽略的事项（不要重复再提）===\n{excl_lines}\n"
+        excl_block = f"\n=== 近期已完成或已删除的事项（同一事项不要重复再提，有明确新请求、新期限或新一期交付时可列为新事项并注明变化）===\n{excl_lines}\n"
 
     fb_part = f"\n{feedback_block}" if feedback_block else ""
 

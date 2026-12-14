@@ -683,7 +683,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(resp_delegate.status, 200)
         self.assertEqual((await resp_delegate.json())["item"]["status"], "confirmed")
 
-        # Dismiss third item -> negative learning signal
+        # Dismiss third item without rejecting its category.
         resp_dismiss = await self.client.post(
             "/momo/v1/briefing/todos/dismiss",
             headers=headers,
@@ -1045,6 +1045,84 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
 
 
 class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
+    def test_feedback_uses_current_state_and_keeps_closed_items_for_dedup(self):
+        day = "2026-12-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ir.InterestReadingStore(Path(tmp))
+            titles = ["重新打开", "恢复建议", "完成后清理", "删除通知", "提交报告", "未处理"]
+            items = store.save_auto_todos(day, [
+                {"category": "work", "source": "邮件", "title": title} for title in titles
+            ], now=100)
+            ids = {item["title"]: item["id"] for item in items}
+            for title in ("重新打开", "完成后清理", "提交报告"):
+                store.toggle_todo(day, ids[title], True, now=101)
+            store.toggle_todo(day, ids["重新打开"], False, now=102)
+            for title in ("恢复建议", "完成后清理", "删除通知"):
+                store.dismiss_todo(day, ids[title], now=103)
+            store.confirm_todo(day, ids["恢复建议"], now=104)
+
+            block = store.build_todo_feedback_prompt_block(now=105)
+            self.assertNotIn("重新打开", block)
+            self.assertNotIn("完成后清理", block)
+            self.assertNotIn("工作：未处理", block)
+            self.assertIn("确认收入 · 工作：恢复建议", block)
+            self.assertEqual(block.count("右滑删除 ·"), 1)
+            self.assertIn("右滑删除 · 工作：删除通知", block)
+            self.assertIn("已完成 · 工作：提交报告", block)
+            prompt = ir.build_today_todos_prompt(
+                day, {}, feedback_block=block, dismissed_or_done=store.load_recent_closed_titles(day),
+            )
+            self.assertIn("完成后清理", prompt)
+            self.assertIn("单次删除只针对该事项", prompt)
+            self.assertIn("同一来源中被接受或完成的反例", prompt)
+            self.assertIn("新证据优先", prompt)
+            self.assertEqual(store.build_todo_feedback_prompt_block(now=105 + 22 * 86400), "")
+
+    def test_feedback_samples_distinct_items_across_actions_and_categories(self):
+        day = "2026-12-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ir.InterestReadingStore(Path(tmp))
+            items = store.save_auto_todos(day, [
+                {"category": "life" if i == 1 else "work", "title": f"事项{i:02}", "source": "邮件"}
+                for i in range(45)
+            ], now=100)
+            ids = {item["title"]: item["id"] for item in items}
+            store.confirm_todo(day, ids["事项00"], now=101)
+            for i in range(1, 44):
+                store.dismiss_todo(day, ids[f"事项{i:02}"], now=102)
+            for i in range(40):
+                store.delegate_todo(day, ids["事项44"], now=103 + i)
+            block = store.build_todo_feedback_prompt_block(now=150)
+            self.assertEqual(block.count("- [2026-12-02]"), 36)
+            self.assertEqual(block.count("事项44"), 1)
+            self.assertIn("确认收入 · 工作：事项00", block)
+            self.assertIn("右滑删除 · 生活：事项01", block)
+            self.assertIn("右滑删除 · 工作：事项43", block)
+
+    def test_generation_receives_feedback_and_allows_new_same_title_work(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            item = {"category": "work", "source": "邮件", "title": "提交质检报告"}
+            prior = store.save_auto_todos("2026-12-02", [item], now=100)[0]
+            store.toggle_todo("2026-12-02", prior["id"], True, now=101)
+            bundle = {"pack": {"recent_connector_updates": [{"preview": "请提交新一期质检报告"}]}}
+
+            def fake_llm(prompt: str) -> str:
+                self.assertIn("已完成 · 工作：提交质检报告", prompt)
+                self.assertIn("同一事项不要重复再提", prompt)
+                self.assertIn("新一期交付", prompt)
+                self.assertIn("请提交新一期质检报告", prompt)
+                return json.dumps({"work": [{**item, "detail": "提交新一期报告"}]})
+
+            with patch("morning_briefing.build_holistic_briefing_pack", return_value=bundle):
+                saved = ir.generate_today_todos(base, day="2026-12-03", chat_db=db, now=86500, llm_fn=fake_llm)
+            self.assertEqual([(x["title"], x["detail"]) for x in saved], [(item["title"], "提交新一期报告")])
+
     def test_natural_day_boundary_prevents_premature_overnight_rollover(self) -> None:
         import datetime as _dt
 
