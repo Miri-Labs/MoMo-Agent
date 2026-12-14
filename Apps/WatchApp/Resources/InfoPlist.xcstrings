@@ -38,25 +38,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在手表连续录音期间维护系统健康会话以防止通话等中断导致录音停止，结束时自动丢弃，不会写入你的体能训练记录。"
+            "value": "仅在你主动开启「通话防断保护」后，在手表连续录音期间维护系统健康会话以防止通话等中断导致录音停止，结束时自动丢弃，不会写入你的体能训练记录。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Maintains a background HealthKit session during Apple Watch recording so phone calls do not stop capture. Sessions are always discarded on stop and never saved as workouts."
+            "value": "Used only if you explicitly enable Call-Interruption Protection to maintain a background HealthKit session during Apple Watch recording. Sessions are always discarded on stop and never saved as workouts."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch 録音中にバックグラウンドの HealthKit セッションを維持し、通話による録音停止を防ぎます。終了時に自動破棄され、ワークアウト記録には保存されません。"
+            "value": "「通話中断防止保護」をオンにした場合のみ、Apple Watch 録音中にバックグラウンドの HealthKit セッションを維持します。終了時に自動破棄され、ワークアウト記録には保存されません。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch 녹음 중 백그라운드 HealthKit 세션을 유지하여 통화로 인해 녹음이 중단되지 않도록 합니다. 종료 시 자동 폐기되며 운동 기록에 저장되지 않습니다."
+            "value": "'통화 중단 방지 보호'를 직접 켠 경우에만 Apple Watch 녹음 중 백그라운드 HealthKit 세션을 유지합니다. 종료 시 자동 폐기되며 운동 기록에 저장되지 않습니다."
           }
         }
       }

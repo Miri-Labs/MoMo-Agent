@@ -20250,6 +20250,18 @@
             "state": "translated",
             "value": "已开启"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オン"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "켜짐"
+          }
         }
       }
     },
@@ -36784,6 +36796,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "未开启"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "꺼짐"
           }
         }
       }
@@ -65188,6 +65212,286 @@
           "stringUnit": {
             "state": "translated",
             "value": "도움말 및 지원"
+          }
+        }
+      }
+    },
+    "通话防断保护": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话防断保护"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call-Interruption Protection"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話中断防止保護"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "통화 중단 방지 보호"
+          }
+        }
+      }
+    },
+    "通话防断保护：未生效": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话防断保护：未生效"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call-Interruption Protection: Inactive"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話中断防止保護：無効"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "통화 중단 방지 보호: 비활성"
+          }
+        }
+      }
+    },
+    "正在请求授权…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在请求授权…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Requesting permission…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "権限をリクエスト中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "권한 요청 중…"
+          }
+        }
+      }
+    },
+    "默认关闭。开启前会明确申请 Apple「健康」体能训练会话授权，用于在来电等系统中断时尽量保持后台录音不断开。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。开启前会明确申请 Apple「健康」体能训练会话授权，用于在来电等系统中断时尽量保持后台录音不断开。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off by default. Turning this on explicitly requests Apple Health workout session permission to help keep background recording active across phone calls and interruptions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デフォルトはオフです。オンにすると、通話などの中断中もバックグラウンド録音を維持するため、Apple「ヘルスケア」のワークアウトセッション権限を明示的にリクエストします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기본값은 꺼짐입니다. 켜면 통화 등 시스템 중단 중에도 백그라운드 녹음을 유지하기 위해 Apple '건강' 운동 세션 권한을 명시적으로 요청합니다."
+          }
+        }
+      }
+    },
+    "会话仅在录音期间运行，结束时自动丢弃，不会向「健康」写入体能训练或健康记录。关闭时仍可正常录音。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话仅在录音期间运行，结束时自动丢弃，不会向「健康」写入体能训练或健康记录。关闭时仍可正常录音。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session runs only while recording, is discarded when stopped, and never writes workout or health records to Apple Health. Recording works normally when off."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションは録音中のみ動作し、終了時に自動破棄され、ヘルスケアへワークアウトや記録は一切保存しません。オフのままでも通常通り録音できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세션은 녹음 중에만 실행되고 종료 시 자동 폐기되며 건강 앱에 운동이나 건강 기록을 저장하지 않습니다. 꺼 두어도 정상적으로 녹음됩니다."
+          }
+        }
+      }
+    },
+    "未获得「健康」体能训练权限。如需开启，请在手表「设置 → 健康 → MoMo Agent」中允许后重试。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未获得「健康」体能训练权限。如需开启，请在手表「设置 → 健康 → MoMo Agent」中允许后重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Health workout permission was not granted. To enable this, allow access in Watch Settings → Health → MoMo Agent and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「ヘルスケア」のワークアウト権限が許可されていません。オンにするには、Apple Watch の「設定 → ヘルスケア → MoMo Agent」で許可してから再試行してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "'건강' 운동 권한이 허용되지 않았습니다. 켜려면 Apple Watch의 '설정 → 건강 → MoMo Agent'에서 권한을 허용한 뒤 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "此设备不支持「健康」会话保护，仍可正常录音。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此设备不支持「健康」会话保护，仍可正常录音。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Health session protection is unavailable on this device. Recording still works normally."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このデバイスでは「ヘルスケア」セッション保護を利用できません。通常通り録音できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 기기에서는 '건강' 세션 보호를 지원하지 않습니다. 녹음은 정상적으로 작동합니다."
+          }
+        }
+      }
+    },
+    "未能请求「健康」权限，请稍后重试。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能请求「健康」权限，请稍后重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not request Apple Health permission. Please try again later."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「ヘルスケア」の権限リクエストに失敗しました。しばらくしてから再試行してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "'건강' 권한을 요청하지 못했습니다. 잠시 후 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "通话防断保护：已开启": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话防断保护：已开启"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call-Interruption Protection: On"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話中断防止保護：オン"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "통화 중단 방지 보호: 켜짐"
+          }
+        }
+      }
+    },
+    "通话防断保护：未开启": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话防断保护：未开启"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call-Interruption Protection: Off"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話中断防止保護：オフ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "통화 중단 방지 보호: 꺼짐"
           }
         }
       }

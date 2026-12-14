@@ -2,18 +2,29 @@ import Foundation
 import HealthKit
 import os
 
+enum WatchContinuityAuthorizationStatus: Equatable, Sendable {
+    case authorized
+    case denied
+    case unavailable
+}
+
 @MainActor
 protocol WatchContinuityManaging: AnyObject {
     var isActive: Bool { get }
+    var isAvailable: Bool { get }
     var onUpdate: (@MainActor () -> Void)? { get set }
+    func requestAuthorization() async throws -> WatchContinuityAuthorizationStatus
     func ensureActive() async
     func stop() async
 }
 
-/// Maintains a lightweight watchOS HealthKit workout session (`.mindAndBody`, `.indoor`)
+/// Maintains an opt-in, lightweight watchOS HealthKit workout session (`.mindAndBody`, `.indoor`)
 /// alongside continuous recording so watchOS keeps the app process alive during phone calls
 /// and system audio interruptions, allowing `AVAudioSession.interruptionNotification (.ended)`
 /// to automatically resume capture.
+///
+/// Authorization is only requested explicitly when the user opts in via Watch Settings
+/// ("通话防断保护"). `ensureActive()` never prompts silently during recording start.
 /// Intentionally omits `HKLiveWorkoutBuilder` / `HKLiveWorkoutDataSource` so Watch avoids
 /// continuous live heart-rate collection wakeups and never writes workouts to Fitness history.
 @MainActor
@@ -21,15 +32,40 @@ final class WatchContinuitySession: NSObject, WatchContinuityManaging {
     private let healthStore = HKHealthStore()
     private let logger = Logger(subsystem: "com.momoagent.ios.watchkitapp", category: "Continuity")
     private var session: HKWorkoutSession?
-    private var authorizationRequested = false
     private var starting = false
     private var desiredActive = false
 
     private(set) var isActive = false
+    var isAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
     var onUpdate: (@MainActor () -> Void)?
+
+    func requestAuthorization() async throws -> WatchContinuityAuthorizationStatus {
+        guard HKHealthStore.isHealthDataAvailable() else { return .unavailable }
+        let workoutType = HKObjectType.workoutType()
+        switch healthStore.authorizationStatus(for: workoutType) {
+        case .sharingAuthorized:
+            return .authorized
+        case .sharingDenied:
+            return .denied
+        case .notDetermined:
+            let shareTypes: Set<HKSampleType> = [workoutType]
+            try await healthStore.requestAuthorization(toShare: shareTypes, read: [])
+            return healthStore.authorizationStatus(for: workoutType) == .sharingAuthorized ? .authorized : .denied
+        @unknown default:
+            return .denied
+        }
+    }
 
     func ensureActive() async {
         guard HKHealthStore.isHealthDataAvailable() else { return }
+        guard healthStore.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized else {
+            if isActive {
+                isActive = false
+                onUpdate?()
+            }
+            logger.info("Watch continuity workout session skipped (HealthKit workout authorization not granted)")
+            return
+        }
         desiredActive = true
         if isActive || starting { return }
         if let existing = session, existing.state == .running || existing.state == .prepared {
@@ -39,18 +75,6 @@ final class WatchContinuitySession: NSObject, WatchContinuityManaging {
         }
         starting = true
         defer { starting = false }
-
-        if !authorizationRequested {
-            let shareTypes: Set<HKSampleType> = [HKObjectType.workoutType()]
-            do {
-                try await healthStore.requestAuthorization(toShare: shareTypes, read: [])
-                authorizationRequested = true
-            } catch {
-                logger.warning("HealthKit authorization failed (continuing audio-only): \(error.localizedDescription, privacy: .public)")
-                return
-            }
-            guard desiredActive else { return }
-        }
 
         let configuration = HKWorkoutConfiguration()
         configuration.activityType = .mindAndBody
@@ -63,6 +87,13 @@ final class WatchContinuitySession: NSObject, WatchContinuityManaging {
 
             workoutSession.prepare()
             workoutSession.startActivity(with: Date())
+            guard desiredActive else {
+                if self.session === workoutSession {
+                    self.session = nil
+                }
+                workoutSession.end()
+                return
+            }
             if self.session === workoutSession {
                 isActive = true
                 onUpdate?()

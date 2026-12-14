@@ -137,7 +137,7 @@ MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK 
 
 在准备正式提交 `1.0.0` 前，按顺序核对：
 
-1. **确认 `WatchContinuitySession`（2.5.4 / 5.1.3）决策**：见 [app-review-notes.md](app-review-notes.md) 风险预案。
+1. **核对 Apple Watch「通话防断保护」开关**：已改为默认关闭 + 明确授权（手表「更多 → 通话防断保护」）；如正式审核仍对 `WKBackgroundModes: [workout-processing]` 提出 2.5.4 问询，按 [app-review-notes.md](app-review-notes.md) 应急预案处理。
 2. **合入 `chore/app-store-prep` 分支至 `main`**。
 3. **仅在明确准备发版时**，按 `AGENTS.md` 规则更新 `Config/App.xcconfig` 版本号（例如 `MARKETING_VERSION = 1.0.0`，递增 `CURRENT_PROJECT_VERSION`）。
 4. **使用 App Store 专用构建配置防止审核沙盒误弹 TestFlight 横幅**：

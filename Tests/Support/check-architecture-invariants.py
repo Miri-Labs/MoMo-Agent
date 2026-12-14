@@ -1458,13 +1458,20 @@ def main() -> int:
     # 29. Watch battery endurance (preserving HKWorkoutSession keep-alive), Today vertical scroll smoothness,
     #     and Mac Home DERP silent brownout auto-recovery invariants
     watch_continuity_swift = read("Apps/WatchApp/Platform/WatchContinuitySession.swift")
+    ensure_idx = watch_continuity_swift.rfind("func ensureActive()")
+    ensure_block = watch_continuity_swift[ensure_idx:ensure_idx + 900] if ensure_idx != -1 else ""
     check(
         "configuration.activityType = .mindAndBody" in watch_continuity_swift
         and "configuration.locationType = .indoor" in watch_continuity_swift
         and "HKWorkoutSession(" in watch_continuity_swift
         and "associatedWorkoutBuilder(" not in watch_continuity_swift
-        and "HKLiveWorkoutDataSource(" not in watch_continuity_swift,
-        "WatchContinuitySession.swift: must preserve indoor .mindAndBody HKWorkoutSession keep-alive without HKLiveWorkoutBuilder/HR collection wakeups",
+        and "HKLiveWorkoutDataSource(" not in watch_continuity_swift
+        and "func requestAuthorization()" in watch_continuity_swift
+        and ensure_idx != -1
+        and ".sharingAuthorized" in ensure_block
+        and "requestAuthorization(" not in ensure_block
+        and "guard continuityProtectionEnabled else { return false }" in watch_runtime_swift,
+        "WatchContinuitySession.swift / WatchRuntime.swift: must keep indoor .mindAndBody HKWorkoutSession strictly opt-in via continuityProtectionEnabled with explicit requestAuthorization (never prompting silently in ensureActive) and without HKLiveWorkoutBuilder/HR collection wakeups",
     )
     check(
         "history_audit_cursor" not in reconcile_swift

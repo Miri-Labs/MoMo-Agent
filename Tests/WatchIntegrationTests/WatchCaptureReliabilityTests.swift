@@ -703,6 +703,68 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         )
     }
 
+    func testContinuityProtectionIsOffByDefaultAndRequiresExplicitAuthorization() async throws {
+        let suite = "MoMoAgent.watch-continuity-test.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true)
+        for component in ["MoMoAgentSimulatorTests", UUID().uuidString] {
+            root.appendPathComponent(component, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let store = try RecordingStore(rootURL: root)
+        let controls = try ControlInbox(directory: root.appendingPathComponent("ControlInbox", isDirectory: true))
+        let transport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in throw ReliabilityTestError.unexpectedConnectivity },
+            preserveControl: { try controls.preserve($0) }, event: { _ in })
+        let audioSession = WatchAudioSession()
+        let spy = ContinuitySessionSpy()
+        let runtime = WatchRuntime(
+            store: store,
+            encoderDirectory: root.appendingPathComponent("Encoding", isDirectory: true),
+            sourceDeviceID: UUID(),
+            sourceBuild: "watch-continuity-opt-in-test",
+            controls: controls,
+            transport: transport,
+            audioSession: audioSession,
+            continuitySession: spy,
+            defaults: defaults
+        )
+        addTeardownBlock { @MainActor in
+            audioSession.close()
+        }
+
+        // Default must be OFF without triggering HealthKit prompts or starting workout sessions.
+        XCTAssertFalse(runtime.continuityProtectionEnabled)
+        XCTAssertEqual(spy.authRequests, 0)
+        XCTAssertEqual(spy.ensureActiveCalls, 0)
+
+        // Denied HealthKit authorization must keep toggle OFF and surface user guidance.
+        spy.nextAuthorizationResult = .denied
+        await runtime.setContinuityProtectionEnabled(true)
+        XCTAssertEqual(spy.authRequests, 1)
+        XCTAssertFalse(runtime.continuityProtectionEnabled)
+        XCTAssertFalse(defaults.bool(forKey: "momo.watch.continuityProtectionEnabled"))
+        XCTAssertNotNil(runtime.continuityNotice)
+        XCTAssertEqual(spy.ensureActiveCalls, 0)
+
+        // Authorized opt-in persists preference without error notice.
+        spy.nextAuthorizationResult = .authorized
+        await runtime.setContinuityProtectionEnabled(true)
+        XCTAssertEqual(spy.authRequests, 2)
+        XCTAssertTrue(runtime.continuityProtectionEnabled)
+        XCTAssertTrue(defaults.bool(forKey: "momo.watch.continuityProtectionEnabled"))
+        XCTAssertNil(runtime.continuityNotice)
+
+        // Turning toggle OFF persists false and stops any active continuity session.
+        await runtime.setContinuityProtectionEnabled(false)
+        XCTAssertFalse(runtime.continuityProtectionEnabled)
+        XCTAssertFalse(defaults.bool(forKey: "momo.watch.continuityProtectionEnabled"))
+        XCTAssertGreaterThanOrEqual(spy.stopCalls, 1)
+    }
+
     private func makeFixture(capacityReader: CaptureCapacityReader = .live) async throws -> ReliabilityFixture {
         var root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
@@ -860,5 +922,33 @@ private final class MaintenanceProbe: @unchecked Sendable {
 private enum ReliabilityTestError: Error {
     case timedOut(String), inputEndedWithoutRejection, captureStopped, invalidDirectory
     case unexpectedConnectivity, incompleteAudio, sqlite(Int32)
+}
+
+@MainActor
+private final class ContinuitySessionSpy: WatchContinuityManaging {
+    var isActive = false
+    var isAvailable = true
+    var onUpdate: (@MainActor () -> Void)?
+    var nextAuthorizationResult: WatchContinuityAuthorizationStatus = .authorized
+    var authRequests = 0
+    var ensureActiveCalls = 0
+    var stopCalls = 0
+
+    func requestAuthorization() async throws -> WatchContinuityAuthorizationStatus {
+        authRequests += 1
+        return nextAuthorizationResult
+    }
+
+    func ensureActive() async {
+        ensureActiveCalls += 1
+        isActive = true
+        onUpdate?()
+    }
+
+    func stop() async {
+        stopCalls += 1
+        isActive = false
+        onUpdate?()
+    }
 }
 #endif

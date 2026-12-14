@@ -45,7 +45,7 @@ All sensitive permissions are strictly optional, off by default, and requested o
 - Microphone & Background Audio (iPhone & Watch): Used strictly for user-initiated recording (Apple Watch or selected Bluetooth earphones) and voice input/voiceprint enrollment.
 - Camera: Used to scan the Mac pairing QR code and optionally take photos to attach to chat messages.
 - Local Network: Used for low-latency encrypted LAN sync between paired Apple Watch, iPhone, and Mac.
-- HealthKit (Optional): On iPhone, read-only sync of user-selected 7-day wellness metrics (sleep, workouts, Activity rings, steps, heart rate, HRV, SpO2, respiratory rate, environmental audio) to the user's own Mac for personal context. Never used for advertising, marketing, or data brokering. On Apple Watch, used only during user-started continuous capture and discarded upon stop without writing workout records.
+- HealthKit (Optional): On iPhone, read-only sync of user-selected 7-day wellness metrics (sleep, workouts, Activity rings, steps, heart rate, HRV, SpO2, respiratory rate, environmental audio) to the user's own Mac for personal context. Never used for advertising, marketing, or data brokering. On Apple Watch, Call-Interruption Protection is OFF by default and strictly opt-in under Watch -> More -> Call-Interruption Protection, with clear in-app disclosure before explicitly requesting HealthKit authorization. Watch recording works standalone without enabling it, and any optional session is discarded on stop without writing workouts to Apple Health.
 - Calendar & Reminders (Optional): Read-only sync of schedule and incomplete reminders to the user's paired Mac; never modified by the iPhone app.
 - Location & Motion (Optional): Low-power visit and transit activity context synced strictly to the user's own Mac; can be disabled or cleared anytime in Settings.
 - Background Processing / Fetch / Remote Notifications: Used to deliver queued audio/context sync to the paired Mac and receive APNs notifications for completed agent replies and reminders.
@@ -67,11 +67,11 @@ MoMo Agent 是一款面向 Apple Watch、iPhone 与 Apple Silicon Mac 的开源�
 > ⚠️ 以下两项在 TestFlight 公测审核时通常较宽松，但在 **App Store 正式审核** 时是高频重点检查项，请提前确认应对方案：
 
 ### 1. Apple Watch `HKWorkoutSession` + `WKBackgroundModes: [workout-processing]`（Guideline 2.5.4 & 5.1.3）
-- **现状**：`Apps/WatchApp/Platform/WatchContinuitySession.swift` 在手表录音期间启动一个 `.mindAndBody` 的 `HKWorkoutSession` 并在结束时丢弃（不写入健身记录），用于防止来电等音频中断杀掉录音进程；`Apps/WatchApp/Resources/Info.plist` 声明了 `WKBackgroundModes: [workout-processing]`。
-- **风险**：Apple App Review 2.5.4（多任务后台滥用）与 5.1.3（HealthKit 规范）明确禁止非健身/健康记录类 App 仅为了“后台保活”开启 `HKWorkoutSession` 或声明 `workout-processing`。文案里直接写明“仅用于防中断保活、结束后自动丢弃不写入健身记录”极易触发人工审核拒绝。
-- **预案建议**：
-  - **方案 A（稳妥首发）**：首发 App Store 版本前评估手表端是否仅靠 `UIBackgroundModes: [audio]` 即可稳定录制（去掉 `workout-processing` 与 `WatchContinuitySession` 的 `HKWorkoutSession` 保活，或在确认来电恢复表现可接受时关闭）；
-  - **方案 B（先提审观察 + 预留回退）**：先按现状提审一次；若收到 2.5.4 / 5.1.3 拒审回复，立即移除 Watch 的 `workout-processing` 与 `HKWorkoutSession` 保活（保留 iPhone 端合法的只读健康上下文读取），在 1 天内重新上传复审。
+- **当前实现（已改为默认关闭 + 明确授权开关）**：
+  - `WatchRuntime.continuityProtectionEnabled` 默认 `false`，首次点击手表开始录音**不会**静默申请 HealthKit 权限或启动 `HKWorkoutSession`，普通录音完全仅靠标准音频后台模式运行。
+  - 用户需主动进入手表端「更多 → 通话防断保护」，在阅读完整说明（含不写入任何健身记录、结束自动丢弃、关闭仍可正常录音）后手动打开开关，才会明确触发 Apple Health 体能训练权限弹窗；用户拒绝或关闭开关时自动回退并停止会话。
+- **残留审核风险与应急预案**：
+  - 尽管已满足默认关闭、明确告知与按需授权，但因 Watch `Info.plist` 仍声明 `WKBackgroundModes: [workout-processing]`，若 App Store 正式审核仍以 2.5.4 要求移除 `workout-processing`，可在 1 天内移除该后台模式声明并保留 iPhone 端合法的只读健康上下文后直接复审。
 
 ### 2. 伴侣型 App 的独立可用性与完整演示（Guideline 2.1 & 4.2）
 - **现状**：iPhone 端核心 AI 对话、今日专刊、转写与记忆依赖配对的 Mac 后端；未配对 Mac 时审核员只能体验引导页、手表/蓝牙录音、时间轴列表与设置。

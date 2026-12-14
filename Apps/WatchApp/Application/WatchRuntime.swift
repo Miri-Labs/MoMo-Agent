@@ -82,7 +82,11 @@ final class WatchRuntime {
     private(set) var pendingReceiver: ReceiverIdentity?
     private(set) var inputLevel: Float = 0
     private(set) var diagnostic: CaptureDiagnostic?
+    private(set) var continuityProtectionEnabled: Bool
     private(set) var continuityActive = false
+    private(set) var continuityBusy = false
+    private(set) var continuityNotice: String?
+    var continuityAvailable: Bool { continuitySession.isAvailable }
     var elapsedSeconds: Double { completedSeconds + (epochID == nil ? 0 : Double(observedFrames) / 16_000) }
     private var observedFrames: Int64 {
         max(captureState.capturedFrames, progressDelivery?.latest?.frames ?? 0)
@@ -103,6 +107,8 @@ final class WatchRuntime {
     @ObservationIgnored private var engine = AudioCaptureEngine()
     @ObservationIgnored private let audioSession: WatchAudioSession
     @ObservationIgnored private let continuitySession: any WatchContinuityManaging
+    @ObservationIgnored private let defaults: UserDefaults
+    private static let continuityProtectionDefaultsKey = "momo.watch.continuityProtectionEnabled"
     @ObservationIgnored private var startup: Task<Void, any Error>?
     @ObservationIgnored private var startupGeneration: UInt64?
     @ObservationIgnored private let diagnosticRunID = UUID()
@@ -220,6 +226,7 @@ final class WatchRuntime {
     #endif
 
     private var shouldUseContinuitySession: Bool {
+        guard continuityProtectionEnabled else { return false }
         #if DEBUG && targetEnvironment(simulator)
         return !simulatorTestCapture
         #else
@@ -231,12 +238,15 @@ final class WatchRuntime {
          controls: ControlInbox, transport: WatchConnectivityTransport, capacityReader: CaptureCapacityReader = .live,
          audioSession: WatchAudioSession = WatchAudioSession(),
          continuitySession: any WatchContinuityManaging = WatchContinuitySession(),
+         defaults: UserDefaults = .standard,
          archiveRecovery: @escaping @Sendable (RecordingStore) async throws -> RecordingRecoveryReport = { try await $0.recover() },
          recoverySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
          foregroundMaintenance: (@Sendable () -> Bool)? = nil) {
         self.store = store; self.encoderDirectory = encoderDirectory; self.sourceDeviceID = sourceDeviceID
         self.sourceBuild = sourceBuild; self.controls = controls; self.transport = transport
         self.capacityReader = capacityReader
+        self.defaults = defaults
+        self.continuityProtectionEnabled = defaults.bool(forKey: Self.continuityProtectionDefaultsKey)
         energyLog = CaptureEnergyLog(url: encoderDirectory.deletingLastPathComponent().appendingPathComponent("energy-diagnostic.json"))
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
         self.audioSession = audioSession
@@ -766,6 +776,48 @@ final class WatchRuntime {
         do { if !finalizing { try await finishEpoch(reason: .stopped) } } catch { if firstError == nil { firstError = error } }
         await continuitySession.stop()
         if let firstError { throw firstError }
+    }
+
+    func setContinuityProtectionEnabled(_ enabled: Bool) async {
+        guard !continuityBusy else { return }
+        continuityBusy = true
+        continuityNotice = nil
+        defer { continuityBusy = false }
+
+        guard enabled else {
+            continuityProtectionEnabled = false
+            defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
+            await continuitySession.stop()
+            return
+        }
+
+        do {
+            let status = try await continuitySession.requestAuthorization()
+            switch status {
+            case .authorized:
+                continuityProtectionEnabled = true
+                defaults.set(true, forKey: Self.continuityProtectionDefaultsKey)
+                if captureReady, !requiresStartTap, captureState.intent == .recording, shouldUseContinuitySession {
+                    await continuitySession.ensureActive()
+                }
+            case .denied:
+                continuityProtectionEnabled = false
+                defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
+                await continuitySession.stop()
+                continuityNotice = String(localized: "未获得「健康」体能训练权限。如需开启，请在手表「设置 → 健康 → MoMo Agent」中允许后重试。")
+            case .unavailable:
+                continuityProtectionEnabled = false
+                defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
+                continuityNotice = String(localized: "此设备不支持「健康」会话保护，仍可正常录音。")
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            continuityProtectionEnabled = false
+            defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
+            await continuitySession.stop()
+            continuityNotice = String(localized: "未能请求「健康」权限，请稍后重试。")
+        }
     }
 
     func confirmReceiverChange() async throws {

@@ -195,6 +195,17 @@ struct CaptureView: View {
                     }
                     Button("录音信息") { presentedSheet = .details }
                         .accessibilityIdentifier("capture.info")
+                    NavigationLink {
+                        WatchContinuitySettingsView(runtime: runtime)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("通话防断保护")
+                            Text(runtime.continuityProtectionEnabled ? "已开启" : "未开启")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("capture.continuitySettings")
                     Button("采集诊断") {
                         guard let session = runtime.sessionID ?? runtime.diagnostic?.sessionID else { return }
                         diagnosticSessionID = session
@@ -266,9 +277,9 @@ struct CaptureView: View {
                         .accessibilityValue(Duration.seconds(runtime.elapsedSeconds).formatted(.units(allowed: [.hours, .minutes, .seconds])))
                         .accessibilityIdentifier("capture.elapsed")
                     if runtime.captureActivity == .recording || runtime.captureActivity == .interrupted {
-                        Text(runtime.continuityActive ? "通话防断保护：已开启" : "通话防断保护：未开启")
+                        Text(continuityStatusLabel)
                             .font(.footnote)
-                            .foregroundStyle(runtime.continuityActive ? Color.secondary : Color.orange)
+                            .foregroundStyle(continuityStatusColor)
                             .accessibilityIdentifier("capture.continuity")
                     }
                     if canStopRecording {
@@ -333,6 +344,22 @@ struct CaptureView: View {
         .foregroundStyle(MoMoPalette.ink)
     }
 
+    private var continuityStatusLabel: String {
+        guard runtime.continuityProtectionEnabled else {
+            return String(localized: "通话防断保护：未开启")
+        }
+        return runtime.continuityActive
+            ? String(localized: "通话防断保护：已开启")
+            : String(localized: "通话防断保护：未生效")
+    }
+
+    private var continuityStatusColor: Color {
+        if runtime.continuityProtectionEnabled && !runtime.continuityActive {
+            return .orange
+        }
+        return .secondary
+    }
+
     private func diagnosticLabel(_ code: CaptureDiagnosticCode) -> String {
         switch code {
         case .started: String(localized: "已启动采集")
@@ -376,6 +403,48 @@ struct CaptureView: View {
     private enum CaptureSheet: String, Identifiable {
         case details, more, diagnostics
         var id: String { rawValue }
+    }
+}
+
+private struct WatchContinuitySettingsView: View {
+    let runtime: WatchRuntime
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("通话防断保护", isOn: Binding(
+                    get: { runtime.continuityProtectionEnabled },
+                    set: { enabled in
+                        Task { await runtime.setContinuityProtectionEnabled(enabled) }
+                    }
+                ))
+                .disabled(runtime.continuityBusy || (!runtime.continuityAvailable && !runtime.continuityProtectionEnabled))
+                .accessibilityIdentifier("capture.continuity.toggle")
+                if runtime.continuityBusy {
+                    HStack {
+                        ProgressView()
+                        Text("正在请求授权…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let notice = runtime.continuityNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("capture.continuity.notice")
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("默认关闭。开启前会明确申请 Apple「健康」体能训练会话授权，用于在来电等系统中断时尽量保持后台录音不断开。")
+                    Text("会话仅在录音期间运行，结束时自动丢弃，不会向「健康」写入体能训练或健康记录。关闭时仍可正常录音。")
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("通话防断保护")
+        .containerBackground(MoMoPalette.canvas, for: .navigation)
     }
 }
 
