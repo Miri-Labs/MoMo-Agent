@@ -10,6 +10,7 @@
 - [English Privacy Policy](privacy-policy.en.md)（对应线上 `https://momoagent.im/en/privacy/`）
 - [App Review 审核说明与风险预案](app-review-notes.md)（中英文审核备注、权限说明与 2.5.4 / 4.2 风险排查）
 - [App Store 上架全流程执行手册](app-store-launch-kit.md)（四语商店元数据、App Privacy 问卷逐项答案、年龄分级、出口合规、中国大陆 ICP 备案策略、审核演示视频脚本与发版命令）
+- [中国大陆 APP ICP 与合规备案指南](china-icp-and-compliance-guide.md)（`.im` 域名限制、iOS 证书公钥/指纹提取命令、ICP/公安/AIGC 备案路径）
 - [App Store 商店截图渲染脚本](render-app-store-screenshots.py)（基于官方 Apple 设备边框与最新原生界面生成 `zh-Hans`/`en-US`/`ja`/`ko` 四语 iPhone 6.9" `1320×2868` 与 Apple Watch `416×496` 截图）
 
 ## 代码与构建合规摘要
