@@ -84,7 +84,7 @@ data class ConversationMessage(
 data class ChatChoiceState(
     @SerialName("message_id") val messageID: String = "",
     @SerialName("card_key") val cardKey: String = "",
-    @SerialName("card_id") val cardID: String = "",
+    @SerialName("card_id") val cardID: String? = null,
     @SerialName("card_kind") val cardKind: String = "choice",
     @SerialName("card_topic") val cardTopic: String = "",
     @SerialName("card_title") val cardTitle: String = "",
@@ -278,6 +278,7 @@ data class ConversationSnapshot(
     @SerialName("provider_notice") val providerNotice: ProviderServiceNotice? = null,
     @SerialName("message_feedback") val messageFeedback: Map<String, String> = emptyMap(),
     @SerialName("choice_states") val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
+    @SerialName("feedback_server_ts") val feedbackServerTs: Double? = null,
 )
 
 @Serializable

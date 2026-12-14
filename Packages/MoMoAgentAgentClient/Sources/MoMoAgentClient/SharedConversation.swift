@@ -235,6 +235,22 @@ public struct ChoiceRespondResponse: Codable, Sendable, Equatable {
     public let choiceState: ChatChoiceState?
     public let run: AgentRun?
 
+    public init(
+        ok: Bool = true,
+        idempotent: Bool = false,
+        changed: Bool = false,
+        alreadyDecided: Bool = false,
+        choiceState: ChatChoiceState? = nil,
+        run: AgentRun? = nil
+    ) {
+        self.ok = ok
+        self.idempotent = idempotent
+        self.changed = changed
+        self.alreadyDecided = alreadyDecided
+        self.choiceState = choiceState
+        self.run = run
+    }
+
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true

@@ -427,14 +427,9 @@ def prompt(store, job):
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
         synth_acoustics = _acoustic_timeline_summary(store, now_ts)
         synth_proactive_fb = compute_proactive_engagement_feedback(store.directory.parent, now_ts=now_ts)
+        # Single-writer governance: Dream consumes chat_feedback strictly as read-only context;
+        # FeedbackConsolidator owns distilled_at cursors, side-table rules, and managed Markdown blocks.
         synth_chat_fb = build_dream_feedback_digest(store.directory.parent, now_ts=max(now_ts, win_end))
-        if isinstance(synth_chat_fb, dict) and int(synth_chat_fb.get("through_seq") or 0) > 0:
-            payload["chat_feedback_through_seq"] = int(synth_chat_fb["through_seq"])
-            with store.write():
-                store.db.execute(
-                    "UPDATE memory_reviews SET input=? WHERE id=?",
-                    (canonical(payload), job["id"]),
-                )
         evidence["final_synthesis_context"] = {
             "review_window": {
                 "since": win_start,
@@ -521,26 +516,4 @@ def finish_in_transaction(store, job, receipt):
             payload["chat_cursor"] = cursor
         store.db.execute("INSERT INTO memory_reviews(id,kind,input) VALUES(?,'dream',?)",
                          (continuation, canonical(payload)))
-    else:
-        fb_seq = payload.get("chat_feedback_through_seq")
-        if fb_seq is None:
-            fresh_row = store.db.execute("SELECT input FROM memory_reviews WHERE id=?", (job["id"],)).fetchone()
-            if fresh_row:
-                try:
-                    fb_seq = json.loads(fresh_row["input"]).get("chat_feedback_through_seq")
-                except Exception:
-                    fb_seq = None
-        if isinstance(fb_seq, int) and fb_seq > 0:
-            try:
-                from chat_feedback import mark_feedback_distilled
-
-                mark_feedback_distilled(
-                    store.directory.parent,
-                    through_seq=fb_seq,
-                    run_id=f"dream:{job['id']}",
-                    status="done" if receipt.get("outcome") == "updated" else "no_change",
-                    summary={"dream_review_id": job["id"], "outcome": receipt.get("outcome")},
-                )
-            except Exception:
-                pass
     return cursor

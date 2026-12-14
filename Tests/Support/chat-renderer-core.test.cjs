@@ -371,13 +371,41 @@ test('dual-form momo-choices supports binary decision cards, stable cardKey, and
     options: [{ id: 'go', label: '推进', reply: '发吧' }]
   }));
   assert.equal(binaryWithLegacyOpts.mode, 'binary');
+  assert.equal(binaryWithLegacyOpts.kind, 'decision');
   assert.equal(binaryWithLegacyOpts.options.length, 0);
   assert.equal(binaryWithLegacyOpts.reply, '发吧');
   assert.equal(core.resolveChoiceCardKey(binaryWithLegacyOpts, 2), 'card-2');
 
-  const emptyOptionsTitle = core.parseChoiceSpec(JSON.stringify({ title: '帮我加个日程提醒？' }));
-  assert.equal(emptyOptionsTitle.mode, 'binary');
+  // P2-3: only kind==='decision' goes binary; empty-options legacy/choice cards or reply-less decisions are dropped.
+  assert.equal(core.parseChoiceSpec(JSON.stringify({ title: '帮我加个日程提醒？' })), null);
+  assert.equal(core.parseChoiceSpec(JSON.stringify({ kind: 'choice', title: '无选项', options: [] })), null);
+  assert.equal(core.parseChoiceSpec(JSON.stringify({ kind: 'decision', title: '无 reply 坏卡' })), null);
   assert.equal(core.parseChoiceSpec('{}'), null);
+
+  // P1-1: host escalation action_confirm cards preserve kind='action_confirm' and mode='choice'.
+  const hostConfirm = core.parseChoiceSpec(JSON.stringify({
+    kind: 'action_confirm',
+    title: '是否确认继续？',
+    multi: false,
+    options: [{ label: '允许执行：git push', reply: '我确认授权执行这一项：[#a1b2c3d4e5f6] git push' }]
+  }));
+  assert.equal(hostConfirm.mode, 'choice');
+  assert.equal(hostConfirm.kind, 'action_confirm');
+  assert.equal(hostConfirm.options.length, 1);
+
+  // P1-8, P2-1, P2-9 static WebView contract assertions:
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  const chatCSS = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  const androidBridgeJS = fs.readFileSync(path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js'), 'utf8');
+  assert.ok(!chatJS.includes('> 400'), 'P2-1: optimistic thumbs-up must not rely on fragile 400ms timer');
+  assert.ok(chatJS.includes('feedbackSyncEpoch'), 'P2-1: optimistic thumbs-up settles via feedbackSyncEpoch');
+  assert.ok(chatJS.includes("action.dataset.action === 'copy'") && chatJS.includes("'copy-code'"), 'P1-8: Android copy & copy-code actions preserved');
+  assert.ok(chatCSS.includes(':root:not([data-platform="android"]) body'), 'P1-8: Android text selection must not be disabled');
+  assert.ok(androidBridgeJS.includes("dataset.platform = 'android'"), 'P1-8: android-bridge marks data-platform=android');
+  assert.ok(
+    androidBridgeJS.includes("'bubbleRegions'") && androidBridgeJS.includes("'pressedBubble'") && androidBridgeJS.includes("'syncEntryScroll'"),
+    'P2-9: android-bridge drops high-frequency iOS-only events'
+  );
 
   const multiChoice = core.parseChoiceSpec(JSON.stringify({
     topic: 'release',

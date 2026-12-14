@@ -73,8 +73,13 @@ _DELIVERY_LINE = re.compile(
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _CHOICE_FENCE_RE = re.compile(r"```momo-choices\s*[\s\S]*?```", re.IGNORECASE)
+_CHOICE_FENCE_CAPTURE_RE = re.compile(r"```momo-choices\s*([\s\S]*?)```", re.IGNORECASE)
+_CONFIRM_PREFIX_LITERAL = "我确认授权执行这一项："
 _HOST_GRANT_TOKEN_RE = re.compile(r"(我确认授权执行这一项：\s*)\[#[0-9a-f]{12}\]")
+_RAW_GRANT_TAG_RE = re.compile(r"\[#[0-9a-f]{12}\]")
 _FEEDBACK_CONTEXT_MAX_CHARS = 400
+_FEEDBACK_SINCE_DEFAULT_LIMIT = 500
+_FEEDBACK_SINCE_MAX_LIMIT = 1000
 _CONVERSATION_SCHEMA_LOCK = threading.Lock()
 _CONVERSATION_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
 
@@ -120,6 +125,9 @@ CREATE TABLE IF NOT EXISTS chat_choice_states(
     selected_json TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     reply_message_id TEXT,
+    reply_op TEXT,
+    reply_text TEXT NOT NULL DEFAULT '',
+    send_reply INTEGER NOT NULL DEFAULT 0,
     operation_id TEXT NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (message_id, card_key)
@@ -156,6 +164,9 @@ CREATE TABLE IF NOT EXISTS feedback_preference_proposals(
     evidence_quote TEXT NOT NULL,
     signature TEXT NOT NULL,
     status TEXT NOT NULL,
+    source_priority INTEGER NOT NULL DEFAULT 40,
+    bucket_topic TEXT NOT NULL DEFAULT '',
+    evidence_seqs_json TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL,
     decided_at REAL
 );
@@ -177,6 +188,9 @@ CREATE TABLE IF NOT EXISTS feedback_learned_rules(
     distinct_days INTEGER NOT NULL DEFAULT 1,
     last_evidenced_at REAL NOT NULL,
     user_edited INTEGER NOT NULL DEFAULT 0,
+    source_priority INTEGER NOT NULL DEFAULT 20,
+    evidence_seqs_json TEXT NOT NULL DEFAULT '{}',
+    bucket_topic TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -224,9 +238,109 @@ def _classify_message_origin(run_id: str | None, source_key: str | None) -> str:
     return "chat"
 
 
+def _is_action_confirm_text(text: str | None) -> bool:
+    if not text:
+        return False
+    raw = str(text)
+    return _CONFIRM_PREFIX_LITERAL in raw or bool(_RAW_GRANT_TAG_RE.search(raw))
+
+
+def _value_contains_action_confirm(value) -> bool:
+    if isinstance(value, str):
+        return _is_action_confirm_text(value)
+    if isinstance(value, dict):
+        return any(_value_contains_action_confirm(k) or _value_contains_action_confirm(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_value_contains_action_confirm(item) for item in value)
+    return False
+
+
+def _parse_momo_choices_blocks(content: str | None) -> list[dict]:
+    raw = str(content or "")
+    if "momo-choices" not in raw.lower():
+        return []
+    blocks: list[dict] = []
+    for match in _CHOICE_FENCE_CAPTURE_RE.finditer(raw):
+        try:
+            parsed = json.loads(match.group(1).strip())
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            blocks.append(parsed)
+    return blocks
+
+
+def _resolve_server_card_kind(
+    message_content: str | None,
+    *,
+    card_key: str,
+    card_id: str | None,
+    client_kind: str,
+    reply_text: str = "",
+    selected_labels: list[str] | tuple[str, ...] = (),
+    unselected_labels: list[str] | tuple[str, ...] = (),
+    card_title: str = "",
+) -> str:
+    """Authoritative server-side card_kind resolution; never trust client claims for host grant cards."""
+    if any(
+        _is_action_confirm_text(val)
+        for val in (reply_text, card_title, *selected_labels, *unselected_labels)
+    ):
+        return "action_confirm"
+    for idx, spec in enumerate(_parse_momo_choices_blocks(message_content)):
+        explicit_id = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
+        computed_key = explicit_id or f"card-{idx}"
+        if computed_key == card_key or (card_id and explicit_id and explicit_id == card_id):
+            spec_kind = str(spec.get("kind") or "").strip().lower()
+            if spec_kind == "action_confirm" or _value_contains_action_confirm(spec):
+                return "action_confirm"
+            if spec_kind in ("decision", "choice"):
+                return spec_kind
+            break
+    return client_kind
+
+
+def _classify_response_shape(content: str | None) -> str:
+    raw = str(content or "")
+    stripped = _CHOICE_FENCE_RE.sub("", raw).strip()
+    if not stripped:
+        return "concise"
+    if "```" in stripped:
+        return "code_block"
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if any(ln.startswith("|") and "|" in ln[1:] for ln in lines) and any(
+        re.match(r"^\|?[\s:-]+\|[\s|:-]+$", ln) for ln in lines
+    ):
+        return "table"
+    bullet_lines = sum(1 for ln in lines if re.match(r"^(?:[-*+•]|\d+[.)])\s+", ln))
+    if bullet_lines >= 2:
+        return "checklist"
+    if any(ln.startswith(("# ", "## ", "### ")) for ln in lines):
+        return "structured"
+    return "detailed" if len(stripped) >= 260 else "concise"
+
+
 def ensure_chat_feedback_schema(db: sqlite3.Connection) -> None:
-    """Idempotently create chat feedback & preference learning tables and indexes."""
+    """Idempotently create chat feedback & preference learning tables, indexes, and additive columns."""
     db.executescript(_CHAT_FEEDBACK_SCHEMA_SQL)
+    migrations = (
+        ("chat_choice_states", "reply_op", "TEXT"),
+        ("chat_choice_states", "reply_text", "TEXT NOT NULL DEFAULT ''"),
+        ("chat_choice_states", "send_reply", "INTEGER NOT NULL DEFAULT 0"),
+        ("feedback_preference_proposals", "source_priority", "INTEGER NOT NULL DEFAULT 40"),
+        ("feedback_preference_proposals", "bucket_topic", "TEXT NOT NULL DEFAULT ''"),
+        ("feedback_preference_proposals", "evidence_seqs_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("feedback_learned_rules", "source_priority", "INTEGER NOT NULL DEFAULT 20"),
+        ("feedback_learned_rules", "evidence_seqs_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("feedback_learned_rules", "bucket_topic", "TEXT NOT NULL DEFAULT ''"),
+    )
+    existing_by_table: dict[str, set[str]] = {}
+    for table, col, decl in migrations:
+        if table not in existing_by_table:
+            existing_by_table[table] = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if col not in existing_by_table[table]:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            existing_by_table[table].add(col)
 
 
 def _reply_lines(text: str) -> Iterator[tuple[str, bool]]:
@@ -730,7 +844,7 @@ class ProductStore:
         return {
             'message_id': row['message_id'],
             'card_key': row['card_key'],
-            'card_id': row['card_id'],
+            'card_id': row['card_id'] or '',
             'card_kind': str(selected.get('card_kind') or 'choice'),
             'card_topic': str(selected.get('card_topic') or ''),
             'card_title': str(selected.get('card_title') or ''),
@@ -750,11 +864,20 @@ class ProductStore:
             "SELECT content FROM messages WHERE role='user' AND seq < ? ORDER BY seq DESC LIMIT 1",
             (message_row['seq'],),
         ).fetchone()
+        raw_content = str(message_row['content'] or '')
+        card_topic = ''
+        for spec in _parse_momo_choices_blocks(raw_content):
+            topic = str(spec.get('topic') or spec.get('card_topic') or '').strip()
+            if topic:
+                card_topic = topic[:80]
+                break
         return {
             'user_prompt_excerpt': _compact_excerpt(prev_user['content'] if prev_user else ''),
-            'assistant_excerpt': _compact_excerpt(message_row['content'], strip_choices=True),
+            'assistant_excerpt': _compact_excerpt(raw_content, strip_choices=True),
             'source_key': str(message_row['source_key'] or '')[:160],
             'origin_kind': _classify_message_origin(message_row['run_id'], message_row['source_key']),
+            'card_topic': card_topic,
+            'response_shape': _classify_response_shape(raw_content),
         }
 
     def feedback_for_messages(self, message_ids) -> dict:
@@ -782,21 +905,40 @@ class ProductStore:
                 choice_states[key] = self._format_choice_state(row)
         return {'message_feedback': message_feedback, 'choice_states': choice_states}
 
-    def feedback_since(self, after_ts: float | None = None) -> dict:
-        """Single-connection full or incremental feedback/choice snapshot for cross-device sync."""
+    def feedback_watermark(self) -> float:
+        """Indexed O(1) latest feedback timestamp so snapshots initialize incremental sync cursors cleanly."""
+        row = self.db.execute(
+            """SELECT MAX(ts) FROM (
+                   SELECT MAX(updated_at) AS ts FROM chat_message_reactions
+                   UNION ALL
+                   SELECT MAX(updated_at) AS ts FROM chat_choice_states
+                   UNION ALL
+                   SELECT MAX(created_at) AS ts FROM chat_feedback_events
+               )"""
+        ).fetchone()
+        max_ts = float(row[0]) if row and row[0] is not None else 0.0
+        return max_ts if max_ts > 0.0 else time.time()
+
+    def feedback_since(self, after_ts: float | None = None, *, limit: int = _FEEDBACK_SINCE_DEFAULT_LIMIT) -> dict:
+        """Single-connection bounded full or incremental feedback/choice snapshot for cross-device sync."""
+        bounded_limit = max(1, min(_FEEDBACK_SINCE_MAX_LIMIT, int(limit or _FEEDBACK_SINCE_DEFAULT_LIMIT)))
         message_feedback: dict[str, str] = {}
         choice_states: dict[str, dict] = {}
         cleared_message_ids: list[str] = []
         max_ts = float(after_ts or 0.0)
         if after_ts is None or float(after_ts) <= 0.0:
             for row in self.db.execute(
-                "SELECT message_id, reaction, updated_at FROM chat_message_reactions"
+                "SELECT message_id, reaction, updated_at FROM chat_message_reactions ORDER BY updated_at DESC LIMIT ?",
+                (bounded_limit,),
             ):
                 if row['reaction']:
                     message_feedback[row['message_id']] = row['reaction']
                 if row['updated_at'] and row['updated_at'] > max_ts:
                     max_ts = float(row['updated_at'])
-            for row in self.db.execute("SELECT * FROM chat_choice_states"):
+            for row in self.db.execute(
+                "SELECT * FROM chat_choice_states ORDER BY updated_at DESC LIMIT ?",
+                (bounded_limit,),
+            ):
                 key = f"{row['message_id']}:{row['card_key']}"
                 choice_states[key] = self._format_choice_state(row)
                 if row['updated_at'] and row['updated_at'] > max_ts:
@@ -809,8 +951,8 @@ class ProductStore:
             }
         since = float(after_ts)
         for row in self.db.execute(
-            "SELECT message_id, reaction, updated_at FROM chat_message_reactions WHERE updated_at > ? ORDER BY updated_at ASC",
-            (since,),
+            "SELECT message_id, reaction, updated_at FROM chat_message_reactions WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?",
+            (since, bounded_limit),
         ):
             if row['reaction']:
                 message_feedback[row['message_id']] = row['reaction']
@@ -819,8 +961,8 @@ class ProductStore:
         cleared_candidates: list[str] = []
         for row in self.db.execute(
             "SELECT message_id, created_at FROM chat_feedback_events "
-            "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC",
-            (since,),
+            "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC LIMIT ?",
+            (since, bounded_limit),
         ):
             mid = row['message_id']
             if mid not in message_feedback:
@@ -829,18 +971,19 @@ class ProductStore:
                 max_ts = float(row['created_at'])
         if cleared_candidates:
             unique_cleared = list(dict.fromkeys(cleared_candidates))
-            placeholders = ','.join('?' for _ in unique_cleared)
-            still_active = {
-                r['message_id']
+            still_active: set[str] = set()
+            for start in range(0, len(unique_cleared), 450):
+                batch = unique_cleared[start : start + 450]
+                placeholders = ','.join('?' for _ in batch)
                 for r in self.db.execute(
                     f"SELECT message_id FROM chat_message_reactions WHERE message_id IN ({placeholders})",
-                    unique_cleared,
-                )
-            }
+                    batch,
+                ):
+                    still_active.add(r['message_id'])
             cleared_message_ids = [mid for mid in unique_cleared if mid not in still_active]
         for row in self.db.execute(
-            "SELECT * FROM chat_choice_states WHERE updated_at > ? ORDER BY updated_at ASC",
-            (since,),
+            "SELECT * FROM chat_choice_states WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?",
+            (since, bounded_limit),
         ):
             key = f"{row['message_id']}:{row['card_key']}"
             choice_states[key] = self._format_choice_state(row)
@@ -1005,6 +1148,28 @@ class ProductStore:
                 'updated_at': ts,
             }
 
+    @staticmethod
+    def _extract_recovery_reply(cur, *, fallback_reply_text: str = '', fallback_send_reply: bool = False) -> dict | None:
+        if cur is None or cur['status'] != 'submitted':
+            return None
+        row_keys = set(cur.keys())
+        stored_op = (cur['reply_op'] if 'reply_op' in row_keys else None) or ''
+        stored_text = (cur['reply_text'] if 'reply_text' in row_keys else None) or ''
+        stored_send = bool(cur['send_reply']) if 'send_reply' in row_keys else False
+        if stored_send and stored_op and stored_text.strip():
+            return {'reply_op': stored_op, 'reply_text': stored_text}
+        # Legacy rows written before reply_op/reply_text columns existed:
+        if not stored_op and fallback_send_reply and fallback_reply_text.strip():
+            rmid = str(cur['reply_message_id'] or '')
+            if rmid.startswith('user-'):
+                candidate_op = rmid[len('user-'):]
+                try:
+                    uuid.UUID(candidate_op)
+                except ValueError:
+                    return None
+                return {'reply_op': candidate_op, 'reply_text': fallback_reply_text}
+        return None
+
     def record_choice_decision(
         self,
         operation_id: str,
@@ -1021,6 +1186,9 @@ class ProductStore:
         unselected_labels=(),
         reason: str = '',
         reply_message_id: str | None = None,
+        reply_op: str | None = None,
+        reply_text: str = '',
+        send_reply: bool = False,
         update_reason: bool = False,
         device_id: str = 'local',
         now: float | None = None,
@@ -1034,17 +1202,21 @@ class ProductStore:
         ckey = str(card_key or '').strip()
         if not ckey or len(ckey) > 128 or any(ord(c) < 32 for c in ckey):
             raise ValueError('Invalid card_key')
-        clean_kind = str(card_kind or 'choice').strip().lower()
-        if clean_kind not in ('decision', 'choice', 'action_confirm'):
+        client_kind = str(card_kind or 'choice').strip().lower()
+        if client_kind not in ('decision', 'choice', 'action_confirm'):
             raise ValueError('Invalid card_kind')
         clean_topic = str(card_topic or '').strip()[:80]
-        clean_title = _redact_grant_tokens(str(card_title or '').strip())[:240]
+        raw_title = str(card_title or '').strip()
+        clean_title = _redact_grant_tokens(raw_title)[:240]
         clean_card_id = str(card_id).strip()[:128] if card_id else None
         clean_reason = _redact_grant_tokens(str(reason or '').strip())[:500]
         clean_device = str(device_id or 'local').strip()[:128] or 'local'
         opt_ids = [str(x).strip()[:128] for x in (selected_option_ids or ()) if str(x).strip()][:12]
-        sel_labels = [_redact_grant_tokens(str(x).strip())[:160] for x in (selected_labels or ()) if str(x).strip()][:12]
-        unsel_labels = [_redact_grant_tokens(str(x).strip())[:160] for x in (unselected_labels or ()) if str(x).strip()][:12]
+        raw_sel_labels = [str(x).strip() for x in (selected_labels or ()) if str(x).strip()][:12]
+        raw_unsel_labels = [str(x).strip() for x in (unselected_labels or ()) if str(x).strip()][:12]
+        sel_labels = [_redact_grant_tokens(x)[:160] for x in raw_sel_labels]
+        unsel_labels = [_redact_grant_tokens(x)[:160] for x in raw_unsel_labels]
+        raw_reply_text = str(reply_text or '')
         ts = float(time.time() if now is None else now)
 
         if not update_reason:
@@ -1058,13 +1230,21 @@ class ProductStore:
             if norm_disp and norm_disp not in ('decline', 'defer'):
                 raise ValueError('Invalid disposition')
 
+        expected_event_type = 'choice_reason_updated' if update_reason else 'choice_decided'
+
         with self.db:
             existing_event = self.db.execute(
                 'SELECT * FROM chat_feedback_events WHERE operation_id=?',
                 (op,),
             ).fetchone()
             if existing_event is not None:
-                if existing_event['message_id'] != mid or existing_event['card_key'] != ckey:
+                if (
+                    existing_event['message_id'] != mid
+                    or existing_event['card_key'] != ckey
+                    or existing_event['event_type'] != expected_event_type
+                    or (not update_reason and existing_event['disposition'] != norm_disp)
+                    or (update_reason and norm_disp and existing_event['disposition'] != norm_disp)
+                ):
                     raise web.HTTPConflict(reason='operation_conflict')
                 cur = self.db.execute(
                     'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
@@ -1072,12 +1252,16 @@ class ProductStore:
                 ).fetchone()
                 if cur is None:
                     raise web.HTTPConflict(reason='operation_conflict')
+                recovery = self._extract_recovery_reply(
+                    cur, fallback_reply_text=raw_reply_text, fallback_send_reply=send_reply
+                )
                 return {
                     'ok': True,
                     'idempotent': True,
                     'changed': False,
                     'already_decided': False,
                     'choice_state': self._format_choice_state(cur),
+                    **({'_recovery_reply': recovery} if recovery else {}),
                 }
 
             msg_row = self.db.execute(
@@ -1088,6 +1272,17 @@ class ProductStore:
                 raise LookupError('Message not found')
             if msg_row['role'] != 'assistant':
                 raise ValueError('Choice decisions are only supported on assistant messages')
+
+            clean_kind = _resolve_server_card_kind(
+                msg_row['content'],
+                card_key=ckey,
+                card_id=clean_card_id,
+                client_kind=client_kind,
+                reply_text=raw_reply_text,
+                selected_labels=raw_sel_labels,
+                unselected_labels=raw_unsel_labels,
+                card_title=raw_title,
+            )
 
             cur = self.db.execute(
                 'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
@@ -1106,10 +1301,13 @@ class ProductStore:
                         existing_selected = parsed
                 except (ValueError, TypeError):
                     existing_selected = {}
+                persisted_kind = str(existing_selected.get('card_kind') or clean_kind)
+                if persisted_kind != 'action_confirm' and clean_kind == 'action_confirm':
+                    persisted_kind = 'action_confirm'
                 ctx = self._freeze_feedback_context(msg_row)
                 event_payload = {
                     'card_id': cur['card_id'],
-                    'card_kind': str(existing_selected.get('card_kind') or clean_kind),
+                    'card_kind': persisted_kind,
                     'card_topic': str(existing_selected.get('card_topic') or clean_topic),
                     'card_title': str(existing_selected.get('card_title') or clean_title),
                     'selected_option_ids': list(existing_selected.get('selected_option_ids') or []),
@@ -1151,15 +1349,22 @@ class ProductStore:
                 }
 
             if cur is not None:
+                recovery = self._extract_recovery_reply(
+                    cur, fallback_reply_text=raw_reply_text, fallback_send_reply=send_reply
+                )
                 return {
                     'ok': True,
                     'idempotent': False,
                     'changed': False,
                     'already_decided': True,
                     'choice_state': self._format_choice_state(cur),
+                    **({'_recovery_reply': recovery} if recovery else {}),
                 }
 
             status = 'submitted' if norm_disp == 'proceed' else 'declined'
+            persist_send_reply = bool(norm_disp == 'proceed' and send_reply and reply_op and raw_reply_text.strip())
+            persisted_reply_op = reply_op if persist_send_reply else None
+            persisted_reply_text = raw_reply_text if persist_send_reply else ''
             selected_obj = {
                 'card_kind': clean_kind,
                 'card_topic': clean_topic,
@@ -1173,6 +1378,9 @@ class ProductStore:
                 'card_id': clean_card_id,
                 'reason': clean_reason,
                 'reply_message_id': reply_message_id if norm_disp == 'proceed' else None,
+                'reply_op': persisted_reply_op,
+                'reply_text': _redact_grant_tokens(persisted_reply_text)[:1000] if persist_send_reply else '',
+                'send_reply': persist_send_reply,
             }
             ctx = self._freeze_feedback_context(msg_row)
             self.db.execute(
@@ -1195,8 +1403,9 @@ class ProductStore:
             self.db.execute(
                 """INSERT INTO chat_choice_states(
                        message_id, card_key, card_id, disposition, status,
-                       selected_json, reason, reply_message_id, operation_id, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                       selected_json, reason, reply_message_id, reply_op, reply_text, send_reply,
+                       operation_id, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     mid,
                     ckey,
@@ -1206,6 +1415,9 @@ class ProductStore:
                     json.dumps(selected_obj, ensure_ascii=False, separators=(',', ':')),
                     clean_reason,
                     reply_message_id if norm_disp == 'proceed' else None,
+                    persisted_reply_op,
+                    persisted_reply_text,
+                    1 if persist_send_reply else 0,
                     op,
                     ts,
                 ),
@@ -1220,6 +1432,11 @@ class ProductStore:
                 'changed': True,
                 'already_decided': False,
                 'choice_state': self._format_choice_state(inserted_row),
+                **(
+                    {'_recovery_reply': {'reply_op': persisted_reply_op, 'reply_text': persisted_reply_text}}
+                    if persist_send_reply
+                    else {}
+                ),
             }
 
     def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None):

@@ -123,7 +123,12 @@ public final class RemoteTaskStore {
     public private(set) var sharedRunReplies: [String: RemoteReply] = [:]
     public private(set) var messageFeedback: [String: String] = [:]
     public private(set) var choiceStates: [String: ChatChoiceState] = [:]
+    public private(set) var feedbackSyncEpoch: Int = 0
     @ObservationIgnored public private(set) var feedbackServerTs: Double? = nil
+    public var supportsChatFeedback: Bool {
+        conversation?.capabilities.chatFeedback == true
+    }
+    @ObservationIgnored private var chatFeedbackCapabilityProbed = false
     @ObservationIgnored private var feedbackRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var feedbackRefreshPending = false
     @ObservationIgnored private var feedbackMutationCounter: UInt64 = 0
@@ -1402,7 +1407,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil)
+            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil || (self?.chatFeedbackCapabilityProbed == false && self?.conversation?.capabilities.chatFeedback == nil))
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -1914,6 +1919,7 @@ public final class RemoteTaskStore {
             // Older journals without a server receipt have no reliable unread boundary.
             lastSeenMessageSequence = max(lastSeenMessageSequence ?? found.readThrough ?? messageCursor, visibleReadSeq)
             conversation = found
+            chatFeedbackCapabilityProbed = true
             do { try persist(tasks: tasks, draft: draft) } catch { conversation = nil }
         } catch {
             // Legacy journals remain readable and reconcile their original run identities.
@@ -2061,6 +2067,10 @@ public final class RemoteTaskStore {
     public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID()) async -> Bool {
         let trimmedID = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { return false }
+        if conversation != nil && !supportsChatFeedback {
+            feedbackSyncEpoch &+= 1
+            return false
+        }
         let normalized: String? = (reaction == "thumbs_up") ? "thumbs_up" : nil
         let previous = messageFeedback[trimmedID]
         feedbackMutationCounter &+= 1
@@ -2082,6 +2092,7 @@ public final class RemoteTaskStore {
                 } else {
                     messageFeedback.removeValue(forKey: trimmedID)
                 }
+                feedbackSyncEpoch &+= 1
                 scheduleCheckpointSave()
             }
             return true
@@ -2093,6 +2104,7 @@ public final class RemoteTaskStore {
                 } else {
                     messageFeedback.removeValue(forKey: trimmedID)
                 }
+                feedbackSyncEpoch &+= 1
             }
             return false
         }
@@ -2106,9 +2118,6 @@ public final class RemoteTaskStore {
         guard !decision.messageID.isEmpty, !decision.cardKey.isEmpty else { return nil }
         let stateKey = "\(decision.messageID):\(decision.cardKey)"
         let previous = choiceStates[stateKey]
-        feedbackMutationCounter &+= 1
-        let token = feedbackMutationCounter
-        pendingChoiceMutations[stateKey] = token
         let optimisticStatus = decision.disposition == "proceed" ? "submitted" : "declined"
         let optimistic = ChatChoiceState(
             messageID: decision.messageID,
@@ -2127,6 +2136,41 @@ public final class RemoteTaskStore {
             operationID: operationID.uuidString.lowercased(),
             updatedAt: now().timeIntervalSince1970
         )
+
+        // Seamless downgrade when connected to an older Mac server without `capabilities.chat_feedback`.
+        if conversation != nil && !supportsChatFeedback {
+            let reply = decision.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if decision.disposition == "proceed", decision.sendReply, !reply.isEmpty {
+                do {
+                    try enqueueIndependentMessage(reply)
+                    choiceStates[stateKey] = optimistic
+                    feedbackSyncEpoch &+= 1
+                    scheduleCheckpointSave()
+                    await deliverPending(userInitiated: true)
+                    return ChoiceRespondResponse(
+                        ok: true,
+                        idempotent: false,
+                        changed: true,
+                        alreadyDecided: false,
+                        choiceState: optimistic,
+                        run: nil
+                    )
+                } catch {
+                    feedbackSyncEpoch &+= 1
+                    return nil
+                }
+            }
+            if !decision.updateReason {
+                choiceStates[stateKey] = optimistic
+                scheduleCheckpointSave()
+            }
+            feedbackSyncEpoch &+= 1
+            return nil
+        }
+
+        feedbackMutationCounter &+= 1
+        let token = feedbackMutationCounter
+        pendingChoiceMutations[stateKey] = token
         choiceStates[stateKey] = optimistic
         do {
             let response = try await request(source: "choiceRespond") {
@@ -2137,6 +2181,7 @@ public final class RemoteTaskStore {
                 if let authoritative = response.choiceState {
                     choiceStates[stateKey] = authoritative
                 }
+                feedbackSyncEpoch &+= 1
             }
             if let run = response.run, !run.runID.isEmpty {
                 _ = try? applyLiveRun(run)
@@ -2147,6 +2192,29 @@ public final class RemoteTaskStore {
             scheduleCheckpointSave()
             return response
         } catch {
+            // If capability discovery has not yet settled and an older server returns 404,
+            // downgrade proceed+sendReply seamlessly to quickReply instead of leaving cards unclickable.
+            if case AgentClientError.http(status: 404, _, _, _) = error,
+               decision.disposition == "proceed", decision.sendReply {
+                let reply = decision.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reply.isEmpty, (try? enqueueIndependentMessage(reply)) != nil {
+                    if pendingChoiceMutations[stateKey] == token {
+                        pendingChoiceMutations.removeValue(forKey: stateKey)
+                        choiceStates[stateKey] = optimistic
+                        feedbackSyncEpoch &+= 1
+                    }
+                    scheduleCheckpointSave()
+                    await deliverPending(userInitiated: true)
+                    return ChoiceRespondResponse(
+                        ok: true,
+                        idempotent: false,
+                        changed: true,
+                        alreadyDecided: false,
+                        choiceState: optimistic,
+                        run: nil
+                    )
+                }
+            }
             if pendingChoiceMutations[stateKey] == token {
                 pendingChoiceMutations.removeValue(forKey: stateKey)
                 if let previous {
@@ -2154,6 +2222,7 @@ public final class RemoteTaskStore {
                 } else {
                     choiceStates.removeValue(forKey: stateKey)
                 }
+                feedbackSyncEpoch &+= 1
             }
             return nil
         }
@@ -2962,6 +3031,9 @@ public final class RemoteTaskStore {
                 choiceStates: snapshotChoices,
                 pageMessageIDs: Set(value.messages.data.map(\.id))
             )
+            if let ts = value.feedbackServerTs {
+                feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+            }
             if !preservingReplay { eventCursor = value.cursor }
             snapshotRunsBefore = value.runsBefore
             if persistImmediately {

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import MoMoAgentClient
+import MoMoContracts
 
 struct DesktopMemory: View {
     private static let learnedPreferencesSelectionID = "__learned_preferences__"
@@ -125,7 +126,7 @@ struct DesktopMemory: View {
     private var showsLearnedPreferencesEntry: Bool {
         guard model.taskStore != nil else { return false }
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty || String(localized: "学到的偏好").localizedStandardContains(query)
+        return query.isEmpty || String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle).localizedStandardContains(query)
     }
 
     fileprivate func buildFlatEntries(tree: MemoryVaultTree, activeID: String?) -> [VaultSidebarEntry] {
@@ -171,7 +172,7 @@ struct DesktopMemory: View {
             if isCore && includeLearned {
                 emittedLearned = true
                 entries.append(.learnedPreferences(
-                    title: String(localized: "学到的偏好"),
+                    title: String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle),
                     activeCount: learnedPreferencesActiveCount,
                     isSelected: activeID == Self.learnedPreferencesSelectionID,
                     depth: childDepth
@@ -200,7 +201,7 @@ struct DesktopMemory: View {
             let expanded = isFolderExpanded("core")
             entries.append(.folder(
                 sectionID: "core",
-                title: String(localized: "核心记忆"),
+                title: String(localized: "核心记忆", bundle: AppLanguage.resourceBundle),
                 accentKind: "core",
                 depth: 0,
                 itemCount: 1,
@@ -208,7 +209,7 @@ struct DesktopMemory: View {
             ))
             if expanded {
                 entries.append(.learnedPreferences(
-                    title: String(localized: "学到的偏好"),
+                    title: String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle),
                     activeCount: learnedPreferencesActiveCount,
                     isSelected: activeID == Self.learnedPreferencesSelectionID,
                     depth: 1
@@ -476,13 +477,13 @@ struct DesktopMemory: View {
                 ZStack {
                     DesktopWindowDragRegion()
                     HStack(spacing: 6) {
-                        Text("核心记忆")
+                        Text("核心记忆", bundle: AppLanguage.resourceBundle)
                             .font(.system(size: 12.5))
                             .foregroundStyle(MoMoPalette.muted)
                         Text("›")
                             .font(.system(size: 12.5))
                             .foregroundStyle(MoMoPalette.muted.opacity(0.6))
-                        Text("学到的偏好")
+                        Text("学到的偏好", bundle: AppLanguage.resourceBundle)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(MoMoPalette.ink)
                         Spacer(minLength: 8)
@@ -490,8 +491,8 @@ struct DesktopMemory: View {
                             VaultIconButton(
                                 symbol: "xmark",
                                 isActive: false,
-                                help: String(localized: "关闭"),
-                                accessibilityLabel: String(localized: "关闭")
+                                help: String(localized: "关闭", bundle: AppLanguage.resourceBundle),
+                                accessibilityLabel: String(localized: "关闭", bundle: AppLanguage.resourceBundle)
                             ) {
                                 onClose()
                             }

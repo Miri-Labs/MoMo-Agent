@@ -31,6 +31,9 @@ COLD_ARCHIVE_DAYS = 45.0
 LOOKBACK_DAYS_DEFAULT = 30
 IDLE_CONSOLIDATE_MIN_EVENTS = 5
 IDLE_CONSOLIDATE_MAX_AGE_SECONDS = 24 * 3600
+CONSOLIDATE_FAILURE_BACKOFFS = (900.0, 3600.0, 21600.0)  # 15m -> 1h -> 6h
+CONSOLIDATE_DAILY_MAX_RUNS = 6
+CONSOLIDATE_POISON_THRESHOLD = 3
 
 THUMBS_UP_PROMOTE_MIN_DAYS = 2
 THUMBS_UP_PROMOTE_MIN_HITS = 2
@@ -55,6 +58,20 @@ SIGNAL_PRIORITY = {
     "implicit_engagement": 20,
 }
 
+# Rule source_priority hierarchy persisted on feedback_learned_rules.
+RULE_PRIORITY = {
+    "user_edited": 100,
+    "explicit_reason": 80,
+    "repeated_decision": 60,
+    "repeated_thumb": 40,
+    "implicit": 20,
+}
+
+MANAGED_BLOCK_START = "<!-- momo-fb:start -->"
+MANAGED_BLOCK_END = "<!-- momo-fb:end -->"
+ARCHIVE_BLOCK_START = "<!-- momo-fb-archive:start -->"
+ARCHIVE_BLOCK_END = "<!-- momo-fb-archive:end -->"
+
 _MANAGED_HEADING_BY_FILE = {
     "LEARNINGS.md": "## 学到的偏好",
     "PROACTIVE_PREFERENCES.md": "## 近期学到的互动偏好",
@@ -62,9 +79,25 @@ _MANAGED_HEADING_BY_FILE = {
 _COLD_ARCHIVE_HEADING = "## 历史归档"
 _HOT_STOP_HEADINGS = ("## 历史归档", "## 观察池", "## Archive", "## Archived", "## Observing")
 _RULE_MARKER_RE = re.compile(r"\s*<!--\s*momo-fb:([A-Za-z0-9_.:-]+)\s*-->\s*$")
+_ANY_RULE_MARKER_RE = re.compile(r"<!--\s*momo-fb:([A-Za-z0-9_.:-]+)\s*-->")
 _SOURCE_TAG_SUFFIX_RE = re.compile(r"\s*[（(](?:来自[^）)]{1,48}|已编辑)[）)]\s*$")
+_CONFIRM_PREFIX_LITERAL = "我确认授权执行这一项："
 _HOST_GRANT_TOKEN_RE = re.compile(r"(我确认授权执行这一项：\s*)\[#[0-9a-f]{12}\]")
+_RAW_GRANT_TAG_RE = re.compile(r"\[#[0-9a-f]{12}\]")
 _NON_WORD_NORM_RE = re.compile(r"[\s`*_~#>\-\[\]()（）【】「」『』\"'‘’“”。，、；：！？.,;:!?]+")
+_FENCED_JSON_ONLY_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$", re.IGNORECASE)
+
+_THUMB_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("code", ("代码", "函数", "报错", "异常", "编译", "单测", "提交", "分支", "pr", "bug", "sql", "api", "diff", "swift", "python", "kotlin")),
+    ("schedule", ("日程", "日历", "会议", "例会", "改期", "排期", "会邀", "参会", "17:00", "10:00", "明天", "会前")),
+    ("todo", ("待办", "提醒", "清单", "任务", "截止", "跟进", "闹钟", "备忘")),
+    ("summary", ("总结", "汇总", "纪要", "周报", "复盘", "要点", "结论", "梳理", "脉络", "晨报")),
+    ("recording", ("录音", "转录", "转写", "说话人", "声纹", "原音")),
+    ("writing", ("起草", "邮件", "回复", "文案", "润色", "草稿", "飞书", "私聊")),
+    ("research", ("调研", "对比", "方案", "架构", "分析", "评审", "评估", "排障", "根因")),
+    ("travel", ("航班", "机票", "高铁", "酒店", "行程", "出行", "路线", "打车")),
+    ("health", ("睡眠", "运动", "心率", "电量", "作息", "体检", "步数")),
+)
 
 CONSOLIDATION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -74,7 +107,7 @@ CONSOLIDATION_JSON_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["op"],
+                "required": ["op", "bucket_key"],
                 "properties": {
                     "op": {
                         "type": "string",
@@ -86,6 +119,8 @@ CONSOLIDATION_JSON_SCHEMA: dict[str, Any] = {
                             "supersede_rule",
                         ],
                     },
+                    "bucket_key": {"type": "string"},
+                    "topic": {"type": "string"},
                     "rule_id": {"type": "string"},
                     "old_rule_id": {"type": "string"},
                     "rule_text": {"type": "string"},
@@ -118,9 +153,106 @@ def _ensure_runtime_path() -> None:
 
 
 def _redact_grant_tokens(text: str) -> str:
-    if not text or "我确认授权执行这一项：" not in text:
+    if not text or _CONFIRM_PREFIX_LITERAL not in text:
         return text
     return _HOST_GRANT_TOKEN_RE.sub(r"\1[#redacted]", text)
+
+
+def _contains_action_confirm_marker(text: Any) -> bool:
+    if not text:
+        return False
+    raw = str(text)
+    return _CONFIRM_PREFIX_LITERAL in raw or "[#redacted]" in raw or bool(_RAW_GRANT_TAG_RE.search(raw))
+
+
+def _safe_int(value: Any, default: int = 0, *, min_val: int | None = None, max_val: int | None = None) -> int:
+    if isinstance(value, bool) or value is None:
+        result = int(default)
+    else:
+        try:
+            result = int(float(value))
+        except (ValueError, TypeError, OverflowError):
+            result = int(default)
+    if min_val is not None:
+        result = max(min_val, result)
+    if max_val is not None:
+        result = min(max_val, result)
+    return result
+
+
+def _parse_evidence_map(raw: str | None) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if isinstance(parsed, dict):
+        return {str(k): str(v) for k, v in parsed.items() if str(k).strip() and str(v).strip()}
+    if isinstance(parsed, list):
+        return {str(x): "unknown" for x in parsed if str(x).strip()}
+    return {}
+
+
+def _serialize_evidence_map(evidence_map: dict[str, str]) -> str:
+    ordered = dict(sorted(evidence_map.items()))
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+
+
+def _merge_evidence(
+    existing_map: dict[str, str],
+    incoming_map: dict[str, str],
+    *,
+    existing_hits: int = 0,
+    existing_days: int = 0,
+) -> tuple[dict[str, str], int, int, int]:
+    """Deterministically merge evidence ID->day maps so hit_count and distinct_days never inflate on reruns."""
+    added_count = sum(1 for k in incoming_map if k not in existing_map)
+    merged = {**existing_map, **incoming_map}
+    if existing_map:
+        hits = len(merged)
+        days = len({d for d in merged.values() if d and d != "unknown"}) or 1
+    else:
+        hits = (existing_hits + added_count) if existing_hits > 0 else len(merged)
+        inferred_days = len({d for d in merged.values() if d and d != "unknown"})
+        days = max(existing_days, inferred_days) if existing_days > 0 else max(1, inferred_days)
+    return merged, max(1, hits), max(1, days), added_count
+
+
+def _derive_thumb_topic(
+    origin: str,
+    *,
+    card_topic: str = "",
+    response_shape: str = "",
+    assistant_excerpt: str = "",
+    user_excerpt: str = "",
+) -> str:
+    """Assign a semantically discriminating topic bucket to thumbs-up signals so unrelated likes never collide."""
+    clean_origin = _NON_WORD_NORM_RE.sub("_", str(origin or "chat").strip()).strip("_").lower() or "chat"
+    clean_card = _NON_WORD_NORM_RE.sub("_", str(card_topic or "").strip()).strip("_").lower()
+    if clean_card:
+        return f"thumb:{clean_origin}:topic:{clean_card[:40]}"
+
+    combined = f"{assistant_excerpt} {user_excerpt}".lower()
+    domain = "general"
+    for candidate_domain, keywords in _THUMB_DOMAIN_RULES:
+        if any(kw in combined for kw in keywords):
+            domain = candidate_domain
+            break
+
+    shape = str(response_shape or "").strip().lower()
+    if shape not in ("code_block", "table", "checklist", "structured", "detailed", "concise"):
+        if "```" in assistant_excerpt:
+            shape = "code_block"
+        elif "|" in assistant_excerpt and "---" in assistant_excerpt:
+            shape = "table"
+        elif re.search(r"(?:^|\s)(?:[-*+•]|\d+[.)])\s+", assistant_excerpt):
+            shape = "checklist"
+        elif len(assistant_excerpt.strip()) >= 220:
+            shape = "detailed"
+        else:
+            shape = "concise"
+    return f"thumb:{clean_origin}:{domain}:{shape}"
 
 
 def _local_day_key(ts: float) -> str:
@@ -337,6 +469,16 @@ class ChatFeedbackSource:
 
         signals: list[FeedbackSignal] = []
 
+        # Collect non-action_confirm card topics per message_id so thumbs-up on card messages inherit semantic topic.
+        card_topic_by_mid: dict[str, str] = {}
+        for (mid, _ckey), entry in choice_events.items():
+            payload = entry["payload"]
+            if str(payload.get("card_kind") or "").strip().lower() == "action_confirm":
+                continue
+            ct = str(payload.get("card_topic") or "").strip()
+            if ct and mid not in card_topic_by_mid:
+                card_topic_by_mid[mid] = ct
+
         # Emit net-positive thumbs-up signals (strictly excluding cleared reactions).
         for mid, row in latest_reaction_event.items():
             if row["event_type"] != "reaction_set":
@@ -357,12 +499,20 @@ class ChatFeedbackSource:
             note = _redact_grant_tokens(str(payload.get("note") or "").strip())[:240]
             created = float(row["created_at"])
             context_excerpt = f"用户: {user_ex} | 回复: {assistant_ex}" if user_ex else assistant_ex
+            thumb_card_topic = str(ctx.get("card_topic") or card_topic_by_mid.get(mid) or "").strip()
+            thumb_topic = _derive_thumb_topic(
+                origin,
+                card_topic=thumb_card_topic,
+                response_shape=str(ctx.get("response_shape") or ""),
+                assistant_excerpt=assistant_ex,
+                user_excerpt=user_ex,
+            )
             signals.append(
                 FeedbackSignal(
                     source=self.name,
                     signal_type="thumbs_up",
                     disposition="positive",
-                    topic=f"style:{origin}",
+                    topic=thumb_topic,
                     summary=assistant_ex[:120] or "赞成助手回复",
                     reason=note,
                     context_excerpt=context_excerpt[:400],
@@ -382,8 +532,19 @@ class ChatFeedbackSource:
             row = entry["row"]
             payload = entry["payload"]
             ctx = entry["ctx"]
-            card_kind = str(payload.get("card_kind") or "choice")
+            card_kind = str(payload.get("card_kind") or "choice").strip().lower()
             if card_kind == "action_confirm":
+                continue
+            # Defense-in-depth: never learn from host escalation grant cards even if legacy rows had card_kind='choice'.
+            if any(
+                _contains_action_confirm_marker(val)
+                for val in (
+                    payload.get("reply_text"),
+                    payload.get("card_title"),
+                    *(payload.get("selected_labels") or ()),
+                    *(payload.get("unselected_labels") or ()),
+                )
+            ):
                 continue
             raw_disp = str(row["disposition"] or "").strip().lower()
             if raw_disp == "proceed":
@@ -654,8 +815,12 @@ class AggregatedBucket:
     decayed_score: float
     latest_ts: float
     priority_tier: int
+    disposition: str = ""  # "proceed" | "decline" | "defer" | "thumbs_up" | "auxiliary"
+    has_explicit_reason: bool = False
     explicit_reasons: list[str] = field(default_factory=list)
     samples: list[dict[str, Any]] = field(default_factory=list)
+    evidence_map: dict[str, str] = field(default_factory=dict)
+    evidence_seqs: list[int] = field(default_factory=list)
     promotion_eligible: bool = False
     observing_only: bool = False
     instance_decline: bool = False
@@ -668,14 +833,17 @@ class AggregatedBucket:
             "source": self.source,
             "category": self.category,
             "direction": self.direction,
+            "disposition": self.disposition,
             "topic": self.topic,
             "hit_count": self.hit_count,
             "distinct_days": self.distinct_days,
             "decayed_score": round(self.decayed_score, 3),
             "latest_ts": round(self.latest_ts, 3),
             "priority_tier": self.priority_tier,
+            "has_explicit_reason": self.has_explicit_reason,
             "explicit_reasons": list(self.explicit_reasons[:4]),
             "samples": list(self.samples[:4]),
+            "evidence_seqs": list(self.evidence_seqs[-16:]),
             "promotion_eligible": self.promotion_eligible,
             "observing_only": self.observing_only,
             "instance_decline": self.instance_decline,
@@ -699,6 +867,19 @@ class AggregationReport:
     repeated_decline_topics: list[AggregatedBucket]
     auxiliary_signals: list[AggregatedBucket]
 
+    def all_buckets_by_key(self) -> dict[str, AggregatedBucket]:
+        buckets: dict[str, AggregatedBucket] = {}
+        for group in (
+            self.promotion_candidates,
+            self.observing_items,
+            self.instance_declines,
+            self.repeated_decline_topics,
+            self.auxiliary_signals,
+        ):
+            for b in group:
+                buckets[b.key] = b
+        return buckets
+
     def to_digest(self, *, revoked_rules: list[dict[str, Any]] = (), active_rules: list[dict[str, Any]] = ()) -> dict[str, Any]:
         return {
             "through_seq": self.through_seq,
@@ -718,6 +899,8 @@ class AggregationReport:
                     "hit_count": r["hit_count"],
                     "distinct_days": r["distinct_days"],
                     "user_edited": bool(r["user_edited"]),
+                    "source_priority": _safe_int(r.get("source_priority"), RULE_PRIORITY["implicit"]),
+                    "bucket_topic": str(r.get("bucket_topic") or ""),
                 }
                 for r in active_rules[:16]
             ],
@@ -726,14 +909,22 @@ class AggregationReport:
                 for r in revoked_rules[:16]
             ],
             "guardrails": {
+                "bucket_key_required": "Every operation MUST include the exact `bucket_key` from the digest buckets above.",
                 "single_thumbs_up_policy": "Single reasonless thumbs-up stays in observing pool; NEVER promote directly.",
                 "cross_day_promotion": "Require >=2 distinct calendar days and >=2-3 same-direction hits, OR explicit decline reason.",
                 "instance_decline_policy": "Single reasonless decline is instance-scoped; only >=3 cross-day declines on same topic allow gentle frequency/threshold tuning (never permanent opt-out).",
-                "priority_pyramid": "user_explicit > choice_decline_reason > choice_repeated > thumbs_up_repeated > implicit_engagement",
+                "priority_pyramid": "user_edited > explicit_reason > repeated_decision > repeated_thumb > implicit",
                 "revoked_tombstone": "Never resurrect any rule listed in revoked_rules.",
                 "hot_budget_chars": {"LEARNINGS.md": LEARNINGS_HOT_MAX_CHARS, "PROACTIVE_PREFERENCES.md": PROACTIVE_PREFERENCES_HOT_MAX_CHARS},
             },
         }
+
+
+def _signal_evidence_id(sig: FeedbackSignal) -> str:
+    if sig.event_seq > 0:
+        return f"{sig.source}:{sig.event_seq}"
+    raw = f"{sig.source}|{sig.signal_type}|{sig.topic}|{sig.day_key}|{round(sig.created_at, 3)}|{sig.summary[:80]}"
+    return f"{sig.source}:h_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
 
 
 class FeedbackAggregator:
@@ -764,12 +955,6 @@ class FeedbackAggregator:
                 category = "decision"
             else:
                 category = "auxiliary"
-            # Skip candidates whose exact summary already matches a revoked tombstone.
-            if revoked_signatures and (
-                rule_signature("LEARNINGS.md", sig.summary) in revoked_signatures
-                or rule_signature("PROACTIVE_PREFERENCES.md", sig.summary) in revoked_signatures
-            ):
-                continue
             gkey = (sig.source, category, sig.disposition, sig.topic)
             grouped[gkey].append(sig)
 
@@ -780,7 +965,11 @@ class FeedbackAggregator:
         auxiliary_signals: list[AggregatedBucket] = []
 
         for (source, category, direction, topic), items in grouped.items():
-            items_sorted = sorted(items, key=lambda x: x.created_at)
+            items_sorted = sorted(items, key=lambda x: (x.created_at, x.event_seq))
+            evidence_map: dict[str, str] = {}
+            for x in items_sorted:
+                evidence_map[_signal_evidence_id(x)] = x.day_key
+            evidence_seqs = sorted({x.event_seq for x in items_sorted if x.event_seq > 0})
             distinct_days = len({x.day_key for x in items_sorted})
             hit_count = len(items_sorted)
             decayed = sum(
@@ -808,6 +997,23 @@ class FeedbackAggregator:
                 for x in items_sorted[-4:]
             ]
 
+            if category == "auxiliary":
+                bucket_disposition = "auxiliary"
+                has_explicit = bool(explicit_reasons)
+            elif category == "thumb":
+                bucket_disposition = "thumbs_up"
+                has_explicit = bool(explicit_reasons)
+            elif direction == "negative":
+                has_decline_sig = any(x.signal_type == "choice_decline" for x in items_sorted)
+                bucket_disposition = "decline" if has_decline_sig else "defer"
+                has_explicit = any(
+                    x.signal_type == "choice_decline" and len(x.reason.strip()) >= EXPLICIT_REASON_MIN_CHARS
+                    for x in items_sorted
+                )
+            else:
+                bucket_disposition = "proceed"
+                has_explicit = bool(explicit_reasons)
+
             bucket = AggregatedBucket(
                 key=f"{source}:{category}:{direction}:{topic}",
                 source=source,
@@ -819,8 +1025,12 @@ class FeedbackAggregator:
                 decayed_score=decayed,
                 latest_ts=latest_ts,
                 priority_tier=max_priority,
+                disposition=bucket_disposition,
+                has_explicit_reason=has_explicit,
                 explicit_reasons=explicit_reasons,
                 samples=samples,
+                evidence_map=evidence_map,
+                evidence_seqs=evidence_seqs,
                 undistilled_hits=undistilled_hits,
             )
 
@@ -920,6 +1130,76 @@ def _read_target_markdown(data_dir: Path, target_file: str) -> str | None:
         return None
 
 
+def _find_managed_block_bounds(lines: list[str], start_marker: str, end_marker: str) -> tuple[int | None, int | None]:
+    start_idx = next((i for i, ln in enumerate(lines) if ln.strip() == start_marker), None)
+    if start_idx is None:
+        return None, None
+    end_idx = next((i for i in range(start_idx + 1, len(lines)) if lines[i].strip() == end_marker), None)
+    if end_idx is None:
+        return None, None
+    return start_idx, end_idx
+
+
+def _ensure_managed_block(
+    lines: list[str],
+    *,
+    heading: str,
+    start_marker: str,
+    end_marker: str,
+    before_heading: str = "",
+    adopt_legacy_markers: bool = False,
+) -> tuple[list[str], int, int]:
+    """Ensure `start_marker` .. `end_marker` exists under `heading`; return `(lines, start_idx, end_idx)`."""
+    working = list(lines)
+    start_idx, end_idx = _find_managed_block_bounds(working, start_marker, end_marker)
+    if start_idx is not None and end_idx is not None:
+        return working, start_idx, end_idx
+
+    # Clean stray orphan delimiter lines before recreating a valid pair.
+    working = [ln for ln in working if ln.strip() not in (start_marker, end_marker)]
+
+    adopted: list[str] = []
+    if adopt_legacy_markers:
+        arch_idx = next((i for i, ln in enumerate(working) if ln.strip() == _COLD_ARCHIVE_HEADING), None)
+        limit = arch_idx if arch_idx is not None else len(working)
+        kept: list[str] = []
+        for idx, ln in enumerate(working):
+            if idx < limit and _ANY_RULE_MARKER_RE.search(ln):
+                adopted.append(ln)
+            else:
+                kept.append(ln)
+        working = kept
+
+    block = [start_marker, *adopted, end_marker]
+    h_idx = next((i for i, ln in enumerate(working) if ln.strip() == heading), None)
+    if h_idx is not None:
+        insert_at = h_idx + 1
+        while insert_at < len(working) and not working[insert_at].strip().startswith("## "):
+            insert_at += 1
+        while insert_at > h_idx + 1 and not working[insert_at - 1].strip():
+            insert_at -= 1
+        working[insert_at:insert_at] = block
+    elif before_heading:
+        b_idx = next((i for i, ln in enumerate(working) if ln.strip() == before_heading), None)
+        if b_idx is not None:
+            insertion = [heading, *block, ""]
+            if b_idx > 0 and working[b_idx - 1].strip():
+                insertion = [""] + insertion
+            working[b_idx:b_idx] = insertion
+        else:
+            if working and working[-1].strip():
+                working.append("")
+            working.extend([heading, *block])
+    else:
+        if working and working[-1].strip():
+            working.append("")
+        working.extend([heading, *block])
+
+    s_idx, e_idx = _find_managed_block_bounds(working, start_marker, end_marker)
+    assert s_idx is not None and e_idx is not None
+    return working, s_idx, e_idx
+
+
 def _upsert_rule_in_markdown(
     data_dir: Path,
     *,
@@ -929,7 +1209,7 @@ def _upsert_rule_in_markdown(
     source_tag: str,
     archived: bool = False,
 ) -> bool:
-    """Atomically upsert a managed preference rule in PROACTIVE_PREFERENCES.md, LEARNINGS.md, or USER.md."""
+    """Atomically upsert a managed preference rule under `.notebooks.lock` via `read_modify_write_notebook`."""
     if target_file not in ALLOWED_TARGET_FILES:
         raise ValueError(f"Unsupported target_file: {target_file}")
     from momo_memory import MoMoMemory
@@ -949,64 +1229,80 @@ def _upsert_rule_in_markdown(
                 res = store.add("user", entry_text)
             return bool(res.get("success"))
 
-    fpath = mem.memories_dir / target_file
-    if fpath.is_file():
-        existing = fpath.read_text(encoding="utf-8")
-    elif target_file == "PROACTIVE_PREFERENCES.md":
-        from life_pulse import DEFAULT_PROACTIVE_PREFERENCES_MD
-
-        existing = DEFAULT_PROACTIVE_PREFERENCES_MD
-    else:
-        existing = "# MoMo 学习日志\n\n## 学到的偏好\n"
-
     bullet = _format_managed_bullet(rule_id, rule_text, source_tag)
-    lines = existing.splitlines()
-    # Remove any prior occurrence of this rule_id first (supports moving between hot & archive sections).
-    filtered_lines: list[str] = [ln for ln in lines if marker not in ln]
 
-    target_heading = _COLD_ARCHIVE_HEADING if archived else _MANAGED_HEADING_BY_FILE[target_file]
-    heading_idx = next((i for i, ln in enumerate(filtered_lines) if ln.strip() == target_heading), None)
-    if heading_idx is None:
-        if filtered_lines and filtered_lines[-1].strip():
-            filtered_lines.append("")
-        filtered_lines.append(target_heading)
-        filtered_lines.append(bullet)
-    else:
-        insert_at = heading_idx + 1
-        while insert_at < len(filtered_lines) and not filtered_lines[insert_at].strip().startswith("## "):
-            insert_at += 1
-        while insert_at > heading_idx + 1 and not filtered_lines[insert_at - 1].strip():
-            insert_at -= 1
-        filtered_lines.insert(insert_at, bullet)
+    def _transform(existing: str | None) -> str:
+        if existing is not None and existing.strip():
+            base_text = existing
+        elif target_file == "PROACTIVE_PREFERENCES.md":
+            from life_pulse import DEFAULT_PROACTIVE_PREFERENCES_MD
 
-    new_body = "\n".join(filtered_lines).strip()
-    # Guardrail 6: enforce hard hot-injection budget by trimming oldest managed overflow into archive.
-    if not archived and target_file == "LEARNINGS.md":
-        new_body = _enforce_hot_section_budget(new_body, max_chars=LEARNINGS_HOT_MAX_CHARS, allow_archive=True)
-    elif not archived and target_file == "PROACTIVE_PREFERENCES.md":
-        new_body = _enforce_hot_section_budget(new_body, max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS, allow_archive=False)
+            base_text = DEFAULT_PROACTIVE_PREFERENCES_MD
+        else:
+            base_text = "# MoMo 学习日志\n\n## 学到的偏好\n"
 
-    res = mem.write_notebook("note", new_body, path=target_file, mode="replace")
+        # Remove any prior occurrence of this rule_id first (supports moving between hot & archive blocks).
+        lines = [ln for ln in base_text.splitlines() if marker not in ln]
+        if archived:
+            lines, _s, end_idx = _ensure_managed_block(
+                lines,
+                heading=_COLD_ARCHIVE_HEADING,
+                start_marker=ARCHIVE_BLOCK_START,
+                end_marker=ARCHIVE_BLOCK_END,
+            )
+            lines.insert(end_idx, bullet)
+        else:
+            lines, _s, end_idx = _ensure_managed_block(
+                lines,
+                heading=_MANAGED_HEADING_BY_FILE[target_file],
+                start_marker=MANAGED_BLOCK_START,
+                end_marker=MANAGED_BLOCK_END,
+                before_heading=_COLD_ARCHIVE_HEADING,
+                adopt_legacy_markers=True,
+            )
+            lines.insert(end_idx, bullet)
+
+        new_body = "\n".join(lines).strip()
+        if not archived and target_file == "LEARNINGS.md":
+            new_body = _enforce_hot_section_budget(new_body, max_chars=LEARNINGS_HOT_MAX_CHARS, allow_archive=True)
+        elif not archived and target_file == "PROACTIVE_PREFERENCES.md":
+            new_body = _enforce_hot_section_budget(new_body, max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS, allow_archive=False)
+        return new_body
+
+    res = mem.read_modify_write_notebook(target_file, _transform)
     return bool(res.get("success"))
 
 
 def _enforce_hot_section_budget(markdown: str, *, max_chars: int, allow_archive: bool) -> str:
-    """Keep the hot prefix under `max_chars`, demoting oldest managed bullets first."""
+    """Keep the hot prefix under `max_chars`, demoting oldest managed bullets while keeping block bounds intact."""
     lines = markdown.splitlines()
     archive_idx = next((i for i, ln in enumerate(lines) if ln.strip() == _COLD_ARCHIVE_HEADING), None)
     hot_lines = lines[:archive_idx] if archive_idx is not None else list(lines)
     cold_lines = lines[archive_idx:] if archive_idx is not None else []
     demoted: list[str] = []
     while len("\n".join(hot_lines).strip()) > max_chars:
-        # Prefer demoting oldest managed bullet line inside hot_lines.
-        managed_idx = next((i for i, ln in enumerate(hot_lines) if "<!-- momo-fb:" in ln), None)
+        managed_idx = next(
+            (
+                i
+                for i, ln in enumerate(hot_lines)
+                if _ANY_RULE_MARKER_RE.search(ln)
+                and ln.strip() not in (MANAGED_BLOCK_START, MANAGED_BLOCK_END)
+            ),
+            None,
+        )
         if managed_idx is None:
             break
         demoted.append(hot_lines.pop(managed_idx))
     if demoted and allow_archive:
-        if not cold_lines:
-            cold_lines = ["", _COLD_ARCHIVE_HEADING]
-        cold_lines.extend(demoted)
+        cold_lines, _as, a_end = _ensure_managed_block(
+            cold_lines,
+            heading=_COLD_ARCHIVE_HEADING,
+            start_marker=ARCHIVE_BLOCK_START,
+            end_marker=ARCHIVE_BLOCK_END,
+        )
+        for item in demoted:
+            cold_lines.insert(a_end, item)
+            a_end += 1
     merged = "\n".join(hot_lines).rstrip()
     if cold_lines:
         merged = merged + "\n\n" + "\n".join(cold_lines).lstrip()
@@ -1028,42 +1324,66 @@ def _remove_rule_from_markdown(
     marker = f"<!-- momo-fb:{rule_id} -->"
     if target_file == "USER.md":
         with mem.store() as store:
+            # Strict marker-only removal on USER.md so hand-written user entries are never touched.
             match = next((e for e in store.user_entries if marker in e), None)
-            if match is None and rule_text:
-                fp = _rule_text_fingerprint(rule_text)
-                match = next((e for e in store.user_entries if fp and fp in _rule_text_fingerprint(e)), None)
             if match is None:
                 return False
             res = store.remove("user", match)
             return bool(res.get("success"))
 
-    fpath = mem.memories_dir / target_file
-    if not fpath.is_file():
-        return False
-    existing = fpath.read_text(encoding="utf-8")
     fp = _rule_text_fingerprint(rule_text) if rule_text else ""
-    old_lines = existing.splitlines()
-    new_lines: list[str] = []
-    removed = False
-    for ln in old_lines:
-        if marker in ln:
-            removed = True
-            continue
-        if fp and ln.strip().startswith(("- ", "* ", "• ")) and _rule_text_fingerprint(ln) == fp:
-            removed = True
-            continue
-        new_lines.append(ln)
-    if not removed:
-        return False
-    new_body = "\n".join(new_lines).strip()
-    if not new_body:
-        new_body = f"# {Path(target_file).stem}"
-    res = mem.write_notebook("note", new_body, path=target_file, mode="replace")
-    return bool(res.get("success"))
+    removed_flag = False
+
+    def _transform(existing: str | None) -> str | None:
+        nonlocal removed_flag
+        if existing is None:
+            return None
+        old_lines = existing.splitlines()
+        new_lines: list[str] = []
+        in_managed = False
+        in_archive = False
+        for ln in old_lines:
+            stripped = ln.strip()
+            if stripped == MANAGED_BLOCK_START:
+                in_managed = True
+                new_lines.append(ln)
+                continue
+            if stripped == MANAGED_BLOCK_END:
+                in_managed = False
+                new_lines.append(ln)
+                continue
+            if stripped == ARCHIVE_BLOCK_START:
+                in_archive = True
+                new_lines.append(ln)
+                continue
+            if stripped == ARCHIVE_BLOCK_END:
+                in_archive = False
+                new_lines.append(ln)
+                continue
+            if marker in ln:
+                removed_flag = True
+                continue
+            # Fingerprint fallback is strictly scoped inside managed blocks so hand-written user bullets are never touched.
+            if (
+                (in_managed or in_archive)
+                and fp
+                and stripped.startswith(("- ", "* ", "• "))
+                and _rule_text_fingerprint(ln) == fp
+            ):
+                removed_flag = True
+                continue
+            new_lines.append(ln)
+        if not removed_flag:
+            return None
+        new_body = "\n".join(new_lines).strip()
+        return new_body or f"# {Path(target_file).stem}"
+
+    res = mem.read_modify_write_notebook(target_file, _transform)
+    return bool(res.get("success")) and removed_flag
 
 
 def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None) -> dict[str, int]:
-    """Detect user manual deletions or edits in Markdown memory files and write tombstones."""
+    """Detect user manual deletions/edits strictly when file is readable and managed block bounds remain intact."""
     ts = float(time.time() if now_ts is None else now_ts)
     conn = _open_conversation_db(Path(data_dir), readonly=False)
     if conn is None:
@@ -1084,42 +1404,86 @@ def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None)
             content = cache[tfile]
             rule_id = row["id"]
             marker = f"<!-- momo-fb:{rule_id} -->"
+            # Missing file or OSError -> NEVER bulk-revoke or write false tombstones.
             if content is None:
-                # Target file was manually deleted -> tombstone rule so it never resurrects.
-                with conn:
-                    conn.execute(
-                        "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
-                        (ts, rule_id),
-                    )
-                    conn.execute(
-                        """INSERT INTO feedback_revoked_rules(signature, rule_text, target_file, revoked_at)
-                           VALUES(?,?,?,?)
-                           ON CONFLICT(signature) DO UPDATE SET revoked_at=excluded.revoked_at""",
-                        (row["signature"], row["rule_text"], tfile, ts),
-                    )
-                revoked_count += 1
                 continue
 
-            matched_line = next((ln for ln in content.splitlines() if marker in ln), None)
+            if tfile == "USER.md":
+                if not content.strip():
+                    continue
+                matched_line = next((ln for ln in content.splitlines() if marker in ln), None)
+                if matched_line is not None:
+                    live_text = _strip_managed_bullet_text(matched_line)
+                    if live_text and _rule_text_fingerprint(live_text) != _rule_text_fingerprint(row["rule_text"]):
+                        new_sig = rule_signature(tfile, live_text)
+                        conflict = conn.execute(
+                            "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
+                            (new_sig, rule_id),
+                        ).fetchone()
+                        if conflict is None:
+                            with conn:
+                                conn.execute(
+                                    """UPDATE feedback_learned_rules
+                                       SET rule_text=?, signature=?, user_edited=1, source_priority=?,
+                                           source_tag='已编辑', updated_at=?
+                                       WHERE id=?""",
+                                    (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], ts, rule_id),
+                                )
+                            edited_count += 1
+                    continue
+                expected_fp = _rule_text_fingerprint(row["rule_text"])
+                still_present = bool(
+                    expected_fp
+                    and any(expected_fp in _rule_text_fingerprint(ln) for ln in content.splitlines() if ln.strip())
+                )
+                if not still_present:
+                    with conn:
+                        conn.execute(
+                            "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
+                            (ts, rule_id),
+                        )
+                        conn.execute(
+                            """INSERT INTO feedback_revoked_rules(signature, rule_text, target_file, revoked_at)
+                               VALUES(?,?,?,?)
+                               ON CONFLICT(signature) DO UPDATE SET revoked_at=excluded.revoked_at""",
+                            (row["signature"], row["rule_text"], tfile, ts),
+                        )
+                    revoked_count += 1
+                continue
+
+            lines = content.splitlines()
+            start_idx, end_idx = _find_managed_block_bounds(lines, MANAGED_BLOCK_START, MANAGED_BLOCK_END)
+            # Only inspect deletions/edits when managed block boundaries are intact (never bulk-revoke if block missing).
+            if start_idx is None or end_idx is None:
+                continue
+            managed_lines = lines[start_idx + 1 : end_idx]
+
+            matched_line = next((ln for ln in managed_lines if marker in ln), None)
             if matched_line is not None:
                 live_text = _strip_managed_bullet_text(matched_line)
                 if live_text and _rule_text_fingerprint(live_text) != _rule_text_fingerprint(row["rule_text"]):
                     new_sig = rule_signature(tfile, live_text)
-                    with conn:
-                        conn.execute(
-                            """UPDATE feedback_learned_rules
-                               SET rule_text=?, signature=?, user_edited=1, source_tag='已编辑', updated_at=?
-                               WHERE id=?""",
-                            (live_text[:400], new_sig, ts, rule_id),
-                        )
-                    edited_count += 1
+                    conflict = conn.execute(
+                        "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
+                        (new_sig, rule_id),
+                    ).fetchone()
+                    if conflict is None:
+                        with conn:
+                            conn.execute(
+                                """UPDATE feedback_learned_rules
+                                   SET rule_text=?, signature=?, user_edited=1, source_priority=?,
+                                       source_tag='已编辑', updated_at=?
+                                   WHERE id=?""",
+                                (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], ts, rule_id),
+                            )
+                        edited_count += 1
                 continue
 
-            # No marker found: check whether the plain normalized text still exists (user stripped HTML comment).
+            # Rule marker disappeared from an intact managed block: check whether plain text still exists in block.
             expected_fp = _rule_text_fingerprint(row["rule_text"])
             still_present = bool(
                 expected_fp
-                and any(expected_fp in _rule_text_fingerprint(ln) for ln in content.splitlines() if ln.strip())
+                and any(expected_fp in _rule_text_fingerprint(ln) for ln in managed_lines if ln.strip())
             )
             if not still_present:
                 with conn:
@@ -1135,6 +1499,17 @@ def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None)
                     )
                 revoked_count += 1
     return {"revoked": revoked_count, "edited": edited_count}
+
+
+def run_idle_maintenance(data_dir: str | Path, *, now_ts: float | None = None) -> dict[str, int]:
+    """Low-frequency idle maintenance for manual Markdown sync and 45-day stale archival (never called on GET)."""
+    base = Path(data_dir)
+    if not (base / "runtime" / "conversation.sqlite").is_file():
+        return {"revoked": 0, "edited": 0, "archived": 0}
+    ts = float(time.time() if now_ts is None else now_ts)
+    sync_res = sync_user_markdown_deletions(base, now_ts=ts)
+    archived = archive_stale_rules(base, now_ts=ts)
+    return {"revoked": sync_res["revoked"], "edited": sync_res["edited"], "archived": archived}
 
 
 def archive_stale_rules(
@@ -1186,21 +1561,49 @@ def archive_stale_rules(
 # ── 4. Dual-Mode Consolidator (Dream Synergy + Independent Idle Distillation) ─
 
 
-def _load_revoked_and_active(conn: sqlite3.Connection) -> tuple[set[str], list[dict[str, Any]], list[dict[str, Any]]]:
+def _load_revoked_and_active(
+    conn: sqlite3.Connection,
+) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]]]:
     revoked_rows = [
         dict(r)
         for r in conn.execute("SELECT signature, rule_text, target_file, revoked_at FROM feedback_revoked_rules").fetchall()
     ]
     revoked_sigs = {r["signature"] for r in revoked_rows}
+    revoked_fps: set[str] = set()
     for r in revoked_rows:
         revoked_sigs.add(rule_signature(r["target_file"], r["rule_text"]))
+        fp = _rule_text_fingerprint(r["rule_text"])
+        if fp:
+            revoked_fps.add(fp)
     active_rows = [
         dict(r)
         for r in conn.execute(
             "SELECT * FROM feedback_learned_rules WHERE status IN ('active', 'observing') ORDER BY updated_at DESC"
         ).fetchall()
     ]
-    return revoked_sigs, revoked_rows, active_rows
+    return revoked_sigs, revoked_fps, revoked_rows, active_rows
+
+
+def _matches_revoked_rule(
+    target_file: str,
+    candidate_text: str,
+    revoked_sigs: set[str],
+    revoked_fps: set[str],
+) -> bool:
+    if rule_signature(target_file, candidate_text) in revoked_sigs:
+        return True
+    fp = _rule_text_fingerprint(candidate_text)
+    return bool(fp and fp in revoked_fps)
+
+
+def _bucket_source_priority(bucket: AggregatedBucket) -> int:
+    if bucket.category == "decision" and bucket.disposition == "decline" and bucket.has_explicit_reason:
+        return RULE_PRIORITY["explicit_reason"]
+    if bucket.category == "decision":
+        return RULE_PRIORITY["repeated_decision"]
+    if bucket.category == "thumb":
+        return RULE_PRIORITY["repeated_thumb"]
+    return RULE_PRIORITY["implicit"]
 
 
 def build_dream_feedback_digest(
@@ -1210,19 +1613,12 @@ def build_dream_feedback_digest(
     registry: FeedbackSignalRegistry | None = None,
     lookback_days: int = LOOKBACK_DAYS_DEFAULT,
 ) -> dict[str, Any] | None:
-    """Build a bounded, guardrail-annotated feedback digest for Dream final_synthesis_context."""
+    """Build a pure read-only, bounded feedback digest for Dream final_synthesis_context."""
     base = Path(data_dir)
     if not (base / "runtime" / "conversation.sqlite").is_file():
         return None
     ts = float(time.time() if now_ts is None else now_ts)
     since_ts = ts - max(1, int(lookback_days)) * 86400.0
-
-    # Sync manual Markdown deletions and cold-archive stale rules before building digest.
-    try:
-        sync_user_markdown_deletions(base, now_ts=ts)
-        archive_stale_rules(base, now_ts=ts)
-    except Exception as exc:
-        log.warning("Dream feedback pre-sync failed: %s", type(exc).__name__)
 
     conn = _open_conversation_db(base, readonly=True)
     if conn is None:
@@ -1230,7 +1626,7 @@ def build_dream_feedback_digest(
     with closing(conn):
         if not _table_exists(conn, "chat_feedback_events"):
             return None
-        revoked_sigs, revoked_rows, active_rows = _load_revoked_and_active(conn)
+        revoked_sigs, _revoked_fps, revoked_rows, active_rows = _load_revoked_and_active(conn)
 
     reg = registry or DEFAULT_SIGNAL_REGISTRY
     signals = reg.collect_all(base, since_ts=since_ts, now_ts=ts)
@@ -1298,32 +1694,23 @@ def mark_feedback_distilled(
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Strictly parse a standalone top-level JSON object (or single fenced JSON block); reject prose embeds."""
     text = str(raw_text or "").strip()
     if not text:
         raise ValueError("Empty consolidation output")
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
+    fenced = _FENCED_JSON_ONLY_RE.fullmatch(text)
+    if fenced is not None:
+        candidate = fenced.group(1).strip()
+        if "```" in candidate:
+            raise ValueError("Multiple code fences are not accepted in consolidation output")
+        text = candidate
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch == "{":
-            try:
-                obj, _ = decoder.raw_decode(text, idx)
-                if isinstance(obj, dict):
-                    return obj
-            except json.JSONDecodeError:
-                continue
-    raise ValueError("No valid JSON object found in consolidation output")
+    except json.JSONDecodeError as exc:
+        raise ValueError("Consolidation output must be a standalone top-level JSON object") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Consolidation output must be a JSON object")
+    return parsed
 
 
 def _validate_consolidation_payload(data: Any) -> list[dict[str, Any]]:
@@ -1385,10 +1772,36 @@ class FeedbackConsolidator:
             ).fetchone()[0]
             if not undistilled_raw:
                 return False
-            last_row = conn.execute(
-                "SELECT created_at FROM feedback_distill_runs ORDER BY created_at DESC LIMIT 1"
-            ).fetchone()
-            last_at = float(last_row["created_at"]) if last_row else 0.0
+
+            # Daily LLM consolidation budget cap (AGY §6c anti-loop guardrail).
+            if _table_exists(conn, "feedback_distill_runs"):
+                day_runs = conn.execute(
+                    """SELECT COUNT(*) FROM feedback_distill_runs
+                       WHERE created_at >= ?
+                         AND (status IN ('done', 'failed', 'poisoned')
+                              OR COALESCE(json_extract(summary_json, '$.llm_invoked'), 0) = 1)""",
+                    (ts - 86400.0,),
+                ).fetchone()[0]
+                if int(day_runs or 0) >= CONSOLIDATE_DAILY_MAX_RUNS:
+                    return False
+
+                recent_runs = conn.execute(
+                    "SELECT status, through_seq, created_at FROM feedback_distill_runs ORDER BY created_at DESC LIMIT 10"
+                ).fetchall()
+                consecutive_failures = 0
+                for run_row in recent_runs:
+                    if str(run_row["status"] or "") == "failed":
+                        consecutive_failures += 1
+                    else:
+                        break
+                if consecutive_failures > 0:
+                    last_fail_at = float(recent_runs[0]["created_at"] or 0.0)
+                    backoff_idx = min(consecutive_failures - 1, len(CONSOLIDATE_FAILURE_BACKOFFS) - 1)
+                    if (ts - last_fail_at) < CONSOLIDATE_FAILURE_BACKOFFS[backoff_idx]:
+                        return False
+                last_at = float(recent_runs[0]["created_at"] or 0.0) if recent_runs else 0.0
+            else:
+                last_at = 0.0
 
         since_ts = ts - LOOKBACK_DAYS_DEFAULT * 86400.0
         chat_signals = ChatFeedbackSource().collect(base, since_ts=since_ts, now_ts=ts)
@@ -1398,6 +1811,36 @@ class FeedbackConsolidator:
         if effective_undistilled >= 1 and (ts - last_at) >= IDLE_CONSOLIDATE_MAX_AGE_SECONDS:
             return True
         return False
+
+    @staticmethod
+    def _refresh_active_rule_evidence_timestamps(
+        conn: sqlite3.Connection,
+        report: AggregationReport,
+    ) -> int:
+        """Refresh `last_evidenced_at` when fresh signals support an active rule's topic so ongoing rules never expire."""
+        buckets_by_topic: dict[str, list[AggregatedBucket]] = defaultdict(list)
+        for b in report.all_buckets_by_key().values():
+            if b.topic and b.undistilled_hits > 0:
+                buckets_by_topic[b.topic].append(b)
+        if not buckets_by_topic:
+            return 0
+        refreshed = 0
+        rows = conn.execute(
+            "SELECT id, bucket_topic, last_evidenced_at FROM feedback_learned_rules WHERE status='active' AND bucket_topic != ''"
+        ).fetchall()
+        with conn:
+            for row in rows:
+                matched = buckets_by_topic.get(str(row["bucket_topic"]))
+                if not matched:
+                    continue
+                newest = max(b.latest_ts for b in matched)
+                if newest > float(row["last_evidenced_at"] or 0.0):
+                    conn.execute(
+                        "UPDATE feedback_learned_rules SET last_evidenced_at=? WHERE id=?",
+                        (newest, row["id"]),
+                    )
+                    refreshed += 1
+        return refreshed
 
     def consolidate(
         self,
@@ -1412,6 +1855,8 @@ class FeedbackConsolidator:
         ts = float(time.time() if now_ts is None else now_ts)
         if not (base / "runtime" / "conversation.sqlite").is_file():
             return {"status": "no_change", "reason": "no_conversation_db"}
+        if stop is not None and stop.is_set():
+            return {"status": "cancelled", "reason": "stopped"}
 
         _ensure_runtime_path()
         if oneshot_runner is None:
@@ -1426,7 +1871,7 @@ class FeedbackConsolidator:
         conn = _open_conversation_db(base, readonly=False)
         assert conn is not None
         with closing(conn):
-            revoked_sigs, revoked_rows, active_rows = _load_revoked_and_active(conn)
+            revoked_sigs, revoked_fps, revoked_rows, active_rows = _load_revoked_and_active(conn)
             max_undistilled_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS mseq, COUNT(*) AS cnt FROM chat_feedback_events WHERE distilled_at IS NULL"
             ).fetchone()
@@ -1442,6 +1887,12 @@ class FeedbackConsolidator:
             revoked_signatures=revoked_sigs,
         )
 
+        # Refresh active rule evidence timestamps deterministically from fresh supporting signals.
+        ev_conn = _open_conversation_db(base, readonly=False)
+        if ev_conn is not None:
+            with closing(ev_conn):
+                self._refresh_active_rule_evidence_timestamps(ev_conn, report)
+
         if report.undistilled_effective_count == 0 and not force:
             # Advance cancelled-only events so they don't accumulate forever.
             if raw_undistilled_cnt > 0 and max_undistilled_seq > 0:
@@ -1449,7 +1900,7 @@ class FeedbackConsolidator:
                     base,
                     through_seq=max_undistilled_seq,
                     status="no_change",
-                    summary={"cancelled_only": raw_undistilled_cnt, "archived": archived_count},
+                    summary={"cancelled_only": raw_undistilled_cnt, "archived": archived_count, "llm_invoked": False},
                     now_ts=ts,
                 )
             return {
@@ -1458,6 +1909,9 @@ class FeedbackConsolidator:
                 "proposals_added": 0,
                 "rules_updated": 0,
             }
+
+        if stop is not None and stop.is_set():
+            return {"status": "cancelled", "reason": "stopped"}
 
         digest = report.to_digest(revoked_rules=revoked_rows, active_rules=active_rows)
         runner = oneshot_runner
@@ -1471,11 +1925,12 @@ class FeedbackConsolidator:
         system_prompt = (
             "你是 MoMo Agent 的个人偏好离线整理器。根据结构化用户反馈统计，产出极简、克制、非冗余的偏好维护操作 JSON。\n"
             "严格遵守以下硬规则：\n"
-            "1. 仅输出合法 JSON，顶层字段为 `operations`（数组）。\n"
-            "2. 单次无理由赞成（`observing_items`）只能产出 `add_observing`，绝不产出 `add_proposal`。\n"
-            "3. 单次无理由不推进（`instance_declines`）绝不产出永久禁用规则；仅当 `repeated_decline_topics`（跨多日 ≥3 次）或带明确 `explicit_reasons` 时才可提炼柔和降频/门槛规则。\n"
-            "4. 绝不复活 `revoked_rules` 中的任何规则；绝不削弱或覆盖 `user_edited=true` 的规则。\n"
-            "5. 优先 `strengthen_rule` / `supersede_rule` 合并重写已有规则，避免无限追加；每条 `rule_text` 控制在 15–60 字清晰自然中文。"
+            "1. 仅输出一个完整顶层合法 JSON 对象（不要在 JSON 外夹杂自然语言解释），顶层字段为 `operations`（数组）。\n"
+            "2. 每条操作必须填写 `bucket_key`，且必须精确引用摘要中对应桶的 `key` 字段。\n"
+            "3. 单次无理由赞成（`observing_items`）只能产出 `add_observing`，绝不产出 `add_proposal`。\n"
+            "4. 单次无理由不推进（`instance_declines`）绝不产出规则；仅当 `repeated_decline_topics`（跨多日 ≥3 次）或带明确 `explicit_reasons` 时才可提炼柔和降频/门槛规则。\n"
+            "5. 绝不复活 `revoked_rules` 中的任何规则；绝不削弱或覆盖 `user_edited=true` 或更高优先级的规则。\n"
+            "6. 优先 `strengthen_rule` / `supersede_rule` 合并重写已有规则，避免无限追加；每条 `rule_text` 控制在 15–60 字清晰自然中文。"
         )
         user_prompt = (
             "以下是近期已去重、经时间衰减与跨日门控统计后的反馈摘要（JSON）：\n"
@@ -1496,12 +1951,49 @@ class FeedbackConsolidator:
             parsed = resp.structured if isinstance(resp.structured, dict) else _extract_json_object(resp.text)
             operations = _validate_consolidation_payload(parsed)
         except Exception as exc:
+            if stop is not None and stop.is_set():
+                return {"status": "cancelled", "reason": "stopped"}
             log.warning("FeedbackConsolidator oneshot failed: %s", type(exc).__name__)
-            run_id = f"idle-fail-{uuid.uuid4().hex[:10]}"
             fail_conn = _open_conversation_db(base, readonly=False)
+            same_batch_fails = 1
             if fail_conn is not None:
-                with closing(fail_conn), fail_conn:
-                    fail_conn.execute(
+                with closing(fail_conn):
+                    recent = fail_conn.execute(
+                        "SELECT status, through_seq FROM feedback_distill_runs ORDER BY created_at DESC LIMIT 10"
+                    ).fetchall()
+                    prior_same = 0
+                    for r in recent:
+                        if str(r["status"] or "") == "failed" and int(r["through_seq"] or 0) == max_undistilled_seq:
+                            prior_same += 1
+                        else:
+                            break
+                    same_batch_fails = prior_same + 1
+
+            if same_batch_fails >= CONSOLIDATE_POISON_THRESHOLD and max_undistilled_seq > 0:
+                mark_feedback_distilled(
+                    base,
+                    through_seq=max_undistilled_seq,
+                    run_id=f"idle-poison-{uuid.uuid4().hex[:10]}",
+                    status="poisoned",
+                    summary={
+                        "error_type": type(exc).__name__,
+                        "consecutive_failures": same_batch_fails,
+                        "llm_invoked": True,
+                    },
+                    now_ts=ts,
+                )
+                return {
+                    "status": "poisoned",
+                    "error_type": type(exc).__name__,
+                    "through_seq": max_undistilled_seq,
+                    "consecutive_failures": same_batch_fails,
+                }
+
+            run_id = f"idle-fail-{uuid.uuid4().hex[:10]}"
+            fail_conn2 = _open_conversation_db(base, readonly=False)
+            if fail_conn2 is not None:
+                with closing(fail_conn2), fail_conn2:
+                    fail_conn2.execute(
                         """INSERT OR REPLACE INTO feedback_distill_runs(id, through_seq, event_count, status, summary_json, created_at)
                            VALUES(?,?,?,?,?,?)""",
                         (
@@ -1509,21 +2001,36 @@ class FeedbackConsolidator:
                             max_undistilled_seq,
                             0,
                             "failed",
-                            json.dumps({"error_type": type(exc).__name__}, separators=(",", ":")),
+                            json.dumps(
+                                {
+                                    "error_type": type(exc).__name__,
+                                    "consecutive_failures": same_batch_fails,
+                                    "llm_invoked": True,
+                                },
+                                separators=(",", ":"),
+                            ),
                             ts,
                         ),
                     )
-            return {"status": "failed", "error_type": type(exc).__name__}
+            return {
+                "status": "failed",
+                "error_type": type(exc).__name__,
+                "consecutive_failures": same_batch_fails,
+            }
+
+        if stop is not None and stop.is_set():
+            return {"status": "cancelled", "reason": "stopped"}
 
         applied = self._apply_operations(
             base,
             operations=operations,
             report=report,
             revoked_sigs=revoked_sigs,
+            revoked_fps=revoked_fps,
             now_ts=ts,
         )
         through_seq = max(max_undistilled_seq, report.through_seq)
-        summary = {**applied, "archived": archived_count}
+        summary = {**applied, "archived": archived_count, "llm_invoked": True}
         if through_seq > 0:
             mark_feedback_distilled(
                 base,
@@ -1542,12 +2049,11 @@ class FeedbackConsolidator:
         operations: list[dict[str, Any]],
         report: AggregationReport,
         revoked_sigs: set[str],
+        revoked_fps: set[str] | None = None,
         now_ts: float,
     ) -> dict[str, int]:
-        has_promotion_eligible = bool(report.promotion_candidates)
-        has_explicit_reason_candidate = any(
-            bool(b.explicit_reasons) and b.category == "decision" for b in report.promotion_candidates
-        )
+        buckets_by_key = report.all_buckets_by_key()
+        rev_fps = revoked_fps if revoked_fps is not None else set()
         stats = {
             "proposals_added": 0,
             "observing_added": 0,
@@ -1558,82 +2064,79 @@ class FeedbackConsolidator:
         assert conn is not None
         with closing(conn):
             for item in operations:
-                op = item["op"]
-                if op == "add_proposal":
-                    rule_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
-                    target_file = str(item.get("target_file") or "LEARNINGS.md").strip()
-                    category = str(item.get("category") or "thumb").strip().lower()
-                    source_tag = str(item.get("source_tag") or "来自近期反馈").strip()[:48]
-                    evidence_quote = _redact_grant_tokens(str(item.get("evidence_quote") or "").strip())[:300]
-                    if not rule_text or target_file not in ALLOWED_TARGET_FILES or category not in ("decision", "thumb"):
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    sig = rule_signature(target_file, rule_text)
-                    # Guardrail 5: tombstone blocks resurrection.
-                    if sig in revoked_sigs:
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    # Guardrail 2/3: downgrade to observing if aggregator found zero promotion-eligible buckets.
-                    if not has_promotion_eligible:
-                        self._upsert_observing_rule(
-                            conn,
-                            sig=sig,
-                            rule_text=rule_text,
-                            target_file=target_file,
-                            source_tag=source_tag,
-                            evidence_quote=evidence_quote,
-                            now_ts=now_ts,
-                        )
-                        stats["observing_added"] += 1
-                        continue
-                    # Explicit-reason decision rules sync atomically to Markdown + active side table;
-                    # high-impact style/proactive boundary proposals await user Remember/Ignore approval.
-                    is_explicit_direct = (
-                        bool(item.get("explicit_reason"))
-                        and has_explicit_reason_candidate
-                        and category == "decision"
+                try:
+                    self._apply_single_operation(
+                        conn,
+                        data_dir,
+                        item=item,
+                        buckets_by_key=buckets_by_key,
+                        revoked_sigs=revoked_sigs,
+                        revoked_fps=rev_fps,
+                        now_ts=now_ts,
+                        stats=stats,
                     )
-                    if is_explicit_direct:
-                        rule_id = self._upsert_active_rule(
-                            conn,
-                            data_dir,
-                            sig=sig,
-                            rule_text=rule_text,
-                            target_file=target_file,
-                            category="decision",
-                            source_tag=source_tag,
-                            evidence_quote=evidence_quote,
-                            hit_count=max(1, int(item.get("hit_delta") or 1)),
-                            distinct_days=max(1, int(item.get("distinct_days") or 1)),
-                            now_ts=now_ts,
-                        )
-                        if rule_id:
-                            stats["rules_updated"] += 1
-                    else:
-                        if self._insert_pending_proposal(
-                            conn,
-                            sig=sig,
-                            rule_text=rule_text,
-                            target_file=target_file,
-                            category=category,
-                            source_tag=source_tag,
-                            evidence_quote=evidence_quote,
-                            now_ts=now_ts,
-                        ):
-                            stats["proposals_added"] += 1
+                except Exception as exc:
+                    log.warning("FeedbackConsolidator skipped malformed op: %s", type(exc).__name__)
+                    stats["skipped_guardrail"] += 1
+        return stats
 
-                elif op == "add_observing":
-                    rule_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
-                    target_file = str(item.get("target_file") or "LEARNINGS.md").strip()
-                    source_tag = str(item.get("source_tag") or "观察中").strip()[:48]
-                    evidence_quote = _redact_grant_tokens(str(item.get("evidence_quote") or "").strip())[:300]
-                    if not rule_text or target_file not in ALLOWED_TARGET_FILES:
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    sig = rule_signature(target_file, rule_text)
-                    if sig in revoked_sigs:
-                        stats["skipped_guardrail"] += 1
-                        continue
+    def _apply_single_operation(
+        self,
+        conn: sqlite3.Connection,
+        data_dir: Path,
+        *,
+        item: dict[str, Any],
+        buckets_by_key: dict[str, AggregatedBucket],
+        revoked_sigs: set[str],
+        revoked_fps: set[str],
+        now_ts: float,
+        stats: dict[str, int],
+    ) -> None:
+        op = str(item.get("op") or "").strip()
+        bucket_key = str(item.get("bucket_key") or "").strip()
+        bucket = buckets_by_key.get(bucket_key)
+        if bucket is None:
+            stats["skipped_guardrail"] += 1
+            return
+
+        # Optional op-level topic claim must stay scoped to the cited bucket's topic.
+        claimed_topic = str(item.get("topic") or "").strip()
+        if claimed_topic and claimed_topic != bucket.topic:
+            stats["skipped_guardrail"] += 1
+            return
+
+        op_priority = _bucket_source_priority(bucket)
+
+        if op == "add_proposal":
+            rule_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
+            target_file = str(item.get("target_file") or "LEARNINGS.md").strip()
+            category = str(item.get("category") or "").strip().lower()
+            if not category:
+                category = "decision" if bucket.category == "decision" else "thumb"
+            source_tag = str(item.get("source_tag") or "来自近期反馈").strip()[:48]
+            evidence_quote = _redact_grant_tokens(str(item.get("evidence_quote") or "").strip())[:300]
+            if not rule_text or target_file not in ALLOWED_TARGET_FILES or category not in ("decision", "thumb"):
+                stats["skipped_guardrail"] += 1
+                return
+            # Category cannot escalate across bucket types (e.g., thumb bucket cannot pose as decision).
+            if bucket.category == "thumb" and category != "thumb":
+                stats["skipped_guardrail"] += 1
+                return
+            if bucket.category == "decision" and category != "decision":
+                stats["skipped_guardrail"] += 1
+                return
+            sig = rule_signature(target_file, rule_text)
+            # Guardrail 5: tombstone blocks resurrection across signature & normalized rule text.
+            if _matches_revoked_rule(target_file, rule_text, revoked_sigs, revoked_fps):
+                stats["skipped_guardrail"] += 1
+                return
+            # Guardrail 3: single reasonless instance_decline can NEVER produce a proposal or active rule.
+            if bucket.instance_decline:
+                stats["skipped_guardrail"] += 1
+                return
+            # Guardrail 2: per-bucket promotion gate; ineligible observing buckets downgrade strictly to observing.
+            if not bucket.promotion_eligible:
+                if bucket.observing_only:
                     self._upsert_observing_rule(
                         conn,
                         sig=sig,
@@ -1641,118 +2144,275 @@ class FeedbackConsolidator:
                         target_file=target_file,
                         source_tag=source_tag,
                         evidence_quote=evidence_quote,
+                        evidence_map=bucket.evidence_map,
+                        source_priority=op_priority,
+                        bucket_topic=bucket.topic,
                         now_ts=now_ts,
                     )
                     stats["observing_added"] += 1
+                else:
+                    stats["skipped_guardrail"] += 1
+                return
 
-                elif op == "strengthen_rule":
-                    rid = str(item.get("rule_id") or "").strip()
-                    row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                    if row is None or row["status"] == "revoked":
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    hit_delta = max(1, min(10, int(item.get("hit_delta") or 1)))
-                    new_hits = int(row["hit_count"]) + hit_delta
-                    new_days = max(int(row["distinct_days"]), int(item.get("distinct_days") or row["distinct_days"]))
-                    new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or row["evidence_quote"]).strip())[:300]
-                    new_tag = (
-                        row["source_tag"]
-                        if row["user_edited"]
-                        else str(item.get("source_tag") or row["source_tag"]).strip()[:48]
+            # Host hard guardrail: ONLY decline buckets with a host-verified explicit reason may bypass
+            # pending approval into active Markdown; ALL other promotion-eligible patterns (thumbs-up,
+            # repeated proceed, repeated reasonless declines, auxiliary) MUST go to pending proposals.
+            is_explicit_direct = (
+                bucket.category == "decision"
+                and bucket.disposition == "decline"
+                and bucket.has_explicit_reason
+            )
+            if is_explicit_direct:
+                rule_id = self._upsert_active_rule(
+                    conn,
+                    data_dir,
+                    sig=sig,
+                    rule_text=rule_text,
+                    target_file=target_file,
+                    category="decision",
+                    source_tag=source_tag,
+                    evidence_quote=evidence_quote,
+                    evidence_map=bucket.evidence_map,
+                    source_priority=op_priority,
+                    bucket_topic=bucket.topic,
+                    now_ts=now_ts,
+                )
+                if rule_id:
+                    stats["rules_updated"] += 1
+                else:
+                    stats["skipped_guardrail"] += 1
+            else:
+                if self._insert_pending_proposal(
+                    conn,
+                    sig=sig,
+                    rule_text=rule_text,
+                    target_file=target_file,
+                    category=category,
+                    source_tag=source_tag,
+                    evidence_quote=evidence_quote,
+                    evidence_map=bucket.evidence_map,
+                    source_priority=op_priority,
+                    bucket_topic=bucket.topic,
+                    now_ts=now_ts,
+                ):
+                    stats["proposals_added"] += 1
+
+        elif op == "add_observing":
+            if bucket.instance_decline:
+                stats["skipped_guardrail"] += 1
+                return
+            rule_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
+            target_file = str(item.get("target_file") or "LEARNINGS.md").strip()
+            source_tag = str(item.get("source_tag") or "观察中").strip()[:48]
+            evidence_quote = _redact_grant_tokens(str(item.get("evidence_quote") or "").strip())[:300]
+            if not rule_text or target_file not in ALLOWED_TARGET_FILES:
+                stats["skipped_guardrail"] += 1
+                return
+            sig = rule_signature(target_file, rule_text)
+            if _matches_revoked_rule(target_file, rule_text, revoked_sigs, revoked_fps):
+                stats["skipped_guardrail"] += 1
+                return
+            self._upsert_observing_rule(
+                conn,
+                sig=sig,
+                rule_text=rule_text,
+                target_file=target_file,
+                source_tag=source_tag,
+                evidence_quote=evidence_quote,
+                evidence_map=bucket.evidence_map,
+                source_priority=op_priority,
+                bucket_topic=bucket.topic,
+                now_ts=now_ts,
+            )
+            stats["observing_added"] += 1
+
+        elif op == "strengthen_rule":
+            # Host hard guardrail: strengthen_rule strictly requires a promotion-eligible bucket.
+            if not bucket.promotion_eligible:
+                stats["skipped_guardrail"] += 1
+                return
+            rid = str(item.get("rule_id") or "").strip()
+            row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            if row is None or row["status"] == "revoked":
+                stats["skipped_guardrail"] += 1
+                return
+            existing_map = _parse_evidence_map(row["evidence_seqs_json"])
+            merged_map, new_hits, new_days, added_count = _merge_evidence(
+                existing_map,
+                bucket.evidence_map,
+                existing_hits=_safe_int(row["hit_count"], 1, min_val=1),
+                existing_days=_safe_int(row["distinct_days"], 1, min_val=1),
+            )
+            existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"])
+            new_prio = max(existing_prio, op_priority)
+            new_topic = str(row["bucket_topic"] or bucket.topic)
+            new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or row["evidence_quote"]).strip())[:300]
+            new_tag = (
+                row["source_tag"]
+                if int(row["user_edited"]) == 1
+                else str(item.get("source_tag") or row["source_tag"]).strip()[:48]
+            )
+            new_evidenced_at = max(float(row["last_evidenced_at"] or 0.0), bucket.latest_ts)
+            if added_count > 0 or not existing_map:
+                with conn:
+                    conn.execute(
+                        """UPDATE feedback_learned_rules
+                           SET hit_count=?, distinct_days=?, last_evidenced_at=?,
+                               evidence_quote=?, source_tag=?, source_priority=?,
+                               evidence_seqs_json=?, bucket_topic=?, updated_at=?
+                           WHERE id=?""",
+                        (
+                            new_hits,
+                            new_days,
+                            new_evidenced_at,
+                            new_quote,
+                            new_tag,
+                            new_prio,
+                            _serialize_evidence_map(merged_map),
+                            new_topic,
+                            now_ts,
+                            rid,
+                        ),
                     )
-                    with conn:
-                        conn.execute(
-                            """UPDATE feedback_learned_rules
-                               SET hit_count=?, distinct_days=?, last_evidenced_at=?,
-                                   evidence_quote=?, source_tag=?, updated_at=?
-                               WHERE id=?""",
-                            (new_hits, new_days, now_ts, new_quote, new_tag, now_ts, rid),
-                        )
-                    if row["status"] == "active":
-                        _upsert_rule_in_markdown(
-                            data_dir,
-                            target_file=row["target_file"],
-                            rule_id=rid,
-                            rule_text=row["rule_text"],
-                            source_tag=new_tag,
-                        )
-                        stats["rules_updated"] += 1
-                    elif row["status"] == "observing" and new_days >= THUMBS_UP_PROMOTE_MIN_DAYS and new_hits >= THUMBS_UP_PROMOTE_MIN_HITS:
-                        if self._insert_pending_proposal(
-                            conn,
-                            sig=row["signature"],
-                            rule_text=row["rule_text"],
-                            target_file=row["target_file"],
-                            category="thumb" if row["category"] == "observing" else row["category"],
-                            source_tag=new_tag,
-                            evidence_quote=new_quote,
-                            now_ts=now_ts,
-                        ):
-                            stats["proposals_added"] += 1
-
-                elif op == "weaken_rule":
-                    rid = str(item.get("rule_id") or "").strip()
-                    row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                    if row is None or row["status"] != "active" or int(row["user_edited"]) == 1:
-                        # Guardrail 4: never weaken user-edited rules via automatic inference.
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    with conn:
-                        conn.execute(
-                            "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=?",
-                            (now_ts, rid),
-                        )
-                    _remove_rule_from_markdown(
+                if row["status"] == "active":
+                    _upsert_rule_in_markdown(
                         data_dir,
                         target_file=row["target_file"],
                         rule_id=rid,
                         rule_text=row["rule_text"],
+                        source_tag=new_tag,
                     )
                     stats["rules_updated"] += 1
+            if (
+                row["status"] == "observing"
+                and new_days >= THUMBS_UP_PROMOTE_MIN_DAYS
+                and new_hits >= THUMBS_UP_PROMOTE_MIN_HITS
+            ):
+                if self._insert_pending_proposal(
+                    conn,
+                    sig=row["signature"],
+                    rule_text=row["rule_text"],
+                    target_file=row["target_file"],
+                    category="thumb" if row["category"] == "observing" else row["category"],
+                    source_tag=new_tag,
+                    evidence_quote=new_quote,
+                    evidence_map=merged_map,
+                    source_priority=new_prio,
+                    bucket_topic=new_topic,
+                    now_ts=now_ts,
+                ):
+                    stats["proposals_added"] += 1
 
-                elif op == "supersede_rule":
-                    old_rid = str(item.get("old_rule_id") or item.get("rule_id") or "").strip()
-                    new_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
-                    old_row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (old_rid,)).fetchone()
-                    if old_row is None or not new_text or int(old_row["user_edited"]) == 1:
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    target_file = str(item.get("target_file") or old_row["target_file"]).strip()
-                    if target_file not in ALLOWED_TARGET_FILES:
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    new_sig = rule_signature(target_file, new_text)
-                    if new_sig in revoked_sigs:
-                        stats["skipped_guardrail"] += 1
-                        continue
-                    new_tag = str(item.get("source_tag") or old_row["source_tag"]).strip()[:48]
-                    new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or old_row["evidence_quote"]).strip())[:300]
-                    if old_row["target_file"] != target_file:
-                        _remove_rule_from_markdown(
-                            data_dir,
-                            target_file=old_row["target_file"],
-                            rule_id=old_rid,
-                            rule_text=old_row["rule_text"],
-                        )
-                    with conn:
-                        conn.execute(
-                            """UPDATE feedback_learned_rules
-                               SET signature=?, rule_text=?, target_file=?, source_tag=?,
-                                   evidence_quote=?, last_evidenced_at=?, updated_at=?
-                               WHERE id=?""",
-                            (new_sig, new_text, target_file, new_tag, new_quote, now_ts, now_ts, old_rid),
-                        )
-                    if old_row["status"] == "active":
-                        _upsert_rule_in_markdown(
-                            data_dir,
-                            target_file=target_file,
-                            rule_id=old_rid,
-                            rule_text=new_text,
-                            source_tag=new_tag,
-                        )
-                    stats["rules_updated"] += 1
+        elif op == "weaken_rule":
+            rid = str(item.get("rule_id") or "").strip()
+            row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"]) if row is not None else 0
+            if (
+                row is None
+                or row["status"] != "active"
+                or int(row["user_edited"]) == 1
+                or op_priority < existing_prio
+            ):
+                # Guardrail 4 & P2-6: never weaken user-edited or higher-priority rules with lower-priority evidence.
+                stats["skipped_guardrail"] += 1
+                return
+            with conn:
+                conn.execute(
+                    "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=?",
+                    (now_ts, rid),
+                )
+            _remove_rule_from_markdown(
+                data_dir,
+                target_file=row["target_file"],
+                rule_id=rid,
+                rule_text=row["rule_text"],
+            )
+            stats["rules_updated"] += 1
 
-        return stats
+        elif op == "supersede_rule":
+            if not bucket.promotion_eligible:
+                stats["skipped_guardrail"] += 1
+                return
+            old_rid = str(item.get("old_rule_id") or item.get("rule_id") or "").strip()
+            new_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
+            old_row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (old_rid,)).fetchone()
+            existing_prio = _safe_int(old_row["source_priority"], RULE_PRIORITY["implicit"]) if old_row is not None else 0
+            if (
+                old_row is None
+                or not new_text
+                or int(old_row["user_edited"]) == 1
+                or op_priority < existing_prio
+            ):
+                stats["skipped_guardrail"] += 1
+                return
+            target_file = str(item.get("target_file") or old_row["target_file"]).strip()
+            if target_file not in ALLOWED_TARGET_FILES:
+                stats["skipped_guardrail"] += 1
+                return
+            new_sig = rule_signature(target_file, new_text)
+            if _matches_revoked_rule(target_file, new_text, revoked_sigs, revoked_fps):
+                stats["skipped_guardrail"] += 1
+                return
+            # Prevent UNIQUE(signature) IntegrityError when new signature collides with another existing rule.
+            conflict = conn.execute(
+                "SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?",
+                (new_sig, old_rid),
+            ).fetchone()
+            if conflict is not None:
+                stats["skipped_guardrail"] += 1
+                return
+            existing_map = _parse_evidence_map(old_row["evidence_seqs_json"])
+            merged_map, new_hits, new_days, _ = _merge_evidence(
+                existing_map,
+                bucket.evidence_map,
+                existing_hits=_safe_int(old_row["hit_count"], 1, min_val=1),
+                existing_days=_safe_int(old_row["distinct_days"], 1, min_val=1),
+            )
+            new_prio = max(existing_prio, op_priority)
+            new_tag = str(item.get("source_tag") or old_row["source_tag"]).strip()[:48]
+            new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or old_row["evidence_quote"]).strip())[:300]
+            if old_row["target_file"] != target_file:
+                _remove_rule_from_markdown(
+                    data_dir,
+                    target_file=old_row["target_file"],
+                    rule_id=old_rid,
+                    rule_text=old_row["rule_text"],
+                )
+            with conn:
+                conn.execute(
+                    """UPDATE feedback_learned_rules
+                       SET signature=?, rule_text=?, target_file=?, source_tag=?,
+                           evidence_quote=?, hit_count=?, distinct_days=?,
+                           source_priority=?, evidence_seqs_json=?, bucket_topic=?,
+                           last_evidenced_at=?, updated_at=?
+                       WHERE id=?""",
+                    (
+                        new_sig,
+                        new_text,
+                        target_file,
+                        new_tag,
+                        new_quote,
+                        new_hits,
+                        new_days,
+                        new_prio,
+                        _serialize_evidence_map(merged_map),
+                        bucket.topic,
+                        max(float(old_row["last_evidenced_at"] or 0.0), bucket.latest_ts),
+                        now_ts,
+                        old_rid,
+                    ),
+                )
+            if old_row["status"] == "active":
+                _upsert_rule_in_markdown(
+                    data_dir,
+                    target_file=target_file,
+                    rule_id=old_rid,
+                    rule_text=new_text,
+                    source_tag=new_tag,
+                )
+            stats["rules_updated"] += 1
+        else:
+            stats["skipped_guardrail"] += 1
 
     @staticmethod
     def _insert_pending_proposal(
@@ -1764,6 +2424,9 @@ class FeedbackConsolidator:
         category: str,
         source_tag: str,
         evidence_quote: str,
+        evidence_map: dict[str, str] | None = None,
+        source_priority: int = RULE_PRIORITY["repeated_thumb"],
+        bucket_topic: str = "",
         now_ts: float,
     ) -> bool:
         # Skip if already pending or already active with same signature.
@@ -1784,9 +2447,23 @@ class FeedbackConsolidator:
             conn.execute(
                 """INSERT INTO feedback_preference_proposals(
                        id, rule_text, target_file, category, source_tag,
-                       evidence_quote, signature, status, created_at, decided_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,NULL)""",
-                (prop_id, rule_text, target_file, category, source_tag, evidence_quote, sig, "pending", now_ts),
+                       evidence_quote, signature, status, source_priority, bucket_topic,
+                       evidence_seqs_json, created_at, decided_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL)""",
+                (
+                    prop_id,
+                    rule_text,
+                    target_file,
+                    category,
+                    source_tag,
+                    evidence_quote,
+                    sig,
+                    "pending",
+                    int(source_priority),
+                    str(bucket_topic or ""),
+                    _serialize_evidence_map(evidence_map or {}),
+                    now_ts,
+                ),
             )
         return True
 
@@ -1799,29 +2476,54 @@ class FeedbackConsolidator:
         target_file: str,
         source_tag: str,
         evidence_quote: str,
+        evidence_map: dict[str, str] | None = None,
+        source_priority: int = RULE_PRIORITY["repeated_thumb"],
+        bucket_topic: str = "",
         now_ts: float,
     ) -> str:
+        incoming_map = dict(evidence_map or {})
         existing = conn.execute(
             "SELECT * FROM feedback_learned_rules WHERE signature=?",
             (sig,),
         ).fetchone()
         if existing is not None:
+            existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
+            merged_map, new_hits, new_days, _ = _merge_evidence(
+                existing_map,
+                incoming_map,
+                existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
+                existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
+            )
+            new_prio = max(_safe_int(existing["source_priority"], RULE_PRIORITY["implicit"]), int(source_priority))
             with conn:
                 conn.execute(
                     """UPDATE feedback_learned_rules
-                       SET hit_count=hit_count+1, last_evidenced_at=?, updated_at=?
+                       SET hit_count=?, distinct_days=?, last_evidenced_at=?,
+                           source_priority=?, evidence_seqs_json=?, bucket_topic=?, updated_at=?
                        WHERE id=?""",
-                    (now_ts, now_ts, existing["id"]),
+                    (
+                        new_hits,
+                        new_days,
+                        now_ts,
+                        new_prio,
+                        _serialize_evidence_map(merged_map),
+                        str(existing["bucket_topic"] or bucket_topic),
+                        now_ts,
+                        existing["id"],
+                    ),
                 )
             return str(existing["id"])
         rule_id = f"rule_{uuid.uuid4().hex[:12]}"
+        init_hits = max(1, len(incoming_map))
+        init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
         with conn:
             conn.execute(
                 """INSERT INTO feedback_learned_rules(
                        id, signature, rule_text, target_file, category, status,
                        source_tag, evidence_quote, hit_count, distinct_days,
-                       last_evidenced_at, user_edited, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
+                       bucket_topic, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rule_id,
                     sig,
@@ -1831,10 +2533,13 @@ class FeedbackConsolidator:
                     "observing",
                     source_tag,
                     evidence_quote,
-                    1,
-                    1,
+                    init_hits,
+                    init_days,
                     now_ts,
                     0,
+                    int(source_priority),
+                    _serialize_evidence_map(incoming_map),
+                    str(bucket_topic or ""),
                     now_ts,
                     now_ts,
                 ),
@@ -1852,24 +2557,35 @@ class FeedbackConsolidator:
         category: str,
         source_tag: str,
         evidence_quote: str,
-        hit_count: int,
-        distinct_days: int,
+        evidence_map: dict[str, str] | None = None,
+        source_priority: int = RULE_PRIORITY["explicit_reason"],
+        bucket_topic: str = "",
         now_ts: float,
     ) -> str:
+        incoming_map = dict(evidence_map or {})
         existing = conn.execute(
             "SELECT * FROM feedback_learned_rules WHERE signature=?",
             (sig,),
         ).fetchone()
         if existing is not None:
             rid = str(existing["id"])
-            if int(existing["user_edited"]) == 1:
+            existing_prio = _safe_int(existing["source_priority"], RULE_PRIORITY["implicit"])
+            if int(existing["user_edited"]) == 1 or int(source_priority) < existing_prio:
                 return ""
+            existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
+            merged_map, new_hits, new_days, _ = _merge_evidence(
+                existing_map,
+                incoming_map,
+                existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
+                existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
+            )
             with conn:
                 conn.execute(
                     """UPDATE feedback_learned_rules
                        SET rule_text=?, target_file=?, category=?, status='active',
                            source_tag=?, evidence_quote=?,
-                           hit_count=MAX(hit_count, ?), distinct_days=MAX(distinct_days, ?),
+                           hit_count=?, distinct_days=?, source_priority=?,
+                           evidence_seqs_json=?, bucket_topic=?,
                            last_evidenced_at=?, updated_at=?
                        WHERE id=?""",
                     (
@@ -1878,8 +2594,11 @@ class FeedbackConsolidator:
                         category,
                         source_tag,
                         evidence_quote,
-                        hit_count,
-                        distinct_days,
+                        new_hits,
+                        new_days,
+                        max(existing_prio, int(source_priority)),
+                        _serialize_evidence_map(merged_map),
+                        str(bucket_topic or existing["bucket_topic"] or ""),
                         now_ts,
                         now_ts,
                         rid,
@@ -1887,13 +2606,16 @@ class FeedbackConsolidator:
                 )
         else:
             rid = f"rule_{uuid.uuid4().hex[:12]}"
+            init_hits = max(1, len(incoming_map))
+            init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
             with conn:
                 conn.execute(
                     """INSERT INTO feedback_learned_rules(
                            id, signature, rule_text, target_file, category, status,
                            source_tag, evidence_quote, hit_count, distinct_days,
-                           last_evidenced_at, user_edited, created_at, updated_at
-                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
+                           bucket_topic, created_at, updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         rid,
                         sig,
@@ -1903,10 +2625,13 @@ class FeedbackConsolidator:
                         "active",
                         source_tag,
                         evidence_quote,
-                        hit_count,
-                        distinct_days,
+                        init_hits,
+                        init_days,
                         now_ts,
                         0,
+                        int(source_priority),
+                        _serialize_evidence_map(incoming_map),
+                        str(bucket_topic or ""),
                         now_ts,
                         now_ts,
                     ),
@@ -1979,28 +2704,34 @@ def _format_rule_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def list_learned_preferences(data_dir: str | Path, *, now_ts: float | None = None) -> dict[str, Any]:
-    """Return pending preference proposals and active/observing learned rules synced with Markdown."""
+    """Pure read-only query returning pending preference proposals and active/observing learned rules."""
     base = Path(data_dir)
-    ts = float(time.time() if now_ts is None else now_ts)
     if not (base / "runtime" / "conversation.sqlite").is_file():
         return {"pending_proposals": [], "items": [], "counts": {"pending": 0, "active": 0, "observing": 0}}
-    sync_user_markdown_deletions(base, now_ts=ts)
-    archive_stale_rules(base, now_ts=ts)
-    conn = _open_conversation_db(base, readonly=False)
-    assert conn is not None
+    conn = _open_conversation_db(base, readonly=True)
+    if conn is None:
+        return {"pending_proposals": [], "items": [], "counts": {"pending": 0, "active": 0, "observing": 0}}
     with closing(conn):
-        proposals = [
-            _format_proposal_row(r)
-            for r in conn.execute(
-                "SELECT * FROM feedback_preference_proposals WHERE status='pending' ORDER BY created_at DESC LIMIT 50"
-            ).fetchall()
-        ]
-        items = [
-            _format_rule_row(r)
-            for r in conn.execute(
-                "SELECT * FROM feedback_learned_rules WHERE status IN ('active', 'observing') ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 100"
-            ).fetchall()
-        ]
+        proposals = (
+            [
+                _format_proposal_row(r)
+                for r in conn.execute(
+                    "SELECT * FROM feedback_preference_proposals WHERE status='pending' ORDER BY created_at DESC LIMIT 50"
+                ).fetchall()
+            ]
+            if _table_exists(conn, "feedback_preference_proposals")
+            else []
+        )
+        items = (
+            [
+                _format_rule_row(r)
+                for r in conn.execute(
+                    "SELECT * FROM feedback_learned_rules WHERE status IN ('active', 'observing') ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 100"
+                ).fetchall()
+            ]
+            if _table_exists(conn, "feedback_learned_rules")
+            else []
+        )
     return {
         "pending_proposals": proposals,
         "items": items,
@@ -2054,6 +2785,14 @@ def decide_preference_proposal(
 
         if act == "approve":
             sig = prop["signature"]
+            prop_keys = set(prop.keys())
+            prop_prio = _safe_int(
+                prop["source_priority"] if "source_priority" in prop_keys else None,
+                RULE_PRIORITY["repeated_decision"] if prop["category"] == "decision" else RULE_PRIORITY["repeated_thumb"],
+            )
+            prop_topic = str((prop["bucket_topic"] if "bucket_topic" in prop_keys else "") or "")
+            prop_ev_raw = (prop["evidence_seqs_json"] if "evidence_seqs_json" in prop_keys else "{}") or "{}"
+            prop_ev_map = _parse_evidence_map(prop_ev_raw)
             with conn:
                 conn.execute(
                     "UPDATE feedback_preference_proposals SET status='approved', decided_at=? WHERE id=?",
@@ -2066,10 +2805,19 @@ def decide_preference_proposal(
                 ).fetchone()
                 if existing is not None:
                     rid = str(existing["id"])
+                    merged_map, new_hits, new_days, _ = _merge_evidence(
+                        _parse_evidence_map(existing["evidence_seqs_json"]),
+                        prop_ev_map,
+                        existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
+                        existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
+                    )
                     conn.execute(
                         """UPDATE feedback_learned_rules
                            SET rule_text=?, target_file=?, category=?, status='active',
-                               source_tag=?, evidence_quote=?, last_evidenced_at=?, updated_at=?
+                               source_tag=?, evidence_quote=?, hit_count=?, distinct_days=?,
+                               source_priority=MAX(source_priority, ?),
+                               evidence_seqs_json=?, bucket_topic=?,
+                               last_evidenced_at=?, updated_at=?
                            WHERE id=?""",
                         (
                             prop["rule_text"],
@@ -2077,6 +2825,11 @@ def decide_preference_proposal(
                             prop["category"],
                             prop["source_tag"],
                             prop["evidence_quote"],
+                            new_hits,
+                            new_days,
+                            prop_prio,
+                            _serialize_evidence_map(merged_map),
+                            prop_topic or str(existing["bucket_topic"] or ""),
                             ts,
                             ts,
                             rid,
@@ -2084,12 +2837,15 @@ def decide_preference_proposal(
                     )
                 else:
                     rid = f"rule_{uuid.uuid4().hex[:12]}"
+                    init_hits = max(1, len(prop_ev_map))
+                    init_days = max(1, len({d for d in prop_ev_map.values() if d and d != "unknown"})) if prop_ev_map else 1
                     conn.execute(
                         """INSERT INTO feedback_learned_rules(
                                id, signature, rule_text, target_file, category, status,
                                source_tag, evidence_quote, hit_count, distinct_days,
-                               last_evidenced_at, user_edited, created_at, updated_at
-                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
+                               bucket_topic, created_at, updated_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             rid,
                             sig,
@@ -2099,10 +2855,13 @@ def decide_preference_proposal(
                             "active",
                             prop["source_tag"],
                             prop["evidence_quote"],
-                            1,
-                            1,
+                            init_hits,
+                            init_days,
                             ts,
                             0,
+                            prop_prio,
+                            _serialize_evidence_map(prop_ev_map),
+                            prop_topic,
                             ts,
                             ts,
                         ),
@@ -2177,10 +2936,10 @@ def edit_learned_preference(
         with conn:
             conn.execute(
                 """UPDATE feedback_learned_rules
-                   SET rule_text=?, signature=?, user_edited=1, source_tag='已编辑',
-                       last_evidenced_at=?, updated_at=?
+                   SET rule_text=?, signature=?, user_edited=1, source_priority=?,
+                       source_tag='已编辑', last_evidenced_at=?, updated_at=?
                    WHERE id=?""",
-                (clean_text, new_sig, ts, ts, rid),
+                (clean_text, new_sig, RULE_PRIORITY["user_edited"], ts, ts, rid),
             )
             conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (new_sig,))
         if row["status"] == "active":

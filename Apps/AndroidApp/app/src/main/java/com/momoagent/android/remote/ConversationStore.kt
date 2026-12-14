@@ -59,6 +59,8 @@ data class ConversationState(
     val messageStates: Map<String, String> = emptyMap(),
     val messageFeedback: Map<String, String> = emptyMap(),
     val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
+    val chatFeedbackSupported: Boolean = true,
+    val feedbackSyncEpoch: Int = 0,
     val providerNotice: ProviderServiceNotice? = null,
     val cursor: Int = 0,
     val olderMessagesBefore: Int? = null,
@@ -98,6 +100,7 @@ class ConversationStore(
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
+        coerceInputValues = true
     }
     private val _state = MutableStateFlow(ConversationState())
     val state: StateFlow<ConversationState> = _state
@@ -107,6 +110,7 @@ class ConversationStore(
     private var feedbackRefreshPending = false
     private var olderPageJob: Job? = null
     private var feedbackServerTs: Double? = null
+    private var chatFeedbackCapabilityChecked = false
     private var feedbackMutationSeq = 0L
     private val pendingFeedbackMutations = mutableMapOf<String, Long>()
     private val pendingChoiceMutations = mutableMapOf<String, Long>()
@@ -271,6 +275,10 @@ class ConversationStore(
     fun setMessageFeedback(messageID: String, reaction: String?) {
         val trimmedID = messageID.trim()
         if (trimmedID.isEmpty()) return
+        if (chatFeedbackCapabilityChecked && !_state.value.chatFeedbackSupported) {
+            _state.update { it.copy(feedbackSyncEpoch = it.feedbackSyncEpoch + 1) }
+            return
+        }
         val normalized = if (reaction == "thumbs_up") "thumbs_up" else null
         val previous = _state.value.messageFeedback[trimmedID]
         feedbackMutationSeq += 1
@@ -299,12 +307,18 @@ class ConversationStore(
                         } else {
                             current.messageFeedback - trimmedID
                         }
-                        current.copy(messageFeedback = updated)
+                        current.copy(
+                            messageFeedback = updated,
+                            feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                        )
                     }
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                if ((error as? AgentHttpException)?.status == 404) {
+                    chatFeedbackCapabilityChecked = true
+                }
                 if (pendingFeedbackMutations[trimmedID] == token) {
                     pendingFeedbackMutations.remove(trimmedID)
                     _state.update { current ->
@@ -313,7 +327,11 @@ class ConversationStore(
                         } else {
                             current.messageFeedback - trimmedID
                         }
-                        current.copy(messageFeedback = reverted)
+                        current.copy(
+                            messageFeedback = reverted,
+                            chatFeedbackSupported = if ((error as? AgentHttpException)?.status == 404) false else current.chatFeedbackSupported,
+                            feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                        )
                     }
                 }
             }
@@ -324,9 +342,6 @@ class ConversationStore(
         if (choice.messageID.isEmpty() || choice.cardKey.isEmpty()) return
         val stateKey = "${choice.messageID}:${choice.cardKey}"
         val previous = _state.value.choiceStates[stateKey]
-        feedbackMutationSeq += 1
-        val token = feedbackMutationSeq
-        pendingChoiceMutations[stateKey] = token
         val optimisticStatus = if (choice.disposition == "proceed") "submitted" else "declined"
         val optimistic = ChatChoiceState(
             messageID = choice.messageID,
@@ -345,6 +360,30 @@ class ConversationStore(
             operationID = choice.operationID,
             updatedAt = System.currentTimeMillis() / 1_000.0,
         )
+        // Seamless downgrade when connected to an older Mac server without `capabilities.chat_feedback`.
+        if (chatFeedbackCapabilityChecked && !_state.value.chatFeedbackSupported) {
+            if (choice.disposition == "proceed" && choice.sendReply && choice.replyText.isNotBlank()) {
+                _state.update { current ->
+                    current.copy(
+                        choiceStates = current.choiceStates + (stateKey to optimistic),
+                        feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                    )
+                }
+                sendQuickReply(choice.replyText)
+            } else {
+                _state.update { current ->
+                    val nextChoices = if (choice.updateReason) current.choiceStates else current.choiceStates + (stateKey to optimistic)
+                    current.copy(
+                        choiceStates = nextChoices,
+                        feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                    )
+                }
+            }
+            return
+        }
+        feedbackMutationSeq += 1
+        val token = feedbackMutationSeq
+        pendingChoiceMutations[stateKey] = token
         _state.update { current ->
             current.copy(choiceStates = current.choiceStates + (stateKey to optimistic))
         }
@@ -360,6 +399,7 @@ class ConversationStore(
                         response.choiceState?.let { authoritative ->
                             next = next.copy(choiceStates = next.choiceStates + (stateKey to authoritative))
                         }
+                        next = next.copy(feedbackSyncEpoch = next.feedbackSyncEpoch + 1)
                     }
                     response.run?.takeIf { it.runID.isNotEmpty() }?.let { run ->
                         next = next.copy(runs = next.runs + (run.runID to run))
@@ -368,7 +408,26 @@ class ConversationStore(
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                if ((error as? AgentHttpException)?.status == 404 &&
+                    choice.disposition == "proceed" &&
+                    choice.sendReply &&
+                    choice.replyText.isNotBlank()
+                ) {
+                    chatFeedbackCapabilityChecked = true
+                    if (pendingChoiceMutations[stateKey] == token) {
+                        pendingChoiceMutations.remove(stateKey)
+                        _state.update { current ->
+                            current.copy(
+                                choiceStates = current.choiceStates + (stateKey to optimistic),
+                                chatFeedbackSupported = false,
+                                feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                            )
+                        }
+                    }
+                    sendQuickReply(choice.replyText)
+                    return@launch
+                }
                 if (pendingChoiceMutations[stateKey] == token) {
                     pendingChoiceMutations.remove(stateKey)
                     _state.update { current ->
@@ -377,7 +436,10 @@ class ConversationStore(
                         } else {
                             current.choiceStates - stateKey
                         }
-                        current.copy(choiceStates = reverted)
+                        current.copy(
+                            choiceStates = reverted,
+                            feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                        )
                     }
                 }
             }
@@ -528,6 +590,21 @@ class ConversationStore(
         _state.update { it.copy(loading = true, connection = ConnectionState.Connecting) }
         try {
             val snapshot = withContext(Dispatchers.IO) { api.conversationSnapshot(connection, credential) }
+            var resolvedFeedbackCap: Boolean? = null
+            if (!chatFeedbackCapabilityChecked) {
+                val caps = withContext(Dispatchers.IO) {
+                    runCatching { api.capabilities(connection, credential) }.getOrNull()
+                }
+                if (caps != null) {
+                    chatFeedbackCapabilityChecked = true
+                    resolvedFeedbackCap = caps.features.chatFeedback == true
+                } else if (snapshot.feedbackServerTs != null) {
+                    resolvedFeedbackCap = true
+                }
+            }
+            snapshot.feedbackServerTs?.let { ts ->
+                feedbackServerTs = maxOf(feedbackServerTs ?: 0.0, ts)
+            }
             val echoed = snapshot.messages.data.mapNotNull { it.operationID }.toSet()
             val acknowledged = _state.value.outgoing.filter { it.operationID in echoed }
             withContext(Dispatchers.IO) { acknowledged.forEach { checkpointSend(it.operationID, null) } }
@@ -553,6 +630,7 @@ class ConversationStore(
                     messageStates = snapshot.messageStates,
                     messageFeedback = mergedFeedback,
                     choiceStates = mergedChoices,
+                    chatFeedbackSupported = resolvedFeedbackCap ?: current.chatFeedbackSupported,
                     providerNotice = snapshot.providerNotice ?: current.providerNotice,
                     cursor = maxOf(current.cursor, snapshot.cursor),
                     olderMessagesBefore = if (snapshot.messages.hasMore) sortedMessages.minOfOrNull { it.seq } else null,
@@ -787,8 +865,16 @@ class ConversationStore(
             olderMessagesError = current.olderMessagesError,
             messageFeedback = current.messageFeedback,
             choiceStates = current.choiceStates,
+            chatFeedbackSupported = current.chatFeedbackSupported,
+            feedbackSyncEpoch = current.feedbackSyncEpoch,
             readingPosition = readingPosition(),
-            appearance = RenderAppearance(dark = dark, reduceMotion = reduceMotion, scale = scale, headerInset = headerInset),
+            appearance = RenderAppearance(
+                dark = dark,
+                reduceMotion = reduceMotion,
+                scale = scale,
+                headerInset = headerInset,
+                platform = "android",
+            ),
         )
         return json.encodeToString(ChatRenderPayload.serializer(), payload)
     }

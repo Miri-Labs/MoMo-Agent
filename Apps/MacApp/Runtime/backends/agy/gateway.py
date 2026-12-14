@@ -157,6 +157,9 @@ class AgyGateway(SuperAgentGateway):
         self._main_chat_session_id: str = ""
         self._main_chat_mode: str = "standard"
         self._main_mem_fingerprint: str = ""
+        self._main_mem_index_fingerprint: str = ""
+        self._main_mem_section_fps: dict[str, str] = {}
+        self._notebook_index_cache: tuple[str, str, str] | None = None
         self._work_sessions: dict[str, str] = {}
         self._main_session_lock = asyncio.Lock()
 
@@ -296,8 +299,40 @@ class AgyGateway(SuperAgentGateway):
         # Never pass self.data via add_dirs (prevents unprompted reads of api-key / auth.json / .env).
         return AgyAcpClient(cwd=cwd, env=self._acp_env(), add_dirs=())
 
-    def _read_memory_snapshot(self) -> tuple[str, str]:
-        """Return `(formatted_markdown, fingerprint)` of USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md, and Top-40 vault index."""
+    def _read_notebook_index_cached(self, mem: Any) -> tuple[str, str]:
+        """Return `(index_section, index_fp)` for Top-40 vault notes, cached by vault stat watermark."""
+        watermark = mem.stat_watermark()
+        cached = getattr(self, "_notebook_index_cache", None)
+        if cached is not None and cached[0] == watermark:
+            return cached[1], cached[2]
+
+        excluded_root = frozenset({"USER.MD", "MEMORY.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
+        vault_entries = [
+            entry
+            for entry in mem.list_notebook()
+            if str(entry.get("path") or "").upper() not in excluded_root
+        ]
+        index_section = ""
+        index_fp = ""
+        if vault_entries:
+            vault_entries.sort(key=lambda e: (-float(e.get("updated_at") or 0.0), str(e.get("path") or "")))
+            top_notes = sorted(vault_entries[:40], key=lambda e: str(e.get("path") or ""))
+            index_lines = [
+                f"- `{e['path']}` — {str(e.get('title') or '').strip() or e['path']}"
+                for e in top_notes
+            ]
+            index_section = (
+                "## Markdown 记忆库活跃索引（最近更新最多 40 条，完整内容通过 `momo_search_memory` / `momo_read_notebook` 读取）\n"
+                + "\n".join(index_lines)
+            )
+            idx_sig = ";".join(f"{e['path']}:{e.get('updated_at', 0)}" for e in top_notes)
+            index_fp = f"index:{len(top_notes)}:{idx_sig}"
+
+        self._notebook_index_cache = (watermark, index_section, index_fp)
+        return index_section, index_fp
+
+    def _read_memory_snapshot_parts(self) -> dict[str, Any]:
+        """Read core memory sections and Top-40 vault index with separate core vs index fingerprints."""
         from chat_feedback import (
             LEARNINGS_HOT_MAX_CHARS,
             PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
@@ -305,8 +340,10 @@ class AgyGateway(SuperAgentGateway):
         )
         from momo_memory import MoMoMemory
 
-        sections: list[str] = []
-        fp_parts: list[str] = []
+        core_sections: dict[str, str] = {}
+        section_fps: dict[str, str] = {}
+        index_section = ""
+        index_fp = ""
         try:
             mem = MoMoMemory(self.data)
             core_specs = (
@@ -319,7 +356,7 @@ class AgyGateway(SuperAgentGateway):
                 fpath = mem.memories_dir / fname
                 if fpath.is_file():
                     st = fpath.stat()
-                    fp_parts.append(f"{fname}:{st.st_mtime_ns}:{st.st_size}")
+                    section_fps[fname] = f"{fname}:{st.st_mtime_ns}:{st.st_size}"
                     raw = fpath.read_text(encoding="utf-8").strip()
                     content = (
                         extract_hot_learnings(raw, max_chars=max_chars)
@@ -327,30 +364,63 @@ class AgyGateway(SuperAgentGateway):
                         else raw[:max_chars]
                     )
                     if content:
-                        sections.append(f"## {fname}\n{content}")
-
-            excluded_root = frozenset({"USER.MD", "MEMORY.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
-            vault_entries = [
-                entry
-                for entry in mem.list_notebook()
-                if str(entry.get("path") or "").upper() not in excluded_root
-            ]
-            if vault_entries:
-                vault_entries.sort(key=lambda e: (-float(e.get("updated_at") or 0.0), str(e.get("path") or "")))
-                top_notes = sorted(vault_entries[:40], key=lambda e: str(e.get("path") or ""))
-                index_lines = [
-                    f"- `{e['path']}` — {str(e.get('title') or '').strip() or e['path']}"
-                    for e in top_notes
-                ]
-                sections.append(
-                    "## Markdown 记忆库活跃索引（最近更新最多 40 条，完整内容通过 `momo_search_memory` / `momo_read_notebook` 读取）\n"
-                    + "\n".join(index_lines)
-                )
-                idx_sig = ";".join(f"{e['path']}:{e.get('updated_at', 0)}" for e in top_notes)
-                fp_parts.append(f"index:{len(top_notes)}:{idx_sig}")
+                        core_sections[fname] = f"## {fname}\n{content}"
+            index_section, index_fp = self._read_notebook_index_cached(mem)
         except Exception as exc:
             log.warning("AGY failed reading memory snapshot: %s", exc)
-        return "\n\n".join(sections), "|".join(fp_parts)
+
+        ordered_names = ("USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
+        full_sections = [core_sections[n] for n in ordered_names if n in core_sections]
+        if index_section:
+            full_sections.append(index_section)
+        core_fp = "|".join(section_fps[n] for n in ordered_names if n in section_fps)
+        return {
+            "full_snapshot": "\n\n".join(full_sections),
+            "core_fp": core_fp,
+            "index_fp": index_fp,
+            "section_fps": section_fps,
+            "core_sections": core_sections,
+            "index_section": index_section,
+        }
+
+    def _read_memory_snapshot(self) -> tuple[str, str]:
+        """Return `(formatted_markdown, core_fingerprint)` separating core memory from Top-40 vault index."""
+        parts = self._read_memory_snapshot_parts()
+        return parts["full_snapshot"], parts["core_fp"]
+
+    def _build_resumed_memory_refresh(self, parts: dict[str, Any]) -> str:
+        """Build per-section incremental memory update for resumed ACP sessions.
+
+        Always prioritizes PROACTIVE_PREFERENCES.md and LEARNINGS.md within their dedicated hot budgets
+        so USER.md/MEMORY.md can never truncate learned preferences, and ignores ordinary notebook edits.
+        """
+        core_fp = str(parts.get("core_fp") or "")
+        core_sections: dict[str, str] = parts.get("core_sections") or {}
+        section_fps: dict[str, str] = parts.get("section_fps") or {}
+        if not core_sections:
+            return ""
+        prev_fp = str(getattr(self, "_main_mem_fingerprint", "") or "")
+        prev_section_fps: dict[str, str] = dict(getattr(self, "_main_mem_section_fps", None) or {})
+        if prev_fp and prev_fp == core_fp:
+            return ""
+
+        blocks: list[str] = []
+        # Always include PROACTIVE_PREFERENCES.md and LEARNINGS.md first (never truncated by USER/MEMORY).
+        for priority_file in ("PROACTIVE_PREFERENCES.md", "LEARNINGS.md"):
+            if priority_file in core_sections:
+                blocks.append(core_sections[priority_file])
+
+        # Include USER.md / MEMORY.md only when they changed (or if prev_fp changed without per-section map),
+        # each within its own bounded section cap.
+        if prev_fp:
+            for aux_file, cap in (("USER.md", 1500), ("MEMORY.md", 1500)):
+                if aux_file not in core_sections:
+                    continue
+                changed = (not prev_section_fps) or (prev_section_fps.get(aux_file) != section_fps.get(aux_file))
+                if changed:
+                    text = core_sections[aux_file]
+                    blocks.append(text if len(text) <= cap else text[: cap - 1].rstrip() + "…")
+        return "\n\n".join(blocks)
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         if self._mcp_servers(read_only=False):
@@ -1022,15 +1092,19 @@ class AgyGateway(SuperAgentGateway):
                 )
                 raw_chat_mode = str(trig.get("chat_mode") or "standard").strip().lower()
                 chat_mode = "creator" if raw_chat_mode == "creator" else "standard"
-                mem_snapshot, mem_fp = self._read_memory_snapshot()
+                mem_parts = self._read_memory_snapshot_parts()
+                mem_snapshot = mem_parts["full_snapshot"]
+                mem_fp = mem_parts["core_fp"]
                 # Resumed ACP sessions retain their old system prompt; give them the same delivery syntax.
                 prompt_prefixes = [
                     "[系统提示：需要随聊天发送文件时，只交付当前工作区内已核实的文件。"
                     "每个附件单独一行，使用工作区相对路径，例如 附件：[下载 PDF](<报告.pdf>)。"
                     "无法交付时直接说明，不要只贴本机路径。]"
                 ]
-                if target_sid and mem_snapshot and self._main_mem_fingerprint and self._main_mem_fingerprint != mem_fp:
-                    prompt_prefixes.append(f"[系统提示：个人长期记忆已更新，以下为最新快照]\n{mem_snapshot[:3000]}")
+                if target_sid:
+                    resumed_mem_refresh = self._build_resumed_memory_refresh(mem_parts)
+                    if resumed_mem_refresh:
+                        prompt_prefixes.append(f"[系统提示：个人长期记忆与互动偏好已更新，以下为最新分节快照]\n{resumed_mem_refresh}")
                 if target_sid and chat_mode != self._main_chat_mode:
                     if chat_mode == "creator":
                         prompt_prefixes.append(
@@ -1110,6 +1184,9 @@ class AgyGateway(SuperAgentGateway):
                         self._persist_chat_sessions_on_loop()
                     if mem_fp:
                         self._main_mem_fingerprint = mem_fp
+                        self._main_mem_section_fps = dict(mem_parts["section_fps"])
+                    if mem_parts["index_fp"]:
+                        self._main_mem_index_fingerprint = mem_parts["index_fp"]
 
                     if stop_reason == "cancelled" or stop_ev.is_set():
                         self._mark_chat_run_cancelled(run_id, ticket_id=ticket_id)

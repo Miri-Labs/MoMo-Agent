@@ -802,6 +802,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
               previous.snapshot.olderMessagesError == next.snapshot.olderMessagesError,
               previous.snapshot.messageFeedback == next.snapshot.messageFeedback,
               previous.snapshot.choiceStates == next.snapshot.choiceStates,
+              previous.snapshot.chatFeedbackSupported == next.snapshot.chatFeedbackSupported,
+              previous.snapshot.feedbackSyncEpoch == next.snapshot.feedbackSyncEpoch,
               previous.snapshot.messages.count == next.snapshot.messages.count,
               let prevLast = previous.snapshot.messages.last,
               let nextLast = next.snapshot.messages.last,
@@ -974,7 +976,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         case "quickReply":
             if let value = body["value"] as? [String: String],
                let rawText = value["text"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawText.isEmpty, rawText.count <= 2000,
+               !rawText.isEmpty, rawText.utf8.count <= 16_384,
                let snapshot = pending?.snapshot ?? sent?.snapshot,
                value["sessionID"] == snapshot.sessionID {
                 quickReply(rawText)
@@ -1366,6 +1368,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         pendingMacFeedbackTarget = nil
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
         let canFeedback = !hitIsUser && !hitMessageID.isEmpty
+            && (activeSnapshot?.chatFeedbackSupported != false)
             && !hitMessageID.hasPrefix("outgoing-")
             && !hitMessageID.hasPrefix("local-")
             && !hitMessageID.hasSuffix(":streaming")
@@ -1459,6 +1462,7 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
         let canRegenerate = (activeSnapshot?.canRegenerate == true) && (activeSnapshot?.busy == false) && !hit.isUser && !messageID.isEmpty
         let canFeedback = !hit.isUser && !messageID.isEmpty
+            && (activeSnapshot?.chatFeedbackSupported != false)
             && !messageID.hasPrefix("outgoing-")
             && !messageID.hasPrefix("local-")
             && !messageID.hasSuffix(":streaming")

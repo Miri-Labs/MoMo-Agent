@@ -40,6 +40,7 @@ class AgentApi {
         isLenient = true
         encodeDefaults = true
         explicitNulls = false
+        coerceInputValues = true
     }
     private val mediaType = "application/json; charset=utf-8".toMediaType()
 

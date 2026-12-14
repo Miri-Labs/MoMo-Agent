@@ -55,6 +55,9 @@
   const SVG_CHECK = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5 6.5 11.5 12.5 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_CHECK_CIRCLE = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="var(--paper)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_PENCIL = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L5.6 12.4 2.5 13.5l1.1-3.1 7.7-7.9Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_COPY = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><rect x="7" y="7" width="9" height="9" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+  const SVG_COPY_DONE = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="m5 10 3.2 3.2L15 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const isAndroidPlatform = () => document.documentElement.dataset.platform === 'android';
   const post = (type, value) => window.webkit?.messageHandlers?.chat?.postMessage({ type, value });
   const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   core.installRecordingSourceLinks(marked);
@@ -117,15 +120,17 @@
   function getChoiceUiState(stateKey) {
     let state = choiceUiStates.get(stateKey);
     if (!state) {
-      state = { selected: new Set(), status: 'open', doneText: '', reasonDraft: '', reasonSaved: '', editingReason: false, justSaved: false, syncedFromServer: false };
+      state = { selected: new Set(), status: 'open', doneText: '', reasonDraft: '', reasonSaved: '', editingReason: false, justSaved: false, syncedFromServer: false, optimisticEpoch: null };
       choiceUiStates.set(stateKey, state);
     }
     return state;
   }
   function reconcileChoiceState(stateKey, spec, serverState) {
     const state = getChoiceUiState(stateKey);
+    const currentEpoch = Number(latest?.feedbackSyncEpoch || 0);
     if (!serverState || typeof serverState !== 'object') {
-      if (state.syncedFromServer) {
+      const settledRollback = state.optimisticEpoch !== null && currentEpoch > state.optimisticEpoch;
+      if (state.syncedFromServer || settledRollback) {
         state.status = 'open';
         state.doneText = '';
         state.reasonSaved = '';
@@ -133,6 +138,7 @@
         state.editingReason = false;
         state.justSaved = false;
         state.syncedFromServer = false;
+        state.optimisticEpoch = null;
       }
       return state;
     }
@@ -153,6 +159,7 @@
       state.reasonSaved = serverReason;
     }
     state.syncedFromServer = true;
+    state.optimisticEpoch = null;
     return state;
   }
   function choiceRenderSignature(spec, stateKey, state) {
@@ -355,7 +362,8 @@
   }
   function isFeedbackEligibleMessage(turn) {
     const mid = String(turn?.messageID || '');
-    return turn?.role === 'assistant'
+    return latest?.chatFeedbackSupported !== false
+      && turn?.role === 'assistant'
       && turn?.state === 'complete'
       && Boolean(turn?.text && turn.text.trim())
       && Boolean(mid)
@@ -371,7 +379,8 @@
       : (turn.reaction || null);
     const opt = optimisticReactions.get(mid);
     if (opt) {
-      if (serverVal === opt.value || (performance.now() - opt.at) > 400) {
+      const currentEpoch = Number(latest?.feedbackSyncEpoch || 0);
+      if (serverVal === opt.value || currentEpoch > opt.epoch) {
         optimisticReactions.delete(mid);
         return serverVal;
       }
@@ -424,6 +433,11 @@
           { USE_PROFILES:{ html:true } });
       }
       header.append(element('span','',language));
+      if (isAndroidPlatform()) {
+        const copyCodeBtn = replyButton(t("复制代码"), 'copy-code', SVG_COPY);
+        copyCodeBtn.classList.add('code-copy-btn');
+        header.append(copyCodeBtn);
+      }
       pre.replaceWith(wrapper); wrapper.append(header,pre);
     });
     template.content.querySelectorAll('code').forEach(code => {
@@ -897,22 +911,29 @@
       thumbBtn.classList.add('thumb-btn');
       thumbBtn.setAttribute('aria-pressed', 'false');
       thumbBtn.dataset.liked = 'false';
+      const copyBtn = replyButton(t("复制回复"), 'copy', SVG_COPY);
+      copyBtn.classList.add('copy-btn');
+      copyBtn.hidden = !isAndroidPlatform();
       view.actions.append(
         thumbBtn,
+        copyBtn,
         replyButton(t("重新生成回复"),'regenerate','<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="M16 7a6.3 6.3 0 1 0 .2 5M16 3.5V7h-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'),
         element('span','end-status')
       );
       view.node.append(view.actions);
     }
     const canThumb = isFeedbackEligibleMessage(turn);
+    const showCopy = isAndroidPlatform();
     const showRegenerate = latest.canRegenerate !== false;
     const hasStatus = ['failed','truncated'].includes(turn.state);
     const isLiked = canThumb && resolvedReactionForMessage(turn) === 'thumbs_up';
     const thumbBtn = view.actions.querySelector('[data-action=feedbackThumbUp]');
     thumbBtn.hidden = !canThumb;
     applyThumbVisual(thumbBtn, view.actions, isLiked, false);
+    const copyBtn = view.actions.querySelector('[data-action=copy]');
+    if (copyBtn) copyBtn.hidden = !showCopy;
     view.actions.classList.toggle('has-status', hasStatus);
-    view.actions.hidden = turn.state === 'streaming' || !turn.text || (!canThumb && !showRegenerate && !hasStatus);
+    view.actions.hidden = turn.state === 'streaming' || !turn.text || (!canThumb && !showCopy && !showRegenerate && !hasStatus);
     view.actions.querySelector('[data-action=regenerate]').disabled = latest.busy;
     view.actions.querySelector('[data-action=regenerate]').hidden = !showRegenerate;
     view.actions.dataset.message = turn.messageID;
@@ -1303,6 +1324,9 @@
     document.documentElement.dataset.dark = String(snapshot.appearance.dark);
     document.documentElement.dataset.reduceMotion = String(reduced);
     document.documentElement.dataset.largeType = String(snapshot.appearance.scale > 1.4);
+    if (snapshot.appearance.platform) {
+      document.documentElement.dataset.platform = String(snapshot.appearance.platform);
+    }
     const isDesktop = !!snapshot.appearance.desktopHeader;
     document.documentElement.toggleAttribute('data-desktop', isDesktop);
     document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && nextInset > 0);
@@ -1390,7 +1414,7 @@
     return regions;
   }
   function flushBubbleRegions() {
-    if (!latest) return;
+    if (!latest || isAndroidPlatform()) return;
     const regions = collectBubbleRegions();
     const sig = JSON.stringify(regions.map(item => [item.id, Math.round(item.vpX), Math.round(item.vpY), Math.round(item.width), Math.round(item.height), item.copyText.length]));
     if (sig !== lastBubbleRegionsSig) {
@@ -1508,6 +1532,7 @@
     };
   }
   document.addEventListener('pointerdown', event => {
+    if (isAndroidPlatform()) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
     const bubble = target.closest('.user-bubble[data-copy-text], .assistant .prose[data-copy-text]');
@@ -1558,13 +1583,33 @@
       requestOlderMessages();
       return;
     }
+    if (action.dataset.action === 'copy' || action.dataset.action === 'copy-code') {
+      const value = action.dataset.action === 'copy-code'
+        ? action.closest('.code-wrap')?.querySelector('code')?.textContent
+        : action.closest('.actions')?.dataset.text;
+      if (value != null) {
+        post('copy', value);
+        const original = [...action.childNodes].map(node => node.cloneNode(true));
+        // Bundled static icon, never model HTML.
+        action.innerHTML = SVG_COPY_DONE;
+        action.setAttribute('aria-label', t('已复制'));
+        setTimeout(() => {
+          if (action.isConnected) {
+            action.replaceChildren(...original);
+            action.setAttribute('aria-label', action.dataset.action === 'copy-code' ? t('复制代码') : t('复制回复'));
+          }
+        }, 1000);
+      }
+      return;
+    }
     if (action.dataset.action === 'feedbackThumbUp') {
+      if (latest?.chatFeedbackSupported === false) return;
       const actionsEl = action.closest('.actions');
       const messageID = actionsEl?.dataset.message || '';
       if (!messageID) return;
       const currentlyLiked = action.dataset.liked === 'true';
       const nextReaction = currentlyLiked ? null : 'thumbs_up';
-      optimisticReactions.set(messageID, { value: nextReaction, at: performance.now() });
+      optimisticReactions.set(messageID, { value: nextReaction, epoch: Number(latest?.feedbackSyncEpoch || 0) });
       applyThumbVisual(action, actionsEl, nextReaction === 'thumbs_up', true);
       post('messageFeedback', { sessionID: session, messageID, reaction: nextReaction });
       return;
@@ -1607,11 +1652,12 @@
       if (!payload || !payload.replyText) return;
       state.status = 'submitted';
       state.editingReason = false;
+      state.optimisticEpoch = Number(latest?.feedbackSyncEpoch || 0);
       state.doneText = ctx.spec.mode === 'binary'
         ? (ctx.spec.title || ctx.spec.submitLabel)
         : payload.selectedLabels.join(' · ');
       renderChoiceCard(card, ctx.spec, sk, state, true);
-      if (ctx.messageID) post('choiceDecision', payload);
+      if (ctx.messageID && latest?.chatFeedbackSupported !== false) post('choiceDecision', payload);
       else post('quickReply', { sessionID: session, text: payload.replyText });
       return;
     }
@@ -1620,12 +1666,14 @@
       if (!ctx || !card) return;
       const state = getChoiceUiState(sk);
       if (state.status !== 'open') return;
+      const supportsFeedback = latest?.chatFeedbackSupported !== false;
       state.status = 'declined';
-      state.editingReason = true;
+      state.editingReason = supportsFeedback;
       state.reasonDraft = state.reasonSaved;
       state.justSaved = false;
+      state.optimisticEpoch = Number(latest?.feedbackSyncEpoch || 0);
       renderChoiceCard(card, ctx.spec, sk, state, true);
-      card.querySelector('input[data-decline-reason]')?.focus();
+      if (supportsFeedback) card.querySelector('input[data-decline-reason]')?.focus();
       const payload = core.buildChoiceDecisionPayload(ctx.spec, {
         sessionID: session,
         messageID: ctx.messageID,
@@ -1636,7 +1684,7 @@
         sendReply: false,
         updateReason: false
       });
-      if (payload && ctx.messageID) post('choiceDecision', payload);
+      if (payload && ctx.messageID && supportsFeedback) post('choiceDecision', payload);
       return;
     }
     if (action.dataset.action === 'choiceOpenReason') {

@@ -6130,6 +6130,7 @@ class SuperAgentGateway:
             "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
             "message_feedback": dict(messages.get("message_feedback") or {}),
             "choice_states": dict(messages.get("choice_states") or {}),
+            "feedback_server_ts": self.store.feedback_watermark() if initial else None,
             "provider_notice": self.current_provider_notice() if initial else None,
         }
         limit = 8 * 1024 * 1024  # buffered Swift and RTC response ceiling
@@ -6257,7 +6258,7 @@ class SuperAgentGateway:
             if request.method == "POST" and suffix == "/messages":
                 return await self._handle_post_message(request)
             if request.method == "GET" and suffix == "/feedback":
-                if set(request.query) - {"after_ts"}:
+                if set(request.query) - {"after_ts", "limit"}:
                     raise ValueError("Invalid feedback query")
                 after_raw = request.query.get("after_ts")
                 after_ts = None
@@ -6265,7 +6266,13 @@ class SuperAgentGateway:
                     after_ts = float(after_raw)
                     if after_ts < 0 or after_ts != after_ts:
                         raise ValueError("Invalid after_ts")
-                return web.json_response(self.store.feedback_since(after_ts), dumps=self.store.wire_json)
+                limit_raw = request.query.get("limit")
+                limit_val = 500
+                if limit_raw is not None and limit_raw != "":
+                    limit_val = int(limit_raw)
+                    if not 1 <= limit_val <= 1000:
+                        raise ValueError("Invalid limit")
+                return web.json_response(self.store.feedback_since(after_ts, limit=limit_val), dumps=self.store.wire_json)
             if request.method == "POST" and suffix == "/feedback":
                 return await self._handle_post_feedback(request)
             if request.method == "POST" and suffix == "/choices/respond":
@@ -6438,6 +6445,7 @@ class SuperAgentGateway:
             )
             if result.get("changed"):
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+            result.pop("_recovery_reply", None)
             return web.json_response({**result, "run": None}, dumps=self.store.wire_json)
 
         if norm_disp not in ("proceed", "decline", "defer"):
@@ -6471,20 +6479,48 @@ class SuperAgentGateway:
             unselected_labels=unselected_labels,
             reason=body.get("reason") or "",
             reply_message_id=reply_msg_id,
+            reply_op=reply_op,
+            reply_text=reply_text,
+            send_reply=send_reply,
             update_reason=False,
             device_id=device_id,
         )
+        recovery_reply = result.pop("_recovery_reply", None)
 
         run_receipt = None
-        if send_reply and reply_op is not None and not result.get("already_decided"):
-            # Reuse the exact _admit_user_message pipeline so host OneTimeGrantStore enforcement is never bypassed.
-            run_receipt = self._admit_user_message(
-                {
-                    "operation_id": reply_op,
-                    "content": reply_text,
-                    "intent": "new",
-                }
-            )
+        if recovery_reply:
+            rec_op = recovery_reply["reply_op"]
+            rec_text = recovery_reply["reply_text"]
+            if result.get("already_decided"):
+                # Crash-recovery path: if choice_state was committed as submitted with send_reply=True,
+                # verify whether the deterministic reply_op actually entered inputs + chat_runs; recover if missing.
+                inp_row = self.store.db.execute(
+                    "SELECT run_id FROM inputs WHERE operation_id=?", (rec_op,)
+                ).fetchone()
+                has_run = bool(
+                    inp_row
+                    and self.bridge.db.execute(
+                        "SELECT 1 FROM chat_runs WHERE run_id=?", (inp_row["run_id"],)
+                    ).fetchone()
+                )
+                if not has_run:
+                    run_receipt = self._admit_user_message(
+                        {
+                            "operation_id": rec_op,
+                            "content": rec_text,
+                            "intent": "new",
+                        }
+                    )
+            else:
+                # Fresh submit or same-operation_id idempotent replay: _admit_user_message is idempotent
+                # by rec_op and preserves host OneTimeGrantStore enforcement.
+                run_receipt = self._admit_user_message(
+                    {
+                        "operation_id": rec_op,
+                        "content": rec_text,
+                        "intent": "new",
+                    }
+                )
         if result.get("changed"):
             self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
         return web.json_response({**result, "run": run_receipt}, dumps=self.store.wire_json)

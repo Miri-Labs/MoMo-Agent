@@ -2037,6 +2037,50 @@ def main() -> int:
         "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
+    # 40. Chat feedback & preference learning invariants (P0-1, P1-5, P1-6, P1-8, P2-9, P2-15)
+    chat_feedback_py = read("Apps/MacApp/Context/chat_feedback.py")
+    daily_review_py = read("Apps/MacApp/Context/daily_review.py")
+    life_context_py = read("Apps/MacApp/Context/life_context.py")
+    agy_gw_py = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
+    sa_sessions_ts = read("Vendor/SuperAgent/src/app/sessions.ts")
+    sa_index_js = read("Vendor/SuperAgent/lib/index.js")
+    android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
+    android_bridge_js = read("Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js")
+
+    hot_files = ("USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
+    check(
+        all(f in life_context_py for f in hot_files)
+        and all(f in agy_gw_py for f in hot_files)
+        and all(f in sa_sessions_ts for f in hot_files)
+        and all(f in sa_index_js for f in hot_files),
+        "Hot-injected core memory file list (USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md) must remain aligned across life_context.py, agy/gateway.py, and Vendor/SuperAgent/{src/app/sessions.ts,lib/index.js}",
+    )
+    m_list_prefs = re.search(r"def list_learned_preferences\([\s\S]{0,1800}?\ndef decide_preference_proposal\(", chat_feedback_py)
+    check(
+        bool(m_list_prefs)
+        and "sync_user_markdown_deletions" not in m_list_prefs.group(0)
+        and "archive_stale_rules" not in m_list_prefs.group(0)
+        and "readonly=True" in m_list_prefs.group(0)
+        and "mark_feedback_distilled" not in daily_review_py,
+        "chat_feedback.py / daily_review.py: list_learned_preferences must be pure read-only (no sync/archive writes) and Dream must not call mark_feedback_distilled (single-writer FeedbackConsolidator)",
+    )
+    check(
+        "coerceInputValues = true" in android_agent_api
+        and "coerceInputValues = true" in android_conv_store
+        and "dataset.platform = 'android'" in android_bridge_js
+        and "bubbleRegions" in android_bridge_js
+        and "pressedBubble" in android_bridge_js
+        and "syncEntryScroll" in android_bridge_js,
+        "Android client: AgentApi/ConversationStore Json must enable coerceInputValues = true and android-bridge.js must mark data-platform='android' and filter iOS-only bridge events",
+    )
+    for asset_name in ("chat-core.js", "chat.js", "chat.css", "chat-localization.js"):
+        ios_asset = read(f"Apps/iPhoneApp/Features/Assistant/Rendering/Web/{asset_name}")
+        android_asset = read(f"Apps/AndroidApp/app/src/main/assets/chat/{asset_name}")
+        check(
+            ios_asset == android_asset,
+            f"WebView chat asset parity violated: Apps/AndroidApp/app/src/main/assets/chat/{asset_name} drifted from iOS Web/{asset_name}",
+        )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

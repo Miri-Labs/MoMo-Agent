@@ -295,7 +295,7 @@ fun ChatScreen(
                 "quickReply" -> {
                     val sid = value.optString("sessionID")
                     val text = value.optString("text").trim()
-                    if (text.isNotEmpty() && text.length <= 2000 && (sid.isBlank() || sid == store.connection.assistantID)) {
+                    if (text.isNotEmpty() && text.toByteArray(Charsets.UTF_8).size <= 16_384 && (sid.isBlank() || sid == store.connection.assistantID)) {
                         store.sendQuickReply(text)
                     }
                 }

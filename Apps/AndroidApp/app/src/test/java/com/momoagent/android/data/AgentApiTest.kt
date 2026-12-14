@@ -214,4 +214,41 @@ class AgentApiTest {
         assertTrue(decBody.contains("\"proposal_id\":\"prop_1\""))
         assertTrue(!decBody.contains("operation_id"))
     }
+
+    @Test
+    fun snapshotAndPageDecodeExplicitNullCardIdAndReplyMessageId() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"conversation_id":"c","cursor":4,"feedback_server_ts":1734169500.5,""" +
+                        """"messages":{"data":[{"id":"assistant-1","seq":2,"role":"assistant","content":"hi"}],""" +
+                        """"next_cursor":2,"has_more":true,"message_feedback":{"assistant-1":"thumbs_up"},""" +
+                        """"choice_states":{"assistant-1:card-0":{"message_id":"assistant-1","card_key":"card-0","card_id":null,"card_kind":"decision","disposition":"decline","status":"declined","selected_option_ids":[],"selected_labels":["不推进"],"unselected_labels":[],"reason":"","reply_message_id":null,"operation_id":"op-1","updated_at":1734169500.0}}},""" +
+                        """"choice_states":{"assistant-1:card-0":{"message_id":"assistant-1","card_key":"card-0","card_id":null,"card_kind":"decision","disposition":"decline","status":"declined","selected_option_ids":[],"selected_labels":["不推进"],"unselected_labels":[],"reason":"","reply_message_id":null,"operation_id":"op-1","updated_at":1734169500.0}},""" +
+                        """"runs":[]}""",
+                ),
+        )
+        val snap = api.snapshot(connection(), "credential")
+        assertEquals(1734169500.5, snap.feedbackServerTs ?: 0.0, 0.001)
+        val snapChoice = snap.choiceStates["assistant-1:card-0"]!!
+        assertEquals("", snapChoice.cardID.orEmpty())
+        assertEquals(null, snapChoice.replyMessageID)
+        assertEquals("declined", snapChoice.status)
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"data":[{"id":"assistant-0","seq":1,"role":"assistant","content":"older"}],"next_cursor":1,"has_more":false,""" +
+                        """"message_feedback":{},""" +
+                        """"choice_states":{"assistant-0:card-0":{"message_id":"assistant-0","card_key":"card-0","card_id":null,"card_kind":"choice","disposition":"proceed","status":"submitted","reply_message_id":null}}}""",
+                ),
+        )
+        val page = api.conversationMessagesBefore(connection(), "credential", before = 2, limit = 50)
+        val pageChoice = page.choiceStates["assistant-0:card-0"]!!
+        assertEquals("", pageChoice.cardID.orEmpty())
+        assertEquals(null, pageChoice.replyMessageID)
+        assertEquals("submitted", pageChoice.status)
+    }
 }

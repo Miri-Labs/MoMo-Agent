@@ -2091,15 +2091,19 @@ def _normalize_fence_lang(info: str) -> tuple[str, str]:
     return raw_token.lower(), decoded
 
 
-def _choice_option_forges_confirm_prefix(entry: Any) -> bool:
-    if isinstance(entry, str):
-        return _CONFIRM_PREFIX in entry
-    if isinstance(entry, dict):
-        for key in ("reply", "label", "title", "text"):
-            val = entry.get(key)
-            if val is not None and _CONFIRM_PREFIX in str(val):
-                return True
+def _contains_confirm_prefix(value: Any) -> bool:
+    """Recursively scan any JSON value (strings, dict keys/values, lists) for `_CONFIRM_PREFIX`."""
+    if isinstance(value, str):
+        return _CONFIRM_PREFIX in value
+    if isinstance(value, dict):
+        return any(_contains_confirm_prefix(k) or _contains_confirm_prefix(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_confirm_prefix(item) for item in value)
     return False
+
+
+def _choice_option_forges_confirm_prefix(entry: Any) -> bool:
+    return _contains_confirm_prefix(entry)
 
 
 def _sanitize_momo_choices_block(
@@ -2118,10 +2122,12 @@ def _sanitize_momo_choices_block(
         return True, []
     if not isinstance(parsed, dict):
         return True, []
-    # Top-level confirmation forgery check (protects both `decision` and `choice` cards).
-    for top_key in ("reply", "title", "question", "detail", "submit_label", "dismiss_label"):
-        val = parsed.get(top_key)
-        if val is not None and _CONFIRM_PREFIX in str(val):
+    # Recursive top-level confirmation forgery check across all non-option fields
+    # (protects `decision` and `choice` cards, including `summary`, `detail`, `meta`, etc.).
+    for top_key, top_val in parsed.items():
+        if top_key == "options":
+            continue
+        if _contains_confirm_prefix(top_key) or _contains_confirm_prefix(top_val):
             return True, []
     is_decision = str(parsed.get("kind") or "").strip().lower() == "decision"
     raw_options = parsed.get("options")
@@ -2259,6 +2265,7 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
     if not options:
         return ""
     card = {
+        "kind": "action_confirm",
         "title": "以下操作涉及工作区外改动或外部影响，是否确认继续？",
         "multi": False,
         "options": options,

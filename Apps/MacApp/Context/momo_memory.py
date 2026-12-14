@@ -7,6 +7,7 @@ file store (`memories/USER.md`, `memories/MEMORY.md`, `memories/BRIEFING.md`,
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
 import fcntl
@@ -182,6 +183,143 @@ def _notebook_mutation(method):
 
 def _page_id(relative_path: str) -> str:
     return "momo-page-" + hashlib.sha256(relative_path.encode()).hexdigest()
+
+
+_MANAGED_FB_START = "<!-- momo-fb:start -->"
+_MANAGED_FB_END = "<!-- momo-fb:end -->"
+_MANAGED_FB_ARCHIVE_START = "<!-- momo-fb-archive:start -->"
+_MANAGED_FB_ARCHIVE_END = "<!-- momo-fb-archive:end -->"
+_MANAGED_FB_LINE_RE = re.compile(r"<!--\s*momo-fb:([A-Za-z0-9_.:-]+)\s*-->")
+_MANAGED_FB_HEADING_BY_FILE = {
+    "LEARNINGS.md": "## 学到的偏好",
+    "PROACTIVE_PREFERENCES.md": "## 近期学到的互动偏好",
+}
+_MANAGED_FB_ARCHIVE_HEADING = "## 历史归档"
+
+
+def _extract_marked_block(text: str, start_marker: str, end_marker: str) -> tuple[str | None, str]:
+    """Return `(block_text, heading_above)` for a delimited managed feedback block, if intact."""
+    lines = text.splitlines()
+    start_idx = next((i for i, ln in enumerate(lines) if ln.strip() == start_marker), None)
+    if start_idx is None:
+        return None, ""
+    end_idx = next((i for i in range(start_idx + 1, len(lines)) if lines[i].strip() == end_marker), None)
+    if end_idx is None:
+        return None, ""
+    heading = ""
+    for j in range(start_idx - 1, -1, -1):
+        stripped = lines[j].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("## "):
+            heading = stripped
+        break
+    return "\n".join(lines[start_idx : end_idx + 1]), heading
+
+
+def _replace_or_insert_marked_block(
+    text: str,
+    block_text: str,
+    *,
+    start_marker: str,
+    end_marker: str,
+    preferred_heading: str,
+    before_heading: str = "",
+) -> str:
+    """Restore an exact managed feedback block into `text` without duplicating rule lines."""
+    lines = text.splitlines()
+    start_idx = next((i for i, ln in enumerate(lines) if ln.strip() == start_marker), None)
+    if start_idx is not None:
+        end_idx = next((i for i in range(start_idx + 1, len(lines)) if lines[i].strip() == end_marker), None)
+        if end_idx is not None:
+            merged = lines[:start_idx] + block_text.splitlines() + lines[end_idx + 1 :]
+            return "\n".join(merged).strip()
+
+    # Strip any stray copies of markers/rule IDs already covered by the restored block.
+    covered_ids = set(_MANAGED_FB_LINE_RE.findall(block_text)) - {"start", "end"}
+    cleaned_lines: list[str] = []
+    for ln in lines:
+        if ln.strip() in (start_marker, end_marker):
+            continue
+        ids_in_line = set(_MANAGED_FB_LINE_RE.findall(ln)) - {"start", "end"}
+        if ids_in_line and ids_in_line.issubset(covered_ids):
+            continue
+        cleaned_lines.append(ln)
+
+    block_lines = block_text.splitlines()
+    if preferred_heading:
+        h_idx = next((i for i, ln in enumerate(cleaned_lines) if ln.strip() == preferred_heading), None)
+        if h_idx is not None:
+            insert_at = h_idx + 1
+            while insert_at < len(cleaned_lines) and not cleaned_lines[insert_at].strip().startswith("## "):
+                insert_at += 1
+            while insert_at > h_idx + 1 and not cleaned_lines[insert_at - 1].strip():
+                insert_at -= 1
+            cleaned_lines[insert_at:insert_at] = block_lines
+            return "\n".join(cleaned_lines).strip()
+
+    if before_heading:
+        b_idx = next((i for i, ln in enumerate(cleaned_lines) if ln.strip() == before_heading), None)
+        if b_idx is not None:
+            insertion = ([preferred_heading] if preferred_heading else []) + block_lines + [""]
+            if b_idx > 0 and cleaned_lines[b_idx - 1].strip():
+                insertion = [""] + insertion
+            cleaned_lines[b_idx:b_idx] = insertion
+            return "\n".join(cleaned_lines).strip()
+
+    if cleaned_lines and cleaned_lines[-1].strip():
+        cleaned_lines.append("")
+    if preferred_heading:
+        cleaned_lines.append(preferred_heading)
+    cleaned_lines.extend(block_lines)
+    return "\n".join(cleaned_lines).strip()
+
+
+def _preserve_managed_feedback_blocks(existing: str, incoming: str, rel_posix: str = "") -> str:
+    """Force-preserve host-managed `momo-fb` blocks when Dream/agent calls `write_notebook(mode='replace')`."""
+    if not existing or "<!-- momo-fb" not in existing:
+        return incoming
+    result = incoming
+    default_heading = _MANAGED_FB_HEADING_BY_FILE.get(Path(rel_posix).name, "")
+    active_block, active_heading = _extract_marked_block(existing, _MANAGED_FB_START, _MANAGED_FB_END)
+    archive_block, archive_heading = _extract_marked_block(existing, _MANAGED_FB_ARCHIVE_START, _MANAGED_FB_ARCHIVE_END)
+
+    if active_block is not None:
+        result = _replace_or_insert_marked_block(
+            result,
+            active_block,
+            start_marker=_MANAGED_FB_START,
+            end_marker=_MANAGED_FB_END,
+            preferred_heading=active_heading or default_heading,
+            before_heading=_MANAGED_FB_ARCHIVE_HEADING,
+        )
+    else:
+        # Legacy files that have `<!-- momo-fb:rule_xxx -->` lines without explicit start/end delimiters:
+        legacy_lines = [
+            ln for ln in existing.splitlines()
+            if _MANAGED_FB_LINE_RE.search(ln)
+            and ln.strip() not in (_MANAGED_FB_START, _MANAGED_FB_END, _MANAGED_FB_ARCHIVE_START, _MANAGED_FB_ARCHIVE_END)
+        ]
+        if legacy_lines:
+            wrapped = "\n".join([_MANAGED_FB_START, *legacy_lines, _MANAGED_FB_END])
+            result = _replace_or_insert_marked_block(
+                result,
+                wrapped,
+                start_marker=_MANAGED_FB_START,
+                end_marker=_MANAGED_FB_END,
+                preferred_heading=default_heading,
+                before_heading=_MANAGED_FB_ARCHIVE_HEADING,
+            )
+
+    if archive_block is not None:
+        result = _replace_or_insert_marked_block(
+            result,
+            archive_block,
+            start_marker=_MANAGED_FB_ARCHIVE_START,
+            end_marker=_MANAGED_FB_ARCHIVE_END,
+            preferred_heading=archive_heading or _MANAGED_FB_ARCHIVE_HEADING,
+        )
+    return result
 
 
 def _atomic_write_markdown(path: Path, text: str) -> None:
@@ -1091,6 +1229,54 @@ class MoMoMemory:
         }
 
     @_notebook_mutation
+    def read_modify_write_notebook(
+        self,
+        path: str,
+        transform_fn: Callable[[str | None], str | None],
+        *,
+        category: str | None = None,
+        slug: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically read, transform, and persist a notebook file while holding `.notebooks.lock`."""
+        kind, clean_slug, rel_posix, full_path = self.resolve_notebook_target(category, slug, path=path)
+        if self._is_deleted_notebook(kind, clean_slug, rel_posix):
+            return {
+                "success": False,
+                "error": f"Notebook {rel_posix} was deleted by user; do not recreate it.",
+            }
+        existing: str | None = None
+        if full_path.is_file():
+            existing = full_path.read_text(encoding="utf-8")
+        updated = transform_fn(existing)
+        if updated is None:
+            return {
+                "success": True,
+                "changed": False,
+                "category": kind,
+                "slug": clean_slug,
+                "path": rel_posix,
+                "characters": len((existing or "").strip()),
+                "updated_at": round(full_path.stat().st_mtime, 2) if full_path.is_file() else 0.0,
+            }
+        body = str(updated).strip()
+        if not body:
+            return {"success": False, "error": "Markdown content is required."}
+        if len(body) > 32_000:
+            return {"success": False, "error": "Markdown note exceeds 32,000 characters; keep notes concise and focused."}
+        changed = body != (existing or "").strip()
+        if changed:
+            _atomic_write_markdown(full_path, body + "\n")
+        return {
+            "success": True,
+            "changed": changed,
+            "category": kind,
+            "slug": clean_slug,
+            "path": rel_posix,
+            "characters": len(body),
+            "updated_at": round(full_path.stat().st_mtime, 2) if full_path.is_file() else 0.0,
+        }
+
+    @_notebook_mutation
     def write_notebook(
         self,
         category: str | None = None,
@@ -1101,6 +1287,7 @@ class MoMoMemory:
         *,
         path: str | None = None,
         deduplicate_append: bool = False,
+        preserve_managed_blocks: bool = True,
     ) -> dict:
         kind, clean_slug, rel_posix, full_path = self.resolve_notebook_target(category, slug or (None if path else title), path=path)
         if self._is_deleted_notebook(kind, clean_slug, rel_posix):
@@ -1123,12 +1310,16 @@ class MoMoMemory:
                 body = existing
             else:
                 body = existing + "\n\n" + body
+        elif mode == "replace" and existing and preserve_managed_blocks:
+            body = _preserve_managed_feedback_blocks(existing, body, rel_posix)
         if not re.match(r"^#\s+\S", body.lstrip()):
             derived_title = (title or "").strip()
             if not derived_title:
                 first_h2 = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip().startswith("#")), "")
                 derived_title = re.sub(r"^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2}(?:[–—-]\d{1,2}:\d{2})?)?\s*[·•—–:：\-]?\s*", "", first_h2).strip() or Path(rel_posix).stem
             body = f"# {derived_title}\n\n{body}"
+        if len(body) > 32_000:
+            return {"success": False, "error": "Markdown note exceeds 32,000 characters; keep notes concise and focused."}
         changed = body != existing
         if changed:
             _atomic_write_markdown(full_path, body + "\n")

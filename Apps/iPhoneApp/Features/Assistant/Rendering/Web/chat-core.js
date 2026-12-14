@@ -395,8 +395,12 @@
     const rawKind = String(parsed.kind || '').trim().toLowerCase();
     const title = String(parsed.title || parsed.question || '').trim();
     const detail = String(parsed.detail || parsed.summary || '').trim();
-    const isBinary = rawKind === 'decision' || options.length === 0;
-    if (isBinary && !title && !detail && !String(parsed.reply || '').trim()) return null;
+    const isBinary = rawKind === 'decision';
+    if (!isBinary && options.length === 0) return null;
+    const explicitBinaryReply = String(parsed.reply || '').trim()
+      || options.find(opt => opt.disposition !== 'decline')?.reply
+      || '';
+    if (isBinary && !explicitBinaryReply) return null;
     const kind = isBinary ? 'decision' : (rawKind === 'action_confirm' ? 'action_confirm' : 'choice');
     const explicitID = String(parsed.id || parsed.card_id || parsed.cardID || '').trim();
     const topic = String(parsed.topic || parsed.card_topic || '').trim();
@@ -404,10 +408,6 @@
       || (isBinary ? t('推进') : t('确认执行'));
     const dismissLabel = String(parsed.dismiss_label || parsed.dismissLabel || '').trim()
       || (isBinary ? t('不推进') : t('先不用'));
-    const binaryReply = String(parsed.reply || '').trim()
-      || options.find(opt => opt.disposition !== 'decline')?.reply
-      || title
-      || submitLabel;
     const spec = {
       mode: isBinary ? 'binary' : 'choice',
       kind,
@@ -417,7 +417,7 @@
       detail,
       multi: isBinary ? false : (parsed.multi !== false && parsed.multi_select !== false && parsed.single !== true),
       options: isBinary ? [] : options,
-      reply: isBinary ? binaryReply : '',
+      reply: isBinary ? explicitBinaryReply : '',
       submitLabel,
       dismissLabel,
       doneSubmitBadge: isBinary ? t('已推进') : t('已确认'),

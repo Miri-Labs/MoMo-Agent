@@ -304,6 +304,100 @@ final class ChatFeedbackTests: XCTestCase {
         let restored = try await store.revokeLearnedPreference(ruleID: "rule_1", restore: true)
         XCTAssertTrue(restored.restored)
     }
+
+    func testLegacyServerWithoutChatFeedbackCapabilityDowngradesChoiceToQuickReplyAndIgnoresThumbsUp() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        defer { store.background() }
+
+        await wire.setSupportsChatFeedback(false)
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-legacy", "seq": 1, "role": "assistant", "content": "要推进吗？", "created_at": 1734169200.0]
+            ],
+            hasMore: false
+        )
+
+        await store.catchUpInbox()
+        XCTAssertFalse(store.supportsChatFeedback)
+
+        // Thumbs-up on old server without chat_feedback capability must NOT hit 404 endpoint.
+        let epochBeforeThumb = store.feedbackSyncEpoch
+        let liked = await store.setMessageFeedback(messageID: "assistant-legacy", reaction: "thumbs_up")
+        XCTAssertFalse(liked)
+        XCTAssertGreaterThan(store.feedbackSyncEpoch, epochBeforeThumb)
+        let fbPosts = await wire.countRequests(matching: "/momo/v1/conversation/feedback", method: "POST")
+        XCTAssertEqual(fbPosts, 0)
+
+        // Choice proceed on old server seamlessly downgrades to quickReply (/messages) instead of 404 rollback!
+        let resp = await store.respondToChoice(
+            ChatChoiceDecisionRequest(
+                messageID: "assistant-legacy",
+                cardKey: "card-0",
+                cardKind: "decision",
+                cardTitle: "同步日程",
+                disposition: "proceed",
+                selectedOptionIDs: ["proceed"],
+                selectedLabels: ["推进"],
+                replyText: "请把明天 17:00 评审同步进日历",
+                sendReply: true
+            )
+        )
+        XCTAssertNotNil(resp)
+        XCTAssertEqual(store.choiceStates["assistant-legacy:card-0"]?.status, "submitted")
+        let choicePosts = await wire.countRequests(matching: "/momo/v1/conversation/choices/respond", method: "POST")
+        XCTAssertEqual(choicePosts, 0)
+
+        // Verify the downgraded quickReply entered outbox/messages delivery.
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if await wire.countRequests(matching: "/momo/v1/conversation/messages", method: "POST") >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let msgPosts = await wire.countRequests(matching: "/momo/v1/conversation/messages", method: "POST")
+        XCTAssertEqual(msgPosts, 1)
+    }
+
+    func testSnapshotFeedbackServerTsInitializesIncrementalCursorAndTracksSyncEpoch() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        defer { store.background() }
+
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-ts", "seq": 1, "role": "assistant", "content": "已处理", "created_at": 1734169200.0]
+            ],
+            hasMore: false,
+            feedbackServerTs: 1734169450.25
+        )
+        await store.catchUpInbox()
+        XCTAssertEqual(store.feedbackServerTs, 1734169450.25)
+
+        // Trigger incremental feedback refresh -> request must pass after_ts initialized from snapshot!
+        await wire.setIncrementalFeedback(
+            messageFeedback: ["assistant-ts": "thumbs_up"],
+            clearedMessageIDs: [],
+            choiceStates: [:],
+            serverTs: 1734169600.5
+        )
+        await store.refreshConversationFeedbackIncremental()
+        let req = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "GET")
+        XCTAssertTrue(req?.url?.query?.contains("after_ts=1734169450.25") == true)
+        XCTAssertEqual(store.feedbackServerTs, 1734169600.5)
+
+        // Verify feedbackSyncEpoch increments on both confirmation and failure rollback (P2-1).
+        let e0 = store.feedbackSyncEpoch
+        let ok = await store.setMessageFeedback(messageID: "assistant-ts", reaction: nil)
+        XCTAssertTrue(ok)
+        let e1 = store.feedbackSyncEpoch
+        XCTAssertGreaterThan(e1, e0)
+
+        await wire.setFailNextFeedback(true)
+        let failed = await store.setMessageFeedback(messageID: "assistant-ts", reaction: "thumbs_up")
+        XCTAssertFalse(failed)
+        XCTAssertGreaterThan(store.feedbackSyncEpoch, e1)
+        XCTAssertNil(store.messageFeedback["assistant-ts"])
+    }
 }
 
 private actor FeedbackTestWire: AgentTransport {
@@ -313,6 +407,8 @@ private actor FeedbackTestWire: AgentTransport {
     private var snapshotHasMore = false
     private var snapshotFeedback: [String: String] = [:]
     private var snapshotChoices: [String: [String: Any]] = [:]
+    private var snapshotFeedbackServerTs: Double? = nil
+    private var supportsChatFeedback = true
     private var olderMessages: [[String: Any]] = []
     private var olderFeedback: [String: String] = [:]
     private var olderChoices: [String: [String: Any]] = [:]
@@ -327,18 +423,21 @@ private actor FeedbackTestWire: AgentTransport {
     func configure(_ value: AgentConnection) { connection = value }
     func setFailNextFeedback(_ flag: Bool) { failNextFeedback = flag }
     func setFailNextChoice(_ flag: Bool) { failNextChoice = flag }
+    func setSupportsChatFeedback(_ flag: Bool) { supportsChatFeedback = flag }
     func enqueueDomainEvent(resource: String) { pendingDomainResources.append(resource) }
 
     func seedSnapshot(
         messages: [[String: Any]],
         hasMore: Bool,
         messageFeedback: [String: String] = [:],
-        choiceStates: [String: [String: Any]] = [:]
+        choiceStates: [String: [String: Any]] = [:],
+        feedbackServerTs: Double? = nil
     ) {
         snapshotMessages = messages
         snapshotHasMore = hasMore
         snapshotFeedback = messageFeedback
         snapshotChoices = choiceStates
+        snapshotFeedbackServerTs = feedbackServerTs
     }
 
     func seedOlderPage(
@@ -380,29 +479,39 @@ private actor FeedbackTestWire: AgentTransport {
         let path = url.path
 
         if method == "GET", path == "/momo/v1/conversation" {
+            var caps: [String: Any] = [
+                "shared_conversation": true,
+                "server_owned_completion": true,
+                "durable_steering": true,
+                "independent_chat_while_waiting": true,
+                "system_push": true,
+                "conversation_events": true,
+                "domain_events": true,
+                "message_idempotency": ["supported": true, "durable": true, "retention_seconds": 3600]
+            ]
+            if supportsChatFeedback {
+                caps["chat_feedback"] = true
+            }
             return makeJSONStream(status: 200, body: [
                 "conversation_id": "conv-main",
                 "session_id": "momo-main-" + conn.assistantID.uuidString.lowercased(),
                 "assistant_id": conn.assistantID.uuidString.lowercased(),
                 "instance_id": conn.instanceID.uuidString.lowercased(),
                 "read_through": 0,
-                "capabilities": [
-                    "shared_conversation": true,
-                    "server_owned_completion": true,
-                    "durable_steering": true,
-                    "independent_chat_while_waiting": true,
-                    "system_push": true,
-                    "conversation_events": true,
-                    "domain_events": true,
-                    "chat_feedback": true,
-                    "message_idempotency": ["supported": true, "durable": true, "retention_seconds": 3600]
-                ]
+                "capabilities": caps
+            ])
+        }
+
+        if method == "POST", path == "/momo/v1/conversation/messages" {
+            return makeJSONStream(status: 200, body: [
+                "run_id": "run_momo_legacy_quick_reply",
+                "status": "queued"
             ])
         }
 
         if method == "GET", path == "/momo/v1/conversation/snapshot" {
             let maxSeq = snapshotMessages.compactMap { $0["seq"] as? Int }.max() ?? 0
-            return makeJSONStream(status: 200, body: [
+            var snapBody: [String: Any] = [
                 "conversation_id": "conv-main",
                 "cursor": max(1, maxSeq),
                 "messages": [
@@ -417,7 +526,11 @@ private actor FeedbackTestWire: AgentTransport {
                 "message_states": [:],
                 "message_feedback": snapshotFeedback,
                 "choice_states": snapshotChoices
-            ])
+            ]
+            if let ts = snapshotFeedbackServerTs {
+                snapBody["feedback_server_ts"] = ts
+            }
+            return makeJSONStream(status: 200, body: snapBody)
         }
 
         if method == "GET", path == "/momo/v1/conversation/messages" {

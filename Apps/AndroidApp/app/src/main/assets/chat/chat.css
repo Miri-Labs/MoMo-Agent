@@ -382,6 +382,24 @@ p code, li code, td code {
   user-select: none;
   -webkit-user-select: none;
 }
+.code-head .code-copy-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  background: none;
+  color: inherit;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 4px;
+  margin: -4px -6px -4px 0;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.code-head .code-copy-btn:active { background: var(--surface-hover); color: var(--ink); }
+.code-head .code-copy-btn svg { width: 15px; height: 15px; display: block; }
 pre { margin: 0; padding: 8px 15px 14px; overflow: auto; white-space: pre; max-width: 100%; -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y; }
 pre code { white-space: pre; background: transparent; padding: 0; }
 
@@ -539,7 +557,7 @@ input[type=checkbox] { accent-color: var(--ink); }
   100% { transform: scale(1); }
 }
 @media (pointer: coarse) {
-  body {
+  :root:not([data-platform="android"]) body {
     -webkit-user-select: none;
     user-select: none;
     -webkit-touch-callout: none;

@@ -21,6 +21,8 @@ data class ChatRenderPayload(
     val olderMessagesError: String? = null,
     val messageFeedback: Map<String, String> = emptyMap(),
     val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
+    val chatFeedbackSupported: Boolean = true,
+    val feedbackSyncEpoch: Int = 0,
     val readingPosition: JsonObject? = null,
     val appearance: RenderAppearance,
 )
@@ -31,6 +33,7 @@ data class RenderAppearance(
     val reduceMotion: Boolean,
     val scale: Double,
     val headerInset: Double = 0.0,
+    val platform: String = "android",
 )
 
 @Serializable
