@@ -1,4 +1,4 @@
-import { $ as runningAssignment, A as MandateBasis, B as TicketEndBy, C as Decision, D as Follow, E as Execution, F as Thread, G as followupOwners, H as TicketOutcome, I as ThreadFact, J as latestReport, K as isoTime, L as ThreadFacts, M as ReportState, N as Strength, O as FollowupRecords, P as Text, Q as resultTriggerId, R as ThreadRef, S as ChannelRef, T as Evaluation, U as Trigger, V as TicketInput, W as TriggerDisposition, X as reached, Y as liveTicket, Z as readUntil, _ as ActorRef, a as DomainEvent, at as Reason, b as AssignmentState, c as GateResult, ct as said, d as Policy, dt as DeploymentConfig, et as settled, f as ReplyStatus, g as AcceptMode, h as SourceScope, i as Candidate, it as REASONS, j as PolicyEffect, k as Mandate, l as OutboundMessage, lt as Config, m as ScopeResult, n as AssessmentOutcome, nt as ticketOutcome, o as DomainEvents, ot as ReasonCode, p as Repositories, q as latestAssignment, r as Assessor, rt as waitsForPerson, s as Executor, st as reasonText, t as ReceiveResult, tt as threadKey, u as Outbox, ut as Deployment, v as AdmissionCell, w as DecisionKind, x as Attention, y as Assignment, z as Ticket } from "./intake-jf4N_85I.js";
+import { $ as runningAssignment, A as MandateBasis, B as TicketEndBy, C as Decision, D as Follow, E as Execution, F as Thread, G as followupOwners, H as TicketOutcome, I as ThreadFact, J as latestReport, K as isoTime, L as ThreadFacts, M as ReportState, N as Strength, O as FollowupRecords, P as Text, Q as resultTriggerId, R as ThreadRef, S as ChannelRef, T as Evaluation, U as Trigger, V as TicketInput, W as TriggerDisposition, X as reached, Y as liveTicket, Z as readUntil, _ as ActorRef, a as DomainEvent, at as Reason, b as AssignmentState, c as GateResult, ct as said, d as Policy, dt as DeploymentConfig, et as settled, f as ReplyStatus, g as AcceptMode, h as SourceScope, i as Candidate, it as REASONS, j as PolicyEffect, k as Mandate, l as OutboundMessage, lt as Config, m as ScopeResult, n as AssessmentOutcome, nt as ticketOutcome, o as DomainEvents, ot as ReasonCode, p as Repositories, q as latestAssignment, r as Assessor, rt as waitsForPerson, s as Executor, st as reasonText, t as ReceiveResult, tt as threadKey, u as Outbox, ut as Deployment, v as AdmissionCell, w as DecisionKind, x as Attention, y as Assignment, z as Ticket } from "./intake-CY1i7TrB.js";
 import { Context } from "@deepseek-ai/cordis";
 //#region src/core/part.d.ts
 interface EngineOptions {
@@ -142,6 +142,8 @@ declare class Engine {
    * is not ready, completed, merged, or dropped.
    */
   reply(request: ReplyRequest): Reply;
+  /** Re-enqueue active in-flight evaluations onto a newly rotated main Session. */
+  requeueInFlightEvals(): void;
   /** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
   candidateDelivered(evalId: string): void;
   /**
@@ -168,7 +170,7 @@ declare class Engine {
     instruction?: string;
     clearAttention?: boolean;
   }): {
-    action: "retried" | "delivered";
+    action: "retried" | "delivered" | "observed";
     clearedAttention: boolean;
     ticket: Ticket;
   };
@@ -288,6 +290,7 @@ declare const USER_ERRORS: {
   readonly unknownPromptPart: readonly ["refused", "Unknown built-in prompt part {part}"];
   readonly ticketEnded: readonly ["refused", "Ticket has ended"];
   readonly steerNeedsInstruction: readonly ["refused", "Steer requires a non-empty instruction"];
+  readonly unresolvedLinkedInput: readonly ["refused", "Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id."];
   readonly assignmentEnded: readonly ["refused", "Assignment has ended; a newer assignment owns this ticket"];
   readonly evalFinished: readonly ["refused", "Eval {eval} has finished or a later eval replaced it; decide the trigger's current eval"];
   readonly notAdmissible: readonly ["refused", "Trigger is not admissible: {reason}"];

@@ -110,8 +110,13 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
         const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
         const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
           acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
-        // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
+        // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with
+        // and MUST NOT replay supersession side effects (which could close an older ticket that later legitimately reopened).
         if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
+        if (decision.id === before) {
+          return { decision: 'accept' as const, reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+            ticketId: decision.ticketId }
+        }
         const superseded: string[] = []
         const skippedSupersedes: string[] = []
         if (item.supersedes_ticket_ids?.length) {
@@ -129,15 +134,12 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
             if (closed.closed) superseded.push(oldId)
           }
         }
-        const extra = {
+        return {
+          ...fromDecision(decision),
+          triggerIds: decision.triggerIds,
           ...(superseded.length ? { superseded } : {}),
           ...(skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}),
         }
-        if (decision.id === before) {
-          return { decision: 'accept' as const, reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
-            ticketId: decision.ticketId, ...extra }
-        }
-        return { ...fromDecision(decision), triggerIds: decision.triggerIds, ...extra }
       })
     }
     case 'attach': {

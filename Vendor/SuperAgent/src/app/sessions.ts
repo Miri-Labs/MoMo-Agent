@@ -424,6 +424,9 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   return undefined
 }
 
+/** Internal signal thrown when main-Session rotation completes before an async delivery mutates the old inbox. */
+class MasterRotatedError extends Error {}
+
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -436,14 +439,17 @@ export class Sessions {
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
   private pendingMasterId?: string
+  private masterDeliveries = 0
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(this.host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', ({ text }, requestId) => this.promptMaster(requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
+  /** True while an async delivery to the main Session is in flight (blocks rotation until drained). */
+  hasInFlightMasterDelivery(): boolean { return this.masterDeliveries > 0 }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
@@ -545,6 +551,30 @@ export class Sessions {
     }
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
+  /**
+   * Deliver a message to the current main Orchestrator session, synchronized against live session rotation:
+   * if `masterId` changes while agent resolution or history loading awaits, retries automatically against the new master.
+   */
+  async promptMaster(requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }): Promise<void> {
+    this.masterDeliveries++
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetId = this.host.masterId
+        try {
+          await this.prompt(targetId, requestId, text, mode, () => {
+            if (targetId !== this.host.masterId) throw new MasterRotatedError('Main session rotated before delivery')
+          })
+          return
+        } catch (error) {
+          if (error instanceof MasterRotatedError && !this.host.closing()) continue
+          throw error
+        }
+      }
+      throw new Error('Main session delivery exceeded rotation retry attempts')
+    } finally {
+      this.masterDeliveries--
+    }
+  }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
@@ -556,13 +586,32 @@ export class Sessions {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
-  /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+  /** Injects a notice into the current main Session without waking it; retries on concurrent rotation; no-op if absent. */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
-    const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
-    if ('error' in resolved) return
-    // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
-    const text = JSON.stringify(value)
-    await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
+    this.masterDeliveries++
+    try {
+      const text = JSON.stringify(value)
+      const requestId = `notice:${name}:${key(text)}`
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetId = this.host.masterId
+        const resolved = await this.ctx.sessionController.resolveAgent(targetId as SessionId)
+        if ('error' in resolved) {
+          if (targetId !== this.host.masterId && !this.host.closing()) continue
+          return
+        }
+        try {
+          await this.agentDelivery.send(resolved.agent, requestId, text, { inject: summary }, this.host.lifetime, () => {
+            if (targetId !== this.host.masterId) throw new MasterRotatedError('Main session rotated before notice injection')
+          })
+          return
+        } catch (error) {
+          if (error instanceof MasterRotatedError && !this.host.closing()) continue
+          throw error
+        }
+      }
+    } finally {
+      this.masterDeliveries--
+    }
   }
   /** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
   status() {

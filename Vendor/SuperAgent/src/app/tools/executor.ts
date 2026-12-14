@@ -124,25 +124,18 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             || host.store.triggers.disposition(answer)?.handbacks?.some(item => item.ticketId === ticketId))) {
             throw new Error('reply_to_trigger_id must identify a follow-up read by this worker')
           }
-          if (explicitChat && (chatResult || (args.state === 'failed' && !waiting)) && active.inputs.some(input => {
-            if (input.kind !== 'trigger' || !input.parentTriggerId || input.triggerId === answer || input.acceptedSteer) return false
-            const disposition = host.store.triggers.disposition(input.triggerId)
-            return !disposition?.acked?.includes(ticketId) && !disposition?.handbacks?.some(item => item.ticketId === ticketId)
-          })) {
-            throw new Error('Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id.')
-          }
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(chatResult && args.state === 'failed' ? { finalFailure: true } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(answer && (!chatResult || separate) ? { answers: answer } : {}) }
           const updated = host.engine.report(ticketId, report)
-          // Commit the final reply with the report. A model relay is not a delivery receipt.
+          // Commit the final reply with the report. Engine.reply() persists chatResultReplyId and updatedAt inside this transaction.
           if (args.result_text) {
             if (!updated.ended) throw new Error('Review is still pending. Report progress until the task is finished.')
             const reply = host.engine.reply({ purpose: 'result', ticketId, text: args.result_text, durableChatResult: true })
-            host.store.tickets.save({ ...updated, chatResultReplyId: reply.id })
+            const saved = host.store.tickets.get(ticketId) ?? updated
             if (separate) {
-              const relay = reportRelay(updated, { ...report, summary: args.result_text })
+              const relay = reportRelay(saved, { ...report, summary: args.result_text })
               if (relay) host.sessions.relay(relay.id, relay.text)
             }
             return { reported: true, notification: 'chat_outbox', delivery: reply.status }

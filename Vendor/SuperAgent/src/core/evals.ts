@@ -236,6 +236,15 @@ export class Evals extends EnginePart {
     for (const thread of this.repo.threads.active()) if (thread.evaluating) this.reassess(thread, { code: 'policyChanged' })
     this.emit('policy.changed', { from, to })
   }
+  /** Re-enqueue active evaluations onto a newly rotated main Session without expiring or duplicating their evals. */
+  requeueInFlight(): void {
+    for (const thread of this.repo.threads.active()) {
+      if (!thread.evaluating) continue
+      delete thread.evaluating.delivered
+      this.repo.threads.save(thread)
+      this.options.assessor.request(this.candidateOf(thread))
+    }
+  }
   /** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
   private reassess(thread: Thread, reason: Reason, without: string[] = []): Decision {
     const ids = thread.evaluating!.triggerIds.filter(id => !without.includes(id))

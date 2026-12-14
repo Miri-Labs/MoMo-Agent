@@ -694,6 +694,7 @@ const TEXT = {
   'userError.unknownPromptPart': ['没有内置提示词段落 {part}。', USER_ERRORS.unknownPromptPart[1]],
   'userError.ticketEnded': ['工单已结束。', USER_ERRORS.ticketEnded[1]],
   'userError.steerNeedsInstruction': ['引导执行器需要填写非空说明。', USER_ERRORS.steerNeedsInstruction[1]],
+  'userError.unresolvedLinkedInput': ['请先处理每条关联的主人消息：更正用 orchestrator_ack 接纳，问题用 reply_to_trigger_id 答复。', USER_ERRORS.unresolvedLinkedInput[1]],
   'userError.assignmentEnded': ['这个派工已结束，工单已由较新的派工接手。', USER_ERRORS.assignmentEnded[1]],
   'userError.evalFinished': ['评估 {eval} 已结束，或已被之后的评估取代；请对这个触发当前的评估做决定。', USER_ERRORS.evalFinished[1]],
   'userError.notAdmissible': ['这个触发未通过准入：{reason}', USER_ERRORS.notAdmissible[1]],

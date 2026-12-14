@@ -41,9 +41,19 @@ const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ?
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
  */
 class PrepareFailed extends Error {}
+const NON_TRANSIENT_CODES = new Set([
+  'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID',
+  'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'INVALID_REQUEST', 'CONTEXT_WINDOW_EXCEEDED',
+  'CONTENT_REFUSED', 'NO_ADAPTER', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_CONFIG', 'CLIENT_UPGRADE_REQUIRED',
+  'ABORTED', 'INVALID_ADAPTER', 'INVALID_CATALOG', 'INVALID_PREPARED_CALL', 'INVALID_REPLAY_STATE',
+])
+const TRANSIENT_CODES = new Set([
+  'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT', 'EMPTY_RESPONSE', 'MALFORMED_RESPONSE',
+])
 const NON_TRANSIENT = new RegExp([
   '\\b(?:401|403)\\b', 'invalid[\\s_-]*api[\\s_-]*key', 'token.*expired', 'please try signing in',
-  'unauthorized', 'unauthenticated', 'no credits remaining', 'insufficient[\\s_-]*(?:quota|credits?|balance)',
+  'unauthorized', 'unauthenticated', 'no credits? remaining', 'insufficient[\\s_-]*(?:quota|credits?|balance)',
   'usage limit has been reached', 'quota[\\s_-]*exceeded', 'billing[\\s_-]*hard[\\s_-]*limit',
 ].join('|'), 'i')
 const PASSING = new RegExp([
@@ -54,20 +64,46 @@ const PASSING = new RegExp([
   'bad gateway', 'service unavailable', 'gateway timeout',
   'overloaded', 'rate limit', '\\b(?:408|429|50[0-4]|529)\\b',
 ].join('|'), 'i')
+
+function structuredFailure(error: unknown): { code?: string; status?: number } {
+  const obj = error as { code?: unknown; status?: unknown; failure?: { code?: unknown; status?: unknown } } | undefined
+  const rawCode = obj?.failure?.code ?? obj?.code
+  const rawStatus = obj?.failure?.status ?? obj?.status
+  const code = typeof rawCode === 'string' && rawCode.trim() ? rawCode.trim().toUpperCase() : undefined
+  const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : undefined
+  return { ...(code ? { code } : {}), ...(status !== undefined ? { status } : {}) }
+}
+
+/** Formats an executor error while preserving structured DSH `LlmError` code/status and `PrepareFailed` marker. */
+export function formatFailureSummary(error: unknown): string {
+  if (error instanceof PrepareFailed) return `PrepareFailed: ${error.message}`
+  const base = String(error)
+  const { code, status } = structuredFailure(error)
+  if (!code && status === undefined) return base
+  const tag = `[${[code ? `code=${code}` : '', status !== undefined ? `status=${status}` : ''].filter(Boolean).join(' ')}]`
+  return base.includes(tag) ? base : `${tag} ${base}`
+}
+
 /**
- * True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
- * connection/WebSocket/stream failure or provider overload, excluding auth and quota exhaustion failures.
+ * True when an error represents a transient network or model-provider failure: reads structured DSH `LlmError.failure`
+ * code/status first, then falls back to text classification, strictly rejecting prepare, auth, and quota failures.
  */
 export function transient(error: unknown): boolean {
-  const errObj = error as { status?: unknown; name?: unknown; message?: unknown; code?: unknown } | undefined
+  if (error instanceof PrepareFailed) return false
+  const { code, status } = structuredFailure(error)
+  if (code && NON_TRANSIENT_CODES.has(code)) return false
+  if (status !== undefined && (status === 400 || status === 401 || status === 402 || status === 403 || status === 404 || status === 422)) {
+    return false
+  }
+  const errObj = error as { name?: unknown; message?: unknown; code?: unknown } | undefined
   const text = error instanceof Error
     ? `${error.name} ${error.message} ${String(errObj?.code ?? '')}`
     : errObj && typeof errObj === 'object'
       ? `${String(errObj.name ?? '')} ${String(errObj.message ?? '')} ${String(errObj.code ?? '')}`.trim() || String(error)
       : String(error)
   if (NON_TRANSIENT.test(text)) return false
-  const status = errObj?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
+  if (code && TRANSIENT_CODES.has(code)) return true
+  if (status !== undefined) return status === 408 || status === 429 || status >= 500
   return PASSING.test(text)
 }
 const MISSING_REPORT_NUDGE = 'Your turn ended without calling orchestrator_report. If you received a follow-up correction, acknowledge it with orchestrator_ack first; then report the verified outcome now with orchestrator_report (use state="ready" with result_text if finished, state="waiting" if awaiting external review, or state="blocked" with human_action if owner input is needed). Do not redo already completed work.'
@@ -79,7 +115,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted' | 'reply'>
+    | 'assignmentInterrupted'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'receipts' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -455,7 +491,7 @@ export class DshExecutor implements Executor {
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
-    this.failed(ticketId, String(error))
+    this.failed(ticketId, formatFailureSummary(error))
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
   private failed(ticketId: string, summary: string): void {
@@ -570,7 +606,7 @@ export class DshExecutor implements Executor {
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
-      void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+      void this.background(Promise.resolve().then(() => { this.failed(ticket.id, formatFailureSummary(error)) }))
     }))
   }
   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
@@ -747,34 +783,28 @@ export class DshExecutor implements Executor {
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
     const said = [text, stopped].filter(Boolean).join('\n\n')
     if (quiet) {
-      // Keep the existing answer relay for a substantive follow-up. An empty turn has nothing to relay.
+      // Keep the existing answer relay for a substantive unlinked follow-up. An empty turn has nothing to relay.
       const deliveredFollowups = current.inputs.filter(input => input.kind === 'trigger' && input.human
         && !input.context && input.deliveredTo === idle.id)
-      const hasUnacceptedLinkedSteer = deliveredFollowups.some(input => input.kind === 'trigger'
-        && Boolean(input.parentTriggerId) && !input.acceptedSteer)
+      const hasUnresolvedLinked = current.inputs.some(input => {
+        if (input.kind !== 'trigger' || !input.parentTriggerId || input.acceptedSteer) return false
+        const disposition = this.host.store.triggers.disposition(input.triggerId)
+        return !disposition?.acked?.includes(ticket.id)
+          && !disposition?.handbacks?.some(item => item.ticketId === ticket.id)
+      })
       const followup = !!text && deliveredFollowups.some(input => input.kind === 'trigger' && !input.parentTriggerId)
       const origin = this.host.store.triggers.get(current.origin.triggerId)
-      const directChatText = !!text && !followup && !hasUnacceptedLinkedSteer && !this.personal.has(ticket.id)
+      // Only nudge once on pure Turn-1 forgetfulness (no prior report at all, substantive text, nothing pending/followed).
+      // Never forge `ready` from unverified assistant prose on a second idle: let turnEnded fail honestly as workerResultMissing.
+      const firstUnreportedChat = !!text && !followup && !this.personal.has(ticket.id)
         && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length
-        && (!runningAssignment(current)?.report || runningAssignment(current)?.report?.state === 'progress')
-      const needsReportNudge = (directChatText || (!!text && hasUnacceptedLinkedSteer && !current.undelivered.length && !this.personal.has(ticket.id)))
-      if (needsReportNudge && !this.reportNudged.has(idle.id)) {
+        && !runningAssignment(current)?.report
+      if ((firstUnreportedChat || (!!text && hasUnresolvedLinked && !current.undelivered.length && !this.personal.has(ticket.id)))
+        && !this.reportNudged.has(idle.id)) {
         this.nudgeMissingReport(ticket.id, idle.id)
         return
       }
-      if (directChatText && this.reportNudged.has(idle.id)) {
-        // Worker still emitted substantive text on its 2nd idle without calling orchestrator_report:
-        // promote atomically to ready with durable chat-result instead of dropping or stranding as intermediate progress.
-        this.host.store.atomic(() => {
-          const updated = this.host.engine.report(ticket.id, { state: 'ready', summary: said })
-          if (updated.ended) {
-            this.host.engine.reply({ purpose: 'result', ticketId: ticket.id, text, durableChatResult: true })
-          }
-          this.relay(resultRelay(this.host.store.tickets.get(ticket.id) ?? updated, 'ready', said))
-        })
-        return
-      }
-      if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !hasUnacceptedLinkedSteer && !directChatText && !this.personal.has(ticket.id))) return
+      if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !this.personal.has(ticket.id))) return
     }
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''

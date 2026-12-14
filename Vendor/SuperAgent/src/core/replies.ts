@@ -65,7 +65,7 @@ export class Replies extends EnginePart {
         text,
         kind: 'reply',
         ticketId: ticket.id,
-        ...(momoChat ? { resultOutcome: outcome === 'stopped' ? 'failed' : 'completed' } : {}),
+        ...(momoChat ? { resultOutcome: outcome === 'completed' ? 'completed' : 'cancelled' } : {}),
       })
       if (momoChat) {
         ticket.chatResultReplyId = id
@@ -130,12 +130,16 @@ export class Replies extends EnginePart {
       const status = this.options.outbox.status(resultId)
       if (status) return { id: resultId, status, reused: true }
     }
-    // Legacy failed reports authorize a separate, owner-facing answer. Never forward the internal summary.
+    // Only treat an answer as a failed-turn durable result when explicitly authorized by a failed report on `ticket.failedAnswers`
+    // (or legacy pre-upgrade tickets that lack `failedAnswers` and ended failed). Never scan historical failed assignments
+    // after a retry or non-failed report superseded them.
     const answers = ticket?.answers
     const authorized = request.purpose === 'answer' && trigger && ticket && answers && answers.includes(trigger.id)
-    const failedAssignment = authorized && ticket.assignments.findLast(item => item.report?.failedAnswerTriggerId === trigger.id)
-    const failedAnswer = !!failedAssignment || (authorized && outcome === 'failed' && !ticket.chatResultReplyId
-      && !latestAssignment(ticket)?.report?.failedAnswerTriggerId)
+    const explicitFailedAuth = Boolean(authorized && ticket.failedAnswers?.includes(trigger.id))
+    const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === undefined && !liveTicket(ticket) && outcome === 'failed'
+      && !ticket.chatResultReplyId)
+    const failedAnswer = explicitFailedAuth || legacyFailedAuth
+    const failedAssignment = failedAnswer ? ticket!.assignments.findLast(item => item.report?.failedAnswerTriggerId === trigger!.id) : undefined
     const durable = (request.durableChatResult || failedAnswer) && resultId
     const id = attention ? key('attention-reply', attention.id) : durable || key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)
@@ -152,6 +156,7 @@ export class Replies extends EnginePart {
       ...attention ? { attentionId: attention.id } : {} })
     if (authorized) {
       ticket.answers = answers.filter(item => item !== trigger.id)
+      if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== trigger.id)
       if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id
       ticket.updatedAt = this.now()
       this.repo.tickets.save(ticket)

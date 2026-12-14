@@ -460,6 +460,8 @@ interface Ticket {
   follows?: Follow[];
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[];
+  /** Subset of `answers` authorized specifically by a failed report (cleared on retry or non-failed re-authorization). */
+  failedAnswers?: string[];
   createdAt: string;
   updatedAt: string;
   /** The Triggers it was accepted from: the one that started it, and the batch its Eval held. */
@@ -623,7 +625,7 @@ interface OutboundMessage {
   ticketId?: string;
   attentionId?: string;
   /** The chat turn's outcome at enqueue time, retained when a later turn resumes the ticket. */
-  resultOutcome?: 'completed' | 'failed';
+  resultOutcome?: 'completed' | 'failed' | 'cancelled';
   /** A verified answer on the original request while its task is still open. */
   intermediate?: true;
 }

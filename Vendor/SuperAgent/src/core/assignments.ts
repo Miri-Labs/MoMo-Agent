@@ -138,20 +138,32 @@ export class Assignments extends EnginePart {
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
+    // Enforce unresolved linked owner corrections inside the Engine across ALL terminal paths (including dropped & post-restart).
+    const explicitChat = explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))
+    const finalFailure = report.state === 'failed' && !report.executorFailure && (report.finalFailure || report.answers) && !attention
+      && explicitChat
+    if (explicitChat && (report.state === 'ready' || report.state === 'dropped' || finalFailure)
+      && this.hasUnresolvedLinkedInput(ticket, report.answers)) {
+      throw new UserError('unresolvedLinkedInput')
+    }
     if (attention) ticket.attention = attention
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    // The relay may enqueue the authorized answer after a later assignment clears ticket.ended.
-    const explicitChat = explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))
-    const finalFailure = report.state === 'failed' && !report.executorFailure && (report.finalFailure || report.answers) && !attention
-      && explicitChat
     const failedAnswerTrigger = report.state === 'failed' && !report.finalFailure && report.answers && !attention && explicitChat
       ? report.answers : undefined
     assignment.report = { state: report.state, summary: report.summary, at,
       ...failedAnswerTrigger ? { failedAnswerTriggerId: failedAnswerTrigger } : {} }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
+    if (failedAnswerTrigger) {
+      if (!ticket.failedAnswers?.includes(failedAnswerTrigger)) {
+        ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger]
+      }
+    } else if (report.answers && ticket.failedAnswers?.includes(report.answers)) {
+      // A non-failed report re-authorizing the trigger supersedes any prior failed-answer classification.
+      ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== report.answers)
+    }
     if (report.answers) this.takeUp(ticketId, report.answers)
     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
     this.repo.tickets.save(ticket)
@@ -162,6 +174,15 @@ export class Assignments extends EnginePart {
       : report.state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
+  }
+  /** True when any linked owner message across the ticket's history (including prior assignments after restart) remains unaccepted, unanswered, and not handed back. */
+  private hasUnresolvedLinkedInput(ticket: Ticket, excludeTriggerId?: string): boolean {
+    return ticket.inputs.some(input => {
+      if (input.kind !== 'trigger' || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false
+      const disposition = this.repo.triggers.disposition(input.triggerId)
+      return !disposition?.acked?.includes(ticket.id)
+        && !disposition?.handbacks?.some(item => item.ticketId === ticket.id)
+    })
   }
   /** The ticket, while it is open and `assignmentId` runs it. */
   private running(ticketId: string, assignmentId: string): Ticket | undefined {

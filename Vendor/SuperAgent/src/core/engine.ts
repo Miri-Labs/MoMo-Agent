@@ -149,6 +149,8 @@ export class Engine {
 
   // People, through the panel or the main Session
 
+  /** Re-enqueue active in-flight evaluations onto a newly rotated main Session. */
+  requeueInFlightEvals(): void { this.repo.atomic(() => { this.evals.requeueInFlight() }) }
   /** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
   candidateDelivered(evalId: string): void { this.repo.atomic(() => { this.evals.delivered(evalId, this.options.policy()) }) }
   /**

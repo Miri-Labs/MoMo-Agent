@@ -1155,8 +1155,9 @@ class SuperAgentGateway:
                         raise RuntimeError(f"DSH runtime reported error state: {fetched[0].get('health', {}).get('runtime')}")
                     self._dsh_consecutive_failures = 0
                     cancelled = await self._reconcile_cancelled_tickets(fetched[1], fetched[2])
-                    await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
-                    self._apply_dsh_projections(*fetched)
+                    expired = await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
+                    projected_tickets = [t for t in fetched[1] if t.get("id") not in expired] if expired else fetched[1]
+                    self._apply_dsh_projections(fetched[0], projected_tickets, fetched[2])
                     await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
                 except Exception as exc:
@@ -1211,6 +1212,14 @@ class SuperAgentGateway:
     @classmethod
     def _can_recover_ticket(cls, ticket: dict) -> bool:
         text = cls._extract_ticket_failure_text(ticket)
+        if re.search(
+            r"preparefailed|prepare command failed|"
+            r"\[code=(?:AUTH|QUOTA|ACCOUNT_QUOTA|ACCOUNT_SIGN_IN_REQUIRED|ACCOUNT_TOKEN_INVALID|"
+            r"INVALID_CREDENTIAL|MISSING_CREDENTIAL|INVALID_REQUEST|CONTEXT_WINDOW_EXCEEDED|"
+            r"CONTENT_REFUSED|NO_ADAPTER|UNKNOWN_MODEL|MODEL_UNSUPPORTED|INVALID_CONFIG)\b",
+            text, re.IGNORECASE,
+        ):
+            return False
         issue = classify_provider_issue(text)
         if issue:
             return issue["kind"] == "rate_limit"
@@ -1226,6 +1235,7 @@ class SuperAgentGateway:
             return False
         # Some providers return only this generic rejection or drop the WebSocket/stream mid-turn. Let a new assignment resume once.
         return bool(re.search(
+            r"\[code=(?:RATE_LIMIT|SERVER|STREAM_CLOSED|TIMEOUT|TRANSPORT|EMPTY_RESPONSE|MALFORMED_RESPONSE)\b|"
             r"connection error|connect timeout|fetch failed|socket hang up|econnrefused|econnreset|etimedout|"
             r"cannot write to closing transport|ticket is not running|stream idle timeout|"
             r"websocket[^\n]*(?:closed|error|disconnect|reset|timeout)|closed before|code[=:]\s*10(?:01|06|11|12|13)|"
@@ -1292,21 +1302,25 @@ class SuperAgentGateway:
             return True
         return False
 
-    async def _recover_interrupted_tickets(self, state: dict, tickets: list[dict]) -> None:
-        if not self.dsh_ready or state.get("paused") or self._background_hold():
-            return
+    async def _recover_interrupted_tickets(self, state: dict, tickets: list[dict]) -> set[str]:
+        if not self.dsh_ready or state.get("paused"):
+            return set()
+        hold = self._background_hold()
         now = time.time()
+        expired: set[str] = set()
         for ticket in tickets:
             if ticket.get("state") != "open" or ticket.get("ended"):
                 continue
             tid = str(ticket.get("id") or "").strip()
             if not tid:
                 continue
+            # Stale expiry is provider-independent: run even during provider backoff and suppress stale snapshot projection.
             if await self._expire_stale_waiting_ticket(ticket, now):
+                expired.add(tid)
                 continue
             if ticket.get("attention"):
                 continue
-            if ticket.get("stage") == "idle" and ticket.get("action") is None and self._is_swallowed_agy_error_summary(ticket.get("summary")):
+            if not hold and ticket.get("stage") == "idle" and ticket.get("action") is None and self._is_swallowed_agy_error_summary(ticket.get("summary")):
                 nudge_key = f"swallowed:{tid}:{ticket.get('updatedAt')}"
                 if nudge_key in self._seen_dsh_failure_keys:
                     continue
@@ -1356,7 +1370,8 @@ class SuperAgentGateway:
                 payload: dict[str, object] = {
                     "updatedAt": ticket["updatedAt"],
                     "assignments": ticket["assignments"],
-                    "recover": self._can_recover_ticket(ticket),
+                    # Provider-dependent retries pause during backoff, while terminal settlement still finishes cleanly.
+                    "recover": False if hold else self._can_recover_ticket(ticket),
                 }
                 if ticket.get("pendingAnswerTriggerIds") and self._failure_answer_grace_ms > 0:
                     payload["graceMs"] = self._failure_answer_grace_ms
@@ -1368,6 +1383,7 @@ class SuperAgentGateway:
                 continue
             if result.get("outcome") == "retried":
                 self._resume_unanswered_runs({tid}, time.time())
+        return expired
 
     def _resume_unanswered_runs(self, tickets: set[str], now: float) -> None:
         if not tickets:
@@ -2242,16 +2258,24 @@ class SuperAgentGateway:
                 log.exception("Confirmation delivery failed for ticket %s", ticket["id"])
 
     def _settle_steer(self, row: sqlite3.Row, state: str) -> None:
-        if row["intent"] != "steer" or row["delivery_state"] != "pending":
+        if row["intent"] != "steer":
             return
-        with self.bridge.db:
-            changed = self.bridge.db.execute(
-                "UPDATE chat_runs SET delivery_state=? WHERE run_id=? AND delivery_state='pending'",
-                (state, row["run_id"]),
-            ).rowcount
-        if changed:
+        if row["delivery_state"] == "pending":
+            with self.bridge.db:
+                self.bridge.db.execute(
+                    "UPDATE chat_runs SET delivery_state=? WHERE run_id=? AND delivery_state='pending'",
+                    (state, row["run_id"]),
+                )
+        bridge_row = self.bridge.db.execute(
+            "SELECT delivery_state FROM chat_runs WHERE run_id=?", (row["run_id"],),
+        ).fetchone()
+        target = (bridge_row["delivery_state"] if bridge_row else state) or state
+        if target != "pending":
             with self.store.db:
-                self.store.db.execute("UPDATE inputs SET delivery_state=? WHERE run_id=?", (state, row["run_id"]))
+                self.store.db.execute(
+                    "UPDATE inputs SET delivery_state=? WHERE run_id=? AND delivery_state='pending'",
+                    (target, row["run_id"]),
+                )
 
     def _deliver_pending_chat_failure_replies(self) -> None:
         pending = self.bridge.db.execute(
@@ -6558,7 +6582,7 @@ class SuperAgentGateway:
         if not open_ids:
             return set()
         pending = self.bridge.db.execute(
-            """SELECT r.run_id, r.ticket_id, t.id AS polled_trigger
+            """SELECT r.run_id, r.work_id, r.intent, r.ticket_id, t.id AS polled_trigger
                FROM chat_runs r LEFT JOIN triggers t ON t.id=r.trigger_id AND t.run_id=r.run_id
                    AND t.polled_at IS NOT NULL
                WHERE r.cancel_requested=1 AND r.cancel_stop_confirmed=0 AND (r.ticket_id IS NULL
@@ -6572,6 +6596,14 @@ class SuperAgentGateway:
         cancelled: set[str] = set()
         for row in pending:
             tid = row["ticket_id"] or accepted.get(row["polled_trigger"])
+            if not tid and row["intent"] == "steer" and row["polled_trigger"]:
+                # Linked corrections route directly onto the parent's ticket without an accept decision of their own.
+                parent_row = self.bridge.db.execute(
+                    "SELECT ticket_id, trigger_id FROM chat_runs WHERE work_id=? AND run_id!=? ORDER BY seq ASC LIMIT 1",
+                    (row["work_id"], row["run_id"]),
+                ).fetchone()
+                if parent_row:
+                    tid = parent_row["ticket_id"] or accepted.get(parent_row["trigger_id"])
             if tid not in open_ids or tid in cancelled:
                 continue
             cancelled.add(tid)
@@ -7361,7 +7393,7 @@ class SuperAgentGateway:
                                            (alias, kind, channel_id, ticket_id, existing["message_id"], now))
             return web.json_response({"status": "sent", "duplicate": True, "message_id": existing["message_id"]})
         result_outcome = body.get("result_outcome")
-        if linked_run and not is_ack and not is_question and result_outcome not in ("completed", "failed"):
+        if linked_run and not is_ack and not is_question and result_outcome not in ("completed", "failed", "cancelled"):
             observed_failure = linked_run["legacy_failure_ticket_id"]
             sent_fallback = linked_run["status"] == "failed" and self.store.db.execute(
                 "SELECT 1 FROM messages WHERE source_key=?", (f"chat-failure:{linked_run['run_id']}",),
@@ -7420,7 +7452,7 @@ class SuperAgentGateway:
         ended = ticket.get("ended") if ticket else None
         # Only pre-upgrade receipts lack the outcome captured by the reporting assignment.
         terminal_status = result_outcome
-        if terminal_status not in ("completed", "failed"):
+        if terminal_status not in ("completed", "failed", "cancelled"):
             terminal_status = "failed" if isinstance(ended, dict) and ended.get("outcome") == "failed" else "completed"
         deliverables = None
         if not is_ack and not is_question:

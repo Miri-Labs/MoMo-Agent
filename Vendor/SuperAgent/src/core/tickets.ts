@@ -183,7 +183,7 @@ export class Tickets extends EnginePart {
   nudge(
     ticketId: string,
     options: { mode: 'status' | 'resume' | 'steer'; instruction?: string; clearAttention?: boolean },
-  ): { action: 'retried' | 'delivered'; clearedAttention: boolean; ticket: Ticket } {
+  ): { action: 'retried' | 'delivered' | 'observed'; clearedAttention: boolean; ticket: Ticket } {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
     const instruction = options.instruction?.trim()
@@ -198,6 +198,10 @@ export class Tickets extends EnginePart {
     }
     const at = this.now()
     const current = this.require(ticketId)
+    // Status is strictly observational on pending/failed launches: never relaunch work on a status check.
+    if (options.mode === 'status' && !runningAssignment(current)) {
+      return { action: 'observed', clearedAttention, ticket: current }
+    }
     const shouldRetry = (options.mode === 'resume'
       || (options.mode === 'steer' && latestAssignment(current)?.report?.state === 'failed')) && canRetry(current)
     if (shouldRetry) {
@@ -270,13 +274,16 @@ export class Tickets extends EnginePart {
       this.retry(id, 'autoRetried')
       return 'retried'
     }
-    // Give the main Session a bounded grace window to inspect the worker transcript and send an authorized failure explanation.
+    // Give the main Session a bounded grace window anchored to the immutable failure timestamp `report.at`.
     if (graceMs > 0 && ticket.answers?.length) {
-      const updatedMs = Date.parse(ticket.updatedAt)
+      const failedMs = Date.parse(report.at || ticket.updatedAt)
       const nowMs = Date.parse(this.now())
-      if (Number.isFinite(updatedMs) && Number.isFinite(nowMs) && (nowMs - updatedMs) < graceMs) return 'unchanged'
+      if (Number.isFinite(failedMs) && Number.isFinite(nowMs) && (nowMs - failedMs) < graceMs) return 'unchanged'
       if (report.failedAnswerTriggerId) {
         ticket.answers = ticket.answers.filter(item => item !== report.failedAnswerTriggerId)
+        if (ticket.failedAnswers?.length) {
+          ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== report.failedAnswerTriggerId)
+        }
         this.repo.tickets.save(ticket)
       }
     }
@@ -291,8 +298,13 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
-    if (latest.report?.failedAnswerTriggerId && ticket.answers?.length) {
-      ticket.answers = ticket.answers.filter(item => item !== latest.report!.failedAnswerTriggerId)
+    if (latest.report?.failedAnswerTriggerId) {
+      if (ticket.answers?.length) {
+        ticket.answers = ticket.answers.filter(item => item !== latest.report!.failedAnswerTriggerId)
+      }
+      if (ticket.failedAnswers?.length) {
+        ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== latest.report!.failedAnswerTriggerId)
+      }
     }
     this.endAssignment(ticket, latest, reason)
     this.requeueUntaken(ticket, latest)

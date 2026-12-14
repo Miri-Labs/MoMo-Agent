@@ -645,10 +645,15 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
             "You have no credits remaining. Add credits to continue.",
             "401 Unauthorized: WebSocket closed 1006",
             "HTTP 403 Forbidden: socket hang up",
+            "PrepareFailed: The prepare command failed: timeout after 60s",
+            "[code=AUTH status=401] LlmError: WebSocket closed",
+            "[code=QUOTA] LlmError: Rate limit",
         ):
             self.assertFalse(self.gateway._can_recover_ticket({"action": "failed", "summary": non_recoverable}), non_recoverable)
 
-        # Failed ticket with pendingAnswerTriggerIds passes graceMs to settle-failure.
+        # Failed ticket with pendingAnswerTriggerIds passes graceMs to settle-failure;
+        # even during provider backoff hold, stale expiry and recover=False settlement still execute,
+        # and expired ticket IDs are returned so stale snapshots cannot deliver expired attention questions.
         self.gateway.dsh_ready = True
         calls = []
         def fake_api(port, method, path, body=None, timeout=4.0):
@@ -662,6 +667,11 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
                 "id": "failed-with-answer", "state": "open", "action": "failed", "actions": {"retry": True},
                 "updatedAt": fresh_iso, "assignments": 1, "pendingAnswerTriggerIds": ["momo:u1"],
                 "summary": "Provided authentication token is expired.",
+            },
+            {
+                "id": "transient-during-hold", "state": "open", "action": "failed", "actions": {"retry": True},
+                "updatedAt": fresh_iso, "assignments": 1,
+                "summary": "LlmError: WebSocket closed 1006",
             },
             {
                 "id": "fresh-attention", "state": "open", "updatedAt": fresh_iso,
@@ -684,12 +694,18 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
                 "openFollowsCount": 1, "updatedAt": stale_iso,
             },
         ]
-        with patch("superagent_gateway.dsh_api_request", side_effect=fake_api):
-            await self.gateway._recover_interrupted_tickets({}, tickets)
+        with patch("superagent_gateway.dsh_api_request", side_effect=fake_api), \
+             patch.object(self.gateway, "_background_hold", return_value=True):
+            expired_ids = await self.gateway._recover_interrupted_tickets({}, tickets)
         self.gateway.dsh_ready = False
 
+        self.assertEqual(expired_ids, {"stale-attention", "stale-blocked", "stale-idle"})
         self.assertIn(("POST", "/orchestrator/api/tickets/failed-with-answer/settle-failure", {
             "updatedAt": fresh_iso, "assignments": 1, "recover": False, "graceMs": 45_000,
+        }), calls)
+        # During provider hold, even a transient failure settles with recover=False (no LLM retry spend).
+        self.assertIn(("POST", "/orchestrator/api/tickets/transient-during-hold/settle-failure", {
+            "updatedAt": fresh_iso, "assignments": 1, "recover": False,
         }), calls)
         self.assertIn(("POST", "/orchestrator/api/tickets/stale-attention/close", {
             "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
@@ -703,7 +719,7 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("fresh-attention" in path for _, path, _ in calls))
         self.assertFalse(any("stale-pr-backed" in path for _, path, _ in calls))
 
-        # Stopped close with pending closing note stays started until delivery instead of racing to cancelled -> 410.
+        # Stopped close with pending closing note stays started until delivery, then result_outcome='cancelled' marks run cancelled.
         stopped_run = await self.submit()
         route = {"kind": "accept", "triggerIds": [stopped_run["id"]], "ticketId": "closed-with-note"}
         self.gateway._apply_dsh_projections({}, [{
@@ -711,6 +727,9 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
             "ended": {"outcome": "stopped", "reason": "User cancelled"}, "resultDelivery": "pending",
         }], [route])
         self.assertEqual(self.status(stopped_run), "started")
+        self.send(stopped_run, id="closing-note-1", ticket_id="closed-with-note",
+                  text="好的，我把这张任务停掉啦。", result_outcome="cancelled")
+        self.assertEqual(self.status(stopped_run), "cancelled")
 
         # Stale-expired / superseded dropped tickets transition explicit chat_run to cancelled rather than falsely completed.
         expired_run = await self.submit()
@@ -719,6 +738,35 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
             "ended": {"outcome": "dropped", "reason": "staleAttentionExpired"},
         }], [{"kind": "accept", "triggerIds": [expired_run["id"]], "ticketId": "expired-ticket"}])
         self.assertEqual(self.status(expired_run), "cancelled")
+
+        # Cancelling an already-polled linked steer stops its parent ticket even without an accept decision of its own,
+        # and _settle_steer self-heals store.db even if bridge.db was already settled on a prior partial attempt.
+        parent = await self.submit()
+        steer = await self.submit(target_run_id=parent["run_id"])
+        self.gateway.bridge.list_triggers(0)  # marks both polled
+        with self.gateway.bridge.db:
+            self.gateway.bridge.db.execute("UPDATE chat_runs SET ticket_id='parent-ticket' WHERE run_id=?", (parent["run_id"],))
+            self.gateway.bridge.db.execute(
+                "UPDATE chat_runs SET status='cancelled', cancel_requested=1, delivery_state='not_applied' WHERE run_id=?",
+                (steer["run_id"],),
+            )
+        # Simulate bridge.db settled while store.db is still pending -> _settle_steer replays idempotently.
+        steer_row = self.gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (steer["run_id"],)).fetchone()
+        self.gateway._settle_steer(steer_row, "not_applied")
+        self.assertEqual(self.gateway.store.message_states().get(steer["message_id"]), "not_applied")
+
+        stop_calls = []
+        def fake_stop(port, method, path, body=None, timeout=4.0):
+            stop_calls.append((method, path))
+            return {"stopped": True}
+        self.gateway.dsh_ready = True
+        with patch("superagent_gateway.dsh_api_request", side_effect=fake_stop):
+            cancelled_tickets = await self.gateway._reconcile_cancelled_tickets(
+                [{"id": "parent-ticket", "state": "open"}], [],
+            )
+        self.gateway.dsh_ready = False
+        self.assertEqual(cancelled_tickets, {"parent-ticket"})
+        self.assertIn(("POST", "/orchestrator/api/tickets/parent-ticket/stop"), stop_calls)
 
     async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
         ticket = {"id": "check", "state": "ended", "strength": "explicit",

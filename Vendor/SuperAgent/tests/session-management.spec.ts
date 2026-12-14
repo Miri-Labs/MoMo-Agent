@@ -1,7 +1,8 @@
 /** Active session management, transient failure recovery, missing-report nudging, rotation, and priority routing tests. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { key, latestAssignment } from '../src/core/index.ts'
-import { transient } from '../src/executor/dsh.ts'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { key, latestAssignment, UserError } from '../src/core/index.ts'
+import { formatFailureSummary, transient } from '../src/executor/dsh.ts'
 import { KV } from '../src/kv.ts'
 import { momoTrigger } from '../src/sources/momo.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
@@ -70,6 +71,12 @@ it('classifies WebSocket 1006, stream idle timeout, connection error, and overlo
   expect(transient({ status: 401, message: 'Unauthorized' })).toBe(false)
   expect(transient({ status: 429, message: 'You exceeded your current quota (insufficient_quota)' })).toBe(false)
   expect(transient({ status: 429, message: 'Too many requests, rate limit' })).toBe(true)
+
+  // Real DSH LlmError stores HTTP status and code inside error.failure.
+  expect(transient(new LlmError('Busy', 'RATE_LIMIT', { status: 429 }))).toBe(true)
+  expect(transient(new LlmError('WebSocket closed', 'AUTH', { status: 401 }))).toBe(false)
+  expect(transient(new LlmError('Rate limit', 'QUOTA'))).toBe(false)
+  expect(formatFailureSummary(new LlmError('WebSocket closed', 'AUTH', { status: 401 }))).toContain('[code=AUTH status=401]')
 })
 
 it('authorizes main-session failure explanation on executor error and respects settle-failure grace window', async () => {
@@ -133,7 +140,7 @@ it('authorizes main-session failure explanation on executor error and respects s
   expect(h.runtime.store.tickets.get(ticket.id)?.assignments).toHaveLength(1)
 })
 
-it('clears stale failedAnswerTriggerId when settle-failure retries a failed assignment', async () => {
+it('clears stale failedAnswers when settle-failure retries so a later progress answer never collides with final ready chat-result', async () => {
   const chat = ownerChat()
   const origin = chat('retry-clear', '检查闪退日志位置')
   const { ticket, sessionId } = await h.acceptedTicket(origin)
@@ -152,9 +159,38 @@ it('clears stale failedAnswerTriggerId when settle-failure retries a failed assi
   const restarted = h.runtime.store.tickets.get(ticket.id)!
   expect(restarted.assignments).toHaveLength(2)
   expect(restarted.answers).not.toContain(origin.id)
+  expect(restarted.failedAnswers ?? []).not.toContain(origin.id)
+
+  // Start Assignment B, report progress answering origin -> must emit intermediate progress, NOT terminal failed chat-result.
+  await h.runtime.pump()
+  await h.runtime.idle()
+  await h.runTool(sessionId, 'orchestrator_report', {
+    state: 'progress',
+    summary: '50% complete',
+    reply_to_trigger_id: origin.id,
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '已查到一半，正在继续核对日志。',
+  })
+  const resultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  expect(h.runtime.store.receipts.get(resultId)).toBeUndefined()
+
+  // Assignment B completes with ready + result_text -> durable chat-result must record the real final answer.
+  await h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready',
+    summary: 'done',
+    result_text: '闪退日志位于 ~/Library/Logs/DiagnosticReports。',
+  })
+  expect(h.runtime.store.receipts.get(resultId)).toMatchObject({
+    channel: origin.channel,
+    resultOutcome: 'completed',
+    text: '闪退日志位于 ~/Library/Logs/DiagnosticReports。',
+  })
 })
 
-it('nudges a Turn-1 explicit MoMo chat worker once when it ends with text but no orchestrator_report, and relays text instead of discarding it if still unreported', async () => {
+it('nudges a Turn-1 explicit MoMo chat worker once when unreported, never forges ready on 2nd idle or after progress', async () => {
   const chat = ownerChat()
   const origin = chat('mindmem-like', '通过 agy 研究 MindMem 适配方案')
   const { ticket, sessionId } = await h.acceptedTicket(origin)
@@ -163,22 +199,43 @@ it('nudges a Turn-1 explicit MoMo chat worker once when it ends with text but no
   said(sessionId, '已经拿到 agy 的方案。建议优先做轻量的主动回忆层。')
   emitIdle(sessionId)
 
-  // Worker receives automatic missing-report nudge instead of getting killed as workerResultMissing.
+  // Worker receives automatic missing-report nudge instead of getting killed immediately on Turn 1.
   await vi.waitFor(() => expect(deliveredTexts(sessionId).some(text => text.includes('orchestrator_report'))).toBe(true))
   expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
 
-  // Even if the worker goes idle a second time without calling orchestrator_report, the substantive text is promoted
-  // atomically to ready with a durable chat-result receipt (never stranded as intermediate progress or dropped).
+  // If the worker STILL ignores orchestrator_report on the 2nd idle, fail honestly as workerResultMissing (never forge ready!).
   emitIdle(sessionId)
-  await vi.waitFor(() => expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed'))
-  const updated = h.runtime.store.tickets.get(ticket.id)!
-  expect(latestAssignment(updated)?.report?.state).toBe('ready')
+  await vi.waitFor(() => expect(h.runtime.store.tickets.get(ticket.id)?.ended).toMatchObject({
+    outcome: 'failed',
+    reason: 'workerResultMissing',
+  }))
   const resultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
-  expect(h.runtime.store.receipts.get(resultId)).toMatchObject({
-    channel: origin.channel,
-    resultOutcome: 'completed',
-    text: '已经拿到 agy 的方案。建议优先做轻量的主动回忆层。',
-  })
+  expect(h.runtime.store.receipts.get(resultId)).toBeUndefined()
+})
+
+it('enforces unresolved linked owner corrections inside Engine across restarts and dropped reports', async () => {
+  const chat = ownerChat()
+  const origin = chat('linked-origin', '排查日志问题')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const steer = momoTrigger({
+    cursor: 's2', id: 'linked-steer', stream: 'chat', thread_id: 'chat:linked-origin', parent_id: 'linked-origin',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-12-14T00:00:01Z', text: '改成只查昨天', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  expect(h.runtime.receive(steer)).toBe('stored')
+  await h.runtime.idle()
+  // Mark steer read without calling orchestrator_ack, then simulate restart (new assignment).
+  const beforeRestart = h.runtime.store.tickets.get(ticket.id)!
+  const steerInput = beforeRestart.inputs.find(i => i.kind === 'trigger' && i.triggerId === steer.id)!
+  h.runtime.engine.inputsRead(ticket.id, [steerInput.id])
+  h.runtime.engine.assignmentInterrupted(ticket.id, latestAssignment(beforeRestart)!.id)
+  await h.runtime.pump()
+  await h.runtime.idle()
+
+  // Both ready and dropped reports must be refused by Engine while the linked steer remains unresolved.
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'old', result_text: '旧结果' }))
+    .rejects.toThrow(UserError)
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'skip' }))
+    .rejects.toThrow(UserError)
 })
 
 it('provides active session board context, deep inspection, nudge with attention clearing, close, and supersedes_ticket_ids', async () => {
@@ -262,17 +319,39 @@ it('provides active session board context, deep inspection, nudge with attention
     reason: expect.stringContaining(newTicketId),
   })
 
-  // Closing the replacement ticket directly with notify_text delivers closing reply and ends ticket.
+  // Replaying accept with supersedes_ticket_ids must be purely idempotent and NEVER re-drop an old ticket that later reopened.
+  const reopenMsg = chat('reopen-old', '顺便补充一下旧单', 'chat:old-task')
+  expect(h.runtime.receive(reopenMsg)).toBe('stored')
+  await h.runtime.pump()
+  expect(h.runtime.store.tickets.get(oldTicket.id)?.ended).toBeUndefined()
+  const replayed = await h.runTool(h.runtime.masterId, 'orchestrator_route', {
+    decisions: [{
+      kind: 'accept',
+      trigger_id: replacement.id,
+      title: '继续合并并发布',
+      worktree_name: 'continue-release',
+      acknowledgement: '我来接手继续合并发版。',
+      supersedes_ticket_ids: [oldTicket.id],
+    }],
+  }) as { results: { reason: string }[] }
+  expect(replayed.results[0]!.reason).toContain('Already accepted')
+  expect(h.runtime.store.tickets.get(oldTicket.id)?.ended).toBeUndefined()
+
+  // Closing the replacement ticket directly with outcome=stopped + notify_text preserves resultOutcome='cancelled'.
   const closed = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
     op: 'close',
     ticket_id: newTicketId,
-    outcome: 'completed',
-    reason: 'Already released via another workflow',
-    notify_text: '这项发布已在之前完成，我把这张重复任务先结案啦。',
+    outcome: 'stopped',
+    reason: 'Cancelled by user',
+    notify_text: '好的，这项发布任务我帮你先停掉啦。',
   }) as { closed: boolean }
   expect(closed.closed).toBe(true)
-  expect(h.runtime.store.tickets.get(newTicketId)?.ended?.outcome).toBe('completed')
-  expect(h.runtime.store.receipts.replied(replacement.channel!)).toBe(true)
+  expect(h.runtime.store.tickets.get(newTicketId)?.ended?.outcome).toBe('stopped')
+  const stoppedResultId = key('chat-result', newTicketId, replacement.channel!.thread, replacement.channel!.address.messageId ?? '')
+  expect(h.runtime.store.receipts.get(stoppedResultId)).toMatchObject({
+    resultOutcome: 'cancelled',
+    text: '好的，这项发布任务我帮你先停掉啦。',
+  })
 })
 
 it('schedules and executes clean main-session rotation with active-ticket handoff and updates KV.runtime.masterId', async () => {
@@ -360,4 +439,39 @@ it('prioritizes explicit human chat assessments ahead of backlogged ambient tran
   await h.runtime.pump()
   await h.runtime.idle()
   expect(h.candidates()[0]).toBe(explicit.id)
+
+  // Even on a populated 5,000-row un-analyzed effect table, SQLite must pick effect_kind_priority_seq without temp B-tree.
+  h.runtime.store.atomic(() => {
+    for (let i = 0; i < 5000; i++) {
+      h.runtime.effects.enqueue('assessment', `bulk-${i}`, { triggerId: `bulk-${i}` }, i % 10 === 0 ? 10 : 0)
+    }
+  })
+  const plan = h.runtime.store.db.prepare(
+    'EXPLAIN QUERY PLAN SELECT key, value, attempts, generation FROM effect WHERE kind = ? AND due <= ? ORDER BY priority DESC, seq LIMIT ?',
+  ).all('assessment', Date.now() + 10_000, 4).map(row => String(row.detail)).join(' | ')
+  expect(plan).toContain('effect_kind_priority_seq')
+  expect(plan).not.toContain('TEMP B-TREE')
+})
+
+it('keeps orchestrator_ticket_manage(op=status) observational on a failed pending launch without relaunching it', async () => {
+  const chat = ownerChat()
+  const origin = chat('pending-fail', '检查未启动的失败工单')
+  const { ticket } = await h.acceptedTicket(origin)
+  // Simulate a failed launch where the latest assignment stayed pending with a failed report.
+  const stored = h.runtime.store.tickets.get(ticket.id)!
+  stored.assignments = [{
+    id: 'a-pending-failed',
+    state: 'pending',
+    createdAt: stored.createdAt,
+    report: { state: 'failed', summary: 'PrepareFailed: prepare command failed', at: stored.updatedAt },
+  }]
+  h.runtime.store.tickets.save(stored)
+
+  const res = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
+    op: 'status',
+    ticket_id: ticket.id,
+  }) as { action: string }
+  expect(res.action).toBe('observed')
+  expect(h.runtime.store.tickets.get(ticket.id)?.assignments).toHaveLength(1)
+  expect(h.runtime.store.tickets.get(ticket.id)?.inputs).toHaveLength(0)
 })

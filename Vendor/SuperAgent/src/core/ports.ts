@@ -72,7 +72,7 @@ export interface Executor {
 export interface OutboundMessage {
   id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; attentionId?: string
   /** The chat turn's outcome at enqueue time, retained when a later turn resumes the ticket. */
-  resultOutcome?: 'completed' | 'failed'
+  resultOutcome?: 'completed' | 'failed' | 'cancelled'
   /** A verified answer on the original request while its task is still open. */
   intermediate?: true
 }

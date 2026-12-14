@@ -25,6 +25,7 @@ const USER_ERRORS = {
 	unknownPromptPart: ["refused", "Unknown built-in prompt part {part}"],
 	ticketEnded: ["refused", "Ticket has ended"],
 	steerNeedsInstruction: ["refused", "Steer requires a non-empty instruction"],
+	unresolvedLinkedInput: ["refused", "Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id."],
 	assignmentEnded: ["refused", "Assignment has ended; a newer assignment owns this ticket"],
 	evalFinished: ["refused", "Eval {eval} has finished or a later eval replaced it; decide the trigger's current eval"],
 	notAdmissible: ["refused", "Trigger is not admissible: {reason}"],
@@ -441,6 +442,11 @@ var Tickets = class extends EnginePart {
 		}
 		const at = this.now();
 		const current = this.require(ticketId);
+		if (options.mode === "status" && !runningAssignment(current)) return {
+			action: "observed",
+			clearedAttention,
+			ticket: current
+		};
 		if ((options.mode === "resume" || options.mode === "steer" && latestAssignment(current)?.report?.state === "failed") && canRetry(current)) {
 			this.retry(ticketId, "retried");
 			if (instruction) {
@@ -522,11 +528,12 @@ var Tickets = class extends EnginePart {
 			return "retried";
 		}
 		if (graceMs > 0 && ticket.answers?.length) {
-			const updatedMs = Date.parse(ticket.updatedAt);
+			const failedMs = Date.parse(report.at || ticket.updatedAt);
 			const nowMs = Date.parse(this.now());
-			if (Number.isFinite(updatedMs) && Number.isFinite(nowMs) && nowMs - updatedMs < graceMs) return "unchanged";
+			if (Number.isFinite(failedMs) && Number.isFinite(nowMs) && nowMs - failedMs < graceMs) return "unchanged";
 			if (report.failedAnswerTriggerId) {
 				ticket.answers = ticket.answers.filter((item) => item !== report.failedAnswerTriggerId);
+				if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.failedAnswerTriggerId);
 				this.repo.tickets.save(ticket);
 			}
 		}
@@ -541,7 +548,10 @@ var Tickets = class extends EnginePart {
 		const ticket = this.require(ticketId);
 		const latest = latestAssignment(ticket);
 		if (!canRetry(ticket) || !latest) throw new UserError("notRetryable");
-		if (latest.report?.failedAnswerTriggerId && ticket.answers?.length) ticket.answers = ticket.answers.filter((item) => item !== latest.report.failedAnswerTriggerId);
+		if (latest.report?.failedAnswerTriggerId) {
+			if (ticket.answers?.length) ticket.answers = ticket.answers.filter((item) => item !== latest.report.failedAnswerTriggerId);
+			if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== latest.report.failedAnswerTriggerId);
+		}
 		this.endAssignment(ticket, latest, reason);
 		this.requeueUntaken(ticket, latest);
 		const assignment = this.newAssignment(ticket);
@@ -987,11 +997,12 @@ var Assignments = class extends EnginePart {
 		});
 		const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous;
 		const attention = report.question === null || report.state === "ready" ? void 0 : asked;
+		const explicitChat = explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId));
+		const finalFailure = report.state === "failed" && !report.executorFailure && (report.finalFailure || report.answers) && !attention && explicitChat;
+		if (explicitChat && (report.state === "ready" || report.state === "dropped" || finalFailure) && this.hasUnresolvedLinkedInput(ticket, report.answers)) throw new UserError("unresolvedLinkedInput");
 		if (attention) ticket.attention = attention;
 		else delete ticket.attention;
 		if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id);
-		const explicitChat = explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId));
-		const finalFailure = report.state === "failed" && !report.executorFailure && (report.finalFailure || report.answers) && !attention && explicitChat;
 		const failedAnswerTrigger = report.state === "failed" && !report.finalFailure && report.answers && !attention && explicitChat ? report.answers : void 0;
 		assignment.report = {
 			state: report.state,
@@ -1001,6 +1012,9 @@ var Assignments = class extends EnginePart {
 		};
 		ticket.updatedAt = at;
 		if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers];
+		if (failedAnswerTrigger) {
+			if (!ticket.failedAnswers?.includes(failedAnswerTrigger)) ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger];
+		} else if (report.answers && ticket.failedAnswers?.includes(report.answers)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.answers);
 		if (report.answers) this.takeUp(ticketId, report.answers);
 		if (report.state === "blocked" || report.state === "failed") ticket.undelivered = ticket.undelivered.filter((id) => !automatic(ticket.inputs.find((input) => input.id === id)));
 		this.repo.tickets.save(ticket);
@@ -1008,6 +1022,14 @@ var Assignments = class extends EnginePart {
 		const outcome = finalFailure ? "failed" : report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
 		if (outcome) this.tickets.end(ticketId, "executor", outcome, at);
 		return this.require(ticketId);
+	}
+	/** True when any linked owner message across the ticket's history (including prior assignments after restart) remains unaccepted, unanswered, and not handed back. */
+	hasUnresolvedLinkedInput(ticket, excludeTriggerId) {
+		return ticket.inputs.some((input) => {
+			if (input.kind !== "trigger" || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false;
+			const disposition = this.repo.triggers.disposition(input.triggerId);
+			return !disposition?.acked?.includes(ticket.id) && !disposition?.handbacks?.some((item) => item.ticketId === ticket.id);
+		});
 	}
 	/** The ticket, while it is open and `assignmentId` runs it. */
 	running(ticketId, assignmentId) {
@@ -1337,6 +1359,15 @@ var Evals = class extends EnginePart {
 			from,
 			to
 		});
+	}
+	/** Re-enqueue active evaluations onto a newly rotated main Session without expiring or duplicating their evals. */
+	requeueInFlight() {
+		for (const thread of this.repo.threads.active()) {
+			if (!thread.evaluating) continue;
+			delete thread.evaluating.delivered;
+			this.repo.threads.save(thread);
+			this.options.assessor.request(this.candidateOf(thread));
+		}
 	}
 	/** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
 	reassess(thread, reason, without = []) {
@@ -1688,7 +1719,7 @@ var Replies = class extends EnginePart {
 				text,
 				kind: "reply",
 				ticketId: ticket.id,
-				...momoChat ? { resultOutcome: outcome === "stopped" ? "failed" : "completed" } : {}
+				...momoChat ? { resultOutcome: outcome === "completed" ? "completed" : "cancelled" } : {}
 			});
 			if (momoChat) {
 				ticket.chatResultReplyId = id;
@@ -1768,8 +1799,10 @@ var Replies = class extends EnginePart {
 		}
 		const answers = ticket?.answers;
 		const authorized = request.purpose === "answer" && trigger && ticket && answers && answers.includes(trigger.id);
-		const failedAssignment = authorized && ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id);
-		const failedAnswer = !!failedAssignment || authorized && outcome === "failed" && !ticket.chatResultReplyId && !latestAssignment(ticket)?.report?.failedAnswerTriggerId;
+		const explicitFailedAuth = Boolean(authorized && ticket.failedAnswers?.includes(trigger.id));
+		const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === void 0 && !liveTicket(ticket) && outcome === "failed" && !ticket.chatResultReplyId);
+		const failedAnswer = explicitFailedAuth || legacyFailedAuth;
+		const failedAssignment = failedAnswer ? ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id) : void 0;
 		const durable = (request.durableChatResult || failedAnswer) && resultId;
 		const id = attention ? key("attention-reply", attention.id) : durable || key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
 		const existing = this.options.outbox.status(id);
@@ -1788,6 +1821,7 @@ var Replies = class extends EnginePart {
 		});
 		if (authorized) {
 			ticket.answers = answers.filter((item) => item !== trigger.id);
+			if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== trigger.id);
 			if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id;
 			ticket.updatedAt = this.now();
 			this.repo.tickets.save(ticket);
@@ -1953,6 +1987,12 @@ var Engine = class {
 	*/
 	reply(request) {
 		return this.repo.atomic(() => this.replies.reply(request));
+	}
+	/** Re-enqueue active in-flight evaluations onto a newly rotated main Session. */
+	requeueInFlightEvals() {
+		this.repo.atomic(() => {
+			this.evals.requeueInFlight();
+		});
 	}
 	/** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
 	candidateDelivered(evalId) {
@@ -5567,6 +5607,40 @@ const fromPerson = (input) => input?.kind === "trigger" ? !!input.human && !inpu
 * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
 */
 var PrepareFailed = class extends Error {};
+const NON_TRANSIENT_CODES = /* @__PURE__ */ new Set([
+	"AUTH",
+	"QUOTA",
+	"ACCOUNT_QUOTA",
+	"ACCOUNT_SIGN_IN_REQUIRED",
+	"ACCOUNT_TOKEN_INVALID",
+	"INVALID_CREDENTIAL",
+	"MISSING_CREDENTIAL",
+	"INVALID_REQUEST",
+	"CONTEXT_WINDOW_EXCEEDED",
+	"CONTENT_REFUSED",
+	"NO_ADAPTER",
+	"UNKNOWN_MODEL",
+	"MODEL_UNSUPPORTED",
+	"UNSUPPORTED_CONTENT",
+	"UNSUPPORTED_OPTION",
+	"UNSUPPORTED_REASONING_EFFORT",
+	"INVALID_CONFIG",
+	"CLIENT_UPGRADE_REQUIRED",
+	"ABORTED",
+	"INVALID_ADAPTER",
+	"INVALID_CATALOG",
+	"INVALID_PREPARED_CALL",
+	"INVALID_REPLAY_STATE"
+]);
+const TRANSIENT_CODES = /* @__PURE__ */ new Set([
+	"RATE_LIMIT",
+	"SERVER",
+	"STREAM_CLOSED",
+	"TIMEOUT",
+	"TRANSPORT",
+	"EMPTY_RESPONSE",
+	"MALFORMED_RESPONSE"
+]);
 const NON_TRANSIENT = new RegExp([
 	"\\b(?:401|403)\\b",
 	"invalid[\\s_-]*api[\\s_-]*key",
@@ -5574,7 +5648,7 @@ const NON_TRANSIENT = new RegExp([
 	"please try signing in",
 	"unauthorized",
 	"unauthenticated",
-	"no credits remaining",
+	"no credits? remaining",
 	"insufficient[\\s_-]*(?:quota|credits?|balance)",
 	"usage limit has been reached",
 	"quota[\\s_-]*exceeded",
@@ -5605,16 +5679,40 @@ const PASSING = new RegExp([
 	"rate limit",
 	"\\b(?:408|429|50[0-4]|529)\\b"
 ].join("|"), "i");
+function structuredFailure(error) {
+	const obj = error;
+	const rawCode = obj?.failure?.code ?? obj?.code;
+	const rawStatus = obj?.failure?.status ?? obj?.status;
+	const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim().toUpperCase() : void 0;
+	const status = typeof rawStatus === "number" && Number.isFinite(rawStatus) ? rawStatus : void 0;
+	return {
+		...code ? { code } : {},
+		...status !== void 0 ? { status } : {}
+	};
+}
+/** Formats an executor error while preserving structured DSH `LlmError` code/status and `PrepareFailed` marker. */
+function formatFailureSummary(error) {
+	if (error instanceof PrepareFailed) return `PrepareFailed: ${error.message}`;
+	const base = String(error);
+	const { code, status } = structuredFailure(error);
+	if (!code && status === void 0) return base;
+	const tag = `[${[code ? `code=${code}` : "", status !== void 0 ? `status=${status}` : ""].filter(Boolean).join(" ")}]`;
+	return base.includes(tag) ? base : `${tag} ${base}`;
+}
 /**
-* True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
-* connection/WebSocket/stream failure or provider overload, excluding auth and quota exhaustion failures.
+* True when an error represents a transient network or model-provider failure: reads structured DSH `LlmError.failure`
+* code/status first, then falls back to text classification, strictly rejecting prepare, auth, and quota failures.
 */
 function transient(error) {
+	if (error instanceof PrepareFailed) return false;
+	const { code, status } = structuredFailure(error);
+	if (code && NON_TRANSIENT_CODES.has(code)) return false;
+	if (status !== void 0 && (status === 400 || status === 401 || status === 402 || status === 403 || status === 404 || status === 422)) return false;
 	const errObj = error;
 	const text = error instanceof Error ? `${error.name} ${error.message} ${String(errObj?.code ?? "")}` : errObj && typeof errObj === "object" ? `${String(errObj.name ?? "")} ${String(errObj.message ?? "")} ${String(errObj.code ?? "")}`.trim() || String(error) : String(error);
 	if (NON_TRANSIENT.test(text)) return false;
-	const status = errObj?.status;
-	if (typeof status === "number") return status === 408 || status === 429 || status >= 500;
+	if (code && TRANSIENT_CODES.has(code)) return true;
+	if (status !== void 0) return status === 408 || status === 429 || status >= 500;
 	return PASSING.test(text);
 }
 const MISSING_REPORT_NUDGE = "Your turn ended without calling orchestrator_report. If you received a follow-up correction, acknowledge it with orchestrator_ack first; then report the verified outcome now with orchestrator_report (use state=\"ready\" with result_text if finished, state=\"waiting\" if awaiting external review, or state=\"blocked\" with human_action if owner input is needed). Do not redo already completed work.";
@@ -5994,7 +6092,7 @@ var DshExecutor = class {
 	launchFailed(ticketId, assignmentId, error) {
 		const ticket = this.host.store.tickets.get(ticketId);
 		if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return;
-		this.failed(ticketId, String(error));
+		this.failed(ticketId, formatFailureSummary(error));
 	}
 	/** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
 	failed(ticketId, summary) {
@@ -6116,7 +6214,7 @@ var DshExecutor = class {
 				return;
 			}
 			this.background(Promise.resolve().then(() => {
-				this.failed(ticket.id, String(error));
+				this.failed(ticket.id, formatFailureSummary(error));
 			}));
 		}));
 	}
@@ -6338,31 +6436,18 @@ var DshExecutor = class {
 		const said = [text, stopped].filter(Boolean).join("\n\n");
 		if (quiet) {
 			const deliveredFollowups = current.inputs.filter((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === idle.id);
-			const hasUnacceptedLinkedSteer = deliveredFollowups.some((input) => input.kind === "trigger" && Boolean(input.parentTriggerId) && !input.acceptedSteer);
+			const hasUnresolvedLinked = current.inputs.some((input) => {
+				if (input.kind !== "trigger" || !input.parentTriggerId || input.acceptedSteer) return false;
+				const disposition = this.host.store.triggers.disposition(input.triggerId);
+				return !disposition?.acked?.includes(ticket.id) && !disposition?.handbacks?.some((item) => item.ticketId === ticket.id);
+			});
 			const followup = !!text && deliveredFollowups.some((input) => input.kind === "trigger" && !input.parentTriggerId);
 			const origin = this.host.store.triggers.get(current.origin.triggerId);
-			const directChatText = !!text && !followup && !hasUnacceptedLinkedSteer && !this.personal.has(ticket.id) && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length && (!runningAssignment(current)?.report || runningAssignment(current)?.report?.state === "progress");
-			if ((directChatText || !!text && hasUnacceptedLinkedSteer && !current.undelivered.length && !this.personal.has(ticket.id)) && !this.reportNudged.has(idle.id)) {
+			if ((!!text && !followup && !this.personal.has(ticket.id) && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length && !runningAssignment(current)?.report || !!text && hasUnresolvedLinked && !current.undelivered.length && !this.personal.has(ticket.id)) && !this.reportNudged.has(idle.id)) {
 				this.nudgeMissingReport(ticket.id, idle.id);
 				return;
 			}
-			if (directChatText && this.reportNudged.has(idle.id)) {
-				this.host.store.atomic(() => {
-					const updated = this.host.engine.report(ticket.id, {
-						state: "ready",
-						summary: said
-					});
-					if (updated.ended) this.host.engine.reply({
-						purpose: "result",
-						ticketId: ticket.id,
-						text,
-						durableChatResult: true
-					});
-					this.relay(resultRelay(this.host.store.tickets.get(ticket.id) ?? updated, "ready", said));
-				});
-				return;
-			}
-			if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !hasUnacceptedLinkedSteer && !directChatText && !this.personal.has(ticket.id))) return;
+			if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !this.personal.has(ticket.id))) return;
 		}
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
@@ -7390,7 +7475,9 @@ function storeReads(db) {
 		})),
 		droppedReplies: (limit = 20) => values("SELECT value FROM outbox WHERE dropped IS NOT NULL ORDER BY dropped DESC LIMIT ?", limit),
 		droppedSince: (since) => Number(db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE dropped >= ?").get(since)?.n ?? 0),
-		subscribedThreads: (source) => source ? values("SELECT value FROM thread WHERE subscribed = ? ORDER BY rowid", source) : values("SELECT value FROM thread INDEXED BY thread_subscribed WHERE subscribed IS NOT NULL ORDER BY rowid")
+		subscribedThreads: (source) => source ? values("SELECT value FROM thread WHERE subscribed = ? ORDER BY rowid", source) : values("SELECT value FROM thread INDEXED BY thread_subscribed WHERE subscribed IS NOT NULL ORDER BY rowid"),
+		/** Recently ended tickets ordered newest-first via the `ticket_ended_at` partial index without scanning full history. */
+		recentEndedTickets: (limit = 8, since) => since ? values("SELECT value FROM ticket WHERE ended_at IS NOT NULL AND ended_at >= ? ORDER BY ended_at DESC LIMIT ?", since, limit) : values("SELECT value FROM ticket WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT ?", limit)
 	};
 }
 //#endregion
@@ -7404,7 +7491,8 @@ const SETS = {
 	ticket: {
 		open: "INTEGER AS (CASE WHEN value -> '$.ended' IS NULL THEN 1 END)",
 		active: `INTEGER AS (CASE WHEN json_array_length(value, '$.undelivered') > 0
-      OR value ->> '$.assignments[#-1].state' IN ('pending', 'running') THEN 1 END)`
+      OR value ->> '$.assignments[#-1].state' IN ('pending', 'running') THEN 1 END)`,
+		ended_at: "TEXT AS (value ->> '$.ended.at')"
 	},
 	thread: {
 		active: "INTEGER AS (CASE WHEN json_array_length(value, '$.pending') > 0 OR value -> '$.evaluating' IS NOT NULL THEN 1 END)",
@@ -7461,7 +7549,6 @@ var Store = class {
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
-            CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
           `);
 					this.addColumns();
 					if (migrating) migrateTo11(this);
@@ -7495,6 +7582,7 @@ var Store = class {
 		}
 		if (!columns("effect").has("generation")) this.db.exec("ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
 		if (!columns("effect").has("priority")) this.db.exec("ALTER TABLE effect ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
+		this.db.exec("DROP INDEX IF EXISTS effect_due");
 		this.db.exec("DROP INDEX IF EXISTS effect_due_priority");
 		this.db.exec("CREATE INDEX IF NOT EXISTS effect_kind_priority_seq ON effect(kind, priority DESC, seq, due)");
 	}
@@ -10798,6 +10886,8 @@ function noWait({ name, arguments: input }, routed) {
 	}
 	if (name === "job_output" && args.wait === true && (typeof args.timeout_ms === "number" ? args.timeout_ms > 5e3 : !routed())) return NO_WAIT;
 }
+/** Internal signal thrown when main-Session rotation completes before an async delivery mutates the old inbox. */
+var MasterRotatedError = class extends Error {};
 /**
 * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
 * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -10811,13 +10901,18 @@ var Sessions = class {
 	retryHealth = new RetryHealth();
 	ctx;
 	pendingMasterId;
+	masterDeliveries = 0;
 	/** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
 	constructor(host) {
 		this.host = host;
 		this.ctx = host.context;
 		this.agentDelivery = new AgentDelivery(host.context);
-		host.effects.handle("relay", ({ text }, requestId) => this.prompt(this.host.masterId, requestId, text, "steer"), { ordered: true });
+		host.effects.handle("relay", ({ text }, requestId) => this.promptMaster(requestId, text, "steer"), { ordered: true });
 		host.effects.handle("notice", ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true });
+	}
+	/** True while an async delivery to the main Session is in flight (blocks rotation until drained). */
+	hasInFlightMasterDelivery() {
+		return this.masterDeliveries > 0;
 	}
 	/** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
 	install() {
@@ -10924,6 +11019,30 @@ var Sessions = class {
 		}
 		await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted);
 	}
+	/**
+	* Deliver a message to the current main Orchestrator session, synchronized against live session rotation:
+	* if `masterId` changes while agent resolution or history loading awaits, retries automatically against the new master.
+	*/
+	async promptMaster(requestId, text, mode) {
+		this.masterDeliveries++;
+		try {
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const targetId = this.host.masterId;
+				try {
+					await this.prompt(targetId, requestId, text, mode, () => {
+						if (targetId !== this.host.masterId) throw new MasterRotatedError("Main session rotated before delivery");
+					});
+					return;
+				} catch (error) {
+					if (error instanceof MasterRotatedError && !this.host.closing()) continue;
+					throw error;
+				}
+			}
+			throw new Error("Main session delivery exceeded rotation retry attempts");
+		} finally {
+			this.masterDeliveries--;
+		}
+	}
 	/** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
 	promptedId(requestId) {
 		return messageId(key(requestId));
@@ -10944,12 +11063,32 @@ var Sessions = class {
 		await this.host.effects.idle("notice");
 		return this.host.effects.pending("notice", name) ? "pending" : "injected";
 	}
-	/** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+	/** Injects a notice into the current main Session without waking it; retries on concurrent rotation; no-op if absent. */
 	async inject(name, value, summary) {
-		const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId);
-		if ("error" in resolved) return;
-		const text = JSON.stringify(value);
-		await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime);
+		this.masterDeliveries++;
+		try {
+			const text = JSON.stringify(value);
+			const requestId = `notice:${name}:${key(text)}`;
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const targetId = this.host.masterId;
+				const resolved = await this.ctx.sessionController.resolveAgent(targetId);
+				if ("error" in resolved) {
+					if (targetId !== this.host.masterId && !this.host.closing()) continue;
+					return;
+				}
+				try {
+					await this.agentDelivery.send(resolved.agent, requestId, text, { inject: summary }, this.host.lifetime, () => {
+						if (targetId !== this.host.masterId) throw new MasterRotatedError("Main session rotated before notice injection");
+					});
+					return;
+				} catch (error) {
+					if (error instanceof MasterRotatedError && !this.host.closing()) continue;
+					throw error;
+				}
+			}
+		} finally {
+			this.masterDeliveries--;
+		}
 	}
 	/** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
 	status() {
@@ -11608,8 +11747,8 @@ var SessionManager = class {
 		});
 	}
 	recentEndedTickets(limit, withinMs) {
-		const nowMs = Date.now();
-		return this.host.store.tickets.list().filter((ticket) => ticket.ended && (withinMs === void 0 || nowMs - Date.parse(ticket.ended.at) <= withinMs)).sort((a, b) => b.ended.at.localeCompare(a.ended.at)).slice(0, limit);
+		const since = withinMs !== void 0 ? new Date(Date.now() - withinMs).toISOString() : void 0;
+		return this.host.store.read.recentEndedTickets(limit, since);
 	}
 	/**
 	* Renders a compact, turn-stable live session board for tail `systemPrompt.context(...)` injection on the main Session.
@@ -11645,7 +11784,7 @@ var SessionManager = class {
 				const errStr = err ? ` last_error="${preview$1(err.message).slice(0, 70)}"` : "";
 				lines.push(`- \`${ticket.id}\` [${card.state}] worker=${workerStatus}${jobs ? ` jobs=${jobs}` : ""} created=${formatStamp(ticket.createdAt)} upd=${formatStamp(ticket.updatedAt)}${idleStr}${followsStr} | ${preview$1(ticket.title).slice(0, 70)}${attStr}${errStr}`);
 			}
-			if (openTickets.length > BOARD_MAX_OPEN) lines.push(`- ... and ${openTickets.length - BOARD_MAX_OPEN} more open ticket(s); call \`orchestrator_session(op="inspect")\` for full view.`);
+			if (openTickets.length > BOARD_MAX_OPEN) lines.push(`- ... and ${openTickets.length - BOARD_MAX_OPEN} more open ticket(s); call \`orchestrator_session(op="inspect")\` (top 50) or \`orchestrator_read("tickets")\` to page through all.`);
 		}
 		const recentEnded = this.recentEndedTickets(BOARD_MAX_RECENT_ENDED, RECENT_ENDED_WINDOW_MS);
 		if (recentEnded.length) {
@@ -11787,7 +11926,7 @@ var SessionManager = class {
 		};
 		const reason = options.reason?.trim() || "requested by orchestrator";
 		const masterId = this.host.masterId();
-		if (isAgentBusy(this.host.context.agents.get(masterId))) {
+		if (isAgentBusy(this.host.context.agents.get(masterId)) || this.host.hasInFlightMasterDelivery()) {
 			this.pendingRotation = {
 				reason,
 				requestedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -11816,7 +11955,7 @@ var SessionManager = class {
 		const run = async () => {
 			const previousId = this.host.masterId();
 			const oldAgent = this.host.context.agents.get(previousId);
-			if (isAgentBusy(oldAgent)) {
+			if (isAgentBusy(oldAgent) || this.host.hasInFlightMasterDelivery()) {
 				this.pendingRotation = {
 					reason,
 					requestedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -11832,7 +11971,7 @@ var SessionManager = class {
 			const handoff = this.buildHandoffSummary(previousId, reason);
 			const nextAgent = await this.host.ensureOrchestrator(nextId);
 			await this.host.injectOrchestrator(nextId, `handoff:${nextId}`, handoff, "Orchestrator session rotated");
-			if (isAgentBusy(oldAgent) || this.host.masterId() !== previousId || this.host.closing()) {
+			if (isAgentBusy(oldAgent) || this.host.hasInFlightMasterDelivery() || this.host.masterId() !== previousId || this.host.closing()) {
 				this.host.releaseAgent(nextAgent);
 				this.pendingRotation = {
 					reason,
@@ -12069,6 +12208,11 @@ function route(host, item, decided) {
 				...note
 			});
 			if (decision.kind !== "accept" || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` };
+			if (decision.id === before) return {
+				decision: "accept",
+				reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+				ticketId: decision.ticketId
+			};
 			const superseded = [];
 			const skippedSupersedes = [];
 			if (item.supersedes_ticket_ids?.length) for (const oldId of item.supersedes_ticket_ids) {
@@ -12083,20 +12227,11 @@ function route(host, item, decided) {
 					supersededBy: decision.ticketId
 				})).closed) superseded.push(oldId);
 			}
-			const extra = {
-				...superseded.length ? { superseded } : {},
-				...skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}
-			};
-			if (decision.id === before) return {
-				decision: "accept",
-				reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
-				ticketId: decision.ticketId,
-				...extra
-			};
 			return {
 				...fromDecision(decision),
 				triggerIds: decision.triggerIds,
-				...extra
+				...superseded.length ? { superseded } : {},
+				...skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}
 			};
 		});
 		case "attach": {
@@ -12674,11 +12809,6 @@ function executorTools(host, ticket) {
 					if (explicitChat && args.state === "ready" && active.attention && args.human_action !== null) throw new Error("Approval is still pending. Resolve the question explicitly before reporting ready.");
 					if (explicitChat && args.state === "failed" && !waiting && !chatResult && answer !== resultTriggerId(active)) throw new Error("Use result_text for the original task failure and reply_to_trigger_id for the follow-up.");
 					if (followup && (!active.inputs.some((input) => input.kind === "trigger" && input.triggerId === answer && input.human && !input.context && input.readAt) || host.store.triggers.disposition(answer)?.handbacks?.some((item) => item.ticketId === ticketId))) throw new Error("reply_to_trigger_id must identify a follow-up read by this worker");
-					if (explicitChat && (chatResult || args.state === "failed" && !waiting) && active.inputs.some((input) => {
-						if (input.kind !== "trigger" || !input.parentTriggerId || input.triggerId === answer || input.acceptedSteer) return false;
-						const disposition = host.store.triggers.disposition(input.triggerId);
-						return !disposition?.acked?.includes(ticketId) && !disposition?.handbacks?.some((item) => item.ticketId === ticketId);
-					})) throw new Error("Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id.");
 					const report = {
 						state: args.state,
 						summary: args.summary,
@@ -12696,12 +12826,9 @@ function executorTools(host, ticket) {
 							text: args.result_text,
 							durableChatResult: true
 						});
-						host.store.tickets.save({
-							...updated,
-							chatResultReplyId: reply.id
-						});
+						const saved = host.store.tickets.get(ticketId) ?? updated;
 						if (separate) {
-							const relay = reportRelay(updated, {
+							const relay = reportRelay(saved, {
 								...report,
 								summary: args.result_text
 							});
@@ -12871,6 +12998,7 @@ var Runtime = class extends Service {
 				closing: () => runtime.closing(),
 				paused: () => runtime.paused(),
 				activeWorkerCount: () => runtime.executor.activeCount(),
+				hasInFlightMasterDelivery: () => sessions.hasInFlightMasterDelivery(),
 				ensureOrchestrator: (sessionId) => sessions.ensure(sessionId, machine.stateDir, "dsh-superagent orchestrator", "orchestrator"),
 				injectOrchestrator: (sessionId, requestId, text, summary) => sessions.prompt(sessionId, requestId, text, { inject: summary }),
 				releaseAgent: (agent) => sessions.releaseAgent(agent),
@@ -12927,7 +13055,7 @@ var Runtime = class extends Service {
 				settings: () => store.settings(),
 				paused: () => this.paused(),
 				threadContext: (trigger) => sources.threadContext(trigger),
-				deliver: (id, text) => sessions.prompt(runtime.masterId, id, text, "steer"),
+				deliver: (id, text) => sessions.promptMaster(id, text, "steer"),
 				candidateCard: (candidate) => candidateCard(links, candidate)
 			});
 			const outbox = this.outbox = new Outbox({
@@ -13115,7 +13243,8 @@ var Runtime = class extends Service {
 		this.sessions.install();
 		this.sessionManager.install();
 		this.executor.install();
-		if (!await this.sessionManager.rotateMainIfOversizedOnStartup()) await this.sessions.ensure(this.masterId, this.machine.stateDir, "dsh-superagent orchestrator", "orchestrator");
+		if (await this.sessionManager.rotateMainIfOversizedOnStartup()) this.engine.requeueInFlightEvals();
+		else await this.sessions.ensure(this.masterId, this.machine.stateDir, "dsh-superagent orchestrator", "orchestrator");
 		for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => {});
 		if (this.closing()) return;
 		this.executor.resume();

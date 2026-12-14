@@ -304,6 +304,8 @@ export interface Ticket {
   follows?: Follow[]
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
+  /** Subset of `answers` authorized specifically by a failed report (cleared on retry or non-failed re-authorization). */
+  failedAnswers?: string[]
   createdAt: string
   updatedAt: string
   /** The Triggers it was accepted from: the one that started it, and the batch its Eval held. */

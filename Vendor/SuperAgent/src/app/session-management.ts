@@ -25,13 +25,14 @@ export interface SessionPersistenceStat {
 
 export interface SessionManagerHost {
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'read'>
   readonly stateDir: string
   masterId(): string
   setMasterId(nextId: string): void
   closing(): boolean
   paused(): boolean
   activeWorkerCount(): number
+  hasInFlightMasterDelivery(): boolean
   ensureOrchestrator(sessionId: string): Promise<Agent>
   injectOrchestrator(sessionId: string, requestId: string, text: string, summary: string): Promise<void>
   releaseAgent(agent: Agent): void
@@ -237,11 +238,8 @@ export class SessionManager {
   }
 
   private recentEndedTickets(limit: number, withinMs?: number): Ticket[] {
-    const nowMs = Date.now()
-    return this.host.store.tickets.list()
-      .filter(ticket => ticket.ended && (withinMs === undefined || (nowMs - Date.parse(ticket.ended.at)) <= withinMs))
-      .sort((a, b) => b.ended!.at.localeCompare(a.ended!.at))
-      .slice(0, limit)
+    const since = withinMs !== undefined ? new Date(Date.now() - withinMs).toISOString() : undefined
+    return this.host.store.read.recentEndedTickets(limit, since)
   }
 
   /**
@@ -284,7 +282,7 @@ export class SessionManager {
         )
       }
       if (openTickets.length > BOARD_MAX_OPEN) {
-        lines.push(`- ... and ${openTickets.length - BOARD_MAX_OPEN} more open ticket(s); call \`orchestrator_session(op="inspect")\` for full view.`)
+        lines.push(`- ... and ${openTickets.length - BOARD_MAX_OPEN} more open ticket(s); call \`orchestrator_session(op="inspect")\` (top 50) or \`orchestrator_read("tickets")\` to page through all.`)
       }
     }
 
@@ -436,7 +434,7 @@ export class SessionManager {
     const reason = options.reason?.trim() || 'requested by orchestrator'
     const masterId = this.host.masterId()
     const masterAgent = this.host.context.agents.get(masterId as SessionId)
-    if (isAgentBusy(masterAgent)) {
+    if (isAgentBusy(masterAgent) || this.host.hasInFlightMasterDelivery()) {
       this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
       return {
         action: 'rotate_main' as const,
@@ -463,7 +461,7 @@ export class SessionManager {
     const run = async () => {
       const previousId = this.host.masterId()
       const oldAgent = this.host.context.agents.get(previousId as SessionId)
-      if (isAgentBusy(oldAgent)) {
+      if (isAgentBusy(oldAgent) || this.host.hasInFlightMasterDelivery()) {
         this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
         return { rotated: false, previous_session_id: previousId, session_id: previousId, reason }
       }
@@ -471,8 +469,8 @@ export class SessionManager {
       const handoff = this.buildHandoffSummary(previousId, reason)
       const nextAgent = await this.host.ensureOrchestrator(nextId)
       await this.host.injectOrchestrator(nextId, `handoff:${nextId}`, handoff, 'Orchestrator session rotated')
-      // Re-verify the old session stayed idle with an empty inbox while the new session initialized.
-      if (isAgentBusy(oldAgent) || this.host.masterId() !== previousId || this.host.closing()) {
+      // Re-verify the old session stayed idle with an empty inbox and no async master delivery in flight.
+      if (isAgentBusy(oldAgent) || this.host.hasInFlightMasterDelivery() || this.host.masterId() !== previousId || this.host.closing()) {
         this.host.releaseAgent(nextAgent)
         this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
         return { rotated: false, previous_session_id: previousId, session_id: previousId, reason }
