@@ -357,6 +357,8 @@ def _extract_tool_paths(tool_call: dict[str, Any]) -> list[str]:
 
 _EXPLICIT_COMMAND_KEYS = ("CommandLine", "command", "cmd", "command_line")
 _INLINE_SCRIPT_KEYS = ("Script", "script")
+_WORKFLOW_SCRIPT_PATH_KEYS = ("ScriptPath", "script_path", "scriptPath")
+_SHELL_TOOL_NAMES = frozenset({"run_command", "bash", "shell", "terminal"})
 
 
 def _has_explicit_command_input(tool_call: dict[str, Any]) -> bool:
@@ -380,6 +382,44 @@ def _extract_inline_scripts(tool_call: dict[str, Any]) -> list[str]:
             if isinstance(val, str) and val.strip():
                 scripts.append(val)
     return list(dict.fromkeys(scripts))
+
+
+def _is_workflow_tool_call(
+    tool_call: dict[str, Any],
+    *,
+    inline_scripts: Sequence[str] | None = None,
+) -> bool:
+    name = str(tool_call.get("name") or "").strip().lower()
+    if name == "run_workflow":
+        return True
+    scripts = _extract_inline_scripts(tool_call) if inline_scripts is None else inline_scripts
+    if scripts:
+        return True
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for mapping in (args, raw):
+        for key in _WORKFLOW_SCRIPT_PATH_KEYS:
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                return True
+    return False
+
+
+def _is_shell_tool_call(
+    tool_call: dict[str, Any],
+    *,
+    mcp: tuple[str, str, dict[str, Any]] | None,
+    is_workflow: bool,
+) -> bool:
+    if mcp is not None or is_workflow:
+        return False
+    name = str(tool_call.get("name") or "").strip().lower()
+    kind = str(tool_call.get("kind") or "").strip().lower()
+    return (
+        _has_explicit_command_input(tool_call)
+        or name in _SHELL_TOOL_NAMES
+        or (not name and kind == "execute")
+    )
 
 
 def _anchor_dir(path: Path) -> Path:
@@ -419,11 +459,14 @@ def _extract_command_line(tool_call: dict[str, Any]) -> str:
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
     for mapping in (args, raw):
-        for key in ("CommandLine", "command", "cmd", "command_line"):
+        for key in _EXPLICIT_COMMAND_KEYS:
             val = mapping.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    return str(tool_call.get("title") or "").strip()
+    name = str(tool_call.get("name") or "").strip().lower()
+    if (not name or name in _SHELL_TOOL_NAMES) and not _is_workflow_tool_call(tool_call):
+        return str(tool_call.get("title") or "").strip()
+    return ""
 
 
 _MCP_TOOL_NAMES = frozenset({"call_mcp_tool", "mcp_tool", "use_mcp_tool"})
@@ -1220,7 +1263,7 @@ _CURL_MUTATING_RE = re.compile(
 )
 
 _RM_DESTRUCTIVE_RE = re.compile(
-    r"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*\b|--recursive\b)",
+    r"\brm\s+(?:--?[a-zA-Z][a-zA-Z-]*\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*\b|--recursive\b)",
 )
 
 _LARK_CLI_WRITE_VERBS = frozenset({
@@ -1991,14 +2034,22 @@ class ReadOnlyPolicy:
                 option_id=_pick_option_id(options, allow=False),
             )
 
-        if kind in {"edit", "delete", "write"} or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"}):
+        is_workflow = _is_workflow_tool_call(tool_call)
+        if is_workflow:
+            return PermissionDecision(
+                allow=False,
+                reason="Read-only policy rejected workflow execution tool.",
+                option_id=_pick_option_id(options, allow=False),
+            )
+
+        if kind in {"edit", "delete", "write"} or name in (_MUTATING_TOOL_NAMES - _SHELL_TOOL_NAMES):
             return PermissionDecision(
                 allow=False,
                 reason=f"Read-only policy rejected mutating tool '{name or kind}'.",
                 option_id=_pick_option_id(options, allow=False),
             )
 
-        if kind == "execute" or name in {"run_command", "bash", "shell", "terminal"}:
+        if _is_shell_tool_call(tool_call, mcp=mcp, is_workflow=is_workflow):
             cmd = _extract_command_line(tool_call)
             if _is_readonly_momo_cli(cmd, self.momo_cli_path):
                 return PermissionDecision(
@@ -2250,6 +2301,30 @@ class _GrantAwarePolicyMixin:
             )
         return None, cmd
 
+    def _evaluate_workflow_escalation(
+        self,
+        tool_call: dict[str, Any],
+        options: list[dict[str, Any]],
+        *,
+        paths: Sequence[str],
+        inline_scripts: Sequence[str],
+    ) -> PermissionDecision:
+        """Require digest-bound single-use user confirmation for `run_workflow` script executions."""
+        wf_ref = paths[0] if paths else (str(tool_call.get("title") or "").strip() or "inline-script")
+        if inline_scripts:
+            digest = hashlib.sha256("\0".join(inline_scripts).encode("utf-8")).hexdigest()[:12]
+            wf_target = f"run_workflow:{wf_ref}#{digest}"
+        else:
+            wf_target = f"run_workflow:{wf_ref}"
+        if granted := self._try_consume_grant(wf_target, options):
+            return granted
+        return self._deny_with_escalation(
+            tool_call=tool_call,
+            options=options,
+            reason="Workflow script execution requires explicit user confirmation.",
+            command_or_path=wf_target,
+        )
+
 
 class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
     """Permission policy confining Worker & strict-mode Chat writes strictly to an isolated worktree root.
@@ -2319,17 +2394,14 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
         tool_cwd, resolved_base = _resolve_tool_cwd(tool_call, self.worktree_root)
         base_cwd = resolved_base if resolved_base is not None else self.worktree_root
         mcp = _extract_mcp_call(tool_call)
+        inline_scripts = _extract_inline_scripts(tool_call)
+        is_workflow = mcp is None and _is_workflow_tool_call(tool_call, inline_scripts=inline_scripts)
         is_file_mutation = mcp is None and (
             kind in {"edit", "write", "delete"}
-            or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"})
+            or name in (_MUTATING_TOOL_NAMES - _SHELL_TOOL_NAMES)
         )
-        is_shell = mcp is None and (
-            kind == "execute"
-            or name in {"run_command", "bash", "shell", "terminal"}
-            or _has_explicit_command_input(tool_call)
-        )
+        is_shell = _is_shell_tool_call(tool_call, mcp=mcp, is_workflow=is_workflow)
         paths = _extract_tool_paths(tool_call)
-        inline_scripts = _extract_inline_scripts(tool_call)
 
         denied, cmd = self._evaluate_sensitive_hard_floor(
             tool_call,
@@ -2361,6 +2433,14 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                 options=options,
                 reason=f"MCP tool '{server}/{tool}' is outside MoMo allowlist and requires confirmation.",
                 command_or_path=mcp_target,
+            )
+
+        if is_workflow:
+            return self._evaluate_workflow_escalation(
+                tool_call,
+                options,
+                paths=paths,
+                inline_scripts=inline_scripts,
             )
 
         # 1. File edits / writes / deletes: MUST target paths strictly inside worktree_root.
@@ -2697,16 +2777,12 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
         base_cwd = resolved_base if resolved_base is not None else self.worktree_root
         mcp = _extract_mcp_call(tool_call)
         inline_scripts = _extract_inline_scripts(tool_call)
-        is_workflow = mcp is None and (name == "run_workflow" or bool(inline_scripts))
+        is_workflow = mcp is None and _is_workflow_tool_call(tool_call, inline_scripts=inline_scripts)
         is_file_mutation = mcp is None and (
             kind in {"edit", "write", "delete"}
-            or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"})
+            or name in (_MUTATING_TOOL_NAMES - _SHELL_TOOL_NAMES)
         )
-        is_shell = mcp is None and not is_workflow and (
-            kind == "execute"
-            or name in {"run_command", "bash", "shell", "terminal"}
-            or _has_explicit_command_input(tool_call)
-        )
+        is_shell = _is_shell_tool_call(tool_call, mcp=mcp, is_workflow=is_workflow)
         paths = _extract_tool_paths(tool_call)
 
         # ── Universal sensitive-credential hard floor (all modes, escalation=None) ──
@@ -2750,19 +2826,11 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
             )
 
         if is_workflow:
-            wf_ref = paths[0] if paths else (str(tool_call.get("title") or "").strip() or "inline-script")
-            if inline_scripts:
-                digest = hashlib.sha256("\0".join(inline_scripts).encode("utf-8")).hexdigest()[:12]
-                wf_target = f"run_workflow:{wf_ref}#{digest}"
-            else:
-                wf_target = f"run_workflow:{wf_ref}"
-            if granted := self._try_consume_grant(wf_target, options):
-                return granted
-            return self._deny_with_escalation(
-                tool_call=tool_call,
-                options=options,
-                reason="Workflow script execution requires explicit user confirmation.",
-                command_or_path=wf_target,
+            return self._evaluate_workflow_escalation(
+                tool_call,
+                options,
+                paths=paths,
+                inline_scripts=inline_scripts,
             )
 
         if is_file_mutation:

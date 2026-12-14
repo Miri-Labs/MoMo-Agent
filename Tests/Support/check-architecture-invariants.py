@@ -1769,6 +1769,8 @@ def main() -> int:
         mixin_cls = _find_class_ast(pol_ast, "_GrantAwarePolicyMixin")
         mixin_allow_once = _find_func_ast(pol_ast, "_allow_once", class_name="_GrantAwarePolicyMixin")
         mixin_hard_floor = _find_func_ast(pol_ast, "_evaluate_sensitive_hard_floor", class_name="_GrantAwarePolicyMixin")
+        mixin_workflow = _find_func_ast(pol_ast, "_evaluate_workflow_escalation", class_name="_GrantAwarePolicyMixin")
+        ro_eval = _find_func_ast(pol_ast, "evaluate", class_name="ReadOnlyPolicy")
         scoped_eval = _find_func_ast(pol_ast, "evaluate", class_name="ScopedWorktreePolicy")
         chat_reexported_in_acp = {
             alias.name
@@ -1789,13 +1791,21 @@ def main() -> int:
                 and mixin_cls is not None
                 and mixin_allow_once is not None
                 and mixin_hard_floor is not None
+                and mixin_workflow is not None
+                and ro_eval is not None
                 and scoped_eval is not None
                 and _ast_has_call(mixin_allow_once, "_pick_option_id", required_keywords={"allow": True})
                 and _ast_has_call(mixin_hard_floor, "_is_sensitive_path")
                 and _ast_has_call(mixin_hard_floor, "_command_touches_sensitive_path")
                 and _ast_has_call(chat_policy_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_is_shell_tool_call")
                 and _ast_has_call(chat_policy_eval, "_allow_once", attr_only=True)
                 and _ast_has_call(scoped_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
+                and _ast_has_call(scoped_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(scoped_eval, "_is_shell_tool_call")
+                and _ast_has_call(ro_eval, "_is_workflow_tool_call")
+                and _ast_has_call(ro_eval, "_is_shell_tool_call")
                 and not _ast_contains_non_docstring_str(chat_policy_cls, "allow_always")
                 and not _ast_contains_non_docstring_str(mixin_cls, "allow_always")
                 and {"InteractiveChatPolicy", "build_chat_policy"}.issubset(chat_reexported_in_acp)

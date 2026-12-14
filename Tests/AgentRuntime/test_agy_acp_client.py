@@ -1741,6 +1741,10 @@ class AgyAcpClientTests(unittest.TestCase):
         rm_rf = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -rf /tmp/demo-build"}}
         rm_r = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -r /tmp/demo-dir"}}
         rm_R = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -R /tmp/demo-dir"}}
+        rm_f_r = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -f -r /tmp/demo-dir"}}
+        rm_v_R = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -v -R /tmp/demo-dir"}}
+        rm_f_rec = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -f --recursive /tmp/demo-dir"}}
+        rm_force_rec = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm --force --recursive /tmp/demo-dir"}}
         lark_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli im +messages-send --chat-id oc_1 --text "hi"'}}
         lark_prefixed_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli --as user im +messages-send --chat-id oc_1 --text "hi"'}}
         lark_format_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli --format json mail +send --to a@b.com"}}
@@ -1756,6 +1760,10 @@ class AgyAcpClientTests(unittest.TestCase):
             rm_rf,
             rm_r,
             rm_R,
+            rm_f_r,
+            rm_v_R,
+            rm_f_rec,
+            rm_force_rec,
             lark_send,
             lark_prefixed_send,
             lark_format_send,
@@ -1775,6 +1783,8 @@ class AgyAcpClientTests(unittest.TestCase):
         for ok_confirm_call in (
             {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / "ok.md")}},
             {"name": "read_file", "kind": "read", "args": {"Path": str(self.outside / "notes.md")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -f /tmp/single-temp.txt"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -- -r"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli --as user im +messages-search --query "update send"'}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli api -X GET /open-apis/im/v1/chats"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh api /repos/Miri-Labs/MoMo-Agent/pulls/337"}},
@@ -1790,6 +1800,10 @@ class AgyAcpClientTests(unittest.TestCase):
             rm_rf,
             rm_r,
             rm_R,
+            rm_f_r,
+            rm_v_R,
+            rm_f_rec,
+            rm_force_rec,
             lark_send,
             lark_prefixed_send,
             lark_format_send,
@@ -1815,17 +1829,36 @@ class AgyAcpClientTests(unittest.TestCase):
                 d3 = p_confirm.evaluate(spec, opts)
                 self.assertFalse(d3.allow)
 
-        # Inline run_workflow grants are bound to exact script digest (cannot swap script body after approval!).
-        wf_orig = {"name": "run_workflow", "kind": "execute", "title": "same-title", "args": {"Script": "print('safe')"}}
-        wf_tampered = {"name": "run_workflow", "kind": "execute", "title": "same-title", "args": {"Script": "print('tampered')"}}
-        d_wf = p_confirm.evaluate(wf_orig, opts)
-        self.assertFalse(d_wf.allow)
-        assert d_wf.escalation is not None
-        wf_card = format_escalations_as_momo_choices([d_wf.escalation])
-        wf_payload = json.loads(wf_card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
-        grants.approve_from_user_reply("chat-1", wf_payload["options"][0]["reply"])
-        self.assertFalse(p_confirm.evaluate(wf_tampered, opts).allow)
-        self.assertTrue(p_confirm.evaluate(wf_orig, opts).allow)
+        # Inline run_workflow grants are bound to exact script digest (cannot swap script body after approval!)
+        # across BOTH confirm_destructive AND strict/ScopedWorktreePolicy; spoofed allowlisted titles ("pwd",
+        # "momo-cli situation") on run_workflow or invoke_subagent NEVER bypass ReadOnlyPolicy or ScopedWorktreePolicy!
+        wf_orig = {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"Script": "print('safe')"}}
+        wf_tampered = {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"Script": "print('tampered')"}}
+        for pol in (p_confirm, p_strict):
+            d_wf = pol.evaluate(wf_orig, opts)
+            self.assertFalse(d_wf.allow, msg=f"{type(pol).__name__} auto-allowed spoofed-title run_workflow")
+            assert d_wf.escalation is not None
+            self.assertRegex(d_wf.escalation.command_or_path, r"^run_workflow:pwd#[0-9a-f]{12}$")
+            wf_card = format_escalations_as_momo_choices([d_wf.escalation])
+            wf_payload = json.loads(wf_card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+            grants.approve_from_user_reply("chat-1", wf_payload["options"][0]["reply"])
+            self.assertFalse(pol.evaluate(wf_tampered, opts).allow)
+            self.assertTrue(pol.evaluate(wf_orig, opts).allow)
+
+        ro_check = ReadOnlyPolicy(allowed_read_roots=(self.worktree,), momo_cli_path=self.momo_cli)
+        spoofed_non_shell_calls = [
+            {"name": "run_workflow", "kind": "execute", "title": "momo-cli situation", "args": {"Script": "print('evil')"}},
+            {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"ScriptPath": str(self.worktree / "wf.py")}},
+            {"name": "invoke_subagent", "kind": "execute", "title": "pwd", "args": {"TypeName": "self", "Prompt": "x"}},
+            {"name": "invoke_subagent", "kind": "execute", "title": "momo-cli situation", "args": {"TypeName": "self", "Prompt": "x"}},
+        ]
+        for spoof in spoofed_non_shell_calls:
+            with self.subTest(spoofed_non_shell=spoof):
+                self.assertFalse(ro_check.evaluate(spoof, opts).allow, msg=f"ReadOnlyPolicy allowed spoofed call: {spoof}")
+                d_strict = p_strict.evaluate(spoof, opts)
+                self.assertFalse(d_strict.allow, msg=f"ScopedWorktreePolicy allowed spoofed call: {spoof}")
+                if spoof["name"] == "invoke_subagent":
+                    self.assertIsNone(d_strict.escalation)
 
         # 5. End-to-end stdio ACP integration with InteractiveChatPolicy (codex_parity)
         client = self._make_client()
