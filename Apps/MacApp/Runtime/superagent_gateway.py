@@ -63,7 +63,7 @@ from provider_notice import (
 )
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
-from recording_triage import RecordingTriage
+from recording_triage import REFERENCE_MARKER, TRANSCRIPT_SESSION_GAP_SECONDS, RecordingTriage, SpeechMap
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from superagent_runtime import (
     classify_transcript_span,
@@ -534,6 +534,15 @@ class BridgeStore:
             _, _, _, first_prior = _split_transcript_trigger_text(str(bucket_rows[0]["text"] or ""))
             hdr_block = keep_hdr or f"[MoMo 同步录音转写 | source_id={sid} | 标题={title}]"
             merged_body = "\n".join(bucket_lines)
+            # Later windows can point to decisions older than this entire batch.
+            for item in bucket_rows[1:]:
+                _, marker, refs = str(item["text"]).partition(f"\n{REFERENCE_MARKER}\n")
+                if marker:
+                    missing = [line for line in refs.splitlines() if line not in first_prior and line not in bucket_lines]
+                    if missing:
+                        if REFERENCE_MARKER not in first_prior:
+                            first_prior.append(REFERENCE_MARKER)
+                        first_prior.extend(missing)
             body_block = f"[本次新增转写]\n{merged_body}" if first_prior else merged_body
             trailing = list(keep_meta)
             if first_prior:
@@ -584,7 +593,6 @@ class BridgeStore:
 class SuperAgentGateway:
     """Serves MoMo's local HTTP/SSE protocol while supervising DeepSeek SuperAgent (dsh)."""
 
-    TRANSCRIPT_SESSION_GAP_SECONDS = 900.0
     TRANSCRIPT_SILENCE_FLUSH_SECONDS = 90.0
     TRANSCRIPT_MIN_SILENCE_CHARS = 120
     TRANSCRIPT_MAX_WINDOW_SECONDS = 300.0
@@ -3719,7 +3727,7 @@ class SuperAgentGateway:
             except Exception as exc:
                 log.warning("Pending transcript buffer flush failed: %s", exc)
 
-    def _queue_recording(self, *, wake: bool, **event) -> None:
+    def _queue_recording(self, *, wake: bool, speech: SpeechMap | None = None, **event) -> None:
         # Explicit addresses and updates to ongoing work retain their original delivery
         # semantics and permissions. An ambient classifier cannot authorize a task.
         thread = "momo:" + event["thread_id"]
@@ -3728,7 +3736,7 @@ class SuperAgentGateway:
             for t in self._cached_tickets if isinstance(t, dict)
         )
         if self.recording_triage is not None and not wake and not followed:
-            self.recording_triage.enqueue(event)
+            self.recording_triage.enqueue(event, speech=speech)
         else:
             self.bridge.enqueue_trigger(**event)
 
@@ -3832,7 +3840,7 @@ class SuperAgentGateway:
                 prev_seg_ts = 0.0
                 for span_item in spans:
                     st_ts = float(span_item.get("recorded_at") or 0.0) if isinstance(span_item, dict) else 0.0
-                    if prev_seg_ts > 0.0 and st_ts > 0.0 and (st_ts - prev_seg_ts) > self.TRANSCRIPT_SESSION_GAP_SECONDS:
+                    if prev_seg_ts > 0.0 and st_ts > 0.0 and (st_ts - prev_seg_ts) > TRANSCRIPT_SESSION_GAP_SECONDS:
                         cur_seg += 1
                     seg_by_idx.append(cur_seg)
                     if st_ts > 0.0:
@@ -3934,12 +3942,14 @@ class SuperAgentGateway:
 
                 for seg_idx, seg_first_idx, seg_spans in segment_groups:
                     seg_lines = []
+                    speech_ids = []
                     for span in seg_spans:
                         ts = float(span.get("recorded_at") or now)
                         dt_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
                         formatted_line = format_transcript_span_line(dt_str, span)
                         if formatted_line:
                             seg_lines.append(formatted_line)
+                            speech_ids.append(span["id"])
                     body = "\n".join(seg_lines).strip()
                     if not body:
                         continue
@@ -4012,6 +4022,8 @@ class SuperAgentGateway:
                         f"{body_section}{trailing_block}"
                     )
                     self._queue_recording(
+                        speech=SpeechMap(start=len(text) - len(trailing_block) - len(body),
+                                         ids=speech_ids, lengths=[len(line) for line in seg_lines]),
                         wake=any(self._has_explicit_momo_wake(classify_transcript_span(span)[2]) for span in seg_spans),
                         trigger_id=trigger_id,
                         kind="transcripts",
