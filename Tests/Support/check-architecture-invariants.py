@@ -1451,7 +1451,7 @@ def main() -> int:
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
         and "pendingAudioSubmissionTimes.removeAll()" in admit_block
-        and "pendingChunkPage(after: previous, through: end, limit: 64)" in admit_block
+        and "pendingChunkPage(after: previous, through: end, limit: connectivityGrant ? 16 : 64)" in admit_block
         and sealed_idx != -1
         and "requestReconciliation(flushAudio: false)" in sealed_block
         and "requestReconciliation(flushAudio: true)" not in sealed_block
@@ -1996,6 +1996,45 @@ def main() -> int:
         and "AgingBacklogView" not in today_ui
         and "carriedDays > Self.agingCollapseThresholdDays" not in ir_models_swift,
         "interest_reading.py / situational_context.py / TodayMagazineView.swift: all incomplete todos must roll over without day caps or aging collapse, morning rollover must run before list_today_editions, and save_auto_todos must preserve carried-over auto todos",
+    )
+
+    # 39. Watch cold-wake WatchConnectivity 2.00s CPU watchdog budget invariants
+    watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
+    watch_delegate_swift = read("Apps/WatchApp/Platform/WatchApplicationDelegate.swift")
+    recording_status_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift")
+    m_set_presentation = re.search(r"func setPresentationActive\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    m_begin_grant = re.search(r"func beginConnectivityGrant\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    check(
+        "Task.detached" not in watch_composition_swift
+        and "Self.repairProtectionTreeIfNeeded(at: support)" in watch_composition_swift
+        and '".protection-repaired-v1"' in watch_composition_swift
+        and "guard !Task.isCancelled, skippedErrors == 0 else { return .incomplete }" in watch_composition_swift
+        and "runtime?.cancelForegroundMaintenance()" in watch_delegate_swift,
+        "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, error-checked, foreground-only (no Task.detached in WatchComposition), and cancelled on background/grant",
+    )
+    m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,600}?\n    \}", recording_status_swift)
+    check(
+        bool(m_cold_status
+             and "pendingByteSummary()" in m_cold_status.group(0)
+             and "queueSummary(" not in m_cold_status.group(0))
+        and "public func pendingByteSummary()" in recording_status_swift
+        and "idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)" in recording_store_swift
+        and "idx_chunks_state_bytes ON chunks(state, byte_count)" in recording_store_swift
+        and "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?" in recording_store_swift
+        and "epoch_id IS NULL OR frame_end IS NULL" not in recording_store_swift
+        and "UNION ALL" in recording_store_swift
+        and "guard metadata.byteCount > 0" in recording_store_swift,
+        "RecordingStatus.swift & RecordingStore.swift: coldStatus and sealedEndFrame must use covering indexed columns (epoch_id, frame_end, byte_count) with UNION ALL (no unindexed OR) and byteCount > 0 validation",
+    )
+    check(
+        "cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)" in watch_runtime_swift
+        and "applyReconciliationResponse(response, pruneHistory: !connectivityGrant)" in watch_runtime_swift
+        and "submitFileBatch(maximumScanned: connectivityGrant ? 32 : 512)" in watch_runtime_swift
+        and "store.pendingByteSummary()" in watch_runtime_swift
+        and "!fileProtectionRepaired" in watch_runtime_swift
+        and bool(m_set_presentation and "cancelForegroundMaintenance()" in m_set_presentation.group(0))
+        and bool(m_begin_grant and "cancelForegroundMaintenance()" in m_begin_grant.group(0)),
+        "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
     if FAILURES:
