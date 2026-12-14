@@ -560,6 +560,7 @@ var Tickets = class extends EnginePart {
 			if (ticket.answers?.length) ticket.answers = ticket.answers.filter((item) => item !== latest.report.failedAnswerTriggerId);
 			if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== latest.report.failedAnswerTriggerId);
 		}
+		if (ticket.chatResultReplyId) this.options.outbox.withdraw(ticket.chatResultReplyId);
 		this.endAssignment(ticket, latest, reason);
 		this.requeueUntaken(ticket, latest);
 		const assignment = this.newAssignment(ticket);
@@ -1025,14 +1026,12 @@ var Assignments = class extends EnginePart {
 			if (!ticket.failedAnswers?.includes(failedAnswerTrigger)) ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger];
 		} else if (report.state !== "failed") {
 			const cleared = /* @__PURE__ */ new Set([resultTriggerId(ticket), ...report.answers ? [report.answers] : []]);
-			if (ticket.failedAnswers?.some((item) => cleared.has(item))) {
-				ticket.failedAnswers = ticket.failedAnswers.filter((item) => !cleared.has(item));
-				if (!ticket.failedAnswers.length) delete ticket.failedAnswers;
+			if (ticket.failedAnswers?.some((item) => cleared.has(item))) ticket.failedAnswers = ticket.failedAnswers.filter((item) => !cleared.has(item));
+			if (ticket.chatResultReplyId) {
+				this.options.outbox.withdraw(ticket.chatResultReplyId);
+				delete ticket.chatResultReplyId;
 			}
-		} else if (report.answers && ticket.failedAnswers?.includes(report.answers)) {
-			ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.answers);
-			if (!ticket.failedAnswers.length) delete ticket.failedAnswers;
-		}
+		} else if (report.answers && ticket.failedAnswers?.includes(report.answers)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.answers);
 		if (report.answers) this.takeUp(ticketId, report.answers);
 		if (report.state === "blocked" || report.state === "failed") ticket.undelivered = ticket.undelivered.filter((id) => !automatic(ticket.inputs.find((input) => input.id === id)));
 		this.repo.tickets.save(ticket);
@@ -1720,7 +1719,10 @@ var Replies = class extends EnginePart {
 			};
 		}
 		const momoChat = this.isMomoChat(channel);
-		const id = momoChat ? this.chatResultKey(ticket, channel) : key("reply", ticket.id, text);
+		const id = momoChat ? this.chatResultKey(ticket, channel, {
+			assignment: latestAssignment(ticket),
+			durable: true
+		}) : key("reply", ticket.id, text);
 		const existing = this.options.outbox.status(id);
 		if (!existing) {
 			this.options.outbox.send({
@@ -1754,9 +1756,10 @@ var Replies = class extends EnginePart {
 			if (input?.kind !== "trigger" || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError("notReached");
 			input.acceptedSteer = true;
 			const currentTurn = resultTriggerId(ticket);
-			if (ticket.failedAnswers?.includes(currentTurn)) {
-				ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
-				if (!ticket.failedAnswers.length) delete ticket.failedAnswers;
+			if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
+			if (ticket.chatResultReplyId) {
+				this.options.outbox.withdraw(ticket.chatResultReplyId);
+				delete ticket.chatResultReplyId;
 			}
 			this.repo.tickets.save(ticket);
 		}
@@ -1804,8 +1807,22 @@ var Replies = class extends EnginePart {
 		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
 		const latest = ticket ? latestAssignment(ticket) : void 0;
-		const resultId = ticket && this.isMomoChat(channel) ? this.chatResultKey(ticket, channel, trigger?.id) : void 0;
-		if (resultId && request.purpose === "answer") {
+		const answers = ticket?.answers;
+		const authorized = request.purpose === "answer" && trigger && ticket && answers && answers.includes(trigger.id);
+		const stillFailed = !(ticket ? trigger?.id === resultTriggerId(ticket) : false) || Boolean(ticket && (liveTicket(ticket) ? latest?.report?.state === "failed" && waitsForPerson(ticket) && !this.hasUnresolvedLinkedInput(ticket) : outcome === "failed"));
+		const explicitFailedAuth = Boolean(authorized && stillFailed && ticket.failedAnswers?.includes(trigger.id));
+		const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === void 0 && !liveTicket(ticket) && outcome === "failed" && !ticket.chatResultReplyId);
+		const failedAnswer = explicitFailedAuth || legacyFailedAuth;
+		const failedAssignment = ticket && trigger ? ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id) : void 0;
+		const targetAssignment = failedAnswer ? failedAssignment ?? latest : latest;
+		const durable = Boolean((request.durableChatResult || failedAnswer) && ticket && this.isMomoChat(channel));
+		const resultId = ticket && this.isMomoChat(channel) ? this.chatResultKey(ticket, channel, {
+			triggerId: trigger?.id,
+			assignment: targetAssignment,
+			durable,
+			failedAssignment
+		}) : void 0;
+		if (resultId && request.purpose === "answer" && !authorized) {
 			const status = this.options.outbox.status(resultId);
 			if (status) return {
 				id: resultId,
@@ -1813,17 +1830,13 @@ var Replies = class extends EnginePart {
 				reused: true
 			};
 		}
-		const answers = ticket?.answers;
-		const authorized = request.purpose === "answer" && trigger && ticket && answers && answers.includes(trigger.id);
-		const stillFailed = !(ticket ? trigger?.id === resultTriggerId(ticket) : false) || Boolean(ticket && (liveTicket(ticket) ? latest?.report?.state === "failed" : outcome === "failed"));
-		const explicitFailedAuth = Boolean(authorized && stillFailed && ticket.failedAnswers?.includes(trigger.id));
-		const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === void 0 && !liveTicket(ticket) && outcome === "failed" && !ticket.chatResultReplyId);
-		const failedAnswer = explicitFailedAuth || legacyFailedAuth;
-		const failedAssignment = failedAnswer ? ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id) : void 0;
-		const durable = (request.durableChatResult || failedAnswer) && resultId;
-		const id = attention ? key("attention-reply", attention.id) : durable || key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
+		const id = attention ? key("attention-reply", attention.id) : durable ? resultId : key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
 		const existing = this.options.outbox.status(id);
 		if (request.purpose === "answer" && ticket && !authorized && !existing) throw new UserError("noAnswer");
+		if (durable && !failedAnswer && outcome !== "failed" && ticket && resultId) {
+			const baseId = key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "");
+			if (baseId !== resultId) this.options.outbox.withdraw(baseId);
+		}
 		const text = attention && this.isMomoChat(channel) && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
 			id,
@@ -1858,14 +1871,33 @@ var Replies = class extends EnginePart {
 	}
 	/**
 	* Deterministic durable chat-result receipt key for a MoMo chat channel.
-	* When a prior assignment already committed the base key on the active turn and a later assignment replaced it (manual retry),
-	* scope the key to the current assignment so the retried result or closing note never collides with the earlier failed receipt.
+	* Preserves the legacy base key whenever unused, scopes to the owning assignment (and report timestamp if reused on the
+	* same assignment after a steer) when an earlier receipt already occupies the base key, and resolves the newest receipt on replay.
 	*/
-	chatResultKey(ticket, channel, triggerId) {
+	chatResultKey(ticket, channel, options) {
 		const base = key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "");
-		const latest = latestAssignment(ticket);
-		if ((triggerId === void 0 || triggerId === resultTriggerId(ticket)) && latest && ticket.assignments.length > 1 && ticket.chatResultReplyId !== base && this.options.outbox.status(base) !== void 0) return key("chat-result", ticket.id, latest.id, channel.thread, channel.address.messageId ?? "");
-		return base;
+		const scoped = (assignment) => key("chat-result", ticket.id, assignment.id, channel.thread, channel.address.messageId ?? "");
+		const reportScoped = (assignment) => assignment.report?.at ? key("chat-result", ticket.id, assignment.id, assignment.report.at, channel.thread, channel.address.messageId ?? "") : scoped(assignment);
+		const targetsCurrentTurn = options.triggerId === void 0 || options.triggerId === resultTriggerId(ticket);
+		if (!options.durable) {
+			if (targetsCurrentTurn && ticket.chatResultReplyId && this.options.outbox.status(ticket.chatResultReplyId) !== void 0) return ticket.chatResultReplyId;
+			if (options.failedAssignment) {
+				const rep = reportScoped(options.failedAssignment);
+				if (this.options.outbox.status(rep) !== void 0) return rep;
+				const asc = scoped(options.failedAssignment);
+				if (this.options.outbox.status(asc) !== void 0) return asc;
+			}
+			return base;
+		}
+		if (targetsCurrentTurn && ticket.chatResultReplyId && this.options.outbox.status(ticket.chatResultReplyId) !== void 0) return ticket.chatResultReplyId;
+		if (this.options.outbox.status(base) === void 0) return base;
+		const owner = options.assignment;
+		if (!owner) return base;
+		const asc = scoped(owner);
+		if (this.options.outbox.status(asc) === void 0) return asc;
+		const rep = reportScoped(owner);
+		if (this.options.outbox.status(rep) === void 0) return rep;
+		return key("chat-result", ticket.id, owner.id, ticket.ended?.at ?? this.now(), channel.thread, channel.address.messageId ?? "");
 	}
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {

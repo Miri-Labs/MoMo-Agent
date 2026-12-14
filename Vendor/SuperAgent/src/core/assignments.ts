@@ -161,16 +161,18 @@ export class Assignments extends EnginePart {
         ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger]
       }
     } else if (report.state !== 'failed') {
-      // Any non-failed report on the active turn supersedes prior failed-answer authorization for that turn
-      // (while preserving failed-answer authorizations for earlier turns before a resume).
+      // Any non-failed report on the active turn supersedes prior failed-answer authorization (and any pending failed receipt)
+      // for that turn while preserving failed-answer authorizations for earlier turns before a resume.
       const cleared = new Set([resultTriggerId(ticket), ...(report.answers ? [report.answers] : [])])
       if (ticket.failedAnswers?.some(item => cleared.has(item))) {
         ticket.failedAnswers = ticket.failedAnswers.filter(item => !cleared.has(item))
-        if (!ticket.failedAnswers.length) delete ticket.failedAnswers
+      }
+      if (ticket.chatResultReplyId) {
+        this.options.outbox.withdraw(ticket.chatResultReplyId)
+        delete ticket.chatResultReplyId
       }
     } else if (report.answers && ticket.failedAnswers?.includes(report.answers)) {
       ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== report.answers)
-      if (!ticket.failedAnswers.length) delete ticket.failedAnswers
     }
     if (report.answers) this.takeUp(ticketId, report.answers)
     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))

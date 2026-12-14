@@ -796,6 +796,29 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fresh_msgs), 1)
         self.assertIn("刚刚发起的新确认", fresh_msgs[0]["content"])
 
+        # A late/reordered failed receipt from a superseded retry attempt must never overwrite an already completed turn.
+        completed_turn = await self.submit()
+        self.send(completed_turn, id="retry-verified-result", ticket_id="retry-ticket",
+                  text="重试成功，已交付结果。", result_outcome="completed")
+        self.assertEqual(self.status(completed_turn), "completed")
+        late_fail_resp = self.gateway._deliver_outbound({
+            "id": "stale-attempt1-failure",
+            "kind": "reply",
+            "ticket_id": "retry-ticket",
+            "text": "第一次尝试失败了。",
+            "result_outcome": "failed",
+            "channel": {"thread": completed_turn["thread_id"], "address": {"messageId": completed_turn["message_id"]}},
+        })
+        self.assertEqual(late_fail_resp.status, 410)
+        self.assertEqual(self.status(completed_turn), "completed")
+        completed_msgs = [
+            row["content"] for row in self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+                (completed_turn["run_id"],),
+            ).fetchall()
+        ]
+        self.assertEqual(completed_msgs, ["重试成功，已交付结果。"])
+
     async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
         ticket = {"id": "check", "state": "ended", "strength": "explicit",
                   "ended": {"outcome": "completed"}, "resultDelivery": "sent"}

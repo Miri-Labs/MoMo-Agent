@@ -510,7 +510,7 @@ it('clears active-turn failedAnswers on linked steer acceptance and ordinary pro
   await Promise.resolve()
   await h.runTool(sessionId, 'orchestrator_ack', { trigger_id: steer.id, text: '收到，连同单测一起处理。' })
   await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: '继续修复并跑单测中' })
-  expect(h.runtime.store.tickets.get(ticket.id)?.failedAnswers).toBeUndefined()
+  expect(h.runtime.store.tickets.get(ticket.id)?.failedAnswers ?? []).toEqual([])
 
   // A delayed main answer to origin must emit an intermediate progress reply, NEVER consume chat-result.
   const baseResultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
@@ -558,6 +558,8 @@ it('scopes retried assignment chat-result key after an earlier failed answer so 
     resultOutcome: 'failed',
     text: '这次准备环境失败了，需要重试。',
   })
+  // Simulate the user already having seen the failed receipt ('sent') before triggering manual retry.
+  h.runtime.store.receipts.settle(h.runtime.store.receipts.get(baseResultId)!, 'sent')
 
   // Manual retry starts Assignment 2 (clearing chatResultReplyId).
   await h.api('POST', `tickets/${ticket.id}/retry`)
@@ -695,4 +697,196 @@ it('does not replay supersedes_ticket_ids even after reevaluate and ignore overw
   }) as { results: { reason: string }[] }
   expect(replay.results[0]!.reason).toContain('Already accepted')
   expect(h.runtime.store.tickets.get(oldTicket.id)?.ended).toBeUndefined()
+})
+
+it('keeps final ready chat-result intact when delayed failure answer arrives before steer ack OR before steer on same assignment', async () => {
+  // Variant A: failure -> linked steer -> delayed answer BEFORE ack/progress -> ack -> progress -> ready
+  const chat = ownerChat()
+  const originA = chat('steer-before-ack', '帮我完成发布脚本')
+  const { ticket: ticketA, sessionId: sessionA } = await h.acceptedTicket(originA)
+  h.runtime.engine.report(ticketA.id, {
+    state: 'failed',
+    summary: 'LlmError: WebSocket closed 1006',
+    executorFailure: true,
+    answers: originA.id,
+  })
+  const steerA = momoTrigger({
+    cursor: 'steer-a',
+    id: 'steer-a',
+    stream: 'chat',
+    thread_id: originA.channel!.thread,
+    parent_id: originA.channel!.address.messageId!,
+    actor_id: 'owner',
+    human: true,
+    addressed: 'direct',
+    at: '2026-12-14T00:01:00Z',
+    text: '把日志级别改成 info',
+    reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  h.runtime.receive(steerA)
+  await h.runtime.idle()
+
+  // Delayed failure answer arrives BEFORE worker acks the steer: ticket is no longer waiting on a person, so MUST be intermediate!
+  const baseA = key('chat-result', ticketA.id, originA.channel!.thread, originA.channel!.address.messageId ?? '')
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: originA.id,
+    text: '刚刚连接闪断了一下，正在继续。',
+  })
+  expect(h.runtime.store.receipts.get(baseA)).toBeUndefined()
+  expect(h.runtime.store.receipts.get(key('reply', originA.id, '刚刚连接闪断了一下，正在继续。'))).toMatchObject({
+    intermediate: true,
+  })
+
+  h.step(sessionA)
+  await Promise.resolve()
+  await h.runTool(sessionA, 'orchestrator_ack', { trigger_id: steerA.id, text: '收到，调整日志级别。' })
+  await h.runTool(sessionA, 'orchestrator_report', { state: 'progress', summary: '更新日志级别' })
+  await h.runTool(sessionA, 'orchestrator_report', {
+    state: 'ready',
+    summary: '完成',
+    result_text: '发布脚本已完成，日志级别已改为 info。',
+  })
+  expect(h.runtime.store.receipts.get(baseA)).toMatchObject({
+    resultOutcome: 'completed',
+    text: '发布脚本已完成，日志级别已改为 info。',
+  })
+
+  // Variant B: failure -> failed base receipt already sent -> linked steer on SAME assignment -> ack -> ready
+  const originB = chat('steer-after-sent-fail', '帮我部署测试环境')
+  const { ticket: ticketB, sessionId: sessionB } = await h.acceptedTicket(originB)
+  h.runtime.engine.report(ticketB.id, {
+    state: 'failed',
+    summary: 'PrepareFailed: missing token',
+    executorFailure: true,
+    answers: originB.id,
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: originB.id,
+    text: '部署前缺少 token 失败了。',
+  })
+  const baseB = key('chat-result', ticketB.id, originB.channel!.thread, originB.channel!.address.messageId ?? '')
+  h.runtime.store.receipts.settle(h.runtime.store.receipts.get(baseB)!, 'sent')
+
+  const steerB = momoTrigger({
+    cursor: 'steer-b',
+    id: 'steer-b',
+    stream: 'chat',
+    thread_id: originB.channel!.thread,
+    parent_id: originB.channel!.address.messageId!,
+    actor_id: 'owner',
+    human: true,
+    addressed: 'direct',
+    at: '2026-12-14T00:02:00Z',
+    text: '我已补好 token，继续部署',
+    reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  h.runtime.receive(steerB)
+  await h.runtime.idle()
+  h.step(sessionB)
+  await Promise.resolve()
+  await h.runTool(sessionB, 'orchestrator_ack', { trigger_id: steerB.id, text: '收到，继续部署。' })
+  await h.runTool(sessionB, 'orchestrator_report', {
+    state: 'ready',
+    summary: '部署完成',
+    result_text: '测试环境部署已完成。',
+  })
+  const finalB = h.runtime.store.tickets.get(ticketB.id)!
+  expect(finalB.chatResultReplyId).toBeDefined()
+  expect(finalB.chatResultReplyId).not.toBe(baseB)
+  expect(h.runtime.store.receipts.get(finalB.chatResultReplyId!)).toMatchObject({
+    resultOutcome: 'completed',
+    text: '测试环境部署已完成。',
+  })
+})
+
+it('delivers delayed second-retry failure after resume without reusing the first failure receipt, and withdraws superseded pending failures on retry', async () => {
+  const chat = ownerChat()
+  // Part 1: failed receipt (sent) -> retry -> second failure (A2) -> new turn resumes (A3) -> ready -> delayed answer(origin)
+  const origin = chat('retry-fail-then-resume', '帮我核查第一项')
+  const { ticket } = await h.acceptedTicket(origin)
+  h.runtime.engine.report(ticket.id, {
+    state: 'failed',
+    summary: 'attempt 1 failed',
+    executorFailure: true,
+    answers: origin.id,
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '第一次尝试失败。',
+  })
+  const baseId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  h.runtime.store.receipts.settle(h.runtime.store.receipts.get(baseId)!, 'sent')
+
+  await h.api('POST', `tickets/${ticket.id}/retry`)
+  await h.runtime.idle()
+  const a2 = latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!
+  const session2 = [...h.agents.keys()].find(id => id.includes(a2.id)) ?? [...h.agents.keys()].at(-1)!
+  await h.runTool(session2, 'orchestrator_report', {
+    state: 'failed',
+    summary: 'attempt 2 failed',
+    reply_to_trigger_id: origin.id,
+  })
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('failed')
+
+  // New turn on the same thread resumes as Assignment 3 and finishes ready.
+  const secondTurn = chat('second-turn', '改查第二项', origin.channel!.thread)
+  h.runtime.receive(secondTurn)
+  await h.runtime.idle()
+  const a3 = latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!
+  const session3 = [...h.agents.keys()].find(id => id.includes(a3.id)) ?? [...h.agents.keys()].at(-1)!
+  h.step(session3)
+  await Promise.resolve()
+  await h.runTool(session3, 'orchestrator_report', {
+    state: 'ready',
+    summary: '第二项已完成',
+    result_text: '第二项已核查完成。',
+  })
+  const secondReceiptId = h.runtime.store.tickets.get(ticket.id)!.chatResultReplyId!
+
+  // Delayed answer for A2's failure must emit under A2's scoped receipt (NOT reuse A1's baseId) and drain answers/failedAnswers.
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '第二次重试也失败了。',
+  })
+  const a2ScopedId = key('chat-result', ticket.id, a2.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  expect(h.runtime.store.receipts.get(a2ScopedId)).toMatchObject({
+    resultOutcome: 'failed',
+    text: '第二次重试也失败了。',
+  })
+  expect(h.runtime.store.tickets.get(ticket.id)?.answers ?? []).not.toContain(origin.id)
+  expect(h.runtime.store.tickets.get(ticket.id)?.failedAnswers ?? []).not.toContain(origin.id)
+  expect(h.runtime.store.tickets.get(ticket.id)?.chatResultReplyId).toBe(secondReceiptId)
+
+  // Duplicate delayed answer reuses A2's scoped receipt cleanly.
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '重复转述第二次失败',
+  })
+  expect(h.runtime.store.receipts.get(a2ScopedId)?.text).toBe('第二次重试也失败了。')
+
+  // Part 2: If a failed receipt is still PENDING when manual retry starts, retry withdraws it so it can never be delivered late.
+  const originPending = chat('pending-fail-withdrawn', '测试待发失败回执撤回')
+  const { ticket: pendingTicket } = await h.acceptedTicket(originPending)
+  h.runtime.engine.report(pendingTicket.id, {
+    state: 'failed',
+    summary: 'transient outage',
+    executorFailure: true,
+    answers: originPending.id,
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: originPending.id,
+    text: '刚才服务抖动失败了。',
+  })
+  const pendingBaseId = key('chat-result', pendingTicket.id, originPending.channel!.thread, originPending.channel!.address.messageId ?? '')
+  expect(h.runtime.store.receipts.get(pendingBaseId)?.status).toBe('pending')
+
+  await h.api('POST', `tickets/${pendingTicket.id}/retry`)
+  await h.runtime.idle()
+  expect(h.runtime.store.receipts.get(pendingBaseId)).toBeUndefined()
 })

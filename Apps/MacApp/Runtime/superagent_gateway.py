@@ -7401,6 +7401,10 @@ class SuperAgentGateway:
                                            (alias, kind, channel_id, ticket_id, existing["message_id"], now))
             return web.json_response({"status": "sent", "duplicate": True, "message_id": existing["message_id"]})
         result_outcome = body.get("result_outcome")
+        if (linked_run and not is_ack and not is_question and not intermediate
+                and linked_run["status"] == "completed" and result_outcome == "failed"):
+            # Never allow a late/reordered failed receipt from a superseded attempt to overwrite a completed turn.
+            return web.json_response({"status": "gone"}, status=410)
         if linked_run and not is_ack and not is_question and result_outcome not in ("completed", "failed", "cancelled"):
             observed_failure = linked_run["legacy_failure_ticket_id"]
             sent_fallback = linked_run["status"] == "failed" and self.store.db.execute(
