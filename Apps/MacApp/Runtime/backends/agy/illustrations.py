@@ -556,20 +556,17 @@ def _scan_new_brain_images(
     if not owned_candidates:
         return []
 
-    # Prefer per-turn slug matches first, ordered newest mtime first so final redraws (`v2`) beat earlier drafts (`v1`).
-    if clean_slug:
-        slug_matches = [p for p in owned_candidates if clean_slug in p.name]
-        if slug_matches:
-            return _sort_brain_paths_newest_first(slug_matches)
-
-    # Otherwise accept newly created files strictly inside an owned session/subagent dir (newest first).
+    # Prefer per-turn slug matches first (newest mtime first so final redraws beat earlier drafts),
+    # then append newly created files strictly inside an owned session/subagent dir so a corrupt/truncated
+    # slug draft can fall back to a valid finished render in `owned_dirs`.
+    slug_matches = [p for p in owned_candidates if clean_slug and clean_slug in p.name]
     owned_dir_matches = [
         p for p in owned_candidates if p.relative_to(snapshot.root).parts[0] in effective_owned
     ]
-    if owned_dir_matches:
-        return _sort_brain_paths_newest_first(owned_dir_matches)
-
-    return []
+    sorted_slug = _sort_brain_paths_newest_first(slug_matches)
+    slug_set = set(sorted_slug)
+    sorted_owned = _sort_brain_paths_newest_first(owned_dir_matches)
+    return sorted_slug + [p for p in sorted_owned if p not in slug_set]
 
 
 def _validate_brain_image_path(
@@ -1301,13 +1298,17 @@ class AgyIllustrationGenerator:
 
         with self._acquire_image_lock(stop=stop), background_provider_request(self.data, "agy"):
             require_background_provider(self.data, "agy")
+            snapshot = _snapshot_brain_images(self._brain_root)
+            owned_dirs: set[str] = set()
 
             def _exec(client: AgyAcpClient, sid: str):
+                nonlocal owned_dirs
                 if remember_response is not None:
                     remember_response(f"agy:{sid}")
-                snapshot = _snapshot_brain_images(self._brain_root)
+                owned_dirs = set(_normalize_owned_dirs((), session_id=sid))
                 live_updates: list[dict[str, Any]] = []
                 live_tool_calls: list[dict[str, Any]] = []
+                live_text_parts: list[str] = []
                 live_lock = threading.Lock()
 
                 def _on_update(su: dict[str, Any]) -> None:
@@ -1318,8 +1319,18 @@ class AgyIllustrationGenerator:
                         live_updates.append(su)
                         if utype in {"tool_call", "tool_call_update"}:
                             live_tool_calls.append(su)
+                        elif utype == "agent_message_chunk":
+                            content = su.get("content")
+                            piece = (
+                                content.get("text")
+                                if isinstance(content, dict)
+                                else (content if isinstance(content, str) else None)
+                            )
+                            if not isinstance(piece, str):
+                                piece = su.get("text")
+                            if isinstance(piece, str) and piece:
+                                live_text_parts.append(piece)
 
-                owned_dirs: set[str] = set(_normalize_owned_dirs((), session_id=sid))
                 timed_out_exc: AcpTimeoutError | None = None
                 try:
                     try:
@@ -1334,15 +1345,15 @@ class AgyIllustrationGenerator:
                     except AcpTimeoutError as exc:
                         with live_lock:
                             partial_turn = AcpTurnResult(
-                                text="",
+                                text="".join(live_text_parts).strip(),
                                 stop_reason="timeout",
                                 tool_calls=list(live_tool_calls),
                                 updates=list(live_updates),
                             )
                         owned_dirs = _extract_owned_brain_dirs(sid, partial_turn)
+                        timed_out_exc = exc
                         if stop is not None and stop.is_set():
                             raise
-                        timed_out_exc = exc
                         turn = partial_turn
 
                     owned_dirs = _extract_owned_brain_dirs(sid, turn)
@@ -1389,20 +1400,28 @@ class AgyIllustrationGenerator:
                         ) from timed_out_exc
                     raise ImageRejected(f"AGY image generation returned no valid image ({last_error})")
                 finally:
-                    if slug:
-                        _cleanup_turn_owned_slug_drafts(
-                            snapshot,
-                            slug=slug,
-                            owned_dirs=owned_dirs,
-                        )
+                    if timed_out_exc is not None and self._pool is not None:
+                        # Evict timed-out pooled client so AgyAcpPool never recycles it as healthy=True.
+                        with contextlib.suppress(Exception):
+                            client.close()
 
-            return self._run_ephemeral_acp(
-                _exec,
-                system_prompt_append=system_prompt_append,
-                model=model,
-                mcp_servers=(),
-                stop=stop,
-            )
+            try:
+                return self._run_ephemeral_acp(
+                    _exec,
+                    system_prompt_append=system_prompt_append,
+                    model=model,
+                    mcp_servers=(),
+                    stop=stop,
+                )
+            finally:
+                # Reap turn-owned slug drafts strictly AFTER `_run_ephemeral_acp` finishes
+                # `close_session` and `client.close()` so late drafts flushed during shutdown are cleaned too.
+                if slug:
+                    _cleanup_turn_owned_slug_drafts(
+                        snapshot,
+                        slug=slug,
+                        owned_dirs=owned_dirs,
+                    )
 
     def generate(
         self,

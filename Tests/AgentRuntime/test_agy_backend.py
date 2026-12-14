@@ -2922,6 +2922,95 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(oneshot_pool._closed)
         self.assertTrue(curator_pool._closed)
 
+    def test_dream_proposal_sub_item_target_normalization_cross_target_rejection_and_nested_ast_invariant(self) -> None:
+        import importlib.util
+        from superagent_gateway import SuperAgentGateway
+
+        # 1. NB-3: Sub-item target normalization (case/whitespace) matching top-level target succeeds and commits cleanly!
+        op_name, norm = validate_dream_proposal(
+            {
+                "op": "memory",
+                "args": {
+                    "target": "USER",
+                    "operations": [
+                        {"action": "ADD", "target": " USER ", "content": "Drinks pour-over coffee on weekends."},
+                        {"action": "patch", "target": None, "old_text": "pour-over", "content": "hand-brewed"},
+                        {"action": "remove", "old_text": "hand-brewed"},
+                    ],
+                },
+            }
+        )
+        self.assertEqual(op_name, "memory")
+        self.assertEqual(norm["target"], "user")
+        self.assertEqual(norm["operations"][0]["target"], "user")
+        self.assertEqual(norm["operations"][0]["action"], "add")
+        self.assertIsNone(norm["operations"][1]["target"])
+
+        # Round-trip normalized batch through real SuperAgentGateway._run_memory_tool_op -> execute_memory_tool!
+        host_ns = SimpleNamespace(data=self.data)
+        op_batch, args_batch = validate_dream_proposal(
+            {
+                "op": "memory",
+                "args": {
+                    "target": "user",
+                    "operations": [
+                        {"action": "add", "target": "USER", "content": "Prefers window seats on flights."},
+                    ],
+                },
+            }
+        )
+        res = SuperAgentGateway._run_memory_tool_op(host_ns, op_batch, args_batch, session_id="momo-review-nb3")
+        self.assertTrue(res["success"], msg=res)
+
+        # Cross-target, non-string, and blank sub-item targets MUST be rejected upfront by validate_dream_proposal!
+        for bad_sub_target in ("memory", " MEMORY ", "", "   ", 123, ["user"], True):
+            with self.subTest(bad_sub_target=bad_sub_target):
+                with self.assertRaises(ValueError):
+                    validate_dream_proposal(
+                        {
+                            "op": "memory",
+                            "args": {
+                                "target": "user",
+                                "operations": [
+                                    {"action": "add", "target": bad_sub_target, "content": "Cross-target leak"},
+                                ],
+                            },
+                        }
+                    )
+
+        # 2. NB-4: AST invariant catches BOTH nested `operations.items.properties.action.enum` AND top-level mutation!
+        inv_path = ROOT / "Tests/Support/check-architecture-invariants.py"
+        spec = importlib.util.spec_from_file_location("_check_arch_inv_nb4", inv_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        find_schema_violations = mod._find_core_memory_mcp_schema_violations
+
+        real_mcp_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+        self.assertEqual(find_schema_violations(real_mcp_src), [])
+
+        nested_target = '"action": {"type": "string", "enum": ["add", "patch", "remove"]},'
+        self.assertIn(nested_target, real_mcp_src)
+        mutated_nested = real_mcp_src.replace(
+            nested_target,
+            '"action": {"type": "string", "enum": ["add", "replace", "remove"]},',
+            1,
+        )
+        nested_violations = find_schema_violations(mutated_nested)
+        self.assertTrue(nested_violations, "AST invariant must catch nested operations.items.properties.action.enum drift")
+        self.assertTrue(any("operations.items.properties.action.enum" in v for v in nested_violations))
+
+        top_target = '"enum": ["add", "patch", "remove"],\n                    "description": "Single-op action'
+        self.assertIn(top_target, real_mcp_src)
+        mutated_top = real_mcp_src.replace(
+            top_target,
+            '"enum": ["add", "replace", "remove"],\n                    "description": "Single-op action',
+            1,
+        )
+        top_violations = find_schema_violations(mutated_top)
+        self.assertTrue(top_violations, "AST invariant must catch top-level action.enum drift")
+        self.assertTrue(any("action.enum" in v for v in top_violations))
+
 
 if __name__ == "__main__":
     unittest.main()

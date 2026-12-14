@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -94,6 +95,21 @@ CAPABILITIES = dict(
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
     {"illustrations", "memories", "summaries", "transcripts", "today", "voiceprints"}
 )
+
+# Outer gateway hang ceilings for Today's Interest Reading curation and cover backfill.
+# Strictly exceed inner budgets (240s curator + 60s JSON repair + context/verify headroom;
+# up to 4 cards * (300s image timeout + 45s ACP/cutout/finalize margin)) so inner recovery
+# always completes cleanly before the outer timeout fires.
+INTEREST_READING_GENERATION_TIMEOUT = 420.0
+READING_COVER_BACKFILL_TIMEOUT = 1380.0
+
+
+def _supports_kwarg(fn: object, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class RepeatedToolRead(RuntimeError):
@@ -3022,32 +3038,56 @@ class SuperAgentGateway:
             return self._interest_reading_task
         import interest_reading
 
-        if not force and interest_reading.InterestReadingStore(self.data).has_edition_for_day(day):
+        store = interest_reading.InterestReadingStore(self.data)
+        if not force and store.has_edition_for_day(day):
             return None
 
-        self._interest_reading_last_attempt[day] = time.time()
+        started_at = time.time()
+        self._interest_reading_last_attempt[day] = started_at
         stop_evt = threading.Event()
         self._interest_reading_stop = stop_evt
+
+        gen_fn = interest_reading.generate_interest_reading
+        gen_kwargs: dict[str, object] = {"day": day, "stop": stop_evt}
+        if _supports_kwarg(gen_fn, "fill_covers"):
+            gen_kwargs["fill_covers"] = False
+
+        def _maybe_schedule_covers(edition: object) -> None:
+            if self._stopping or not isinstance(edition, dict) or edition.get("status") != "ready":
+                return
+            if any(
+                interest_reading.item_needs_cover_backfill(it, store.images_dir, allow_ocr=False)
+                for it in (edition.get("items") or [])
+            ):
+                self._schedule_reading_cover_backfill(day)
 
         async def _runner() -> dict | None:
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        interest_reading.generate_interest_reading,
-                        self.data,
-                        day=day,
-                        stop=stop_evt,
-                    ),
-                    timeout=240,
+                    asyncio.to_thread(gen_fn, self.data, **gen_kwargs),
+                    timeout=INTEREST_READING_GENERATION_TIMEOUT,
                 )
                 if result is not None:
                     self._notify_today_changed()
+                    _maybe_schedule_covers(result)
                 return result
             except asyncio.CancelledError:
                 stop_evt.set()
                 raise
-            except Exception as exc:
+            except asyncio.TimeoutError:
                 stop_evt.set()
+                log.warning(
+                    "Interest reading generation exceeded outer timeout (%.0fs) for %s",
+                    INTEREST_READING_GENERATION_TIMEOUT,
+                    day,
+                )
+                with suppress(Exception):
+                    ed = await asyncio.to_thread(lambda: store.load_edition(day=day, fallback_recent_days=0))
+                    if ed.get("status") == "ready" and float(ed.get("generated_at") or 0.0) >= started_at - 1.0:
+                        self._notify_today_changed()
+                        _maybe_schedule_covers(ed)
+                return None
+            except Exception as exc:
                 self._record_provider_issue(exc)
                 log.warning("Interest reading generation failed for %s: %s", day, exc)
                 return None
@@ -3059,7 +3099,10 @@ class SuperAgentGateway:
     def _schedule_reading_cover_backfill(self, day: str) -> asyncio.Task | None:
         if self._background_hold():
             return None
-        if self._stopping or self._is_interest_reading_running():
+        current_task: asyncio.Task | None = None
+        with suppress(RuntimeError):
+            current_task = asyncio.current_task()
+        if self._stopping or (self._is_interest_reading_running() and current_task is not self._interest_reading_task):
             return None
         if self._reading_cover_backfill_task is not None and not self._reading_cover_backfill_task.done():
             return self._reading_cover_backfill_task
@@ -3070,25 +3113,41 @@ class SuperAgentGateway:
         self._reading_cover_backfill_stop = stop_evt
 
         async def _runner() -> int:
+            loop = asyncio.get_running_loop()
+            notified_incremental = threading.Event()
+
+            def _on_cover_saved(_count: int) -> None:
+                notified_incremental.set()
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._notify_today_changed)
+
+            backfill_fn = interest_reading.backfill_missing_reading_covers
+            backfill_kwargs: dict[str, object] = {"day": day, "stop": stop_evt}
+            if _supports_kwarg(backfill_fn, "on_cover_saved"):
+                backfill_kwargs["on_cover_saved"] = _on_cover_saved
+
             try:
                 filled = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        interest_reading.backfill_missing_reading_covers,
-                        self.data,
-                        day=day,
-                        stop=stop_evt,
-                    ),
-                    timeout=180,
+                    asyncio.to_thread(backfill_fn, self.data, **backfill_kwargs),
+                    timeout=READING_COVER_BACKFILL_TIMEOUT,
                 )
                 if filled:
                     log.info("Backfilled %d generated reading cover(s) for %s", filled, day)
-                    self._notify_today_changed()
+                    if not notified_incremental.is_set():
+                        self._notify_today_changed()
                 return filled
             except asyncio.CancelledError:
                 stop_evt.set()
                 raise
-            except Exception as exc:
+            except asyncio.TimeoutError:
                 stop_evt.set()
+                log.warning(
+                    "Reading cover backfill exceeded outer timeout (%.0fs) for %s",
+                    READING_COVER_BACKFILL_TIMEOUT,
+                    day,
+                )
+                return 0
+            except Exception as exc:
                 self._record_provider_issue(exc)
                 log.warning("Reading cover backfill failed for %s: %s", day, exc)
                 return 0

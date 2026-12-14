@@ -3312,6 +3312,7 @@ def generate_interest_reading(
     chat_db: sqlite3.Connection | None = None,
     now: float | None = None,
     max_items: int = 4,
+    fill_covers: bool = True,
     stop: threading.Event | None = None,
     llm_runner: Callable[[str, str, set[str]], str] | None = None,
     search_fn: Callable[[str, int], dict[str, Any]] | None = None,
@@ -3384,20 +3385,21 @@ def generate_interest_reading(
     )
 
     # Fall back to subscribed-account editorial cover generation for any card that lacked a real cover photo.
-    resolved_cover_gen = cover_generator
-    if resolved_cover_gen is None and llm_runner is None:
-        resolved_cover_gen = _make_subscribed_cover_generator(base, stop=stop)
+    if fill_covers:
+        resolved_cover_gen = cover_generator
+        if resolved_cover_gen is None and llm_runner is None:
+            resolved_cover_gen = _make_subscribed_cover_generator(base, stop=stop)
 
-    if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
-        filled = fill_missing_covers(
-            verified,
-            store.images_dir,
-            cover_generator=resolved_cover_gen,
-            stop=stop,
-            on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
-        )
-        if filled > 0:
-            saved = store.load_edition(day=target_day)
+        if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
+            filled = fill_missing_covers(
+                verified,
+                store.images_dir,
+                cover_generator=resolved_cover_gen,
+                stop=stop,
+                on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
+            )
+            if filled > 0:
+                saved = store.load_edition(day=target_day)
     return saved
 
 
@@ -3409,6 +3411,7 @@ def backfill_missing_reading_covers(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
+    on_cover_saved: Callable[[int], None] | None = None,
 ) -> int:
     """Backfill generated editorial covers for any existing reading card missing a usable local cover."""
     base = Path(data_dir)
@@ -3421,13 +3424,22 @@ def backfill_missing_reading_covers(
     resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=stop)
     if resolved_cover_gen is None:
         return 0
+    saved_count = [0]
+
+    def _on_updated(cur: list[dict[str, Any]]) -> None:
+        store.update_edition_items(target_day, cur)
+        saved_count[0] += 1
+        if on_cover_saved is not None:
+            with contextlib.suppress(Exception):
+                on_cover_saved(saved_count[0])
+
     return fill_missing_covers(
         raw_items,
         store.images_dir,
         cover_generator=resolved_cover_gen,
         title_card_detector=title_card_detector,
         stop=stop,
-        on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
+        on_item_updated=_on_updated,
     )
 
 

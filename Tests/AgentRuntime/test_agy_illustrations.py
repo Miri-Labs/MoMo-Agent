@@ -46,7 +46,7 @@ from backends.agy.illustrations import (
     _unlink_verified_brain_draft,
     _validate_brain_image_path,
 )
-from backends.agy.oneshot import DEFAULT_ONESHOT_MODEL
+from backends.agy.oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool
 from backends.protocols import AuthStatus, ModelSetupError, QuotaBucket, QuotaSnapshot
 from context_server import ContextService
 from context_store import ContextStore, digest
@@ -1433,6 +1433,336 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
         self.assertEqual(slot_row["state"], "pending", "Timed-out AGY slot must retry as pending, never park in needs_review!")
         self.assertEqual(slot_row["error"], "service_unavailable")
         self.assertEqual(slot_row["attempt"], 1)
+
+    def test_post_close_draft_cleanup_and_pooled_timeout_eviction(self) -> None:
+        import re
+
+        keeper = self.brain / "keeper-post-close" / "keep.png"
+        keeper.parent.mkdir(parents=True, exist_ok=True)
+        keeper.write_bytes(_make_sticker_image_bytes())
+        foreign = self.brain / "foreign-post-close" / "portrait.png"
+        foreign.parent.mkdir(parents=True, exist_ok=True)
+        foreign.write_bytes(_make_sticker_image_bytes())
+
+        # 1. Post-close draft cleanup timing: late `{slug}_late_draft.jpg` written INSIDE `client.close()`
+        #    MUST be reaped AFTER `client.close()` returns across timeout-recovery, timeout-reject, and explicit-stop!
+        for mode in ("timeout_recover", "timeout_reject", "explicit_stop"):
+            with self.subTest(mode=mode):
+                events: list[str] = []
+                active_slug = [""]
+
+                class _LateDraftFakeClient:
+                    def __init__(self, _cwd: Path) -> None:
+                        self.alive = False
+                        self.closed = False
+
+                    def start(self, *, init_timeout: float = 30.0) -> dict:
+                        self.alive = True
+                        return {}
+
+                    def new_session(self, **_kwargs) -> str:
+                        return f"sess-{mode}"
+
+                    def prompt(self, sid: str, blocks, *, policy=None, timeout=180.0, stop=None, on_update=None):
+                        text = (
+                            blocks
+                            if isinstance(blocks, str)
+                            else "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+                        )
+                        m = re.search(r"momo_(?:life|cover)_[0-9a-f]{12}", text)
+                        assert m is not None
+                        active_slug[0] = m.group(0)
+                        if mode == "timeout_recover":
+                            good = self.brain_dir / sid / f"{active_slug[0]}_v1.jpg"
+                            good.parent.mkdir(parents=True, exist_ok=True)
+                            good.write_bytes(_make_sticker_image_bytes(subject_color=(210, 80, 60)))
+                        elif mode == "explicit_stop":
+                            assert stop is not None
+                            stop.set()
+                        raise AcpTimeoutError("simulated prompt timeout")
+
+                    def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                        events.append("close_session")
+
+                    def close(self) -> None:
+                        events.append("close_started")
+                        self.alive = False
+                        self.closed = True
+                        # Simulate subagent flushing a late draft during the 3-5s SIGTERM/SIGKILL window!
+                        if active_slug[0]:
+                            late = self.brain_dir / f"late-sub-{mode}" / f"{active_slug[0]}_late_draft.jpg"
+                            late.parent.mkdir(parents=True, exist_ok=True)
+                            late.write_bytes(b"truncated-late-draft-bytes" * 80)
+                            events.append("late_draft_written")
+                        events.append("close_finished")
+
+                _LateDraftFakeClient.brain_dir = self.brain  # type: ignore[attr-defined]
+                gen = AgyIllustrationGenerator(
+                    self.data,
+                    client_factory=lambda cwd: _LateDraftFakeClient(cwd),
+                    brain_root=self.brain,
+                    image_timeout=0.5,
+                    image_lock=threading.Lock(),
+                )
+                if mode == "timeout_recover":
+                    png = gen.generate("Recover then clean late draft", "req-late-rec", lambda _: None)
+                    self.assertTrue(png.startswith(b"\x89PNG"))
+                elif mode == "timeout_reject":
+                    with self.assertRaises(ImageRejected):
+                        gen.generate("Reject then clean late draft", "req-late-rej", lambda _: None)
+                else:
+                    stop_ev = threading.Event()
+                    with self.assertRaises(AcpTimeoutError):
+                        gen.generate("Stop then clean late draft", "req-late-stop", lambda _: None, stop=stop_ev)
+
+                self.assertIn("close_finished", events)
+                self.assertIn("late_draft_written", events)
+                self.assertEqual([p for p in self.brain.rglob(f"*{active_slug[0]}*") if p.is_file()], [])
+                self.assertTrue(keeper.is_file())
+                self.assertTrue(foreign.is_file())
+
+        # 2. Pooled AgyAcpPool timeout eviction: timed-out client MUST be closed & evicted (never recycled as healthy),
+        #    both when recovery succeeds AND when ImageRejected is raised, while healthy clients still recycle cleanly!
+        created_clients: list[object] = []
+        next_behavior = ["timeout_recover"]
+
+        class _PooledFakeClient:
+            def __init__(self, _cwd: Path) -> None:
+                self.alive = False
+                self.close_calls = 0
+                self.close_session_calls = 0
+                self.seq = len(created_clients) + 1
+                created_clients.append(self)
+
+            def start(self, *, init_timeout: float = 30.0) -> dict:
+                self.alive = True
+                return {}
+
+            def new_session(self, **_kwargs) -> str:
+                return f"pool-sess-{self.seq}"
+
+            def prompt(self, sid: str, blocks, *, policy=None, timeout=180.0, stop=None, on_update=None):
+                text = (
+                    blocks
+                    if isinstance(blocks, str)
+                    else "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+                )
+                m = re.search(r"momo_(?:life|cover)_[0-9a-f]{12}", text)
+                assert m is not None
+                slug = m.group(0)
+                behavior = next_behavior[0]
+                out = self.brain_dir / sid / f"{slug}_final.jpg"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if behavior == "timeout_recover":
+                    out.write_bytes(_make_editorial_cover_bytes())
+                    raise AcpTimeoutError("pooled timeout with valid cover")
+                if behavior == "timeout_reject":
+                    raise AcpTimeoutError("pooled timeout with no image")
+                out.write_bytes(_make_editorial_cover_bytes())
+                return AcpTurnResult(text=json.dumps({"image_path": str(out)}))
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                self.close_session_calls += 1
+
+            def close(self) -> None:
+                self.close_calls += 1
+                self.alive = False
+
+        _PooledFakeClient.brain_dir = self.brain  # type: ignore[attr-defined]
+        pool = AgyAcpPool(client_factory=lambda cwd: _PooledFakeClient(cwd), max_clients=1)
+        self.addCleanup(pool.close)
+        gen_pooled = AgyIllustrationGenerator(
+            self.data,
+            pool=pool,
+            brain_root=self.brain,
+            image_timeout=0.5,
+            image_lock=threading.Lock(),
+        )
+
+        # (a) Timeout + valid recovery -> evicted!
+        next_behavior[0] = "timeout_recover"
+        cov_png = gen_pooled.generate_reading_cover(title="Pooled Recovery")
+        self.assertTrue(cov_png.startswith(b"\x89PNG"))
+        self.assertEqual(len(created_clients), 1)
+        c1 = created_clients[0]
+        self.assertGreaterEqual(c1.close_calls, 1)  # type: ignore[attr-defined]
+        self.assertFalse(c1.alive)  # type: ignore[attr-defined]
+        self.assertEqual(c1.close_session_calls, 0)  # type: ignore[attr-defined]
+        self.assertTrue(pool._idle.empty())
+        self.assertEqual(len(pool._all_slots), 0)
+
+        # (b) Timeout + ImageRejected -> evicted!
+        next_behavior[0] = "timeout_reject"
+        with self.assertRaises(ImageRejected):
+            gen_pooled.generate_reading_cover(title="Pooled Reject")
+        self.assertEqual(len(created_clients), 2)
+        c2 = created_clients[1]
+        self.assertGreaterEqual(c2.close_calls, 1)  # type: ignore[attr-defined]
+        self.assertFalse(c2.alive)  # type: ignore[attr-defined]
+        self.assertEqual(c2.close_session_calls, 0)  # type: ignore[attr-defined]
+        self.assertTrue(pool._idle.empty())
+        self.assertEqual(len(pool._all_slots), 0)
+
+        # (c) Subsequent healthy calls spawn a fresh client and recycle it normally!
+        next_behavior[0] = "healthy"
+        cov_ok_1 = gen_pooled.generate_reading_cover(title="Healthy 1")
+        cov_ok_2 = gen_pooled.generate_reading_cover(title="Healthy 2")
+        self.assertTrue(cov_ok_1.startswith(b"\x89PNG"))
+        self.assertTrue(cov_ok_2.startswith(b"\x89PNG"))
+        self.assertEqual(len(created_clients), 3)
+        c3 = created_clients[2]
+        self.assertTrue(c3.alive)  # type: ignore[attr-defined]
+        self.assertEqual(pool._idle.qsize(), 1)
+        self.assertEqual(len(pool._all_slots), 1)
+
+    def test_scan_fallback_on_corrupt_slug_and_streamed_agent_message_chunk_on_timeout(self) -> None:
+        import re
+
+        foreign = self.brain / "foreign-nb-session" / "secret.png"
+        foreign.parent.mkdir(parents=True, exist_ok=True)
+        foreign.write_bytes(_make_sticker_image_bytes(subject_color=(40, 180, 70)))
+
+        # 1. NB-1: _scan_new_brain_images returns slug matches newest-first FOLLOWED BY owned-dir matches,
+        #    so a corrupt/truncated `{slug}` draft falls back to a valid non-slug render in `owned_dirs`!
+        snap = _snapshot_brain_images(self.brain)
+        slug = "momo_life_aabbccddeeff"
+        owned_dir = self.brain / "owned-sub-nb1"
+        owned_dir.mkdir(parents=True, exist_ok=True)
+        corrupt_slug = owned_dir / f"{slug}_broken.jpg"
+        corrupt_slug.write_bytes(b"corrupt-truncated-jpeg" * 80)
+        valid_fallback = owned_dir / "rendered_final.png"
+        valid_fallback.write_bytes(_make_sticker_image_bytes(fmt="PNG", subject_color=(215, 70, 50)))
+
+        scanned = _scan_new_brain_images(snap, owned_dirs={"owned-sub-nb1"}, slug=slug)
+        self.assertEqual(scanned, [corrupt_slug.resolve(), valid_fallback.resolve()])
+
+        # End-to-end turn with corrupt slug draft + valid owned-dir render recovers fallback & cleans corrupt slug!
+        class _Nb1FakeClient:
+            def __init__(self, _cwd: Path) -> None:
+                self.alive = False
+
+            def start(self, *, init_timeout: float = 30.0) -> dict:
+                self.alive = True
+                return {}
+
+            def new_session(self, **_kwargs) -> str:
+                return "sess-nb1"
+
+            def prompt(self, sid: str, blocks, *, policy=None, timeout=180.0, stop=None, on_update=None):
+                text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+                m = re.search(r"momo_life_[0-9a-f]{12}", text)
+                assert m is not None
+                turn_slug = m.group(0)
+                sub_dir = self.brain_dir / "sub-nb1-99"
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                (sub_dir / f"{turn_slug}_corrupt.jpg").write_bytes(b"not-a-jpeg" * 200)
+                (sub_dir / "clean_render.png").write_bytes(
+                    _make_sticker_image_bytes(fmt="PNG", subject_color=(215, 70, 50))
+                )
+                if on_update is not None:
+                    on_update(
+                        {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-nb1",
+                            "name": "invoke_subagent",
+                            "status": "completed",
+                            "rawInput": {"TypeName": "image-generator"},
+                            "rawOutput": {"conversationId": "sub-nb1-99"},
+                        }
+                    )
+                raise AcpTimeoutError("timed out after writing corrupt slug + valid owned render")
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                pass
+
+            def close(self) -> None:
+                self.alive = False
+
+        _Nb1FakeClient.brain_dir = self.brain  # type: ignore[attr-defined]
+        gen_nb1 = AgyIllustrationGenerator(
+            self.data,
+            client_factory=lambda cwd: _Nb1FakeClient(cwd),
+            brain_root=self.brain,
+            image_timeout=0.5,
+            image_lock=threading.Lock(),
+        )
+        recovered = gen_nb1.generate("NB-1 fallback test", "req-nb1", lambda _: None)
+        with Image.open(io.BytesIO(recovered)) as im:
+            self.assertEqual(im.size, (1024, 1024))
+            r, g, _b, a = im.getpixel((300, 512))
+            self.assertGreater(a, 200)
+            self.assertGreater(r, g + 40)
+        self.assertEqual([p for p in (self.brain / "sub-nb1-99").glob("momo_life_*")], [])
+        self.assertFalse((self.brain / "sub-nb1-99" / "clean_render.png").exists())
+        self.assertTrue(foreign.is_file())
+
+        # 2. NB-2: _on_update retains streamed `agent_message_chunk` text on AcpTimeoutError so primary
+        #    {"image_path": "..."} JSON is prioritized for turn-owned images, while injected foreign paths
+        #    in `agent_message_chunk` are STILL strictly rejected!
+        nb2_mode = ["owned"]
+
+        class _Nb2FakeClient:
+            def __init__(self, _cwd: Path) -> None:
+                self.alive = False
+
+            def start(self, *, init_timeout: float = 30.0) -> dict:
+                self.alive = True
+                return {}
+
+            def new_session(self, **_kwargs) -> str:
+                return f"sess-nb2-{nb2_mode[0]}"
+
+            def prompt(self, sid: str, blocks, *, policy=None, timeout=180.0, stop=None, on_update=None):
+                assert on_update is not None
+                if nb2_mode[0] == "owned":
+                    # Plant an OLDER red image explicitly named in streamed JSON and a NEWER green image in same dir.
+                    # If streamed agent_message_chunk JSON is retained, primary JSON picks the red image over newer green!
+                    d = self.brain_dir / sid
+                    d.mkdir(parents=True, exist_ok=True)
+                    chosen = d / "chosen_red.png"
+                    chosen.write_bytes(_make_sticker_image_bytes(fmt="PNG", subject_color=(220, 65, 55)))
+                    other = d / "newer_green.png"
+                    other.write_bytes(_make_sticker_image_bytes(fmt="PNG", subject_color=(50, 200, 80)))
+                    now = time.time()
+                    os.utime(chosen, (now - 0.5, now - 0.5))
+                    os.utime(other, (now + 0.5, now + 0.5))
+                    payload = json.dumps({"image_path": str(chosen)})
+                    mid = len(payload) // 2
+                    on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": payload[:mid]}})
+                    on_update({"sessionUpdate": "agent_message_chunk", "text": payload[mid:]})
+                else:
+                    # Prompt-injected foreign path in agent_message_chunk MUST be rejected and NEVER unlinked!
+                    payload = json.dumps({"image_path": str(foreign)})
+                    on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": payload}})
+                raise AcpTimeoutError("timed out after streaming agent_message_chunk")
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                pass
+
+            def close(self) -> None:
+                self.alive = False
+
+        _Nb2FakeClient.brain_dir = self.brain  # type: ignore[attr-defined]
+        gen_nb2 = AgyIllustrationGenerator(
+            self.data,
+            client_factory=lambda cwd: _Nb2FakeClient(cwd),
+            brain_root=self.brain,
+            image_timeout=0.5,
+            image_lock=threading.Lock(),
+        )
+
+        nb2_mode[0] = "owned"
+        chosen_png = gen_nb2.generate("NB-2 streamed JSON owned", "req-nb2-owned", lambda _: None)
+        with Image.open(io.BytesIO(chosen_png)) as im:
+            self.assertEqual(im.size, (1024, 1024))
+            r, g, _b, a = im.getpixel((300, 512))
+            self.assertGreater(a, 200)
+            self.assertGreater(r, g + 40, "Streamed agent_message_chunk JSON must select chosen_red over newer_green")
+
+        nb2_mode[0] = "foreign"
+        with self.assertRaises(ImageRejected):
+            gen_nb2.generate("NB-2 streamed JSON foreign", "req-nb2-foreign", lambda _: None)
+        self.assertTrue(foreign.is_file(), "Injected foreign path in agent_message_chunk must NEVER be read or unlinked!")
 
 
 if __name__ == "__main__":

@@ -1043,6 +1043,333 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         after_auto = store.save_auto_todos(today, [], now=time.time())
         self.assertIn(auto_item["id"], [t["id"] for t in after_auto])
 
+    async def test_gateway_interest_reading_decouples_cover_backfill_sizes_timeouts_and_handles_cancel(self) -> None:
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        from backends.agy.illustrations import DEFAULT_IMAGE_TIMEOUT
+        from backends.agy.oneshot import DEFAULT_CURATOR_TIMEOUT
+        import superagent_gateway
+
+        # 1. Outer gateway hang ceilings strictly exceed inner curator (+60s repair) and 4-cover (300s/cover) budgets.
+        self.assertGreater(superagent_gateway.INTEREST_READING_GENERATION_TIMEOUT, DEFAULT_CURATOR_TIMEOUT + 60.0)
+        self.assertGreaterEqual(superagent_gateway.READING_COVER_BACKFILL_TIMEOUT, 4 * (DEFAULT_IMAGE_TIMEOUT + 30.0))
+
+        # 2. generate_interest_reading(fill_covers=False) persists text cards without inline cover generation,
+        #    while default fill_covers=True preserves inline cover generation for direct callers.
+        mem_dir = self.data_dir / "memories"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "USER.md").write_text("Deeply interested in distributed systems and compiler internals.\n", encoding="utf-8")
+        cover_bytes = _make_jpeg_bytes(1536, 1024, color=(205, 190, 175))
+        sample_url_1 = "https://compilers.example.org/distributed-compilers"
+        sample_url_2 = "https://allocators.example.net/memory-allocators"
+
+        def _make_fake_llm(url: str, topic_slug: str):
+            def _fake_llm(_sys: str, _usr: str, discovered: set[str]) -> str:
+                discovered.add(url)
+                return json.dumps(
+                    {
+                        "related_reading": [
+                            {
+                                "title": f"Deep Dive on {topic_slug}",
+                                "source": "Example",
+                                "url": url,
+                                "hook": "为什么并行调度的尾延迟来自缓存争用",
+                                "reason": "你近期在关注系统吞吐和调度开销。",
+                                "minutes": 6,
+                                "topic_slug": topic_slug,
+                                "angle": "tail latency",
+                            }
+                        ],
+                        "notes": "ok",
+                    },
+                    ensure_ascii=False,
+                )
+
+            return _fake_llm
+
+        cover_calls: list[str] = []
+
+        def _fake_cover_gen(item: dict) -> bytes | None:
+            cover_calls.append(str(item.get("id") or ""))
+            return cover_bytes
+
+        ed_no_covers = ir.generate_interest_reading(
+            self.data_dir,
+            day="2026-12-10",
+            fill_covers=False,
+            llm_runner=_make_fake_llm(sample_url_1, "compiler-scheduling"),
+            page_fetcher=lambda u: (200, u, "<html></html>"),
+            image_downloader=lambda _u: None,
+            cover_generator=_fake_cover_gen,
+        )
+        self.assertEqual(ed_no_covers["status"], "ready")
+        self.assertEqual(len(ed_no_covers["items"]), 1)
+        self.assertIsNone(ed_no_covers["items"][0]["image_file"])
+        self.assertEqual(cover_calls, [])
+
+        ed_with_covers = ir.generate_interest_reading(
+            self.data_dir,
+            day="2026-12-11",
+            llm_runner=_make_fake_llm(sample_url_2, "memory-allocators"),
+            page_fetcher=lambda u: (200, u, "<html></html>"),
+            image_downloader=lambda _u: None,
+            cover_generator=_fake_cover_gen,
+        )
+        self.assertEqual(ed_with_covers["status"], "ready")
+        self.assertIsNotNone(ed_with_covers["items"][0]["image_file"])
+        self.assertEqual(len(cover_calls), 1)
+
+        # 3. _schedule_interest_reading calls generate_interest_reading(..., fill_covers=False),
+        #    notifies Today immediately BEFORE cover backfill completes, and spawns cover backfill asynchronously!
+        store = ir.InterestReadingStore(self.data_dir)
+        timeline: list[str] = []
+        seen_gen_kwargs: list[dict] = []
+        seen_wait_timeouts: list[float] = []
+        backfill_started = threading.Event()
+        release_backfill = threading.Event()
+        backfill_stop_refs: list[threading.Event] = []
+        orig_wait_for = asyncio.wait_for
+
+        async def _spying_wait_for(aw, timeout):
+            if timeout is not None:
+                seen_wait_timeouts.append(float(timeout))
+            return await orig_wait_for(aw, timeout=timeout)
+
+        def _fake_generate(data_dir, *, day=None, stop=None, fill_covers=True):
+            seen_gen_kwargs.append({"day": day, "stop": stop, "fill_covers": fill_covers})
+            return store.save_edition(
+                day,
+                [
+                    {
+                        "id": "ir_gw_1",
+                        "day": day,
+                        "title": "Coverless Card",
+                        "source": "Example",
+                        "url": "https://example.org/gw-1",
+                        "hook": "无封面卡片应先展示再异步补图",
+                        "reason": "验证生成与封面回填解耦。",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    }
+                ],
+                status="ready",
+            )
+
+        def _fake_backfill(data_dir, *, day=None, stop=None, on_cover_saved=None):
+            backfill_stop_refs.append(stop)
+            backfill_started.set()
+            release_backfill.wait(timeout=5.0)
+            if stop is not None and stop.is_set():
+                return 0
+            if on_cover_saved is not None:
+                on_cover_saved(1)
+            timeline.append("backfill_done")
+            return 1
+
+        orig_notify = self.gateway._notify_today_changed
+
+        def _spy_notify() -> None:
+            timeline.append("notify_today")
+            orig_notify()
+
+        self.gateway._notify_today_changed = _spy_notify
+        with patch.object(ir, "generate_interest_reading", side_effect=_fake_generate), patch.object(
+            ir, "backfill_missing_reading_covers", side_effect=_fake_backfill
+        ), patch.object(superagent_gateway.asyncio, "wait_for", side_effect=_spying_wait_for):
+            gen_task = self.gateway._schedule_interest_reading("2026-12-12", force=True)
+            assert gen_task is not None
+            await gen_task
+
+            # Edition notification MUST fire immediately before cover backfill finishes!
+            self.assertEqual(seen_gen_kwargs[-1]["fill_covers"], False)
+            self.assertIn("notify_today", timeline)
+            self.assertNotIn("backfill_done", timeline)
+            bf_task = self.gateway._reading_cover_backfill_task
+            self.assertIsNotNone(bf_task)
+            assert bf_task is not None
+            self.assertTrue(await asyncio.to_thread(backfill_started.wait, 5.0))
+            self.assertFalse(backfill_stop_refs[-1].is_set())
+            release_backfill.set()
+            filled = await bf_task
+            self.assertEqual(filled, 1)
+            self.assertIn("backfill_done", timeline)
+            self.assertEqual(timeline.count("notify_today"), 2)
+
+        self.assertIn(superagent_gateway.INTEREST_READING_GENERATION_TIMEOUT, seen_wait_timeouts)
+        self.assertIn(superagent_gateway.READING_COVER_BACKFILL_TIMEOUT, seen_wait_timeouts)
+
+        # 4. Outer generation timeout AFTER store.save_edition still notifies Today (never silently drops edition!).
+        timeline.clear()
+        post_save_release = threading.Event()
+        post_save_stop: list[threading.Event] = []
+
+        def _hang_after_save(data_dir, *, day=None, stop=None, fill_covers=True):
+            post_save_stop.append(stop)
+            store.save_edition(
+                day,
+                [
+                    {
+                        "id": "ir_gw_saved_before_to",
+                        "day": day,
+                        "title": "Already Persisted",
+                        "source": "Example",
+                        "url": "https://example.org/persisted",
+                        "hook": "落盘后超时也必须刷新 Today",
+                        "reason": "避免静默丢失通知。",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    }
+                ],
+                status="ready",
+            )
+            post_save_release.wait(timeout=5.0)
+            return None
+
+        with patch.object(superagent_gateway, "INTEREST_READING_GENERATION_TIMEOUT", 0.15), patch.object(
+            ir, "generate_interest_reading", side_effect=_hang_after_save
+        ), patch.object(self.gateway, "_schedule_reading_cover_backfill") as mock_sched_bf:
+            try:
+                t_to = self.gateway._schedule_interest_reading("2026-12-13", force=True)
+                assert t_to is not None
+                await t_to
+            finally:
+                post_save_release.set()
+            self.assertTrue(post_save_stop and post_save_stop[0].is_set())
+            self.assertIn("notify_today", timeline)
+            mock_sched_bf.assert_called_once_with("2026-12-13")
+
+        # 5. Backfill partial save notifies Today incrementally even if a later cover hits outer timeout;
+        #    explicit task cancellation sets stop_evt immediately.
+        timeline.clear()
+        partial_release = threading.Event()
+        partial_stop: list[threading.Event] = []
+
+        def _partial_then_hang(data_dir, *, day=None, stop=None, on_cover_saved=None):
+            partial_stop.append(stop)
+            if on_cover_saved is not None:
+                on_cover_saved(1)
+            partial_release.wait(timeout=5.0)
+            return 1
+
+        with patch.object(superagent_gateway, "READING_COVER_BACKFILL_TIMEOUT", 0.15), patch.object(
+            ir, "backfill_missing_reading_covers", side_effect=_partial_then_hang
+        ):
+            try:
+                t_bf_to = self.gateway._schedule_reading_cover_backfill("2026-12-14")
+                assert t_bf_to is not None
+                await t_bf_to
+            finally:
+                partial_release.set()
+            self.assertTrue(partial_stop and partial_stop[0].is_set())
+            self.assertIn("notify_today", timeline)
+
+        cancel_started = threading.Event()
+        cancel_stop_refs: list[threading.Event] = []
+        cancel_release = threading.Event()
+
+        def _wait_for_cancel(data_dir, *, day=None, stop=None, on_cover_saved=None):
+            cancel_stop_refs.append(stop)
+            cancel_started.set()
+            cancel_release.wait(timeout=5.0)
+            return 0
+
+        with patch.object(ir, "backfill_missing_reading_covers", side_effect=_wait_for_cancel):
+            t_cancel = self.gateway._schedule_reading_cover_backfill("2026-12-15")
+            assert t_cancel is not None
+            self.assertTrue(await asyncio.to_thread(cancel_started.wait, 5.0))
+            self.assertFalse(cancel_stop_refs[-1].is_set())
+            t_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_cancel
+            self.assertTrue(cancel_stop_refs[-1].is_set())
+            cancel_release.set()
+
+        # 6. End-to-end real backfill_missing_reading_covers + AgyIllustrationGenerator:
+        #    inner per-cover AcpTimeoutError recovers valid cover because outer gateway timeout did NOT set stop_evt!
+        import io
+        import re
+        from PIL import Image, ImageDraw
+        from backends.agy.acp_client import AcpTimeoutError
+        from backends.agy.illustrations import AgyIllustrationGenerator
+
+        e2e_cover_img = Image.new("RGB", (1536, 1024), (242, 238, 230))
+        ImageDraw.Draw(e2e_cover_img).ellipse((460, 180, 1076, 800), fill=(195, 118, 92))
+        e2e_cover_buf = io.BytesIO()
+        e2e_cover_img.save(e2e_cover_buf, format="JPEG", quality=88)
+        e2e_cover_bytes = e2e_cover_buf.getvalue()
+
+        brain_dir = self.data_dir / "test_brain"
+        brain_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "profile").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "profile/config.yaml").write_text(
+            json.dumps({"model": {"provider": "agy", "default": "gemini-4-hydrogen-medium"}}),
+            encoding="utf-8",
+        )
+        store.save_edition(
+            "2026-12-16",
+            [
+                {
+                    "id": "ir_e2e_recover",
+                    "day": "2026-12-16",
+                    "title": "Inner Timeout Recovery Cover",
+                    "source": "Example",
+                    "url": "https://example.org/e2e-recover",
+                    "hook": "内层单图超时恢复必须成功落盘",
+                    "reason": "验证网关外层超时不再提前抢占内层 300s 恢复。",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+            ],
+            status="ready",
+        )
+
+        class _RecoveringCoverClient:
+            def __init__(self, _cwd: Path) -> None:
+                self.alive = False
+
+            def start(self, *, init_timeout: float = 30.0) -> dict:
+                self.alive = True
+                return {}
+
+            def new_session(self, **_kwargs) -> str:
+                return "sess-e2e-cover"
+
+            def prompt(self, sid: str, blocks, *, policy=None, timeout=180.0, stop=None, on_update=None):
+                m = re.search(r"momo_cover_[0-9a-f]{12}", str(blocks))
+                assert m is not None
+                out = brain_dir / sid / f"{m.group(0)}_final.jpg"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(e2e_cover_bytes)
+                raise AcpTimeoutError("inner 300s cover timeout after writing valid plate")
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                pass
+
+            def close(self) -> None:
+                self.alive = False
+
+        agy_gen = AgyIllustrationGenerator(
+            self.data_dir,
+            client_factory=lambda cwd: _RecoveringCoverClient(cwd),
+            brain_root=brain_dir,
+            image_timeout=0.5,
+            image_lock=threading.Lock(),
+        )
+        timeline.clear()
+        with patch("life_illustration_generator.create_illustration_generator", return_value=agy_gen), patch.object(
+            agy_gen, "availability", return_value={"provider": "agy", "supported": True, "service_status": "ready"}
+        ):
+            t_e2e = self.gateway._schedule_reading_cover_backfill("2026-12-16")
+            assert t_e2e is not None
+            filled_e2e = await t_e2e
+        self.assertEqual(filled_e2e, 1)
+        self.assertIn("notify_today", timeline)
+        loaded_e2e = store.load_edition(day="2026-12-16", fallback_recent_days=0)
+        self.assertIsNotNone(loaded_e2e["items"][0]["image_file"])
+        self.assertTrue((store.images_dir / loaded_e2e["items"][0]["image_file"]).is_file())
+
 
 class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
     def test_natural_day_boundary_prevents_premature_overnight_rollover(self) -> None:

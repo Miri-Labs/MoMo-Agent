@@ -494,6 +494,44 @@ def _ast_references_ident(node: ast.AST, ident: str) -> bool:
     )
 
 
+def _find_core_memory_mcp_schema_violations(source: str) -> list[str]:
+    """Verify `momo_update_core_memory` top-level and nested `operations.items` action enums."""
+    expected = ["add", "patch", "remove"]
+    mcp_ast = ast.parse(source, filename="mcp_bridge.py")
+    core_mem_spec: dict[str, object] | None = None
+    for node in ast.walk(mcp_ast):
+        if isinstance(node, ast.Dict):
+            kv = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+            if isinstance(kv.get("name"), ast.Constant) and kv["name"].value == "momo_update_core_memory":
+                core_mem_spec = ast.literal_eval(node)
+                break
+    if not isinstance(core_mem_spec, dict):
+        return ["mcp_bridge.py: missing momo_update_core_memory tool spec"]
+
+    def _nested_get(obj: object, *keys: str) -> object:
+        cur = obj
+        for key in keys:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(key)
+        return cur
+
+    violations: list[str] = []
+    top_enum = _nested_get(core_mem_spec, "inputSchema", "properties", "action", "enum")
+    if top_enum != expected:
+        violations.append(
+            f"mcp_bridge.py: momo_update_core_memory action.enum must be {expected!r}, got {top_enum!r}"
+        )
+    ops_enum = _nested_get(
+        core_mem_spec, "inputSchema", "properties", "operations", "items", "properties", "action", "enum"
+    )
+    if ops_enum != expected:
+        violations.append(
+            f"mcp_bridge.py: momo_update_core_memory operations.items.properties.action.enum must be {expected!r}, got {ops_enum!r}"
+        )
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -1922,19 +1960,7 @@ def main() -> int:
                     if isinstance(val, (set, list, tuple)):
                         valid_core_actions = set(val)
 
-        mcp_ast = ast.parse(agy_mcp_bridge, filename="mcp_bridge.py")
-        core_mem_spec: dict[str, object] | None = None
-        for node in ast.walk(mcp_ast):
-            if isinstance(node, ast.Dict):
-                kv = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
-                if isinstance(kv.get("name"), ast.Constant) and kv["name"].value == "momo_update_core_memory":
-                    core_mem_spec = ast.literal_eval(node)
-                    break
-        mcp_action_enum = (
-            core_mem_spec.get("inputSchema", {}).get("properties", {}).get("action", {}).get("enum")
-            if isinstance(core_mem_spec, dict)
-            else None
-        )
+        mcp_schema_violations = _find_core_memory_mcp_schema_violations(agy_mcp_bridge)
 
         oneshot_ast = ast.parse(agy_oneshot, filename="oneshot.py")
         fn_curator = _find_func_ast(oneshot_ast, "run_agy_curator_loop")
@@ -1947,9 +1973,10 @@ def main() -> int:
                 and fn_dream_prompt is not None
                 and _ast_contains_non_docstring_str(fn_dream_prompt, "add|patch|remove")
                 and not _ast_contains_non_docstring_str(fn_dream_prompt, "add|replace|remove")
-                and mcp_action_enum == ["add", "patch", "remove"]
+                and not mcp_schema_violations
             ),
-            "backends/agy/dream.py + mcp_bridge.py: core memory action schema must use canonical add/patch/remove (never unknown 'replace')",
+            "backends/agy/dream.py + mcp_bridge.py: core memory action schema (top-level and operations.items) must use canonical add/patch/remove (never unknown 'replace')"
+            + (f" ({'; '.join(mcp_schema_violations)})" if mcp_schema_violations else ""),
         )
         check(
             bool(

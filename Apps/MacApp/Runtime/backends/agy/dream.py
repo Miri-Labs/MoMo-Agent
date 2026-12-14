@@ -181,9 +181,20 @@ def validate_dream_proposal(entry: Any) -> tuple[str, dict[str, Any]]:
             ops_list = args.get("operations")
             if not isinstance(ops_list, list) or not ops_list:
                 raise ValueError("Core memory 'operations' must be a non-empty list")
-            for sub in ops_list:
+            for idx, sub in enumerate(ops_list, 1):
                 if not isinstance(sub, dict):
                     raise ValueError("Each core memory operation must be a JSON object")
+                if "target" in sub and sub["target"] is not None:
+                    raw_sub_target = sub["target"]
+                    if not isinstance(raw_sub_target, str):
+                        raise ValueError(
+                            f"Core memory operation {idx} has invalid non-string target: {raw_sub_target!r}"
+                        )
+                    sub_target = raw_sub_target.strip().lower()
+                    if sub_target != target:
+                        raise ValueError(
+                            f"Core memory operation {idx} target {sub_target!r} does not match top-level target {target!r}"
+                        )
                 _validate_core_memory_action(sub)
         else:
             _validate_core_memory_action(args)
@@ -218,6 +229,8 @@ def validate_dream_proposal(entry: Any) -> tuple[str, dict[str, Any]]:
             for sub in norm_args["operations"]:
                 sub_copy = dict(sub)
                 sub_copy["action"] = str(sub_copy.get("action") or "").strip().lower()
+                if "target" in sub_copy and sub_copy["target"] is not None:
+                    sub_copy["target"] = str(sub_copy["target"]).strip().lower()
                 norm_ops.append(sub_copy)
             norm_args["operations"] = norm_ops
         else:
