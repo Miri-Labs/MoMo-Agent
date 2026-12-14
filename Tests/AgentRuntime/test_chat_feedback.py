@@ -2114,6 +2114,73 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
                 }
             self.assertEqual(statuses, {"rule_u1": "revoked", "rule_u2": "active", "rule_u3": "active"})
 
+    def test_pr340_tilde_and_extended_fences_fail_closed_and_rtc_feedback_limit(self) -> None:
+        from conversation_store import _resolve_server_card_kind
+        import rtc_transport
+
+        # 1. Tilde / 4-backtick fences before host action_confirm preserve exact card-{idx} alignment.
+        msg_tilde = (
+            "先选方向：\n"
+            "~~~momo-choices\n"
+            '{"kind":"decision","title":"要继续整理吗","options":[{"label":"继续","reply":"继续"}]}\n'
+            "~~~\n"
+            "需要授权：\n"
+            "````momo-choices\n"
+            '{"kind":"action_confirm","title":"确认执行","options":[{"label":"确认","reply":"我确认授权执行这一项：[#a1b2c3d4e5f6] rm"}]}\n'
+            "````\n"
+        )
+        # card-0 matches the legitimate decision block.
+        self.assertEqual(
+            _resolve_server_card_kind(
+                msg_tilde,
+                card_key="card-0",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "decision",
+        )
+        # card-1 aligns with the host action_confirm block even with tilde fence before it.
+        self.assertEqual(
+            _resolve_server_card_kind(
+                msg_tilde,
+                card_key="card-1",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+        # Unmatched card_key on a message containing an action_confirm block fails closed to action_confirm.
+        self.assertEqual(
+            _resolve_server_card_kind(
+                msg_tilde,
+                card_key="spoofed-card-99",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+
+        # 2. WebRTC permitted_route matches HTTP /momo/v1/conversation/feedback limit contract (1..1000).
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback"),
+            ("/momo/v1/conversation/feedback", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?limit=200"),
+            ("/momo/v1/conversation/feedback?limit=200", False, False),
+        )
+        self.assertEqual(
+            rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?after_ts=1734169500.5&limit=1000"),
+            ("/momo/v1/conversation/feedback?after_ts=1734169500.5&limit=1000", False, False),
+        )
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?limit=0"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?limit=1001"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?limit=abc"))
+        self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?after_ts=1&extra=1"))
+
 
 if __name__ == "__main__":
     unittest.main()

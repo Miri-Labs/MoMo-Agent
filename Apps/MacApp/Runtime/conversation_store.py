@@ -72,8 +72,11 @@ _DELIVERY_LINE = re.compile(
     _DELIVERY_PREFIX + r"[ \t]*(?:`([^`\r\n]+)`|\[[^\[\]\r\n]+\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))\))[ \t]*"
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_CHOICE_FENCE_RE = re.compile(r"```momo-choices\s*[\s\S]*?```", re.IGNORECASE)
-_CHOICE_FENCE_CAPTURE_RE = re.compile(r"```momo-choices\s*([\s\S]*?)```", re.IGNORECASE)
+_CHOICE_FENCE_CAPTURE_RE = re.compile(
+    r"(?<![`~])(?P<fence>(?P<fchar>`|~)(?P=fchar){2,})[ \t]*(?:language-)?momo-choices(?:[ \t][^\r\n]*)?\r?\n(?P<body>[\s\S]*?)(?:\r?\n[ \t]*(?P=fence)(?P=fchar)*[ \t]*(?=\r?\n|$)|\Z)",
+    re.IGNORECASE,
+)
+_CHOICE_FENCE_RE = _CHOICE_FENCE_CAPTURE_RE
 _CONFIRM_PREFIX_LITERAL = "我确认授权执行这一项："
 _HOST_GRANT_TOKEN_RE = re.compile(r"(我确认授权执行这一项：\s*)\[#[0-9a-f]{12}\]")
 _RAW_GRANT_TAG_RE = re.compile(r"\[#[0-9a-f]{12}\]")
@@ -262,7 +265,7 @@ def _parse_momo_choices_blocks(content: str | None) -> list[dict]:
     blocks: list[dict] = []
     for match in _CHOICE_FENCE_CAPTURE_RE.finditer(raw):
         try:
-            parsed = json.loads(match.group(1).strip())
+            parsed = json.loads(match.group("body").strip())
         except (ValueError, TypeError):
             continue
         if isinstance(parsed, dict):
@@ -287,16 +290,23 @@ def _resolve_server_card_kind(
         for val in (reply_text, card_title, *selected_labels, *unselected_labels)
     ):
         return "action_confirm"
+    has_action_confirm_block = False
     for idx, spec in enumerate(_parse_momo_choices_blocks(message_content)):
+        spec_kind = str(spec.get("kind") or "").strip().lower()
+        spec_is_confirm = spec_kind == "action_confirm" or _value_contains_action_confirm(spec)
+        if spec_is_confirm:
+            has_action_confirm_block = True
         explicit_id = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
         computed_key = explicit_id or f"card-{idx}"
         if computed_key == card_key or (card_id and explicit_id and explicit_id == card_id):
-            spec_kind = str(spec.get("kind") or "").strip().lower()
-            if spec_kind == "action_confirm" or _value_contains_action_confirm(spec):
+            if spec_is_confirm:
                 return "action_confirm"
             if spec_kind in ("decision", "choice"):
                 return spec_kind
-            break
+            return client_kind
+    # Fail closed if the persisted message contains any host authorization card and card_key did not match.
+    if has_action_confirm_block or _is_action_confirm_text(message_content):
+        return "action_confirm"
     return client_kind
 
 

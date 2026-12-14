@@ -809,6 +809,7 @@ public final class RemoteTaskStore {
         var recoveredSupplements: Set<String>? = nil
         var messageFeedback: [String: String]? = nil
         var choiceStates: [String: ChatChoiceState]? = nil
+        var feedbackServerTs: Double? = nil
     }
 
     public init(file: URL, connection: AgentConnection, client: AgentClient, now: @escaping () -> Date = Date.init) throws {
@@ -981,6 +982,7 @@ public final class RemoteTaskStore {
             workOverview = saved.workOverview
             messageFeedback = saved.messageFeedback ?? [:]
             choiceStates = saved.choiceStates ?? [:]
+            feedbackServerTs = saved.feedbackServerTs
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
             if migratedLegacyPrefix { try persist(tasks: tasks, draft: draft) }
             else if compactedOnInit { scheduleCheckpointSave() }
@@ -2254,10 +2256,11 @@ public final class RemoteTaskStore {
                     changed = true
                 }
             }
+            let priorTs = feedbackServerTs
             if let ts = snap.serverTs {
                 feedbackServerTs = max(feedbackServerTs ?? 0, ts)
             }
-            if changed {
+            if changed || feedbackServerTs != priorTs {
                 scheduleCheckpointSave()
             }
         } catch {
@@ -2933,7 +2936,8 @@ public final class RemoteTaskStore {
         let oldReplies = sharedRunReplies, oldRecovered = recoveredSupplements
         let oldCursor = eventCursor, oldMessageCursor = messageCursor, oldBefore = olderMessagesBefore
         let oldRunsBefore = snapshotRunsBefore
-        let oldMessageFeedback = messageFeedback, oldChoiceStates = choiceStates
+        let oldMessageFeedback = messageFeedback, oldChoiceStates = choiceStates, oldFeedbackServerTs = feedbackServerTs
+        var needsRetainedFeedbackDelta = false
         do {
             let snapshotMin = value.messages.data.map(\.seq).min()
             let localBridgesSnapshot = !oldMessages.isEmpty && snapshotMin != nil && oldMessageCursor >= snapshotMin! - 1
@@ -3026,13 +3030,21 @@ public final class RemoteTaskStore {
             tasks = stripConfirmedAttachmentPayloads(tasks)
             let snapshotFeedback = value.messageFeedback ?? value.messages.messageFeedback
             let snapshotChoices = value.choiceStates ?? value.messages.choiceStates
+            let snapshotPageIDs = Set(value.messages.data.map(\.id))
             applySnapshotFeedback(
                 messageFeedback: snapshotFeedback,
                 choiceStates: snapshotChoices,
-                pageMessageIDs: Set(value.messages.data.map(\.id))
+                pageMessageIDs: snapshotPageIDs
             )
+            // Keep persisted watermark when retained local messages extend past the snapshot window
+            // so an incremental delta sync can replay remote clears/updates on those older messages.
+            let hasRetainedOutsideSnapshot = messages.contains { !snapshotPageIDs.contains($0.id) }
             if let ts = value.feedbackServerTs {
-                feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+                if let priorTs = oldFeedbackServerTs, priorTs > 0, hasRetainedOutsideSnapshot, ts > priorTs {
+                    needsRetainedFeedbackDelta = true
+                } else {
+                    feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+                }
             }
             if !preservingReplay { eventCursor = value.cursor }
             snapshotRunsBefore = value.runsBefore
@@ -3049,13 +3061,16 @@ public final class RemoteTaskStore {
             sharedRunReplies = oldReplies; recoveredSupplements = oldRecovered
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
             snapshotRunsBefore = oldRunsBefore
-            messageFeedback = oldMessageFeedback; choiceStates = oldChoiceStates
+            messageFeedback = oldMessageFeedback; choiceStates = oldChoiceStates; feedbackServerTs = oldFeedbackServerTs
             throw error
         }
         finishConfirmedPost()
         if !preservingReplay { initialMessagesSynced = true }
         clearPendingNotificationIfSatisfied()
         liveConnectionConfirmed()
+        if needsRetainedFeedbackDelta {
+            scheduleIncrementalFeedbackRefresh()
+        }
         snapshotRunHistory?.cancel(); snapshotRunHistory = nil
         if subscription?.isConnected == true { loadSnapshotRunHistory() }
     }
@@ -3474,7 +3489,8 @@ public final class RemoteTaskStore {
             pendingReports: pendingReports,
             recoveredSupplements: persistedRecoveredSupplements,
             messageFeedback: persistedFeedback.isEmpty ? nil : persistedFeedback,
-            choiceStates: persistedChoices.isEmpty ? nil : persistedChoices
+            choiceStates: persistedChoices.isEmpty ? nil : persistedChoices,
+            feedbackServerTs: feedbackServerTs
         )
         return (doc, sanitizedTasks, gen, docDraftRev, docOutboxRev)
     }

@@ -398,6 +398,64 @@ final class ChatFeedbackTests: XCTestCase {
         XCTAssertGreaterThan(store.feedbackSyncEpoch, e1)
         XCTAssertNil(store.messageFeedback["assistant-ts"])
     }
+
+    func testColdReopenPersistsFeedbackServerTsAndCatchesUpClearsOutsideSnapshotWindow() async throws {
+        let wire = FeedbackTestWire()
+        let (store, file, client, connection) = try await makeStore(wire)
+
+        // Initial session loads two messages; msg-1 (seq 1) has thumbs_up and server watermark 1734169500.0.
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-old-1", "seq": 1, "role": "assistant", "content": "旧消息", "created_at": 1734169100.0],
+                ["id": "assistant-new-2", "seq": 2, "role": "assistant", "content": "较新消息", "created_at": 1734169200.0]
+            ],
+            hasMore: false,
+            messageFeedback: ["assistant-old-1": "thumbs_up"],
+            feedbackServerTs: 1734169500.0
+        )
+        await store.catchUpInbox()
+        XCTAssertEqual(store.messageFeedback["assistant-old-1"], "thumbs_up")
+        XCTAssertEqual(store.feedbackServerTs, 1734169500.0)
+        store.background()
+
+        // Cold reopen restores persisted feedbackServerTs alongside retained messages & feedback.
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        defer { reopened.background() }
+        XCTAssertEqual(reopened.feedbackServerTs, 1734169500.0)
+        XCTAssertEqual(reopened.messageFeedback["assistant-old-1"], "thumbs_up")
+
+        // While offline, another device cleared thumbs_up on assistant-old-1 (outside the latest snapshot window).
+        // Server snapshot returns only seq 2..3 (bridges seq 1..2 locally) with advanced feedbackServerTs 1734169700.0.
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-new-2", "seq": 2, "role": "assistant", "content": "较新消息", "created_at": 1734169200.0],
+                ["id": "assistant-new-3", "seq": 3, "role": "assistant", "content": "最新消息", "created_at": 1734169300.0]
+            ],
+            hasMore: true,
+            messageFeedback: [:],
+            feedbackServerTs: 1734169700.0
+        )
+        await wire.setIncrementalFeedback(
+            messageFeedback: [:],
+            clearedMessageIDs: ["assistant-old-1"],
+            choiceStates: [:],
+            serverTs: 1734169700.0
+        )
+        _ = try await reopened.refreshInboxInBackground()
+
+        // Delta catch-up must query after_ts=1734169500 and clear stale feedback on retained assistant-old-1.
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if reopened.messageFeedback["assistant-old-1"] == nil && reopened.feedbackServerTs == 1734169700.0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNil(reopened.messageFeedback["assistant-old-1"])
+        XCTAssertEqual(reopened.feedbackServerTs, 1734169700.0)
+        let req = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "GET")
+        XCTAssertTrue(req?.url?.query?.contains("after_ts=1734169500") == true)
+    }
 }
 
 private actor FeedbackTestWire: AgentTransport {
