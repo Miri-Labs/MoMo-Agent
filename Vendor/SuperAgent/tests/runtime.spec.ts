@@ -1991,6 +1991,31 @@ it('keeps static MoMo policy in byte-stable node 0, injects dynamic memory via t
     // Selected 80-item set must be deterministically sorted by path.
     expect(listedPaths).toEqual([...listedPaths].sort((a, b) => a.localeCompare(b)))
 
+    // Hot-inject LEARNINGS.md active section (<=1200 chars, excluding cold archive) in tail context only, never surface-0.
+    writeFileSync(
+      join(memDir, 'LEARNINGS.md'),
+      `# MoMo 学习日志\n\n## 学到的偏好\n- 方案对比先给表格结论再展开细节\n\n## 历史归档\n- ARCHIVED_COLD_RULE_NEVER_HOT\n`,
+    )
+    const learningsBlock = momoMemoryPromptBlock({ includeBriefing: false })
+    expect(learningsBlock).toContain('### LEARNINGS.md')
+    expect(learningsBlock).toContain('方案对比先给表格结论再展开细节')
+    expect(learningsBlock).not.toContain('ARCHIVED_COLD_RULE_NEVER_HOT')
+    expect(learningsBlock).not.toContain('- `LEARNINGS.md` —')
+    expect(sections.get(runtime.masterId)!.text({})).toBe(masterSectionBefore)
+
+    // Fallback resolves profile/memories before legacy hermes/memories when <data>/memories is absent.
+    const profileOnlyRoot = mkdtempSync(join(tmpdir(), 'superagent-profile-mem-'))
+    try {
+      mkdirSync(join(profileOnlyRoot, 'profile/memories'), { recursive: true })
+      writeFileSync(join(profileOnlyRoot, 'profile/memories/LEARNINGS.md'), '# 学习\n- 优先读取 profile/memories\n')
+      process.env.MOMO_DATA_DIR = profileOnlyRoot
+      const fallbackBlock = momoMemoryPromptBlock({ includeBriefing: false })
+      expect(fallbackBlock).toContain('优先读取 profile/memories')
+    } finally {
+      process.env.MOMO_DATA_DIR = dataDir
+      rmSync(profileOnlyRoot, { recursive: true, force: true })
+    }
+
     // Older DSH hosts lacking `systemPrompt.context` log a warning instead of silently dropping MoMo memory.
     const ctx = (runtime as unknown as { ctx: Context }).ctx
     const warnSpy = vi.spyOn(ctx.logger, 'warn')

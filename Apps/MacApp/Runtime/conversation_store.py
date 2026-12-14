@@ -6,9 +6,11 @@ import base64
 from collections.abc import Iterator
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from aiohttp import web
@@ -70,6 +72,161 @@ _DELIVERY_LINE = re.compile(
     _DELIVERY_PREFIX + r"[ \t]*(?:`([^`\r\n]+)`|\[[^\[\]\r\n]+\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))\))[ \t]*"
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_CHOICE_FENCE_RE = re.compile(r"```momo-choices\s*[\s\S]*?```", re.IGNORECASE)
+_HOST_GRANT_TOKEN_RE = re.compile(r"(我确认授权执行这一项：\s*)\[#[0-9a-f]{12}\]")
+_FEEDBACK_CONTEXT_MAX_CHARS = 400
+_CONVERSATION_SCHEMA_LOCK = threading.Lock()
+_CONVERSATION_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
+
+_CHAT_FEEDBACK_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS chat_feedback_events(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT UNIQUE NOT NULL,
+    event_type TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    card_key TEXT NOT NULL DEFAULT '',
+    disposition TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    context_json TEXT NOT NULL,
+    device_id TEXT NOT NULL DEFAULT 'local',
+    created_at REAL NOT NULL,
+    distilled_at REAL
+);
+CREATE INDEX IF NOT EXISTS chat_feedback_events_undistilled
+    ON chat_feedback_events(distilled_at, seq) WHERE distilled_at IS NULL;
+CREATE INDEX IF NOT EXISTS chat_feedback_events_msg
+    ON chat_feedback_events(message_id, seq);
+CREATE INDEX IF NOT EXISTS chat_feedback_events_created
+    ON chat_feedback_events(created_at, seq);
+CREATE INDEX IF NOT EXISTS chat_feedback_events_cleared_created
+    ON chat_feedback_events(event_type, created_at, message_id)
+    WHERE event_type='reaction_cleared';
+
+CREATE TABLE IF NOT EXISTS chat_message_reactions(
+    message_id TEXT PRIMARY KEY,
+    reaction TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_message_reactions_updated
+    ON chat_message_reactions(updated_at, message_id, reaction);
+
+CREATE TABLE IF NOT EXISTS chat_choice_states(
+    message_id TEXT NOT NULL,
+    card_key TEXT NOT NULL,
+    card_id TEXT,
+    disposition TEXT NOT NULL,
+    status TEXT NOT NULL,
+    selected_json TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    reply_message_id TEXT,
+    operation_id TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (message_id, card_key)
+);
+CREATE INDEX IF NOT EXISTS chat_choice_states_updated
+    ON chat_choice_states(updated_at, message_id, card_key);
+CREATE INDEX IF NOT EXISTS chat_choice_states_op
+    ON chat_choice_states(operation_id);
+
+CREATE TABLE IF NOT EXISTS feedback_distill_runs(
+    id TEXT PRIMARY KEY,
+    through_seq INTEGER NOT NULL,
+    event_count INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS feedback_distill_runs_created
+    ON feedback_distill_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS feedback_revoked_rules(
+    signature TEXT PRIMARY KEY,
+    rule_text TEXT NOT NULL,
+    target_file TEXT NOT NULL,
+    revoked_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feedback_preference_proposals(
+    id TEXT PRIMARY KEY,
+    rule_text TEXT NOT NULL,
+    target_file TEXT NOT NULL,
+    category TEXT NOT NULL,
+    source_tag TEXT NOT NULL,
+    evidence_quote TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS feedback_proposals_status_created
+    ON feedback_preference_proposals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS feedback_proposals_signature
+    ON feedback_preference_proposals(signature);
+
+CREATE TABLE IF NOT EXISTS feedback_learned_rules(
+    id TEXT PRIMARY KEY,
+    signature TEXT UNIQUE NOT NULL,
+    rule_text TEXT NOT NULL,
+    target_file TEXT NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source_tag TEXT NOT NULL,
+    evidence_quote TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    distinct_days INTEGER NOT NULL DEFAULT 1,
+    last_evidenced_at REAL NOT NULL,
+    user_edited INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS feedback_learned_rules_status_updated
+    ON feedback_learned_rules(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS feedback_learned_rules_target_status
+    ON feedback_learned_rules(target_file, status);
+"""
+
+
+def _conv_db_identity(db_path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(db_path)
+        if st.st_size > 0:
+            return (str(db_path.resolve()), st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    return None
+
+
+def _redact_grant_tokens(text: str) -> str:
+    if not text or "我确认授权执行这一项：" not in text:
+        return text
+    return _HOST_GRANT_TOKEN_RE.sub(r"\1[#redacted]", text)
+
+
+def _compact_excerpt(text: str | None, *, strip_choices: bool = False, limit: int = _FEEDBACK_CONTEXT_MAX_CHARS) -> str:
+    raw = str(text or "")
+    if strip_choices and "momo-choices" in raw.lower():
+        raw = _CHOICE_FENCE_RE.sub("", raw)
+    raw = _redact_grant_tokens(raw)
+    compact = " ".join(raw.split()).strip()
+    return compact[:limit]
+
+
+def _classify_message_origin(run_id: str | None, source_key: str | None) -> str:
+    rid = str(run_id or "")
+    skey = str(source_key or "")
+    if skey.startswith("dream-briefing:"):
+        return "briefing"
+    if skey.startswith("speaker-proposal:"):
+        return "speaker_proposal"
+    if rid.startswith("run_proactive_") or (skey.startswith("superagent:") and not rid.startswith("run_momo_")):
+        return "proactive"
+    return "chat"
+
+
+def ensure_chat_feedback_schema(db: sqlite3.Connection) -> None:
+    """Idempotently create chat feedback & preference learning tables and indexes."""
+    db.executescript(_CHAT_FEEDBACK_SCHEMA_SQL)
 
 
 def _reply_lines(text: str) -> Iterator[tuple[str, bool]]:
@@ -396,28 +553,33 @@ class ProductStore:
 
     def __init__(self, path, connection):
         self.notification_available = False
-        self.db = sqlite3.connect(path)
+        db_path = Path(path)
+        self.db = sqlite3.connect(db_path)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.executescript('''
-        CREATE TABLE IF NOT EXISTS identity(id TEXT PRIMARY KEY, root TEXT NOT NULL, created REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
-            role TEXT NOT NULL, content TEXT NOT NULL, created_at REAL NOT NULL,
-            operation_id TEXT, run_id TEXT, source_key TEXT UNIQUE);
-        CREATE TABLE IF NOT EXISTS inputs(operation_id TEXT PRIMARY KEY, content TEXT NOT NULL,
-            run_id TEXT UNIQUE NOT NULL, owner_scope TEXT NOT NULL, target_run_id TEXT, target_generation INTEGER, state TEXT NOT NULL DEFAULT 'pending');
-        CREATE TABLE IF NOT EXISTS completions(event_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
-            event_json TEXT NOT NULL, source_message_id INTEGER NOT NULL, prompt TEXT NOT NULL, origin_admission_id TEXT,
-            state TEXT NOT NULL DEFAULT 'pending', admission_id TEXT, reported_message_id TEXT, result_text TEXT NOT NULL DEFAULT '',
-            last_error TEXT, created_at REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS notifications(message_id TEXT PRIMARY KEY, state TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS legacy_sessions(root TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS legacy_consumptions(source_message_id INTEGER PRIMARY KEY, admission_id TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS reads(device TEXT PRIMARY KEY, through_seq INTEGER NOT NULL);
-        ''')
-        if 'source_session' not in {row[1] for row in self.db.execute('PRAGMA table_info(messages)')}:
-            self.db.execute('ALTER TABLE messages ADD COLUMN source_session TEXT')
+        ident = _conv_db_identity(db_path)
+        with _CONVERSATION_SCHEMA_LOCK:
+            schema_ready = ident is not None and ident in _CONVERSATION_SCHEMA_READY_KEYS
+        if not schema_ready:
+            self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS identity(id TEXT PRIMARY KEY, root TEXT NOT NULL, created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at REAL NOT NULL,
+                operation_id TEXT, run_id TEXT, source_key TEXT UNIQUE);
+            CREATE TABLE IF NOT EXISTS inputs(operation_id TEXT PRIMARY KEY, content TEXT NOT NULL,
+                run_id TEXT UNIQUE NOT NULL, owner_scope TEXT NOT NULL, target_run_id TEXT, target_generation INTEGER, state TEXT NOT NULL DEFAULT 'pending');
+            CREATE TABLE IF NOT EXISTS completions(event_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                event_json TEXT NOT NULL, source_message_id INTEGER NOT NULL, prompt TEXT NOT NULL, origin_admission_id TEXT,
+                state TEXT NOT NULL DEFAULT 'pending', admission_id TEXT, reported_message_id TEXT, result_text TEXT NOT NULL DEFAULT '',
+                last_error TEXT, created_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS notifications(message_id TEXT PRIMARY KEY, state TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS legacy_sessions(root TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS legacy_consumptions(source_message_id INTEGER PRIMARY KEY, admission_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS reads(device TEXT PRIMARY KEY, through_seq INTEGER NOT NULL);
+            ''')
+            if 'source_session' not in {row[1] for row in self.db.execute('PRAGMA table_info(messages)')}:
+                self.db.execute('ALTER TABLE messages ADD COLUMN source_session TEXT')
         with self.db:
             if not self.db.execute('SELECT 1 FROM identity').fetchone():
                 self.db.execute('INSERT INTO identity VALUES(?,?,?)',
@@ -426,29 +588,35 @@ class ProductStore:
         if self.identity['root'] != 'momo-main-' + connection['assistant_id']:
             self.db.close(); raise ValueError('Conversation belongs to another assistant')
         self.events = ConversationEvents(self.db, self.identity['id'])
-        self.db.executescript("CREATE TABLE IF NOT EXISTS works(id TEXT PRIMARY KEY,native_root TEXT UNIQUE NOT NULL,origin_run_id TEXT,title TEXT NOT NULL,created_at REAL NOT NULL,context_through_seq INTEGER NOT NULL,context_json TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_children(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,origin_run_id TEXT,kind TEXT NOT NULL,native_id TEXT NOT NULL,incarnation REAL NOT NULL,generation INTEGER NOT NULL,title TEXT NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_cancels(operation_id TEXT PRIMARY KEY,target TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending');\nCREATE TABLE IF NOT EXISTS computer_waits(run_id TEXT PRIMARY KEY,work_id TEXT NOT NULL,generation INTEGER NOT NULL,tool_call_id TEXT,lease_epoch INTEGER,state TEXT NOT NULL);")
-        for name, declaration in [('work_id','TEXT'),('intent',"TEXT NOT NULL DEFAULT 'legacy'"),('delivery_state',"TEXT NOT NULL DEFAULT 'pending'"),('attachments_json','TEXT')]:
-            if name not in {row[1] for row in self.db.execute('PRAGMA table_info(inputs)')}:
-                self.db.execute(f'ALTER TABLE inputs ADD COLUMN {name} {declaration}')
-        for table, name, declaration in [('works','active_context',"TEXT NOT NULL DEFAULT '[]'"),
-                ('work_cancels','target_run_id','TEXT'),('completions','report_attempt','INTEGER NOT NULL DEFAULT 0'),
-                ('messages','attachments_json','TEXT'), ('messages','confirmation_json','TEXT')]:
-            if name not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
-                self.db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
-        self.db.executescript('''
-        CREATE INDEX IF NOT EXISTS messages_assistant_run_seq ON messages(run_id, seq) WHERE role='assistant';
-        CREATE TABLE IF NOT EXISTS report_retries(operation_id TEXT PRIMARY KEY,event_key TEXT NOT NULL,attempt INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS completion_attempts(admission_id TEXT PRIMARY KEY,event_key TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS computer_calls(call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,work_id TEXT NOT NULL,
-            generation INTEGER NOT NULL,state TEXT NOT NULL,wait_reason TEXT,blocking_work_id TEXT,lease_epoch INTEGER);
-        ''')
+        if not schema_ready:
+            self.db.executescript("CREATE TABLE IF NOT EXISTS works(id TEXT PRIMARY KEY,native_root TEXT UNIQUE NOT NULL,origin_run_id TEXT,title TEXT NOT NULL,created_at REAL NOT NULL,context_through_seq INTEGER NOT NULL,context_json TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_children(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,origin_run_id TEXT,kind TEXT NOT NULL,native_id TEXT NOT NULL,incarnation REAL NOT NULL,generation INTEGER NOT NULL,title TEXT NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_cancels(operation_id TEXT PRIMARY KEY,target TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending');\nCREATE TABLE IF NOT EXISTS computer_waits(run_id TEXT PRIMARY KEY,work_id TEXT NOT NULL,generation INTEGER NOT NULL,tool_call_id TEXT,lease_epoch INTEGER,state TEXT NOT NULL);")
+            for name, declaration in [('work_id','TEXT'),('intent',"TEXT NOT NULL DEFAULT 'legacy'"),('delivery_state',"TEXT NOT NULL DEFAULT 'pending'"),('attachments_json','TEXT')]:
+                if name not in {row[1] for row in self.db.execute('PRAGMA table_info(inputs)')}:
+                    self.db.execute(f'ALTER TABLE inputs ADD COLUMN {name} {declaration}')
+            for table, name, declaration in [('works','active_context',"TEXT NOT NULL DEFAULT '[]'"),
+                    ('work_cancels','target_run_id','TEXT'),('completions','report_attempt','INTEGER NOT NULL DEFAULT 0'),
+                    ('messages','attachments_json','TEXT'), ('messages','confirmation_json','TEXT')]:
+                if name not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
+                    self.db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
+            self.db.executescript('''
+            CREATE INDEX IF NOT EXISTS messages_assistant_run_seq ON messages(run_id, seq) WHERE role='assistant';
+            CREATE TABLE IF NOT EXISTS report_retries(operation_id TEXT PRIMARY KEY,event_key TEXT NOT NULL,attempt INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS completion_attempts(admission_id TEXT PRIMARY KEY,event_key TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS computer_calls(call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,work_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,state TEXT NOT NULL,wait_reason TEXT,blocking_work_id TEXT,lease_epoch INTEGER);
+            ''')
+            ensure_chat_feedback_schema(self.db)
         # No tool invocation survives a product process restart.
         self.db.execute("UPDATE computer_calls SET state='ended' WHERE state!='ended'")
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO works(id,native_root,title,created_at,context_through_seq,context_json) VALUES(?,?,?,?,?,?)',
                 (self.identity['root'],self.identity['root'],'之前的对话',time.time(),0,'[]'))
             self.db.execute('UPDATE inputs SET work_id=? WHERE work_id IS NULL',(self.identity['root'],))
-        Path(path).chmod(0o600)
+        db_path.chmod(0o600)
+        final_ident = _conv_db_identity(db_path)
+        if final_ident is not None:
+            with _CONVERSATION_SCHEMA_LOCK:
+                _CONVERSATION_SCHEMA_READY_KEYS.add(final_ident)
 
     def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None):
         with self.db:
@@ -539,7 +707,520 @@ class ProductStore:
             rows.close()
         if before is not None:
             data.reverse()
-        return dict(data=data, next_cursor=cursor, has_more=more)
+        feedback = self.feedback_for_messages([item['id'] for item in data])
+        return dict(
+            data=data,
+            next_cursor=cursor,
+            has_more=more,
+            message_feedback=feedback['message_feedback'],
+            choice_states=feedback['choice_states'],
+        )
+
+    @staticmethod
+    def _format_choice_state(row) -> dict:
+        selected: dict = {}
+        raw = row['selected_json']
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    selected = parsed
+            except (ValueError, TypeError):
+                selected = {}
+        return {
+            'message_id': row['message_id'],
+            'card_key': row['card_key'],
+            'card_id': row['card_id'],
+            'card_kind': str(selected.get('card_kind') or 'choice'),
+            'card_topic': str(selected.get('card_topic') or ''),
+            'card_title': str(selected.get('card_title') or ''),
+            'disposition': row['disposition'],
+            'status': row['status'],
+            'selected_option_ids': list(selected.get('selected_option_ids') or []),
+            'selected_labels': list(selected.get('selected_labels') or []),
+            'unselected_labels': list(selected.get('unselected_labels') or []),
+            'reason': row['reason'] or '',
+            'reply_message_id': row['reply_message_id'],
+            'operation_id': row['operation_id'],
+            'updated_at': row['updated_at'],
+        }
+
+    def _freeze_feedback_context(self, message_row) -> dict:
+        prev_user = self.db.execute(
+            "SELECT content FROM messages WHERE role='user' AND seq < ? ORDER BY seq DESC LIMIT 1",
+            (message_row['seq'],),
+        ).fetchone()
+        return {
+            'user_prompt_excerpt': _compact_excerpt(prev_user['content'] if prev_user else ''),
+            'assistant_excerpt': _compact_excerpt(message_row['content'], strip_choices=True),
+            'source_key': str(message_row['source_key'] or '')[:160],
+            'origin_kind': _classify_message_origin(message_row['run_id'], message_row['source_key']),
+        }
+
+    def feedback_for_messages(self, message_ids) -> dict:
+        """Single-connection batched lookup for message thumbs-up reactions and choice card states."""
+        ids = list(dict.fromkeys(str(mid) for mid in (message_ids or ()) if mid))
+        if not ids:
+            return {'message_feedback': {}, 'choice_states': {}}
+        message_feedback: dict[str, str] = {}
+        choice_states: dict[str, dict] = {}
+        chunk_size = 450
+        for start in range(0, len(ids), chunk_size):
+            batch = ids[start : start + chunk_size]
+            placeholders = ','.join('?' for _ in batch)
+            for row in self.db.execute(
+                f"SELECT message_id, reaction FROM chat_message_reactions WHERE message_id IN ({placeholders})",
+                batch,
+            ):
+                if row['reaction']:
+                    message_feedback[row['message_id']] = row['reaction']
+            for row in self.db.execute(
+                f"SELECT * FROM chat_choice_states WHERE message_id IN ({placeholders})",
+                batch,
+            ):
+                key = f"{row['message_id']}:{row['card_key']}"
+                choice_states[key] = self._format_choice_state(row)
+        return {'message_feedback': message_feedback, 'choice_states': choice_states}
+
+    def feedback_since(self, after_ts: float | None = None) -> dict:
+        """Single-connection full or incremental feedback/choice snapshot for cross-device sync."""
+        message_feedback: dict[str, str] = {}
+        choice_states: dict[str, dict] = {}
+        cleared_message_ids: list[str] = []
+        max_ts = float(after_ts or 0.0)
+        if after_ts is None or float(after_ts) <= 0.0:
+            for row in self.db.execute(
+                "SELECT message_id, reaction, updated_at FROM chat_message_reactions"
+            ):
+                if row['reaction']:
+                    message_feedback[row['message_id']] = row['reaction']
+                if row['updated_at'] and row['updated_at'] > max_ts:
+                    max_ts = float(row['updated_at'])
+            for row in self.db.execute("SELECT * FROM chat_choice_states"):
+                key = f"{row['message_id']}:{row['card_key']}"
+                choice_states[key] = self._format_choice_state(row)
+                if row['updated_at'] and row['updated_at'] > max_ts:
+                    max_ts = float(row['updated_at'])
+            return {
+                'message_feedback': message_feedback,
+                'cleared_message_ids': cleared_message_ids,
+                'choice_states': choice_states,
+                'server_ts': max_ts or time.time(),
+            }
+        since = float(after_ts)
+        for row in self.db.execute(
+            "SELECT message_id, reaction, updated_at FROM chat_message_reactions WHERE updated_at > ? ORDER BY updated_at ASC",
+            (since,),
+        ):
+            if row['reaction']:
+                message_feedback[row['message_id']] = row['reaction']
+            if row['updated_at'] and row['updated_at'] > max_ts:
+                max_ts = float(row['updated_at'])
+        cleared_candidates: list[str] = []
+        for row in self.db.execute(
+            "SELECT message_id, created_at FROM chat_feedback_events "
+            "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC",
+            (since,),
+        ):
+            mid = row['message_id']
+            if mid not in message_feedback:
+                cleared_candidates.append(mid)
+            if row['created_at'] and row['created_at'] > max_ts:
+                max_ts = float(row['created_at'])
+        if cleared_candidates:
+            unique_cleared = list(dict.fromkeys(cleared_candidates))
+            placeholders = ','.join('?' for _ in unique_cleared)
+            still_active = {
+                r['message_id']
+                for r in self.db.execute(
+                    f"SELECT message_id FROM chat_message_reactions WHERE message_id IN ({placeholders})",
+                    unique_cleared,
+                )
+            }
+            cleared_message_ids = [mid for mid in unique_cleared if mid not in still_active]
+        for row in self.db.execute(
+            "SELECT * FROM chat_choice_states WHERE updated_at > ? ORDER BY updated_at ASC",
+            (since,),
+        ):
+            key = f"{row['message_id']}:{row['card_key']}"
+            choice_states[key] = self._format_choice_state(row)
+            if row['updated_at'] and row['updated_at'] > max_ts:
+                max_ts = float(row['updated_at'])
+        return {
+            'message_feedback': message_feedback,
+            'cleared_message_ids': cleared_message_ids,
+            'choice_states': choice_states,
+            'server_ts': max_ts or time.time(),
+        }
+
+    def record_message_feedback(
+        self,
+        operation_id: str,
+        message_id: str,
+        reaction: str | None,
+        *,
+        device_id: str = 'local',
+        note: str = '',
+        now: float | None = None,
+    ) -> dict:
+        op = str(operation_id or '').strip()
+        if not op or len(op) > 128 or any(ord(c) < 32 for c in op):
+            raise ValueError('Invalid operation_id')
+        mid = str(message_id or '').strip()
+        if not mid or len(mid) > 160:
+            raise ValueError('Invalid message_id')
+        norm_reaction: str | None
+        if reaction is None or reaction == '':
+            norm_reaction = None
+        elif isinstance(reaction, str) and reaction.strip() == 'thumbs_up':
+            norm_reaction = 'thumbs_up'
+        else:
+            raise ValueError('Unsupported reaction')
+        clean_note = _redact_grant_tokens(str(note or '').strip())[:400]
+        clean_device = str(device_id or 'local').strip()[:128] or 'local'
+        ts = float(time.time() if now is None else now)
+        target_event_type = 'reaction_set' if norm_reaction else 'reaction_cleared'
+        target_disposition = norm_reaction or 'cleared'
+
+        with self.db:
+            existing_event = self.db.execute(
+                'SELECT * FROM chat_feedback_events WHERE operation_id=?',
+                (op,),
+            ).fetchone()
+            if existing_event is not None:
+                if (
+                    existing_event['message_id'] != mid
+                    or existing_event['event_type'] != target_event_type
+                ):
+                    raise web.HTTPConflict(reason='operation_conflict')
+                cur = self.db.execute(
+                    'SELECT reaction, updated_at FROM chat_message_reactions WHERE message_id=?',
+                    (mid,),
+                ).fetchone()
+                return {
+                    'ok': True,
+                    'idempotent': True,
+                    'changed': False,
+                    'message_id': mid,
+                    'reaction': cur['reaction'] if cur else None,
+                    'updated_at': cur['updated_at'] if cur else existing_event['created_at'],
+                }
+
+            msg_row = self.db.execute(
+                'SELECT seq, id, role, content, run_id, source_key FROM messages WHERE id=?',
+                (mid,),
+            ).fetchone()
+            if msg_row is None:
+                raise LookupError('Message not found')
+            if msg_row['role'] != 'assistant':
+                raise ValueError('Feedback is only supported on assistant messages')
+
+            cur = self.db.execute(
+                'SELECT reaction, updated_at FROM chat_message_reactions WHERE message_id=?',
+                (mid,),
+            ).fetchone()
+            if norm_reaction is not None:
+                if cur is not None and cur['reaction'] == norm_reaction:
+                    return {
+                        'ok': True,
+                        'idempotent': False,
+                        'changed': False,
+                        'message_id': mid,
+                        'reaction': cur['reaction'],
+                        'updated_at': cur['updated_at'],
+                    }
+                ctx = self._freeze_feedback_context(msg_row)
+                payload = {'reaction': norm_reaction}
+                if clean_note:
+                    payload['note'] = clean_note
+                self.db.execute(
+                    """INSERT INTO chat_feedback_events(
+                           operation_id, event_type, message_id, card_key, disposition,
+                           payload_json, context_json, device_id, created_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        op,
+                        target_event_type,
+                        mid,
+                        '',
+                        target_disposition,
+                        json.dumps(payload, ensure_ascii=False, separators=(',', ':')),
+                        json.dumps(ctx, ensure_ascii=False, separators=(',', ':')),
+                        clean_device,
+                        ts,
+                    ),
+                )
+                self.db.execute(
+                    """INSERT INTO chat_message_reactions(message_id, reaction, operation_id, updated_at)
+                       VALUES(?,?,?,?)
+                       ON CONFLICT(message_id) DO UPDATE SET
+                           reaction=excluded.reaction,
+                           operation_id=excluded.operation_id,
+                           updated_at=excluded.updated_at""",
+                    (mid, norm_reaction, op, ts),
+                )
+                return {
+                    'ok': True,
+                    'idempotent': False,
+                    'changed': True,
+                    'message_id': mid,
+                    'reaction': norm_reaction,
+                    'updated_at': ts,
+                }
+
+            if cur is None:
+                return {
+                    'ok': True,
+                    'idempotent': False,
+                    'changed': False,
+                    'message_id': mid,
+                    'reaction': None,
+                    'updated_at': ts,
+                }
+            ctx = self._freeze_feedback_context(msg_row)
+            self.db.execute(
+                """INSERT INTO chat_feedback_events(
+                       operation_id, event_type, message_id, card_key, disposition,
+                       payload_json, context_json, device_id, created_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    op,
+                    target_event_type,
+                    mid,
+                    '',
+                    target_disposition,
+                    json.dumps({'reaction': None}, ensure_ascii=False, separators=(',', ':')),
+                    json.dumps(ctx, ensure_ascii=False, separators=(',', ':')),
+                    clean_device,
+                    ts,
+                ),
+            )
+            self.db.execute('DELETE FROM chat_message_reactions WHERE message_id=?', (mid,))
+            return {
+                'ok': True,
+                'idempotent': False,
+                'changed': True,
+                'message_id': mid,
+                'reaction': None,
+                'updated_at': ts,
+            }
+
+    def record_choice_decision(
+        self,
+        operation_id: str,
+        message_id: str,
+        card_key: str,
+        *,
+        disposition: str | None = None,
+        card_id: str | None = None,
+        card_kind: str = 'choice',
+        card_topic: str = '',
+        card_title: str = '',
+        selected_option_ids=(),
+        selected_labels=(),
+        unselected_labels=(),
+        reason: str = '',
+        reply_message_id: str | None = None,
+        update_reason: bool = False,
+        device_id: str = 'local',
+        now: float | None = None,
+    ) -> dict:
+        op = str(operation_id or '').strip()
+        if not op or len(op) > 128 or any(ord(c) < 32 for c in op):
+            raise ValueError('Invalid operation_id')
+        mid = str(message_id or '').strip()
+        if not mid or len(mid) > 160:
+            raise ValueError('Invalid message_id')
+        ckey = str(card_key or '').strip()
+        if not ckey or len(ckey) > 128 or any(ord(c) < 32 for c in ckey):
+            raise ValueError('Invalid card_key')
+        clean_kind = str(card_kind or 'choice').strip().lower()
+        if clean_kind not in ('decision', 'choice', 'action_confirm'):
+            raise ValueError('Invalid card_kind')
+        clean_topic = str(card_topic or '').strip()[:80]
+        clean_title = _redact_grant_tokens(str(card_title or '').strip())[:240]
+        clean_card_id = str(card_id).strip()[:128] if card_id else None
+        clean_reason = _redact_grant_tokens(str(reason or '').strip())[:500]
+        clean_device = str(device_id or 'local').strip()[:128] or 'local'
+        opt_ids = [str(x).strip()[:128] for x in (selected_option_ids or ()) if str(x).strip()][:12]
+        sel_labels = [_redact_grant_tokens(str(x).strip())[:160] for x in (selected_labels or ()) if str(x).strip()][:12]
+        unsel_labels = [_redact_grant_tokens(str(x).strip())[:160] for x in (unselected_labels or ()) if str(x).strip()][:12]
+        ts = float(time.time() if now is None else now)
+
+        if not update_reason:
+            norm_disp = str(disposition or '').strip().lower()
+            if norm_disp not in ('proceed', 'decline', 'defer'):
+                raise ValueError('Invalid disposition')
+        else:
+            norm_disp = str(disposition or '').strip().lower()
+            if norm_disp == 'proceed':
+                raise ValueError('Cannot change declined choice back to proceed')
+            if norm_disp and norm_disp not in ('decline', 'defer'):
+                raise ValueError('Invalid disposition')
+
+        with self.db:
+            existing_event = self.db.execute(
+                'SELECT * FROM chat_feedback_events WHERE operation_id=?',
+                (op,),
+            ).fetchone()
+            if existing_event is not None:
+                if existing_event['message_id'] != mid or existing_event['card_key'] != ckey:
+                    raise web.HTTPConflict(reason='operation_conflict')
+                cur = self.db.execute(
+                    'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
+                    (mid, ckey),
+                ).fetchone()
+                if cur is None:
+                    raise web.HTTPConflict(reason='operation_conflict')
+                return {
+                    'ok': True,
+                    'idempotent': True,
+                    'changed': False,
+                    'already_decided': False,
+                    'choice_state': self._format_choice_state(cur),
+                }
+
+            msg_row = self.db.execute(
+                'SELECT seq, id, role, content, run_id, source_key FROM messages WHERE id=?',
+                (mid,),
+            ).fetchone()
+            if msg_row is None:
+                raise LookupError('Message not found')
+            if msg_row['role'] != 'assistant':
+                raise ValueError('Choice decisions are only supported on assistant messages')
+
+            cur = self.db.execute(
+                'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
+                (mid, ckey),
+            ).fetchone()
+
+            if update_reason:
+                if cur is None:
+                    raise ValueError('Choice card has not been decided yet')
+                if cur['status'] != 'declined':
+                    raise web.HTTPConflict(reason='choice_already_submitted')
+                existing_selected = {}
+                try:
+                    parsed = json.loads(cur['selected_json'] or '{}')
+                    if isinstance(parsed, dict):
+                        existing_selected = parsed
+                except (ValueError, TypeError):
+                    existing_selected = {}
+                ctx = self._freeze_feedback_context(msg_row)
+                event_payload = {
+                    'card_id': cur['card_id'],
+                    'card_kind': str(existing_selected.get('card_kind') or clean_kind),
+                    'card_topic': str(existing_selected.get('card_topic') or clean_topic),
+                    'card_title': str(existing_selected.get('card_title') or clean_title),
+                    'selected_option_ids': list(existing_selected.get('selected_option_ids') or []),
+                    'selected_labels': list(existing_selected.get('selected_labels') or []),
+                    'unselected_labels': list(existing_selected.get('unselected_labels') or []),
+                    'reason': clean_reason,
+                }
+                self.db.execute(
+                    """INSERT INTO chat_feedback_events(
+                           operation_id, event_type, message_id, card_key, disposition,
+                           payload_json, context_json, device_id, created_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        op,
+                        'choice_reason_updated',
+                        mid,
+                        ckey,
+                        cur['disposition'],
+                        json.dumps(event_payload, ensure_ascii=False, separators=(',', ':')),
+                        json.dumps(ctx, ensure_ascii=False, separators=(',', ':')),
+                        clean_device,
+                        ts,
+                    ),
+                )
+                self.db.execute(
+                    'UPDATE chat_choice_states SET reason=?, updated_at=? WHERE message_id=? AND card_key=?',
+                    (clean_reason, ts, mid, ckey),
+                )
+                updated_row = self.db.execute(
+                    'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
+                    (mid, ckey),
+                ).fetchone()
+                return {
+                    'ok': True,
+                    'idempotent': False,
+                    'changed': True,
+                    'already_decided': False,
+                    'choice_state': self._format_choice_state(updated_row),
+                }
+
+            if cur is not None:
+                return {
+                    'ok': True,
+                    'idempotent': False,
+                    'changed': False,
+                    'already_decided': True,
+                    'choice_state': self._format_choice_state(cur),
+                }
+
+            status = 'submitted' if norm_disp == 'proceed' else 'declined'
+            selected_obj = {
+                'card_kind': clean_kind,
+                'card_topic': clean_topic,
+                'card_title': clean_title,
+                'selected_option_ids': opt_ids,
+                'selected_labels': sel_labels,
+                'unselected_labels': unsel_labels,
+            }
+            event_payload = {
+                **selected_obj,
+                'card_id': clean_card_id,
+                'reason': clean_reason,
+                'reply_message_id': reply_message_id if norm_disp == 'proceed' else None,
+            }
+            ctx = self._freeze_feedback_context(msg_row)
+            self.db.execute(
+                """INSERT INTO chat_feedback_events(
+                       operation_id, event_type, message_id, card_key, disposition,
+                       payload_json, context_json, device_id, created_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    op,
+                    'choice_decided',
+                    mid,
+                    ckey,
+                    norm_disp,
+                    json.dumps(event_payload, ensure_ascii=False, separators=(',', ':')),
+                    json.dumps(ctx, ensure_ascii=False, separators=(',', ':')),
+                    clean_device,
+                    ts,
+                ),
+            )
+            self.db.execute(
+                """INSERT INTO chat_choice_states(
+                       message_id, card_key, card_id, disposition, status,
+                       selected_json, reason, reply_message_id, operation_id, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    mid,
+                    ckey,
+                    clean_card_id,
+                    norm_disp,
+                    status,
+                    json.dumps(selected_obj, ensure_ascii=False, separators=(',', ':')),
+                    clean_reason,
+                    reply_message_id if norm_disp == 'proceed' else None,
+                    op,
+                    ts,
+                ),
+            )
+            inserted_row = self.db.execute(
+                'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
+                (mid, ckey),
+            ).fetchone()
+            return {
+                'ok': True,
+                'idempotent': False,
+                'changed': True,
+                'already_decided': False,
+                'choice_state': self._format_choice_state(inserted_row),
+            }
 
     def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None):
         attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None

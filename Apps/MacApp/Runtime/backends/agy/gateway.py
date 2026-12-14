@@ -297,21 +297,57 @@ class AgyGateway(SuperAgentGateway):
         return AgyAcpClient(cwd=cwd, env=self._acp_env(), add_dirs=())
 
     def _read_memory_snapshot(self) -> tuple[str, str]:
-        """Return `(formatted_markdown, fingerprint)` of current USER.md & MEMORY.md."""
+        """Return `(formatted_markdown, fingerprint)` of USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md, and Top-40 vault index."""
+        from chat_feedback import (
+            LEARNINGS_HOT_MAX_CHARS,
+            PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
+            extract_hot_learnings,
+        )
         from momo_memory import MoMoMemory
 
         sections: list[str] = []
         fp_parts: list[str] = []
         try:
             mem = MoMoMemory(self.data)
-            for fname in ("USER.md", "MEMORY.md"):
+            core_specs = (
+                ("USER.md", 4000, False),
+                ("MEMORY.md", 4000, False),
+                ("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False),
+                ("LEARNINGS.md", LEARNINGS_HOT_MAX_CHARS, True),
+            )
+            for fname, max_chars, use_hot_learnings in core_specs:
                 fpath = mem.memories_dir / fname
                 if fpath.is_file():
                     st = fpath.stat()
                     fp_parts.append(f"{fname}:{st.st_mtime_ns}:{st.st_size}")
-                    content = fpath.read_text(encoding="utf-8").strip()
+                    raw = fpath.read_text(encoding="utf-8").strip()
+                    content = (
+                        extract_hot_learnings(raw, max_chars=max_chars)
+                        if use_hot_learnings
+                        else raw[:max_chars]
+                    )
                     if content:
-                        sections.append(f"## {fname}\n{content[:4000]}")
+                        sections.append(f"## {fname}\n{content}")
+
+            excluded_root = frozenset({"USER.MD", "MEMORY.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
+            vault_entries = [
+                entry
+                for entry in mem.list_notebook()
+                if str(entry.get("path") or "").upper() not in excluded_root
+            ]
+            if vault_entries:
+                vault_entries.sort(key=lambda e: (-float(e.get("updated_at") or 0.0), str(e.get("path") or "")))
+                top_notes = sorted(vault_entries[:40], key=lambda e: str(e.get("path") or ""))
+                index_lines = [
+                    f"- `{e['path']}` — {str(e.get('title') or '').strip() or e['path']}"
+                    for e in top_notes
+                ]
+                sections.append(
+                    "## Markdown 记忆库活跃索引（最近更新最多 40 条，完整内容通过 `momo_search_memory` / `momo_read_notebook` 读取）\n"
+                    + "\n".join(index_lines)
+                )
+                idx_sig = ";".join(f"{e['path']}:{e.get('updated_at', 0)}" for e in top_notes)
+                fp_parts.append(f"index:{len(top_notes)}:{idx_sig}")
         except Exception as exc:
             log.warning("AGY failed reading memory snapshot: %s", exc)
         return "\n\n".join(sections), "|".join(fp_parts)
@@ -604,6 +640,7 @@ class AgyGateway(SuperAgentGateway):
             "run_stop": True,
             "run_steer": True,
             "proactive_agent": True,
+            "chat_feedback": True,
         }
         return web.json_response(
             {

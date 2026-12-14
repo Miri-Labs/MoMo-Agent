@@ -417,6 +417,7 @@ def prompt(store, job):
     evidence = read_page(store, job["id"], page or 1)
     if not evidence["has_more_batches"]:
         import time as _time
+        from chat_feedback import build_dream_feedback_digest
         from life_pulse import compute_proactive_engagement_feedback
         from morning_briefing import compute_health_rhythm_digest, recent_recordings_digest
         now_ts = _time.time()
@@ -426,6 +427,14 @@ def prompt(store, job):
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
         synth_acoustics = _acoustic_timeline_summary(store, now_ts)
         synth_proactive_fb = compute_proactive_engagement_feedback(store.directory.parent, now_ts=now_ts)
+        synth_chat_fb = build_dream_feedback_digest(store.directory.parent, now_ts=max(now_ts, win_end))
+        if isinstance(synth_chat_fb, dict) and int(synth_chat_fb.get("through_seq") or 0) > 0:
+            payload["chat_feedback_through_seq"] = int(synth_chat_fb["through_seq"])
+            with store.write():
+                store.db.execute(
+                    "UPDATE memory_reviews SET input=? WHERE id=?",
+                    (canonical(payload), job["id"]),
+                )
         evidence["final_synthesis_context"] = {
             "review_window": {
                 "since": win_start,
@@ -438,6 +447,7 @@ def prompt(store, job):
             **({"recent_recordings_30h": synth_recs} if synth_recs else {}),
             **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
             **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
+            **({"chat_feedback": synth_chat_fb} if synth_chat_fb else {}),
         }
     instruction = ("逐页处理本批证据。当 `next_page` 不为 `null` 时，确认本页写入后调用 read_daily_evidence(review_id, page=next_page, completed_page=当前页码)；"
                    "当 `next_page` 为 `null` 时不再调用 read_daily_evidence，直接返回最终 JSON 回执。")
@@ -511,4 +521,26 @@ def finish_in_transaction(store, job, receipt):
             payload["chat_cursor"] = cursor
         store.db.execute("INSERT INTO memory_reviews(id,kind,input) VALUES(?,'dream',?)",
                          (continuation, canonical(payload)))
+    else:
+        fb_seq = payload.get("chat_feedback_through_seq")
+        if fb_seq is None:
+            fresh_row = store.db.execute("SELECT input FROM memory_reviews WHERE id=?", (job["id"],)).fetchone()
+            if fresh_row:
+                try:
+                    fb_seq = json.loads(fresh_row["input"]).get("chat_feedback_through_seq")
+                except Exception:
+                    fb_seq = None
+        if isinstance(fb_seq, int) and fb_seq > 0:
+            try:
+                from chat_feedback import mark_feedback_distilled
+
+                mark_feedback_distilled(
+                    store.directory.parent,
+                    through_seq=fb_seq,
+                    run_id=f"dream:{job['id']}",
+                    status="done" if receipt.get("outcome") == "updated" else "no_change",
+                    summary={"dream_review_id": job["id"], "outcome": receipt.get("outcome")},
+                )
+            except Exception:
+                pass
     return cursor

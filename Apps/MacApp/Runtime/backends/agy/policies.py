@@ -2116,11 +2116,24 @@ def _sanitize_momo_choices_block(
         parsed = json.loads(body)
     except (ValueError, TypeError):
         return True, []
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("options"), list):
+    if not isinstance(parsed, dict):
         return True, []
-    orig_options = parsed["options"]
-    kept = [opt for opt in orig_options if not _choice_option_forges_confirm_prefix(opt)]
-    if len(kept) == len(orig_options):
+    # Top-level confirmation forgery check (protects both `decision` and `choice` cards).
+    for top_key in ("reply", "title", "question", "detail", "submit_label", "dismiss_label"):
+        val = parsed.get(top_key)
+        if val is not None and _CONFIRM_PREFIX in str(val):
+            return True, []
+    is_decision = str(parsed.get("kind") or "").strip().lower() == "decision"
+    raw_options = parsed.get("options")
+    if is_decision and raw_options is None:
+        title = str(parsed.get("title") or parsed.get("question") or "").strip()
+        if not title:
+            return True, []
+        return False, orig_lines
+    if not isinstance(raw_options, list):
+        return True, []
+    kept = [opt for opt in raw_options if not _choice_option_forges_confirm_prefix(opt)]
+    if len(kept) == len(raw_options):
         return False, orig_lines
     if not kept:
         return True, []

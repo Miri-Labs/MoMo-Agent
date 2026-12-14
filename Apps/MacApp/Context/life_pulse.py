@@ -36,7 +36,7 @@ DEFAULT_PROACTIVE_PREFERENCES_MD = """# 主动守护规则（Life Pulse）
 ## 重点关注
 - 临近重要日程与截止待办：若有新增录音、聊天或飞书进展（尤其是改期冲突、漏发会邀或新增一手进展），主动核实并给出简洁结论或一键确认选择卡。
 - 真实风险与可验证的外部/代码增量：如凭据误发风险、可查实的外部一手资料或本机沙盒可定位的具体代码/配置根因，优先查清再简短汇报。
-- 我已接下、还要跟进的事，查重后直接记为个人待办；若只是别人交办、是否接下还不清楚，或需要我拍板改日历/跑复现/选方案时，发一张精简 `momo-choices` 选择卡片让我一键确认。
+- 我已接下、还要跟进的事，查重后直接记为个人待办；若只是别人交办、是否接下还不清楚，或需要我拍板改日历/跑复现/选方案时，发一张精简 `momo-choices` 卡片让我一键确认（单事项优先用 `kind: "decision"` 的「推进 / 不推进」卡片，多方案用 `options` 选择卡）。
 
 ## 打扰分寸
 - 仅适合作为长期背景或会议脉络留底的内容（无新外部事实、无需当下决策），静默更新进记忆活页（`[deposited]`），不推送到主聊天打断。
@@ -75,6 +75,10 @@ def extract_choice_reply_texts(text: str | None) -> list[str]:
             continue
         if not isinstance(spec, dict):
             continue
+        if str(spec.get("kind") or "").strip().lower() == "decision":
+            top_reply = str(spec.get("reply") or "").strip()
+            if top_reply:
+                replies.append(top_reply)
         options = spec.get("options")
         if not isinstance(options, list):
             continue
@@ -125,6 +129,8 @@ def compute_proactive_engagement_records(
         except Exception:
             pass
 
+    reactions_by_msg: dict[str, str] = {}
+    choice_states_by_msg: dict[str, list[dict]] = {}
     try:
         with closing(sqlite3.connect(f"{conv_db.as_uri()}?mode=ro", uri=True)) as cdb:
             cdb.row_factory = sqlite3.Row
@@ -137,6 +143,42 @@ def compute_proactive_engagement_records(
                    ORDER BY seq ASC""",
                 (cutoff, ref_now),
             ).fetchall()
+            tables = {
+                r[0]
+                for r in cdb.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('chat_message_reactions', 'chat_choice_states')"
+                ).fetchall()
+            }
+            proactive_msg_ids = [
+                str(r["id"])
+                for r in all_rows
+                if r["role"] == "assistant"
+                and (
+                    str(r["run_id"] or "").startswith("run_proactive_")
+                    or (
+                        str(r["source_key"] or "").startswith("superagent:")
+                        and not str(r["run_id"] or "").startswith("run_momo_")
+                    )
+                )
+            ]
+            if proactive_msg_ids:
+                placeholders = ",".join("?" for _ in proactive_msg_ids)
+                if "chat_message_reactions" in tables:
+                    for r in cdb.execute(
+                        f"SELECT message_id, reaction FROM chat_message_reactions WHERE message_id IN ({placeholders})",
+                        proactive_msg_ids,
+                    ).fetchall():
+                        if r["reaction"]:
+                            reactions_by_msg[str(r["message_id"])] = str(r["reaction"])
+                if "chat_choice_states" in tables:
+                    for r in cdb.execute(
+                        f"""SELECT message_id, card_key, disposition, status, selected_json, reason, reply_message_id, updated_at
+                            FROM chat_choice_states
+                            WHERE message_id IN ({placeholders})
+                            ORDER BY updated_at ASC""",
+                        proactive_msg_ids,
+                    ).fetchall():
+                        choice_states_by_msg.setdefault(str(r["message_id"]), []).append(dict(r))
     except Exception:
         return []
 
@@ -155,17 +197,30 @@ def compute_proactive_engagement_records(
         return []
 
     tail_indices = proactive_indices[-max(1, int(limit)):]
-    # Pass 1: Claim explicit choice-card option replies first so clicking an earlier card's
-    # button cannot falsely credit an unrelated later push as "replied".
+    msg_row_by_id = {str(r["id"]): r for r in all_rows}
+    # Pass 0: Claim explicit structured choice-card replies from chat_choice_states first.
     choice_replies_by_idx: dict[int, list[str]] = {}
     claimed_reply_by_idx: dict[int, sqlite3.Row] = {}
     consumed_user_seqs: set[int] = set()
     for idx in tail_indices:
         row = all_rows[idx]
+        mid = str(row["id"])
+        for cs in choice_states_by_msg.get(mid) or ():
+            reply_mid = cs.get("reply_message_id")
+            if reply_mid and reply_mid in msg_row_by_id:
+                reply_row = msg_row_by_id[str(reply_mid)]
+                claimed_reply_by_idx[idx] = reply_row
+                consumed_user_seqs.add(int(reply_row["seq"]))
+                break
+
+    # Pass 1: Claim legacy choice-card option replies so clicking an earlier card's
+    # button cannot falsely credit an unrelated later push as "replied".
+    for idx in tail_indices:
+        row = all_rows[idx]
         created_at = float(row["created_at"] or 0.0)
         choice_replies = extract_choice_reply_texts(str(row["content"] or ""))
         choice_replies_by_idx[idx] = choice_replies
-        if not choice_replies:
+        if idx in claimed_reply_by_idx or not choice_replies:
             continue
         for later in all_rows[idx + 1 :]:
             if later["role"] != "user":
@@ -213,8 +268,23 @@ def compute_proactive_engagement_records(
             else None
         )
 
+        explicit_choices = choice_states_by_msg.get(msg_id) or []
+        latest_choice = explicit_choices[-1] if explicit_choices else None
+        choice_disposition = str(latest_choice["disposition"]) if latest_choice else None
+        choice_reason = str(latest_choice.get("reason") or "").strip() if latest_choice else ""
+        choice_labels: list[str] = []
+        if latest_choice and latest_choice.get("selected_json"):
+            try:
+                parsed_sel = json.loads(latest_choice["selected_json"])
+                if isinstance(parsed_sel, dict):
+                    choice_labels = [str(x).strip() for x in (parsed_sel.get("selected_labels") or []) if str(x).strip()]
+            except Exception:
+                choice_labels = []
+        reaction = reactions_by_msg.get(msg_id)
+        thumbs_up = reaction == "thumbs_up"
+
         replied_row = claimed_reply_by_idx.get(idx)
-        if replied_row is None:
+        if replied_row is None and choice_disposition not in ("decline", "defer"):
             for later in all_rows[idx + 1 :]:
                 if later["role"] != "user":
                     continue
@@ -234,21 +304,28 @@ def compute_proactive_engagement_records(
                     break
 
         age_seconds = max(0.0, ref_now - created_at)
-        if replied_row is not None:
+        reply_excerpt = None
+        if choice_disposition == "proceed":
+            engagement = "proceeded"
+            if replied_row is not None:
+                reply_excerpt = " ".join(str(replied_row["content"] or "").split()).strip()[:70]
+            elif choice_labels:
+                reply_excerpt = ", ".join(choice_labels)[:70]
+        elif choice_disposition in ("decline", "defer"):
+            engagement = "declined"
+        elif replied_row is not None:
             engagement = "replied"
             reply_excerpt = " ".join(str(replied_row["content"] or "").split()).strip()[:70]
+        elif thumbs_up:
+            engagement = "thumbs_up"
         elif age_seconds < 1800:
             engagement = "pending"
-            reply_excerpt = None
         elif max_read_seq >= seq:
             engagement = "seen_no_reply"
-            reply_excerpt = None
         elif age_seconds >= 7200:
             engagement = "unopened"
-            reply_excerpt = None
         else:
             engagement = "pending"
-            reply_excerpt = None
 
         run_id = str(row["run_id"] or "")
         tid = msg_to_ticket.get(msg_id)
@@ -263,9 +340,18 @@ def compute_proactive_engagement_records(
             "created_at": created_at,
             "engagement": engagement,
             "has_attachment": bool(att_names),
-            "has_choice_card": has_choice_card,
+            "has_choice_card": has_choice_card or bool(explicit_choices),
+            "thumbs_up": thumbs_up,
             "preview": prose[:90] + ("…" if len(prose) > 90 else ""),
         }
+        if reaction:
+            rec["reaction"] = reaction
+        if choice_disposition:
+            rec["choice_disposition"] = choice_disposition
+        if choice_reason:
+            rec["choice_reason"] = choice_reason[:200]
+        if choice_labels:
+            rec["choice_labels"] = choice_labels[:4]
         if tid:
             rec["ticket_id"] = tid
         if att_names:
@@ -284,14 +370,17 @@ def compute_proactive_engagement_feedback(
     lookback_days: int = 7,
     max_examples: int = 4,
 ) -> dict | None:
-    """Build a compact, purely factual 7-day engagement mirror for Orchestrator & Dream."""
+    """Build a compact, purely factual 7-day 4D engagement mirror (proceeded/declined/thumbs_up/seen_no_reply)."""
     records = compute_proactive_engagement_records(data_dir, now_ts=now_ts, lookback_days=lookback_days)
     if not records:
         return None
     settled = [r for r in records if r["engagement"] != "pending"]
     if not settled:
         return None
-    replied = [r for r in settled if r["engagement"] == "replied"]
+    proceeded = [r for r in settled if r["engagement"] == "proceeded"]
+    declined = [r for r in settled if r["engagement"] == "declined"]
+    thumbed = [r for r in settled if r.get("thumbs_up")]
+    replied = [r for r in settled if r["engagement"] in ("replied", "proceeded")]
     seen_ignored = [r for r in settled if r["engagement"] == "seen_no_reply"]
     unopened = [r for r in settled if r["engagement"] == "unopened"]
     ignored_all = [r for r in settled if r["engagement"] in ("seen_no_reply", "unopened")]
@@ -302,21 +391,34 @@ def compute_proactive_engagement_feedback(
             "engagement": rec["engagement"],
             "has_attachment": rec["has_attachment"],
             "has_choice_card": rec["has_choice_card"],
+            "thumbs_up": bool(rec.get("thumbs_up")),
         }
         if rec.get("attachments"):
             out["attachments"] = rec["attachments"]
         if rec.get("user_reply_excerpt"):
             out["user_reply_excerpt"] = rec["user_reply_excerpt"]
+        if rec.get("choice_disposition"):
+            out["choice_disposition"] = rec["choice_disposition"]
+        if rec.get("choice_reason"):
+            out["choice_reason"] = rec["choice_reason"]
+        if rec.get("choice_labels"):
+            out["choice_labels"] = rec["choice_labels"]
         return out
 
     return {
         "window_days": lookback_days,
         "delivered_count": len(records),
         "replied_count": len(replied),
+        "proceeded_count": len(proceeded),
+        "declined_count": len(declined),
+        "thumbs_up_count": len(thumbed),
         "seen_no_reply_count": len(seen_ignored),
         "unopened_count": len(unopened),
         "attachment_ignored_count": sum(1 for r in ignored_all if r["has_attachment"]),
         "replied_examples": [_compact(r) for r in replied[-min(3, max_examples):]],
+        "proceeded_examples": [_compact(r) for r in proceeded[-min(3, max_examples):]],
+        "declined_examples": [_compact(r) for r in declined[-max_examples:]],
+        "thumbs_up_examples": [_compact(r) for r in thumbed[-min(3, max_examples):]],
         "ignored_examples": [_compact(r) for r in ignored_all[-max_examples:]],
     }
 
@@ -327,18 +429,36 @@ def format_proactive_feedback_lines(
     max_replied: int = 3,
     max_ignored: int = 3,
 ) -> list[str]:
-    """Render a compact, objective engagement mirror for pulse and transcript triggers."""
+    """Render a compact, objective 4D engagement mirror for pulse and transcript triggers."""
     if not isinstance(feedback, dict) or not feedback.get("delivered_count"):
         return []
+    proceeded_n = int(feedback.get("proceeded_count") or 0)
+    declined_n = int(feedback.get("declined_count") or 0)
+    thumbed_n = int(feedback.get("thumbs_up_count") or 0)
+    explicit_dim = (
+        f"（已推进 {proceeded_n} 条，已明确不推进 {declined_n} 条，获赞 👍 {thumbed_n} 条）"
+        if (proceeded_n or declined_n or thumbed_n)
+        else ""
+    )
     lines = [
         f"[近期主动推送真实互动反馈（过去 {int(feedback.get('window_days') or 7)} 天 · 客观观测）]",
         (
-            f"- 共推送 {feedback['delivered_count']} 条：用户回复/互动 {feedback['replied_count']} 条，"
+            f"- 共推送 {feedback['delivered_count']} 条：用户回复/互动 {feedback['replied_count']} 条{explicit_dim}，"
             f"已读未回 {feedback['seen_no_reply_count']} 条，未打开 {feedback['unopened_count']} 条"
             f"（其中带文档附件且未互动 {feedback['attachment_ignored_count']} 条）"
         ),
     ]
+    for ex in (feedback.get("proceeded_examples") or [])[-max(0, max_replied):]:
+        label = ex.get("user_reply_excerpt") or ", ".join(ex.get("choice_labels") or [])
+        lines.append(f"- [已推进] {ex['preview']} → 「{label}」")
+    for ex in (feedback.get("declined_examples") or [])[-max(0, max_ignored):]:
+        reason_part = f"（理由：{ex['choice_reason']}）" if ex.get("choice_reason") else "（当次不推进）"
+        lines.append(f"- [已明确不推进] {ex['preview']}{reason_part}")
+    for ex in (feedback.get("thumbs_up_examples") or [])[-max(0, max_replied):]:
+        lines.append(f"- [获赞 👍] {ex['preview']}")
     for ex in (feedback.get("replied_examples") or [])[-max(0, max_replied):]:
+        if ex.get("engagement") == "proceeded":
+            continue
         lines.append(f"- [有回应] {ex['preview']} → 用户：「{ex.get('user_reply_excerpt') or ''}」")
     for ex in (feedback.get("ignored_examples") or [])[-max(0, max_ignored):]:
         att_tag = f" [附件:{','.join(ex['attachments'])}]" if ex.get("attachments") else ""

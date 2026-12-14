@@ -1016,6 +1016,8 @@ class MoMoMemory:
             return "briefing", "BRIEFING", "BRIEFING.md", self.memories_dir / "BRIEFING.md"
         if len(combined) == 1 and combined[0].upper() in {"PROACTIVE_PREFERENCES", "PROACTIVE-PREFERENCES"}:
             return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
+        if len(combined) == 1 and combined[0].upper() == "LEARNINGS":
+            return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
 
         if len(combined) >= 2 and combined[0].lower() in _STANDARD_ROOT_FOLDERS:
             kind = _STANDARD_ROOT_FOLDERS[combined[0].lower()]
