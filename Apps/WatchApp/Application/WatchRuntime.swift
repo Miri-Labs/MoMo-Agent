@@ -26,7 +26,7 @@ enum WatchArchiveState: Equatable {
 }
 
 enum WatchSynchronizationState {
-    case waitingForConnection, receiverConfirmation, waitingForBatch, transferring, awaitingConfirmation, retrying, caughtUp
+    case waitingForConnection, receiverConfirmation, waitingForBatch, transferring, awaitingConfirmation, retrying, retained, caughtUp
     var description: String {
         switch self {
         case .waitingForConnection: String(localized: "同步等待连接 iPhone")
@@ -35,6 +35,7 @@ enum WatchSynchronizationState {
         case .transferring: String(localized: "系统正在传送")
         case .awaitingConfirmation: String(localized: "等待手机接收确认")
         case .retrying: String(localized: "稍后自动重试")
+        case .retained: String(localized: "暂时无法同步")
         case .caughtUp: String(localized: "没有待确认片段")
         }
     }
@@ -59,6 +60,9 @@ final class WatchRuntime {
             if pendingChunkCount == 0 {
                 pendingAudioSubmissionTimes.removeAll()
                 invalidAudioBlockSources.removeAll()
+                hasAdmittedAudio = false
+                hasActionableAudio = false
+                audioBatchRetryDelay = nil
             }
         }
     }
@@ -152,6 +156,9 @@ final class WatchRuntime {
     @ObservationIgnored private var flushAudioBatch = false
     @ObservationIgnored private var waitingForAudioBatch = false
     @ObservationIgnored private var audioBatchRetryDelay: TimeInterval?
+    @ObservationIgnored private var hasAdmittedAudio = false
+    private(set) var hasActionableAudio = false
+    @ObservationIgnored private var lastManualBacklogRetryAt: TimeInterval = -.infinity
     @ObservationIgnored private var invalidAudioBlockSources: Set<UUID> = []
     @ObservationIgnored private let localSyncClient = LocalSyncClient()
     @ObservationIgnored private var localBulkSyncTask: Task<Void, Never>?
@@ -198,7 +205,8 @@ final class WatchRuntime {
     @ObservationIgnored private var widgetRevision: UInt64 = 0
     @ObservationIgnored private var widgetHasQueueObservation = false
     @ObservationIgnored nonisolated(unsafe) private var powerObservationTasks: [Task<Void, Never>] = []
-    @ObservationIgnored private let foregroundMaintenance: (@Sendable () -> Void)?
+    @ObservationIgnored private let foregroundMaintenance: (@Sendable () -> Bool)?
+    @ObservationIgnored private var fileProtectionRepaired = false
     @ObservationIgnored nonisolated(unsafe) private var foregroundMaintenanceTask: Task<Void, Never>?
     @ObservationIgnored private var foregroundMaintenanceTaskID: UUID?
     #if DEBUG && targetEnvironment(simulator)
@@ -225,7 +233,7 @@ final class WatchRuntime {
          continuitySession: any WatchContinuityManaging = WatchContinuitySession(),
          archiveRecovery: @escaping @Sendable (RecordingStore) async throws -> RecordingRecoveryReport = { try await $0.recover() },
          recoverySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-         foregroundMaintenance: (@Sendable () -> Void)? = nil) {
+         foregroundMaintenance: (@Sendable () -> Bool)? = nil) {
         self.store = store; self.encoderDirectory = encoderDirectory; self.sourceDeviceID = sourceDeviceID
         self.sourceBuild = sourceBuild; self.controls = controls; self.transport = transport
         self.capacityReader = capacityReader
@@ -363,7 +371,7 @@ final class WatchRuntime {
         if let began = presentationBeganAt { presentationSeconds += max(0, now - began) }
         presentationBeganAt = active ? now : nil
         presentationActive = active
-        if !active { cancelDeferredBackgroundMaintenance() }
+        if !active { cancelForegroundMaintenance() }
         captureMeter.setVisible(active)
         progressDelivery?.setPresentationActive(active)
     }
@@ -397,33 +405,43 @@ final class WatchRuntime {
     }
 
     private func scheduleForegroundMaintenanceIfNeeded() {
-        guard !connectivityGrant, presentationActive, foregroundMaintenanceTask == nil,
-              let maintenance = foregroundMaintenance else { return }
+        guard !connectivityGrant, presentationActive, !fileProtectionRepaired,
+              foregroundMaintenanceTask == nil, let maintenance = foregroundMaintenance else { return }
         let id = UUID()
         foregroundMaintenanceTaskID = id
         foregroundMaintenanceTask = Task.detached(priority: .utility) { [weak self] in
-            maintenance()
+            let completed = maintenance()
+            let cancelled = Task.isCancelled
             await MainActor.run {
                 guard let self, self.foregroundMaintenanceTaskID == id else { return }
+                if completed && !cancelled {
+                    self.fileProtectionRepaired = true
+                }
                 self.foregroundMaintenanceTask = nil
                 self.foregroundMaintenanceTaskID = nil
             }
         }
     }
 
-    func cancelDeferredBackgroundMaintenance() {
+    func cancelForegroundMaintenance() {
         foregroundMaintenanceTask?.cancel()
         foregroundMaintenanceTask = nil
         foregroundMaintenanceTaskID = nil
     }
 
+    func retryRecordingBacklog() async {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard hasActionableAudio, pendingReceiver == nil,
+              now - lastManualBacklogRetryAt >= 10 else { return }
+        lastManualBacklogRetryAt = now
+        await resumeSynchronization()
+    }
+
     /// Reconcile durable receipts first; completed transfers also retry after a bounded acknowledgement wait.
     func resumeSynchronization(flushAudio: Bool = true) async {
         flushAudioBatch = flushAudioBatch || flushAudio
-        if flushAudio || transport.isReachable {
-            replayReconciliationRequest = true
-        }
         if flushAudio {
+            replayReconciliationRequest = true
             reconciliationRequested = true
         }
         beginBackgroundConnectivity()
@@ -446,23 +464,30 @@ final class WatchRuntime {
             if statusDirty || pendingLocalSyncWork || (pendingChunkCount > 0 && !waitingForAudioBatch) || transport.hasRetryableControls { onBackgroundRetryNeeded() }
             return
         }
-        let canSubmitFiles = pendingChunkCount > 0 && !waitingForAudioBatch
-            && (transport.canAdmitMoreFiles || transport.hasDueFileRetries || transport.canTransferAudioBlocks || shouldTriggerLocalBulkSync())
+        let peerAvailable = linkActivated && transport.peerState == .available
+        let interactive = presentationActive || statusBudget.isPeerViewing(now: ProcessInfo.processInfo.systemUptime)
+        let outstandingFiles = hasAdmittedAudio && peerAvailable ? transport.outstandingFileCount : 0
+        let fileBacklogRecheckDelay = WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: hasActionableAudio, hasAdmittedAudio: hasAdmittedAudio,
+            outstandingFileCount: outstandingFiles, peerAvailable: peerAvailable, interactive: interactive)
+        let canSubmitFiles = hasAdmittedAudio && peerAvailable
+            && (transport.canAdmitMoreFiles
+                || (outstandingFiles < pendingChunkCount && transport.canTransferAudioBlocks)
+                || shouldTriggerLocalBulkSync())
         let hasActiveWork = statusDirty || pendingLocalSyncWork || canSubmitFiles || transport.hasRetryableControls
-        let hasDeferredRetry = transport.hasRetryableFiles || (pendingChunkCount > 0 && waitingForAudioBatch) || waitingForReceiptBatch
+        let deferredDelays = [peerAvailable ? audioBatchRetryDelay : nil,
+                              waitingForReceiptBatch ? receiptBatchRetryDelay : nil, fileBacklogRecheckDelay]
+            .compactMap { $0 }.filter { $0 > 0 }
+        let hasDeferredRetry = (hasAdmittedAudio && peerAvailable && transport.hasRetryableFiles) || !deferredDelays.isEmpty
         guard captureReady, hasActiveWork || hasDeferredRetry, pendingReceiver == nil else {
             resetAutomaticRecovery()
             return
         }
-        if hasActiveWork {
+        if hasActiveWork || fileBacklogRecheckDelay != nil {
             onBackgroundRetryNeeded()
         }
         guard recoveryTask == nil else { return }
         let id = UUID()
-        let deferredDelays = [
-            (pendingChunkCount > 0 && waitingForAudioBatch) ? audioBatchRetryDelay : nil,
-            waitingForReceiptBatch ? receiptBatchRetryDelay : nil
-        ].compactMap { $0 }.filter { $0 > 0 }
         var delay: Double
         if !hasActiveWork, let earliestDeferred = deferredDelays.min() {
             delay = max(1, earliestDeferred.rounded(.up))
@@ -501,7 +526,7 @@ final class WatchRuntime {
     }
 
     func beginConnectivityGrant() {
-        cancelDeferredBackgroundMaintenance()
+        cancelForegroundMaintenance()
         energyCounters.connectivityGrants += 1
         connectivityGrant = true
         flushAudioBatch = true
@@ -1596,7 +1621,9 @@ final class WatchRuntime {
                         let cleaned = try await store.cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)
                         if !cleaned.isEmpty { grantCleaned = true }
                     }
-                    pendingChunkCount = try await store.pendingChunkCount()
+                    let pendingSummary = try await store.pendingByteSummary()
+                    pendingChunkCount = pendingSummary.pendingChunkCount
+                    pendingBytes = pendingSummary.pendingBytes
                 } else {
                     for deletion in try await store.pendingDeletions() where deletion.libraryInstanceID != nil { try await applyDeletion(deletion) }
                     _ = try await store.cleanupAcknowledgedChunks()
@@ -1688,8 +1715,8 @@ final class WatchRuntime {
         else if !linkActivated || transport.peerState != .available { synchronizationState = .waitingForConnection }
         else if queuedFileCount > 0 { synchronizationState = .transferring }
         else if syncFailure != nil || transport.hasRetryableControls || transport.hasRetryableFiles { synchronizationState = .retrying }
-        else if waitingForAudioBatch, pendingChunkCount > 0 { synchronizationState = .waitingForBatch }
-        else if pendingChunkCount > 0 { synchronizationState = .awaitingConfirmation }
+        else if audioBatchRetryDelay != nil { synchronizationState = .waitingForBatch }
+        else if pendingChunkCount > 0 { synchronizationState = hasActionableAudio ? .awaitingConfirmation : .retained }
         else { synchronizationState = .caughtUp }
     }
 
@@ -1735,12 +1762,10 @@ final class WatchRuntime {
             interactive: interactive,
             baseGraceInterval: Self.reconciliationGraceInterval
         )
-        let audioBatchGraceElapsed = pendingAudioSubmissionTimes.values.min().map {
-            nowUptime - $0 >= timing.graceInterval
-        } ?? true
         let allPendingInFlightOnBLE = !interactive && transport.outstandingFileCount >= pendingChunkCount
-        if pendingChunkCount > 0, !waitingForAudioBatch, !allPendingInFlightOnBLE, audioBatchGraceElapsed,
-           nowUptime - lastReconciliationRoundAt >= timing.roundInterval {
+        if hasAdmittedAudio, !allPendingInFlightOnBLE,
+           timing.isDue(now: nowUptime, lastRoundAt: lastReconciliationRoundAt,
+                        oldestSubmissionAt: pendingAudioSubmissionTimes.values.min()) {
             reconciliationRequested = true
             replayReconciliationRequest = true
             if !startingRound {
@@ -1927,8 +1952,12 @@ final class WatchRuntime {
                     }
                 }
             }
-            waitingForAudioBatch = pendingChunkCount > 0 && ready.isEmpty
-            audioBatchRetryDelay = waitingForAudioBatch ? try await store.nextAudioBatchDelay() : nil
+            let delay = pendingChunkCount > 0 && ready.isEmpty ? try await store.nextAudioBatchDelay() : nil
+            hasAdmittedAudio = pendingChunkCount > 0 && !ready.isEmpty
+            audioBatchRetryDelay = delay
+            hasActionableAudio = hasAdmittedAudio || delay != nil
+            // A retained conflict can count as pending but cannot enter an audio transfer batch.
+            waitingForAudioBatch = pendingChunkCount > 0 && !hasAdmittedAudio
             return end
         }
         catch { flushAudioBatch = flushAudioBatch || flush; throw error }
@@ -2638,6 +2667,11 @@ enum WatchTransportPolicy {
     struct ReconciliationTiming: Equatable, Sendable {
         let roundInterval: TimeInterval
         let graceInterval: TimeInterval
+
+        func isDue(now: TimeInterval, lastRoundAt: TimeInterval, oldestSubmissionAt: TimeInterval?) -> Bool {
+            now - lastRoundAt >= roundInterval
+                && (oldestSubmissionAt.map { now - $0 >= graceInterval } ?? true)
+        }
     }
 
     static func shouldTriggerLocalBulkSync(
@@ -2655,6 +2689,16 @@ enum WatchTransportPolicy {
             return audioBacklog >= 3 || receiptBacklog >= 16
         }
         return audioBacklog >= 6 || receiptBacklog >= 32
+    }
+
+    static func fileBacklogRecheckDelay(hasActionableAudio: Bool, hasAdmittedAudio: Bool,
+                                       outstandingFileCount: Int, peerAvailable: Bool, interactive: Bool) -> TimeInterval? {
+        guard hasActionableAudio else { return nil }
+        // A disconnected peer can become available without a submission event.
+        guard peerAvailable else { return 300 }
+        // A full WC queue can stall without emitting another callback. Recheck without shortening the lease.
+        guard hasAdmittedAudio, outstandingFileCount > 0 else { return nil }
+        return interactive ? FileAttemptLedger.interactiveStallLease : 300
     }
 
     static func reconciliationTiming(

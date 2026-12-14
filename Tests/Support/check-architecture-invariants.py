@@ -5,9 +5,11 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 """
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 FAILURES: list[str] = []
@@ -21,9 +23,475 @@ def read(rel: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _extract_brace_block(source: str, open_brace_idx: int) -> tuple[str, int] | None:
+    """Return `(block_text, close_brace_idx)` starting at `{`, skipping comments and strings."""
+    if open_brace_idx < 0 or open_brace_idx >= len(source) or source[open_brace_idx] != "{":
+        return None
+    depth = 0
+    i = open_brace_idx
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace_idx : i + 1], i
+        i += 1
+    return None
+
+
+def _phone_notifications_open_restores_final_target(source: str) -> bool:
+    """Verify PhoneNotifications.open(_:) restores route.pending for kind == \"final\" taps too."""
+    open_match = re.search(r"\bfunc\s+open\s*\([^)]*\)\s*\{", source)
+    if not open_match:
+        return False
+    extracted = _extract_brace_block(source, open_match.end() - 1)
+    if not extracted:
+        return False
+    open_body, _ = extracted
+    final_match = re.search(r'\bif\s+[^\n{]*target\.kind\s*==\s*"final"[^\n{]*\{', open_body)
+    if not final_match:
+        return "restoreTarget()" in open_body
+    final_extracted = _extract_brace_block(open_body, final_match.end() - 1)
+    if not final_extracted:
+        return False
+    final_branch, final_end = final_extracted
+    rest = open_body[final_end + 1 :]
+    else_match = re.match(r"\s*else\s*\{", rest)
+    if not else_match:
+        return "restoreTarget()" in open_body
+    else_extracted = _extract_brace_block(rest, else_match.end() - 1)
+    if not else_extracted:
+        return False
+    _, else_end = else_extracted
+    after_if_else = rest[else_end + 1 :]
+    return "restoreTarget()" in final_branch or "restoreTarget()" in after_if_else
+
+
+def _find_android_cleartext_guard_violations(network_security_xml: str, agent_api_kt: str) -> list[str]:
+    """Require network-level cleartext guard + disabled redirects if Release XML allows cleartext."""
+    try:
+        root = ET.fromstring(network_security_xml)
+    except ET.ParseError as exc:
+        return [f"network_security_config.xml: invalid XML ({exc})"]
+    base_cfg = root.find("base-config")
+    cleartext_permitted = (
+        base_cfg is not None
+        and base_cfg.attrib.get("cleartextTrafficPermitted", "false").lower() == "true"
+    )
+    if not cleartext_permitted:
+        return []
+    violations: list[str] = []
+    if ".addNetworkInterceptor(" not in agent_api_kt:
+        violations.append(
+            "AgentApi.kt: Release network_security_config.xml permits cleartext at base-config, "
+            "so cleartext guard must be registered via .addNetworkInterceptor(...) (not application-level .addInterceptor)"
+        )
+    if ".followRedirects(false)" not in agent_api_kt or ".followSslRedirects(false)" not in agent_api_kt:
+        violations.append(
+            "AgentApi.kt: Release network_security_config.xml permits cleartext at base-config, "
+            "so OkHttpClient must disable .followRedirects(false) and .followSslRedirects(false) to prevent HTTPS->HTTP downgrade"
+        )
+    return violations
+
+
+_ANDROID_PRINTF_RE = re.compile(r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?[bBhHsScCdoxXeEfgGaAtT]")
+
+
+def _find_android_strings_violations(res_root: Path) -> list[str]:
+    """Validate XML integrity, duplicate keys, locale parity, printf placeholders, and unquoted edge whitespace."""
+    base_path = res_root / "values/strings.xml"
+    if not base_path.is_file():
+        return [f"Missing Android base strings file: {base_path}"]
+    violations: list[str] = []
+
+    def _parse(path: Path) -> dict[str, list[str]] | None:
+        rel = str(path.relative_to(res_root.parent))
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError as exc:
+            violations.append(f"{rel}: invalid XML ({exc})")
+            return None
+        entries: dict[str, list[str]] = {}
+        for elem in tree.getroot().findall("string"):
+            name = elem.attrib.get("name", "")
+            if not name:
+                violations.append(f"{rel}: <string> missing name attribute")
+                continue
+            if name in entries:
+                violations.append(f"{rel}: duplicate string key '{name}'")
+            text = "".join(elem.itertext())
+            if text and (text[0].isspace() or text[-1].isspace()) and not (
+                text.startswith('"') and text.endswith('"')
+            ):
+                violations.append(f"{rel}: key '{name}' has unquoted leading/trailing whitespace stripped by AAPT2")
+            formatted = elem.attrib.get("formatted", "true").lower() != "false"
+            specs = sorted(m.group(0) for m in _ANDROID_PRINTF_RE.finditer(text.replace("%%", ""))) if formatted else []
+            entries[name] = specs
+        return entries
+
+    base_entries = _parse(base_path)
+    if base_entries is None:
+        return violations
+    for locale_path in sorted(res_root.glob("values-*/strings.xml")):
+        rel = str(locale_path.relative_to(res_root.parent))
+        locale_entries = _parse(locale_path)
+        if locale_entries is None:
+            continue
+        missing = sorted(set(base_entries) - set(locale_entries))
+        extra = sorted(set(locale_entries) - set(base_entries))
+        if missing:
+            violations.append(f"{rel}: missing {len(missing)} key(s) from values/strings.xml (e.g. {missing[:5]})")
+        if extra:
+            violations.append(f"{rel}: {len(extra)} extra key(s) absent from values/strings.xml (e.g. {extra[:5]})")
+        mismatched = [
+            key for key in sorted(set(base_entries) & set(locale_entries))
+            if base_entries[key] != locale_entries[key]
+        ]
+        if mismatched:
+            violations.append(f"{rel}: printf placeholder mismatch on {len(mismatched)} key(s) (e.g. {mismatched[:5]})")
+    return violations
+
+
+def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: str) -> list[str]:
+    """Verify Android WebView onRenderProcessGone remounts via Compose key() and DOMPurify allows emitted momoagent:// links."""
+    violations: list[str] = []
+    uri_re_match = re.search(r"ALLOWED_URI_REGEXP\s*:\s*/(.+)/([a-z]*)", markdown_doc_js)
+    compiled_uri_re: re.Pattern[str] | None = None
+    if uri_re_match:
+        pattern_src = uri_re_match.group(1).replace(r"\/", "/")
+        flags = re.IGNORECASE if "i" in uri_re_match.group(2) else 0
+        try:
+            compiled_uri_re = re.compile(pattern_src, flags)
+        except re.error as exc:
+            violations.append(f"markdown-document.js: failed to compile ALLOWED_URI_REGEXP ({exc})")
+    else:
+        violations.append("markdown-document.js: missing DOMPurify ALLOWED_URI_REGEXP")
+
+    if not android_java_root.is_dir():
+        return violations
+    for kt_file in sorted(android_java_root.rglob("*.kt")):
+        rel = str(kt_file.relative_to(android_java_root.parent.parent))
+        text = kt_file.read_text(encoding="utf-8")
+        if "override fun onRenderProcessGone(" in text and not re.search(r"\bkey\s*\(", text):
+            violations.append(
+                f"{rel}: implements onRenderProcessGone without Compose key(...) remounting (crashed WebViews stay blank)"
+            )
+        if compiled_uri_re is not None:
+            for host in sorted(set(re.findall(r"\]\(momoagent://([a-z0-9_-]+)/", text))):
+                probe = f"momoagent://{host}/probe"
+                if not compiled_uri_re.search(probe):
+                    violations.append(
+                        f"{rel}: emits markdown link '{probe}' that markdown-document.js ALLOWED_URI_REGEXP strips"
+                    )
+    return violations
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
+
+
+_SENSITIVE_DATA_VAR_NAMES = frozenset({
+    "data",
+    "_data",
+    "data_dir",
+    "_data_dir",
+    "agent_data",
+    "_agent_data",
+    "momo_data",
+    "_momo_data",
+})
+_SENSITIVE_DATA_ATTR_NAMES = frozenset({"data", "data_dir", "_data", "_data_dir"})
+
+
+def _ast_references_data_root(node: ast.AST, tainted_vars: frozenset[str] = frozenset()) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and (sub.id in _SENSITIVE_DATA_VAR_NAMES or sub.id in tainted_vars):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in _SENSITIVE_DATA_ATTR_NAMES:
+            return True
+    return False
+
+
+def _extract_assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_extract_assigned_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.extend(_extract_assigned_names(target.value))
+    return names
+
+
+def _walk_without_nested_stmts(node: ast.AST):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.stmt):
+            continue
+        yield from _walk_without_nested_stmts(child)
+
+
+def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
+    """AST-based check ensuring `backends/agy/` never passes data roots via `add_dirs=` or `--add-dir`.
+
+    Tracks bare sensitive data-dir names (`data`, `data_dir`, `agent_data`, `momo_data`),
+    chained attribute accesses (`self.gateway.data`, `gw.data_dir`), intra-function local
+    variable aliases (`dirs = (self.data,); ... add_dirs=dirs`), and raw `--add-dir` flags.
+    """
+    tree = ast.parse(source, filename=rel)
+    docstring_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docstring_ids.add(id(first.value))
+
+    violations: list[str] = []
+    is_acp_client = rel.endswith("/acp_client.py") or rel == "acp_client.py"
+
+    def _is_add_dirs_target(target: ast.AST) -> bool:
+        return (
+            (isinstance(target, ast.Name) and target.id in ("add_dirs", "_add_dirs"))
+            or (isinstance(target, ast.Attribute) and target.attr in ("add_dirs", "_add_dirs"))
+        )
+
+    def _inspect_block(stmts: list[ast.stmt], tainted: set[str]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.ClassDef):
+                _inspect_block(stmt.body, set())
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Inherit outer tainted locals so closures aliasing outer data roots are caught too.
+                _inspect_block(stmt.body, set(tainted))
+                continue
+
+            stmt_nodes = list(_walk_without_nested_stmts(stmt))
+            cur_tainted = frozenset(tainted)
+
+            # 1. Check `add_dirs=` keyword args, walrus aliases, and list `.append`/`.extend` tainting.
+            for node in stmt_nodes:
+                if isinstance(node, ast.NamedExpr) and _ast_references_data_root(node.value, cur_tainted):
+                    tainted.add(node.target.id)
+                    cur_tainted = frozenset(tainted)
+                elif isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "add_dirs" and _ast_references_data_root(kw.value, cur_tainted):
+                            lineno = getattr(kw, "lineno", node.lineno)
+                            violations.append(
+                                f"{rel}:L{lineno}: add_dirs= must NEVER reference data roots (exposes api-key/auth.json/.env)"
+                            )
+                    if (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("append", "extend")
+                        and isinstance(node.func.value, ast.Name)
+                        and any(_ast_references_data_root(arg, cur_tainted) for arg in node.args)
+                    ):
+                        tainted.add(node.func.value.id)
+                        cur_tainted = frozenset(tainted)
+
+            # 2. Check direct assignments to `add_dirs`/`_add_dirs` AND propagate local aliases.
+            if isinstance(stmt, ast.Assign):
+                targets = [t for tgt in stmt.targets for t in (tgt.elts if isinstance(tgt, (ast.Tuple, ast.List)) else (tgt,))]
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if any(_is_add_dirs_target(t) for t in targets):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    for tgt in stmt.targets:
+                        tainted.update(_extract_assigned_names(tgt))
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+            elif isinstance(stmt, ast.AugAssign):
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+
+            # 3. Check every non-docstring `"--add-dir"` literal in the statement (and paired next statement).
+            add_dir_nodes = [
+                n
+                for n in stmt_nodes
+                if isinstance(n, ast.Constant)
+                and isinstance(n.value, str)
+                and "--add-dir" in n.value
+                and id(n) not in docstring_ids
+            ]
+            if add_dir_nodes:
+                lineno = getattr(add_dir_nodes[0], "lineno", getattr(stmt, "lineno", 0))
+                if not is_acp_client:
+                    violations.append(
+                        f"{rel}:L{lineno}: raw '--add-dir' literal outside acp_client.py is forbidden; use add_dirs=()"
+                    )
+                else:
+                    next_stmt_nodes = list(_walk_without_nested_stmts(stmts[idx + 1])) if idx + 1 < len(stmts) else []
+                    tainted_now = frozenset(tainted)
+                    if any(_ast_references_data_root(n, tainted_now) for n in (*stmt_nodes, *next_stmt_nodes)):
+                        violations.append(
+                            f"{rel}:L{lineno}: '--add-dir' must NEVER pass data roots"
+                        )
+
+            # 4. Recurse into nested control-flow statement blocks sharing this scope's local taint set.
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list) and sub and all(isinstance(x, ast.stmt) for x in sub):
+                    _inspect_block(sub, tainted)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _inspect_block(handler.body, tainted)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _inspect_block(case.body, tainted)
+
+    _inspect_block(tree.body, set())
+    return violations
+
+
+def _collect_docstring_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                ids.add(id(first.value))
+    return ids
+
+
+def _find_class_ast(tree: ast.Module, class_name: str) -> ast.ClassDef | None:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return node
+    return None
+
+
+def _find_func_ast(
+    tree: ast.Module,
+    func_name: str,
+    *,
+    class_name: str | None = None,
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    body = tree.body
+    if class_name is not None:
+        cls = _find_class_ast(tree, class_name)
+        if cls is None:
+            return None
+        body = cls.body
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+            return node
+    return None
+
+
+def _expr_contains_str_literal(expr: ast.AST, target: str) -> bool:
+    if isinstance(expr, ast.Constant) and expr.value == target:
+        return True
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(isinstance(elt, ast.Constant) and elt.value == target for elt in expr.elts)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in {"frozenset", "set", "tuple"}:
+        return any(_expr_contains_str_literal(arg, target) for arg in expr.args)
+    return False
+
+
+def _ast_has_str_compare(node: ast.AST, target: str) -> bool:
+    """Return True iff `node` performs an actual AST equality/membership compare against `target`."""
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Compare):
+            continue
+        if not any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in sub.ops):
+            continue
+        if _expr_contains_str_literal(sub.left, target) or any(
+            _expr_contains_str_literal(comp, target) for comp in sub.comparators
+        ):
+            return True
+    return False
+
+
+def _ast_has_call(
+    node: ast.AST,
+    func_name: str,
+    *,
+    required_keywords: dict[str, object] | None = None,
+    required_kw_names: set[str] | None = None,
+    attr_only: bool = False,
+) -> bool:
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        matched = False
+        if isinstance(sub.func, ast.Attribute) and sub.func.attr == func_name:
+            matched = True
+        elif not attr_only and isinstance(sub.func, ast.Name) and sub.func.id == func_name:
+            matched = True
+        if not matched:
+            continue
+        kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg is not None}
+        if required_kw_names and not required_kw_names.issubset(kw_map):
+            continue
+        if required_keywords:
+            ok = True
+            for k, expected in required_keywords.items():
+                val_node = kw_map.get(k)
+                if not (isinstance(val_node, ast.Constant) and val_node.value is expected):
+                    ok = False
+                    break
+            if not ok:
+                continue
+        return True
+    return False
+
+
+def _ast_contains_non_docstring_str(node: ast.AST, needle: str) -> bool:
+    doc_ids = _collect_docstring_ids(node)
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and id(sub) not in doc_ids
+            and needle in sub.value
+        ):
+            return True
+    return False
+
+
+def _ast_references_ident(node: ast.AST, ident: str) -> bool:
+    return any(
+        (isinstance(sub, ast.Name) and sub.id == ident)
+        or (isinstance(sub, ast.Attribute) and sub.attr == ident)
+        for sub in ast.walk(node)
+    )
 
 
 def main() -> int:
@@ -34,6 +502,21 @@ def main() -> int:
     m416 = re.search(r"send_response\(416\)[\s\S]{0,240}end_headers\(\)", ctx)
     check(bool(m416 and "Content-Length" in m416.group(0)),
           "context_server.py: HTTP 416 response must send explicit Content-Length for HTTP/1.1 keep-alive")
+
+    # Direct background OpenAI clients must give retry ownership to the durable queue.
+    for file in (
+        "Runtime/superagent_gateway.py",
+        "Runtime/backends/direct_http/oneshot.py",
+        "Context/interest_reading.py",
+        "Runtime/life_illustration_generator.py",
+    ):
+        module = ast.parse(read("Apps/MacApp/" + file))
+        for node in ast.walk(module):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "OpenAI":
+                if any(arg.arg is None for arg in node.keywords):
+                    continue  # Configured kwargs also carry provider-specific headers and transports.
+                check(any(arg.arg == "max_retries" and isinstance(arg.value, ast.Constant) and arg.value.value == 0
+                          for arg in node.keywords), f"{file}:{node.lineno}: background OpenAI client must disable SDK retries")
 
     # 2. Voiceprint schema init caching (avoid per-request executescript)
     vp = read("Apps/MacApp/Context/voiceprint_store.py")
@@ -148,6 +631,25 @@ def main() -> int:
               f"TailnetDiagnostics.swift: missing route category for {route}")
         check(f"'{route}'" in access or f'"{route}"' in access,
               f"access_server.py: missing phone-link.log route for {route}")
+
+    # 8b. Dynamic bijection: every exact static route in TailnetDiagnostics.category(_:) must match
+    #     access_server.py public_application routes (and vice versa), preventing one-sided observability drift.
+    m_diag_cat = re.search(r"static func category\(_ url: URL\?\) -> String\? \{([\s\S]*?)^\s*default:", diag, re.M)
+    m_access_routes = re.search(r"routes = \{([\s\S]*?)\}", access)
+    check(bool(m_diag_cat and m_access_routes),
+          "TailnetDiagnostics.swift / access_server.py: could not locate route observability allowlists")
+    if m_diag_cat and m_access_routes:
+        diag_exact = set(re.findall(r'case "(/[^"]+)":', m_diag_cat.group(1)))
+        access_exact = set(re.findall(r"""['"](/[^'"]+)['"]""", m_access_routes.group(1)))
+        check(len(diag_exact) >= 20 and diag_exact == access_exact,
+              f"TailnetDiagnostics.swift vs access_server.py route observability mismatch: "
+              f"only_in_swift={sorted(diag_exact - access_exact)}, only_in_mac={sorted(access_exact - diag_exact)}")
+
+    # 8c. Chat renderer raw-HTML escape invariant: marked.use must keep escaping raw HTML tokens so
+    #     model output cannot inject live <pre><code class="language-momo-choices"> or raw DOM tags.
+    chat_js_early = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    check("html(token) { return escape(token.text); }" in chat_js_early,
+          "chat.js: marked renderer must escape raw HTML tokens via html(token) { return escape(token.text); }")
 
     # 9. Retention reclaim must require verified upload_state = 'uploaded' + remote_sha256 + j.state = 'complete'
     retention = read("Packages/MoMoAgentKit/Sources/MoMoArchive/Retention.swift")
@@ -319,7 +821,9 @@ def main() -> int:
     check("timeline-cache-v1.json" in timeline_model
           and "func preloadAdjacentDays(" in timeline_model
           and "loaded.archive == currentRevision" in timeline_model
-          and "queueSummaries(filtered, reload: false)" in timeline_model,
+          and "hydrateCachedSummaries(for: filtered)" in timeline_model
+          and "queueSummaries([value])" in timeline_model
+          and not re.search(r"queueSummaries\((?:filtered|(?:currentW|w)indows)\b", timeline_model),
           "TimelineModel.swift: must persist local timeline-cache-v1.json, preload adjacent days, reuse unchanged day in loadWindow, and avoid full-day reload storm on summary completion")
     check("awaitRemoteSync: Bool = false" in phone_runtime,
           "PhoneRuntime.swift: refresh() must default awaitRemoteSync=false so cold start and foreground resume never block local transcripts on DERP")
@@ -342,6 +846,11 @@ def main() -> int:
                 )
             # Strip single-line comments before scanning for active .maintainFramerate usage
             code_only = "\n".join(ln.split("//", 1)[0] for ln in text.splitlines())
+            if "normalizedHTML" in code_only:
+                for match in re.finditer(r"func\s+normalizedHTML\s*\(\s*_\s+(\w+)\s*:\s*String\s*\)[^{]*\{(.*?)\n    \}", code_only, re.S):
+                    source, body = match.groups()
+                    check(not re.search(rf"\b{source}\s*\.\s*(?:lowercased|range|trimmingCharacters)\s*\(", body),
+                          f"{rel}: inspect a bounded HTML header before scanning for preview metadata")
             if ".maintainFramerate" in code_only:
                 FAILURES.append(
                     f"{rel}: must not use .maintainFramerate degradation preference (crushes crisp desktop text to 360p under RTT jitter)"
@@ -377,40 +886,52 @@ def main() -> int:
                     f"{rel}: method updating sources.revision near offset {match.start()} must atomically supersede stale unadmitted jobs",
                 )
 
-    # 17. iOS native UIKit UITextView chat composer, non-blocking JournalWriter, and keyboard-safe layout
+    # 17. iOS pure UIKit chat composer (zero UIHostingController / TextKit 1 / markedTextRange isolation) and non-blocking JournalWriter
     client_controls = read("Apps/ClientUI/ClientControls.swift")
     composer_surface = read("Apps/ClientUI/ComposerSurface.swift")
+    personal_agent_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
     check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
           and "@State private var nativeFocused" not in client_controls
-          and "NativeComposerTextView(" in client_controls
+          and "NativeChatComposerBarRepresentable(" in client_controls
           and "store?.hasDraftContent" in client_controls,
-          "ClientControls.swift: must use NativeComposerTextView on iOS, avoid @State nativeFocused rebuilds inside becomeFirstResponder, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
-    check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
+          "ClientControls.swift: must delegate iOS ClientComposer to NativeChatComposerBarRepresentable, avoid @State nativeFocused rebuilds, check store?.hasDraftContent on macOS, and never fire onCompose() on every keystroke")
+    check("final class NativeChatComposerBarView: UIView" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
-          and "markedTextRange == nil" in composer_surface
-          and "draftScopeID" in composer_surface
-          and "func closestPosition(to point: CGPoint)" in composer_surface
-          and "recalculateHeightIfNeeded" in composer_surface
-          and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
+          and "makeTextKit1Stack()" in composer_surface
+          and "NSLayoutManager()" in composer_surface
+          and "let composerBar: NativeChatComposerBarView" in composer_surface
+          and "composerHost" not in composer_surface
+          and "sizingOptions = [.intrinsicContentSize]" not in composer_surface
+          and "struct NativeComposerTextView: UIViewRepresentable" not in composer_surface
+          and "func closestPosition(to point: CGPoint)" not in composer_surface
+          and "recalculateHeightIfNeeded" not in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
           and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface
           and "isScrollEnabled = true" in composer_surface
           and "isScrollEnabled = shouldScroll" not in composer_surface
           and "supportsAdaptiveImageGlyph = false" in composer_surface
-          and "private func scheduleFocus(" in composer_surface,
-          "ComposerSurface.swift: iOS composer must keep isScrollEnabled=true without TextKit 2 mode flips, disable adaptive image glyphs, defer programmatic focus off SwiftUI transactions, guard Chinese IME markedTextRange/draftScopeID, clamp vertical taps, and bound horizontal sizeThatFits/intrinsicContentSize")
+          and "guard !isMarked else { return }" in composer_surface
+          and "private func scheduleFocus(" in composer_surface
+          and "contentBottomConstraint" in composer_surface
+          and "contentHost.view.bottomAnchor.constraint(equalTo: composerBar.topAnchor" not in composer_surface
+          and "preferredAssetRepresentationMode = .current" in composer_surface
+          and "withThrowingTaskGroup" in composer_surface
+          and "addAttachmentsAsync(" in composer_surface,
+          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, decoupled contentHost (no keyboard/composer frame resize), concurrent native-format photo import, off-MainActor addAttachmentsAsync, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
+    check("NonFocusableAvatarWKWebView" in personal_agent_brand
+          and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
+          "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
           and "func scheduleBackgroundDrain(" in remote_store,
           "RemoteTaskStore.swift: must track draftExternalRevision separately from user typing and separate JournalWriter stateLock from disk ioLock to avoid MainActor priority inversion")
-    check("struct PhoneComposerHost" in phone_remote_view
-          and "struct PhoneTranscriptHost" in phone_remote_view
+    check("struct PhoneTranscriptHost" in phone_remote_view
           and "struct PhoneHomeSuggestionsHost" in phone_remote_view
           and "final class ConversationViewportState" in phone_remote_view
           and "@State private var viewport = CGRect.zero" not in phone_remote_view,
-          "PhoneRemoteView.swift: must isolate draft/transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
+          "PhoneRemoteView.swift: must isolate transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
     check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
           "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
@@ -527,16 +1048,16 @@ def main() -> int:
     phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
     check("var isConnecting: Bool = false" in recovery_view
           and "var suppressCalmConnectingBanner: Bool = false" in recovery_view
-          and '"正在连接中"' in recovery_view
-          and "isConnecting: agent.connectionManager.state == .checking" in phone_remote_view
+          and "var showsActionableBanner: Bool" in recovery_view
           and "suppressCalmConnectingBanner: true" in phone_remote_view
           and "private struct RemoteIdentityHeader: View" in phone_remote_view
-          and '"正在连接 Mac"' in phone_remote_view
+          and '"正在连接 Mac"' not in phone_remote_view
+          and "ConnectingHeaderSublabel" not in phone_remote_view
+          and "PhoneTabConnectingOverlay" not in phone_root
           and "private struct ConnectingOrbitRing: View" in personal_brand
           and "private struct WordmarkShimmerSweep: View" in personal_brand
-          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand
-          and '"正在连接中"' in phone_root,
-          "PersonalAgentBrand, RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display header MoMo connecting motion (orbit ring, solid shimmer, sub-label) without duplicating bottom banner, and keep non-chat tab connecting pill")
+          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand,
+          "Mac-as-Backend UI contract: Chat & Local-First tabs must stay calm without transient '正在连接 Mac'/'正在连接中' overlays while keeping actionable outage recovery in RemoteTaskRecoveryView")
     check("breakDERP: Bool = false" in embedded_tailnet
           and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
@@ -579,8 +1100,9 @@ def main() -> int:
           and "(self.pendingCount > 0 || self.failedCount > 0)" in uploader,
           "MacAudioUploadStore & AudioUploadCoordinator: must memoize upload counts/unsettled-empty by revision, binary-search transcript anchors, and skip idle pendingMacAudioUploads polls")
     check("private var foregroundPollInterval: Duration" in phone_notifications
-          and ".seconds(300)" in phone_notifications,
-          "PhoneNotifications.swift: must relax settled foreground push polling to 300s")
+          and ".seconds(300)" in phone_notifications
+          and _phone_notifications_open_restores_final_target(phone_notifications),
+          "PhoneNotifications.swift: must relax settled foreground push polling to 300s and call restoreTarget() for kind == \"final\" taps too")
     check("private actor HealthDiskWriter" in health_sync_swift
           and "private actor SourcesDiskWriter" in sources_sync_swift
           and "private actor TelemetryDiskWriter" in sources_sync_swift
@@ -588,9 +1110,8 @@ def main() -> int:
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root
-          and "private struct PhoneTabConnectingOverlay: View" in phone_root
           and "private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable" in phone_root,
-          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts and cover floating TabBar edge margins")
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus and memories into leaf hosts and cover floating TabBar edge margins")
 
     # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
     context_store_py = read("Apps/MacApp/Context/context_store.py")
@@ -697,12 +1218,10 @@ def main() -> int:
         and "RemoteWatchBadgeHost(active: active" in remote_view_swift
         and "agent.context?.cachedFallbackBriefing" in remote_view_swift
         and "DreamBriefingDocument.resolve(" not in remote_view_swift
-        and "ConnectingHeaderSublabel" in remote_view_swift
-        and "ConnectingWaveDotsLayerView(" in remote_view_swift
-        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):]
+        and "ConnectingHeaderSublabel" not in remote_view_swift
         and ".scrollDismissesKeyboard(.interactively)" not in remote_view_swift
         and "PhoneConversationViewportObserver(" in remote_view_swift,
-        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, drive wave dots via CALayer, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
+        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, keep header free of transient connecting overlays, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
     )
 
     # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
@@ -722,23 +1241,19 @@ def main() -> int:
     client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
     check(
         "func handleFocusChange(" in composer_surface_swift
-        and "nativeController.handleFocusChange(isFocused, onCompose: onCompose)" in client_controls_swift
+        and "controller?.handleFocusChange(" in composer_surface_swift
         and "@State private var nativeFocused" not in client_controls_swift
         and "@State private var focusComposeTask" not in client_controls_swift,
         "ComposerSurface & ClientControls: must own focus/scroll timer in NativeComposerController without mutating SwiftUI @State during textViewDidBeginEditing/EndEditing",
     )
 
     root_view_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
-    overlay_idx = root_view_swift.find("private struct PhoneTabConnectingOverlay:")
-    overlay_block = root_view_swift[overlay_idx:overlay_idx + 1200] if overlay_idx != -1 else ""
     check(
-        "PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)" in root_view_swift
-        and overlay_idx != -1
-        and ".glassEffect(" not in overlay_block
+        "PhoneTabConnectingOverlay" not in root_view_swift
         and "agent.context?.cachedFallbackBriefing" in root_view_swift
         and root_view_swift.count("allowsAutoRefresh:") >= 2
         and "!isKeyboardVisible" in root_view_swift,
-        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
+        "PhoneRootView.swift: must omit transient PhoneTabConnectingOverlay, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
     )
 
     today_view_swift = read("Apps/ClientUI/TodayMagazineView.swift")
@@ -1000,30 +1515,32 @@ def main() -> int:
         "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
     )
 
-    # 30. Native UIKit ChatKeyboardDockedContainer, 3rd-party IME recovery, off-main Swift 6 callbacks, and WC cancel hygiene
+    # 30. Pure UIKit ChatKeyboardDockedContainer, zero toxic IME watchdogs, off-main Swift 6 callbacks, and WC cancel hygiene
     desktop_kb_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneDesktopKeyboard.swift")
     wc_transport_swift = read("Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift")
     check(
         "final class ChatKeyboardDockedViewController<" in composer_surface_swift
+        and "let composerBar: NativeChatComposerBarView" in composer_surface_swift
         and "view.safeAreaLayoutGuide.bottomAnchor" in composer_surface_swift
         and "keyboardWillChangeFrameNotification" in composer_surface_swift
         and "contentHost.safeAreaRegions = [.container]" in composer_surface_swift
-        and "composerHost.safeAreaRegions = []" in composer_surface_swift
         and "override func viewWillDisappear(" in composer_surface_swift
         and "didEnterBackgroundNotification" in composer_surface_swift
-        and "func handleComposerTap(" in composer_surface_swift
-        and "sawKeyboardPresentInCurrentFocus" in composer_surface_swift
-        and "zombieResign" in composer_surface_swift
-        and "FocusedTapProbeDelegate" in composer_surface_swift
-        and "final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate" not in composer_surface_swift
         and "final class ComposerHostBridge" in composer_surface_swift
-        and "composerIdentity" in composer_surface_swift,
-        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, keep composerHost immutable per composerIdentity with ComposerHostBridge, isolate FocusedTapProbeDelegate off ComposerUITextView, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
+        and '"markedBegin"' in composer_surface_swift
+        and '"markedCommit"' in composer_surface_swift
+        and "zombieResign" not in composer_surface_swift
+        and "watchdogReload" not in composer_surface_swift
+        and "reloadInputViews(" not in composer_surface_swift
+        and "performBoundedSessionReset" not in composer_surface_swift
+        and "focusedTapProbe" not in composer_surface_swift
+        and "UIGestureRecognizerDelegate" not in composer_surface_swift,
+        "ComposerSurface.swift: must dock pure-UIKit NativeChatComposerBarView directly inside ChatKeyboardDockedViewController, resign cleanly on viewWillDisappear/didEnterBackground, record privacy-safe UITextInput milestones, and never run zombieResign/watchdogReload/reloadInputViews/session-reset/custom tap probes",
     )
     check(
-        "ChatKeyboardDockedContainer(\n            composerController: composerController,\n            composerIdentity:" in phone_remote_view
+        "ChatKeyboardDockedContainer(\n            store: store,\n            composerController: composerController," in phone_remote_view
         and ".safeAreaInset(edge: .bottom)" not in phone_remote_view,
-        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer with composerIdentity + ComposerHostBridge instead of SwiftUI .safeAreaInset(edge: .bottom)",
+        "PhoneRemoteView.swift: must host chat transcript + pure-UIKit composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
     )
     phone_remote_agent_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
     check(
@@ -1058,35 +1575,466 @@ def main() -> int:
         "WatchConnectivityTransport.swift: confirmControlDelivery must cancel outstandingUserInfoTransfers off MainActor to avoid 0x8BADF00D watchdog stalls",
     )
 
-    # 31. Watch cold-wake WatchConnectivity 2.00s CPU watchdog budget invariants
+    # 31. Mac-as-Backend full refactor invariants: hot-swappable RoutedBackendEndpoint (zero-rebuild route switch),
+    #     concurrent plain-text sends, Relay prewarm/reuse, compose prewarm, opt-in SSE domain invalidation,
+    #     calm backend UI (zero magic-number suppression patches), plain-text prepareSubmission short-circuit,
+    #     and deferred diagnostic persists
+    phone_context_sync = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
+    rtc_transport_py = read("Apps/MacApp/Access/rtc_transport.py")
+    check(
+        "public final class RoutedBackendEndpoint" in agent_client
+        and "func update(baseURL: URL, transport: (any AgentTransport)?) throws" in agent_client
+        and "mainEndpoint.update(baseURL: promoted.baseURL" in phone_remote_agent_swift
+        and "private(set) var backendDataClient: AgentClient?" in phone_remote_agent_swift,
+        "AgentClient.swift + PhoneRemoteAgent.swift: must hot-swap (baseURL, transport) in-place via RoutedBackendEndpoint without reconstructing ancillary stores on route switch",
+    )
+    check(
+        "defaultShortBackgroundResumeThreshold" not in conn_mgr
+        and "PendingOutboxBannerPolicy" not in recovery_view
+        and "var showsActionableBanner: Bool" in recovery_view
+        and '"正在恢复同步"' not in recovery_view
+        and '"正在连接中"' not in recovery_view
+        and '"正在恢复连接…"' not in recovery_view,
+        "PhoneMacConnectionManager + RemoteTaskRecoveryView: must rely on single-source-of-truth showsActionableBanner without 15s/3s magic-number suppression patches or transient retry/connecting banner strings",
+    )
+    check(
+        "private var inFlightSubmissions: Set<UUID>" in remote_store
+        and "private var pendingMessagePosts: [UUID: Task<AgentRun, Error>]" in remote_store
+        and "func canSubmitConcurrently(" in remote_store
+        and "isSubmitting" not in remote_store,
+        "RemoteTaskStore.swift: must allow independent plain-text shared messages to submit concurrently without single-slot isSubmitting head-of-line blocking",
+    )
+    check(
+        "public func prewarm()" in relay_transport
+        and "func prewarm() async" in relay_transport,
+        "RelayTransport.swift: must expose single-flight prewarm() so launch/foreground/compose can warm E2EE WebSocket ahead of send",
+    )
+    check(
+        "func prewarmForCompose()" in phone_remote_agent_swift
+        and "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
+        and "relayTransport?.prewarm()" in phone_remote_agent_swift
+        and "agent.prewarmForCompose()" in phone_remote_view,
+        "PhoneRemoteAgent.swift + PhoneRemoteView.swift: must prewarm Relay/Tailnet on launch/compose, start store.foreground() in parallel, and reuse verified transports across switchRoute/connect",
+    )
+    check(
+        "def publish_ephemeral(" in conv_events
+        and "domain_events=True" in gateway_py
+        and 'suffix == "/invalidate"' in gateway_py
+        and "def notify_domain_changed(" in ctx
+        and "{'after', 'domains'}" in rtc_transport_py
+        and "onResourceInvalidated" in remote_store
+        and "func handleResourceInvalidated(" in phone_remote_agent_swift,
+        "Mac + iOS SSE domain invalidation: must support opt-in domains=1 ephemeral resource.changed wakeups without mutating conversation cursor",
+    )
+    check(
+        "guard hasRecordingAttachments || hasSourceLinks else { return }" in phone_context_sync,
+        "PhoneContextSync.swift: prepareSubmission must short-circuit plain-text messages before querying archive or running regex",
+    )
+    check(
+        "try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }" in remote_store
+        and "try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }" in remote_store,
+        "RemoteTaskStore.swift: diagnostic timestamps deliveryStartedAt/sourcesPreparedAt must piggyback on firstAttemptAt persist instead of writing full tasks.json synchronously",
+    )
+
+    # 32. Chat cold-launch & WeType fast-typing decoupling invariants:
+    #     - Off-main/lazy hydration for context.json (15+ MB), memories-cache.json, and recording-summaries.json
+    #     - Tiny WAL OutboxWriter (`tasks.json.outbox`) on send/submit/SSE instead of synchronous multi-MB tasks.json rewrites
+    #     - Chat-first cold start (deferred non-Chat library/ancillary sync storm, 25-row placeholder transcript, deferred Avatar WKWebView)
+    #     - WeType 75pt dock-only boot guard + prefix-preserving send clear
+    check(
+        "deferHeavyDiskLoad: Bool = false" in phone_context_sync
+        and "func ensureSourcesHydrated() async throws" in phone_context_sync
+        and "func ensureMemoriesHydrated() async" in phone_context_sync
+        and "deferHeavyDiskLoad: true" in phone_remote_agent_swift
+        and "deferDiskLoad: Bool = false" in rec_summaries
+        and "func ensureHydrated() async throws" in rec_summaries,
+        "PhoneContextSync + PhoneRecordingSummaries + PhoneRemoteAgent: must defer multi-MB context.json/memories-cache/recording-summaries disk decoding off MainActor on cold launch",
+    )
+    check(
+        "private final class OutboxWriter:" in remote_store
+        and "private func persistOutbox(" in remote_store
+        and "outboxCursorBlockedGeneration" in remote_store
+        and 'journalFile.appendingPathExtension("outbox")' in remote_store,
+        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny OutboxWriter WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
+    )
+    check(
+        "func setActiveTabIsChat(_ active: Bool)" in phone_runtime
+        and "scheduleDeferredForegroundLibraryWork()" in phone_runtime
+        and "scheduleDeferredAncillaryStart()" in phone_remote_agent_swift
+        and "func ensureAncillaryServicesStarted()" in phone_remote_agent_swift
+        and "snapshot.messages.suffix(25)" in chat_renderer
+        and "PersonalAgentActorColdMountGate" in brand_swift,
+        "Cold-launch Chat isolation: must defer non-Chat Library/ancillary sync storms, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
+    )
+    chat_snapshot = read("Apps/ClientUI/ChatRenderSnapshot.swift")
+    desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
+    chat_html = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/index.html")
+    check(
+        "public static let persistedHotTailLimit = 50" in remote_store
+        and "public func loadOlderPage(" in remote_store
+        and "private static func trimToHotTail(" in remote_store
+        and "self.store.page(before=top + 1, limit=50)" in gateway_py
+        and "var hasOlderMessages = false" in chat_snapshot
+        and "var loadingOlderMessages = false" in chat_snapshot
+        and "await store.loadOlderPage()" in phone_remote_view
+        and "await store.loadOlderPage()" in desktop_views
+        and 'case "loadOlder":' in chat_renderer
+        and "function scheduleLoadOlderIfNeeded()" in chat_js
+        and 'id="history-loader"' in chat_html,
+        "Dots-style end-to-end cursor chat pagination: Mac live_snapshot (50) + RemoteTaskStore hot-tail disk cache (50) + on-demand loadOlderPage() wired into iPhone/Mac ChatRendererView and chat.js (scrollY<=200 debounce + auto-fill + zero-jump anchor + #history-loader)",
+    )
+    check(
+        "isMidDockOnlyKeyboardBoot" in composer_surface_swift
+        and "dockBootMaxWait" in composer_surface_swift
+        and "isDidSettle" in composer_surface_swift
+        and "liveText.hasPrefix(finalText)" in composer_surface_swift
+        and "lastHasStoreForAttachmentButton" in composer_surface_swift,
+        "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
+    )
+
+    # 33. Horizontal day-pager prepend anti-blank alignment + fresh-install audio restore & gzip invariants
+    check(
+        "expectedContentWidth" in library_view_swift
+        and "page.scrollTo(x: targetX)" in library_view_swift
+        and "Task { @MainActor in\n                        syncPagerToSelectedDayIfNeeded()" in library_view_swift
+        and "expectedContentWidth" in today_view_swift
+        and "scrollPosition.scrollTo(x: targetX)" in today_view_swift,
+        "LibraryView & TodayMagazineView: horizontal day pagers must verify contentWidth against days.count, defer geometry sync off-frame, and align via deterministic scrollTo(x:) when earlier days are prepended",
+    )
+    speech_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")
+    check(
+        "try? await client.sourceAudioChunks(" not in uploader
+        and "fetchRemoteAudioChunksForRestore(" in uploader
+        and "macRestoredPlaceholderSessions(" in uploader
+        and "upgradeRestoredSessionAudioChunks(" in uploader
+        and "public func sourceAudioChunks(sourceID: String, timeout: TimeInterval = 30)" in speech_client_swift
+        and "bypassDataChannel: true" in speech_client_swift.split("public func sourceAudioChunks(")[1][:400],
+        "AudioUploadCoordinator & SpeechBackendClient: sourceAudioChunks must set explicit timeout + bypassDataChannel, never swallow cancellation/transport failures via try?, and self-heal unverified placeholder sessions",
+    )
+    check(
+        "path == '/context/v1/audio/chunks' and request.method == 'GET'" in access,
+        "access_server.py: GET /context/v1/audio/chunks must enable gzip compression so full-day chunk lists stay well below Relay 512 KB cap",
+    )
+
+    # 34. Pluggable AGY ACP security invariants & momo_cli.py allow_abbrev=False enforcement
+    agy_acp = read("Apps/MacApp/Runtime/backends/agy/acp_client.py")
+    m_build_cmd = re.search(r"def _build_command\(self\)\s*->\s*list\[str\]:[\s\S]{0,1600}?\n        return cmd", agy_acp)
+    check(
+        bool(
+            m_build_cmd
+            and '"--sandbox"' in m_build_cmd.group(0)
+            and '"--disable-telemetry"' in m_build_cmd.group(0)
+            and '"--include-default-customizations=false"' in m_build_cmd.group(0)
+        ),
+        "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
+    )
+    agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
+    for py_file in sorted(agy_dir.glob("*.py")):
+        rel = py_file.relative_to(ROOT).as_posix()
+        try:
+            FAILURES.extend(_find_unsafe_add_dir_violations(py_file.read_text(encoding="utf-8"), rel))
+        except SyntaxError as exc:
+            FAILURES.append(f"{rel}: syntax error during AST add_dirs invariant check: {exc}")
+    agy_policies = read("Apps/MacApp/Runtime/backends/agy/policies.py")
+    m_ro_tools = re.search(r"MOMO_MCP_READONLY_TOOLS\s*:\s*frozenset\[str\]\s*=\s*frozenset\(\{[\s\S]*?\}\)", agy_policies)
+    check(
+        bool(m_ro_tools and "momo_read_daily_evidence" not in m_ro_tools.group(0)),
+        "backends/agy/policies.py: MOMO_MCP_READONLY_TOOLS must NOT expose momo_read_daily_evidence (strictly confined to active momo-review-* Dream sessions)",
+    )
+    try:
+        pol_ast = ast.parse(agy_policies, filename="policies.py")
+        acp_ast = ast.parse(agy_acp, filename="acp_client.py")
+        img_policy_cls = _find_class_ast(pol_ast, "ImageGeneratorOnlyPolicy")
+        img_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="ImageGeneratorOnlyPolicy")
+        reexported_in_acp = any(
+            isinstance(n, ast.ImportFrom)
+            and (n.module or "").endswith("policies")
+            and any(alias.name == "ImageGeneratorOnlyPolicy" for alias in n.names)
+            for n in ast.walk(acp_ast)
+        )
+        check(
+            bool(
+                img_policy_cls is not None
+                and img_policy_eval is not None
+                and _ast_has_str_compare(img_policy_eval, "invoke_subagent")
+                and _ast_has_str_compare(img_policy_eval, "image-generator")
+                and _ast_has_call(img_policy_eval, "_pick_option_id", required_keywords={"allow": True})
+                and not _ast_contains_non_docstring_str(img_policy_cls, "allow_always")
+                and reexported_in_acp
+            ),
+            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
+
+    agy_illust = read("Apps/MacApp/Runtime/backends/agy/illustrations.py")
+    try:
+        illust_ast = ast.parse(agy_illust, filename="illustrations.py")
+        fn_owned = _find_func_ast(illust_ast, "_is_turn_owned_brain_path")
+        fn_validate = _find_func_ast(illust_ast, "_validate_brain_image_path")
+        fn_open = _find_func_ast(illust_ast, "_open_verified_brain_image")
+        fn_scan = _find_func_ast(illust_ast, "_scan_new_brain_images")
+        fn_scene = _find_func_ast(illust_ast, "_extract_scene_text", class_name="AgyIllustrationGenerator")
+        fn_prepare = _find_func_ast(illust_ast, "prepare", class_name="AgyIllustrationGenerator")
+        fn_turn = _find_func_ast(illust_ast, "_run_image_subagent_turn", class_name="AgyIllustrationGenerator")
+
+        owned_checks_depth = fn_owned is not None and any(
+            isinstance(n, ast.Compare)
+            and any(isinstance(c, ast.Constant) and c.value == 2 for c in (n.left, *n.comparators))
+            and _ast_has_call(n, "len")
+            for n in ast.walk(fn_owned)
+        )
+        open_has_bare_unlink = fn_open is not None and any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "unlink"
+            and not any(kw.arg == "dir_fd" for kw in n.keywords)
+            for n in ast.walk(fn_open)
+        )
+
+        check(
+            bool(
+                fn_owned is not None
+                and _ast_has_call(fn_owned, "relative_to", attr_only=True)
+                and owned_checks_depth
+                and _ast_references_ident(fn_owned, "slug")
+                and _ast_references_ident(fn_owned, "owned_dirs")
+            ),
+            "backends/agy/illustrations.py: _is_turn_owned_brain_path must enforce relative_to(brain_root), depth >= 2, and slug/owned_dirs ownership check",
+        )
+        check(
+            bool(
+                fn_validate is not None
+                and _ast_has_call(fn_validate, "is_relative_to", attr_only=True)
+                and _ast_has_call(fn_validate, "is_symlink", attr_only=True)
+                and _ast_has_call(
+                    fn_validate,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+            ),
+            "backends/agy/illustrations.py: _validate_brain_image_path must enforce is_relative_to, is_symlink rejection, and _is_turn_owned_brain_path(slug=..., owned_dirs=...)",
+        )
+        check(
+            bool(
+                fn_open is not None
+                and _ast_has_call(fn_open, "is_relative_to", attr_only=True)
+                and _ast_has_call(
+                    fn_open,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+                and _ast_has_call(fn_open, "open", required_kw_names={"dir_fd"}, attr_only=True)
+                and _ast_references_ident(fn_open, "O_NOFOLLOW")
+                and _ast_references_ident(fn_open, "O_DIRECTORY")
+                and _ast_has_call(
+                    fn_open,
+                    "stat",
+                    required_keywords={"follow_symlinks": False},
+                    required_kw_names={"dir_fd"},
+                    attr_only=True,
+                )
+                and _ast_has_call(fn_open, "unlink", required_kw_names={"dir_fd"}, attr_only=True)
+                and not open_has_bare_unlink
+            ),
+            "backends/agy/illustrations.py: _open_verified_brain_image must enforce dir_fd + O_DIRECTORY + O_NOFOLLOW walk, _is_turn_owned_brain_path, and (dev, ino)-verified dir_fd os.unlink without bare unlink()",
+        )
+        check(
+            bool(
+                fn_scan is not None
+                and _ast_has_call(
+                    fn_scan,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+            ),
+            "backends/agy/illustrations.py: _scan_new_brain_images must strictly gate fallback candidates via _is_turn_owned_brain_path",
+        )
+        check(
+            bool(
+                fn_scene is not None
+                and _ast_has_call(fn_scene, "McpOnlyPolicy")
+                and _ast_has_call(fn_scene, "EphemeralMcpHttpServer")
+                and _ast_has_call(fn_scene, "background_provider_request")
+                and fn_prepare is not None
+                and _ast_has_call(fn_prepare, "_acquire_image_lock", attr_only=True)
+                and fn_turn is not None
+                and _ast_has_call(fn_turn, "ImageGeneratorOnlyPolicy")
+                and _ast_has_call(fn_turn, "background_provider_request")
+                and _ast_has_call(fn_turn, "_acquire_image_lock", attr_only=True)
+                and _ast_has_call(fn_turn, "_extract_owned_brain_dirs")
+                and _ast_has_call(fn_turn, "_validate_brain_image_path")
+                and _ast_has_call(fn_turn, "_read_decode_and_cleanup_brain_image")
+                and not _ast_contains_non_docstring_str(illust_ast, "allow_always")
+            ),
+            "backends/agy/illustrations.py: AgyIllustrationGenerator must enforce ImageGeneratorOnlyPolicy, EphemeralMcpHttpServer + McpOnlyPolicy, single-concurrency lock across prepare/generate, background_provider_request cooldowns, and turn ownership without allow_always",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"backends/agy/illustrations.py: syntax error during AST invariant check: {exc}")
+    momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
+    try:
+        momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
+        parser_calls = 0
+        subparser_calls = 0
+        missing_abbrev: list[str] = []
+        for node in ast.walk(momo_cli_ast):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if fn_name not in ("ArgumentParser", "add_parser"):
+                continue
+            if fn_name == "ArgumentParser":
+                parser_calls += 1
+            else:
+                subparser_calls += 1
+            has_false = any(
+                kw.arg == "allow_abbrev" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_false:
+                missing_abbrev.append(f"{fn_name}@L{node.lineno}")
+        check(
+            parser_calls >= 1 and subparser_calls >= 20 and not missing_abbrev,
+            f"momo_cli.py: ArgumentParser and every sub.add_parser() must explicitly set allow_abbrev=False (missing: {missing_abbrev})",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"momo_cli.py: syntax error during AST invariant check: {exc}")
+
+    # 35. Inline source-link non-blocking submission, non-transient retry stop & anchored failed-message ordering
+    prepare_submission_body = phone_context_sync.split("func prepareSubmission(", 1)[1].split("func tombstoneMacSession(", 1)[0]
+    android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
+    check(
+        "throw SyncError.sourceChanged" not in prepare_submission_body
+        and "if source.receipt == nil" in prepare_submission_body
+        and "(!task.needsReview && connectionState != .unavailable)" not in remote_store
+        and "(!task.deliveryFailed || task.backgroundMessageIDs != nil)" in remote_store,
+        "PhoneContextSync & RemoteTaskStore: inline momoagent://source/ links in text must never throw SyncError.sourceChanged or redundantly re-POST synced sources, and deliverPending must never auto-retry permanently failed tasks",
+    )
+    check(
+        "var afterMessageSeq: Int? = nil" in remote_store
+        and "insertedFailedBuckets" in chat_snapshot
+        and "func failedInsertionIndex(" in chat_snapshot
+        and "val afterMessageSeq: Int? = null" in android_conv_store
+        and "insertedFailedBuckets" in android_conv_store,
+        "RemoteTaskStore + ChatRenderSnapshot + Android ConversationStore: failed outbox messages must anchor via afterMessageSeq (with chronological fallback) instead of appending below newer confirmed messages",
+    )
+
+    # 36. First-principles iOS concurrency hygiene: zero blocking FFI on Swift cooperative pool,
+    #     nonisolated Tailnet streaming, off-MainActor HealthKit collection queries, feedback-loop-free
+    #     PhoneSources sync, and zero per-keystroke Task allocation in RemoteTaskStore.setDraft
+    tailscale_node_swift = read("Vendor/TailscaleKit/swift/TailscaleKit/TailscaleNode.swift")
+    check(
+        "Task.detached" not in tailscale_node_swift
+        and "TsnetMoMoStreamOpenAsync(" in tailscale_node_swift
+        and "TsnetMoMoStreamReadAsync(" in tailscale_node_swift
+        and "blockingFFIQueue" in tailscale_node_swift
+        and "//export TsnetMoMoStreamOpenAsync" in direct_go
+        and "//export TsnetMoMoStreamReadAsync" in direct_go
+        and "private nonisolated static func makeDirectChunkStream(" in embedded_tailnet
+        and "TailscaleNode.create(" in embedded_tailnet,
+        "TailscaleKit & EmbeddedTailnet: must never run blocking CGo FFI inside Task.detached on Swift's cooperative pool; hot-path streams must use goroutine-backed async callbacks and nonisolated chunk unfolding",
+    )
+    sources_read_body = phone_sources_reader.split("func read(", 1)[1].split("private nonisolated static func queryCalendarRecords", 1)[0]
+    check(
+        "updateMonitoring()" not in sources_read_body
+        and "guard didAppend else { return }" in phone_sources_reader
+        and "lastLocationRequestAt" in phone_sources_reader
+        and "lastSyncedDigest" in sources_sync_swift
+        and "handleSourceChange(" in sources_sync_swift,
+        "PhoneSourcesReader & PhoneSourcesSync: read(.visits) must not call updateMonitoring(), didUpdateLocations must only notify on actual appends, and PhoneSourcesSync must coalesce per-kind changes with content-digest idempotency",
+    )
+    check(
+        "private nonisolated static func readSnapshotOffMain(" in health_reader_swift
+        and "HKStatisticsCollectionQuery(" in health_reader_swift
+        and "lastSyncedDigest" in health_sync_swift
+        and "draftSaveWorkItem: DispatchWorkItem?" in remote_store
+        and "draftSaveTask" not in remote_store,
+        "PhoneHealthReader/Sync & RemoteTaskStore: HealthKit reads must run off MainActor via HKStatisticsCollectionQuery with digest idempotency, and RemoteTaskStore.setDraft must debounce via DispatchWorkItem without per-keystroke Task allocation",
+    )
+
+    # 37. Android transport security, multi-locale strings.xml parity, and WebView recovery/sanitizer parity
+    android_net_sec = read("Apps/AndroidApp/app/src/main/res/xml/network_security_config.xml")
+    android_agent_api = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentApi.kt")
+    android_markdown_js = read("Apps/AndroidApp/app/src/main/assets/chat/markdown-document.js")
+    for violation in _find_android_cleartext_guard_violations(android_net_sec, android_agent_api):
+        FAILURES.append(f"Android cleartext security: {violation}")
+    for violation in _find_android_strings_violations(ROOT / "Apps/AndroidApp/app/src/main/res"):
+        FAILURES.append(f"Android strings.xml parity: {violation}")
+    for violation in _find_android_webview_violations(
+        ROOT / "Apps/AndroidApp/app/src/main/java",
+        android_markdown_js,
+    ):
+        FAILURES.append(f"Android WebView contract: {violation}")
+
+    # 38. Today todo rollover parity: unbounded rollover across interest_reading.py &
+    #     situational_context.py (all incomplete todos roll over without collapsing),
+    #     morning rollover before list_today_editions, and refresh preservation
+    sit_ctx_py = read("Apps/MacApp/Context/situational_context.py")
+    ir_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingModels.swift")
+    m_load_today_ed = re.search(r"def load_today_edition\([\s\S]{0,6000}?\n    # ── Daily Work & Life Todos", ir_py)
+    m_rollover_fn = re.search(r"def rollover_pending_todos\([\s\S]{0,10000}?\n    def load_prior_auto_candidates\(", ir_py)
+    m_save_auto = re.search(r"def save_auto_todos\([\s\S]{0,8000}?\n    def add_manual_todo\(", ir_py)
+    m_sit_todos = re.search(r"def _load_open_today_todos\([\s\S]{0,12000}?\ndef read_situational_context\(", sit_ctx_py)
+    check(
+        bool(m_rollover_fn)
+        and "WHERE completed = 0" in m_rollover_fn.group(0)
+        and "AND (origin = 'manual' OR status = 'confirmed')" not in m_rollover_fn.group(0)
+        and bool(m_sit_todos)
+        and "AND day <= ?" in m_sit_todos.group(0)
+        and '"is_aging_backlog": False' in m_sit_todos.group(0)
+        and bool(m_load_today_ed)
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(") != -1
+        and m_load_today_ed.group(0).find("self.list_today_editions(") != -1
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(")
+        < m_load_today_ed.group(0).find("self.list_today_editions(")
+        and bool(m_save_auto)
+        and "carried_from_day=''" in m_save_auto.group(0).replace(" ", "")
+        and "AgingBacklogView" not in today_ui
+        and "carriedDays > Self.agingCollapseThresholdDays" not in ir_models_swift,
+        "interest_reading.py / situational_context.py / TodayMagazineView.swift: all incomplete todos must roll over without day caps or aging collapse, morning rollover must run before list_today_editions, and save_auto_todos must preserve carried-over auto todos",
+    )
+
+    # 39. Watch cold-wake WatchConnectivity 2.00s CPU watchdog budget invariants
     watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
     watch_delegate_swift = read("Apps/WatchApp/Platform/WatchApplicationDelegate.swift")
     recording_status_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift")
+    m_set_presentation = re.search(r"func setPresentationActive\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    m_begin_grant = re.search(r"func beginConnectivityGrant\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
     check(
-        "Task.detached { Self.repairProtectionTree(" not in watch_composition_swift
+        "Task.detached" not in watch_composition_swift
         and "Self.repairProtectionTreeIfNeeded(at: support)" in watch_composition_swift
         and '".protection-repaired-v1"' in watch_composition_swift
-        and "guard !Task.isCancelled else { return false }" in watch_composition_swift
-        and "runtime?.cancelDeferredBackgroundMaintenance()" in watch_delegate_swift,
-        "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, foreground-only, and cancelled on background/grant instead of running unconditionally on cold launch",
+        and "guard !Task.isCancelled, skippedErrors == 0 else { return .incomplete }" in watch_composition_swift
+        and "runtime?.cancelForegroundMaintenance()" in watch_delegate_swift,
+        "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, error-checked, foreground-only (no Task.detached in WatchComposition), and cancelled on background/grant",
     )
     m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,600}?\n    \}", recording_status_swift)
     check(
         bool(m_cold_status
              and "pendingByteSummary()" in m_cold_status.group(0)
              and "queueSummary(" not in m_cold_status.group(0))
+        and "public func pendingByteSummary()" in recording_status_swift
         and "idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)" in recording_store_swift
         and "idx_chunks_state_bytes ON chunks(state, byte_count)" in recording_store_swift
-        and "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?" in recording_store_swift,
-        "RecordingStatus.swift & RecordingStore.swift: coldStatus and sealedEndFrame must use covering indexed columns (epoch_id, frame_end, byte_count) without archive-wide ManifestEnvelope JSON decoding",
+        and "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?" in recording_store_swift
+        and "epoch_id IS NULL OR frame_end IS NULL" not in recording_store_swift
+        and "UNION ALL" in recording_store_swift
+        and "guard metadata.byteCount > 0" in recording_store_swift,
+        "RecordingStatus.swift & RecordingStore.swift: coldStatus and sealedEndFrame must use covering indexed columns (epoch_id, frame_end, byte_count) with UNION ALL (no unindexed OR) and byteCount > 0 validation",
     )
     check(
         "cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)" in watch_runtime_swift
         and "applyReconciliationResponse(response, pruneHistory: !connectivityGrant)" in watch_runtime_swift
         and "submitFileBatch(maximumScanned: connectivityGrant ? 32 : 512)" in watch_runtime_swift
-        and "guard !connectivityGrant, presentationActive, foregroundMaintenanceTask == nil" in watch_runtime_swift
-        and "cancelDeferredBackgroundMaintenance()" in watch_runtime_swift,
-        "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, and defer/cancel foreground maintenance across grants and backgrounding",
+        and "store.pendingByteSummary()" in watch_runtime_swift
+        and "!fileProtectionRepaired" in watch_runtime_swift
+        and bool(m_set_presentation and "cancelForegroundMaintenance()" in m_set_presentation.group(0))
+        and bool(m_begin_grant and "cancelForegroundMaintenance()" in m_begin_grant.group(0)),
+        "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
     if FAILURES:

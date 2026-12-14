@@ -15,6 +15,7 @@ extension AgentAttachment {
     var displayFormat: String {
         if recording != nil { return String(localized: "录音引用") }
         if kind == .image { return String(localized: "照片") }
+        if isImmersiveStory { return name.contains("周记") ? String(localized: "周记") : "STORY" }
         if isHTMLDocument { return "HTML" }
         if isMarkdownDocument { return "MD" }
         let suffix = (name as NSString).pathExtension.uppercased()
@@ -39,25 +40,16 @@ extension AgentAttachment {
     }
 
     func writeTemporaryExportFile() -> URL? {
+        guard let payload = data ?? text.map({ Data($0.utf8) }) ?? preview else { return nil }
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("momo-attachment-preview-\(id.uuidString.lowercased())", isDirectory: true)
+            .appendingPathComponent("momo-attachment-preview-\(UUID().uuidString.lowercased())", isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)) != nil else { return nil }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let fileURL = directory.appendingPathComponent(safeExportFilename, isDirectory: false)
-            if let data {
-                try data.write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            if let text {
-                try Data(text.utf8).write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            if let preview {
-                try preview.write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            return nil
+            try payload.write(to: fileURL, options: .atomic)
+            return fileURL
         } catch {
+            try? FileManager.default.removeItem(at: directory)
             return nil
         }
     }
@@ -92,11 +84,11 @@ enum ClientAttachmentImporter {
         let properties = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
         guard properties.isRegularFile == true, let size = properties.fileSize, size > 0 else { throw ClientAttachmentImportError.unreadable }
         guard size <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
         let ext = url.pathExtension.lowercased()
         let type = properties.contentType ?? UTType(filenameExtension: ext)
-        if type?.conforms(to: .image) == true { return try image(data, name: url.lastPathComponent) }
+        if type?.conforms(to: .image) == true { return try image(at: url, name: url.lastPathComponent) }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
         let text: String
         if type?.conforms(to: .pdf) == true {
             guard let document = PDFDocument(data: data), !document.isLocked else { throw ClientAttachmentImportError.unreadable }
@@ -131,17 +123,37 @@ enum ClientAttachmentImporter {
         return AgentAttachment(name: url.lastPathComponent, kind: .document, mediaType: mediaType, byteCount: data.count, text: text)
     }
 
+    nonisolated static func image(at url: URL, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
+        let properties = try? url.resourceValues(forKeys: [.fileSizeKey])
+        if let size = properties?.fileSize, size > 20 * 1_048_576 {
+            throw ClientAttachmentImportError.tooLarge
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw ClientAttachmentImportError.unreadable
+        }
+        let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
+        return try attachment(encoded, name: name)
+    }
+
     nonisolated static func image(_ data: Data, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
         guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw ClientAttachmentImportError.unreadable }
         let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
-        return try attachment(encoded, previewSource: source, name: name)
+        return try attachment(encoded, name: name)
     }
 
-    nonisolated private static func attachment(_ encoded: Data, previewSource: CGImageSource, name: String) throws -> AgentAttachment {
+    nonisolated private static func attachment(_ encoded: Data, name: String) throws -> AgentAttachment {
         guard encoded.count <= 1_048_576 else { throw ClientAttachmentImportError.imageTooLarge }
+        // Derive the 160px preview from the already-downscaled 1536px JPEG instead of decoding
+        // a 48MP HEIC/ProRAW source a second time.
+        let preview: Data
+        if let encodedSource = CGImageSourceCreateWithData(encoded as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            preview = try jpeg(encodedSource, maximumPixels: 160, quality: 0.6)
+        } else {
+            preview = encoded
+        }
         return AgentAttachment(name: name, kind: .image, mediaType: "image/jpeg", byteCount: encoded.count,
-            data: encoded, preview: try jpeg(previewSource, maximumPixels: 160, quality: 0.6))
+            data: encoded, preview: preview)
     }
 
     nonisolated private static func jpeg(_ source: CGImageSource, maximumPixels: Int, quality: Double) throws -> Data {
@@ -246,14 +258,128 @@ struct ClientAttachmentPreview: View {
         var id: String { rawValue }
     }
 
+    #if os(iOS)
+    private struct StoryShareSheetItem: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+    #endif
+
     let attachment: AgentAttachment
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @State private var displayMode: DocumentDisplayMode = .preview
     @State private var exportURL: URL?
+    @State private var exportFailed = false
+    #if os(iOS)
+    @State private var storyShareItem: StoryShareSheetItem?
+    #endif
 
     var body: some View {
+        if attachment.isImmersiveStory, let html = attachment.text {
+            immersiveStoryBody(html)
+        } else {
+            standardPreviewBody
+        }
+    }
+
+    @ViewBuilder
+    private func immersiveStoryBody(_ html: String) -> some View {
+        let charcoal = Color(red: 17 / 255.0, green: 17 / 255.0, blue: 16 / 255.0)
+        #if os(macOS)
+        ZStack(alignment: .topTrailing) {
+            charcoal
+            SandboxedDocumentWebView(
+                mode: .html(SandboxedDocumentWebView.normalizedHTML(html)),
+                dark: true,
+                isStory: true,
+                openExternalURL: handleStoryURL,
+                onStoryShareImage: presentStoryShareImage
+            )
+            .accessibilityIdentifier("attachmentPreview.storyWebView")
+
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .frame(width: 30, height: 30)
+                    .background(.white.opacity(0.10), in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
+                    }
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .padding(.top, 14)
+            .padding(.trailing, 14)
+            .accessibilityLabel("关闭")
+            .accessibilityIdentifier("attachmentPreview.storyClose")
+        }
+        .frame(minWidth: 460, idealWidth: 510, minHeight: 720, idealHeight: 790)
+        #else
+        ZStack(alignment: .topTrailing) {
+            charcoal.ignoresSafeArea()
+            SandboxedDocumentWebView(
+                mode: .html(SandboxedDocumentWebView.normalizedHTML(html)),
+                dark: true,
+                isStory: true,
+                openExternalURL: handleStoryURL,
+                onStoryShareImage: presentStoryShareImage
+            )
+            .ignoresSafeArea()
+            .accessibilityIdentifier("attachmentPreview.storyWebView")
+
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 32, height: 32)
+                    .background(.black.opacity(0.36), in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+                    }
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 26)
+            .padding(.trailing, 18)
+            .accessibilityLabel("关闭")
+            .accessibilityIdentifier("attachmentPreview.storyClose")
+        }
+        .preferredColorScheme(.dark)
+        .sheet(item: $storyShareItem) { payload in
+            StoryActivityShareSheet(items: [payload.image])
+                .ignoresSafeArea()
+        }
+        #endif
+    }
+
+    private func handleStoryURL(_ url: URL) {
+        openURL(url)
+        if url.scheme?.lowercased() == "momoagent" {
+            dismiss()
+        }
+    }
+
+    private func presentStoryShareImage(filename: String, data: Data) {
+        #if os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = filename.hasSuffix(".png") ? filename : "\(filename).png"
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let targetURL = panel.url else { return }
+            try? data.write(to: targetURL, options: .atomic)
+        }
+        #else
+        if let image = UIImage(data: data) {
+            storyShareItem = StoryShareSheetItem(image: image)
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var standardPreviewBody: some View {
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -277,6 +403,8 @@ struct ClientAttachmentPreview: View {
                         Label("分享", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityIdentifier("attachmentPreview.share")
+                } else {
+                    exportStatus
                 }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -292,7 +420,7 @@ struct ClientAttachmentPreview: View {
                 )
         }
         .background(MoMoPalette.canvas)
-        .onAppear { ensureExportFile() }
+        .task(id: attachment.id) { await prepareExportFile() }
         .onDisappear { cleanupExportFile() }
         #else
         NavigationStack {
@@ -326,21 +454,43 @@ struct ClientAttachmentPreview: View {
                         .accessibilityLabel("分享或导出文件")
                         .accessibilityIdentifier("attachmentPreview.share")
                     }
+                } else {
+                    ToolbarItem(placement: .topBarLeading) { exportStatus }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
             }
         }
-        .onAppear { ensureExportFile() }
+        .task(id: attachment.id) { await prepareExportFile() }
         .onDisappear { cleanupExportFile() }
         #endif
     }
 
-    private func ensureExportFile() {
-        if exportURL == nil {
-            exportURL = attachment.writeTemporaryExportFile()
+    @ViewBuilder private var exportStatus: some View {
+        if exportFailed {
+            Text("无法导出").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+        } else {
+            ProgressView().controlSize(.small).accessibilityLabel("正在准备导出")
         }
+    }
+
+    private func prepareExportFile() async {
+        guard !Task.isCancelled else { return }
+        cleanupExportFile()
+        exportFailed = false
+        let item = attachment
+        guard let url = await Task.detached(priority: .utility, operation: {
+            item.writeTemporaryExportFile()
+        }).value else {
+            if !Task.isCancelled { exportFailed = true }
+            return
+        }
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            return
+        }
+        exportURL = url
     }
 
     private func cleanupExportFile() {
@@ -351,7 +501,7 @@ struct ClientAttachmentPreview: View {
     }
 
     @ViewBuilder private var content: some View {
-        if let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
+        if attachment.kind == .image, let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
             GeometryReader { geometry in
                 image.resizable().scaledToFit()
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -382,6 +532,9 @@ struct ClientAttachmentPreview: View {
             VStack(spacing: 8) {
                 Text(attachment.name).phoneText(.heading)
                 Text(attachment.displaySize).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                if attachment.data != nil && exportURL != nil {
+                    Text("可分享或导出原文件").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -415,6 +568,53 @@ struct ClientAttachmentPreview: View {
     }
 }
 
+#if os(iOS)
+private struct StoryActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif
+
+extension View {
+    /// Presents immersive Story HTML attachments full-screen on iOS and borderless-chrome on macOS,
+    /// while presenting standard documents and images in the regular preview sheet.
+    @ViewBuilder
+    func clientAttachmentPreviewPresenter(_ attachment: Binding<AgentAttachment?>) -> some View {
+        #if os(iOS)
+        let storyBinding = Binding<AgentAttachment?>(
+            get: { attachment.wrappedValue?.isImmersiveStory == true ? attachment.wrappedValue : nil },
+            set: { newValue in
+                if newValue == nil, attachment.wrappedValue?.isImmersiveStory == true {
+                    attachment.wrappedValue = nil
+                } else if let newValue {
+                    attachment.wrappedValue = newValue
+                }
+            }
+        )
+        let sheetBinding = Binding<AgentAttachment?>(
+            get: { attachment.wrappedValue?.isImmersiveStory == false ? attachment.wrappedValue : nil },
+            set: { newValue in
+                if newValue == nil, attachment.wrappedValue?.isImmersiveStory == false {
+                    attachment.wrappedValue = nil
+                } else if let newValue {
+                    attachment.wrappedValue = newValue
+                }
+            }
+        )
+        self
+            .fullScreenCover(item: storyBinding) { ClientAttachmentPreview(attachment: $0) }
+            .sheet(item: sheetBinding) { ClientAttachmentPreview(attachment: $0) }
+        #else
+        self.sheet(item: attachment) { ClientAttachmentPreview(attachment: $0) }
+        #endif
+    }
+}
+
 #if os(macOS)
 private typealias SandboxedWebRepresentable = NSViewRepresentable
 #else
@@ -429,21 +629,23 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
 
     let mode: Mode
     let dark: Bool
+    var isStory: Bool = false
     var openExternalURL: (URL) -> Void = { _ in }
+    var onStoryShareImage: ((String, Data) -> Void)? = nil
 
     static func normalizedHTML(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
+        let header = raw.prefix(4_096)
+        let lower = header.lowercased()
         let hasViewport = lower.contains("name=\"viewport\"") || lower.contains("name='viewport'") || lower.contains("name=viewport")
         if hasViewport { return raw }
         let injectedMeta = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        if let headRange = raw.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+        if let headRange = header.range(of: "<head\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = raw
             copy.insert(contentsOf: injectedMeta, at: headRange.upperBound)
             return copy
         }
         if lower.contains("<html"),
-           let htmlRange = raw.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+           let htmlRange = header.range(of: "<html\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = raw
             copy.insert(contentsOf: "<head>\(injectedMeta)</head>", at: htmlRange.upperBound)
             return copy
@@ -460,7 +662,7 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(mode: mode, dark: dark, openExternalURL: openExternalURL)
+        Coordinator(mode: mode, dark: dark, openExternalURL: openExternalURL, onStoryShareImage: onStoryShareImage)
     }
 
     #if os(macOS)
@@ -480,6 +682,13 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
         if case .markdown = mode {
             configuration.userContentController.add(context.coordinator, name: "doc")
         }
+        if isStory {
+            configuration.userContentController.add(context.coordinator, name: "story")
+            #if os(iOS)
+            configuration.allowsInlineMediaPlayback = true
+            configuration.mediaTypesRequiringUserActionForPlayback = []
+            #endif
+        }
         let web = WKWebView(frame: .zero, configuration: configuration)
         configureAppearance(web)
         web.navigationDelegate = context.coordinator
@@ -491,13 +700,22 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
     private func updateWebView(_ web: WKWebView, context: Context) {
         configureAppearance(web)
         context.coordinator.openExternalURL = openExternalURL
+        context.coordinator.onStoryShareImage = onStoryShareImage
         context.coordinator.update(mode: mode, dark: dark)
     }
 
     private func configureAppearance(_ web: WKWebView) {
         #if os(iOS)
         web.overrideUserInterfaceStyle = dark ? .dark : .light
-        if case .markdown = mode {
+        if isStory {
+            let charcoal = UIColor(red: 17 / 255.0, green: 17 / 255.0, blue: 16 / 255.0, alpha: 1)
+            web.isOpaque = false
+            web.backgroundColor = charcoal
+            web.scrollView.backgroundColor = charcoal
+            web.underPageBackgroundColor = charcoal
+            web.scrollView.bounces = false
+            web.scrollView.contentInsetAdjustmentBehavior = .never
+        } else if case .markdown = mode {
             let canvas = UIColor(white: dark ? 22 / 255.0 : 250 / 255.0, alpha: 1)
             web.backgroundColor = canvas
             web.scrollView.backgroundColor = canvas
@@ -505,7 +723,9 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
         }
         #else
         web.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        if case .markdown = mode {
+        if isStory {
+            web.underPageBackgroundColor = NSColor(red: 17 / 255.0, green: 17 / 255.0, blue: 16 / 255.0, alpha: 1)
+        } else if case .markdown = mode {
             web.underPageBackgroundColor = NSColor(white: dark ? 22 / 255.0 : 250 / 255.0, alpha: 1)
         }
         #endif
@@ -515,6 +735,7 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
         coordinator.webView = nil
         web.navigationDelegate = nil
         web.configuration.userContentController.removeScriptMessageHandler(forName: "doc")
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "story")
         web.stopLoading()
     }
 
@@ -524,15 +745,22 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
         private var mode: Mode
         private var dark: Bool
         var openExternalURL: (URL) -> Void
+        var onStoryShareImage: ((String, Data) -> Void)?
         private var resourceDirectory: URL?
         private var markdownReady = false
         private var lastRenderedMarkdown: String?
         private var lastRenderedDark: Bool?
 
-        init(mode: Mode, dark: Bool, openExternalURL: @escaping (URL) -> Void) {
+        init(
+            mode: Mode,
+            dark: Bool,
+            openExternalURL: @escaping (URL) -> Void,
+            onStoryShareImage: ((String, Data) -> Void)? = nil
+        ) {
             self.mode = mode
             self.dark = dark
             self.openExternalURL = openExternalURL
+            self.onStoryShareImage = onStoryShareImage
         }
 
         func loadInitialContent() {
@@ -587,6 +815,19 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
             guard message.webView === webView, message.frameInfo.isMainFrame,
                   let body = message.body as? [String: Any],
                   let type = body["type"] as? String else { return }
+            if message.name == "story" {
+                if type == "shareImage",
+                   let dataURL = body["dataURL"] as? String,
+                   let data = Self.decodeImageDataURL(dataURL) {
+                    let rawName = (body["filename"] as? String)?
+                        .replacingOccurrences(of: "/", with: "-")
+                        .replacingOccurrences(of: ":", with: "-")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let filename = (rawName?.isEmpty == false) ? rawName! : "MoMo-Weekly.png"
+                    onStoryShareImage?(filename, data)
+                }
+                return
+            }
             switch type {
             case "ready":
                 markdownReady = true
@@ -598,6 +839,14 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
             default:
                 break
             }
+        }
+
+        private static func decodeImageDataURL(_ dataURL: String) -> Data? {
+            let prefixes = ["data:image/png;base64,", "data:image/jpeg;base64,"]
+            guard let prefix = prefixes.first(where: { dataURL.hasPrefix($0) }) else { return nil }
+            let encoded = String(dataURL.dropFirst(prefix.count))
+            guard !encoded.isEmpty, encoded.count <= 14_000_000 else { return nil }
+            return Data(base64Encoded: encoded, options: .ignoreUnknownCharacters)
         }
 
         private func forwardExternalLinkIfSafe(_ url: URL) {

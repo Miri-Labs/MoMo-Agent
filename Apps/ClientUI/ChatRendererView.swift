@@ -16,8 +16,18 @@ struct ChatScrollRequest: Equatable {
 @MainActor @Observable
 final class ComposerScroll {
     private(set) var revision = 0
+    @ObservationIgnored private(set) var bottomInset: CGFloat = 0
+    @ObservationIgnored var onBottomInsetChange: ((CGFloat) -> Void)?
 
     func requestLatest() { revision &+= 1 }
+
+    /// Updates CSS bottom clearance imperatively without triggering SwiftUI diffs or WKWebView frame resizes.
+    func setBottomInset(_ inset: CGFloat) {
+        let clamped = max(0, inset.rounded())
+        guard abs(bottomInset - clamped) > 0.5 else { return }
+        bottomInset = clamped
+        onBottomInsetChange?(clamped)
+    }
 }
 
 /// Offline presentation surface. It cannot execute agent tools or access provider configuration.
@@ -33,6 +43,7 @@ struct ChatRendererView: View {
     var onAttachment: (UUID) -> Void = { _ in }
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
+    var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -57,12 +68,12 @@ struct ChatRendererView: View {
                 plainTranscript
             } else {
                 ZStack(alignment: .top) {
-                    ChatWebSurface(snapshot: snapshot, scrollRequest: scrollRequest, dark: colorScheme == .dark,
+                    ChatWebSurface(snapshot: snapshot, scrollRequest: scrollRequest, composerScroll: composerScroll, dark: colorScheme == .dark,
                         reduceMotion: reduceMotion, scale: fontSize / Double(PhoneTextStyle.body.size), headerInset: headerInset, active: isChatVisible && scenePhase == .active,
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, dismissKeyboard: onDismissKeyboard)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -96,12 +107,35 @@ struct ChatRendererView: View {
         #else
         let bubbleFontSize: CGFloat = 16
         #endif
-        let markers = snapshot.nativeTimestampMarkers()
+        // During transient cold-launch placeholder before ChatWKWebView paints, render ONLY the
+        // tail viewport window (25 messages) instead of diffing 900+ SwiftUI rows & DateFormatters
+        // on the Main Thread while WebKit and 3rd-party IMEs boot. Full history remains available
+        // if renderingFailed falls back permanently or when jumping to a focused target message.
+        let displayMessages: ArraySlice<ChatRenderSnapshot.Message> = (renderingFailed || snapshot.focus != nil)
+            ? snapshot.messages[...]
+            : snapshot.messages.suffix(25)
+        let markers = snapshot.nativeTimestampMarkers(for: displayMessages)
         return GeometryReader { geometry in
             ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(Array(snapshot.messages.enumerated()), id: \.element.id) { index, message in
+                    if renderingFailed, snapshot.hasOlderMessages, let onLoadOlder {
+                        Button(action: onLoadOlder) {
+                            if snapshot.loadingOlderMessages {
+                                ProgressView().controlSize(.small)
+                            } else if snapshot.olderMessagesError != nil {
+                                Text("加载更早消息失败 · 点击重试", bundle: AppLanguage.resourceBundle)
+                            } else {
+                                Text("加载更早消息", bundle: AppLanguage.resourceBundle)
+                            }
+                        }
+                        .disabled(snapshot.loadingOlderMessages)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(Array(displayMessages.enumerated()), id: \.element.id) { index, message in
                         let body = message.blocks.filter { $0.type == "text" }.compactMap(\.text).joined()
                         let text = body.isEmpty ? message.blocks.filter { $0.type == "attachment" }.compactMap(\.name).joined(separator: "\n") : body
                         if !text.isEmpty {
@@ -327,6 +361,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
 
     let snapshot: ChatRenderSnapshot
     let scrollRequest: ChatScrollRequest
+    let composerScroll: ComposerScroll?
     let dark: Bool
     let reduceMotion: Bool
     let scale: Double
@@ -342,6 +377,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let attachment: (UUID) -> Void
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
+    let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
 
     func makeCoordinator() -> ChatWebCoordinator {
@@ -352,7 +388,14 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.attachment = attachment
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
+        coordinator.onLoadOlder = loadOlder
         coordinator.onDismissKeyboard = dismissKeyboard
+        if let composerScroll {
+            coordinator.setBottomInset(composerScroll.bottomInset)
+            composerScroll.onBottomInsetChange = { [weak coordinator] inset in
+                coordinator?.setBottomInset(inset)
+            }
+        }
         return coordinator
     }
 
@@ -437,7 +480,15 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.attachment = attachment
         context.coordinator.retryMessage = retryMessage
         context.coordinator.quickReply = quickReply
+        context.coordinator.onLoadOlder = loadOlder
         context.coordinator.onDismissKeyboard = dismissKeyboard
+        if let composerScroll {
+            let coordinator = context.coordinator
+            coordinator.setBottomInset(composerScroll.bottomInset)
+            composerScroll.onBottomInsetChange = { [weak coordinator] inset in
+                coordinator?.setBottomInset(inset)
+            }
+        }
         if !active { context.coordinator.setActive(false) }
         context.coordinator.update(.init(snapshot: snapshot, appearance: .init(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)), scrollRequest: scrollRequest)
         if active { context.coordinator.setActive(true) }
@@ -558,6 +609,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var attachment: (UUID) -> Void = { _ in }
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
+    var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
@@ -595,6 +647,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     private var sending = false
     private var pendingScroll: ChatScrollRequest?
     private var sentScroll: ChatScrollRequest?
+    private var bottomInset: CGFloat = 0
+    private var sentBottomInset: CGFloat = 0
     private var lastFlushTime: ContinuousClock.Instant?
     private var coalescedFlushTask: Task<Void, Never>?
 
@@ -644,6 +698,23 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
     #endif
 
+    func setBottomInset(_ inset: CGFloat) {
+        let clamped = max(0, inset.rounded())
+        bottomInset = clamped
+        applyBottomInsetIfNeeded()
+    }
+
+    private func applyBottomInsetIfNeeded() {
+        guard active, ready, let webView, abs(bottomInset - sentBottomInset) > 0.5 else { return }
+        let target = bottomInset
+        sentBottomInset = target
+        webView.callAsyncJavaScript(
+            "if (window.MoMoChat?.setBottomInset) window.MoMoChat.setBottomInset(px);",
+            arguments: ["px": Double(target)],
+            in: nil, in: .page, completionHandler: nil
+        )
+    }
+
     func setActive(_ value: Bool) {
         let resumed = value && !active
         let suspended = !value && active
@@ -670,6 +741,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                         "if (window.MoMoChat?.setSuspended) window.MoMoChat.setSuspended(false);",
                         arguments: [:], in: nil, in: .page, completionHandler: nil
                     )
+                    applyBottomInsetIfNeeded()
                 }
                 flush()
             }
@@ -697,7 +769,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         #endif
         coalescedFlushTask?.cancel(); coalescedFlushTask = nil
         reloads += 1; needsReload = false; ready = false; sending = false
-        documentID = UUID(); sent = nil; sentScroll = nil; didRender = false; lastFlushTime = nil
+        documentID = UUID(); sent = nil; sentScroll = nil; sentBottomInset = 0; didRender = false; lastFlushTime = nil
         recoveryNavigation = webView.loadFileURL(resourceDirectory.appendingPathComponent("index.html"), allowingReadAccessTo: resourceDirectory)
     }
 
@@ -713,6 +785,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
               previous.snapshot.waitingForReply == next.snapshot.waitingForReply,
               previous.snapshot.firstUnreadMessageID == next.snapshot.firstUnreadMessageID,
               previous.snapshot.chatEntryReady == next.snapshot.chatEntryReady,
+              previous.snapshot.hasOlderMessages == next.snapshot.hasOlderMessages,
+              previous.snapshot.loadingOlderMessages == next.snapshot.loadingOlderMessages,
+              previous.snapshot.olderMessagesError == next.snapshot.olderMessagesError,
               previous.snapshot.messages.count == next.snapshot.messages.count,
               let prevLast = previous.snapshot.messages.last,
               let nextLast = next.snapshot.messages.last,
@@ -834,7 +909,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.webView === webView, message.frameInfo.isMainFrame, let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
-        case "ready": ready = true; flush()
+        case "ready": ready = true; applyBottomInsetIfNeeded(); flush()
         case "retryMessage":
             if let value = body["value"] as? [String: String], let raw = value["turnID"], let id = UUID(uuidString: raw),
                let snapshot = pending?.snapshot, value["sessionID"] == snapshot.sessionID,
@@ -889,6 +964,12 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                let snapshot = pending?.snapshot ?? sent?.snapshot,
                value["sessionID"] == snapshot.sessionID {
                 quickReply(rawText)
+            }
+        case "loadOlder":
+            if let value = body["value"] as? [String: Any],
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               value["sessionID"] as? String == snapshot.sessionID {
+                onLoadOlder?()
             }
         case "link":
             if let text = body["value"] as? String, let url = URL(string: text) {

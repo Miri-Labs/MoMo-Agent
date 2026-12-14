@@ -21,31 +21,39 @@ extension RecordingStore {
             refreshObservation: true)
     }
 
-    private func pendingByteSummary() throws -> (pendingChunkCount: Int, pendingBytes: Int64) {
-        let aggregate = try database.rows("""
-            SELECT COUNT(*), COALESCE(SUM(byte_count), 0), SUM(CASE WHEN byte_count IS NULL THEN 1 ELSE 0 END)
-            FROM chunks WHERE state='ready'
-            """) { row in
-            (
-                count: Int(sqlite3_column_int64(row, 0)),
-                knownBytes: sqlite3_column_int64(row, 1),
-                missingCount: sqlite3_column_int64(row, 2)
-            )
-        }.first ?? (count: 0, knownBytes: 0, missingCount: 0)
-        guard aggregate.missingCount > 0 else {
-            return (aggregate.count, aggregate.knownBytes)
+    public func pendingByteSummary() throws -> (pendingChunkCount: Int, pendingBytes: Int64) {
+        func readAggregate() throws -> (count: Int, knownBytes: Int64, missingCount: Int64) {
+            try database.rows("""
+                SELECT COUNT(*), COALESCE(SUM(byte_count), 0), COALESCE(SUM(CASE WHEN byte_count IS NULL THEN 1 ELSE 0 END), 0)
+                FROM chunks WHERE state='ready'
+                """) { row in
+                (
+                    count: Int(sqlite3_column_int64(row, 0)),
+                    knownBytes: sqlite3_column_int64(row, 1),
+                    missingCount: sqlite3_column_int64(row, 2)
+                )
+            }.first ?? (count: 0, knownBytes: 0, missingCount: 0)
         }
-        let legacyRows = try database.rows(
-            "SELECT rowid, envelope FROM chunks WHERE state='ready' AND byte_count IS NULL"
-        ) { (sqlite3_column_int64($0, 0), RecordingDatabase.data($0, 1)) }
-        noteColdStatusDecodedRows(legacyRows.count)
-        var totalBytes = aggregate.knownBytes
-        try backfillChunkMetadata(legacyRows) { metadata in
-            let sum = totalBytes.addingReportingOverflow(metadata.byteCount)
-            guard !sum.overflow else { throw RecordingReconciliationError.responseMismatch }
-            totalBytes = sum.partialValue
+        // Lock-free fast path in steady state when all ready rows already have indexed byte_count.
+        let fast = try readAggregate()
+        guard fast.missingCount > 0 else {
+            return (fast.count, fast.knownBytes)
         }
-        return (aggregate.count, totalBytes)
+        // Read legacy rows, backfill validated metadata, and re-aggregate atomically.
+        return try database.transaction {
+            let legacyRows = try database.rows(
+                "SELECT rowid, envelope FROM chunks WHERE state='ready' AND byte_count IS NULL"
+            ) { (sqlite3_column_int64($0, 0), RecordingDatabase.data($0, 1)) }
+            noteColdStatusDecodedRows(legacyRows.count)
+            if !legacyRows.isEmpty {
+                try backfillChunkMetadata(legacyRows) { _ in }
+            }
+            let refreshed = try readAggregate()
+            guard refreshed.missingCount == 0, refreshed.knownBytes >= 0 else {
+                throw RecordingReconciliationError.responseMismatch
+            }
+            return (refreshed.count, refreshed.knownBytes)
+        }
     }
 
     public func queueSummary(sessionID: UUID?) throws -> RecordingQueueSummary {

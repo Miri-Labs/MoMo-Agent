@@ -204,9 +204,12 @@ public actor RecordingStore {
             "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?",
             [.text(sessionID.uuidString), .text(epochID.uuidString)]
         ) { sqlite3_column_int64($0, 0) }.first ?? 0
-        let legacyRows = try database.rows(
-            "SELECT rowid, envelope FROM chunks WHERE session_id=? AND (epoch_id IS NULL OR frame_end IS NULL)",
-            [.text(sessionID.uuidString)]
+        let legacyRows = try database.rows("""
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id IS NULL
+            UNION ALL
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id=? AND frame_end IS NULL
+            """,
+            [.text(sessionID.uuidString), .text(sessionID.uuidString), .text(epochID.uuidString)]
         ) { (sqlite3_column_int64($0, 0), RecordingDatabase.data($0, 1)) }
         guard !legacyRows.isEmpty else { return indexedMax }
         sealedEndFrameDecodedRows += legacyRows.count
@@ -239,6 +242,9 @@ public actor RecordingStore {
             for (rowID, envelopeData) in rows {
                 let envelope = try decoder.decode(ChunkMetadataEnvelope.self, from: envelopeData)
                 let metadata = try decoder.decode(ChunkIndexMetadata.self, from: envelope.manifestData)
+                guard metadata.byteCount > 0 else {
+                    throw RecordingDatabaseError(code: SQLITE_CORRUPT, message: "Invalid chunk byteCount during metadata backfill")
+                }
                 try database.execute(
                     "UPDATE chunks SET epoch_id=?, frame_end=?, byte_count=? WHERE rowid=?",
                     [
@@ -308,7 +314,7 @@ public actor RecordingStore {
                   let library = UUID(uuidString: RecordingDatabase.text(row, 1)) else {
                 throw RecordingDatabaseError(code: SQLITE_CORRUPT, message: "Invalid receiver identity")
             }
-            return (device, library)
+            return (deviceID: device, libraryInstanceID: library)
         }.first
     }
 

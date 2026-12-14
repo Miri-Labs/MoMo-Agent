@@ -18,6 +18,64 @@ import XCTest
         while !(await condition()), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(2)) }
         let satisfied = await condition(); XCTAssertTrue(satisfied)
     }
+    func testSnapshotContinuesRunHistoryButSubscribesFromFirstPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "old-active", "session_id": root, "status": "running"])
+        await wire.pushRun(["run_id": "older", "session_id": root, "status": "completed"])
+        await wire.pushRun(["run_id": "newest", "session_id": root, "status": "running"])
+        await wire.appendMessage("first page", run: "older")
+        await wire.paginateSnapshot()
+        await wire.holdSnapshots([2])
+        await wire.commitDuringSnapshot()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 2 }
+        try await eventually { store.messages.last?.content == "between snapshot and subscribe" }
+        let subscriptions = await wire.subscriptions
+        XCTAssertEqual(subscriptions, [4])
+        XCTAssertEqual(store.messages.map(\.content), ["first page", "between snapshot and subscribe"])
+        XCTAssertEqual(store.eventCursor, 5, "Neither opening chat nor SSE may wait for run history")
+        await wire.pushRun(["run_id": "old-active", "session_id": root, "status": "completed"])
+        try await eventually { store.eventCursor == 6 }
+        await wire.holdSnapshots([])
+        try await eventually { store.sharedRuns.contains { $0.runID == "older" } }
+        XCTAssertEqual(store.sharedRuns.first { $0.runID == "old-active" }?.status, "completed")
+        XCTAssertEqual(store.eventCursor, 6)
+    }
+
+    func testBackgroundSnapshotResumesHistoryAfterReopenWithoutMovingSSEAnchor() async throws {
+        let (wire, store, file, client) = try fixture()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "older", "session_id": root, "status": "completed"])
+        await wire.appendMessage("delivery", run: "older")
+        await wire.paginateSnapshot()
+        _ = try await store.refreshInboxInBackground()
+        let reads = await wire.snapshots
+        XCTAssertEqual(reads, 1)
+        await wire.appendMessage("after snapshot")
+        let reopened = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        reopened.foreground()
+        defer { reopened.background() }
+        try await eventually { reopened.eventCursor == 3 }
+        try await eventually { reopened.sharedRuns.contains { $0.runID == "older" } }
+        let subscriptions = await wire.subscriptions
+        XCTAssertEqual(subscriptions, [2])
+        XCTAssertEqual(reopened.messages.map(\.content), ["delivery", "after snapshot"])
+    }
+
+    func testSnapshotRejectsNonAdvancingRunContinuation() async throws {
+        let (wire, _, _, client) = try fixture()
+        await wire.paginateSnapshot(repeatCursor: true)
+        let first = try await client.conversationSnapshot()
+        do {
+            _ = try await client.conversationSnapshot(runsBefore: try XCTUnwrap(first.runsBefore))
+            XCTFail("A repeated continuation must not loop or acknowledge a partial snapshot")
+        } catch AgentClientError.invalidResponse {}
+        let reads = await wire.snapshots
+        XCTAssertEqual(reads, 2)
+    }
+
     func testBackgroundRefreshPersistsUnreadReplyWithoutSendingDraftOrStartingSubscription() async throws {
         let (wire, store, file, client) = try fixture()
         store.setDraft("未发送的草稿")
@@ -39,6 +97,609 @@ import XCTest
         try await eventually { await wire.streams.count == 1 }
         await wire.appendMessage("还有一条")
         try await eventually { restored.messages.count == 2 }
+    }
+
+    func testInboxCatchUpFillsCachedChatBeforeLiveHandshakeAndDedupesReplay() async throws {
+        let (wire, store, file, client) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        store.setDraft("keep this draft")
+        await wire.appendMessage("notification reply")
+        await wire.setHoldSubscriptionHandshake(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions == [cursor] }
+
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+        await store.catchUpInbox()
+        let openStreams = await wire.streams.count
+        XCTAssertEqual(openStreams, 0)
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "notification reply"])
+        XCTAssertEqual(store.eventCursor, cursor, "Message catch-up must not consume SSE replay")
+        XCTAssertEqual(store.acknowledgedReadSequence, 0)
+
+        await wire.setHoldSubscriptionHandshake(false)
+        try await eventually { (store.eventCursor ?? 0) > cursor }
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "notification reply"])
+        store.background()
+        let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(restored.messages.map(\.content), ["cached", "notification reply"])
+        XCTAssertEqual(restored.draft, "keep this draft")
+        let requests = await wire.requests
+        XCTAssertFalse(requests.contains { $0.httpMethod == "POST" })
+    }
+
+    func testNotificationCatchUpDoesNotWaitForAStalledForegroundPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        await wire.setHoldInboxPage(true)
+        await wire.setHoldSubscriptionHandshake(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions == [cursor] }
+        let foregroundRead = Task { await store.catchUpInbox() }
+        try await eventually { await wire.inboxPageIsHeld }
+        await wire.appendMessage("tap target")
+        let lastMessageID = await wire.lastMessageID()
+        let target = try XCTUnwrap(lastMessageID)
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+
+        let tap = Task { await store.catchUpInbox(throughMessageID: target) }
+        // Leave both the stale foreground page and live handshake blocked.
+        try await eventually { store.messages.last?.id == target }
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "tap target"])
+        await wire.setHoldInboxPage(false)
+        await foregroundRead.value
+        await tap.value
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+        XCTAssertEqual(store.eventCursor, cursor)
+        let streams = await wire.streams
+        XCTAssertTrue(streams.isEmpty)
+        let reads = await wire.requests.compactMap { request in
+            request.httpMethod == "GET" ? request.url?.lastPathComponent : nil
+        }.filter { ["messages", "snapshot"].contains($0) }
+        XCTAssertEqual(reads, ["snapshot", "messages", "snapshot"])
+    }
+
+    func testLatestNotificationDoesNotWaitForSupersededTapSnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = store.eventCursor
+        await wire.holdSnapshots([2])
+        await wire.appendMessage("first tap")
+        let firstID = await wire.lastMessageID()
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(firstID))
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 2 }
+
+        await wire.appendMessage("newest tap")
+        let latestID = await wire.lastMessageID()
+        let latest = try XCTUnwrap(latestID)
+        store.requestNotificationCatchUp(throughMessageID: latest)
+
+        // Never release the old wire response: only the new tap can fetch the latest reply.
+        try await eventually { store.messages.last?.id == latest }
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "first tap", "newest tap"])
+        XCTAssertEqual(store.eventCursor, cursor)
+        let snapshots = await wire.snapshots
+        XCTAssertEqual(snapshots, 3)
+    }
+
+    func testColdNotificationPreservesReplayWhenSubscriptionSnapshotWins() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        await wire.holdSnapshots([1, 2])
+        await wire.setHoldSubscriptionHandshake(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 1 }
+        await wire.appendMessage("tapped reply")
+        let lastID = await wire.lastMessageID()
+        let target = try XCTUnwrap(lastID)
+        let root = await wire.root
+        await wire.pushRun(["run_id": "other", "session_id": root, "status": "running"])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": "other", "delta": "still streaming"])
+        let tap = Task { await store.catchUpInbox(throughMessageID: target) }
+        try await eventually { await wire.snapshots == 2 }
+
+        await wire.holdSnapshots([2])
+        try await eventually { await wire.subscriptions == [1] }
+        await wire.holdSnapshots([])
+        await tap.value
+        XCTAssertEqual(store.messages.last?.id, target)
+        XCTAssertEqual(store.eventCursor, 1)
+        await wire.setHoldSubscriptionHandshake(false)
+        try await eventually { store.sharedRunReplies["other"]?.partial == "still streaming" }
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+    }
+
+    func testNotificationFindsOlderTargetOutsideColdSnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(100)
+        await wire.appendMessage("tapped reply")
+        let target = await wire.lastMessageID()
+        await wire.seed(51)
+
+        await store.catchUpInbox(throughMessageID: try XCTUnwrap(target))
+
+        XCTAssertEqual(store.messages.first { $0.id == target }?.content, "tapped reply")
+        XCTAssertEqual(store.messageCursor, 152)
+        XCTAssertEqual(store.eventCursor, 152)
+        XCTAssertTrue(store.hasOlderMessages)
+        let historyReads = await wire.requests.filter { $0.url?.query?.contains("before=") == true }
+        XCTAssertEqual(historyReads.count, 1)
+    }
+
+    func testNotificationReachesTargetBeyondForegroundPageBudget() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        await wire.seed(301)
+        await wire.appendMessage("tapped reply")
+        let target = await wire.lastMessageID()
+        await wire.appendMessage("newer reply")
+
+        await store.catchUpInbox(throughMessageID: try XCTUnwrap(target))
+
+        XCTAssertEqual(store.messages.first { $0.id == target }?.content, "tapped reply")
+        XCTAssertEqual(store.messages.last?.content, "newer reply")
+        XCTAssertEqual(store.eventCursor, cursor)
+    }
+
+    func testNotificationSettlesRunWhileForegroundPageIsStalled() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "other-device"
+        await wire.appendMessage("question", role: "user", run: run)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "waiting_for_approval",
+                            "pending_controls": [["prompt_id": "old", "kind": "approval", "choices": ["once", "deny"]]]])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run, "delta": "partial"])
+        await wire.pauseReplayHere()
+        await wire.appendMessage("final", run: run)
+        let target = await wire.lastMessageID()
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "completed"])
+        await wire.setHoldInboxPage(true)
+        let foregroundRead = Task { await store.catchUpInbox() }
+        try await eventually { await wire.inboxPageIsHeld }
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.sharedRunReplies[run]?.partial == "partial" }
+        XCTAssertEqual(store.sharedRuns.first?.pendingControls?.first?.promptID, "old")
+        let cursor = store.eventCursor
+
+        let targetID = try XCTUnwrap(target)
+        let tap = Task { await store.catchUpInbox(throughMessageID: targetID) }
+        try await eventually { store.messages.contains { $0.id == targetID } }
+        await wire.setHoldInboxPage(false)
+        await foregroundRead.value
+        await tap.value
+
+        XCTAssertEqual(store.messages.map(\.content), ["question", "final"])
+        XCTAssertEqual(store.sharedRuns.first?.status, "completed")
+        XCTAssertNil(store.sharedRuns.first?.pendingControls)
+        XCTAssertNil(store.sharedRunReplies[run])
+        XCTAssertEqual(store.eventCursor, cursor)
+    }
+
+    func testInboxCatchUpKeepsCacheOfflineAndCanRetry() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("reply while offline")
+        await wire.setLinkDown(true)
+        await store.catchUpInbox()
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+
+        await wire.setLinkDown(false)
+        await store.catchUpInbox()
+        XCTAssertEqual(store.messages.map(\.content), ["cached", "reply while offline"])
+    }
+
+    func testNotificationRetriesTargetAfterOfflineTapWithoutWaitingForLiveReplay() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = store.eventCursor
+        await wire.appendMessage("tapped while offline")
+        let target = await wire.lastMessageID()
+        await wire.seed(60)
+        let requestsBeforeTap = await wire.requests.count
+        await wire.setLinkDown(true)
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(target))
+        try await eventually { await wire.requests.count > requestsBeforeTap }
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertNil(store.nextConnectionAttempt)
+
+        await wire.setLinkDown(false)
+        store.retryPendingNotificationCatchUp()
+        try await eventually { store.messages.contains { $0.id == target } }
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+        XCTAssertEqual(store.eventCursor, cursor)
+        let requests = await wire.requests
+        XCTAssertEqual(requests.filter { $0.url?.query?.contains("before=") == true }.count, 1)
+        XCTAssertTrue(requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+
+    func testNotificationRetriesWhenRouteRebindCancelsItsFirstSnapshot() async throws {
+        let (wire, store, _, client) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let cursor = try XCTUnwrap(store.eventCursor)
+        await wire.appendMessage("tapped reply")
+        let target = await wire.lastMessageID()
+        await wire.setHoldSubscriptionHandshake(true)
+        await wire.holdSnapshots([2])
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.subscriptions == [cursor] }
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(target))
+        try await eventually { await wire.snapshots == 2 }
+        XCTAssertEqual(store.messages.map(\.content), ["cached"])
+
+        try store.rebindConnection(store.connection, client: client)
+        try await eventually { store.messages.contains { $0.id == target } }
+        let snapshots = await wire.snapshots
+        let streams = await wire.streams
+        XCTAssertEqual(snapshots, 3)
+        XCTAssertTrue(streams.isEmpty)
+        XCTAssertEqual(store.eventCursor, cursor)
+        XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+    }
+
+    func testNotificationSettlesWaitingForInputQuestionWithoutRefetchLoop() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "clarify-run"
+        await wire.appendMessage("book flight", role: "user", run: run)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run, "delta": "drafting question..."])
+        await wire.pauseReplayHere()
+        await wire.appendMessage("Which date do you prefer?", run: run)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "waiting_for_input", "wait_reason": "clarify", "execution_generation": 1])
+
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.sharedRunReplies[run]?.partial == "drafting question..." }
+        let cursor = store.eventCursor
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+        XCTAssertEqual(store.sharedRuns.first(where: { $0.runID == run })?.status, "waiting_for_input")
+        XCTAssertNil(store.sharedRunReplies[run], "Committed question must clear stale streaming partial")
+        XCTAssertEqual(store.eventCursor, cursor)
+
+        let snapshotsAfterSettle = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSettle, "Settled waiting_for_input tap must not re-fetch snapshots")
+    }
+
+    func testNotificationSettlesFailedRunAndBlocksStaleRunningReplay() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "failed-run"
+        await wire.appendMessage("do risky task", role: "user", run: run)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run, "delta": "working..."])
+        await wire.pauseReplayHere()
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        await wire.appendMessage("Task failed durably.", run: run)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "failed", "error": "boom", "execution_generation": 1])
+
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.sharedRunReplies[run]?.partial == "working..." }
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+
+        XCTAssertEqual(store.sharedRuns.first(where: { $0.runID == run })?.status, "failed")
+        XCTAssertNil(store.sharedRunReplies[run])
+
+        // Replaying an older non-terminal run update from the same generation must not revert failed -> running.
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(store.sharedRuns.first(where: { $0.runID == run })?.status, "failed")
+
+        let snapshotsAfterSettle = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSettle)
+    }
+
+    func testNotificationClearsPendingForReopenedRunAfterAuthoritativeSnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "reopened-run"
+        await wire.appendMessage("Original clarifying question?", run: run)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        // User answered on Mac so the same run_id is active again when tapping the older question push.
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "started", "execution_generation": 2])
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+
+        let snapshotsAfterSettle = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSettle, "Authoritative snapshot landing the tapped message must stop retry loops even when its run reopened")
+    }
+
+    func testStaleAndMissingNotificationIDsExhaustCleanlyWithoutRepeatFetches() async throws {
+        let (wire, store, _, client) = try fixture()
+        await wire.appendMessage("very old notification")
+        let rawStaleID = await wire.lastMessageID()
+        let staleID = try XCTUnwrap(rawStaleID)
+        await wire.seed(410)
+
+        var staleOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: staleID) { staleOutcomes.append($0) }
+        try await eventually { staleOutcomes == [.exhausted] }
+
+        let snapshotsAfterExhaust = await wire.snapshots
+        let beforeReadsAfterExhaust = await wire.requests.filter { $0.url?.query?.contains("before=") == true }.count
+        let messageCountAfterExhaust = store.messages.count
+        XCTAssertEqual(snapshotsAfterExhaust, 1)
+        XCTAssertEqual(beforeReadsAfterExhaust, 3, "Stale notification lookback must stop at 3 pages")
+
+        // Subsequent foreground/reconnect/rebind retries must not trigger more snapshots or unbounded memory growth.
+        store.retryPendingNotificationCatchUp()
+        try store.rebindConnection(store.connection, client: client)
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsLater = await wire.snapshots
+        let beforeReadsLater = await wire.requests.filter { $0.url?.query?.contains("before=") == true }.count
+        XCTAssertEqual(snapshotsLater, snapshotsAfterExhaust)
+        XCTAssertEqual(beforeReadsLater, beforeReadsAfterExhaust)
+        XCTAssertEqual(store.messages.count, messageCountAfterExhaust)
+
+        // Missing ID on a short history exhausts immediately with zero before= pages.
+        let (shortWire, shortStore, _, _) = try fixture()
+        await shortWire.seed(10)
+        var missingOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        shortStore.requestNotificationCatchUp(throughMessageID: "deleted-message-id") { missingOutcomes.append($0) }
+        try await eventually { missingOutcomes == [.exhausted] }
+        let shortSnapshots = await shortWire.snapshots
+        let shortBeforeReads = await shortWire.requests.filter { $0.url?.query?.contains("before=") == true }.count
+        XCTAssertEqual(shortSnapshots, 1)
+        XCTAssertEqual(shortBeforeReads, 0)
+        shortStore.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(20))
+        let shortSnapshotsLater = await shortWire.snapshots
+        XCTAssertEqual(shortSnapshotsLater, 1)
+    }
+
+    func testNotificationRebindBeforeObservingRestartsInFlightCatchUp() async throws {
+        let (wire, store, _, client) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("tapped before observing")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.holdSnapshots([2])
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+
+        // Rebind while observing == nil (e.g. cold/inactive wake route promotion).
+        try store.rebindConnection(store.connection, client: client)
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+        let snapshots = await wire.snapshots
+        XCTAssertEqual(snapshots, 3)
+    }
+
+    func testNotificationSnapshotAtCurrentCursorRestoresConnectionForOlderPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(39)
+        await wire.appendMessage("older tapped reply")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.seed(110)
+        try await store.refreshInboxInBackground()
+        XCTAssertFalse(store.messages.contains { $0.id == target })
+
+        // Force unavailable state while eventCursor already matches the latest server cursor.
+        store.recordConnectionFailure(AgentClientError.http(status: 501, code: nil, message: nil))
+        XCTAssertEqual(store.connectionState, .unavailable)
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+    }
+
+    func testPassiveSSESettlingPendingNotificationClearsItAndHeartbeatRetriesTransientFailure() async throws {
+        // 1. Passive SSE delivery after an offline tap clears pending notification without extra snapshot.
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("arrived via sse")
+        let rawSSETarget = await wire.lastMessageID()
+        let sseTarget = try XCTUnwrap(rawSSETarget)
+        let requestsBeforeTap = await wire.requests.count
+        await wire.setLinkDown(true)
+        var sseOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: sseTarget) { sseOutcomes.append($0) }
+        try await eventually { await wire.requests.count > requestsBeforeTap }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(sseOutcomes.isEmpty)
+
+        await wire.setLinkDown(false)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { sseOutcomes == [.satisfied] }
+        let snapshotsAfterSSE = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSSE)
+
+        // 2. Transient socket error while foreground .ready retries automatically on liveConnectionConfirmed (heartbeat).
+        let (wire2, store2, _, _) = try fixture()
+        await wire2.appendMessage("cached")
+        try await store2.refreshInboxInBackground()
+        store2.foreground()
+        defer { store2.background() }
+        try await eventually { await wire2.streams.count == 1 && store2.connectionState == .ready }
+        await wire2.appendMessage("missed during socket blip", broadcast: false)
+        let rawRetryTarget = await wire2.lastMessageID()
+        let retryTarget = try XCTUnwrap(rawRetryTarget)
+        await wire2.failNextSnapshot(with: .networkConnectionLost)
+
+        var retryOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store2.requestNotificationCatchUp(throughMessageID: retryTarget) { retryOutcomes.append($0) }
+        try await eventually { await wire2.snapshots == 2 }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(retryOutcomes.isEmpty)
+        XCTAssertEqual(store2.connectionState, .ready)
+
+        await wire2.heartbeat()
+        try await eventually { retryOutcomes == [.satisfied] }
+        XCTAssertTrue(store2.messages.contains { $0.id == retryTarget })
+    }
+
+    func testSupersededNotificationTapCancelsInFlightNotificationOlderPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("old tap target")
+        let rawOldTarget = await wire.lastMessageID()
+        let oldTarget = try XCTUnwrap(rawOldTarget)
+        await wire.seed(60)
+        await wire.setHoldBeforePage(true)
+
+        store.requestNotificationCatchUp(throughMessageID: oldTarget)
+        try await eventually { await wire.beforePageIsHeld }
+
+        await wire.appendMessage("fresh tap target")
+        let rawFreshTarget = await wire.lastMessageID()
+        let freshTarget = try XCTUnwrap(rawFreshTarget)
+        var freshOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: freshTarget) { freshOutcomes.append($0) }
+
+        // Never release the stalled before= page from the superseded tap.
+        try await eventually { freshOutcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == freshTarget })
+        await wire.setHoldBeforePage(false)
+    }
+
+    func testCachedBriefingNotificationSettlesImmediatelyWithoutNetworkRequest() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("Morning briefing summary", sourceKey: "dream-briefing:2026-12-14")
+        let rawBriefingID = await wire.lastMessageID()
+        let briefingID = try XCTUnwrap(rawBriefingID)
+        try await store.refreshInboxInBackground()
+        let requestsBefore = await wire.requests.count
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: briefingID) { outcomes.append($0) }
+        XCTAssertEqual(outcomes, [.satisfied])
+        let requestsAfter = await wire.requests.count
+        XCTAssertEqual(requestsAfter, requestsBefore)
+    }
+
+    func testCatchUpSocketFailureDoesNotBackOffPendingSends() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        XCTAssertEqual(store.connectionState, .ready)
+        await wire.failNextInboxRead(with: .networkConnectionLost)
+
+        await store.catchUpInbox()
+
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertNil(store.nextConnectionAttempt)
+        store.setDraft("send despite catch-up failure")
+        let id = try store.enqueue()
+        await store.refresh()
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == id })?.admittedAt)
+    }
+
+    func testNotificationCatchUpSettlesStreamingReplyBeforeLiveHandshake() async throws {
+        let (wire, store, file, client) = try fixture()
+        await wire.keepPostStreaming()
+        store.foreground()
+        try await eventually { await wire.streams.count == 1 }
+        store.setDraft("start while open")
+        let id = try store.enqueue()
+        await store.refresh(userInitiated: true)
+        let run = try XCTUnwrap(store.tasks.first(where: { $0.id == id })?.run)
+        try await eventually { store.tasks.first(where: { $0.id == id })?.reply?.partial == "first token" }
+        store.background()
+        try await eventually { await wire.streams.isEmpty }
+        let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        let cursor = try XCTUnwrap(restored.eventCursor)
+        XCTAssertEqual(restored.tasks.first(where: { $0.id == id })?.reply?.partial, "first token")
+
+        let root = await wire.root
+        await wire.pushRun(["run_id": run.runID, "session_id": root, "status": "running"])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run.runID, "delta": "old partial"])
+        await wire.appendMessage("final reply", run: run.runID)
+        await wire.pushRun(["run_id": run.runID, "session_id": root, "status": "completed"])
+        await wire.pushRun(["run_id": "other-run", "session_id": root, "status": "running"])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": "other-run", "delta": "keep this live text"])
+        await wire.setHoldSubscriptionHandshake(true)
+        restored.foreground()
+        defer { restored.background() }
+        try await eventually { await wire.subscriptions == [0, cursor] }
+
+        await restored.catchUpInbox()
+
+        let openStreams = await wire.streams.count
+        XCTAssertEqual(openStreams, 0)
+        XCTAssertEqual(restored.messages.last?.content, "final reply")
+        XCTAssertTrue(restored.tasks.first(where: { $0.id == id })?.run?.isTerminal == true)
+        XCTAssertTrue(restored.sharedRuns.first(where: { $0.runID == run.runID })?.isTerminal == true,
+                      "Both run sources that gate the live bubble must be terminal")
+        XCTAssertNil(restored.sharedRunReplies[run.runID])
+        XCTAssertEqual(restored.eventCursor, cursor)
+
+        await wire.setHoldSubscriptionHandshake(false)
+        try await eventually { restored.sharedRunReplies["other-run"]?.partial == "keep this live text" }
+        await wire.appendMessage("after reconnect")
+        try await eventually { restored.messages.last?.content == "after reconnect" }
+        XCTAssertEqual(restored.messages.filter { $0.content == "final reply" }.count, 1)
+        XCTAssertTrue(restored.tasks.first(where: { $0.id == id })?.run?.isTerminal == true)
+    }
+
+    func testColdNotificationCatchUpUsesLatestSnapshotWithoutStartingLiveStream() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(301)
+        await wire.appendMessage("notification reply")
+        let target = await wire.lastMessageID()
+
+        store.requestNotificationCatchUp(throughMessageID: try XCTUnwrap(target))
+        try await eventually { store.messages.last?.id == target }
+
+        XCTAssertEqual(store.messages.last?.content, "notification reply")
+        XCTAssertTrue(store.hasOlderMessages)
+        let snapshots = await wire.snapshots, subscriptions = await wire.subscriptions
+        XCTAssertEqual(snapshots, 1)
+        XCTAssertTrue(subscriptions.isEmpty)
     }
 
     func testMultipleMessagesShareSubscriptionAndLateReceiptCannotRegressPushedCompletion() async throws {
@@ -236,15 +897,34 @@ import XCTest
         XCTAssertEqual(posts.first?.httpBody, posts.last?.httpBody)
         }
     }
-    func testMissedCommitBetweenSnapshotAndSubscribeAndAllOlderPagesAreRecovered() async throws {
+    func testMissedCommitBetweenSnapshotAndSubscribeAndOlderPagesLoadOnDemand() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.seed(205)
         await wire.commitDuringSnapshot()
         store.foreground(); defer { store.background() }
-        try await eventually { store.messages.count == 206 }
-        XCTAssertEqual(Set(store.messages.map(\.id)).count, 206)
+        // Cold connect fetches ONLY the latest tail page (50) + missed live commit (seq 206),
+        // never eagerly draining all older pages in the background.
+        try await eventually { store.messages.count == 51 && store.messageCursor == 206 }
+        XCTAssertTrue(store.hasOlderMessages)
         XCTAssertEqual(store.messages.last?.content, "between snapshot and subscribe")
-        XCTAssertEqual(store.messageCursor, 206)
+        let eagerBefore = await wire.requests.filter {
+            $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
+        }.count
+        XCTAssertEqual(eagerBefore, 0, "Connect must not eagerly download older history pages")
+
+        // Scrolling up loads older pages lazily one page (50) at a time until complete.
+        var pages = 0
+        while store.hasOlderMessages {
+            let loaded = await store.loadOlderPage()
+            XCTAssertTrue(loaded)
+            pages += 1
+            XCTAssertLessThanOrEqual(pages, 5)
+        }
+        XCTAssertEqual(store.messages.count, 206)
+        XCTAssertEqual(Set(store.messages.map(\.id)).count, 206)
+        XCTAssertEqual(store.messages.first?.seq, 1)
+        XCTAssertEqual(store.messages.last?.seq, 206)
+        XCTAssertFalse(store.hasOlderMessages)
     }
     func testDisconnectCatchesUpWithoutResubmittingAndForeignGenerationCannotWrite() async throws {
         let (wire, store, _, _) = try fixture()
@@ -296,7 +976,7 @@ import XCTest
         }
     }
 
-    func testSnapshotRecoveryFillsGapEvenWhenOlderRowsAreAlreadyCached() async throws {
+    func testSnapshotRecoveryReplacesDisconnectedGapWithContiguousTailAndLoadsOlderOnDemand() async throws {
         let (wire, store, file, client) = try fixture()
         await wire.seed(5)
         store.foreground()
@@ -308,30 +988,52 @@ import XCTest
         await wire.seed(200)
         let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
         restored.foreground(); defer { restored.background() }
-        try await eventually { restored.messages.count == 205 }
-        XCTAssertEqual(Set(restored.messages.map(\.seq)).count, 205)
+        // Disconnected 200-message gap drops the stale [1..5] island so there is never a silent hole,
+        // presenting the fresh contiguous 50-message tail [156..205] immediately with zero eager backfill.
+        try await eventually { restored.messages.count == 50 && restored.messageCursor == 205 }
+        XCTAssertEqual(restored.messages.first?.seq, 156)
+        XCTAssertEqual(restored.messages.last?.seq, 205)
+        XCTAssertTrue(restored.hasOlderMessages)
         let snapshots = await wire.snapshots
         XCTAssertEqual(snapshots, 2)
+
+        while restored.hasOlderMessages {
+            _ = await restored.loadOlderPage()
+        }
+        XCTAssertEqual(restored.messages.count, 205)
+        XCTAssertEqual(Set(restored.messages.map(\.seq)).count, 205)
+        XCTAssertEqual(restored.messages.first?.seq, 1)
     }
 
-    func testSnapshotRecoverySkipsOlderPagesWhenCompleteHistoryBridgesSnapshot() async throws {
+    func testHotTailPersistenceStaysCompactAndReconnectPreservesLoadedHistoryWithoutRefetching() async throws {
         let (wire, store, file, client) = try fixture()
         await wire.seed(205)
         store.foreground()
-        try await eventually { store.messages.count == 205 }
-        try await eventually {
-            let reqs = await wire.requests
-            return reqs.filter { $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true }.count == 2
+        try await eventually { store.messages.count == 50 && store.hasOlderMessages }
+        while store.hasOlderMessages {
+            _ = await store.loadOlderPage()
         }
-        store.background()
+        XCTAssertEqual(store.messages.count, 205)
+        XCTAssertFalse(store.hasOlderMessages)
         let beforeRequestsInitial = await wire.requests.filter {
             $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
         }.count
-        // Simulate a reconnect snapshot (no eventCursor) when local journal already has complete contiguous history 1..205.
-        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        XCTAssertEqual(beforeRequestsInitial, 4)
+
+        // Persisting after scrolling through 205 messages keeps tasks.json bounded to the 50-message hot tail.
+        store.background()
+        let savedDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let savedMessages = try XCTUnwrap(savedDoc["messages"] as? [[String: Any]])
+        XCTAssertEqual(savedMessages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertEqual(savedDoc["olderMessagesBefore"] as? Int, 156)
+
+        // Cold reopen starts instantaneously at the hot 50-message tail with zero eager before= requests.
+        var saved = savedDoc
         saved.removeValue(forKey: "eventCursor")
         try JSONSerialization.data(withJSONObject: saved).write(to: file)
         let restored = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(restored.messages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertTrue(restored.hasOlderMessages)
         restored.foreground(); defer { restored.background() }
         try await eventually { await wire.snapshots == 2 && restored.connectionState == .ready }
         try await Task.sleep(for: .milliseconds(80))
@@ -339,8 +1041,102 @@ import XCTest
             $0.url?.path == "/momo/v1/conversation/messages" && $0.url?.query?.contains("before=") == true
         }.count
         XCTAssertEqual(beforeRequestsAfter, beforeRequestsInitial,
-                       "Reconnect snapshot must not re-download all historical pages when local messages already bridge contiguously")
-        XCTAssertEqual(restored.messages.count, 205)
+                       "Reconnect snapshot must not trigger eager before= downloads")
+        XCTAssertEqual(restored.messages.count, RemoteTaskStore.persistedHotTailLimit)
+    }
+
+    func testHotTailCompactionHealsStaleCompletedNeedsReviewAndPrunesOldSharedRuns() async throws {
+        let (_, store, file, client) = try fixture()
+        store.foreground()
+        try await eventually { store.conversation != nil }
+        store.background()
+        let baseDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let nowTs = Date().timeIntervalSince1970
+        let assistantID = store.connection.assistantID.uuidString.lowercased()
+        let oldTaskID = UUID()
+        let oldNotAppliedTaskID = UUID()
+
+        var messages: [[String: Any]] = []
+        var runs: [[String: Any]] = []
+        for idx in 1...60 {
+            let runID = "run-\(idx)"
+            messages.append([
+                "id": "u-\(idx)", "seq": idx * 2 - 1, "role": "user",
+                "content": "问题 \(idx)", "created_at": nowTs - Double(200 - idx),
+                "operation_id": idx == 1 ? oldTaskID.uuidString : UUID().uuidString,
+                "run_id": runID
+            ])
+            messages.append([
+                "id": "a-\(idx)", "seq": idx * 2, "role": "assistant",
+                "content": "回复 \(idx)", "created_at": nowTs - Double(199 - idx),
+                "run_id": runID
+            ])
+            runs.append([
+                "run_id": runID, "session_id": "momo-main-\(assistantID)",
+                "status": "completed", "created_at": nowTs - Double(200 - idx)
+            ])
+        }
+        // Extra unreferenced ancient terminal sharedRuns (mirrors long-lived production journals).
+        for idx in 1...40 {
+            runs.insert([
+                "run_id": "ancient-run-\(idx)", "session_id": "momo-main-\(assistantID)",
+                "status": "completed", "created_at": nowTs - Double(1000 - idx)
+            ], at: 0)
+        }
+        // Ancient completed task at seq=1 carrying stale `needsReview: true` (from pre-fix applyLiveRun).
+        let staleCompletedTask: [String: Any] = [
+            "id": oldTaskID.uuidString,
+            "sessionID": "momo-main-\(assistantID)",
+            "input": "问题 1",
+            "createdAt": nowTs - 199,
+            "needsReview": true,
+            "stopRequested": false,
+            "run": [
+                "run_id": "run-1",
+                "session_id": "momo-main-\(assistantID)",
+                "status": "completed",
+                "created_at": nowTs - 199
+            ]
+        ]
+        // Genuine unresolved delivery failure (run == nil, needsReview == true) must still be preserved.
+        let genuineFailedTask: [String: Any] = [
+            "id": oldNotAppliedTaskID.uuidString,
+            "sessionID": "momo-main-\(assistantID)",
+            "input": "未送达消息",
+            "createdAt": nowTs - 5,
+            "needsReview": true,
+            "stopRequested": false
+        ]
+
+        var bloated = baseDoc
+        bloated["messages"] = messages
+        bloated["messageCursor"] = 120
+        bloated["eventCursor"] = 120
+        bloated["tasks"] = [staleCompletedTask, genuineFailedTask]
+        bloated["sharedRuns"] = runs
+        try JSONSerialization.data(withJSONObject: bloated).write(to: file)
+
+        let reopened = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        XCTAssertEqual(reopened.messages.count, RemoteTaskStore.persistedHotTailLimit,
+                       "Ancient completed task with stale needsReview must not pin 120 messages in hot tail")
+        XCTAssertEqual(reopened.messages.first?.seq, 71)
+        XCTAssertTrue(reopened.hasOlderMessages)
+        XCTAssertFalse(reopened.tasks.contains(where: { $0.id == oldTaskID }),
+                       "Stale completed task outside hot tail must be healed and compacted")
+        XCTAssertTrue(reopened.tasks.contains(where: { $0.id == oldNotAppliedTaskID && $0.needsReview && $0.deliveryFailed }),
+                      "Genuine delivery-failed task must remain preserved")
+        XCTAssertLessThanOrEqual(reopened.sharedRuns.count, 30,
+                                 "Unreferenced ancient terminal sharedRuns must be pruned on init")
+        XCTAssertFalse(reopened.sharedRuns.contains(where: { $0.runID == "ancient-run-1" }))
+
+        // Background persist writes the compacted hot tail + pruned sharedRuns durably to tasks.json.
+        reopened.background()
+        let savedDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let savedMessages = try XCTUnwrap(savedDoc["messages"] as? [[String: Any]])
+        let savedRuns = try XCTUnwrap(savedDoc["sharedRuns"] as? [[String: Any]])
+        XCTAssertEqual(savedMessages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertEqual(savedDoc["olderMessagesBefore"] as? Int, 71)
+        XCTAssertLessThanOrEqual(savedRuns.count, 30)
     }
     func testIdleStreamTimesOutAndCancelsTransport() async throws {
         let (wire, _, _, client) = try fixture()
@@ -677,13 +1473,32 @@ private actor LiveWire: AgentTransport {
     var runs: [[String: Any]] = []
     var streams: [UUID: AsyncThrowingStream<Data, Error>.Continuation] = [:]
     var snapshots = 0, detached = 0
+    private var heldSnapshots: Set<Int> = []
+    private var pagedSnapshot = false, repeatedRunCursor = false
+    func paginateSnapshot(repeatCursor: Bool = false) { pagedSnapshot = true; repeatedRunCursor = repeatCursor }
+    func holdSnapshots(_ numbers: Set<Int>) { heldSnapshots = numbers }
     var betweenSnapshot = false, rejection: Int?, throttle: String?
     var lostReceipt = false, postError: URLError.Code?
     var postRejection: Int?
     var delayedHandshake = false
     func delaySubscriptionHandshake() { delayedHandshake = true }
+    private var holdSubscriptionHandshake = false
+    private var replayThrough: Int?
+    func pauseReplayHere() { replayThrough = events.count }
+    func setHoldSubscriptionHandshake(_ hold: Bool) { holdSubscriptionHandshake = hold }
     var failedSubscription = false
     var socketSubscribeFailure: URLError.Code?
+    private var holdInboxPage = false
+    private(set) var inboxPageIsHeld = false
+    func setHoldInboxPage(_ hold: Bool) { holdInboxPage = hold }
+    private var holdBeforePage = false
+    private(set) var beforePageIsHeld = false
+    func setHoldBeforePage(_ hold: Bool) { holdBeforePage = hold }
+    func lastMessageID() -> String? { messages.last?["id"] as? String }
+    private var inboxReadFailure: URLError.Code?
+    func failNextInboxRead(with code: URLError.Code) { inboxReadFailure = code }
+    private var snapshotFailure: URLError.Code?
+    func failNextSnapshot(with code: URLError.Code) { snapshotFailure = code }
     var linkDown = false
     var badSubscriptionContentType = false
     private var delayResponses = false
@@ -718,17 +1533,19 @@ private actor LiveWire: AgentTransport {
     func rejectPostOnce() { postRejection = 503 }
     func heartbeat() { for stream in streams.values { stream.yield(frame(["conversation_id":conversationID,"kind":"heartbeat"])) } }
     func seed(_ count: Int) async { for n in 0..<count { appendMessage("history \(n)") } }
-    func appendMessage(_ content: String, role: String = "assistant", run: String? = nil, operation: String? = nil, sourceKey: String? = nil) {
+    func appendMessage(_ content: String, role: String = "assistant", run: String? = nil, operation: String? = nil, sourceKey: String? = nil, broadcast: Bool = true) {
         var message: [String: Any] = ["id":UUID().uuidString, "seq":messages.count+1, "role":role, "content":content, "created_at":1]
         message["source_key"] = sourceKey
         message["run_id"] = run; message["operation_id"] = operation
-        messages.append(message); emit("message.created", ["message":message])
+        messages.append(message); emit("message.created", ["message":message], broadcast: broadcast)
     }
-    func emit(_ kind: String, _ payload: [String: Any]) {
+    func emit(_ kind: String, _ payload: [String: Any], broadcast: Bool = true) {
         var value = payload; value["kind"] = kind; value["conversation_id"] = conversationID; value["cursor"] = events.count + 1
         if var event = value["run_event"] as? [String: Any] { event["seq"] = events.count + 1; value["run_event"] = event }
         events.append(value)
-        for stream in streams.values { stream.yield(frame(value)) }
+        if broadcast {
+            for stream in streams.values { stream.yield(frame(value)) }
+        }
     }
     func repeatLast() { if let last = events.last { for stream in streams.values { stream.yield(frame(last)) } } }
     func foreignEvent() {
@@ -753,15 +1570,24 @@ private actor LiveWire: AgentTransport {
         }
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
-            let result = try json(["conversation_id":conversationID,"cursor":events.count,
-                "messages":["data":Array(messages.suffix(100)),"next_cursor":messages.suffix(100).first?["seq"] ?? 0,"has_more":messages.count>100],
-                "runs":runs,"background_work":[],"message_states":[:]])
+            if let code = snapshotFailure { snapshotFailure = nil; throw URLError(code) }
+            let number = snapshots
+            let continuation = request.url?.query == "runs_before=2"
+            let tail = continuation ? [] : Array(messages.suffix(50))
+            let pageRuns = !pagedSnapshot ? runs : continuation ? Array(runs.prefix(2)) : runs.filter { ($0["run_id"] as? String) != "older" }
+            var page: [String: Any] = ["conversation_id":conversationID,"cursor":events.count,
+                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":!continuation && messages.count>50],
+                "runs":pageRuns,"background_work":[],"message_states":[:]]
+            if pagedSnapshot && (!continuation || repeatedRunCursor) { page["runs_before"] = 2 }
+            let result = try json(page)
             if betweenSnapshot { betweenSnapshot = false; appendMessage("between snapshot and subscribe") }
+            while heldSnapshots.contains(number) { try await Task.sleep(for: .milliseconds(5)) }
             return result
         }
         if path == "/momo/v1/conversation/subscribe" {
             let after = Int(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!.first!.value!)!
             subscriptions.append(after)
+            while holdSubscriptionHandshake { try await Task.sleep(for: .milliseconds(5)) }
             if delayedHandshake { try await Task.sleep(for: .milliseconds(100)) }
             if let code = socketSubscribeFailure { socketSubscribeFailure = nil; throw URLError(code) }
             if failedSubscription { failedSubscription = false; throw InterruptedTransport.closed }
@@ -778,7 +1604,7 @@ private actor LiveWire: AgentTransport {
             let id = UUID(), (stream, c) = AsyncThrowingStream<Data, Error>.makeStream()
             streams[id] = c; c.onTermination = { _ in Task { await self.remove(id) } }
             c.yield(frame(["conversation_id":conversationID,"kind":"ready"]))
-            for event in events where (event["cursor"] as! Int) > after { c.yield(frame(event)) }
+            for event in events.prefix(replayThrough ?? events.count) where (event["cursor"] as! Int) > after { c.yield(frame(event)) }
             return AgentByteStream(status:200,contentType:"text/event-stream",chunks:stream)
         }
         if path == "/momo/v1/conversation/messages", request.httpMethod == "POST" {
@@ -803,14 +1629,28 @@ private actor LiveWire: AgentTransport {
             return try json(receipt)
         }
         if path == "/momo/v1/conversation/messages", request.httpMethod == "GET" {
+            if let code = inboxReadFailure { inboxReadFailure = nil; throw URLError(code) }
             let query = URLComponents(url: request.url!, resolvingAgainstBaseURL:false)!.queryItems!
+            let limit = max(1, min(100, query.first(where: { $0.name == "limit" })?.value.flatMap(Int.init) ?? 100))
             if let after = query.first(where: { $0.name == "after" })?.value.flatMap(Int.init) {
-                let all = messages.filter { ($0["seq"] as! Int) > after }, page = Array(all.prefix(100))
-                return try json(["data":page,"next_cursor":page.last?["seq"] ?? after,"has_more":all.count>100])
+                let all = messages.filter { ($0["seq"] as! Int) > after }, page = Array(all.prefix(limit))
+                let response = try json(["data":page,"next_cursor":page.last?["seq"] ?? after,"has_more":all.count>limit])
+                if holdInboxPage {
+                    inboxPageIsHeld = true
+                    defer { inboxPageIsHeld = false }
+                    while holdInboxPage { try await Task.sleep(for: .milliseconds(5)) }
+                }
+                return response
             }
             let before = Int(query.first(where: { $0.name == "before" })!.value!)!
-            let all = messages.filter { ($0["seq"] as! Int) < before }, page = Array(all.suffix(100))
-            return try json(["data":page,"next_cursor":page.first?["seq"] ?? before,"has_more":all.count>100])
+            let all = messages.filter { ($0["seq"] as! Int) < before }, page = Array(all.suffix(limit))
+            let response = try json(["data":page,"next_cursor":page.first?["seq"] ?? before,"has_more":all.count>limit])
+            if holdBeforePage {
+                beforePageIsHeld = true
+                defer { beforePageIsHeld = false }
+                while holdBeforePage { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            return response
         }
         if path == "/momo/v1/conversation/runs" { return try json(["data":runs, "background_work":[], "message_states":[:]]) }
         if path == "/v1/capabilities" { return try json(["features":["run_submission":true]]) }

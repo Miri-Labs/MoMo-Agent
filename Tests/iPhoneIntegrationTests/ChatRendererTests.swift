@@ -25,6 +25,7 @@ final class ChatRendererTests: XCTestCase {
         store.setDraft("录音里说了什么？")
         try store.setRecordingAttachment(recording)
         let changed = try store.enqueue()
+        store.background()
 
         var journal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         var tasks = try XCTUnwrap(journal["tasks"] as? [[String: Any]])
@@ -111,6 +112,7 @@ final class ChatRendererTests: XCTestCase {
         let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
         let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
         seed.setDraft("等待实际回复"); let id = try seed.enqueue()
+        seed.background()
         var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         var tasks = journal["tasks"] as! [[String: Any]]
         tasks[0]["run"] = ["run_id": "run-reply", "session_id": tasks[0]["sessionID"]!, "status": "completed", "output": "回复已经显示"]
@@ -155,6 +157,7 @@ final class ChatRendererTests: XCTestCase {
         try await renderer.wait("document.body.textContent.includes('等待 Mac 接收') && document.querySelector('#working').hidden")
         try await renderer.check("document.querySelector('.read-receipt')?.getAttribute('aria-hidden') === 'true' && !document.body.textContent.includes('发送中') && !document.body.textContent.includes('未送达')")
         _ = try await renderer.web.evaluateJavaScript("window.receiptBubble = document.querySelector('.user-bubble'); window.readSlot = document.querySelector('.read-receipt'); window.receiptHeight = document.body.scrollHeight; true")
+        store.background()
         var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         var tasks = journal["tasks"] as! [[String: Any]]
         tasks[0]["run"] = ["run_id":"run-received", "session_id":tasks[0]["sessionID"]!, "status":"queued"]
@@ -1668,6 +1671,277 @@ final class ChatRendererTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTAssertNotNil(mdWeb)
+    }
+
+    func testPaginatedChatLoadsInitialTailWindowAndPrependsOlderPageWithoutScrollJump() async throws {
+        final class HistoryPageTransport: AgentTransport, @unchecked Sendable {
+            let rows: [[String: Any]]
+            init(rows: [[String: Any]]) { self.rows = rows }
+            var requiresExclusiveRouting: Bool { true }
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let before = items.first(where: { $0.name == "before" })?.value.flatMap(Int.init) ?? Int.max
+                let limit = items.first(where: { $0.name == "limit" })?.value.flatMap(Int.init) ?? 50
+                let earlier = rows.filter { ($0["seq"] as? Int ?? 0) < before }
+                let page = Array(earlier.suffix(limit))
+                let payload: [String: Any] = [
+                    "data": page,
+                    "next_cursor": page.first?["seq"] ?? before,
+                    "has_more": earlier.count > limit
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return AgentByteStream(status: 200, contentType: "application/json", chunks: AsyncThrowingStream {
+                    $0.yield(data); $0.finish()
+                })
+            }
+        }
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let nowTs = Date().timeIntervalSince1970
+        var rows: [[String: Any]] = []
+        for idx in 1...140 {
+            rows.append([
+                "id": "pm-\(idx)",
+                "seq": idx,
+                "role": idx.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "第 \(idx) 条分页测试消息，用于验证聊天窗口只渲染最近一页并在上滑时无跳动加载历史。",
+                "created_at": nowTs - Double(200 - idx) * 60
+            ])
+        }
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture",
+                                     assistantID: connection.assistantID, transport: HistoryPageTransport(rows: rows))
+        let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
+        seed.background()
+
+        // Seed a legacy bloated 140-message tasks.json with conversation_events enabled.
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["conversation"] = [
+            "conversation_id": "conv-pagination",
+            "session_id": "momo-main-\(connection.assistantID.uuidString.lowercased())",
+            "assistant_id": connection.assistantID.uuidString,
+            "instance_id": connection.instanceID.uuidString,
+            "capabilities": [
+                "shared_conversation": true,
+                "server_owned_completion": true,
+                "durable_steering": true,
+                "independent_chat_while_waiting": true,
+                "system_push": false,
+                "conversation_events": true
+            ]
+        ]
+        doc["messages"] = rows
+        doc["messageCursor"] = 140
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        // Cold launch immediately trims to the 50-message hot tail (pm-91..pm-140) with hasOlderMessages=true.
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        let initialSnapshot = ChatRenderSnapshot(store: store)
+        XCTAssertEqual(initialSnapshot.messages.count, 50)
+        XCTAssertEqual(initialSnapshot.messages.first?.id, "pm-91")
+        XCTAssertEqual(initialSnapshot.messages.last?.id, "pm-140")
+        XCTAssertTrue(initialSnapshot.hasOlderMessages)
+
+        // Appending a new outgoing message at the bottom must NEVER evict pm-91 from the top.
+        store.setDraft("新发一条消息")
+        _ = try store.enqueue()
+        let afterAppendSnapshot = ChatRenderSnapshot(store: store)
+        XCTAssertEqual(afterAppendSnapshot.messages.first?.id, "pm-91", "Incoming/outgoing messages must not evict the top of the paginated window")
+        XCTAssertEqual(afterAppendSnapshot.messages.count, 51)
+
+        let renderer = try RendererHarness()
+        defer { renderer.close() }
+        try await renderer.ready()
+        var loadOlderCalls = 0
+        renderer.coordinator.onLoadOlder = { loadOlderCalls += 1 }
+        renderer.coordinator.update(.init(snapshot: afterAppendSnapshot, appearance: .init(dark: false, reduceMotion: true, scale: 1)))
+        try await renderer.wait("document.querySelectorAll('.turn').length === 51")
+
+        // Simulate user scrolling to the top (<= 200px) -> 100ms Dots debounce triggers loadOlder cleanly.
+        _ = try await renderer.web.evaluateJavaScript("""
+            (() => {
+              window.scrollTo({ top: 10, behavior: 'auto' });
+              window.dispatchEvent(new Event('scroll'));
+              return true;
+            })()
+        """)
+        for _ in 0..<40 {
+            if loadOlderCalls >= 1 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(loadOlderCalls, 1, "Scrolling near top when hasOlderMessages=true must request older page after debounce")
+
+        // Record the exact visual top of the currently visible first bubble before prepending older page.
+        let rawAnchorBefore = try await renderer.web.evaluateJavaScript("document.querySelector('[data-message=\"pm-91\"] .user-bubble')?.getBoundingClientRect().top")
+        let anchorBefore = try XCTUnwrap(rawAnchorBefore as? Double)
+        let loadedFirstOlder = await store.loadOlderPage()
+        XCTAssertTrue(loadedFirstOlder)
+        let expandedSnapshot = ChatRenderSnapshot(store: store)
+        XCTAssertEqual(expandedSnapshot.messages.first?.id, "pm-41")
+        XCTAssertEqual(expandedSnapshot.messages.count, 101)
+        XCTAssertTrue(expandedSnapshot.hasOlderMessages)
+        renderer.coordinator.update(.init(snapshot: expandedSnapshot, appearance: .init(dark: false, reduceMotion: true, scale: 1)))
+        try await renderer.wait("document.querySelectorAll('.turn').length === 101")
+        try await Task.sleep(for: .milliseconds(60))
+
+        let rawAnchorAfter = try await renderer.web.evaluateJavaScript("document.querySelector('[data-message=\"pm-91\"] .user-bubble')?.getBoundingClientRect().top")
+        let anchorAfter = try XCTUnwrap(rawAnchorAfter as? Double)
+        let debugState = try await renderer.web.evaluateJavaScript("JSON.stringify({scrollY: window.scrollY, scrollHeight: document.documentElement.scrollHeight, innerHeight: window.innerHeight})") as? String ?? ""
+        XCTAssertEqual(anchorAfter, anchorBefore, accuracy: 6.0, "Prepending older chat page must preserve current reading anchor without visual scroll jump (\(debugState))")
+
+        // Final page loads remaining 40 messages and clears hasOlderMessages.
+        let loadedFinalOlder = await store.loadOlderPage()
+        XCTAssertTrue(loadedFinalOlder)
+        let fullSnapshot = ChatRenderSnapshot(store: store)
+        XCTAssertEqual(fullSnapshot.messages.count, 141)
+        XCTAssertFalse(fullSnapshot.hasOlderMessages)
+
+        // Persisting on background keeps tasks.json permanently bounded to the 50-message hot tail!
+        store.background()
+        let compacted = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(compacted.messages.count, RemoteTaskStore.persistedHotTailLimit)
+        XCTAssertTrue(compacted.hasOlderMessages)
+    }
+
+    func testFailedOutboxMessageStaysAtOriginalPositionInsteadOfBottomWhenNewerMessagesArrive() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let sessionID = "momo-main-" + connection.assistantID.uuidString.lowercased()
+        let t0 = Date(timeIntervalSince1970: 1_796_965_800) // 13:10:00
+        var clock = t0.addingTimeInterval(360) // 13:16:00
+
+        // Seed existing conversation history [seq 1, seq 2].
+        let seedStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        seedStore.background()
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["conversation"] = [
+            "conversation_id": "conv-order",
+            "session_id": sessionID,
+            "assistant_id": connection.assistantID.uuidString,
+            "instance_id": connection.instanceID.uuidString,
+            "capabilities": [
+                "shared_conversation": true,
+                "server_owned_completion": true,
+                "durable_steering": true,
+                "independent_chat_while_waiting": true,
+                "system_push": false,
+                "conversation_events": true
+            ]
+        ]
+        let baseMessages: [[String: Any]] = [
+            ["id": "msg-1", "seq": 1, "role": "user", "content": "帮我加一条待办", "created_at": t0.timeIntervalSince1970, "run_id": "run-1"],
+            ["id": "msg-2", "seq": 2, "role": "assistant", "content": "已在今日工作待办新增事项", "created_at": t0.addingTimeInterval(5).timeIntervalSince1970, "run_id": "run-1"],
+        ]
+        doc["messages"] = baseMessages
+        doc["messageCursor"] = 2
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        // 1. User sends a message at 13:16:00 that fails delivery.
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        store.setDraft("帮我推进这项待办：这个是问 qiangqi 你写错了")
+        let failedID = try store.enqueue()
+
+        // 2. User sends a follow-up message at 13:16:30 that succeeds and is confirmed at seq 3.
+        clock = t0.addingTimeInterval(390)
+        store.setDraft("这个是 qiangqi 不是晨熙")
+        let newerID = try store.enqueue()
+        store.background()
+
+        var journal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var tasks = try XCTUnwrap(journal["tasks"] as? [[String: Any]])
+        tasks[0]["lastError"] = "引用的录音稿已变化"
+        tasks[0]["retryableDeliveryError"] = false
+        tasks[0]["needsReview"] = true
+        tasks[1]["run"] = ["run_id": "run-newer", "session_id": sessionID, "status": "running", "execution_generation": 1]
+        journal["tasks"] = tasks
+        let msg3: [String: Any] = [
+            "id": "msg-3", "seq": 3, "role": "user", "content": "这个是 qiangqi 不是晨熙",
+            "created_at": t0.addingTimeInterval(390).timeIntervalSince1970,
+            "run_id": "run-newer", "operation_id": newerID.uuidString
+        ]
+        journal["messages"] = baseMessages + [msg3]
+        journal["messageCursor"] = 3
+        try JSONSerialization.data(withJSONObject: journal).write(to: file)
+
+        let waitingStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        let waitingSnapshot = ChatRenderSnapshot(store: waitingStore)
+        XCTAssertEqual(
+            waitingSnapshot.messages.map(\.id),
+            ["msg-1", "msg-2", failedID.uuidString + ":user", newerID.uuidString + ":user"],
+            "Failed message must stay at its original send position instead of moving below newer messages"
+        )
+        XCTAssertEqual(
+            waitingSnapshot.deliveryReceiptMessageID,
+            newerID.uuidString + ":user",
+            "An earlier failed message must not hide the delivery/read receipt of a newer confirmed message"
+        )
+        XCTAssertEqual(waitingSnapshot.waitingForReply, true, "An earlier failed message must not suppress typing dots for a newer message")
+
+        let renderer = try RendererHarness()
+        defer { renderer.close() }
+        try await renderer.ready()
+        renderer.coordinator.update(.init(snapshot: waitingSnapshot, appearance: .init(dark: false, reduceMotion: true, scale: 1)))
+        try await renderer.wait("document.querySelectorAll('.turn').length === 4")
+        try await renderer.check("""
+        (() => {
+          const turns = [...document.querySelectorAll('.turn')];
+          return turns[2].dataset.message === '\(failedID.uuidString):user' &&
+                 !!turns[2].querySelector('.delivery-failure') &&
+                 turns[2].querySelector('.read-receipt')?.getAttribute('aria-hidden') === 'true' &&
+                 turns[3].dataset.message === '\(newerID.uuidString):user' &&
+                 turns[3].querySelector('.read-receipt')?.getAttribute('aria-hidden') === 'false' &&
+                 turns[3].querySelector('.read-receipt')?.textContent === '已读' &&
+                 !document.querySelector('#working').hidden;
+        })()
+        """)
+
+        // 3. Assistant replies to the newer message at seq 4 — failed message must stay before seq 3 and seq 4.
+        let msg4: [String: Any] = [
+            "id": "msg-4", "seq": 4, "role": "assistant", "content": "已改成问强祺。",
+            "created_at": t0.addingTimeInterval(395).timeIntervalSince1970,
+            "run_id": "run-newer"
+        ]
+        tasks[1]["run"] = ["run_id": "run-newer", "session_id": sessionID, "status": "completed", "output": "已改成问强祺。"]
+        journal["tasks"] = tasks
+        journal["messages"] = baseMessages + [msg3, msg4]
+        journal["messageCursor"] = 4
+        try JSONSerialization.data(withJSONObject: journal).write(to: file)
+
+        let repliedStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        let repliedSnapshot = ChatRenderSnapshot(store: repliedStore)
+        XCTAssertEqual(
+            repliedSnapshot.messages.map(\.id),
+            ["msg-1", "msg-2", failedID.uuidString + ":user", newerID.uuidString + ":user", "msg-4"]
+        )
+        renderer.coordinator.update(.init(snapshot: repliedSnapshot, appearance: .init(dark: false, reduceMotion: true, scale: 1)))
+        try await renderer.wait("document.querySelectorAll('.turn').length === 5 && document.querySelector('#working').hidden")
+        try await renderer.check("""
+        (() => {
+          const turns = [...document.querySelectorAll('.turn')];
+          return turns[2].dataset.message === '\(failedID.uuidString):user' &&
+                 turns[3].dataset.message === '\(newerID.uuidString):user' &&
+                 turns[4].classList.contains('assistant');
+        })()
+        """)
+
+        // 4. Legacy pre-upgrade failed task without afterMessageSeq must still anchor chronologically before seq 3.
+        tasks[0].removeValue(forKey: "afterMessageSeq")
+        journal["tasks"] = tasks
+        try JSONSerialization.data(withJSONObject: journal).write(to: file)
+        let legacyStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        let legacySnapshot = ChatRenderSnapshot(store: legacyStore)
+        XCTAssertEqual(
+            legacySnapshot.messages.map(\.id),
+            ["msg-1", "msg-2", failedID.uuidString + ":user", newerID.uuidString + ":user", "msg-4"],
+            "Pre-upgrade persisted failed tasks without afterMessageSeq must also stay in chronological position"
+        )
     }
 
     private func user(_ text: String) -> AgentChatMessage {

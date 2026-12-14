@@ -735,6 +735,46 @@ class MemoryReviewTests(unittest.TestCase):
             self.assertEqual(["needs_review"], [r[0] for r in self.store.db.execute(f"SELECT state FROM {table}")])
         self.assertIsNone(review.state(self.store, "dream"))
 
+    def test_held_daily_and_transcript_poll_once_then_resume_from_checkpoint(self):
+        import daily_review
+        from provider_notice import clear_verified_provider, record_provider_issue
+        from unittest.mock import Mock
+        (self.data / "hermes/config.yaml").write_text('{"model":{"provider":"openai-codex"}}')
+        self.message(1, "page one")
+        self.source("page two")
+        daily, _ = review.enqueue_manual_dream(self.store, self.data)
+        daily, _, first = self.start_daily_batch(daily)
+        daily_review.read_page(self.store, daily["id"], first["next_page"], completed_page=first["page"])
+        transcript = self.store.db.execute("SELECT * FROM jobs LIMIT 1").fetchone()
+        self.store.db.execute("UPDATE jobs SET state='running',run_id='transcript' WHERE id=?", (transcript["id"],))
+        service = ContextService.__new__(ContextService)
+        service.data, service.directory = self.data, self.data / "context"
+        service.next_dispatch = service.next_connector_sync = service.next_pulse_dispatch = float("inf")
+        service.stopped = Mock()
+        service.stopped.wait.side_effect = [False] * 5 + [True]
+        sessions = {daily["run_id"]: "momo-review-" + daily["id"], "transcript": "momo-transcript-" + transcript["id"]}
+        def receipt(path):
+            rid = path.rsplit("/", 1)[1]
+            return {"status": "failed", "session_id": sessions[rid], "run_id": rid, "provider_issue": "quota", "updated_at": 42}
+        service.request = Mock(side_effect=receipt)
+        record_provider_issue(self.data, "usage_limit_reached", provider="codex")
+        service.dispatch()
+        self.assertEqual(service.request.call_count, 2)
+        status = review.status(self.store, provider_blocked=True)
+        self.assertEqual((status["running"], status["pending"]), (False, 0))
+        for table in ("jobs", "memory_reviews"):
+            self.assertEqual(self.store.db.execute(f"SELECT state FROM {table} LIMIT 1").fetchone()[0], "waiting_provider")
+        clear_verified_provider(self.data, "codex")
+        parked = self.store.db.execute("SELECT * FROM memory_reviews WHERE id=?", (daily["id"],)).fetchone()
+        service.advance_review(self.store, parked)
+        service.advance_review(self.store, parked)
+        child = self.store.db.execute("SELECT * FROM memory_reviews WHERE state='pending'").fetchone()
+        self.assertEqual(child["attempt"], daily["attempt"])
+        self.assertEqual(self.store.db.execute("SELECT seen FROM daily_review_pages WHERE review_id=? AND page=?",
+                                              (daily["id"], first["next_page"])).fetchone()[0], 0)
+        _, _, resumed = self.start_daily_batch(child)
+        self.assertEqual(resumed["page"], first["next_page"])
+
     def test_quota_gate_and_manual_dream_during_cooldown(self):
         from provider_notice import record_provider_issue, clear_provider_notice
         from unittest.mock import Mock
@@ -758,9 +798,10 @@ class MemoryReviewTests(unittest.TestCase):
             self.assertEqual(manual["id"], auto["id"])
             service.stopped.wait.side_effect = [False, True]
             service.dispatch()
-            self.assertEqual(service.advance_review.call_args.args[1]["id"], manual["id"])
+            service.advance_review.assert_not_called()
         clear_provider_notice(self.data)
-        self.assertFalse(service.background_quota_exhausted(now))
+        self.assertTrue(service.background_provider_paused(now))
+        self.assertFalse(service.background_provider_paused(now + 86400))
         self.store.db.execute("UPDATE memory_reviews SET state='needs_review', first_attempt=?", (now,))
         self.source("新增")
         self.assertIsNone(review.next_review(self.store, self.data, now + 1800))
@@ -1274,7 +1315,38 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         conn_recent = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", now=now_ts)
         self.assertNotIn("历史群", [t["title"] for t in conn_recent["threads"]])
 
-        # 3. Verify pure factual people_context returns confirmed voiceprints, existing notes, and recent speakers/senders.
+        # 3. Verify pure factual people_context returns confirmed voiceprints, existing notes,
+        # true 1v1 direct_dms, focused group co-occurrence, owner-name exclusion, and ±10 min voice co-occurrence.
+        # Add an owner-name feishu doc + a same-day recording with morning family (8h earlier) and afternoon office peers.
+        with store.write():
+            store.db.execute(
+                """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
+                   VALUES('feishu:owner:dm', 'feishu', 'message', 'thread:飞书私聊 (盛立)', '飞书私聊 (盛立)', '我（测试本人）', 'chat', '收到', ?, ?, '{}')""",
+                (now_ts - 3600, now_ts - 3600),
+            )
+            store.db.execute(
+                """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
+                   VALUES('feishu:owner:doc', 'feishu', 'feishu_doc', 'doc:1', '周报', '测试本人', '云文档', '正文', ?, ?, '{}')""",
+                (now_ts - 3500, now_ts - 3500),
+            )
+        cooccur_spans = [
+            {"id": str(uuid.uuid4()), "text": "[鼠子] 早上好", "speaker": "鼠子", "is_owner": False, "recorded_at": now_ts - 28800},
+            {"id": str(uuid.uuid4()), "text": "[妈妈] 吃早饭", "speaker": "妈妈", "is_owner": False, "recorded_at": now_ts - 28740},
+            {"id": str(uuid.uuid4()), "text": "[盛立] 下午对一下架构", "speaker": "盛立", "is_owner": False, "recorded_at": now_ts - 3600},
+            {"id": str(uuid.uuid4()), "text": "[明樟] 好的", "speaker": "明樟", "is_owner": False, "recorded_at": now_ts - 3540},
+        ]
+        store.sync_source({
+            "library_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "lib:cooccur")),
+            "session_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "sess:cooccur")),
+            "device_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "dev:watch")),
+            "generation": 1,
+            "version": 1,
+            "deleted": False,
+            "recorded_at": now_ts - 30000,
+            "title": "full-day-cooccur",
+            "text_sha256": digest("\n".join(s["text"] for s in cooccur_spans)),
+            "spans": cooccur_spans,
+        })
         mem = MoMoMemory(self.gateway.data)
         mem.write_notebook("person", "# 明樟 · 技术负责人\n\n旧版记录。\n", path="people/明樟.md", mode="replace")
         roster = review.people_context(store, self.gateway.data, days=14, now=now_ts)
@@ -1282,8 +1354,16 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("people/明樟.md", [n["path"] for n in roster["people_notes"]])
         self.assertIn("子然", [s["name"] for s in roster["recent_speakers"]])
         self.assertIn("Estrella Ma", [s["name"] for s in roster["recent_senders"]])
+        self.assertNotIn("测试本人", [s["name"] for s in roster["recent_senders"]])
+        self.assertIn("盛立", [d["name"] for d in roster["direct_dms"]])
+        co_pairs = {tuple(p["pair"]) for p in roster["co_occurring_peers"]}
+        self.assertIn(("妈妈", "鼠子"), co_pairs)
+        self.assertIn(("明樟", "盛立"), co_pairs)
+        # Same-day morning home vs afternoon office (7 hours apart) must NOT falsely co-occur.
+        self.assertNotIn(("盛立", "鼠子"), co_pairs)
+        self.assertNotIn(("明樟", "鼠子"), co_pairs)
 
-        # 4. Verify unified _run_memory_tool_op auto-links voiceprints on write & move and Dream session exposes window tools.
+        # 4. Verify unified _run_memory_tool_op auto-links voiceprints + syncs aliases on write & move and Dream session exposes window tools.
         sys_prompt, tool_specs, run_tool = self.gateway._build_memory_review_session("momo-review-autonomous")
         tool_names = {s["name"] for s in tool_specs}
         self.assertIn("list_connector_activity", tool_names)
@@ -1291,6 +1371,8 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Primary Consolidation Window:", sys_prompt)
         roster_res = json.loads(run_tool("list_people_roster", {"days": 14}))
         self.assertIn("voice_profiles", roster_res)
+        self.assertIn("direct_dms", roster_res)
+        self.assertIn("co_occurring_peers", roster_res)
         conn_res = json.loads(run_tool("list_connector_activity", {"since": "2026-12-01", "sender": "盛立"}))
         self.assertEqual(conn_res["total_threads"], 1)
 
@@ -1302,10 +1384,9 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         }))
         self.assertTrue(write_res["success"])
         self.assertIn("haoyu", write_res.get("linked_voiceprints", []))
-        self.assertEqual(
-            store.db.execute("SELECT memory_file FROM voice_profiles WHERE id='vp-hy'").fetchone()["memory_file"],
-            "people/郑皓予.md",
-        )
+        vp_hy = store.db.execute("SELECT memory_file, aliases FROM voice_profiles WHERE id='vp-hy'").fetchone()
+        self.assertEqual(vp_hy["memory_file"], "people/郑皓予.md")
+        self.assertIn("郑皓予", json.loads(vp_hy["aliases"] or "[]"))
         move_res = json.loads(run_tool("notebook", {
             "action": "move",
             "path": "people/郑皓予.md",

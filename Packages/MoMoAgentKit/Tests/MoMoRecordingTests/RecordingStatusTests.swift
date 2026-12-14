@@ -59,8 +59,16 @@ import MoMoContracts
         #expect(await reopened.queueDecodedRows == 0)
         #expect(await reopened.coldStatusDecodedRows == 0)
 
-        // Legacy pre-upgrade rows (NULL metadata columns) backfill once on first coldStatus and decode 0 rows thereafter.
+        // Verify EXPLAIN QUERY PLAN uses covering idx_chunks_state_bytes for steady-state pendingByteSummary().
         let rawDB = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        let summaryPlan = try rawDB.rows("""
+            EXPLAIN QUERY PLAN
+            SELECT COUNT(*), COALESCE(SUM(byte_count), 0), COALESCE(SUM(CASE WHEN byte_count IS NULL THEN 1 ELSE 0 END), 0)
+            FROM chunks WHERE state='ready'
+            """) { RecordingDatabase.text($0, 3) }
+        #expect(summaryPlan.contains { $0.contains("COVERING INDEX idx_chunks_state_bytes") })
+
+        // Legacy pre-upgrade rows (NULL metadata columns) backfill once on first coldStatus and decode 0 rows thereafter.
         try rawDB.execute("UPDATE chunks SET epoch_id=NULL, frame_end=NULL, byte_count=NULL")
         let upgraded = try fixture.store()
         let firstLegacy = try await upgraded.coldStatus(sourceDeviceID: m.sourceDeviceID, sourceBuild: "watchdog-test")
@@ -77,6 +85,19 @@ import MoMoContracts
         #expect(secondPayload.pendingBytes == Int64(chunkCount) * m.byteCount)
         #expect(await postBackfill.queueDecodedRows == 0)
         #expect(await postBackfill.coldStatusDecodedRows == 0)
+
+        let directSummary = try await postBackfill.pendingByteSummary()
+        #expect(directSummary.pendingChunkCount == chunkCount)
+        #expect(directSummary.pendingBytes == Int64(chunkCount) * m.byteCount)
+
+        // Corrupt legacy envelope with byteCount <= 0 must be rejected during backfill rather than poisoning byte_count.
+        let badManifest = Data(#"{"epochID":"\#(m.epochID.uuidString)","frames":{"start":0,"count":160},"byteCount":0}"#.utf8)
+        let badEnvelope = try JSONEncoder().encode(["manifestData": badManifest])
+        try rawDB.execute("UPDATE chunks SET byte_count=NULL, envelope=? WHERE rowid=(SELECT MIN(rowid) FROM chunks)", [.blob(badEnvelope)])
+        let corruptStore = try fixture.store()
+        await #expect(throws: RecordingDatabaseError.self) {
+            _ = try await corruptStore.pendingByteSummary()
+        }
     }
 
     @Test func freshForegroundObservationRenewsUnchangedStatusWithoutBindingAReceiver() async throws {

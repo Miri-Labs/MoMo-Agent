@@ -27,6 +27,8 @@ private struct ModelAuthorization: Decodable {
         case .codex: return host == "auth.openai.com" && ["/codex/device", "/oauth/authorize"].contains(url.path)
         case .claude: return ["claude.ai", "console.anthropic.com", "platform.claude.com"].contains(host)
                 && url.path == "/oauth/authorize"
+        case .agy:
+            return host == "accounts.google.com" && ["/o/oauth2/auth", "/o/oauth2/v2/auth"].contains(url.path)
         case .api: return false
         }
     }
@@ -42,12 +44,13 @@ private nonisolated func stopModelProcess(_ process: Process) {
 }
 
 enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
-    case codex, claude, api
+    case codex, claude, agy, api
     var id: String { rawValue }
     var label: String {
         switch self {
         case .codex: String(localized: "Codex 订阅")
         case .claude: String(localized: "Claude 订阅")
+        case .agy: String(localized: "Antigravity (Gemini 订阅)")
         case .api: "API"
         }
     }
@@ -55,6 +58,7 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .codex: "Codex"
         case .claude: "Claude"
+        case .agy: "Antigravity"
         case .api: "API"
         }
     }
@@ -62,9 +66,32 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .codex: String(localized: "登录 ChatGPT 账号，让 MoMo 使用你的 Codex 订阅。")
         case .claude: String(localized: "通过 Claude Code 登录，让 MoMo 使用你的 Claude 订阅。")
+        case .agy: String(localized: "通过 Antigravity CLI 登录 Google 账号，使用 Gemini 订阅运行 MoMo。")
         case .api: String(localized: "填写兼容 OpenAI 的 API 地址、模型和密钥。")
         }
     }
+}
+
+struct DesktopModelQuotaBucket: Decodable, Sendable, Equatable, Identifiable {
+    let id: String
+    let name: String
+    let window: String
+    let remainingPercent: Int
+    let resetTime: String
+    let group: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, window, group
+        case remainingPercent = "remaining_percent"
+        case resetTime = "reset_time"
+    }
+}
+
+struct DesktopModelQuota: Decodable, Sendable, Equatable {
+    let provider: String
+    let summary: String
+    let exhausted: Bool
+    let buckets: [DesktopModelQuotaBucket]
 }
 
 struct DesktopModelAccount: Decodable, Sendable {
@@ -72,6 +99,8 @@ struct DesktopModelAccount: Decodable, Sendable {
     let connected: Bool
     let models: [String]
     let loginAvailable: Bool
+    let quota: DesktopModelQuota?
+    var clearedNoticeID: String? = nil
 }
 
 extension DesktopModelProvider: Decodable {}
@@ -169,7 +198,7 @@ extension DesktopModel {
         }
     }
 
-    func modelCommand(_ command: String, provider: DesktopModelProvider, timeout: TimeInterval? = nil) async throws -> DesktopModelAccount {
+    func modelCommand(_ command: String, provider: DesktopModelProvider, timeout: TimeInterval? = nil, verifiedEndpoint: (url: URL, started: Date)? = nil) async throws -> DesktopModelAccount {
         try Task.checkCancellation()
         let loginID = modelLogin?.id
         let process = Process()
@@ -178,6 +207,10 @@ extension DesktopModel {
         process.arguments = isolation + ["-X", "pycache_prefix=" + dataDirectory.appendingPathComponent("runtime/bytecode").path,
                              repository.appendingPathComponent("Apps/MacApp/Runtime/model_setup.py").path,
                              command, "--provider", provider.rawValue, "--data-dir", dataDirectory.path]
+        if let verifiedEndpoint {
+            process.arguments? += ["--base-url", verifiedEndpoint.url.absoluteString,
+                                   "--probe-started", String(verifiedEndpoint.started.timeIntervalSince1970)]
+        }
         if command == "verify" { process.arguments? += ["--model", modelName] }
         if command == "login", let flow = modelLogin?.flow { process.arguments? += ["--flow", flow.rawValue] }
         process.environment = ProcessInfo.processInfo.environment.filter {

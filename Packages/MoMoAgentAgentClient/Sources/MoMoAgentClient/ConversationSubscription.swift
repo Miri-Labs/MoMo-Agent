@@ -5,11 +5,13 @@ struct ConversationSnapshot: Decodable, Sendable {
     let cursor: Int
     let messages: ConversationPage
     let runs: [AgentRun]
+    let runsBefore: Int?
     let backgroundWork: [ConversationWork]
     let messageStates: [String: String]
     let providerNotice: ProviderServiceNotice?
     enum CodingKeys: String, CodingKey {
         case cursor, messages, runs
+        case runsBefore = "runs_before"
         case conversationID = "conversation_id", backgroundWork = "background_work", messageStates = "message_states"
         case providerNotice = "provider_notice"
     }
@@ -26,9 +28,10 @@ struct ConversationEvent: Decodable, Sendable {
     let backgroundWork: [ConversationWork]?
     let messageStates: [String: String]?
     let providerNotice: ProviderServiceNotice?
+    let resource: String?
     enum CodingKeys: String, CodingKey {
         case headCursor = "head_cursor"
-        case cursor, kind, message, run
+        case cursor, kind, message, run, resource
         case conversationID = "conversation_id", runEvent = "run_event"
         case backgroundWork = "background_work", messageStates = "message_states"
         case providerNotice = "provider_notice"
@@ -36,8 +39,14 @@ struct ConversationEvent: Decodable, Sendable {
 }
 
 extension AgentClient {
-    func conversationSnapshot() async throws -> ConversationSnapshot {
-        try JSONDecoder().decode(ConversationSnapshot.self, from: await request(path: ["momo", "v1", "conversation", "snapshot"]))
+    func conversationSnapshot(runsBefore: Int? = nil) async throws -> ConversationSnapshot {
+        let query = runsBefore.map { [URLQueryItem(name: "runs_before", value: String($0))] } ?? []
+        let page = try JSONDecoder().decode(ConversationSnapshot.self, from: await request(
+            path: ["momo", "v1", "conversation", "snapshot"], query: query))
+        if let next = page.runsBefore {
+            guard next > 0, runsBefore.map({ next < $0 }) ?? true else { throw AgentClientError.invalidResponse }
+        }
+        return page
     }
 }
 
@@ -48,7 +57,7 @@ extension AgentClient {
     private(set) var isRunning = true
     private(set) var isBackingOff = false
     private(set) var isConnected = false
-    init(client: AgentClient, cursor: @escaping @MainActor () -> Int?,
+    init(client: AgentClient, includeDomains: Bool = false, cursor: @escaping @MainActor () -> Int?,
          snapshot: @escaping @MainActor (ConversationSnapshot) throws -> Void,
          event: @escaping @MainActor (ConversationEvent) throws -> Void,
          failed: @escaping @MainActor (Error) -> Void) {
@@ -68,12 +77,16 @@ extension AgentClient {
                 var attemptedStream = false
                 do {
                     if needsSnapshot {
+                        let before = cursor()
                         let value = try await client.conversationSnapshot()
-                        try Task.checkCancellation(); try snapshot(value); needsSnapshot = false
+                        try Task.checkCancellation()
+                        // A notification read may have initialized the inbox while this request was in flight.
+                        if cursor() == before { try snapshot(value) }
+                        needsSnapshot = false
                     }
                     guard let after = cursor() else { throw RemoteTaskStore.StoreError.invalidResponse }
                     attemptedStream = true
-                    for try await value in try client.conversationEvents(after: after) {
+                    for try await value in try client.conversationEvents(after: after, includeDomains: includeDomains) {
                         try Task.checkCancellation(); try event(value)
                         self?.isConnected = true
                         if value.kind != "ready" { backoff = 0.25 }
@@ -86,9 +99,10 @@ extension AgentClient {
                 if attemptedStream && Self.canUseSnapshot(after: failure) {
                     // Losing the stream alone does not establish whether the Mac is reachable.
                     do {
+                        let before = cursor()
                         let value = try await client.conversationSnapshot()
                         try Task.checkCancellation()
-                        try snapshot(value)
+                        if cursor() == before { try snapshot(value) }
                         snapshotRecovered = true
                     } catch {
                         guard !Task.isCancelled else { return }

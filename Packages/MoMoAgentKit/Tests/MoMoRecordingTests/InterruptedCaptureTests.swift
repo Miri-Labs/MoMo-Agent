@@ -262,8 +262,27 @@ struct InterruptedCaptureTests {
         #expect(await reopened.sealedEndFrameDecodedRows == 0)
         #expect(await reopened.queueDecodedRows == 0)
 
-        // Legacy rows with NULL metadata columns decode once, backfill, and hit the index on subsequent queries.
+        // Verify SQLite EXPLAIN QUERY PLAN uses covering idx_chunks_session_epoch_frame without main-table scan.
         let rawDB = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        let maxPlan = try rawDB.rows(
+            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?",
+            [.text(m.sessionID.uuidString), .text(m.epochID.uuidString)]
+        ) { RecordingDatabase.text($0, 3) }
+        #expect(maxPlan.contains { $0.contains("COVERING INDEX idx_chunks_session_epoch_frame") })
+
+        let legacyPlan = try rawDB.rows("""
+            EXPLAIN QUERY PLAN
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id IS NULL
+            UNION ALL
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id=? AND frame_end IS NULL
+            """,
+            [.text(m.sessionID.uuidString), .text(m.sessionID.uuidString), .text(m.epochID.uuidString)]
+        ) { RecordingDatabase.text($0, 3) }
+        let indexHits = legacyPlan.filter { $0.contains("idx_chunks_session_epoch_frame") }
+        #expect(indexHits.count == 2)
+        #expect(!legacyPlan.contains { $0.contains("idx_chunks_session ") || $0.hasSuffix("idx_chunks_session") })
+
+        // Legacy rows with NULL metadata columns decode once, backfill, and hit the index on subsequent queries.
         try rawDB.execute("UPDATE chunks SET epoch_id=NULL, frame_end=NULL, byte_count=NULL")
         let legacyStore = try fixture.store()
         #expect(try await legacyStore.sealedEndFrame(sessionID: m.sessionID, epochID: m.epochID) == expectedEnd)
@@ -271,6 +290,14 @@ struct InterruptedCaptureTests {
         let afterBackfill = try fixture.store()
         #expect(try await afterBackfill.sealedEndFrame(sessionID: m.sessionID, epochID: otherEpoch) == Int64(chunksPerEpoch) * 320)
         #expect(await afterBackfill.sealedEndFrameDecodedRows == 0)
+
+        // Second UNION ALL branch: non-null epoch_id with NULL frame_end only decodes the missing epoch rows.
+        try rawDB.execute("UPDATE chunks SET frame_end=NULL WHERE epoch_id=?", [.text(otherEpoch.uuidString)])
+        let partialLegacy = try fixture.store()
+        #expect(try await partialLegacy.sealedEndFrame(sessionID: m.sessionID, epochID: m.epochID) == expectedEnd)
+        #expect(await partialLegacy.sealedEndFrameDecodedRows == 0)
+        #expect(try await partialLegacy.sealedEndFrame(sessionID: m.sessionID, epochID: otherEpoch) == Int64(chunksPerEpoch) * 320)
+        #expect(await partialLegacy.sealedEndFrameDecodedRows == chunksPerEpoch)
     }
 
     @Test func cleanupAcknowledgedChunksCanSkipHistoricalPruningDuringBackgroundGrant() async throws {
