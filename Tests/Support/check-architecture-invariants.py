@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-import ast
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 FAILURES: list[str] = []
@@ -21,6 +21,191 @@ def read(rel: str) -> str:
         FAILURES.append(f"Missing expected file: {rel}")
         return ""
     return path.read_text(encoding="utf-8")
+
+
+def _extract_brace_block(source: str, open_brace_idx: int) -> tuple[str, int] | None:
+    """Return `(block_text, close_brace_idx)` starting at `{`, skipping comments and strings."""
+    if open_brace_idx < 0 or open_brace_idx >= len(source) or source[open_brace_idx] != "{":
+        return None
+    depth = 0
+    i = open_brace_idx
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace_idx : i + 1], i
+        i += 1
+    return None
+
+
+def _phone_notifications_open_restores_final_target(source: str) -> bool:
+    """Verify PhoneNotifications.open(_:) restores route.pending for kind == \"final\" taps too."""
+    open_match = re.search(r"\bfunc\s+open\s*\([^)]*\)\s*\{", source)
+    if not open_match:
+        return False
+    extracted = _extract_brace_block(source, open_match.end() - 1)
+    if not extracted:
+        return False
+    open_body, _ = extracted
+    final_match = re.search(r'\bif\s+[^\n{]*target\.kind\s*==\s*"final"[^\n{]*\{', open_body)
+    if not final_match:
+        return "restoreTarget()" in open_body
+    final_extracted = _extract_brace_block(open_body, final_match.end() - 1)
+    if not final_extracted:
+        return False
+    final_branch, final_end = final_extracted
+    rest = open_body[final_end + 1 :]
+    else_match = re.match(r"\s*else\s*\{", rest)
+    if not else_match:
+        return "restoreTarget()" in open_body
+    else_extracted = _extract_brace_block(rest, else_match.end() - 1)
+    if not else_extracted:
+        return False
+    _, else_end = else_extracted
+    after_if_else = rest[else_end + 1 :]
+    return "restoreTarget()" in final_branch or "restoreTarget()" in after_if_else
+
+
+def _find_android_cleartext_guard_violations(network_security_xml: str, agent_api_kt: str) -> list[str]:
+    """Require network-level cleartext guard + disabled redirects if Release XML allows cleartext."""
+    try:
+        root = ET.fromstring(network_security_xml)
+    except ET.ParseError as exc:
+        return [f"network_security_config.xml: invalid XML ({exc})"]
+    base_cfg = root.find("base-config")
+    cleartext_permitted = (
+        base_cfg is not None
+        and base_cfg.attrib.get("cleartextTrafficPermitted", "false").lower() == "true"
+    )
+    if not cleartext_permitted:
+        return []
+    violations: list[str] = []
+    if ".addNetworkInterceptor(" not in agent_api_kt:
+        violations.append(
+            "AgentApi.kt: Release network_security_config.xml permits cleartext at base-config, "
+            "so cleartext guard must be registered via .addNetworkInterceptor(...) (not application-level .addInterceptor)"
+        )
+    if ".followRedirects(false)" not in agent_api_kt or ".followSslRedirects(false)" not in agent_api_kt:
+        violations.append(
+            "AgentApi.kt: Release network_security_config.xml permits cleartext at base-config, "
+            "so OkHttpClient must disable .followRedirects(false) and .followSslRedirects(false) to prevent HTTPS->HTTP downgrade"
+        )
+    return violations
+
+
+_ANDROID_PRINTF_RE = re.compile(r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?[bBhHsScCdoxXeEfgGaAtT]")
+
+
+def _find_android_strings_violations(res_root: Path) -> list[str]:
+    """Validate XML integrity, duplicate keys, locale parity, printf placeholders, and unquoted edge whitespace."""
+    base_path = res_root / "values/strings.xml"
+    if not base_path.is_file():
+        return [f"Missing Android base strings file: {base_path}"]
+    violations: list[str] = []
+
+    def _parse(path: Path) -> dict[str, list[str]] | None:
+        rel = str(path.relative_to(res_root.parent))
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError as exc:
+            violations.append(f"{rel}: invalid XML ({exc})")
+            return None
+        entries: dict[str, list[str]] = {}
+        for elem in tree.getroot().findall("string"):
+            name = elem.attrib.get("name", "")
+            if not name:
+                violations.append(f"{rel}: <string> missing name attribute")
+                continue
+            if name in entries:
+                violations.append(f"{rel}: duplicate string key '{name}'")
+            text = "".join(elem.itertext())
+            if text and (text[0].isspace() or text[-1].isspace()) and not (
+                text.startswith('"') and text.endswith('"')
+            ):
+                violations.append(f"{rel}: key '{name}' has unquoted leading/trailing whitespace stripped by AAPT2")
+            formatted = elem.attrib.get("formatted", "true").lower() != "false"
+            specs = sorted(m.group(0) for m in _ANDROID_PRINTF_RE.finditer(text.replace("%%", ""))) if formatted else []
+            entries[name] = specs
+        return entries
+
+    base_entries = _parse(base_path)
+    if base_entries is None:
+        return violations
+    for locale_path in sorted(res_root.glob("values-*/strings.xml")):
+        rel = str(locale_path.relative_to(res_root.parent))
+        locale_entries = _parse(locale_path)
+        if locale_entries is None:
+            continue
+        missing = sorted(set(base_entries) - set(locale_entries))
+        extra = sorted(set(locale_entries) - set(base_entries))
+        if missing:
+            violations.append(f"{rel}: missing {len(missing)} key(s) from values/strings.xml (e.g. {missing[:5]})")
+        if extra:
+            violations.append(f"{rel}: {len(extra)} extra key(s) absent from values/strings.xml (e.g. {extra[:5]})")
+        mismatched = [
+            key for key in sorted(set(base_entries) & set(locale_entries))
+            if base_entries[key] != locale_entries[key]
+        ]
+        if mismatched:
+            violations.append(f"{rel}: printf placeholder mismatch on {len(mismatched)} key(s) (e.g. {mismatched[:5]})")
+    return violations
+
+
+def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: str) -> list[str]:
+    """Verify Android WebView onRenderProcessGone remounts via Compose key() and DOMPurify allows emitted momoagent:// links."""
+    violations: list[str] = []
+    uri_re_match = re.search(r"ALLOWED_URI_REGEXP\s*:\s*/(.+)/([a-z]*)", markdown_doc_js)
+    compiled_uri_re: re.Pattern[str] | None = None
+    if uri_re_match:
+        pattern_src = uri_re_match.group(1).replace(r"\/", "/")
+        flags = re.IGNORECASE if "i" in uri_re_match.group(2) else 0
+        try:
+            compiled_uri_re = re.compile(pattern_src, flags)
+        except re.error as exc:
+            violations.append(f"markdown-document.js: failed to compile ALLOWED_URI_REGEXP ({exc})")
+    else:
+        violations.append("markdown-document.js: missing DOMPurify ALLOWED_URI_REGEXP")
+
+    if not android_java_root.is_dir():
+        return violations
+    for kt_file in sorted(android_java_root.rglob("*.kt")):
+        rel = str(kt_file.relative_to(android_java_root.parent.parent))
+        text = kt_file.read_text(encoding="utf-8")
+        if "override fun onRenderProcessGone(" in text and not re.search(r"\bkey\s*\(", text):
+            violations.append(
+                f"{rel}: implements onRenderProcessGone without Compose key(...) remounting (crashed WebViews stay blank)"
+            )
+        if compiled_uri_re is not None:
+            for host in sorted(set(re.findall(r"\]\(momoagent://([a-z0-9_-]+)/", text))):
+                probe = f"momoagent://{host}/probe"
+                if not compiled_uri_re.search(probe):
+                    violations.append(
+                        f"{rel}: emits markdown link '{probe}' that markdown-document.js ALLOWED_URI_REGEXP strips"
+                    )
+    return violations
 
 
 def check(condition: bool, message: str) -> None:
@@ -661,6 +846,11 @@ def main() -> int:
                 )
             # Strip single-line comments before scanning for active .maintainFramerate usage
             code_only = "\n".join(ln.split("//", 1)[0] for ln in text.splitlines())
+            if "normalizedHTML" in code_only:
+                for match in re.finditer(r"func\s+normalizedHTML\s*\(\s*_\s+(\w+)\s*:\s*String\s*\)[^{]*\{(.*?)\n    \}", code_only, re.S):
+                    source, body = match.groups()
+                    check(not re.search(rf"\b{source}\s*\.\s*(?:lowercased|range|trimmingCharacters)\s*\(", body),
+                          f"{rel}: inspect a bounded HTML header before scanning for preview metadata")
             if ".maintainFramerate" in code_only:
                 FAILURES.append(
                     f"{rel}: must not use .maintainFramerate degradation preference (crushes crisp desktop text to 360p under RTT jitter)"
@@ -910,8 +1100,9 @@ def main() -> int:
           and "(self.pendingCount > 0 || self.failedCount > 0)" in uploader,
           "MacAudioUploadStore & AudioUploadCoordinator: must memoize upload counts/unsettled-empty by revision, binary-search transcript anchors, and skip idle pendingMacAudioUploads polls")
     check("private var foregroundPollInterval: Duration" in phone_notifications
-          and ".seconds(300)" in phone_notifications,
-          "PhoneNotifications.swift: must relax settled foreground push polling to 300s")
+          and ".seconds(300)" in phone_notifications
+          and _phone_notifications_open_restores_final_target(phone_notifications),
+          "PhoneNotifications.swift: must relax settled foreground push polling to 300s and call restoreTarget() for kind == \"final\" taps too")
     check("private actor HealthDiskWriter" in health_sync_swift
           and "private actor SourcesDiskWriter" in sources_sync_swift
           and "private actor TelemetryDiskWriter" in sources_sync_swift
@@ -1763,6 +1954,48 @@ def main() -> int:
         and "draftSaveWorkItem: DispatchWorkItem?" in remote_store
         and "draftSaveTask" not in remote_store,
         "PhoneHealthReader/Sync & RemoteTaskStore: HealthKit reads must run off MainActor via HKStatisticsCollectionQuery with digest idempotency, and RemoteTaskStore.setDraft must debounce via DispatchWorkItem without per-keystroke Task allocation",
+    )
+
+    # 37. Android transport security, multi-locale strings.xml parity, and WebView recovery/sanitizer parity
+    android_net_sec = read("Apps/AndroidApp/app/src/main/res/xml/network_security_config.xml")
+    android_agent_api = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentApi.kt")
+    android_markdown_js = read("Apps/AndroidApp/app/src/main/assets/chat/markdown-document.js")
+    for violation in _find_android_cleartext_guard_violations(android_net_sec, android_agent_api):
+        FAILURES.append(f"Android cleartext security: {violation}")
+    for violation in _find_android_strings_violations(ROOT / "Apps/AndroidApp/app/src/main/res"):
+        FAILURES.append(f"Android strings.xml parity: {violation}")
+    for violation in _find_android_webview_violations(
+        ROOT / "Apps/AndroidApp/app/src/main/java",
+        android_markdown_js,
+    ):
+        FAILURES.append(f"Android WebView contract: {violation}")
+
+    # 38. Today todo rollover parity: unbounded rollover across interest_reading.py &
+    #     situational_context.py (all incomplete todos roll over without collapsing),
+    #     morning rollover before list_today_editions, and refresh preservation
+    sit_ctx_py = read("Apps/MacApp/Context/situational_context.py")
+    ir_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingModels.swift")
+    m_load_today_ed = re.search(r"def load_today_edition\([\s\S]{0,6000}?\n    # ── Daily Work & Life Todos", ir_py)
+    m_rollover_fn = re.search(r"def rollover_pending_todos\([\s\S]{0,10000}?\n    def load_prior_auto_candidates\(", ir_py)
+    m_save_auto = re.search(r"def save_auto_todos\([\s\S]{0,8000}?\n    def add_manual_todo\(", ir_py)
+    m_sit_todos = re.search(r"def _load_open_today_todos\([\s\S]{0,12000}?\ndef read_situational_context\(", sit_ctx_py)
+    check(
+        bool(m_rollover_fn)
+        and "WHERE completed = 0" in m_rollover_fn.group(0)
+        and "AND (origin = 'manual' OR status = 'confirmed')" not in m_rollover_fn.group(0)
+        and bool(m_sit_todos)
+        and "AND day <= ?" in m_sit_todos.group(0)
+        and '"is_aging_backlog": False' in m_sit_todos.group(0)
+        and bool(m_load_today_ed)
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(") != -1
+        and m_load_today_ed.group(0).find("self.list_today_editions(") != -1
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(")
+        < m_load_today_ed.group(0).find("self.list_today_editions(")
+        and bool(m_save_auto)
+        and "carried_from_day=''" in m_save_auto.group(0).replace(" ", "")
+        and "AgingBacklogView" not in today_ui
+        and "carriedDays > Self.agingCollapseThresholdDays" not in ir_models_swift,
+        "interest_reading.py / situational_context.py / TodayMagazineView.swift: all incomplete todos must roll over without day caps or aging collapse, morning rollover must run before list_today_editions, and save_auto_todos must preserve carried-over auto todos",
     )
 
     if FAILURES:

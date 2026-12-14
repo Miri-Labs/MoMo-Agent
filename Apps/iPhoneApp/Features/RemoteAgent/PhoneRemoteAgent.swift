@@ -1233,7 +1233,7 @@ final class PhoneRemoteAgent {
             // Start SSE and outbox delivery in parallel with probeMac() instead of waiting
             // sequentially behind ensureForegroundReady() + GET /v1/capabilities.
             store.foreground()
-            store.retryPendingNotificationCatchUp()
+            store.retryPendingNotificationCatchUp(queueIfInFlight: false)
             if store.eventCursor != nil {
                 // Cold observation already starts with a snapshot; a warm resume otherwise relies on SSE replay.
                 Task { [weak self] in

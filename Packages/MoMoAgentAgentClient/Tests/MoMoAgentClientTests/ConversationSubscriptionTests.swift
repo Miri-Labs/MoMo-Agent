@@ -18,6 +18,64 @@ import XCTest
         while !(await condition()), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(2)) }
         let satisfied = await condition(); XCTAssertTrue(satisfied)
     }
+    func testSnapshotContinuesRunHistoryButSubscribesFromFirstPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "old-active", "session_id": root, "status": "running"])
+        await wire.pushRun(["run_id": "older", "session_id": root, "status": "completed"])
+        await wire.pushRun(["run_id": "newest", "session_id": root, "status": "running"])
+        await wire.appendMessage("first page", run: "older")
+        await wire.paginateSnapshot()
+        await wire.holdSnapshots([2])
+        await wire.commitDuringSnapshot()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.snapshots == 2 }
+        try await eventually { store.messages.last?.content == "between snapshot and subscribe" }
+        let subscriptions = await wire.subscriptions
+        XCTAssertEqual(subscriptions, [4])
+        XCTAssertEqual(store.messages.map(\.content), ["first page", "between snapshot and subscribe"])
+        XCTAssertEqual(store.eventCursor, 5, "Neither opening chat nor SSE may wait for run history")
+        await wire.pushRun(["run_id": "old-active", "session_id": root, "status": "completed"])
+        try await eventually { store.eventCursor == 6 }
+        await wire.holdSnapshots([])
+        try await eventually { store.sharedRuns.contains { $0.runID == "older" } }
+        XCTAssertEqual(store.sharedRuns.first { $0.runID == "old-active" }?.status, "completed")
+        XCTAssertEqual(store.eventCursor, 6)
+    }
+
+    func testBackgroundSnapshotResumesHistoryAfterReopenWithoutMovingSSEAnchor() async throws {
+        let (wire, store, file, client) = try fixture()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "older", "session_id": root, "status": "completed"])
+        await wire.appendMessage("delivery", run: "older")
+        await wire.paginateSnapshot()
+        _ = try await store.refreshInboxInBackground()
+        let reads = await wire.snapshots
+        XCTAssertEqual(reads, 1)
+        await wire.appendMessage("after snapshot")
+        let reopened = try RemoteTaskStore(file: file, connection: store.connection, client: client)
+        reopened.foreground()
+        defer { reopened.background() }
+        try await eventually { reopened.eventCursor == 3 }
+        try await eventually { reopened.sharedRuns.contains { $0.runID == "older" } }
+        let subscriptions = await wire.subscriptions
+        XCTAssertEqual(subscriptions, [2])
+        XCTAssertEqual(reopened.messages.map(\.content), ["delivery", "after snapshot"])
+    }
+
+    func testSnapshotRejectsNonAdvancingRunContinuation() async throws {
+        let (wire, _, _, client) = try fixture()
+        await wire.paginateSnapshot(repeatCursor: true)
+        let first = try await client.conversationSnapshot()
+        do {
+            _ = try await client.conversationSnapshot(runsBefore: try XCTUnwrap(first.runsBefore))
+            XCTFail("A repeated continuation must not loop or acknowledge a partial snapshot")
+        } catch AgentClientError.invalidResponse {}
+        let reads = await wire.snapshots
+        XCTAssertEqual(reads, 2)
+    }
+
     func testBackgroundRefreshPersistsUnreadReplyWithoutSendingDraftOrStartingSubscription() async throws {
         let (wire, store, file, client) = try fixture()
         store.setDraft("未发送的草稿")
@@ -293,6 +351,276 @@ import XCTest
         XCTAssertTrue(streams.isEmpty)
         XCTAssertEqual(store.eventCursor, cursor)
         XCTAssertEqual(store.messages.filter { $0.id == target }.count, 1)
+    }
+
+    func testNotificationSettlesWaitingForInputQuestionWithoutRefetchLoop() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "clarify-run"
+        await wire.appendMessage("book flight", role: "user", run: run)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run, "delta": "drafting question..."])
+        await wire.pauseReplayHere()
+        await wire.appendMessage("Which date do you prefer?", run: run)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "waiting_for_input", "wait_reason": "clarify", "execution_generation": 1])
+
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.sharedRunReplies[run]?.partial == "drafting question..." }
+        let cursor = store.eventCursor
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+        XCTAssertEqual(store.sharedRuns.first(where: { $0.runID == run })?.status, "waiting_for_input")
+        XCTAssertNil(store.sharedRunReplies[run], "Committed question must clear stale streaming partial")
+        XCTAssertEqual(store.eventCursor, cursor)
+
+        let snapshotsAfterSettle = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSettle, "Settled waiting_for_input tap must not re-fetch snapshots")
+    }
+
+    func testNotificationSettlesFailedRunAndBlocksStaleRunningReplay() async throws {
+        let (wire, store, _, _) = try fixture()
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "failed-run"
+        await wire.appendMessage("do risky task", role: "user", run: run)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        await wire.pushRunEvent(["event": "message.delta", "run_id": run, "delta": "working..."])
+        await wire.pauseReplayHere()
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        await wire.appendMessage("Task failed durably.", run: run)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "failed", "error": "boom", "execution_generation": 1])
+
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.sharedRunReplies[run]?.partial == "working..." }
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+
+        XCTAssertEqual(store.sharedRuns.first(where: { $0.runID == run })?.status, "failed")
+        XCTAssertNil(store.sharedRunReplies[run])
+
+        // Replaying an older non-terminal run update from the same generation must not revert failed -> running.
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "running", "execution_generation": 1])
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(store.sharedRuns.first(where: { $0.runID == run })?.status, "failed")
+
+        let snapshotsAfterSettle = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSettle)
+    }
+
+    func testNotificationClearsPendingForReopenedRunAfterAuthoritativeSnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        let run = "reopened-run"
+        await wire.appendMessage("Original clarifying question?", run: run)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        // User answered on Mac so the same run_id is active again when tapping the older question push.
+        await wire.pushRun(["run_id": run, "session_id": root, "status": "started", "execution_generation": 2])
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+
+        let snapshotsAfterSettle = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSettle, "Authoritative snapshot landing the tapped message must stop retry loops even when its run reopened")
+    }
+
+    func testStaleAndMissingNotificationIDsExhaustCleanlyWithoutRepeatFetches() async throws {
+        let (wire, store, _, client) = try fixture()
+        await wire.appendMessage("very old notification")
+        let rawStaleID = await wire.lastMessageID()
+        let staleID = try XCTUnwrap(rawStaleID)
+        await wire.seed(410)
+
+        var staleOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: staleID) { staleOutcomes.append($0) }
+        try await eventually { staleOutcomes == [.exhausted] }
+
+        let snapshotsAfterExhaust = await wire.snapshots
+        let beforeReadsAfterExhaust = await wire.requests.filter { $0.url?.query?.contains("before=") == true }.count
+        let messageCountAfterExhaust = store.messages.count
+        XCTAssertEqual(snapshotsAfterExhaust, 1)
+        XCTAssertEqual(beforeReadsAfterExhaust, 3, "Stale notification lookback must stop at 3 pages")
+
+        // Subsequent foreground/reconnect/rebind retries must not trigger more snapshots or unbounded memory growth.
+        store.retryPendingNotificationCatchUp()
+        try store.rebindConnection(store.connection, client: client)
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsLater = await wire.snapshots
+        let beforeReadsLater = await wire.requests.filter { $0.url?.query?.contains("before=") == true }.count
+        XCTAssertEqual(snapshotsLater, snapshotsAfterExhaust)
+        XCTAssertEqual(beforeReadsLater, beforeReadsAfterExhaust)
+        XCTAssertEqual(store.messages.count, messageCountAfterExhaust)
+
+        // Missing ID on a short history exhausts immediately with zero before= pages.
+        let (shortWire, shortStore, _, _) = try fixture()
+        await shortWire.seed(10)
+        var missingOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        shortStore.requestNotificationCatchUp(throughMessageID: "deleted-message-id") { missingOutcomes.append($0) }
+        try await eventually { missingOutcomes == [.exhausted] }
+        let shortSnapshots = await shortWire.snapshots
+        let shortBeforeReads = await shortWire.requests.filter { $0.url?.query?.contains("before=") == true }.count
+        XCTAssertEqual(shortSnapshots, 1)
+        XCTAssertEqual(shortBeforeReads, 0)
+        shortStore.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(20))
+        let shortSnapshotsLater = await shortWire.snapshots
+        XCTAssertEqual(shortSnapshotsLater, 1)
+    }
+
+    func testNotificationRebindBeforeObservingRestartsInFlightCatchUp() async throws {
+        let (wire, store, _, client) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("tapped before observing")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.holdSnapshots([2])
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+
+        // Rebind while observing == nil (e.g. cold/inactive wake route promotion).
+        try store.rebindConnection(store.connection, client: client)
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+        let snapshots = await wire.snapshots
+        XCTAssertEqual(snapshots, 3)
+    }
+
+    func testNotificationSnapshotAtCurrentCursorRestoresConnectionForOlderPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(39)
+        await wire.appendMessage("older tapped reply")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.seed(110)
+        try await store.refreshInboxInBackground()
+        XCTAssertFalse(store.messages.contains { $0.id == target })
+
+        // Force unavailable state while eventCursor already matches the latest server cursor.
+        store.recordConnectionFailure(AgentClientError.http(status: 501, code: nil, message: nil))
+        XCTAssertEqual(store.connectionState, .unavailable)
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+    }
+
+    func testPassiveSSESettlingPendingNotificationClearsItAndHeartbeatRetriesTransientFailure() async throws {
+        // 1. Passive SSE delivery after an offline tap clears pending notification without extra snapshot.
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("arrived via sse")
+        let rawSSETarget = await wire.lastMessageID()
+        let sseTarget = try XCTUnwrap(rawSSETarget)
+        let requestsBeforeTap = await wire.requests.count
+        await wire.setLinkDown(true)
+        var sseOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: sseTarget) { sseOutcomes.append($0) }
+        try await eventually { await wire.requests.count > requestsBeforeTap }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(sseOutcomes.isEmpty)
+
+        await wire.setLinkDown(false)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { sseOutcomes == [.satisfied] }
+        let snapshotsAfterSSE = await wire.snapshots
+        store.retryPendingNotificationCatchUp()
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsAfterRetry = await wire.snapshots
+        XCTAssertEqual(snapshotsAfterRetry, snapshotsAfterSSE)
+
+        // 2. Transient socket error while foreground .ready retries automatically on liveConnectionConfirmed (heartbeat).
+        let (wire2, store2, _, _) = try fixture()
+        await wire2.appendMessage("cached")
+        try await store2.refreshInboxInBackground()
+        store2.foreground()
+        defer { store2.background() }
+        try await eventually { await wire2.streams.count == 1 && store2.connectionState == .ready }
+        await wire2.appendMessage("missed during socket blip", broadcast: false)
+        let rawRetryTarget = await wire2.lastMessageID()
+        let retryTarget = try XCTUnwrap(rawRetryTarget)
+        await wire2.failNextSnapshot(with: .networkConnectionLost)
+
+        var retryOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store2.requestNotificationCatchUp(throughMessageID: retryTarget) { retryOutcomes.append($0) }
+        try await eventually { await wire2.snapshots == 2 }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(retryOutcomes.isEmpty)
+        XCTAssertEqual(store2.connectionState, .ready)
+
+        await wire2.heartbeat()
+        try await eventually { retryOutcomes == [.satisfied] }
+        XCTAssertTrue(store2.messages.contains { $0.id == retryTarget })
+    }
+
+    func testSupersededNotificationTapCancelsInFlightNotificationOlderPage() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("old tap target")
+        let rawOldTarget = await wire.lastMessageID()
+        let oldTarget = try XCTUnwrap(rawOldTarget)
+        await wire.seed(60)
+        await wire.setHoldBeforePage(true)
+
+        store.requestNotificationCatchUp(throughMessageID: oldTarget)
+        try await eventually { await wire.beforePageIsHeld }
+
+        await wire.appendMessage("fresh tap target")
+        let rawFreshTarget = await wire.lastMessageID()
+        let freshTarget = try XCTUnwrap(rawFreshTarget)
+        var freshOutcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: freshTarget) { freshOutcomes.append($0) }
+
+        // Never release the stalled before= page from the superseded tap.
+        try await eventually { freshOutcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == freshTarget })
+        await wire.setHoldBeforePage(false)
+    }
+
+    func testCachedBriefingNotificationSettlesImmediatelyWithoutNetworkRequest() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("Morning briefing summary", sourceKey: "dream-briefing:2026-12-14")
+        let rawBriefingID = await wire.lastMessageID()
+        let briefingID = try XCTUnwrap(rawBriefingID)
+        try await store.refreshInboxInBackground()
+        let requestsBefore = await wire.requests.count
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: briefingID) { outcomes.append($0) }
+        XCTAssertEqual(outcomes, [.satisfied])
+        let requestsAfter = await wire.requests.count
+        XCTAssertEqual(requestsAfter, requestsBefore)
     }
 
     func testCatchUpSocketFailureDoesNotBackOffPendingSends() async throws {
@@ -1146,6 +1474,8 @@ private actor LiveWire: AgentTransport {
     var streams: [UUID: AsyncThrowingStream<Data, Error>.Continuation] = [:]
     var snapshots = 0, detached = 0
     private var heldSnapshots: Set<Int> = []
+    private var pagedSnapshot = false, repeatedRunCursor = false
+    func paginateSnapshot(repeatCursor: Bool = false) { pagedSnapshot = true; repeatedRunCursor = repeatCursor }
     func holdSnapshots(_ numbers: Set<Int>) { heldSnapshots = numbers }
     var betweenSnapshot = false, rejection: Int?, throttle: String?
     var lostReceipt = false, postError: URLError.Code?
@@ -1161,9 +1491,14 @@ private actor LiveWire: AgentTransport {
     private var holdInboxPage = false
     private(set) var inboxPageIsHeld = false
     func setHoldInboxPage(_ hold: Bool) { holdInboxPage = hold }
+    private var holdBeforePage = false
+    private(set) var beforePageIsHeld = false
+    func setHoldBeforePage(_ hold: Bool) { holdBeforePage = hold }
     func lastMessageID() -> String? { messages.last?["id"] as? String }
     private var inboxReadFailure: URLError.Code?
     func failNextInboxRead(with code: URLError.Code) { inboxReadFailure = code }
+    private var snapshotFailure: URLError.Code?
+    func failNextSnapshot(with code: URLError.Code) { snapshotFailure = code }
     var linkDown = false
     var badSubscriptionContentType = false
     private var delayResponses = false
@@ -1198,17 +1533,19 @@ private actor LiveWire: AgentTransport {
     func rejectPostOnce() { postRejection = 503 }
     func heartbeat() { for stream in streams.values { stream.yield(frame(["conversation_id":conversationID,"kind":"heartbeat"])) } }
     func seed(_ count: Int) async { for n in 0..<count { appendMessage("history \(n)") } }
-    func appendMessage(_ content: String, role: String = "assistant", run: String? = nil, operation: String? = nil, sourceKey: String? = nil) {
+    func appendMessage(_ content: String, role: String = "assistant", run: String? = nil, operation: String? = nil, sourceKey: String? = nil, broadcast: Bool = true) {
         var message: [String: Any] = ["id":UUID().uuidString, "seq":messages.count+1, "role":role, "content":content, "created_at":1]
         message["source_key"] = sourceKey
         message["run_id"] = run; message["operation_id"] = operation
-        messages.append(message); emit("message.created", ["message":message])
+        messages.append(message); emit("message.created", ["message":message], broadcast: broadcast)
     }
-    func emit(_ kind: String, _ payload: [String: Any]) {
+    func emit(_ kind: String, _ payload: [String: Any], broadcast: Bool = true) {
         var value = payload; value["kind"] = kind; value["conversation_id"] = conversationID; value["cursor"] = events.count + 1
         if var event = value["run_event"] as? [String: Any] { event["seq"] = events.count + 1; value["run_event"] = event }
         events.append(value)
-        for stream in streams.values { stream.yield(frame(value)) }
+        if broadcast {
+            for stream in streams.values { stream.yield(frame(value)) }
+        }
     }
     func repeatLast() { if let last = events.last { for stream in streams.values { stream.yield(frame(last)) } } }
     func foreignEvent() {
@@ -1233,11 +1570,16 @@ private actor LiveWire: AgentTransport {
         }
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
+            if let code = snapshotFailure { snapshotFailure = nil; throw URLError(code) }
             let number = snapshots
-            let tail = Array(messages.suffix(50))
-            let result = try json(["conversation_id":conversationID,"cursor":events.count,
-                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":messages.count>50],
-                "runs":runs,"background_work":[],"message_states":[:]])
+            let continuation = request.url?.query == "runs_before=2"
+            let tail = continuation ? [] : Array(messages.suffix(50))
+            let pageRuns = !pagedSnapshot ? runs : continuation ? Array(runs.prefix(2)) : runs.filter { ($0["run_id"] as? String) != "older" }
+            var page: [String: Any] = ["conversation_id":conversationID,"cursor":events.count,
+                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":!continuation && messages.count>50],
+                "runs":pageRuns,"background_work":[],"message_states":[:]]
+            if pagedSnapshot && (!continuation || repeatedRunCursor) { page["runs_before"] = 2 }
+            let result = try json(page)
             if betweenSnapshot { betweenSnapshot = false; appendMessage("between snapshot and subscribe") }
             while heldSnapshots.contains(number) { try await Task.sleep(for: .milliseconds(5)) }
             return result
@@ -1302,7 +1644,13 @@ private actor LiveWire: AgentTransport {
             }
             let before = Int(query.first(where: { $0.name == "before" })!.value!)!
             let all = messages.filter { ($0["seq"] as! Int) < before }, page = Array(all.suffix(limit))
-            return try json(["data":page,"next_cursor":page.first?["seq"] ?? before,"has_more":all.count>limit])
+            let response = try json(["data":page,"next_cursor":page.first?["seq"] ?? before,"has_more":all.count>limit])
+            if holdBeforePage {
+                beforePageIsHeld = true
+                defer { beforePageIsHeld = false }
+                while holdBeforePage { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            return response
         }
         if path == "/momo/v1/conversation/runs" { return try json(["data":runs, "background_work":[], "message_states":[:]]) }
         if path == "/v1/capabilities" { return try json(["features":["run_submission":true]]) }

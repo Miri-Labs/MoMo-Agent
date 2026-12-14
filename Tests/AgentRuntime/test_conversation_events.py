@@ -114,6 +114,17 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('done '+content,(await self.frame(stream,'message.created'))['message']['content'])
             self.assertEqual(1,self.accepted)
 
+    async def test_byte_limited_replay_resumes_without_skipping_whole_events(self):
+        for n in range(3):
+            self.store.append_assistant(f'replay:{n}', '归' * 1000, n)
+        cursor = 0
+        for expected in range(1, 4):
+            [event] = self.store.events.after(cursor, max_payload_bytes=5000)
+            cursor = event['cursor']
+            self.assertEqual(cursor, expected)
+            self.assertEqual(event['message']['content'], '归' * 1000)
+        self.assertEqual(self.store.events.after(cursor, max_payload_bytes=5000), [])
+
     async def test_commit_between_snapshot_and_subscribe_replays_after_restart(self):
         before=self.store.events.cursor
         operation=str(uuid.uuid4());self.store.accept(operation,'offline','scope')

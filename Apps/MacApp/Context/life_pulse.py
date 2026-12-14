@@ -1117,7 +1117,7 @@ def format_pulse_brief(
                 tags.append(str(td["due"]))
             carried = int(td.get("carried_days") or 0)
             if carried > 0:
-                tags.append(f"已顺延{carried}天" + ("·之前未完成" if td.get("is_aging_backlog") else ""))
+                tags.append(f"已顺延{carried}天")
             if td.get("status") == "suggested":
                 tags.append("待确认建议")
             if td.get("completion_hint"):

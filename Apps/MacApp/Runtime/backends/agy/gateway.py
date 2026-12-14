@@ -980,7 +980,12 @@ class AgyGateway(SuperAgentGateway):
                 raw_chat_mode = str(trig.get("chat_mode") or "standard").strip().lower()
                 chat_mode = "creator" if raw_chat_mode == "creator" else "standard"
                 mem_snapshot, mem_fp = self._read_memory_snapshot()
-                prompt_prefixes: list[str] = []
+                # Resumed ACP sessions retain their old system prompt; give them the same delivery syntax.
+                prompt_prefixes = [
+                    "[系统提示：需要随聊天发送文件时，只交付当前工作区内已核实的文件。"
+                    "每个附件单独一行，使用工作区相对路径，例如 附件：[下载 PDF](<报告.pdf>)。"
+                    "无法交付时直接说明，不要只贴本机路径。]"
+                ]
                 if target_sid and mem_snapshot and self._main_mem_fingerprint and self._main_mem_fingerprint != mem_fp:
                     prompt_prefixes.append(f"[系统提示：个人长期记忆已更新，以下为最新快照]\n{mem_snapshot[:3000]}")
                 if target_sid and chat_mode != self._main_chat_mode:
@@ -991,10 +996,7 @@ class AgyGateway(SuperAgentGateway):
                         )
                     else:
                         prompt_prefixes.append("[系统提示：当前对话已切换回标准（standard）模式。]")
-                if prompt_prefixes:
-                    prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{raw_prompt}"
-                else:
-                    prompt_text = raw_prompt
+                prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{raw_prompt}"
                 system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode)
                 mcp_servers = self._mcp_servers(read_only=False)
                 cli_str = str(self._momo_cli_path)
@@ -1056,6 +1058,7 @@ class AgyGateway(SuperAgentGateway):
                     return active_sid, reply, turn.stop_reason
 
                 try:
+                    turn_started_ns = time.time_ns()
                     active_sid, reply_text, stop_reason = await asyncio.to_thread(_run_chat_turn)
                     if active_sid:
                         self._main_chat_session_id = active_sid
@@ -1082,7 +1085,10 @@ class AgyGateway(SuperAgentGateway):
                                 "id": str(trig.get("thread_id") or f"chat:{work_id}"),
                                 "address": {"messageId": str(trig.get("message_id") or "")},
                             },
-                        }
+                        },
+                        delivery_cwd=workspace,
+                        direct_run_id=run_id,
+                        legacy_since_ns=turn_started_ns,
                     )
                 except Exception as exc:
                     # Always preserve `cancelled` when stop/steer interrupted the turn (never overwrite as `failed`).

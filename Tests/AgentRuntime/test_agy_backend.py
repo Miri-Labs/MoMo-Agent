@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
@@ -293,6 +294,25 @@ def handle_prompt(rid, params):
             }, ensure_ascii=False)
         else:
             reply = json.dumps({"decision": "ignore", "title": "闲聊跳过", "reason": "无实质行动增量"}, ensure_ascii=False)
+    elif "CREATE_CHAT_DELIVERABLES" in text:
+        cwd = pathlib.Path(sess["cwd"])
+        (cwd / "报告 终稿.pdf").write_bytes(b"%PDF-1.7\nAGY chat result")
+        (cwd / "legacy.md").write_text("# AGY chat notes", encoding="utf-8")
+        worker_file = cwd.parent / "agy/worktrees/other-ticket/other.md"
+        reply = (
+            f"整理好了：`{cwd / 'legacy.md'}`\n\n"
+            "附件：[下载 PDF](<报告 终稿.pdf>)\n"
+            f"附件：`{worker_file}`\n"
+            "附件：`missing.pdf`"
+        )
+    elif "SEND_LEGACY_CHAT_DELIVERABLE" in text:
+        cwd = pathlib.Path(sess["cwd"])
+        (cwd / "legacy.md").write_text("# AGY updated notes", encoding="utf-8")
+        os.utime(cwd / "legacy.md", (1_700_000_000, 1_700_000_000))
+        reply = f"说明：`{cwd / 'legacy.md'}`"
+    elif "MENTION_PREVIOUS_CHAT_FILE" in text:
+        cwd = pathlib.Path(sess["cwd"])
+        reply = f"上次的文件：`{cwd / 'legacy.md'}`"
     elif "CREATE_HTML_DELIVERABLE" in text:
         cwd = pathlib.Path(sess.get("cwd") or ".")
         html_file = cwd / "prototype.html"
@@ -1033,6 +1053,90 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         mem_text = (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8")
         self.assertNotIn("SHOULD_NOT_COMMIT_ON_BAD_BATCH", mem_text)
         self.assertIn("REPAIRED_SAFE_MEMORY", mem_text)
+
+    async def test_direct_reply_without_address_uses_current_run_in_shared_work(self) -> None:
+        with patch("superagent_gateway._allocate_loopback_port", return_value=19899):
+            gw = AgyGateway(
+                self.data, self.connection, python_executable=Path(sys.executable),
+                base_env={}, client_factory=self._client_factory,
+            )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        with gw.bridge.db:
+            gw.bridge.db.executemany(
+                """INSERT INTO chat_runs(run_id,session_id,work_id,title,status,ticket_id,created_at,updated_at)
+                   VALUES(?,?,'shared','Notes','started',?,1,1)""",
+                [(run, gw.store.identity["root"], "ticket-" + run) for run in ("first", "current")],
+            )
+        workspace = self.data / "workspace"
+        (workspace / "notes.md").write_text("old")
+        (workspace / "final").mkdir()
+        (workspace / "final/notes.md").write_text("new")
+        body = {"id": "current-reply", "ticket_id": "ticket-current",
+                "channel": {"id": "chat:shared"}, "text": "附件：`final/notes.md`"}
+        response = gw._deliver_outbound(body, delivery_cwd=workspace, direct_run_id="current")
+        self.assertEqual(response.status, 200)
+        [message] = gw.store.page()["data"]
+        self.assertEqual(message["run_id"], "current")
+        self.assertEqual([item["text"] for item in message["attachments"]], ["new"])
+        self.assertEqual(gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='first'").fetchone()[0], "started")
+
+    async def test_agy_direct_chat_delivers_only_workspace_references(self) -> None:
+        gw = AgyGateway(
+            self.data, self.connection, python_executable=Path(sys.executable),
+            base_env={}, client_factory=self._client_factory,
+        )
+        workspace = self.data / "workspace"
+        workspace.mkdir(exist_ok=True)
+        (workspace / "unrelated.html").write_text("Unrelated workspace file", encoding="utf-8")
+        other_worktree = gw.dsh_work_dir / "other-ticket"
+        other_worktree.mkdir()
+        (other_worktree / "other.md").write_text("Other ticket's result", encoding="utf-8")
+        headers = {
+            "Authorization": "Bearer " + (self.data / "api-key").read_text(encoding="utf-8").strip(),
+            "Accept": "text/event-stream",
+        }
+        async with TestClient(TestServer(gw.create_app())) as client:
+            async def send(content: str) -> dict:
+                response = await client.post(
+                    "/momo/v1/conversation/messages", headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": content},
+                )
+                self.assertEqual(response.status, 200)
+                wire = await asyncio.wait_for(response.text(), timeout=10)
+                self.assertIn("event: run.completed", wire)
+                events = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith("data: ")]
+                [message] = [event["message"] for event in events if event.get("event") == "message.committed"]
+                return message
+
+            message = await send("CREATE_CHAT_DELIVERABLES")
+            [pdf] = message.get("attachments", [])
+            self.assertEqual(pdf["name"], "报告 终稿.pdf")
+            self.assertEqual(pdf["media_type"], "application/pdf")
+            self.assertEqual(base64.b64decode(pdf["data"]), b"%PDF-1.7\nAGY chat result")
+            self.assertIn("未发送", message["content"])
+            self.assertNotIn(str(other_worktree), message["content"])
+            stored = gw.store.db.execute("SELECT * FROM messages WHERE id=?", (message["id"],)).fetchone()
+            self.assertEqual(gw.store._format_message(stored)["attachments"], message["attachments"])
+
+            # Straddle the fake ACP write without relying on filesystem clock granularity.
+            mtime_ns = 1_700_000_000 * 1_000_000_000
+            with patch("backends.agy.gateway.time", wraps=time) as clock:
+                clock.time_ns.side_effect = [mtime_ns - 1, mtime_ns + 1]
+                legacy = await send("SEND_LEGACY_CHAT_DELIVERABLE")
+                previous = await send("MENTION_PREVIOUS_CHAT_FILE")
+            [notes] = legacy.get("attachments", [])
+            self.assertEqual(notes["name"], "legacy.md")
+            self.assertEqual(notes["text"], "# AGY updated notes")
+            self.assertNotIn(str(workspace), legacy["content"])
+
+            self.assertFalse(previous.get("attachments"))
+
+            # The same ACP session must not re-attach either result on an ordinary reply.
+            followup = await send("thanks")
+            self.assertFalse(followup.get("attachments"))
+            self.assertNotIn("有附件未发送", followup["content"])
 
     async def test_agy_gateway_full_http_sse_mcp_isolation_and_deliverables(self) -> None:
         from superagent_gateway import SuperAgentGateway
