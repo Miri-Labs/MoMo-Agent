@@ -1875,7 +1875,10 @@ class InterestReadingStore:
                    VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(day) DO UPDATE SET
                      status=excluded.status,
-                     generated_at=excluded.generated_at,
+                     generated_at=CASE
+                       WHEN excluded.generated_at > reading_editions.generated_at THEN excluded.generated_at
+                       ELSE reading_editions.generated_at + 1e-6
+                     END,
                      items_json=excluded.items_json,
                      notes=excluded.notes,
                      error=excluded.error""",
@@ -1910,35 +1913,59 @@ class InterestReadingStore:
                     ),
                 )
             conn.commit()
-        return self.load_edition(day=day)
+            return self.load_edition(day=day, conn=conn)
 
-    def update_edition_items(self, day: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Update cached items_json (e.g. after backfilling generated cover images) without altering history."""
+    def update_edition_items(
+        self,
+        day: str,
+        items: list[dict[str, Any]],
+        *,
+        expected_generated_at: float | None = None,
+    ) -> bool:
+        """Update cached items_json (e.g. after backfilling generated cover images) without altering history.
+
+        When expected_generated_at is provided, performs an atomic SQLite CAS update so a stale backfill
+        can never clobber a newer edition for the same day. Returns True iff a row was updated.
+        """
         serialized = json.dumps(items, ensure_ascii=False)
         with closing(self._connect()) as conn:
-            conn.execute(
-                "UPDATE reading_editions SET items_json=? WHERE day=?",
-                (serialized, day),
-            )
+            if expected_generated_at is None:
+                cur = conn.execute(
+                    "UPDATE reading_editions SET items_json=? WHERE day=?",
+                    (serialized, day),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE reading_editions SET items_json=? WHERE day=? AND generated_at=?",
+                    (serialized, day, float(expected_generated_at)),
+                )
             conn.commit()
-        return self.load_edition(day=day)
+            return cur.rowcount > 0
 
-    def load_raw_edition_items(self, day: str) -> tuple[str | None, list[dict[str, Any]]]:
-        """Return (status, raw_items) for a specific day without filtering dismissed items."""
+    def load_raw_edition_items_with_generated_at(
+        self, day: str
+    ) -> tuple[str | None, list[dict[str, Any]], float | None]:
+        """Atomically return (status, raw_items, generated_at) for a specific day without filtering dismissed items."""
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT status, items_json FROM reading_editions WHERE day=?",
+                "SELECT status, items_json, generated_at FROM reading_editions WHERE day=?",
                 (day,),
             ).fetchone()
         if row is None:
-            return None, []
+            return None, [], None
         try:
             parsed = json.loads(row["items_json"] or "[]")
             if not isinstance(parsed, list):
                 parsed = []
         except Exception:
             parsed = []
-        return str(row["status"]), [entry for entry in parsed if isinstance(entry, dict)]
+        gen_at = float(row["generated_at"]) if row["generated_at"] is not None else None
+        return str(row["status"]), [entry for entry in parsed if isinstance(entry, dict)], gen_at
+
+    def load_raw_edition_items(self, day: str) -> tuple[str | None, list[dict[str, Any]]]:
+        """Return (status, raw_items) for a specific day without filtering dismissed items."""
+        status, raw_items, _generated_at = self.load_raw_edition_items_with_generated_at(day)
+        return status, raw_items
 
     def load_edition(
         self,
@@ -2462,7 +2489,7 @@ def _detect_title_card_bytes_vision(image_bytes: bytes) -> bool:
 def _write_title_card_sidecar(image_path: Path, is_title_card: bool) -> None:
     sidecar = image_path.with_name(f"{image_path.name}.tc")
     with contextlib.suppress(OSError):
-        tmp = image_path.with_name(f".{image_path.name}.tc.{os.getpid()}.tmp")
+        tmp = image_path.with_name(f".{image_path.name}.tc.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text("1" if is_title_card else "0", encoding="utf-8")
         tmp.replace(sidecar)
 
@@ -2645,7 +2672,7 @@ def _process_and_save_cover_image(
     image_dir.mkdir(parents=True, exist_ok=True)
     target = image_dir / filename
     if not target.is_file():
-        tmp = image_dir / f".{filename}.{os.getpid()}.tmp"
+        tmp = image_dir / f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_bytes(jpeg_bytes)
         tmp.replace(target)
     _write_title_card_sidecar(target, False)
@@ -2733,6 +2760,17 @@ def _make_subscribed_cover_generator(
     return _generate_one
 
 
+class _CompositeStopEvent(threading.Event):
+    """Stop event that reflects either a local abort (e.g. CAS superseding) or a parent stop event."""
+
+    def __init__(self, parent: threading.Event | None = None) -> None:
+        super().__init__()
+        self._parent = parent
+
+    def is_set(self) -> bool:
+        return super().is_set() or (self._parent is not None and self._parent.is_set())
+
+
 def fill_missing_covers(
     items: list[dict[str, Any]],
     image_dir: Path,
@@ -2740,7 +2778,7 @@ def fill_missing_covers(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
-    on_item_updated: Callable[[list[dict[str, Any]]], None] | None = None,
+    on_item_updated: Callable[[list[dict[str, Any]]], bool | None] | None = None,
 ) -> int:
     """Generate and cache editorial cover images for reading items that lacked a usable live cover."""
     if not items or cover_generator is None:
@@ -2757,10 +2795,14 @@ def fill_missing_covers(
     filled = 0
     from provider_notice import BackgroundProviderPaused
     paused = threading.Event()
+    aborted = threading.Event()
     update_lock = threading.Lock()
 
+    def _should_stop() -> bool:
+        return paused.is_set() or aborted.is_set() or (stop is not None and stop.is_set())
+
     def _run_one(idx: int) -> tuple[int, str | None]:
-        if paused.is_set() or (stop is not None and stop.is_set()):
+        if _should_stop():
             return idx, None
         item = items[idx]
         try:
@@ -2768,7 +2810,7 @@ def fill_missing_covers(
         except BackgroundProviderPaused:
             paused.set()
             return idx, None
-        if not raw_bytes:
+        if not raw_bytes or _should_stop():
             return idx, None
         item_id = str(item.get("id") or f"item_{idx}")
         saved_name, _ = _process_and_save_cover_image(
@@ -2779,24 +2821,51 @@ def fill_missing_covers(
         )
         return idx, saved_name
 
-    # Bound concurrency to 2 workers to stay gentle on subscription rate limits while cutting wait time in half.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(missing_indices))) as pool:
-        futures = [pool.submit(_run_one, idx) for idx in missing_indices]
-        for fut in concurrent.futures.as_completed(futures):
-            try:
-                idx, saved_name = fut.result()
-            except Exception as exc:
-                log.warning("Reading cover fallback worker error: %s", exc)
-                continue
-            if not saved_name:
-                continue
-            with update_lock:
-                items[idx]["image_file"] = saved_name
-                items[idx]["image_is_title_card"] = False
-                filled += 1
-                if on_item_updated is not None:
-                    with contextlib.suppress(Exception):
-                        on_item_updated(items)
+    # Bound concurrency to 2 workers and submit via a sliding window so an abort/CAS mismatch
+    # never dispatches queued items to idle workers before the main thread checks on_item_updated.
+    max_workers = min(2, len(missing_indices))
+    next_pos = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        in_flight: set[concurrent.futures.Future[tuple[int, str | None]]] = set()
+        while next_pos < len(missing_indices) and len(in_flight) < max_workers and not _should_stop():
+            in_flight.add(pool.submit(_run_one, missing_indices[next_pos]))
+            next_pos += 1
+        while in_flight:
+            done, in_flight = concurrent.futures.wait(
+                in_flight,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                try:
+                    idx, saved_name = fut.result()
+                except Exception as exc:
+                    log.warning("Reading cover fallback worker error: %s", exc)
+                    continue
+                if not saved_name:
+                    continue
+                with update_lock:
+                    if aborted.is_set() or (stop is not None and stop.is_set()):
+                        continue
+                    prev_image_file = items[idx].get("image_file")
+                    prev_is_tc = items[idx].get("image_is_title_card")
+                    items[idx]["image_file"] = saved_name
+                    items[idx]["image_is_title_card"] = False
+                    if on_item_updated is not None:
+                        try:
+                            accepted = on_item_updated(items)
+                        except Exception:
+                            accepted = None
+                        if accepted is False:
+                            items[idx]["image_file"] = prev_image_file
+                            items[idx]["image_is_title_card"] = prev_is_tc
+                            aborted.set()
+                            break
+                    filled += 1
+            if _should_stop():
+                break
+            while next_pos < len(missing_indices) and len(in_flight) < max_workers and not _should_stop():
+                in_flight.add(pool.submit(_run_one, missing_indices[next_pos]))
+                next_pos += 1
     return filled
 
 
@@ -3312,6 +3381,7 @@ def generate_interest_reading(
     chat_db: sqlite3.Connection | None = None,
     now: float | None = None,
     max_items: int = 4,
+    fill_covers: bool = True,
     stop: threading.Event | None = None,
     llm_runner: Callable[[str, str, set[str]], str] | None = None,
     search_fn: Callable[[str, int], dict[str, Any]] | None = None,
@@ -3384,20 +3454,33 @@ def generate_interest_reading(
     )
 
     # Fall back to subscribed-account editorial cover generation for any card that lacked a real cover photo.
-    resolved_cover_gen = cover_generator
-    if resolved_cover_gen is None and llm_runner is None:
-        resolved_cover_gen = _make_subscribed_cover_generator(base, stop=stop)
+    if fill_covers:
+        effective_stop = _CompositeStopEvent(stop)
+        expected_generated_at = saved.get("generated_at")
+        resolved_cover_gen = cover_generator
+        if resolved_cover_gen is None and llm_runner is None:
+            resolved_cover_gen = _make_subscribed_cover_generator(base, stop=effective_stop)
 
-    if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
-        filled = fill_missing_covers(
-            verified,
-            store.images_dir,
-            cover_generator=resolved_cover_gen,
-            stop=stop,
-            on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
-        )
-        if filled > 0:
-            saved = store.load_edition(day=target_day)
+        if verified and resolved_cover_gen is not None and not effective_stop.is_set():
+            def _on_gen_updated(cur: list[dict[str, Any]]) -> bool:
+                updated = store.update_edition_items(
+                    target_day,
+                    cur,
+                    expected_generated_at=expected_generated_at,
+                )
+                if not updated:
+                    effective_stop.set()
+                return updated
+
+            filled = fill_missing_covers(
+                verified,
+                store.images_dir,
+                cover_generator=resolved_cover_gen,
+                stop=effective_stop,
+                on_item_updated=_on_gen_updated,
+            )
+            if filled > 0:
+                saved = store.load_edition(day=target_day)
     return saved
 
 
@@ -3409,25 +3492,45 @@ def backfill_missing_reading_covers(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
+    on_cover_saved: Callable[[int], None] | None = None,
 ) -> int:
     """Backfill generated editorial covers for any existing reading card missing a usable local cover."""
     base = Path(data_dir)
     now_ts = time.time() if now is None else float(now)
     target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
     store = InterestReadingStore(base)
-    status, raw_items = store.load_raw_edition_items(target_day)
-    if status != "ready" or not raw_items:
+    status, raw_items, expected_generated_at = store.load_raw_edition_items_with_generated_at(target_day)
+    if status != "ready" or not raw_items or expected_generated_at is None:
         return 0
-    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=stop)
+    effective_stop = _CompositeStopEvent(stop)
+    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=effective_stop)
     if resolved_cover_gen is None:
         return 0
+    saved_count = [0]
+
+    def _on_updated(cur: list[dict[str, Any]]) -> bool:
+        updated = store.update_edition_items(
+            target_day,
+            cur,
+            expected_generated_at=expected_generated_at,
+        )
+        if not updated:
+            effective_stop.set()
+            log.info("Aborting stale reading cover backfill for %s (edition superseded)", target_day)
+            return False
+        saved_count[0] += 1
+        if on_cover_saved is not None:
+            with contextlib.suppress(Exception):
+                on_cover_saved(saved_count[0])
+        return True
+
     return fill_missing_covers(
         raw_items,
         store.images_dir,
         cover_generator=resolved_cover_gen,
         title_card_detector=title_card_detector,
-        stop=stop,
-        on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
+        stop=effective_stop,
+        on_item_updated=_on_updated,
     )
 
 

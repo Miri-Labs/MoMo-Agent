@@ -544,6 +544,44 @@ def _ast_method_features_has_true_flag(tree: ast.Module, class_name: str, method
     return False
 
 
+def _find_core_memory_mcp_schema_violations(source: str) -> list[str]:
+    """Verify `momo_update_core_memory` top-level and nested `operations.items` action enums."""
+    expected = ["add", "patch", "remove"]
+    mcp_ast = ast.parse(source, filename="mcp_bridge.py")
+    core_mem_spec: dict[str, object] | None = None
+    for node in ast.walk(mcp_ast):
+        if isinstance(node, ast.Dict):
+            kv = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+            if isinstance(kv.get("name"), ast.Constant) and kv["name"].value == "momo_update_core_memory":
+                core_mem_spec = ast.literal_eval(node)
+                break
+    if not isinstance(core_mem_spec, dict):
+        return ["mcp_bridge.py: missing momo_update_core_memory tool spec"]
+
+    def _nested_get(obj: object, *keys: str) -> object:
+        cur = obj
+        for key in keys:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(key)
+        return cur
+
+    violations: list[str] = []
+    top_enum = _nested_get(core_mem_spec, "inputSchema", "properties", "action", "enum")
+    if top_enum != expected:
+        violations.append(
+            f"mcp_bridge.py: momo_update_core_memory action.enum must be {expected!r}, got {top_enum!r}"
+        )
+    ops_enum = _nested_get(
+        core_mem_spec, "inputSchema", "properties", "operations", "items", "properties", "action", "enum"
+    )
+    if ops_enum != expected:
+        violations.append(
+            f"mcp_bridge.py: momo_update_core_memory operations.items.properties.action.enum must be {expected!r}, got {ops_enum!r}"
+        )
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -1814,6 +1852,62 @@ def main() -> int:
             ),
             "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
         )
+        chat_policy_cls = _find_class_ast(pol_ast, "InteractiveChatPolicy")
+        chat_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="InteractiveChatPolicy")
+        mixin_cls = _find_class_ast(pol_ast, "_GrantAwarePolicyMixin")
+        mixin_allow_once = _find_func_ast(pol_ast, "_allow_once", class_name="_GrantAwarePolicyMixin")
+        mixin_hard_floor = _find_func_ast(pol_ast, "_evaluate_sensitive_hard_floor", class_name="_GrantAwarePolicyMixin")
+        mixin_workflow = _find_func_ast(pol_ast, "_evaluate_workflow_escalation", class_name="_GrantAwarePolicyMixin")
+        ro_eval = _find_func_ast(pol_ast, "evaluate", class_name="ReadOnlyPolicy")
+        scoped_eval = _find_func_ast(pol_ast, "evaluate", class_name="ScopedWorktreePolicy")
+        chat_reexported_in_acp = {
+            alias.name
+            for n in ast.walk(acp_ast)
+            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith("policies")
+            for alias in n.names
+        }
+        agy_gateway_src = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
+        agy_triage_src = read("Apps/MacApp/Runtime/backends/agy/triage.py")
+        gw_ast = ast.parse(agy_gateway_src, filename="gateway.py")
+        tr_ast = ast.parse(agy_triage_src, filename="triage.py")
+        gw_dispatch = _find_func_ast(gw_ast, "_dispatch_chat_trigger", class_name="AgyGateway")
+        tr_worker_run = _find_func_ast(tr_ast, "run_task", class_name="AgyWorkerRunner")
+        check(
+            bool(
+                chat_policy_cls is not None
+                and chat_policy_eval is not None
+                and mixin_cls is not None
+                and mixin_allow_once is not None
+                and mixin_hard_floor is not None
+                and mixin_workflow is not None
+                and ro_eval is not None
+                and scoped_eval is not None
+                and _ast_has_call(mixin_allow_once, "_pick_option_id", required_keywords={"allow": True})
+                and _ast_has_call(mixin_hard_floor, "_is_sensitive_path")
+                and _ast_has_call(mixin_hard_floor, "_command_touches_sensitive_path")
+                and _ast_has_call(mixin_hard_floor, "_is_credential_container_dir")
+                and _ast_has_call(mixin_workflow, "_hash_workflow_script_file")
+                and _ast_has_call(chat_policy_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_is_policy_config_path")
+                and _ast_has_call(chat_policy_eval, "_command_mutates_policy_config")
+                and _ast_has_call(chat_policy_eval, "_is_shell_tool_call")
+                and _ast_has_call(chat_policy_eval, "_allow_once", attr_only=True)
+                and _ast_has_call(scoped_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
+                and _ast_has_call(scoped_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(scoped_eval, "_is_shell_tool_call")
+                and _ast_has_call(ro_eval, "_is_workflow_tool_call")
+                and _ast_has_call(ro_eval, "_is_shell_tool_call")
+                and not _ast_contains_non_docstring_str(chat_policy_cls, "allow_always")
+                and not _ast_contains_non_docstring_str(mixin_cls, "allow_always")
+                and {"InteractiveChatPolicy", "build_chat_policy"}.issubset(chat_reexported_in_acp)
+                and gw_dispatch is not None
+                and _ast_has_call(gw_dispatch, "build_chat_policy", required_kw_names={"mode", "data_dir", "agy_session_id"})
+                and tr_worker_run is not None
+                and _ast_has_call(tr_worker_run, "ScopedWorktreePolicy", required_kw_names={"data_dir", "agy_session_id"})
+            ),
+            "backends/agy/{policies,acp_client,gateway,triage}.py: InteractiveChatPolicy and ScopedWorktreePolicy must share _evaluate_sensitive_hard_floor & digest-bound _evaluate_workflow_escalation, protect profile/config.yaml in confirm_destructive, never select allow_always, re-export via acp_client.py, and bind data_dir & agy_session_id in gateway.py & triage.py",
+        )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
 
@@ -1823,6 +1917,7 @@ def main() -> int:
         fn_owned = _find_func_ast(illust_ast, "_is_turn_owned_brain_path")
         fn_validate = _find_func_ast(illust_ast, "_validate_brain_image_path")
         fn_open = _find_func_ast(illust_ast, "_open_verified_brain_image")
+        fn_unlink_draft = _find_func_ast(illust_ast, "_unlink_verified_brain_draft")
         fn_scan = _find_func_ast(illust_ast, "_scan_new_brain_images")
         fn_scene = _find_func_ast(illust_ast, "_extract_scene_text", class_name="AgyIllustrationGenerator")
         fn_prepare = _find_func_ast(illust_ast, "prepare", class_name="AgyIllustrationGenerator")
@@ -1840,6 +1935,13 @@ def main() -> int:
             and n.func.attr == "unlink"
             and not any(kw.arg == "dir_fd" for kw in n.keywords)
             for n in ast.walk(fn_open)
+        )
+        illust_has_bare_unlink = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "unlink"
+            and not any(kw.arg == "dir_fd" for kw in n.keywords)
+            for n in ast.walk(illust_ast)
         )
 
         check(
@@ -1891,6 +1993,30 @@ def main() -> int:
         )
         check(
             bool(
+                fn_unlink_draft is not None
+                and _ast_has_call(fn_unlink_draft, "is_relative_to", attr_only=True)
+                and _ast_has_call(
+                    fn_unlink_draft,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+                and _ast_has_call(fn_unlink_draft, "open", required_kw_names={"dir_fd"}, attr_only=True)
+                and _ast_references_ident(fn_unlink_draft, "O_NOFOLLOW")
+                and _ast_references_ident(fn_unlink_draft, "O_DIRECTORY")
+                and _ast_has_call(
+                    fn_unlink_draft,
+                    "stat",
+                    required_keywords={"follow_symlinks": False},
+                    required_kw_names={"dir_fd"},
+                    attr_only=True,
+                )
+                and _ast_has_call(fn_unlink_draft, "unlink", required_kw_names={"dir_fd"}, attr_only=True)
+                and not illust_has_bare_unlink
+            ),
+            "backends/agy/illustrations.py: draft cleanup must enforce dir_fd + O_DIRECTORY + O_NOFOLLOW + (dev, ino)-verified unlink with zero bare unlink() calls",
+        )
+        check(
+            bool(
                 fn_scan is not None
                 and _ast_has_call(
                     fn_scan,
@@ -1921,6 +2047,55 @@ def main() -> int:
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/illustrations.py: syntax error during AST invariant check: {exc}")
+
+    agy_dream = read("Apps/MacApp/Runtime/backends/agy/dream.py")
+    agy_mcp_bridge = read("Apps/MacApp/Runtime/backends/agy/mcp_bridge.py")
+    agy_oneshot = read("Apps/MacApp/Runtime/backends/agy/oneshot.py")
+    try:
+        dream_ast = ast.parse(agy_dream, filename="dream.py")
+        fn_dream_prompt = _find_func_ast(dream_ast, "_build_dream_system_prompt")
+        fn_dream_act = _find_func_ast(dream_ast, "_validate_core_memory_action")
+        valid_core_actions: set[str] | None = None
+        for node in dream_ast.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_VALID_CORE_MEMORY_ACTIONS" for t in node.targets)
+            ):
+                if isinstance(node.value, ast.Call) and len(node.value.args) == 1:
+                    val = ast.literal_eval(node.value.args[0])
+                    if isinstance(val, (set, list, tuple)):
+                        valid_core_actions = set(val)
+
+        mcp_schema_violations = _find_core_memory_mcp_schema_violations(agy_mcp_bridge)
+
+        oneshot_ast = ast.parse(agy_oneshot, filename="oneshot.py")
+        fn_curator = _find_func_ast(oneshot_ast, "run_agy_curator_loop")
+        fn_close_shared = _find_func_ast(oneshot_ast, "close_shared_oneshot_pool")
+        check(
+            bool(
+                valid_core_actions == {"add", "patch", "remove"}
+                and fn_dream_act is not None
+                and not _ast_has_str_compare(fn_dream_act, "replace")
+                and fn_dream_prompt is not None
+                and _ast_contains_non_docstring_str(fn_dream_prompt, "add|patch|remove")
+                and not _ast_contains_non_docstring_str(fn_dream_prompt, "add|replace|remove")
+                and not mcp_schema_violations
+            ),
+            "backends/agy/dream.py + mcp_bridge.py: core memory action schema (top-level and operations.items) must use canonical add/patch/remove (never unknown 'replace')"
+            + (f" ({'; '.join(mcp_schema_violations)})" if mcp_schema_violations else ""),
+        )
+        check(
+            bool(
+                fn_curator is not None
+                and _ast_has_call(fn_curator, "shared_curator_pool")
+                and not _ast_has_call(fn_curator, "shared_oneshot_pool")
+                and fn_close_shared is not None
+                and _ast_references_ident(fn_close_shared, "_SHARED_CURATOR_POOLS")
+            ),
+            "backends/agy/oneshot.py: run_agy_curator_loop must use isolated shared_curator_pool (never starving shared_oneshot_pool) and close_shared_oneshot_pool must tear down curator pools",
+        )
+    except (SyntaxError, ValueError) as exc:
+        FAILURES.append(f"backends/agy/dream.py, mcp_bridge.py, or oneshot.py: AST invariant check error: {exc}")
     momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
     try:
         momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")

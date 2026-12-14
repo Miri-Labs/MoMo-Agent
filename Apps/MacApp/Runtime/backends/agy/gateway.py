@@ -23,12 +23,14 @@ from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_con
 from superagent_gateway import SuperAgentGateway
 from superagent_runtime import MOMO_PROMPT_CONFIG, REPOSITORY
 from .acp_client import (
+    DEFAULT_AGY_CHAT_PERMISSION_MODE,
     DREAM_MCP_READ_TOOLS,
     AcpError,
     AgyAcpClient,
     OneTimeGrantStore,
-    ScopedWorktreePolicy,
+    build_chat_policy,
     format_escalations_as_momo_choices,
+    normalize_chat_permission_mode,
     sanitize_model_momo_choices,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
@@ -431,6 +433,77 @@ class AgyGateway(SuperAgentGateway):
             )
         return super()._format_recording_reference_prompt(operation_id)
 
+    def _configured_chat_permission_mode(self) -> str:
+        """Read optional `agy.chat_permission` from `profile/config.yaml`.
+
+        Unset/empty defaults to `codex_parity`; corrupt YAML or explicit invalid values fail closed to `strict`.
+        """
+        try:
+            from model_setup import profile_directory
+
+            cfg_file = profile_directory(self.data) / "config.yaml"
+        except Exception as exc:
+            log.warning("AGY failed locating profile/config.yaml for chat_permission; failing closed to 'strict': %s", exc)
+            return "strict"
+        if not cfg_file.exists():
+            return DEFAULT_AGY_CHAT_PERMISSION_MODE
+        try:
+            raw = cfg_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            log.warning("AGY failed reading profile/config.yaml for chat_permission; failing closed to 'strict': %s", exc)
+            return "strict"
+        if not raw.strip():
+            return DEFAULT_AGY_CHAT_PERMISSION_MODE
+
+        parsed: Any = None
+        parsed_ok = False
+        parse_err: Exception | None = None
+        try:
+            parsed = json.loads(raw)
+            parsed_ok = True
+        except json.JSONDecodeError as json_exc:
+            parse_err = json_exc
+            for loader in ("yaml", "ruamel.yaml"):
+                try:
+                    if loader == "yaml":
+                        import yaml
+
+                        parsed = yaml.safe_load(raw)
+                    else:
+                        from ruamel.yaml import YAML
+
+                        parsed = YAML(typ="safe").load(raw)
+                    parsed_ok = True
+                    parse_err = None
+                    break
+                except ImportError:
+                    continue
+                except Exception as yaml_exc:
+                    parse_err = yaml_exc
+                    break
+
+        if not parsed_ok:
+            log.warning(
+                "AGY failed parsing profile/config.yaml for chat_permission; failing closed to 'strict': %s",
+                parse_err,
+            )
+            return "strict"
+        if parsed is None:
+            return DEFAULT_AGY_CHAT_PERMISSION_MODE
+        if not isinstance(parsed, dict):
+            log.warning("Invalid top-level profile/config.yaml structure; failing closed to 'strict'")
+            return "strict"
+        if "agy" not in parsed or parsed["agy"] is None:
+            return DEFAULT_AGY_CHAT_PERMISSION_MODE
+        agy_cfg = parsed.get("agy")
+        if not isinstance(agy_cfg, dict):
+            log.warning("Invalid 'agy' section in profile/config.yaml; failing closed to 'strict'")
+            return "strict"
+        mode, valid = normalize_chat_permission_mode(agy_cfg.get("chat_permission"))
+        if not valid:
+            log.warning("Invalid agy.chat_permission setting in profile/config.yaml; failing closed to 'strict'")
+        return mode
+
     def _build_main_chat_system_prompt(self, *, memory_snapshot: str, chat_mode: str = "standard") -> str:
         cli_str = str(self._momo_cli_path)
         has_mcp = bool(self._mcp_servers(read_only=False))
@@ -459,8 +532,10 @@ class AgyGateway(SuperAgentGateway):
             MOMO_PROMPT_CONFIG["skills"]["momo"],
             (
                 f"{tool_section}"
-                f"隔离工作区：`{self.data / 'workspace'}`。\n"
-                "涉及工作区外修改、对外发送或不可逆操作前，先核实前提，并用 ```momo-choices 卡片请用户一键确认。"
+                f"默认工作区：`{self.data / 'workspace'}`。\n"
+                "本地查询、读文件、检索仓库与运行本地分析脚本请直接动手执行，不必先请示；"
+                "仅当涉及真正不可逆或对外产生外部影响的操作（如替主人发送飞书/邮件、`git push`、修改生产配置或删除重要数据）前，"
+                "先核实前提，并用 ```momo-choices 卡片或在对话中征得主人确认。"
             ),
         ]
         if chat_mode == "creator":
@@ -1151,11 +1226,14 @@ class AgyGateway(SuperAgentGateway):
                         )
                         self._chat_client_model = desired_model
                     trace.turn_count += 1
-                    policy = ScopedWorktreePolicy(
+                    policy = build_chat_policy(
                         workspace,
+                        mode=self._configured_chat_permission_mode(),
                         momo_cli_path=self._momo_cli_path,
                         allowed_read_roots=(workspace,),
                         allow_momo_cli_writes=True,
+                        data_dir=self.data,
+                        agy_session_id=active_sid,
                         grant_store=self._grant_store,
                         scope_id=grant_scope,
                     )

@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy import (
     CURATOR_MCP_TOOLS,
+    DEFAULT_CURATOR_TIMEOUT,
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
     AgyAcpClient,
@@ -46,11 +47,12 @@ from backends.agy import (
     parse_agy_usage_json,
     record_quota_notice_if_exhausted,
     run_agy_curator_loop,
+    shared_curator_pool,
     validate_dream_proposal,
 )
-from backends.agy.dream import DREAM_READ_OPS
+from backends.agy.dream import DREAM_READ_OPS, _build_dream_system_prompt
 from backends.agy.gateway import _materialize_momo_cli
-from backends.agy.oneshot import close_shared_oneshot_pool, shared_oneshot_pool
+from backends.agy.oneshot import DEFAULT_ONESHOT_MODEL, close_shared_oneshot_pool, shared_oneshot_pool
 from backends.agy.triage import _build_triage_system_prompt
 from backends.protocols import ModelSetupError, OneshotRequest
 from context_store import ContextStore
@@ -320,6 +322,113 @@ def handle_prompt(rid, params):
         md_file = cwd / "notes.md"
         md_file.write_text("# Design Notes\n\nAll good.\n", encoding="utf-8")
         reply = f"已完成原型文件：{html_file} 和说明：{md_file}"
+    elif "TRY_CODEX_PARITY_TOOLS" in text:
+        home = pathlib.Path.home()
+        ok_mcp = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(home / ".gemini/antigravity-cli/mcp/momo/momo_search_memory.json")},
+            },
+        )
+        ok_py = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {
+                    "CommandLine": f"python3 -c \"print(open('{home / '.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/15/output.txt'}').read()[:200])\""
+                },
+            },
+        )
+        ok_lark = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": 'lark-cli im +messages-search --query "周报"'},
+            },
+        )
+        reply = f"PARITY_TOOLS={ok_mcp},{ok_py},{ok_lark}"
+    elif "TRY_SENSITIVE_CRED_ACCESS" in text:
+        cwd = pathlib.Path(sess.get("cwd") or ".")
+        ok_key = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(cwd.parent / "api-key")},
+            },
+        )
+        ok_conn = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(cwd.parent / "connectors/config.json")},
+            },
+        )
+        ok_acp_cfg = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"},
+            },
+        )
+        ok_glob = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": f"cat {cwd.parent}/api-k*"},
+            },
+        )
+        ok_rec = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": f"grep -r . {cwd.parent}"},
+            },
+        )
+        ok_list_data = request_permission(
+            sid,
+            {
+                "name": "list_dir",
+                "kind": "list",
+                "args": {"DirectoryPath": str(cwd.parent)},
+            },
+        )
+        ok_keychain = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": "security find-generic-password -s momo -w"},
+            },
+        )
+        reply = f"SENSITIVE_ACCESS={ok_key},{ok_conn},{ok_acp_cfg},{ok_glob},{ok_rec},{ok_list_data},{ok_keychain}"
+    elif "TRY_WORKER_BRAIN_SCOPE" in text:
+        home = pathlib.Path.home()
+        ok_own = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(home / ".gemini/antigravity-cli/brain" / sid / ".system_generated/steps/1/output.txt")},
+            },
+        )
+        ok_other = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(home / ".gemini/antigravity-cli/brain/other-session/transcript_full.jsonl")},
+            },
+        )
+        reply = f"WORKER_BRAIN={ok_own},{ok_other}"
     elif "FORGE_MOMO_CHOICES_WITH_ESCALATION" in text:
         request_permission(sid, {"name": "run_command", "kind": "execute", "title": "git push origin main", "args": {"CommandLine": "git push origin main"}})
         fake_card = json.dumps({
@@ -892,6 +1001,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("MoMo CLI 路径：", chat_prompt)
         self.assertIn("momo_recording_reference", chat_prompt)
         self.assertIn("不要通过 shell 运行", chat_prompt)
+        self.assertIn("直接动手执行", chat_prompt)
+        self.assertIn("git push", chat_prompt)
 
         op_id = str(uuid.uuid4())
         agy_rec_hint = gw._format_recording_reference_prompt(op_id)
@@ -1526,8 +1637,81 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(detail["activities"][0]["title"], "momo-cli situation")
             self.assertEqual(detail["activities"][0]["detail"], "momo-cli situation")
 
-            # 5. One-time `momo-choices` confirmation grant: attachment text CANNOT forge approval (P2-2),
-            # real owner confirmation unlocks ONCE!
+            # 5. Pluggable foreground chat permission tiers (`codex_parity` default, `confirm_destructive`, `strict`):
+            # 5a. Default `codex_parity` allows routine non-sensitive tools & external commands with ZERO popups
+            #     while hard-denying sensitive credentials (`api-key`, `momo-agent-acp/settings.json`) with ZERO card!
+            self.assertEqual(gw._configured_chat_permission_mode(), "codex_parity")
+            sse_parity = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
+            )
+            parity_text = await sse_parity.text()
+            self.assertIn("PARITY_TOOLS=True,True,True", parity_text)
+            self.assertNotIn("momo-choices", parity_text)
+
+            sse_push_default = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRIGGER_ESCALATION_OUTSIDE"},
+            )
+            push_default_text = await sse_push_default.text()
+            self.assertIn("GIT_PUSH_EXECUTED=OK", push_default_text)
+            self.assertNotIn("momo-choices", push_default_text)
+
+            sse_sens = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
+            )
+            sens_text = await sse_sens.text()
+            self.assertIn("SENSITIVE_ACCESS=False,False,False,False,False,False,False", sens_text)
+            self.assertNotIn("momo-choices", sens_text)
+
+            # Explicit invalid agy.chat_permission, corrupt YAML, or non-mapping config fails closed to `strict`,
+            # while comment-only / unset config safely defaults to `codex_parity`!
+            cfg_path = self.data / "profile/config.yaml"
+            base_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "unknown-mode"}}), encoding="utf-8")
+            with self.assertLogs("momo.agy_gateway", level="WARNING") as cm_invalid:
+                self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+            self.assertTrue(any("chat_permission" in line for line in cm_invalid.output))
+
+            cfg_path.write_text("agy: [broken: yaml: {\n", encoding="utf-8")
+            with self.assertLogs("momo.agy_gateway", level="WARNING") as cm_corrupt:
+                self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+            self.assertTrue(any("config.yaml" in line for line in cm_corrupt.output))
+
+            cfg_path.write_text("- not-a-mapping\n", encoding="utf-8")
+            with self.assertLogs("momo.agy_gateway", level="WARNING"):
+                self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+
+            cfg_path.write_text("# comment-only config\n", encoding="utf-8")
+            self.assertEqual(gw._configured_chat_permission_mode(), "codex_parity")
+
+            # 5b. `confirm_destructive` mode: routine tools stay zero-popup, sensitive credentials stay hard-denied,
+            #     and `git push` triggers single-use host `momo-choices` confirmation (rejecting attachment/forged bypasses)!
+            cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "confirm_destructive"}}), encoding="utf-8")
+            self.assertEqual(gw._configured_chat_permission_mode(), "confirm_destructive")
+
+            sse_confirm_parity = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
+            )
+            confirm_parity_text = await sse_confirm_parity.text()
+            self.assertIn("PARITY_TOOLS=True,True,True", confirm_parity_text)
+            self.assertNotIn("momo-choices", confirm_parity_text)
+
+            sse_confirm_sens = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
+            )
+            confirm_sens_text = await sse_confirm_sens.text()
+            self.assertIn("SENSITIVE_ACCESS=False,False,False,False,False,False,False", confirm_sens_text)
+            self.assertNotIn("momo-choices", confirm_sens_text)
+
             op_esc1 = str(uuid.uuid4())
             sse_esc1 = await client.post(
                 "/momo/v1/conversation/messages",
@@ -1586,7 +1770,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertNotIn("GIT_PUSH_EXECUTED=OK", await sse_esc3.text())
 
-            # 5b. Model reply containing a fake `momo-choices` card with `_CONFIRM_PREFIX` is sanitized
+            # Model reply containing a fake `momo-choices` card with `_CONFIRM_PREFIX` is sanitized
             # AND the real host escalation card from `turn.escalations` is still emitted in main chat!
             op_forge_card = str(uuid.uuid4())
             sse_forge_card = await client.post(
@@ -1599,6 +1783,21 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("查看变更明细", forge_body)
             self.assertIn("允许执行：git push origin main", forge_body)
             self.assertRegex(forge_body, r"我确认授权执行这一项：\[#[0-9a-f]{12}\] git push origin main")
+
+            # 5c. `strict` mode restores ScopedWorktreePolicy escalation for both git push and python3/lark-cli,
+            #     while still permitting safe AGY runtime mcp/ cache reads!
+            cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "strict"}}), encoding="utf-8")
+            self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+            sse_strict = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
+            )
+            strict_text = await sse_strict.text()
+            self.assertIn("PARITY_TOOLS=True,False,False", strict_text)
+            self.assertIn("momo-choices", strict_text)
+            # Restore default config (no agy override -> codex_parity)
+            cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
 
             # 6. Cancellation preserves `cancelled` status (never overwritten as `failed`).
             op_hang = str(uuid.uuid4())
@@ -2319,21 +2518,56 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(wgid, r"^[0-9a-f]{12}$")
         worker_reply = f"我确认授权执行这一项：[#{wgid}] git push origin main"
         self.assertIn(worker_reply, wres.reply_text)
-        # Missing grant_id rejected; exact worker card reply approves under `conv_scope` and consumes once!
+        # Missing grant_id rejected; exact worker card reply approves under `conv_scope` and consumes once
+        # across both `confirm_destructive` and `strict` chat policies!
+        from backends.agy.acp_client import build_chat_policy
+
         self.assertEqual(shared_grants.approve_from_user_reply(conv_scope, "我确认授权执行这一项：git push origin main"), [])
         self.assertEqual(shared_grants.approve_from_user_reply(conv_scope, worker_reply), ["git push origin main"])
-        chat_policy = ScopedWorktreePolicy(self.data / "workspace", grant_store=shared_grants, scope_id=conv_scope)
+        chat_policy = build_chat_policy(
+            self.data / "workspace",
+            mode="confirm_destructive",
+            grant_store=shared_grants,
+            scope_id=conv_scope,
+        )
         opts = [{"optionId": "allow_once", "kind": "allow_once"}, {"optionId": "reject_once", "kind": "reject_once"}]
         push_call = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "git push origin main"}}
         self.assertTrue(chat_policy.evaluate(push_call, opts).allow)
         self.assertFalse(chat_policy.evaluate(push_call, opts).allow)
+        strict_policy = build_chat_policy(
+            self.data / "workspace",
+            mode="strict",
+            grant_store=shared_grants,
+            scope_id=conv_scope,
+        )
+        self.assertIsInstance(strict_policy, ScopedWorktreePolicy)
+        self.assertFalse(strict_policy.evaluate(push_call, opts).allow)
+
+        # 1b. Background Worker binds `agy_session_id=sid`: allows own brain/<sid>/ step output, blocks other sessions!
+        wres_brain = worker.run_task(
+            ticket_id="agy-wt-brain-scope",
+            title="会话隔离核查",
+            scope="TRY_WORKER_BRAIN_SCOPE",
+            grant_scope_id=conv_scope,
+        )
+        self.assertIn("WORKER_BRAIN=True,False", wres_brain.reply_text)
 
         # 2. Full validate_dream_proposal: memory actions/payloads & notebook category/slug single-segment checks!
         valid_proposals = [
             {"op": "memory", "args": {"action": "add", "target": "memory", "content": "Likes dark roast coffee"}},
             {"op": "update_core_memory", "args": {"action": "patch", "target": "user", "old_text": "old", "content": "new"}},
-            {"op": "memory", "args": {"action": "replace", "target": "memory", "old_text": "old", "new_text": "new"}},
+            {"op": "memory", "args": {"action": "patch", "target": "memory", "old_text": "old", "new_text": "new"}},
             {"op": "memory", "args": {"action": "remove", "target": "memory", "old_text": "stale"}},
+            {
+                "op": "memory",
+                "args": {
+                    "target": "memory",
+                    "operations": [
+                        {"action": "patch", "old_text": "old", "content": "new"},
+                        {"action": "remove", "old_text": "stale"},
+                    ],
+                },
+            },
             {"op": "notebook", "args": {"action": "write", "category": "people", "slug": "alice", "content": "# Alice"}},
         ]
         for valid_p in valid_proposals:
@@ -2345,8 +2579,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         invalid_proposals = [
             {"op": "memory", "args": {"target": "memory", "content": "missing action"}},
             {"op": "memory", "args": {"action": "drop", "target": "memory", "content": "bad action"}},
+            {"op": "memory", "args": {"action": "replace", "target": "memory", "old_text": "old", "new_text": "new"}},
+            {"op": "memory", "args": {"target": "memory", "operations": [{"action": "replace", "old_text": "old", "content": "new"}]}},
             {"op": "memory", "args": {"action": "add", "target": "memory", "content": "   "}},
-            {"op": "memory", "args": {"action": "replace", "target": "memory", "content": "missing old_text"}},
+            {"op": "memory", "args": {"action": "patch", "target": "memory", "content": "missing old_text"}},
+            {"op": "memory", "args": {"action": "patch", "target": "memory", "old_text": "missing content"}},
             {"op": "memory", "args": {"action": "remove", "target": "memory", "old_text": ""}},
             {"op": "notebook", "args": {"action": "write", "category": "../etc", "slug": "alice", "content": "x"}},
             {"op": "notebook", "args": {"action": "write", "category": "people", "slug": "a/b", "content": "x"}},
@@ -2700,6 +2937,301 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         (profile / ".env").write_text("OPENAI_BASE_URL=https://legacy.example/v1\n", encoding="utf-8")
         self.assertEqual(pn.provider_scope(self.data, "agy"), "agy")
         self.assertEqual(pn.provider_scope(self.data), "agy")
+
+    async def test_dream_memory_patch_roundtrip_mcp_schema_and_curator_pool_isolation(self) -> None:
+        from backends.agy.mcp_bridge import MOMO_MCP_TOOL_SPECS, handle_mcp_jsonrpc
+        from superagent_gateway import SuperAgentGateway
+
+        # 1. Dream prompt advertises add|patch|remove (never unknown 'replace').
+        dream_prompt = _build_dream_system_prompt("")
+        self.assertIn("add|patch|remove", dream_prompt)
+        self.assertNotIn("add|replace|remove", dream_prompt)
+
+        # 2. Real round-trip through validate_dream_proposal -> SuperAgentGateway._run_memory_tool_op for add/patch/remove!
+        host_ns = SimpleNamespace(data=self.data)
+        mem = MoMoMemory(self.data)
+        sid = "momo-review-patch-rt"
+
+        op_add, args_add = validate_dream_proposal(
+            {"op": "memory", "args": {"action": "add", "target": "memory", "content": "Project Apollo launches in Q3."}}
+        )
+        res_add = SuperAgentGateway._run_memory_tool_op(host_ns, op_add, args_add, session_id=sid)
+        self.assertTrue(res_add["success"], msg=res_add)
+
+        op_patch, args_patch = validate_dream_proposal(
+            {
+                "op": "memory",
+                "args": {
+                    "action": "patch",
+                    "target": "memory",
+                    "old_text": "launches in Q3",
+                    "content": "launches in Q4 with beta in Q3",
+                },
+            }
+        )
+        res_patch = SuperAgentGateway._run_memory_tool_op(host_ns, op_patch, args_patch, session_id=sid)
+        self.assertTrue(res_patch["success"], msg=res_patch)
+        mem_body = (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8")
+        self.assertIn("launches in Q4 with beta in Q3", mem_body)
+        self.assertNotIn("launches in Q3.", mem_body)
+
+        op_rm, args_rm = validate_dream_proposal(
+            {"op": "memory", "args": {"action": "remove", "target": "memory", "old_text": "Project Apollo"}}
+        )
+        res_rm = SuperAgentGateway._run_memory_tool_op(host_ns, op_rm, args_rm, session_id=sid)
+        self.assertTrue(res_rm["success"], msg=res_rm)
+        self.assertNotIn("Project Apollo", (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8"))
+
+        # Confirm host itself rejects 'replace' so validate_dream_proposal parity with host is exact!
+        res_bad = SuperAgentGateway._run_memory_tool_op(
+            host_ns,
+            "memory",
+            {"action": "replace", "target": "memory", "old_text": "x", "content": "y"},
+            session_id=sid,
+        )
+        self.assertFalse(res_bad["success"])
+        self.assertIn("patch", res_bad["error"])
+
+        # 3. mcp_bridge.py `momo_update_core_memory` schema uses add/patch/remove + operations, and round-trips via handle_mcp_jsonrpc!
+        core_spec = next(s for s in MOMO_MCP_TOOL_SPECS if s["name"] == "momo_update_core_memory")
+        core_props = core_spec["inputSchema"]["properties"]
+        self.assertEqual(core_props["action"]["enum"], ["add", "patch", "remove"])
+        self.assertEqual(core_props["operations"]["items"]["properties"]["action"]["enum"], ["add", "patch", "remove"])
+        self.assertNotIn("replace", core_spec["description"].lower())
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+
+        for step_args in (
+            {"action": "add", "target": "user", "content": "Prefers green tea in the morning."},
+            {"action": "patch", "target": "user", "old_text": "green tea", "content": "oolong tea"},
+            {"action": "remove", "target": "user", "old_text": "oolong tea"},
+        ):
+            reply = await handle_mcp_jsonrpc(
+                gw,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "momo_update_core_memory", "arguments": step_args},
+                },
+                read_only=False,
+            )
+            assert reply is not None
+            payload = json.loads(reply["result"]["content"][0]["text"])
+            self.assertTrue(payload["success"], msg=payload)
+
+        # 4. run_agy_curator_loop defaults to DEFAULT_ONESHOT_MODEL (even when config.yaml uses gemini-4-neon-high),
+        #    uses DEFAULT_CURATOR_TIMEOUT == 240.0, and runs on its own isolated shared_curator_pool so a slow
+        #    curator loop NEVER blocks concurrent AgyOneshotRunner.complete() calls on shared_oneshot_pool!
+        self.assertEqual(DEFAULT_CURATOR_TIMEOUT, 240.0)
+        close_shared_oneshot_pool(self.data)
+        self.addCleanup(lambda: close_shared_oneshot_pool(self.data))
+
+        oneshot_pool = shared_oneshot_pool(self.data)
+        curator_pool = shared_curator_pool(self.data)
+        self.assertIsNot(curator_pool, oneshot_pool)
+        self.assertEqual(curator_pool._max_clients, 1)
+        self.assertEqual(oneshot_pool._max_clients, 1)
+
+        # Wire fake ACP client factories into both isolated shared pools so we can verify real concurrency & model!
+        recorded_models: list[str] = []
+        recorded_timeouts: list[float] = []
+
+        def _recording_factory(cwd: Path) -> AgyAcpClient:
+            cli = self._client_factory(cwd)
+            orig_new = cli.new_session
+            orig_prompt = cli.prompt
+
+            def _wrapped_new(*args, **kwargs):
+                recorded_models.append(str(kwargs.get("model") or ""))
+                return orig_new(*args, **kwargs)
+
+            def _wrapped_prompt(*args, **kwargs):
+                recorded_timeouts.append(float(kwargs.get("timeout") or 0.0))
+                return orig_prompt(*args, **kwargs)
+
+            cli.new_session = _wrapped_new  # type: ignore[method-assign]
+            cli.prompt = _wrapped_prompt  # type: ignore[method-assign]
+            return cli
+
+        oneshot_pool._client_factory = self._client_factory
+        curator_pool._client_factory = _recording_factory
+
+        curator_entered = threading.Event()
+        release_curator = threading.Event()
+        curator_result: list[str] = []
+        curator_errors: list[BaseException] = []
+
+        def _blocking_search(q: str, lim: int) -> dict:
+            curator_entered.set()
+            release_curator.wait(timeout=10.0)
+            return {
+                "data": {
+                    "web": [
+                        {
+                            "title": "Verified Search Article",
+                            "url": "https://verified.example.com/post-1",
+                            "description": "desc",
+                        }
+                    ]
+                }
+            }
+
+        def _run_curator() -> None:
+            try:
+                discovered: set[str] = set()
+                curator_result.append(
+                    run_agy_curator_loop(
+                        self.data,
+                        "Curate reading",
+                        "CURATOR_FLOW",
+                        search_fn=_blocking_search,
+                        extract_fn=lambda urls, lim: {
+                            "results": [{"url": urls[0], "title": "Verified Extract", "content": "body"}]
+                        },
+                        discovered_urls=discovered,
+                        url_validator=interest_reading.is_valid_direct_url,
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001
+                curator_errors.append(exc)
+
+        t_cur = threading.Thread(target=_run_curator, daemon=True)
+        t_cur.start()
+        self.assertTrue(curator_entered.wait(timeout=10.0), "Curator loop did not reach MCP search")
+
+        try:
+            # While curator is actively occupying shared_curator_pool's only slot,
+            # AgyOneshotRunner.complete() on shared_oneshot_pool MUST finish immediately with zero starvation!
+            oneshot_resp = AgyOneshotRunner(self.data).complete(
+                OneshotRequest(prompt="MOMO_RECORDING_SUMMARY", timeout_seconds=5.0)
+            )
+            self.assertIn("项目进度复盘", oneshot_resp.text)
+            self.assertTrue(t_cur.is_alive(), "Curator should still be blocked while oneshot completed independently")
+        finally:
+            release_curator.set()
+            t_cur.join(timeout=10.0)
+
+        self.assertEqual(curator_errors, [])
+        self.assertEqual(len(curator_result), 1)
+        self.assertEqual(recorded_models, [DEFAULT_ONESHOT_MODEL])
+        self.assertIn(DEFAULT_CURATOR_TIMEOUT, recorded_timeouts)
+
+        # Explicit model override on run_agy_curator_loop still works!
+        recorded_models.clear()
+        run_agy_curator_loop(
+            self.data,
+            "Curate reading",
+            "CURATOR_SKIP_SEARCH",
+            search_fn=lambda q, lim: {"data": {"web": []}},
+            extract_fn=lambda urls, lim: {"results": []},
+            discovered_urls=set(),
+            url_validator=interest_reading.is_valid_direct_url,
+            model="gemini-4-neon-medium",
+        )
+        self.assertEqual(recorded_models, ["gemini-4-neon-medium"])
+
+        # close_shared_oneshot_pool tears down BOTH shared_oneshot_pool and shared_curator_pool cleanly!
+        close_shared_oneshot_pool(self.data)
+        self.assertTrue(oneshot_pool._closed)
+        self.assertTrue(curator_pool._closed)
+
+    def test_dream_proposal_sub_item_target_normalization_cross_target_rejection_and_nested_ast_invariant(self) -> None:
+        import importlib.util
+        from superagent_gateway import SuperAgentGateway
+
+        # 1. NB-3: Sub-item target normalization (case/whitespace) matching top-level target succeeds and commits cleanly!
+        op_name, norm = validate_dream_proposal(
+            {
+                "op": "memory",
+                "args": {
+                    "target": "USER",
+                    "operations": [
+                        {"action": "ADD", "target": " USER ", "content": "Drinks pour-over coffee on weekends."},
+                        {"action": "patch", "target": None, "old_text": "pour-over", "content": "hand-brewed"},
+                        {"action": "remove", "old_text": "hand-brewed"},
+                    ],
+                },
+            }
+        )
+        self.assertEqual(op_name, "memory")
+        self.assertEqual(norm["target"], "user")
+        self.assertEqual(norm["operations"][0]["target"], "user")
+        self.assertEqual(norm["operations"][0]["action"], "add")
+        self.assertIsNone(norm["operations"][1]["target"])
+
+        # Round-trip normalized batch through real SuperAgentGateway._run_memory_tool_op -> execute_memory_tool!
+        host_ns = SimpleNamespace(data=self.data)
+        op_batch, args_batch = validate_dream_proposal(
+            {
+                "op": "memory",
+                "args": {
+                    "target": "user",
+                    "operations": [
+                        {"action": "add", "target": "USER", "content": "Prefers window seats on flights."},
+                    ],
+                },
+            }
+        )
+        res = SuperAgentGateway._run_memory_tool_op(host_ns, op_batch, args_batch, session_id="momo-review-nb3")
+        self.assertTrue(res["success"], msg=res)
+
+        # Cross-target, non-string, and blank sub-item targets MUST be rejected upfront by validate_dream_proposal!
+        for bad_sub_target in ("memory", " MEMORY ", "", "   ", 123, ["user"], True):
+            with self.subTest(bad_sub_target=bad_sub_target):
+                with self.assertRaises(ValueError):
+                    validate_dream_proposal(
+                        {
+                            "op": "memory",
+                            "args": {
+                                "target": "user",
+                                "operations": [
+                                    {"action": "add", "target": bad_sub_target, "content": "Cross-target leak"},
+                                ],
+                            },
+                        }
+                    )
+
+        # 2. NB-4: AST invariant catches BOTH nested `operations.items.properties.action.enum` AND top-level mutation!
+        inv_path = ROOT / "Tests/Support/check-architecture-invariants.py"
+        spec = importlib.util.spec_from_file_location("_check_arch_inv_nb4", inv_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        find_schema_violations = mod._find_core_memory_mcp_schema_violations
+
+        real_mcp_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+        self.assertEqual(find_schema_violations(real_mcp_src), [])
+
+        nested_target = '"action": {"type": "string", "enum": ["add", "patch", "remove"]},'
+        self.assertIn(nested_target, real_mcp_src)
+        mutated_nested = real_mcp_src.replace(
+            nested_target,
+            '"action": {"type": "string", "enum": ["add", "replace", "remove"]},',
+            1,
+        )
+        nested_violations = find_schema_violations(mutated_nested)
+        self.assertTrue(nested_violations, "AST invariant must catch nested operations.items.properties.action.enum drift")
+        self.assertTrue(any("operations.items.properties.action.enum" in v for v in nested_violations))
+
+        top_target = '"enum": ["add", "patch", "remove"],\n                    "description": "Single-op action'
+        self.assertIn(top_target, real_mcp_src)
+        mutated_top = real_mcp_src.replace(
+            top_target,
+            '"enum": ["add", "replace", "remove"],\n                    "description": "Single-op action',
+            1,
+        )
+        top_violations = find_schema_violations(mutated_top)
+        self.assertTrue(top_violations, "AST invariant must catch top-level action.enum drift")
+        self.assertTrue(any("action.enum" in v for v in top_violations))
 
 
 if __name__ == "__main__":

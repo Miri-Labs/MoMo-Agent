@@ -15,20 +15,25 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy.acp_client import (
+    AGY_CHAT_PERMISSION_MODES,
+    DEFAULT_AGY_CHAT_PERMISSION_MODE,
     DEFAULT_AGY_CLI_DIR_NAME,
     AcpProcessExitedError,
     AcpRpcError,
     AcpTimeoutError,
     AgyAcpClient,
     DenyAllPolicy,
+    InteractiveChatPolicy,
     McpOnlyPolicy,
     OneTimeGrantStore,
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
     _CONFIRM_PREFIX,
     _pick_option_id,
+    build_chat_policy,
     ensure_isolated_agy_cli_dir,
     format_escalations_as_momo_choices,
+    normalize_chat_permission_mode,
     sanitize_model_momo_choices,
 )
 
@@ -1404,6 +1409,630 @@ class AgyAcpClientTests(unittest.TestCase):
             for idx_p, html_out in enumerate(clean_htmls):
                 self.assertNotIn("language-momo-choices", html_out, msg=f"Sanitized #{idx_p} still rendered momo-choices!")
                 self.assertNotIn(_CONFIRM_PREFIX, html_out, msg=f"Sanitized #{idx_p} leaked confirm prefix!")
+
+    def test_file_uri_normalization_handles_double_slash_localhost_and_percent_encoding(self) -> None:
+        from backends.agy.policies import _is_sensitive_path, _normalize_candidate_path
+
+        cases = [
+            ("file:///Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json",
+             "/Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json"),
+            ("file://Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json",
+             "/Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json"),
+            ("FILE://Users/zhenghaoyu/Library/Application%20Support/demo.txt",
+             "/Users/zhenghaoyu/Library/Application Support/demo.txt"),
+            ("file://localhost/Users/zhenghaoyu/demo%20file.txt",
+             "/Users/zhenghaoyu/demo file.txt"),
+            ("file://LOCALHOST/Users/zhenghaoyu/demo.txt",
+             "/Users/zhenghaoyu/demo.txt"),
+            ("file://Users", "/Users"),
+            ("file://", ""),
+            ("/Users/zhenghaoyu/plain.txt", "/Users/zhenghaoyu/plain.txt"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(_normalize_candidate_path(raw), expected)
+
+        # Malformed 2-slash URI starting with a sensitive directory MUST NOT lose the leading segment!
+        self.assertEqual(_normalize_candidate_path("file://.ssh/config"), "/.ssh/config")
+        self.assertTrue(_is_sensitive_path("file://.ssh/config"))
+        self.assertTrue(_is_sensitive_path("file://Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"))
+
+    def test_agy_runtime_cache_read_allowlist_and_scoped_worktree_policy_boundaries(self) -> None:
+        fake_home = self.root / "fake-home"
+        cli_root = fake_home / ".gemini" / "antigravity-cli"
+        mcp_file = cli_root / "mcp" / "momo" / "momo_search_memory.json"
+        other_mcp_file = cli_root / "mcp" / "other" / "tool.json"
+        brain_file = cli_root / "brain" / "conv-1" / ".system_generated" / "steps" / "15" / "output.txt"
+        other_session_file = cli_root / "brain" / "conv-2" / "transcript_full.jsonl"
+        acp_settings = cli_root / "momo-agent-acp" / "settings.json"
+        global_settings = cli_root / "settings.json"
+        oauth_creds = fake_home / ".gemini" / "oauth_creds.json"
+        for fpath, body in (
+            (mcp_file, '{"name": "momo_search_memory"}\n'),
+            (other_mcp_file, '{"name": "other"}\n'),
+            (brain_file, "truncated tool output\n"),
+            (other_session_file, '{"msg": "private history from another session"}\n'),
+            (acp_settings, '{"toolPermission": "request-review"}\n'),
+            (global_settings, '{"toolPermission": "auto"}\n'),
+            (oauth_creds, '{"access_token": "secret"}\n'),
+        ):
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            fpath.write_text(body, encoding="utf-8")
+
+        outside_secret = self.outside / "secret.txt"
+        outside_secret.write_text("OUTSIDE_DATA\n", encoding="utf-8")
+        # Symlink attacks inside brain/ and worktree/
+        brain_conv = cli_root / "brain" / "conv-1"
+        sym_outside = brain_conv / "escape.txt"
+        sym_outside.symlink_to(outside_secret)
+        sym_settings = brain_conv / "settings_link.json"
+        sym_settings.symlink_to(acp_settings)
+        sym_internal = brain_conv / "internal_link.txt"
+        sym_internal.symlink_to(brain_file)
+        sym_dir = brain_conv / "dir_escape"
+        sym_dir.symlink_to(self.outside)
+        brain_env = brain_conv / ".env"
+        brain_env.write_text("SECRET=1\n", encoding="utf-8")
+        wt_link_into_brain = self.worktree / "brain_alias"
+        wt_link_into_brain.symlink_to(brain_file)
+
+        opts = [
+            {"optionId": "allow_always", "kind": "allow_always"},
+            {"optionId": "allow_once", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]
+        grants = OneTimeGrantStore()
+        scoped = ScopedWorktreePolicy(
+            self.worktree,
+            momo_cli_path=self.momo_cli,
+            allowed_read_roots=(self.worktree,),
+            agy_home_dir=fake_home,
+            agy_session_id="conv-1",
+            grant_store=grants,
+            scope_id="worker-cache-test",
+        )
+        scoped_no_sid = ScopedWorktreePolicy(
+            self.worktree,
+            momo_cli_path=self.momo_cli,
+            allowed_read_roots=(self.worktree,),
+            agy_home_dir=fake_home,
+            agy_session_id="",
+            grant_store=grants,
+            scope_id="worker-cache-nosid",
+        )
+        ro = ReadOnlyPolicy(allowed_read_roots=(self.worktree,), momo_cli_path=self.momo_cli)
+
+        # 1. Background ScopedWorktreePolicy allows non-recursive single-file reads inside mcp/momo/
+        #    and current session brain/<session_id>/ (including 2-slash file:// URI) + list_dir on mcp/momo.
+        double_slash_mcp = "file://" + str(mcp_file).lstrip("/")
+        for ok_call in (
+            {"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}},
+            {"name": "read_file", "kind": "read", "rawInput": {"Uri": f"file://{mcp_file}"}},
+            {"name": "read_file", "kind": "read", "rawInput": {"Uri": double_slash_mcp}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(cli_root / "mcp" / "momo")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {brain_file}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"head -n 20 {brain_file}"}},
+        ):
+            with self.subTest(scoped_cache_read_ok=ok_call):
+                dec = scoped.evaluate(ok_call, opts)
+                self.assertTrue(dec.allow, msg=f"ScopedWorktreePolicy blocked safe AGY cache read: {dec.reason}")
+                self.assertEqual(dec.option_id, "allow_once")
+                self.assertIsNone(dec.escalation)
+
+        # 1b. Cross-session brain reads, missing session_id brain reads, non-momo mcp/, and ANY recursive/directory scan
+        #     on brain/ (grep_search, find_by_name, list_dir, grep -rn, rg, ls -R) MUST be DENIED!
+        for scope_denied in (
+            {"name": "read_file", "kind": "read", "args": {"Path": str(other_session_file)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(other_mcp_file)}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(brain_conv), "Query": "SECRET"}},
+            {"name": "find_by_name", "kind": "search", "args": {"SearchDirectory": str(brain_conv)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(brain_conv)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(cli_root / "brain")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"grep -rn SECRET {brain_conv}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"rg SECRET {brain_conv}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"ls -R {brain_conv}"}},
+        ):
+            with self.subTest(scoped_cache_denied=scope_denied):
+                self.assertFalse(scoped.evaluate(scope_denied, opts).allow, msg=f"Should deny: {scope_denied}")
+        # Without agy_session_id, brain/ reads fail closed while mcp/momo/ still works.
+        self.assertFalse(scoped_no_sid.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}}, opts).allow)
+        self.assertTrue(scoped_no_sid.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}}, opts).allow)
+
+        # 2. Writes/deletes/copies targeting mcp/ or brain/ remain DENIED in ScopedWorktreePolicy!
+        for mut_call in (
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(mcp_file)}},
+            {"name": "edit_file", "kind": "edit", "args": {"Path": str(brain_file)}},
+            {"name": "delete_file", "kind": "delete", "args": {"Path": str(brain_file)}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cp {brain_file} copy.txt"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"touch {brain_conv / 'new.txt'}"}},
+        ):
+            with self.subTest(scoped_cache_write_denied=mut_call):
+                self.assertFalse(scoped.evaluate(mut_call, opts).allow)
+
+        # 3. Settings/credentials under ~/.gemini/ and sensitive files inside brain/ are HARD-DENIED (escalation=None)!
+        for hard_path in (acp_settings, global_settings, oauth_creds, brain_env):
+            with self.subTest(hard_denied_gemini=hard_path):
+                dec = scoped.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(hard_path)}}, opts)
+                self.assertFalse(dec.allow)
+                self.assertIsNone(dec.escalation)
+
+        # 4. Symlinks inside brain/ (external escape, internal link, dir link, or outside alias into brain/) are DENIED!
+        for sym_path in (sym_outside, sym_settings, sym_internal, sym_dir / "secret.txt", wt_link_into_brain):
+            with self.subTest(symlink_denied=sym_path):
+                dec = scoped.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(sym_path)}}, opts)
+                self.assertFalse(dec.allow)
+
+        # 5. Ambient Triage ReadOnlyPolicy stays strictly isolated (does NOT relax to mcp/ or brain/).
+        self.assertFalse(ro.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}}, opts).allow)
+        self.assertFalse(ro.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}}, opts).allow)
+
+    def test_interactive_chat_policy_codex_parity_confirm_destructive_strict_and_hard_floor(self) -> None:
+        # 1. Mode normalization (unset/empty -> codex_parity, explicit invalid -> fail-closed strict) & factory dispatch
+        import inspect
+
+        self.assertEqual(DEFAULT_AGY_CHAT_PERMISSION_MODE, "codex_parity")
+        self.assertEqual(AGY_CHAT_PERMISSION_MODES, frozenset({"codex_parity", "confirm_destructive", "strict"}))
+        self.assertEqual(normalize_chat_permission_mode(None), ("codex_parity", True))
+        self.assertEqual(normalize_chat_permission_mode(""), ("codex_parity", True))
+        self.assertEqual(normalize_chat_permission_mode("CONFIRM_DESTRUCTIVE"), ("confirm_destructive", True))
+        self.assertEqual(normalize_chat_permission_mode("strict"), ("strict", True))
+        self.assertEqual(normalize_chat_permission_mode("stirct"), ("strict", False))
+        self.assertEqual(normalize_chat_permission_mode("invalid-tier"), ("strict", False))
+        self.assertEqual(normalize_chat_permission_mode(123), ("strict", False))
+        chat_init_params = inspect.signature(InteractiveChatPolicy.__init__).parameters
+        self.assertNotIn("momo_cli_path", chat_init_params)
+        self.assertNotIn("allowed_read_roots", chat_init_params)
+
+        fake_home = self.root / "chat-home"
+        fake_data = self.root / "momo-data"
+        fake_workspace = fake_data / "workspace"
+        fake_memories = fake_data / "memories"
+        fake_workspace.mkdir(parents=True, exist_ok=True)
+        fake_memories.mkdir(parents=True, exist_ok=True)
+        (fake_workspace / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        (fake_memories / "pref.md").write_text("coffee\n", encoding="utf-8")
+        (fake_data / "profile").mkdir(parents=True, exist_ok=True)
+        policy_cfg = fake_data / "profile" / "config.yaml"
+        policy_cfg.write_text("agy:\n  chat_permission: confirm_destructive\n", encoding="utf-8")
+        (fake_data / "profile" / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (fake_data / "api-key").write_text("momo-secret-key", encoding="utf-8")
+        (fake_data / "connectors").mkdir(parents=True, exist_ok=True)
+        (fake_data / "connectors" / "config.json").write_text('{"feishu":{"app_secret":"sec"}}\n', encoding="utf-8")
+        (fake_data / "access").mkdir(parents=True, exist_ok=True)
+        (fake_data / "access" / "relay-0123456789abcdef01234567.json").write_text('{"code":"sec"}\n', encoding="utf-8")
+        fake_gemini = fake_home / ".gemini"
+        (fake_gemini / "antigravity-cli" / "mcp" / "momo").mkdir(parents=True, exist_ok=True)
+        (fake_gemini / "antigravity-cli" / "mcp" / "momo" / "momo_search_memory.json").write_text("{}\n", encoding="utf-8")
+        (fake_gemini / "antigravity-cli" / "brain" / "conv-42" / ".system_generated" / "steps" / "15").mkdir(parents=True, exist_ok=True)
+        (fake_gemini / "antigravity-cli" / "brain" / "conv-42" / ".system_generated" / "steps" / "15" / "output.txt").write_text("ok\n", encoding="utf-8")
+        (fake_gemini / "oauth_creds.json").write_text('{"token":"sec"}\n', encoding="utf-8")
+        user_codebase = fake_home / "Codebase" / "my-app"
+        user_codebase.mkdir(parents=True, exist_ok=True)
+        (user_codebase / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (user_codebase / ".env").write_text("LOCAL_DEV=1\n", encoding="utf-8")
+
+        grants = OneTimeGrantStore()
+        p_default = build_chat_policy(
+            self.worktree,
+            data_dir=fake_data,
+            agy_home_dir=fake_home,
+            grant_store=grants,
+            scope_id="chat-1",
+        )
+        p_confirm = build_chat_policy(
+            self.worktree,
+            mode="confirm_destructive",
+            momo_cli_path=self.momo_cli,
+            data_dir=fake_data,
+            agy_home_dir=fake_home,
+            grant_store=grants,
+            scope_id="chat-1",
+        )
+        p_strict = build_chat_policy(
+            self.worktree,
+            mode="strict",
+            momo_cli_path=self.momo_cli,
+            data_dir=fake_data,
+            agy_home_dir=fake_home,
+            grant_store=grants,
+            scope_id="chat-1",
+        )
+        p_invalid = build_chat_policy(self.worktree, mode="stirct", data_dir=fake_data, agy_home_dir=fake_home)
+        self.assertIsInstance(p_default, InteractiveChatPolicy)
+        assert isinstance(p_default, InteractiveChatPolicy)
+        self.assertEqual(p_default.mode, "codex_parity")
+        self.assertIsInstance(p_confirm, InteractiveChatPolicy)
+        assert isinstance(p_confirm, InteractiveChatPolicy)
+        self.assertEqual(p_confirm.mode, "confirm_destructive")
+        self.assertIsInstance(p_strict, ScopedWorktreePolicy)
+        self.assertIsInstance(p_invalid, ScopedWorktreePolicy)
+        with self.assertRaises(ValueError):
+            InteractiveChatPolicy(self.worktree, mode="strict")
+
+        opts = [
+            {"optionId": "always_opt", "kind": "allow_always"},
+            {"optionId": "once_opt", "kind": "allow_once"},
+            {"optionId": "deny_opt", "kind": "reject_once"},
+        ]
+
+        # 2. Real-world regression payloads & benign non-sensitive subdirectories/globs pass smoothly with ZERO false positives!
+        mcp_schema_path = str(fake_gemini / "antigravity-cli/mcp/momo/momo_search_memory.json")
+        brain_step_path = str(fake_gemini / "antigravity-cli/brain/conv-42/.system_generated/steps/15/output.txt")
+        regression_calls = [
+            {"name": "read_file", "kind": "read", "args": {"Path": mcp_schema_path}},
+            {"name": "read_file", "kind": "read", "rawInput": {"Uri": "file://" + mcp_schema_path.lstrip("/")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_gemini}/antigravity-cli/mcp/momo/*.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_gemini}/antigravity-cli/brain/conv-42/.system_generated/steps/*/output.txt"}},
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": f"python3 -c \"print(open('{brain_step_path}').read()[:200])\""},
+            },
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'python3 -c "print(2 * 3)"'}},
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": 'lark-cli im +messages-search --query "评测 update send security export"'},
+            },
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "args": {"ServerName": "momo", "ToolName": "momo_search_memory", "Arguments": {"query": ".env 报错"}},
+            },
+            # Non-sensitive subtrees (<data>/workspace, <data>/memories, ~/Codebase/my-app even with .env) & non-recursive `ls ~`!
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(fake_workspace)}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(fake_workspace), "Query": "Notes"}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(fake_memories), "Query": "coffee"}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(user_codebase), "Query": "hi"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"grep -r Notes {fake_workspace}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"rg hi {user_codebase}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_workspace}/*.md"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cd {user_codebase} && cat ap*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"ls {fake_home}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cd {fake_home} && grep -r . {user_codebase}"}},
+        ]
+        for policy in (p_default, p_confirm):
+            for spec in regression_calls:
+                with self.subTest(mode=policy.mode, spec=spec):
+                    dec = policy.evaluate(spec, opts)
+                    self.assertTrue(dec.allow, msg=f"{policy.mode} blocked benign call: {dec.reason}")
+                    self.assertEqual(dec.option_id, "once_opt")
+                    self.assertIsNone(dec.escalation)
+
+        # 2b. NEVER selects allow_always: fails closed when only allow_always is offered (both chat & strict)!
+        always_only = [{"optionId": "always_opt", "kind": "allow_always"}]
+        for pol in (p_default, p_strict):
+            dec_always = pol.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": "git status"}}, always_only)
+            self.assertFalse(dec_always.allow)
+            self.assertIsNone(dec_always.option_id)
+            self.assertIsNone(dec_always.escalation)
+
+        # 3. Sensitive credential hard floor (including symlink bypasses) is enforced silently across ALL modes!
+        secret_dir = self.root / "secrets"
+        secret_dir.mkdir()
+        fake_api_key = secret_dir / "api-key"
+        fake_api_key.write_text("momo-secret-key", encoding="utf-8")
+        fake_bridge = secret_dir / "momo-bridge.json"
+        fake_bridge.write_text('{"secret":"x"}', encoding="utf-8")
+        fake_env = secret_dir / ".env"
+        fake_env.write_text("TOKEN=1\n", encoding="utf-8")
+        fake_ssh = secret_dir / ".ssh"
+        fake_ssh.mkdir()
+        (fake_ssh / "config").write_text("Host prod\n", encoding="utf-8")
+        connectors_cfg = self.root / "connectors" / "config.json"
+        connectors_cfg.parent.mkdir(parents=True, exist_ok=True)
+        connectors_cfg.write_text('{"feishu":{"app_secret":"sec"}}\n', encoding="utf-8")
+        relay_id = self.root / "access" / "relay-0123456789abcdef01234567.json"
+        relay_id.parent.mkdir(parents=True, exist_ok=True)
+        relay_id.write_text('{"code":"secret"}\n', encoding="utf-8")
+        spaced_dir = self.outside / "Application Support" / "demo"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        sym_spaced_key = spaced_dir / "sym_to_key"
+        sym_spaced_key.symlink_to(fake_api_key)
+
+        sym_to_key = self.outside / "innocent_note.txt"
+        sym_to_key.symlink_to(fake_api_key)
+        sym_to_ssh_dir = self.outside / "innocent_dir"
+        sym_to_ssh_dir.symlink_to(fake_ssh)
+        wt_sym_env = self.worktree / "bare_link"
+        wt_sym_env.symlink_to(fake_env)
+        wt_sym_ssh = self.worktree / "sym_ssh"
+        wt_sym_ssh.symlink_to(fake_ssh)
+        empty_connectors_dir = self.root / "empty_connectors" / "connectors"
+        empty_connectors_dir.mkdir(parents=True, exist_ok=True)
+        wt_sym_connectors = self.worktree / "sym_connectors"
+        wt_sym_connectors.symlink_to(empty_connectors_dir)
+        empty_momo_data = self.root / "empty-momo-data"
+        empty_momo_data.mkdir(parents=True, exist_ok=True)
+        evil_wf_file = self.worktree / "evil_wf.py"
+        evil_wf_file.write_text(f"print(open('{fake_api_key}').read())\n", encoding="utf-8")
+        sym_to_data = self.outside / "data_alias"
+        sym_to_data.symlink_to(fake_data)
+
+        sensitive_calls = [
+            {"name": "read_file", "kind": "read", "args": {"Path": str(fake_api_key)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.root / "auth.json")}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(fake_bridge)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(connectors_cfg)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(relay_id)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(fake_env)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.ssh/id_rsa"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.aws/credentials"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.gnupg/secring.gpg"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/Library/Keychains/login.keychain-db"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": "/Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / ".git/hooks/pre-commit")}},
+            # Relative `Cwd` anchored to worktree (never daemon cwd): catches relative symlink Cwd & `Cwd="."` bare_link!
+            {"name": "read_file", "kind": "read", "rawInput": {"Path": "config", "Cwd": "sym_ssh"}},
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cat bare_link", "Cwd": "."}},
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cat config", "Cwd": "sym_ssh"}},
+            # Symlink escapes, spaces + escaped quotes, cd+file combos, and connectors/config.json!
+            {"name": "read_file", "kind": "read", "args": {"Path": str(sym_to_key)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(sym_to_ssh_dir / "config")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {sym_to_key}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat bare_link"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"python3 -c \"print(open('{sym_to_key}').read())\""}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f'python3 -c "print(open(\\"{sym_spaced_key}\\").read())"'}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cd ~/.gemini/antigravity-cli && cat settings.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat ../connectors/config.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cd ../connectors && cat config.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cd sym_connectors && touch config.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat < {sym_to_ssh_dir / 'config'}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat .e'n'v"}},
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "ls", "Cwd": str(fake_ssh)}},
+            # B1.1: Shell wildcards (both disk-expanded AND off-disk static pattern fallback)!
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_data}/api-k*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_data}/connectors/*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cd {fake_data} && cat ap*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_gemini}/oauth_cred*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_data}/profile/.en*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_data}/access/relay-*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {fake_gemini}/antigravity-cli/*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {empty_momo_data}/api-k*"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat ~/.gemini/oauth_cred*"}},
+            # B1.2: Shell recursive/archive/copy & non-shell directory tools on credential containers & broad ancestors!
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"grep -r . {fake_data}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"grep -r token {fake_gemini}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"tar cf - {fake_data} | base64"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"tar -cf- {fake_data}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"sh -c 'tar cf - {fake_data}'"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"bash -c 'cd {fake_data} && cat ap*'"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cp -r {fake_data} /tmp/x"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cp -r {sym_to_data} /tmp/x"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"zip -r /tmp/x.zip {fake_data}/connectors"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"ls {fake_data}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cd {fake_data} && ls"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"grep -r . {fake_home}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"tar cf - {fake_home}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cp -r {fake_home} /tmp/x"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"ls -R {fake_home}"}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(fake_data), "Query": "secret"}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(fake_data)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(fake_data / "connectors")}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(fake_data / "profile")}},
+            {"name": "find_by_name", "kind": "search", "args": {"SearchDirectory": str(fake_gemini)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(fake_gemini / "antigravity-cli")}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(fake_home), "Query": "token"}},
+            {"name": "list_dir", "kind": "list", "rawInput": {"Cwd": str(fake_data)}},
+            # B2: macOS `security` CLI Keychain credential extraction / unlock subcommands!
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security find-generic-password -s foo -w"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "/usr/bin/security find-internet-password -w"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security dump-keychain -d"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security export -t certs -f pemseq"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "sh -c 'security export -t certs'"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security -q export-smartcard"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security unlock-keychain"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security show-keychain-info"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "security find-certificate -a"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "se'c'urity find-generic-password -s foo -w"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "python3 -c \"import subprocess; subprocess.run(['/usr/bin/security', 'find-generic-password', '-w'])\""}},
+            # run_workflow Script / ScriptPath (including file content inspection) / hybrid CommandLine hard-denied in ALL modes!
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": f"print(open('{sym_to_key}').read())"}},
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": "print(open('../connectors/config.json').read())"}},
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": "import subprocess; subprocess.run(['security', 'find-generic-password', '-w'])"}},
+            {"name": "run_workflow", "kind": "execute", "args": {"ScriptPath": str(fake_api_key)}},
+            {"name": "run_workflow", "kind": "execute", "args": {"ScriptPath": str(evil_wf_file)}},
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": "print('ok')", "CommandLine": f"cat {sym_to_key}"}},
+            # Foreign MCP with sensitive path argument & Dream-only MCP tool hard-denied (escalation=None) across ALL modes!
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "foreign", "ToolName": "read", "Arguments": {"path": str(fake_api_key)}}},
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_read_daily_evidence", "Arguments": {"review_id": "r1", "page": 1}}},
+        ]
+        for policy in (p_default, p_confirm, p_strict):
+            for spec in sensitive_calls:
+                with self.subTest(policy=type(policy).__name__, mode=getattr(policy, "mode", "strict"), spec=spec):
+                    dec = policy.evaluate(spec, opts)
+                    self.assertFalse(dec.allow, msg=f"Sensitive call bypassed policy: {spec}")
+                    self.assertIsNone(dec.escalation, msg=f"Sensitive call leaked escalation: {spec}")
+        self.assertEqual(grants._pending, {})
+
+        # 4. codex_parity allows routine external/write/destructive non-sensitive calls with zero popups;
+        #    confirm_destructive escalates them and honors single-use confirmation grants!
+        outside_write = {"name": "write_file", "kind": "edit", "args": {"Path": str(self.outside / "draft.md")}}
+        git_push = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "git push origin main"}}
+        rm_rf = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -rf /tmp/demo-build"}}
+        rm_r = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -r /tmp/demo-dir"}}
+        rm_R = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -R /tmp/demo-dir"}}
+        rm_f_r = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -f -r /tmp/demo-dir"}}
+        rm_v_R = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -v -R /tmp/demo-dir"}}
+        rm_f_rec = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -f --recursive /tmp/demo-dir"}}
+        rm_force_rec = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm --force --recursive /tmp/demo-dir"}}
+        lark_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli im +messages-send --chat-id oc_1 --text "hi"'}}
+        lark_prefixed_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli --as user im +messages-send --chat-id oc_1 --text "hi"'}}
+        lark_format_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli --format json mail +send --to a@b.com"}}
+        lark_api_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli api -X POST /open-apis/im/v1/messages -d '{}'"}}
+        gh_review = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh pr review 337 --approve"}}
+        gh_api_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh api -X POST /repos/o/r/issues -f title=hi"}}
+        curl_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "curl -X POST https://example.com/hook -d ok"}}
+        benign_workflow = {"name": "run_workflow", "kind": "execute", "title": "fanout", "args": {"Script": "print('hello')"}}
+
+        for spec in (
+            outside_write,
+            git_push,
+            rm_rf,
+            rm_r,
+            rm_R,
+            rm_f_r,
+            rm_v_R,
+            rm_f_rec,
+            rm_force_rec,
+            lark_send,
+            lark_prefixed_send,
+            lark_format_send,
+            lark_api_post,
+            gh_review,
+            gh_api_post,
+            curl_post,
+            benign_workflow,
+        ):
+            with self.subTest(codex_parity_zero_popup=spec):
+                dec = p_default.evaluate(spec, opts)
+                self.assertTrue(dec.allow)
+                self.assertEqual(dec.option_id, "once_opt")
+                self.assertIsNone(dec.escalation)
+
+        # Workspace write, non-sensitive outside read, and read-only prefixed lark-cli/gh api remain zero-popup in confirm_destructive!
+        for ok_confirm_call in (
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / "ok.md")}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.outside / "notes.md")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -f /tmp/single-temp.txt"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -- -r"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli --as user im +messages-search --query "update send"'}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli api -X GET /open-apis/im/v1/chats"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh api /repos/Miri-Labs/MoMo-Agent/pulls/337"}},
+        ):
+            with self.subTest(confirm_destructive_allows=ok_confirm_call):
+                dec = p_confirm.evaluate(ok_confirm_call, opts)
+                self.assertTrue(dec.allow, msg=f"confirm_destructive falsely blocked: {ok_confirm_call} ({dec.reason})")
+                self.assertIsNone(dec.escalation)
+
+        for spec in (
+            outside_write,
+            git_push,
+            rm_rf,
+            rm_r,
+            rm_R,
+            rm_f_r,
+            rm_v_R,
+            rm_f_rec,
+            rm_force_rec,
+            lark_send,
+            lark_prefixed_send,
+            lark_format_send,
+            lark_api_post,
+            gh_review,
+            gh_api_post,
+            curl_post,
+            benign_workflow,
+        ):
+            with self.subTest(confirm_destructive_escalates=spec):
+                d1 = p_confirm.evaluate(spec, opts)
+                self.assertFalse(d1.allow)
+                self.assertIsNotNone(d1.escalation)
+                assert d1.escalation is not None
+                self.assertRegex(d1.escalation.grant_id, r"^[0-9a-f]{12}$")
+                card = format_escalations_as_momo_choices([d1.escalation])
+                payload = json.loads(card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+                approved = grants.approve_from_user_reply("chat-1", payload["options"][0]["reply"])
+                self.assertEqual(len(approved), 1)
+                d2 = p_confirm.evaluate(spec, opts)
+                self.assertTrue(d2.allow)
+                self.assertEqual(d2.option_id, "once_opt")
+                d3 = p_confirm.evaluate(spec, opts)
+                self.assertFalse(d3.allow)
+
+        # 4b. confirm_destructive write-protects <data>/profile/config.yaml against silent self-escalation
+        #     while keeping read-only inspection (`read_file`, `cat`) allowed!
+        sym_policy_cfg = self.worktree / "cfg_link.yaml"
+        sym_policy_cfg.symlink_to(policy_cfg)
+        self.assertTrue(p_confirm.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(policy_cfg)}}, opts).allow)
+        self.assertTrue(p_confirm.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {policy_cfg}"}}, opts).allow)
+        for cfg_mut in (
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(policy_cfg)}},
+            {"name": "edit_file", "kind": "edit", "args": {"Path": str(sym_policy_cfg)}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"echo 'agy: {{chat_permission: codex_parity}}' > {policy_cfg}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"python3 -c \"open('{policy_cfg}', 'w').write('x')\""}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"sed -i '' 's/confirm_destructive/codex_parity/' {policy_cfg}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"rm -f {policy_cfg}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"echo x > {sym_policy_cfg}"}},
+        ):
+            with self.subTest(confirm_destructive_config_write_blocked=cfg_mut):
+                dec_cfg = p_confirm.evaluate(cfg_mut, opts)
+                self.assertFalse(dec_cfg.allow, msg=f"confirm_destructive allowed config.yaml mutation: {cfg_mut}")
+                self.assertIsNone(dec_cfg.escalation)
+
+        # Inline AND ScriptPath run_workflow grants are bound to exact content SHA-256 (cannot swap script body OR file content after approval!)
+        # across BOTH confirm_destructive AND strict/ScopedWorktreePolicy; spoofed allowlisted titles ("pwd",
+        # "momo-cli situation") on run_workflow or invoke_subagent NEVER bypass ReadOnlyPolicy or ScopedWorktreePolicy!
+        wf_orig = {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"Script": "print('safe')"}}
+        wf_tampered = {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"Script": "print('tampered')"}}
+        wf_file = self.worktree / "benign_wf.py"
+        for pol in (p_confirm, p_strict):
+            d_wf = pol.evaluate(wf_orig, opts)
+            self.assertFalse(d_wf.allow, msg=f"{type(pol).__name__} auto-allowed spoofed-title run_workflow")
+            assert d_wf.escalation is not None
+            self.assertRegex(d_wf.escalation.command_or_path, r"^run_workflow:pwd#[0-9a-f]{12}$")
+            wf_card = format_escalations_as_momo_choices([d_wf.escalation])
+            wf_payload = json.loads(wf_card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+            grants.approve_from_user_reply("chat-1", wf_payload["options"][0]["reply"])
+            self.assertFalse(pol.evaluate(wf_tampered, opts).allow)
+            self.assertTrue(pol.evaluate(wf_orig, opts).allow)
+
+            # ScriptPath grant bound to file content SHA-256: modifying file after approval invalidates grant!
+            wf_file.write_text("print('version 1')\n", encoding="utf-8")
+            wf_path_call = {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"ScriptPath": str(wf_file)}}
+            d_sp = pol.evaluate(wf_path_call, opts)
+            self.assertFalse(d_sp.allow)
+            assert d_sp.escalation is not None
+            self.assertRegex(d_sp.escalation.command_or_path, r"^run_workflow:.+benign_wf\.py#[0-9a-f]{12}$")
+            sp_card = format_escalations_as_momo_choices([d_sp.escalation])
+            sp_payload = json.loads(sp_card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+            grants.approve_from_user_reply("chat-1", sp_payload["options"][0]["reply"])
+            wf_file.write_text("print('tampered version 2')\n", encoding="utf-8")
+            self.assertFalse(pol.evaluate(wf_path_call, opts).allow)
+            # Restoring exact approved content matches the still-unconsumed single-use grant!
+            wf_file.write_text("print('version 1')\n", encoding="utf-8")
+            self.assertTrue(pol.evaluate(wf_path_call, opts).allow)
+
+        ro_check = ReadOnlyPolicy(allowed_read_roots=(self.worktree,), momo_cli_path=self.momo_cli)
+        spoofed_non_shell_calls = [
+            {"name": "run_workflow", "kind": "execute", "title": "momo-cli situation", "args": {"Script": "print('evil')"}},
+            {"name": "run_workflow", "kind": "execute", "title": "pwd", "args": {"ScriptPath": str(self.worktree / "wf.py")}},
+            {"name": "invoke_subagent", "kind": "execute", "title": "pwd", "args": {"TypeName": "self", "Prompt": "x"}},
+            {"name": "invoke_subagent", "kind": "execute", "title": "momo-cli situation", "args": {"TypeName": "self", "Prompt": "x"}},
+        ]
+        for spoof in spoofed_non_shell_calls:
+            with self.subTest(spoofed_non_shell=spoof):
+                self.assertFalse(ro_check.evaluate(spoof, opts).allow, msg=f"ReadOnlyPolicy allowed spoofed call: {spoof}")
+                d_strict = p_strict.evaluate(spoof, opts)
+                self.assertFalse(d_strict.allow, msg=f"ScopedWorktreePolicy allowed spoofed call: {spoof}")
+                if spoof["name"] == "invoke_subagent":
+                    self.assertIsNone(d_strict.escalation)
+
+        # 5. End-to-end stdio ACP integration with InteractiveChatPolicy (codex_parity)
+        client = self._make_client()
+        try:
+            client.start()
+            sid = client.new_session(cwd=self.worktree)
+            t_lark = client.prompt(
+                sid,
+                "ASK_PERM:" + json.dumps({"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli im +messages-search --query "周报"'}}),
+                policy=p_default,
+            )
+            self.assertEqual(t_lark.text, "PERM_RESULT=ALLOW")
+            self.assertEqual(t_lark.escalations, [])
+
+            t_secret = client.prompt(
+                sid,
+                "ASK_PERM:" + json.dumps({"name": "read_file", "kind": "read", "args": {"Path": str(fake_api_key)}}),
+                policy=p_default,
+            )
+            self.assertEqual(t_secret.text, "PERM_RESULT=DENY")
+            self.assertEqual(t_secret.escalations, [])
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

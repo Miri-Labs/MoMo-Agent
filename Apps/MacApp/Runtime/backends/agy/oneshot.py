@@ -23,6 +23,7 @@ from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_MAX_SESSIONS_PER_CLIENT = 32
+DEFAULT_CURATOR_TIMEOUT = 240.0
 _VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 
 
@@ -294,24 +295,53 @@ class AgyAcpPool:
 
 _SHARED_POOLS_LOCK = threading.Lock()
 _SHARED_POOLS: dict[str, AgyAcpPool] = {}
+_SHARED_CURATOR_POOLS: dict[str, AgyAcpPool] = {}
 
 
 def shared_oneshot_pool(data_dir: Path) -> AgyAcpPool:
     key = str(Path(data_dir).resolve())
     with _SHARED_POOLS_LOCK:
         pool = _SHARED_POOLS.get(key)
-        if pool is None:
+        if pool is None or pool._closed:
             pool = AgyAcpPool(max_clients=1)
             _SHARED_POOLS[key] = pool
         return pool
+
+
+def shared_curator_pool(data_dir: Path) -> AgyAcpPool:
+    """Dedicated 1-slot warm ACP pool for Interest Reading curation so web search loops never starve oneshots."""
+    key = str(Path(data_dir).resolve())
+    with _SHARED_POOLS_LOCK:
+        pool = _SHARED_CURATOR_POOLS.get(key)
+        if pool is None or pool._closed:
+            pool = AgyAcpPool(max_clients=1)
+            _SHARED_CURATOR_POOLS[key] = pool
+        return pool
+
+
+def close_shared_curator_pool(data_dir: Path) -> None:
+    key = str(Path(data_dir).resolve())
+    with _SHARED_POOLS_LOCK:
+        pool = _SHARED_CURATOR_POOLS.pop(key, None)
+    if pool is not None:
+        pool.close()
 
 
 def close_shared_oneshot_pool(data_dir: Path) -> None:
     key = str(Path(data_dir).resolve())
     with _SHARED_POOLS_LOCK:
         pool = _SHARED_POOLS.pop(key, None)
-    if pool is not None:
-        pool.close()
+        curator_pool = _SHARED_CURATOR_POOLS.pop(key, None)
+    first_err: Exception | None = None
+    for target in (pool, curator_pool):
+        if target is not None:
+            try:
+                target.close()
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 class AgyOneshotRunner:
@@ -471,8 +501,8 @@ def run_agy_curator_loop(
     discovered_urls: set[str],
     url_validator: Callable[[str], bool],
     max_rounds: int = 4,
-    max_search_calls: int = 12,
-    max_extract_calls: int = 8,
+    max_search_calls: int = 8,
+    max_extract_calls: int = 4,
     stop: threading.Event | None = None,
     pool: AgyAcpPool | None = None,
     model: str = "",
@@ -484,9 +514,10 @@ def run_agy_curator_loop(
     AND was genuinely returned by host search/extract in `discovered_urls`.
     """
     _ = max_rounds  # Kept in signature for RuntimeBackend.run_curator_loop compatibility.
-    _, cfg_model = read_configured_model(Path(data_dir))
-    resolved_model = model.strip() or cfg_model or DEFAULT_ONESHOT_MODEL
-    active_pool = pool or shared_oneshot_pool(Path(data_dir))
+    # Default Interest Reading curation to the fast/light Gemini model on its own isolated 1-slot pool
+    # so multi-round web search/extract loops converge fast and never starve Today todos / Morning Briefing.
+    resolved_model = model.strip() or DEFAULT_ONESHOT_MODEL
+    active_pool = pool or shared_curator_pool(Path(data_dir))
     policy = McpOnlyPolicy(allowed_tools=CURATOR_MCP_TOOLS, allowed_servers=("momo",))
 
     lock = threading.Lock()
@@ -582,9 +613,10 @@ def run_agy_curator_loop(
     protocol_instructions = (
         f"{system_prompt}\n\n"
         "You have access to two read-only MoMo Host MCP tools:\n"
-        "- `momo_curator_web_search(query, limit=6)`: search the public web for candidate articles.\n"
-        "- `momo_curator_web_extract(urls, char_limit=6000)`: read full text of up to 4 candidate URLs.\n"
+        f"- `momo_curator_web_search(query, limit=6)`: search the public web for candidate articles (hard budget: at most {search_budget} calls).\n"
+        f"- `momo_curator_web_extract(urls, char_limit=6000)`: read full text of up to 4 candidate URLs per call (hard budget: at most {extract_budget} calls).\n"
         "Use these native MCP tools directly to search and verify candidate articles (do NOT use shell or filesystem tools).\n"
+        "Be concise and converge quickly: run 2-4 focused searches, batch-extract the best 3-5 candidate URLs in 1-2 calls, and finalize immediately once you have 3-4 verified articles.\n"
         "When ready, output ONLY one raw JSON object (no Markdown fences or extra commentary):\n"
         '{"related_reading": [...], "notes": "..."}\n'
         "Every URL in `related_reading` MUST come verbatim from URLs returned by `momo_curator_web_search` or `momo_curator_web_extract` in this session."
@@ -611,7 +643,7 @@ def run_agy_curator_loop(
 
     def _run_session(client: AgyAcpClient, sid: str) -> str:
         _check_stop()
-        turn = client.prompt(sid, user_prompt, policy=policy, timeout=180.0, stop=stop)
+        turn = client.prompt(sid, user_prompt, policy=policy, timeout=DEFAULT_CURATOR_TIMEOUT, stop=stop)
         raw_text = turn.text
         for attempt in range(2):
             _check_stop()
@@ -648,6 +680,6 @@ def run_agy_curator_loop(
             system_prompt_append=protocol_instructions,
             model=resolved_model,
             mcp_servers=[mcp_server.mcp_server_config()],
-            acquire_timeout=180.0,
+            acquire_timeout=DEFAULT_CURATOR_TIMEOUT,
             stop=stop,
         )
