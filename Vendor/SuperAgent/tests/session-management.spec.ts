@@ -524,7 +524,7 @@ it('clears active-turn failedAnswers on linked steer acceptance and ordinary pro
     intermediate: true,
   })
 
-  // Final ready report commits the verified completed chat-result cleanly.
+  // Final ready report commits the verified completed chat-result cleanly and drains origin from ticket.answers.
   await h.runTool(sessionId, 'orchestrator_report', {
     state: 'ready',
     summary: '已修完并全部通过单测',
@@ -534,6 +534,17 @@ it('clears active-turn failedAnswers on linked steer acceptance and ordinary pro
     resultOutcome: 'completed',
     text: '已经修完并跑通全部单测。',
   })
+  expect(h.runtime.store.tickets.get(ticket.id)?.answers ?? []).not.toContain(origin.id)
+
+  // A delayed origin failure answer arriving AFTER verified ready must reuse the completed receipt and enqueue ZERO extra replies.
+  h.runtime.store.receipts.settle(h.runtime.store.receipts.get(baseResultId)!, 'sent')
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '迟到的旧失败解释，绝不能在成功之后再次推送。',
+  })
+  expect(h.runtime.store.receipts.get(key('reply', origin.id, '迟到的旧失败解释，绝不能在成功之后再次推送。'))).toBeUndefined()
+  expect(h.runtime.store.receipts.waiting().filter(r => r.ticketId === ticket.id && r.kind === 'reply' && !r.intermediate)).toHaveLength(0)
 })
 
 it('scopes retried assignment chat-result key after an earlier failed answer so manual retry delivers its verified ready result', async () => {
@@ -869,8 +880,9 @@ it('delivers delayed second-retry failure after resume without reusing the first
   })
   expect(h.runtime.store.receipts.get(a2ScopedId)?.text).toBe('第二次重试也失败了。')
 
-  // Part 2: If a failed receipt is still PENDING when manual retry starts, retry withdraws it so it can never be delivered late.
-  const originPending = chat('pending-fail-withdrawn', '测试待发失败回执撤回')
+  // Part 2: An in-flight pending failed receipt is NEVER deleted/reused on retry; A2 allocates a distinct receipt ID
+  // so settling A1's in-flight failure can never falsely mark A2's verified success receipt as sent.
+  const originPending = chat('pending-fail-immutable', '测试在途失败回执不复用 ID')
   const { ticket: pendingTicket } = await h.acceptedTicket(originPending)
   h.runtime.engine.report(pendingTicket.id, {
     state: 'failed',
@@ -884,9 +896,27 @@ it('delivers delayed second-retry failure after resume without reusing the first
     text: '刚才服务抖动失败了。',
   })
   const pendingBaseId = key('chat-result', pendingTicket.id, originPending.channel!.thread, originPending.channel!.address.messageId ?? '')
-  expect(h.runtime.store.receipts.get(pendingBaseId)?.status).toBe('pending')
+  const pendingBaseReceipt = h.runtime.store.receipts.get(pendingBaseId)!
+  expect(pendingBaseReceipt.status).toBe('pending')
 
   await h.api('POST', `tickets/${pendingTicket.id}/retry`)
   await h.runtime.idle()
-  expect(h.runtime.store.receipts.get(pendingBaseId)).toBeUndefined()
+  expect(h.runtime.store.receipts.get(pendingBaseId)?.status).toBe('pending')
+  const retryA2 = latestAssignment(h.runtime.store.tickets.get(pendingTicket.id)!)!
+  const retrySession2 = [...h.agents.keys()].find(id => id.includes(retryA2.id)) ?? [...h.agents.keys()].at(-1)!
+  await h.runTool(retrySession2, 'orchestrator_report', {
+    state: 'ready',
+    summary: '重试成功',
+    result_text: '重试成功，已交付验证结果。',
+  })
+  const retryResultId = h.runtime.store.tickets.get(pendingTicket.id)!.chatResultReplyId!
+  expect(retryResultId).not.toBe(pendingBaseId)
+  // Simulating A1's in-flight delivery finishing after A2 queued its success must ONLY settle A1, leaving A2 pending!
+  h.runtime.store.receipts.settle(pendingBaseReceipt, 'sent')
+  expect(h.runtime.store.receipts.get(pendingBaseId)?.status).toBe('sent')
+  expect(h.runtime.store.receipts.get(retryResultId)).toMatchObject({
+    status: 'pending',
+    resultOutcome: 'completed',
+    text: '重试成功，已交付验证结果。',
+  })
 })

@@ -167,10 +167,7 @@ export class Assignments extends EnginePart {
       if (ticket.failedAnswers?.some(item => cleared.has(item))) {
         ticket.failedAnswers = ticket.failedAnswers.filter(item => !cleared.has(item))
       }
-      if (ticket.chatResultReplyId) {
-        this.options.outbox.withdraw(ticket.chatResultReplyId)
-        delete ticket.chatResultReplyId
-      }
+      if (ticket.chatResultReplyId) delete ticket.chatResultReplyId
     } else if (report.answers && ticket.failedAnswers?.includes(report.answers)) {
       ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== report.answers)
     }

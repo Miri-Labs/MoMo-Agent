@@ -306,7 +306,6 @@ export class Tickets extends EnginePart {
         ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== latest.report!.failedAnswerTriggerId)
       }
     }
-    if (ticket.chatResultReplyId) this.options.outbox.withdraw(ticket.chatResultReplyId)
     this.endAssignment(ticket, latest, reason)
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)

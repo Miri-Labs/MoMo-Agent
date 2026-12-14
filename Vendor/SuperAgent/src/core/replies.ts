@@ -68,7 +68,10 @@ export class Replies extends EnginePart {
         ...(momoChat ? { resultOutcome: outcome === 'completed' ? 'completed' : 'cancelled' } : {}),
       })
       if (momoChat) {
+        const current = resultTriggerId(ticket)
         ticket.chatResultReplyId = id
+        if (ticket.answers?.includes(current)) ticket.answers = ticket.answers.filter(item => item !== current)
+        if (ticket.failedAnswers?.includes(current)) ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== current)
         ticket.updatedAt = this.now()
         this.repo.tickets.save(ticket)
       }
@@ -90,10 +93,7 @@ export class Replies extends EnginePart {
       if (ticket.failedAnswers?.includes(currentTurn)) {
         ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== currentTurn)
       }
-      if (ticket.chatResultReplyId) {
-        this.options.outbox.withdraw(ticket.chatResultReplyId)
-        delete ticket.chatResultReplyId
-      }
+      if (ticket.chatResultReplyId) delete ticket.chatResultReplyId
       this.repo.tickets.save(ticket)
     }
     if (!trigger.channel) throw new UserError('ackNoChannel')
@@ -166,11 +166,6 @@ export class Replies extends EnginePart {
     const id = attention ? key('attention-reply', attention.id) : (durable ? resultId! : key('reply', trigger?.id ?? ticket?.id ?? '', request.text))
     const existing = this.options.outbox.status(id)
     if (request.purpose === 'answer' && ticket && !authorized && !existing) throw new UserError('noAnswer')
-    // Withdraw any superseded pending base failure receipt before sending a newer non-failed durable result on the same channel.
-    if (durable && !failedAnswer && outcome !== 'failed' && ticket && resultId) {
-      const baseId = key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '')
-      if (baseId !== resultId) this.options.outbox.withdraw(baseId)
-    }
     // The worker's question can contain the only usable approval link or identity choices.
     const text = attention && this.isMomoChat(channel)
       && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text
@@ -187,10 +182,22 @@ export class Replies extends EnginePart {
       if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id
       ticket.updatedAt = this.now()
       this.repo.tickets.save(ticket)
-    } else if (durable && ticket && request.purpose === 'result' && ticket.chatResultReplyId !== id) {
-      ticket.chatResultReplyId = id
-      ticket.updatedAt = this.now()
-      this.repo.tickets.save(ticket)
+    } else if (durable && ticket && request.purpose === 'result') {
+      const current = resultTriggerId(ticket)
+      let changed = ticket.chatResultReplyId !== id
+      if (changed) ticket.chatResultReplyId = id
+      if (ticket.answers?.includes(current)) {
+        ticket.answers = ticket.answers.filter(item => item !== current)
+        changed = true
+      }
+      if (ticket.failedAnswers?.includes(current)) {
+        ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== current)
+        changed = true
+      }
+      if (changed) {
+        ticket.updatedAt = this.now()
+        this.repo.tickets.save(ticket)
+      }
     }
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }
