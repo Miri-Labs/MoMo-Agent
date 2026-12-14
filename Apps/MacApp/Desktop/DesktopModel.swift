@@ -23,6 +23,7 @@ struct DesktopLifePulseConfig: Equatable {
     var quietEnabled: Bool
     var quietStart: String
     var quietEnd: String
+    var recordingTokenLimit = 300_000
 
     static func intervalLabel(for minutes: Int) -> String {
         switch minutes {
@@ -65,6 +66,12 @@ struct DesktopProactiveSnapshot: Sendable, Equatable {
     let activeTickets: Int
     let totalDecisions: Int
     let latestSummary: String?
+    var recordingUsage: RecordingUsage?
+
+    struct RecordingUsage: Decodable, Equatable, Sendable {
+        let tokens, calls, estimated_calls, limit, handoffs, max_handoffs, pending, failures: Int
+        let paused: Bool
+    }
 }
 
 @MainActor @Observable
@@ -1706,6 +1713,9 @@ final class DesktopModel {
             if let mins = parsed["interval_minutes"] as? Int {
                 resolved.intervalMinutes = min(360, max(15, mins))
             }
+            if let limit = parsed["recording_token_limit"] as? Int, [0, 100_000, 300_000, 600_000].contains(limit) {
+                resolved.recordingTokenLimit = limit
+            }
             if let qe = parsed["quiet_enabled"] as? Bool {
                 resolved.quietEnabled = qe
             }
@@ -1724,7 +1734,8 @@ final class DesktopModel {
             intervalMinutes: min(360, max(15, next.intervalMinutes)),
             quietEnabled: next.quietEnabled,
             quietStart: next.quietStart,
-            quietEnd: next.quietEnd
+            quietEnd: next.quietEnd,
+            recordingTokenLimit: next.recordingTokenLimit
         )
         guard clamped != lifePulseConfig else { return }
         let base = liveSourceDirectory ?? dataDirectory
@@ -1733,6 +1744,7 @@ final class DesktopModel {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let payload: [String: Any] = [
                 "interval_minutes": clamped.intervalMinutes,
+                "recording_token_limit": clamped.recordingTokenLimit,
                 "quiet_enabled": clamped.quietEnabled,
                 "quiet_start": clamped.quietStart,
                 "quiet_end": clamped.quietEnd,
@@ -1789,7 +1801,11 @@ final class DesktopModel {
             dshReady: ready,
             activeTickets: activeCount,
             totalDecisions: decisions.count,
-            latestSummary: latest
+            latestSummary: latest,
+            recordingUsage: (json["recording_usage"] as? [String: Any]).flatMap { value in
+                guard let encoded = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+                return try? JSONDecoder().decode(DesktopProactiveSnapshot.RecordingUsage.self, from: encoded)
+            }
         )
     }
 

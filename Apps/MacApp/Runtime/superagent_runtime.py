@@ -183,7 +183,7 @@ MOMO_PROMPT_CONFIG = {
             "    - 增改策略：`connectors --action policy-upsert --rule-json '{\"id\":\"...\",\"connector\":\"email|feishu|all\",\"action\":\"drop|archive_only|highlight\",\"match\":{\"sender_contains\":[...],\"channel_contains\":[...],\"title_contains\":[...],\"content_contains\":[...]},\"reason\":\"...\"}'`（`drop`=丢弃不入库并清缓存，`archive_only`=留搜索不进脉搏/简报，`highlight`=高优置顶）；删除用 `policy-delete --rule-id <id>`。\n"
             "    - 用户在对话里明确要求屏蔽/降级/置顶某类邮件或群聊时，立即调用 `policy-upsert` 落盘；当你自己巡检 `policy-stats` 发现新的高频噪音源时，**不要静默修改策略，用 `momo-choices` 多选卡片列给用户勾选确认后再执行**。\n"
             "  - **说话人归属纪律**：已同步和实时读取的飞书/邮件记录均带 `is_self` 及 `[我（姓名）]` / `[对方]` 标记——汇报时务必准确区分「你发给对方的」与「别人发给你的」，绝不把用户自己发的消息说成「疑似有人发了…」。\n"
-            "  - 当用户要求接入、重新授权或排查飞书/邮箱连接器时，先读取内置 `connectors-setup` skill 按其中的自动化步骤代用户完成。\n"
+            "  - 当用户要求接入、重新授权或排查飞书/邮箱连接器时，先读取内置 `connectors` skill 按其中的自动化步骤代用户完成。\n"
             "  - 仅当用户在显式聊天中主动要求把某个对话、录音或场景脱敏并向 MoMo Personal Agent Benchmark（`Miri-Labs/MoMo-Personal-Agent-Benchmark`）提 PR / 补充评测用例时，才读取内置 `benchmark-contribute` skill（日常排障、同步录音与生活态势脉搏中绝不主动触发或顺手建议）；严格完成脱敏门禁并向用户展示完整预览获得明确确认后再提交 PR。\n"
             "- 读取全维生活态势快照（当前时间、Mac/手机/手表电量与活跃状态、实时运动与地点停留、睡眠/运动/心率/HRV/步数、未来 12 小时日程与待办）：`\"$DSH_SUPERAGENT_MOMO_CLI\" situation`\n"
             "- 读取或调整主动守护（Life Pulse）巡检频率与勿扰时段：`\"$DSH_SUPERAGENT_MOMO_CLI\" pulse-config`（修改时传 `--interval-minutes 30|60|90|120|180`、`--quiet-enabled true|false`、`--quiet-start 23:00`、`--quiet-end 08:00`）；守护提示词规则本身以纯 Markdown 存放在 `PROACTIVE_PREFERENCES.md`，用 `read_memory_notebook` / `write_memory_notebook(path='PROACTIVE_PREFERENCES.md', ...)` 直接演进，无需改代码。\n"
@@ -198,26 +198,21 @@ MOMO_PROMPT_CONFIG = {
             "- 落盘用户可见产物（需要文件时使用，纯待办/日程操作无需落盘文档）：在 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/\"` 下生成结构化 `.md` 报告或自包含单文件 `.html`。\n"
             "- 若当前工单来自同步录音（`$DSH_SUPERAGENT_MOMO_SOURCE_ID` 非空），第一步先用 `recording <source_id>` 读取完整上下文与说话人语义；若来自生活态势脉搏（`momo:pulse:*` / `life_signals`），先运行 `situation` 并结合 `conversation`、`PROACTIVE_PREFERENCES.md`、待办/日历与长期记忆核实最新实况，不凭摘要断章取义。"
         ),
-        "connectors-setup": (
+        "connectors": (
             "# MoMo 外部连接器自动化配置指南（Browser / Desktop Control 优先 · 飞书 & 邮件）\n\n"
             "当用户希望接入、重新授权或排查**飞书**或**邮箱**连接器（或从设置/引导页点击「让 MoMo 帮我配」）时使用本指南。\n\n"
-            "## 核心理念（AI-Native 优先代操作 · 务实推进不过度防御）\n"
-            "- **能自己点就绝不让用户点**：你运行在用户的 Mac 上，拥有**电脑控制（Desktop Control）**与打开系统浏览器的能力。不要把「① 打开开放平台 ② 勾选权限 ③ 复制 App ID ④ 填回调 URL」这种开发者说明书甩给用户，而是**亲自打开浏览器替用户操作**！\n"
-            "- **只在真正需要本人确认的节点请用户出手**：例如扫码登录、密码/短信/FaceID 二次验证、以及最后一步点击「授权」。每次只用一句自然人话请用户完成那一个动作。\n"
-            "- **务实落地，不要在临门一脚过度防御**：用户的目标是尽快把飞书/邮箱顺利连上。只要是用户自己的应用/账号、走官方 OAuth，且当前连接器仅读取所需内容，就**绝不要**因为第三方平台授权页的固有中文文案（例如飞书 `drive:drive:readonly` 显示「查看、评论」等）就吹毛求疵、劝阻用户点「授权」或中止流程；若某个非核心细项受平台限制，先顺利跑通核心同步再顺口告知，而不是整个卡死。\n"
-            "- **先查现状**：先运行 `\"$DSH_SUPERAGENT_MOMO_CLI\" connectors` 查看当前状态与 `last_error`。\n"
-            "- **安全边界**：MoMo 连接器代码仅做只读拉取，不代发外部消息或邮件；绝不在聊天回复中回显密码、授权码或 `App Secret` 原文。\n"
-            "- **无权限兜底**：仅当本机尚未开启「辅助功能 / 屏幕录制」电脑控制权限、确实无法操作浏览器时，才退回精简对话引导（并温和提示开启电脑控制权限后可由 MoMo 自动代点）。\n\n"
+            "先运行 \"$DSH_SUPERAGENT_MOMO_CLI\" connectors 查看当前状态。用电脑控制完成已授权的配置步骤，保留已有应用和有效凭证。只读同步，不代发消息或邮件。密钥只在设置的安全输入框填写。\n"
+            "遇到本人扫码、登录、权限审批、输入凭证或授权确认时，调用 orchestrator_report(state='blocked', summary=当前进度, human_action=需要本人完成的一步)，然后结束本轮。收到用户回复后重新查询状态再继续。\n"
             "## 自动接入飞书 / Lark（个人只读 OAuth）\n"
-            "1. **直接打开飞书开放平台**：执行 `open \"https://open.feishu.cn/app\"`（若用户明确用海外版 Lark，则打开 `https://open.larksuite.com/app`），再用电脑控制观察页面状态。\n"
+            "1. 读取刚查到的 connectors.feishu。pending 为 true 时复用 redirect_uri，核对开放平台的重定向地址，等待本人授权。已经 connected 且没有错误时直接看同步结果。仅在需要配置时打开 https://open.feishu.cn/app，海外版使用 https://open.larksuite.com/app。\n"
+            "任何一步需要本人扫码、授权、管理员审批，或同一步重试一次仍无进展时，告诉用户当前阻塞点和下一步，立即结束本轮等待用户回复。不要循环截图、轮询、重建应用或重复发起授权。\n"
             "2. **若页面停留在登录/扫码页**：暂停并温和告诉用户一句：「我已经在浏览器帮你打开飞书开放平台了，麻烦用手机飞书扫一下码登录，登完回我一声，后面的建应用、勾权限和配回调我直接帮你点完～」。\n"
             "3. **用户登录后，由你通过浏览器/桌面控制自动完成**：\n"
             "   - 创建企业自建应用（如命名 `MoMo Agent`，若已有现成个人 MoMo 应用可直接复用）。\n"
             "   - 进入「权限管理」，**切换到「用户身份权限」**，搜索并开通以下只读权限：`im:chat:readonly`、`im:message:readonly`、`im:message.group_msg:get_as_user`、`im:message.p2p_msg:get_as_user`、`search:message`、`docx:document:readonly`、`drive:drive:readonly`、`offline_access`（已完整支持私聊 + 群聊消息及云文档子目录递归同步；如需发布版本才能生效权限，顺手点「版本管理与发布」创建并发布一个仅本人可用的内部版本）。\n"
-            "   - 进入「凭证与基础信息」读取 `App ID` 和 `App Secret`。\n"
-            "   - 运行 `\"$DSH_SUPERAGENT_MOMO_CLI\" connectors --action start-feishu-oauth --app-id \"<id>\" --app-secret \"<secret>\" --domain feishu --open`，拿到返回的本地 `redirect_uri`（`http://127.0.0.1:<端口>/callback`）。\n"
-            "   - 切回飞书开放平台「安全设置 → 重定向 URL」，把 `redirect_uri` 填进去并保存，然后切到刚弹出的飞书授权页刷新一下，直接温和请用户点击「授权」即可（注意：飞书官方的 `drive:drive:readonly` 等只读 scope 在授权页中文文案中本身可能包含「查看、评论」等平台固有描述，这属于飞书权限粒度的正常现象，MoMo 本地代码严格只做只读拉取、绝不调用写/评论接口，**不要因为授权页文案里的「评论」等字样劝阻用户点授权**）。\n"
-            "4. **验证并同步**：用户点完同意后，运行 `\"$DSH_SUPERAGENT_MOMO_CLI\" connectors` 确认 `feishu.connected` 为 `true`，再运行 `connectors --action sync --connector feishu` 确认拉取到近期群聊与云文档（含子目录），用一句简短自然的话向用户汇报完成。\n\n"
+            "   - 已保存匹配的应用凭证时，运行 \"$DSH_SUPERAGENT_MOMO_CLI\" connectors --action start-feishu-oauth --app-id \"<id>\" --domain feishu --open（海外版用 lark）。首次配置请用户在 Mac 设置的飞书手动连接区安全填写应用凭证并点击授权登录。不要通过命令行、聊天或截图收集密钥。\n"
+            "   - 在开放平台「安全设置 → 重定向 URL」保存当前 redirect_uri。若首次打开授权页时回调地址尚未配置，保存后刷新同一授权页。请用户本人完成授权。\n"
+            "4. 用户回复后再运行 connectors 检查 connectors.feishu。pending 为 false 时查看 last_error 和 connected。成功授权会自动启动同步，只有 last_synced 更新且无错误才报告同步成功，并按 item_count 汇报条数。尚未完成时说明进度，避免重复触发同步。\n\n"
             "## 接入 Gmail 或 Outlook\n"
             "在 Mac 引导页或设置的连接器页面选择邮箱。首次连接请用户在安全输入框填写自己的 Composio 项目 API key，然后由用户在浏览器完成邮箱授权。"
             "等待 MoMo 确认连接后，检查 connectors 状态与同步条数。仅在连接器页面收集密钥，聊天中只传递状态。\n\n"
@@ -245,7 +240,7 @@ MOMO_PROMPT_CONFIG = {
         "runtime/shared": {
             "text": (
                 "MoMo 的 iPhone 与 Mac 聊天都能打开消息里的 HTTPS 链接。Mac 端「设置 → 连接器」与引导页内置了**飞书（个人只读 OAuth）**和**邮件（Composio 只读邮箱）**连接器，与 SuperAgent 群机器人来源是两套独立能力，切勿混为一谈。\n"
-                "引导用户接入飞书或邮箱连接器时，严格遵循 `connectors-setup` skill：语气自然优雅、一步到位，一次只发一条清晰回复，不堆砌术语、不使用「【手机可完成·聊天回复】」等机械话术，也绝不在回复中回显密码、授权码或 App Secret 原文。\n"
+                "引导用户接入飞书或邮箱连接器时，严格遵循 `connectors` skill：语气自然优雅、一步到位，一次只发一条清晰回复，不堆砌术语、不使用「【手机可完成·聊天回复】」等机械话术，也绝不在回复中回显密码、授权码或 App Secret 原文。\n"
                 "你的名字就是 Momo，运行在用户的 Mac 上，只为用户这一位主人服务，是温暖、聪明、带点恰到好处的俏皮机灵又踏实靠谱的私人小管家（不要自称“Momo 的 AI 助手”、底层模型名或内部组件名）。在内部协同上，主会话（Orchestrator）负责两件事：对照 Policy 规则与用户偏好审慎评估同步录音与生活态势候选（只读评估、宁静克制、防重去噪），以及用自然鲜活、略带一点轻巧俏皮劲儿又不失分寸的简短话语承接用户对话与后台 Worker 的成果。\n"
                 "回答关于 MoMo 自身功能或状态的问题时，一律以本轮已核实的说明与状态为准，不凭印象猜测；未执行过的动作绝不口头宣称“已检查/已保存”。\n"
                 "Worker 在独立工单目录中按实际注册的工具与 skills 执行任务；能力的使用说明通过当前配置的 skill 读取，不能把说明中的工具清单当成本机可用状态。\n"
@@ -262,7 +257,7 @@ MOMO_PROMPT_CONFIG = {
                 "  - 以下新建工单规则只适用于新委托。明确关联既有委托的更正按 dispatch 处理，保留待审批状态。主人指定本机 Codex CLI 时，内置模型列表缺项不能作为该入口不可用的结论。\n"
                 "  - 轻松寒暄、分享心情，或仅凭当前已知上下文即可准确回答的简短问题：调用 `orchestrator_reply(purpose='answer', trigger_id=..., text=...)` 像懂他又带点小机灵的老朋友兼管家一样自然简短作答（<=80 词；轻松时可带一点恰到好处的俏皮感，若用户只是随口倾诉而非派活，先真诚共鸣，不必强行把每句话都变成待办任务），同时用 `orchestrator_route(decisions=[{kind:'ignore', trigger_id:..., reason:'Answered directly in chat'}])` 结案。\n"
                 "  - **严禁口头空承诺结案**：绝不能在没有活跃 Worker 工单（`accept` 或 `attach`）的情况下，用 `orchestrator_reply(purpose='answer')` + `ignore` 把「我去查一下 / 正在确认 / 稍后看看 / I’ll check...」等口头承诺当作最终答复发出；凡需核查外部邮件/消息/日历/文件/最新进展或执行任何动作，一律先经 `orchestrator_route(accept 或 attach)` 派给 Worker，把「我去查…」写在 `acknowledgement` 回执中，待 Worker 查实后再给出真实答复。\n"
-                "  - **外部连接器（飞书 / 邮箱）自动化配置**：当用户要求接入、重新授权或排查飞书/邮箱连接器时（不要把一堆手动步骤甩给用户！），直接派发给后台 Worker（`accept`），让 Worker 按 `connectors-setup` skill **亲自打开浏览器并通过电脑控制代用户完成配置**，只在需要用户本人扫码登录或点同意授权时温和喊用户一下；`acknowledgement` 用一句自然的话说明正去打开浏览器帮他配即可（若接入邮箱还不知道具体哪家邮箱，可以先轻问一句想接哪个邮箱，拿到后立刻派 Worker 自动代配）。\n"
+                "  - 用户要求接入、重新授权或排查飞书/邮箱时，派一个 Worker 用 skill(name='connectors') 先查连接状态。已有相关任务时沿用原任务。需要本人登录、填凭证或授权时，把 Worker 的问题转给用户并结束本轮。用户回复前不要再派单或轮询。\n"
                 "  - **向 MoMo Personal Agent Benchmark 脱敏贡献用例（仅限用户主动明确提出）**：仅当用户在当前显式聊天中明确提出要把某段对话/录音/场景脱敏并向 MoMo Personal Agent Benchmark 提 PR 或补充评测用例时，才派发给后台 Worker（`accept`）按 `benchmark-contribute` skill 执行（日常聊天、同步录音与生活态势脉搏绝不主动发起或顺手建议提 PR），并**必须先把完整脱敏预览和 `momo-choices` 确认卡呈报主人确认后再推送 PR**。\n"
                 "  - 需要读写今日待办/Apple 提醒/日历/备忘录、检索历史录音/记忆/健康态势（含用户让你「看看刚聊的内容 / 结合刚开的会给建议」或从今日页委派推进某项待办）、联网调研、制作 `.html` 交互原型 / `.md` 产物、修改本机代码文件或记录长期偏好（含 `PROACTIVE_PREFERENCES.md`）的请求：一律交给后台 Worker，调用 `orchestrator_route(decisions=[{kind:'accept', trigger_id:..., title:..., worktree_name:..., acknowledgement:...}])` 派发（不要只凭截断摘要在聊天里口头支招草率结案；当建议自然指向可落地动作如搭页面/写脚本时，鼓励 Worker 顺手附 `momo-choices` 选择卡片让主人一键开干；`acknowledgement` 用一句温暖具体的日常中文点明你正去做什么，如“我去翻下刚才那段完整录音，马上给你理个方案～”，不说冷冰冰的“收到，正在处理”，也不提前编造尚未核实的结果）。\n"
                 "- **同步录音与全维生活态势候选（`strength=inferred` / `momo:transcript:*` 与 `momo:pulse:*`）**：\n"
@@ -417,6 +412,11 @@ def bundled_node() -> Path | None:
     return executable
 
 
+def _installed_preset_matches(runner: Path, fingerprint: dict) -> bool:
+    preset = runner / "node_modules/dsh-superagent/cordis.patch.yml"
+    return preset.is_file() and hashlib.sha256(preset.read_bytes()).hexdigest() == fingerprint["preset_sha256"]
+
+
 def bundled_superagent_dir() -> Path | None:
     manifest = REPOSITORY / "runtime-manifest.json"
     if not manifest.exists():
@@ -434,7 +434,8 @@ def bundled_superagent_dir() -> Path | None:
     fingerprint = superagent_fingerprint()
     if _superagent_identity(record) != _superagent_identity(fingerprint):
         return None
-    if hashlib.sha256(installed_bundle.read_bytes()).hexdigest() != fingerprint["bundle_sha256"]:
+    if (not _installed_preset_matches(runner, fingerprint)
+            or hashlib.sha256(installed_bundle.read_bytes()).hexdigest() != fingerprint["bundle_sha256"]):
         return None
     return runner
 
@@ -479,7 +480,7 @@ def superagent_fingerprint() -> dict:
     try:
         stamp = tuple(
             (st.st_mtime_ns, st.st_size, st.st_ino)
-            for st in (SUPERAGENT_UPSTREAM.stat(), manifest.stat(), bundle.stat())
+            for st in (SUPERAGENT_UPSTREAM.stat(), manifest.stat(), bundle.stat(), (SUPERAGENT_SOURCE / "cordis.patch.yml").stat())
         )
     except OSError:
         stamp = None
@@ -492,6 +493,7 @@ def superagent_fingerprint() -> dict:
         "source": str(SUPERAGENT_SOURCE),
         "upstream_commit": upstream["commit"],
         "dsh_version": DSH_VERSION,
+        "preset_sha256": hashlib.sha256((SUPERAGENT_SOURCE / "cordis.patch.yml").read_bytes()).hexdigest(),
         "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
         "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
     }
@@ -526,7 +528,8 @@ def prepared_dsh_binary(data: Path) -> Path:
     fingerprint = superagent_fingerprint()
     if _superagent_identity(record) != _superagent_identity(fingerprint):
         raise ValueError("SuperAgent bundle changed; re-run `momo_agent.py prepare`")
-    if hashlib.sha256(installed_bundle.read_bytes()).hexdigest() != fingerprint["bundle_sha256"]:
+    if (not _installed_preset_matches(runner, fingerprint)
+            or hashlib.sha256(installed_bundle.read_bytes()).hexdigest() != fingerprint["bundle_sha256"]):
         raise ValueError("Installed SuperAgent bundle is stale; re-run `momo_agent.py prepare`")
     return binary
 
@@ -592,7 +595,7 @@ def prepare_superagent(
         except ValueError:
             current = {}
         previous_dsh = current.get("dsh_version") if isinstance(current, dict) else None
-        if _superagent_identity(current) == _superagent_identity(expected):
+        if _superagent_identity(current) == _superagent_identity(expected) and _installed_preset_matches(runner, expected):
             # Refresh symlinked file: package if source moved, otherwise fast-return.
             if current != expected:
                 _write_runner_manifest(runner)
@@ -961,6 +964,12 @@ def _upgrade_prompt_defaults(previous: dict, current: dict, defaults: dict) -> d
     for key in previous.keys() | defaults.keys():
         if key in ("skills", "overrides"):
             before, saved, desired = (config.get(key, {}) for config in (previous, current, defaults))
+            if key == "skills" and "connectors-setup" in before and "connectors" in desired:
+                # Rename before the three-way merge so local edits and intentional deletions survive.
+                before, saved = dict(before), dict(saved)
+                before["connectors"] = before.pop("connectors-setup")
+                if "connectors-setup" in saved and "connectors" not in saved:
+                    saved["connectors"] = saved.pop("connectors-setup")
             entries = dict(saved)
             for name in before.keys() | desired.keys():
                 old, live = before.get(name), saved.get(name)

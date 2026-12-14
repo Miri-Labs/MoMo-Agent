@@ -60,6 +60,132 @@ from superagent_gateway import BridgeStore, SuperAgentGateway
 from superagent_runtime import prepare_dsh_instance, resolve_superagent_llm
 
 
+class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name) / "Agent"
+        conn = momo_agent.initialize(self.data, 19835)
+        self.gateway = SuperAgentGateway(self.data, conn, python_executable=Path(sys.executable),
+                                         base_env={}, manage_dsh=True)
+        self.addCleanup(self.gateway.bridge.close)
+        self.triage = self.gateway.recording_triage
+        self.store = ContextStore(self.data / "context")
+        self.addCleanup(self.store.close)
+
+    def ingest(self, text):
+        payload = make_source_payload("录音", [text])
+        sid = self.store.sync_source(payload)["source_id"]
+        self.assertEqual(len(self.gateway.ingest_context_sources(sid, force_flush=True)), 1)
+        self.assertEqual(self.gateway.ingest_context_sources(sid, force_flush=True), [])
+        return sid
+
+    async def test_late_commits_screen_once_and_do_not_block_chat(self):
+        payload = make_source_payload("录音", [])
+        now = time.time()
+        for i in range(5):
+            payload["spans"].append(dict(id=str(uuid.uuid4()), recorded_at=now - 1200 + i * 60, text=f"闲聊第{i}段"))
+            payload.update(version=i + 1, text_sha256=digest("\n".join(s["text"] for s in payload["spans"])))
+            sid = self.store.sync_source(payload)["source_id"]
+            self.assertEqual(self.gateway.ingest_context_sources(sid, now=now + i * 60), [])
+        self.assertEqual(len(self.gateway.flush_pending_transcripts(now=now + 300)), 1)
+        self.assertEqual(self.triage.status()["pending"], 1)
+        self.gateway.bridge.enqueue_trigger(trigger_id="chat", kind="chat", thread_id="c", message_id="msg",
+                                            text="直接提问", addressed=True, observed=False)
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0][0]["text"], "直接提问")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage={"total_tokens": 432})) as model:
+            await self.triage.step()
+            self.assertIsNone(await self.triage.step())
+            model.assert_called_once()
+            for i in range(5):
+                self.assertIn(f"闲聊第{i}段", model.call_args.args[1])
+            self.assertNotIn("直接提问", model.call_args.args[1])
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 1)
+        self.assertEqual(self.triage.status()["tokens"], 432)
+
+    async def test_long_recording_restart_preserves_tail_and_permissions(self):
+        from recording_triage import RecordingTriage
+        self.ingest("闲聊" * 2600 + "明早给客户方案")
+        with patch("recording_triage._screen", side_effect=[Mock(text="PASS", usage=None), Mock(text="KEEP", usage=None)]) as model:
+            await self.triage.step()
+            self.assertNotIn("明早给客户方案", model.call_args.args[1])
+            restored = RecordingTriage(self.data, self.gateway.bridge, asyncio.Event())
+            await restored.step()
+            self.assertIn("明早给客户方案", model.call_args.args[1])
+            self.assertEqual(restored.status()["estimated_calls"], 2)
+            self.assertEqual(restored.status()["handoffs"], 1)
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn("明早给客户方案", event["text"])
+        self.assertNotIn("addressed", event)
+        self.assertFalse(event["human"])
+
+    async def test_limit_stops_ambient_calls_but_not_direct_wake_or_open_ticket(self):
+        from life_pulse import write_pulse_config
+        write_pulse_config(self.data, {"recording_token_limit": 100_000})
+        with self.triage.db:
+            self.triage.db.execute("INSERT INTO recording_usage VALUES(?,99999,0,'pass')", (time.time(),))
+        sid = self.ingest("闲聊")
+        with patch("recording_triage._screen") as model:
+            self.assertEqual(await self.triage.step(), 60)
+            self.assertTrue(self.triage.status()["paused"])
+            self.ingest("MoMo，帮我记一下明天要开会。")
+            self.gateway._cached_tickets = [{"threads": ["momo:thread"], "state": "open"}]
+            self.gateway._queue_recording(wake=False, trigger_id="update", kind="transcripts", thread_id="thread",
+                                          message_id="update", text="改到周五", addressed=False, observed=True)
+            self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 2)
+            with self.triage.db:
+                self.triage.db.execute("UPDATE recording_usage SET at=at-86401")
+            with self.store.db:
+                self.store.db.execute("UPDATE sources SET deleted=1 WHERE id=?", (sid,))
+            await self.triage.step()
+            self.assertEqual(self.triage.status()["pending"], 0)
+            self.assertEqual(self.triage.status()["tokens"], 0)
+            write_pulse_config(self.data, {"recording_token_limit": 0})
+            self.ingest("新内容")
+            self.assertIsNone(await self.triage.step())
+            model.assert_not_called()
+
+    async def test_handoff_limit_is_rolling_and_does_not_discard_pending_work(self):
+        from recording_triage import MAX_HANDOFFS
+        self.ingest("新的改期安排")
+        with self.triage.db:
+            self.triage.db.executemany("INSERT INTO recording_usage VALUES(?,10,0,'handoff')",
+                                       [(time.time(),)] * MAX_HANDOFFS)
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage={"total_tokens": 50})) as model:
+            self.assertEqual(await self.triage.step(), 60)
+            self.assertEqual(self.triage.status()["pending"], 1)
+            model.assert_not_called()
+            with self.triage.db:
+                self.triage.db.execute("UPDATE recording_usage SET at=at-86401 WHERE rowid=1")
+            await self.triage.step()
+            model.assert_called_once()
+        self.assertTrue(self.triage.status()["paused"])
+        self.assertEqual(self.triage.status()["pending"], 0)
+        self.assertEqual(self.triage.status()["handoffs"], MAX_HANDOFFS)
+
+    def test_provider_usage_counts_cache_once(self):
+        from types import SimpleNamespace
+        from backends.direct_http.oneshot import _usage
+        self.assertEqual(_usage(SimpleNamespace(usage=SimpleNamespace(total_tokens=123, cache_read_input_tokens=30))),
+                         {"total_tokens": 123})
+        self.assertEqual(_usage(SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=5,
+                         cache_read_input_tokens=20, cache_creation_input_tokens=30))), {"total_tokens": 65})
+        self.assertIsNone(_usage(SimpleNamespace(usage=None)))
+
+    async def test_failure_is_bounded_and_unknown_answer_is_not_discarded(self):
+        self.ingest("坏片段")
+        self.ingest("改期")
+        with patch("recording_triage._screen", side_effect=TimeoutError):
+            for _ in range(3):
+                self.assertEqual(await self.triage.step(), 300)
+        self.assertEqual(self.triage.status()["failures"], 3)
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        with patch("recording_triage._screen", return_value=Mock(text="?", usage=None)):
+            await self.triage.step()
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn("改期", event["text"])
+
+
 class RuntimeEngineConfigTests(unittest.TestCase):
     def test_upgrades_stock_prompt_parts_without_overwriting_custom_parts(self) -> None:
         from superagent_runtime import _upgrade_prompt_defaults
@@ -73,6 +199,17 @@ class RuntimeEngineConfigTests(unittest.TestCase):
             "scope": "custom", "skills": {"extra": "mine", "new": "new"},
             "overrides": {"admission": {"text": "read the record"}, "handoff": {"text": "my handoff"}},
         })
+
+    def test_connectors_skill_migration_keeps_custom_text_and_one_callable_name(self):
+        from superagent_runtime import MOMO_PROMPT_CONFIG, _upgrade_prompt_defaults
+        old = {"skills": {"connectors-setup": "old"}}
+        new = {"skills": {"connectors": "new"}}
+        self.assertEqual(_upgrade_prompt_defaults(old, old, new)["skills"], new["skills"])
+        edited = {"skills": {"connectors-setup": "edited"}}
+        self.assertEqual(_upgrade_prompt_defaults(old, edited, new)["skills"], {"connectors": "edited"})
+        self.assertEqual(_upgrade_prompt_defaults(old, {"skills": {}}, new)["skills"], {})
+        self.assertIn("connectors", MOMO_PROMPT_CONFIG["skills"])
+        self.assertNotIn("connectors-setup", json.dumps(MOMO_PROMPT_CONFIG))
 
     def test_defaults_to_superagent_without_creating_files_and_persists_privately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2198,7 +2335,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 notify = {"origin": "source_sync", "source_id": synced_stream["source_id"]}
                 async def notify_commit():
                     response = await client.post("/momo/v1/proactive/ingest", headers=auth, json=notify)
-                    return (await response.json())["count"]
+                    self.assertEqual((await response.json())["count"], 0)
+                    # A late upload is acknowledged immediately but still waits for its window.
+                    return len(gateway.flush_pending_transcripts(now=time.time() + 301))
                 self.assertEqual(await notify_commit(), 1)
                 self.assertEqual(await notify_commit(), 0)
                 polled3_a = await (
@@ -2768,6 +2907,8 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     for _ in range(2):
                         async with phone.post(url, json=payload, headers=headers) as response:
                             self.assertEqual(response.status, 200)
+                    self.assertEqual(gateway.bridge.list_triggers(0)[0], [])
+                    self.assertEqual(len(gateway.flush_pending_transcripts(now=time.time() + 301)), 1)
                     events = gateway.bridge.list_triggers(0)[0]
                     self.assertEqual(len(events), 1)
                     self.assertIn("短句", events[0]["text"])

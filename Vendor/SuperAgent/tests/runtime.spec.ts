@@ -12,6 +12,7 @@ import {
   calibrateCompactionDensityScale,
   estimateSurfaceDensityScale,
   momoMemoryGuidanceBlock,
+  momoWorkLimit,
   momoMemoryPromptBlock,
   orchestratorContextCap,
   selectBalancedCompactionRange,
@@ -2639,4 +2640,33 @@ it('calibrates compaction retention via usage density and cold-start UTF-8 densi
   })
   await firePreStep(9, 2)
   expect(compactRegion).toHaveBeenCalledTimes(10)
+})
+
+it('registers connectors by its short name on the main Session and worker', async () => {
+  const { config, revision } = runtime.prompts.current()
+  runtime.prompts.save({ ...config, skills: { connectors: 'Read connector status.' } }, revision, 'panel')
+  const { sessionId } = await acceptedTicket()
+  for (const id of [runtime.masterId, sessionId]) {
+    sections.get(id)!.text({ signal: new AbortController().signal })
+    expect(skillNames.get(id)!.has('connectors')).toBe(true)
+    expect(skillNames.get(id)!.has('dsh-superagent-connectors')).toBe(false)
+  }
+  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: 'prompts' }))
+    .toMatchObject({ skills: { team: ['connectors'] } })
+})
+
+it('bounds MoMo inferred turns and stops repeated connector polling without blocking new input', () => {
+  const poll = (text: string) => [
+    { type: 'tool/call', data: { name: 'bash', arguments: JSON.stringify({ command: '"$DSH_SUPERAGENT_MOMO_CLI" connectors' }) } },
+    { type: 'tool/result', data: { message: { content: [{ type: 'text', text }] } } },
+  ]
+  const repeated = [...poll('pending'), ...poll('pending'), ...poll('pending')]
+  expect(momoWorkLimit(repeated as never, false)).toContain('连接器')
+  expect(momoWorkLimit([...repeated, ...poll('connected')] as never, false)).toBeUndefined()
+  expect(momoWorkLimit([...repeated, { type: 'user/message', data: { source: { kind: 'user' } } }] as never, false)).toBeUndefined()
+  const response = { type: 'assistant/message', data: { usage: { inputTokens: 149000, outputTokens: 1000, cacheReadTokens: 140000 } } }
+  expect(momoWorkLimit([response] as never, true)).toBeUndefined()
+  expect(momoWorkLimit([response, response] as never, true)).toContain('主动任务')
+  expect(momoWorkLimit([response, response] as never, false)).toBeUndefined()
+  expect(momoWorkLimit(Array(12).fill({ type: 'assistant/message', data: {} }), true)).toContain('主动任务')
 })

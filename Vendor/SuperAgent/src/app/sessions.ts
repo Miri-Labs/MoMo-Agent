@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -19,10 +19,49 @@ import { RetryHealth, type TurnErrorStatus } from './retry-health.ts'
 import { initializeRoleModel, syncRoleModel } from './role-models.ts'
 import type { RoleModel } from '../policy.ts'
 import { bundledSkills, creatorSkill } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import type { PromptVersion, Prompts } from './prompts.ts'
+import { skillName } from '../skill-name.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+
+/** Bound unattended work and identical connector status polls within one model turn. */
+export function momoWorkLimit(events: readonly SessionEvent[], inferred: boolean): string | undefined {
+  let tokens = 0, steps = 0, polls = 0
+  let previous: string | undefined
+  let result: SessionEvent<'tool/result'>['data']['message'] | undefined
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'turn/start') break
+    if (event.type === 'user/message' && !['runtime-context', 'skill-catalog'].includes(event.data.source.kind)) break
+    if (event.type === 'assistant/message') {
+      const usage = event.data.usage
+      tokens += usage ? (usage.totalTokens ?? usage.inputTokens + usage.outputTokens) : 0
+      steps++
+    }
+    if (event.type === 'tool/result' && polls >= 0) {
+      result = event.data.message
+    }
+    if (event.type !== 'tool/call' || polls < 0) continue
+    const call = event.data
+    // A real action or a different result is progress. Do not count writes, unrelated
+    // commands or parallel calls with no matching response as repeated observations.
+    if (call.name !== 'bash' || !result || result.toolCallId !== call.callId || !call.arguments.includes('MOMO_CLI')) {
+      polls = -1
+    } else {
+      const content = JSON.stringify(result.content)
+      let command: unknown
+      try { command = JSON.parse(call.arguments)?.command } catch { polls = -1 }
+      if (typeof command !== 'string' || !/\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors\s*$/.test(command)
+          || (previous !== undefined && content !== previous)) polls = -1
+      else if (++polls >= 3) return '连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。'
+      previous = content
+      result = undefined
+    }
+    if (!inferred && polls < 0) break
+  }
+  if (inferred && (steps >= 12 || tokens >= 300_000)) return '本轮主动任务已达到用量上限，已停止自动执行。'
+}
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -797,6 +836,16 @@ export class Sessions {
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id, creator))
+      if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === 'momo') {
+        binding.disposers.push(agent.ctx.on('agent/pre-step', async ({ step, messages }, next) => {
+          if (step > 1 && !messages.length) {
+            const current = host.store.tickets.get(ticket.id)
+            const reason = momoWorkLimit(agent.session.snapshotEvents(), current?.mandate.strength === 'inferred')
+            if (reason) throw new Error(reason)
+          }
+          return next()
+        }))
+      }
     }
   }
   /**
@@ -967,7 +1016,7 @@ export class Sessions {
       const bundled = name === 'feishu' || name === 'github' ? bundledSkills[name] : undefined
       const body = version.config.skills[name] ?? ''
       const description = bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-superagent operational skill.')
-      disposers.push(scope.skills.register({ name: `${SKILL_PREFIX}${name}`, description, content, source: 'runtime',
+      disposers.push(scope.skills.register({ name: skillName(name), description, content, source: 'runtime',
         ...(bundled ? { resourceBase: { kind: 'directory' as const, path: dirname(bundled.path) } } : {}) }))
     }
     binding.skills = { revision: version.revision, dispose: () => { disposers.forEach(dispose => dispose()) } }

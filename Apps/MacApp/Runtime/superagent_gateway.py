@@ -63,6 +63,7 @@ from provider_notice import (
 )
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
+from recording_triage import RecordingTriage
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from superagent_runtime import (
     classify_transcript_span,
@@ -124,7 +125,6 @@ class _TranscriptWindowConfig:
     min_silence_chars: int
     max_window_seconds: float
     max_buffer_chars: int
-    catchup_lag_seconds: float
     tick_seconds: float
 
     def should_flush(self, *, silence_elapsed: float, window_elapsed: float, total_chars: int) -> bool:
@@ -589,7 +589,6 @@ class SuperAgentGateway:
     TRANSCRIPT_MIN_SILENCE_CHARS = 120
     TRANSCRIPT_MAX_WINDOW_SECONDS = 300.0
     TRANSCRIPT_MAX_BUFFER_CHARS = 2000
-    TRANSCRIPT_CATCHUP_LAG_SECONDS = 600.0
     TRANSCRIPT_BUFFER_TICK_SECONDS = 15.0
     # Wake-word fast-path: skips live coalescing only when the speaker directly addresses MoMo
     # (including common Chinese ASR spellings 默默/陌陌/摸摸 paired with a wake greeting or direct command,
@@ -671,6 +670,8 @@ class SuperAgentGateway:
         self._dsh_consecutive_failures = 0
         self.dsh_work_dir = self.data / "superagent/work"
         self._trigger_wakeup = asyncio.Event()
+        # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
+        self.recording_triage = RecordingTriage(self.data, self.bridge, self._trigger_wakeup) if manage_dsh else None
         self._run_streams: dict[str, list[asyncio.Queue]] = {}
         self._tasks: list[asyncio.Task] = []
         self._cached_tickets: list[dict] = []
@@ -802,6 +803,7 @@ class SuperAgentGateway:
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
         self._deliver_pending_chat_failure_replies()
         if self.manage_dsh:
+            self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
 
@@ -3660,9 +3662,6 @@ class SuperAgentGateway:
             max_buffer_chars=self._read_env_int(
                 "MOMO_TRANSCRIPT_MAX_BUFFER_CHARS", self.TRANSCRIPT_MAX_BUFFER_CHARS, minimum=1
             ),
-            catchup_lag_seconds=self._read_env_float(
-                "MOMO_TRANSCRIPT_CATCHUP_LAG_SECONDS", self.TRANSCRIPT_CATCHUP_LAG_SECONDS, minimum=0.0
-            ),
             tick_seconds=self._read_env_float(
                 "MOMO_TRANSCRIPT_BUFFER_TICK_SECONDS", self.TRANSCRIPT_BUFFER_TICK_SECONDS, minimum=0.05
             ),
@@ -3719,6 +3718,19 @@ class SuperAgentGateway:
                     self._trigger_wakeup.set()
             except Exception as exc:
                 log.warning("Pending transcript buffer flush failed: %s", exc)
+
+    def _queue_recording(self, *, wake: bool, **event) -> None:
+        # Explicit addresses and updates to ongoing work retain their original delivery
+        # semantics and permissions. An ambient classifier cannot authorize a task.
+        thread = "momo:" + event["thread_id"]
+        followed = any(
+            not t.get("ended") and t.get("state") != "ended" and thread in self._thread_keys(t.get("threads"))
+            for t in self._cached_tickets if isinstance(t, dict)
+        )
+        if self.recording_triage is not None and not wake and not followed:
+            self.recording_triage.enqueue(event)
+        else:
+            self.bridge.enqueue_trigger(**event)
 
     def ingest_context_sources(
         self,
@@ -3830,7 +3842,8 @@ class SuperAgentGateway:
                     else:
                         segment_groups.append((s_id, idx, [span_item]))
 
-                # Coalesce live continuous-recording chunks before creating orchestrator triggers:
+                # Network lag is not a recording boundary. Backfill uses the same bounded
+                # time/size windows as live audio, even if a poll follows each commit:
                 # hold active ambient speech until silence >= 90s (with >= 120 chars), window >= 300s,
                 # buffer >= 2000 chars, explicit wake-word address, recording end, or segment split.
                 raw_spoken_texts = [
@@ -3843,7 +3856,6 @@ class SuperAgentGateway:
                     (float(span_item.get("recorded_at") or 0.0) for _, span_item in indexed_new if isinstance(span_item, dict)),
                     default=now,
                 )
-                source_lag_seconds = max(0.0, now - latest_new_ts)
                 source_ended = bool(
                     payload.get("ended_at") is not None and not payload.get("pending_transcription_ranges")
                 )
@@ -3852,7 +3864,6 @@ class SuperAgentGateway:
                     total_new_chars > 0
                     and not force_flush
                     and not catch_up
-                    and source_lag_seconds < window_cfg.catchup_lag_seconds
                     and not source_ended
                     and len(segment_groups) == 1
                     and not wake_matched
@@ -3996,7 +4007,8 @@ class SuperAgentGateway:
                         f"[MoMo 同步录音转写 | source_id={sid} | 标题={title} | 录音时间={rec_time_label} | 当前时间={now_str} | 同步状态={sync_status}]\n"
                         f"{body_section}{trailing_block}"
                     )
-                    self.bridge.enqueue_trigger(
+                    self._queue_recording(
+                        wake=any(self._has_explicit_momo_wake(classify_transcript_span(span)[2]) for span in seg_spans),
                         trigger_id=trigger_id,
                         kind="transcripts",
                         thread_id=candidate_thread,
@@ -5177,6 +5189,7 @@ class SuperAgentGateway:
                 "rules": rules,
                 "tickets": self._cached_tickets[:20],
                 "decisions": self._cached_decisions[:20],
+                "recording_usage": self.recording_triage.status() if self.recording_triage else None,
             }
         )
 
@@ -5263,7 +5276,13 @@ class SuperAgentGateway:
             while f"momo:{thread_id}" in ended_threads:
                 suffix_idx += 1
                 thread_id = f"{base_thread}:r{suffix_idx}"
-            self.bridge.enqueue_trigger(
+            if read_engine_config(self.data)["proactive_mode"] == "off":
+                return web.json_response({"ingested": [], "count": 0})
+            enqueue = self.bridge.enqueue_trigger
+            if kind == "transcripts":
+                from functools import partial
+                enqueue = partial(self._queue_recording, wake=self._has_explicit_momo_wake(str(payload["text"])))
+            enqueue(
                 trigger_id=sig_id,
                 kind=kind,
                 thread_id=thread_id,

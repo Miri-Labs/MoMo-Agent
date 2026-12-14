@@ -29,6 +29,7 @@ from connectors import (
     ComposioKeyRejectedError,
     ConnectorError,
     _EMAIL_OAUTH,
+    _FEISHU_OAUTH,
     start_email_oauth,
     update_email_key,
     refresh_email_oauth,
@@ -731,6 +732,7 @@ class ContextService:
 
     def close(self):
         _EMAIL_OAUTH.stop()
+        _FEISHU_OAUTH.stop()
         self.stopped.set()
         self.illustration_wake.set()
         self.audio_wake.set()
