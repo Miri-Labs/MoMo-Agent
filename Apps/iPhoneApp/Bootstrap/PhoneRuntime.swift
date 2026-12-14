@@ -45,6 +45,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var fileProtectionRepaired = false
     @ObservationIgnored private var isForeground = false
     @ObservationIgnored private var pendingForegroundBatchFlush = false
+    @ObservationIgnored private var playbackEarphoneLease: UUID?
     @ObservationIgnored private var lastAudioMaintenance: Date?
     @ObservationIgnored private var audioMaintenance: Task<Void, Never>?
     @ObservationIgnored private var audioMaintenanceFollowUp: Task<Void, Never>?
@@ -168,12 +169,22 @@ final class PhoneRuntime {
             earphone.onWillClaimAudioSession = { [weak playback] in
                 await playback?.stop(deactivateImmediately: true)
             }
-            playback.sessionWillActivate = { [weak earphone] in await earphone?.yieldAudioSession() }
-            playback.sessionDidDeactivate = { [weak playback, weak earphone] in
+            playback.sessionWillActivate = { [weak self, weak earphone] in
+                guard let self, let earphone else { return }
+                if self.playbackEarphoneLease == nil {
+                    self.playbackEarphoneLease = await earphone.acquireAudioSessionLease()
+                } else {
+                    await earphone.awaitPendingAudioSessionYield()
+                }
+            }
+            playback.sessionDidDeactivate = { [weak self, weak playback, weak earphone] in
                 if earphone?.isActive == true {
                     playback?.deactivateHardwareSessionImmediately()
                 }
-                earphone?.reclaimAudioSession()
+                if let lease = self?.playbackEarphoneLease {
+                    self?.playbackEarphoneLease = nil
+                    earphone?.releaseAudioSessionLease(lease)
+                }
             }
         }
         // Earphone audio is archived in-process and then follows the same Mac upload path as Watch audio.

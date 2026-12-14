@@ -574,4 +574,249 @@ struct MoMoAudioDSPTests {
         }
         #expect(!FileManager.default.fileExists(atPath: cancelledCAFURL.path))
     }
+
+    // MARK: - 10. Round-1 Review Regressions (P2-1, P2-2, P2-3)
+
+    @Test("Regression P2-2: Tightly trimmed 1.0–1.5s speech-only far-field slice uses ±2.5s file context for noise floor without leaking outside speech")
+    func tightSubrangeFarFieldSliceUsesContextNoiseFloor() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoAudioDSP-P22-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fs = 16_000.0
+        var signal = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 6.5, targetRmsDb: -60.0, seed: 1001)
+        // Put loud near-field speech outside the target slice [0.0s, 0.8s) to ensure it never leaks into target speech metrics.
+        let outsideLoud = Self.makeSyntheticSpeech(sampleRate: fs, durationSec: 0.8, targetRmsDb: -16.0, f0Hz: 145.0)
+        for i in 0..<outsideLoud.count { signal[i] += outsideLoud[i] }
+
+        // Put a 1.5s 100%-speech-only far-field utterance at [2.5s, 4.0s) with ZERO silence margins inside the slice.
+        let tightFar = Self.makeSyntheticSpeech(sampleRate: fs, durationSec: 1.5, targetRmsDb: -42.0, f0Hz: 205.0)
+        let sliceStartSec = 2.5
+        let sliceEndSec = 4.0
+        let sliceStartFrame = Int64(sliceStartSec * fs)
+        let sliceEndFrame = Int64(sliceEndSec * fs)
+        for i in 0..<tightFar.count { signal[Int(sliceStartFrame) + i] += tightFar[i] }
+
+        let wavURL = tmpDir.appendingPathComponent("tight_context.wav")
+        try Self.writePCM16WAV(channels: [signal], sampleRate: Int(fs), to: wavURL)
+
+        // Direct analyzer check: context recovers ~-60 dBFS room floor while target metrics stay strictly inside [2.5s, 4.0s).
+        let probe = try AVAudioFile(forReading: wavURL, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let contextAnalysis = try AudioSignalAnalyzer.analyze(
+            file: probe,
+            startFrame: sliceStartFrame,
+            endFrame: sliceEndFrame,
+            contextStartFrame: 0,
+            contextEndFrame: probe.length
+        )
+        #expect(contextAnalysis.noiseFloorDb <= -56.0)
+        #expect(contextAnalysis.hasLeadingSpeech)
+        #expect(contextAnalysis.speechLevelDb <= -35.0) // Outside -16 dBFS speech did NOT leak in
+        #expect(contextAnalysis.initialSpeechDb >= -46.0 && contextAnalysis.initialSpeechDb <= -37.0)
+
+        // End-to-end WAV sub-range render for 1.5s and 1.0s zero-margin far-field slices.
+        for durationSec in [1.5, 1.0] {
+            let endFrame = sliceStartFrame + Int64(durationSec * fs)
+            let wavData = try EnhancedPlaybackAudioRenderer.renderEnhancedWAV(
+                fromFile: wavURL,
+                startFrame: sliceStartFrame,
+                endFrame: endFrame,
+                pipeline: .speechClarity()
+            )
+            let outURL = tmpDir.appendingPathComponent("tight_\(Int(durationSec * 10)).wav")
+            try wavData.write(to: outURL)
+            let (decoded, _) = try Self.readFloatChannels(from: outURL)
+            #expect(decoded[0].count == Int(durationSec * fs))
+            let first200msDb = Self.rmsDb(decoded[0][0..<Int(0.20 * fs)])
+            let fullSliceDb = Self.rmsDb(decoded[0])
+            #expect(first200msDb >= -21.0 && first200msDb <= -14.0)
+            #expect(fullSliceDb >= -20.0 && fullSliceDb <= -14.0)
+            #expect(Self.peakDb(decoded[0]) <= -0.9)
+        }
+    }
+
+    @Test("Regression P2-1a: Noise floor recovers upward from ultra-quiet (-72 dBFS) into steady (-55 dBFS) HVAC + far-field speech")
+    func noiseFloorRecoversUpwardAfterUltraQuietSegment() {
+        let fs = 16_000.0
+        let ultraQuiet = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 2.0, targetRmsDb: -72.0, seed: 1101)
+        let hvacSteady = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 3.0, targetRmsDb: -55.0, seed: 1102)
+        var hvacWithSpeech = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 2.0, targetRmsDb: -55.0, seed: 1103)
+        let farSpeech = Self.makeSyntheticSpeech(sampleRate: fs, durationSec: 1.8, targetRmsDb: -40.0, f0Hz: 195.0)
+        for i in 0..<farSpeech.count { hvacWithSpeech[Int(0.1 * fs) + i] += farSpeech[i] }
+
+        var signal: [Float] = []
+        signal.reserveCapacity(ultraQuiet.count + hvacSteady.count + hvacWithSpeech.count)
+        signal.append(contentsOf: ultraQuiet)
+        signal.append(contentsOf: hvacSteady)
+        signal.append(contentsOf: hvacWithSpeech)
+
+        var output = signal
+        var pipeline = SpeechPlaybackPipeline.speechClarity()
+        pipeline.processBuffer(&output, sampleRate: fs)
+
+        // After the ~1.8 s low-modulation window fills inside the -55 dBFS HVAC segment (t = 2.0..5.0s),
+        // the noise floor must recover upward so the gate closes and HVAC noise is NOT blasted to -29 dBFS.
+        let hvacTailDb = Self.rmsDb(output[Int(4.25 * fs)..<Int(4.95 * fs)])
+        let farSpeechOutDb = Self.rmsDb(output[Int(5.25 * fs)..<Int(6.80 * fs)])
+        #expect(hvacTailDb <= -50.0)
+        #expect(farSpeechOutDb >= -20.5 && farSpeechOutDb <= -14.0)
+        #expect(Self.peakDb(output) <= -0.9)
+    }
+
+    @Test("Regression P2-1b: Immediate near-to-far switch with 0 ms pause triggers fast turn-lock pickup")
+    func immediateNearToFarSwitchPicksUpRapidly() {
+        let fs = 16_000.0
+        var signal = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 4.0, targetRmsDb: -60.0, seed: 1201)
+        let near = Self.makeSyntheticSpeech(sampleRate: fs, durationSec: 1.5, targetRmsDb: -18.0, f0Hz: 150.0)
+        let far = Self.makeSyntheticSpeech(sampleRate: fs, durationSec: 1.8, targetRmsDb: -42.0, f0Hz: 215.0)
+
+        let nearStart = Int(0.5 * fs)
+        let farStart = nearStart + near.count // Exact 0 ms pause between wearer and far-field speaker
+        for i in 0..<near.count { signal[nearStart + i] += near[i] }
+        for i in 0..<far.count { signal[farStart + i] += far[i] }
+
+        var output = signal
+        var pipeline = SpeechPlaybackPipeline.speechClarity()
+        pipeline.processBuffer(&output, sampleRate: fs)
+
+        // First far-field words (250..750 ms after switch with zero pause) must lift rapidly, not drag for >1s.
+        let earlyFarDb = Self.rmsDb(output[(farStart + Int(0.25 * fs))..<(farStart + Int(0.75 * fs))])
+        let steadyFarDb = Self.rmsDb(output[(farStart + Int(0.75 * fs))..<(farStart + Int(1.65 * fs))])
+        #expect(earlyFarDb >= -21.0 && earlyFarDb <= -14.0)
+        #expect(steadyFarDb >= -20.0 && steadyFarDb <= -14.0)
+        #expect(Self.peakDb(output) <= -0.9)
+    }
+
+    @Test("Regression P2-3: Multi-chunk CAF (>8,192 frames) conserves exact frames & zero impulse latency (mono/stereo), unequal channels & extreme finite HPF stay safe")
+    func multiChunkCAFZeroLatencyAndBoundsSafety() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoAudioDSP-P23-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fs = 16_000.0
+        let totalFrames = 20_000 // > 2 x 8,192 stream chunk boundaries
+        let impulseIndex = 12_345 // Strictly inside chunk #2
+
+        // 1. Mono & Stereo multi-chunk CAF impulse alignment and exact frame conservation.
+        let limiterPipeline = SpeechPlaybackPipeline(stages: [
+            LookaheadPeakLimiterProcessor(ceilingDb: -1.0, lookaheadMs: 4.0)
+        ])
+
+        for isStereo in [false, true] {
+            var left = [Float](repeating: 0, count: totalFrames)
+            left[impulseIndex] = 0.95
+            let channels: [[Float]]
+            if isStereo {
+                var right = [Float](repeating: 0, count: totalFrames)
+                right[impulseIndex] = 0.475
+                channels = [left, right]
+            } else {
+                channels = [left]
+            }
+
+            let tag = isStereo ? "stereo" : "mono"
+            let srcURL = tmpDir.appendingPathComponent("impulse_\(tag).wav")
+            let cafURL = tmpDir.appendingPathComponent("impulse_\(tag).caf")
+            try Self.writePCM16WAV(channels: channels, sampleRate: Int(fs), to: srcURL)
+            try EnhancedPlaybackAudioRenderer.renderEnhancedCAF(
+                fromFile: srcURL,
+                to: cafURL,
+                pipeline: limiterPipeline
+            )
+
+            let (decoded, rate) = try Self.readFloatChannels(from: cafURL)
+            #expect(rate == fs)
+            #expect(decoded.count == channels.count)
+            for ch in 0..<decoded.count {
+                #expect(decoded[ch].count == totalFrames)
+                let peakIdx = decoded[ch].indices.max(by: { abs(decoded[ch][$0]) < abs(decoded[ch][$1]) })
+                #expect(peakIdx == impulseIndex)
+                #expect(Self.peakDb(decoded[ch]) <= -0.9)
+            }
+            if isStereo {
+                let ratio = abs(decoded[0][impulseIndex]) / max(1e-6, abs(decoded[1][impulseIndex]))
+                #expect(abs(ratio - 2.0) < 0.05)
+            }
+
+            // Full 4-stage .speechClarity() CAF across >8,192 frames also conserves exact frame count.
+            let fullCAFURL = tmpDir.appendingPathComponent("clarity_\(tag).caf")
+            try EnhancedPlaybackAudioRenderer.renderEnhancedCAF(
+                fromFile: srcURL,
+                to: fullCAFURL,
+                pipeline: .speechClarity()
+            )
+            let (fullDecoded, _) = try Self.readFloatChannels(from: fullCAFURL)
+            #expect(fullDecoded.count == channels.count)
+            for ch in 0..<fullDecoded.count {
+                #expect(fullDecoded[ch].count == totalFrames)
+            }
+        }
+
+        // 2. Unequal-length multi-channel buffers must never crash any processor or pipeline entry.
+        var c0 = [Float](repeating: 0.02, count: 512)
+        var c1 = [Float](repeating: 0.01, count: 128)
+        var hpf = HighPassFilterProcessor(cutoffHz: 90.0)
+        hpf.prepare(sampleRate: fs, analysis: nil)
+        var leveler = AdaptiveSpeechLevelerProcessor()
+        leveler.prepare(sampleRate: fs, analysis: nil)
+        var comp = VocalCompressorProcessor()
+        comp.prepare(sampleRate: fs, analysis: nil)
+        var lim = LookaheadPeakLimiterProcessor()
+        lim.prepare(sampleRate: fs, analysis: nil)
+        c0.withUnsafeMutableBufferPointer { b0 in
+            c1.withUnsafeMutableBufferPointer { b1 in
+                hpf.processMultiChannel([b0, b1])
+                leveler.processMultiChannel([b0, b1])
+                comp.processMultiChannel([b0, b1])
+                lim.processMultiChannel([b0, b1])
+            }
+        }
+        let allDirectFinite = c0.allSatisfy(\.isFinite) && c1.allSatisfy(\.isFinite)
+        #expect(allDirectFinite)
+
+        var unequalPipelineBuffers = [
+            [Float](repeating: 0.02, count: 300),
+            [Float](repeating: 0.01, count: 100),
+        ]
+        var pipeline = SpeechPlaybackPipeline.speechClarity()
+        pipeline.processMultiChannelBuffer(&unequalPipelineBuffers, sampleRate: fs)
+        #expect(unequalPipelineBuffers.count == 2)
+        #expect(unequalPipelineBuffers[0].count == 100)
+        #expect(unequalPipelineBuffers[1].count == 100)
+        let allPipeFinite = unequalPipelineBuffers[0].allSatisfy(\.isFinite) && unequalPipelineBuffers[1].allSatisfy(\.isFinite)
+        #expect(allPipeFinite)
+
+        // 3. Extreme finite Float values into HighPassFilterProcessor & full pipeline must never overflow to ±Inf/NaN.
+        var extreme: [Float] = [
+            Float.greatestFiniteMagnitude,
+            -Float.greatestFiniteMagnitude,
+            1e30,
+            -1e30,
+            500.0,
+            -500.0,
+            0.1,
+            -0.1,
+            0.0,
+            0.0,
+        ]
+        var hpfExtreme = HighPassFilterProcessor(cutoffHz: 90.0)
+        hpfExtreme.prepare(sampleRate: fs, analysis: nil)
+        extreme.withUnsafeMutableBufferPointer { hpfExtreme.process($0) }
+        let hpfFinite = extreme.allSatisfy(\.isFinite)
+        #expect(hpfFinite)
+
+        var extremePipelineInput: [Float] = [
+            Float.greatestFiniteMagnitude,
+            -Float.greatestFiniteMagnitude,
+            1e25,
+            0.05,
+            -0.05,
+        ] + [Float](repeating: 0.01, count: 256)
+        pipeline.processBuffer(&extremePipelineInput, sampleRate: fs)
+        let extremePipeFinite = extremePipelineInput.allSatisfy(\.isFinite)
+        #expect(extremePipeFinite)
+        #expect(Self.peakDb(extremePipelineInput) <= -0.9)
+    }
 }

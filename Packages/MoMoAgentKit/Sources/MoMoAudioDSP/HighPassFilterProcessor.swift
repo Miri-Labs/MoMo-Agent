@@ -50,12 +50,18 @@ public struct HighPassFilterProcessor: AudioSignalProcessor, Sendable, Equatable
     }
 
     public mutating func processMultiChannel(_ channels: [UnsafeMutableBufferPointer<Float>]) {
-        guard !channels.isEmpty else { return }
+        let frameCount = channels.map(\.count).min() ?? 0
+        guard frameCount > 0 else { return }
         if channelStates.count < channels.count {
             channelStates.append(contentsOf: repeatElement(BiquadState(), count: channels.count - channelStates.count))
         }
         for (index, buffer) in channels.enumerated() {
-            processSingleChannel(buffer, channelIndex: index)
+            if buffer.count == frameCount {
+                processSingleChannel(buffer, channelIndex: index)
+            } else {
+                let slice = UnsafeMutableBufferPointer(rebasing: buffer.prefix(frameCount))
+                processSingleChannel(slice, channelIndex: index)
+            }
         }
     }
 
@@ -75,11 +81,13 @@ public struct HighPassFilterProcessor: AudioSignalProcessor, Sendable, Equatable
 
         for i in 0..<samples.count {
             let raw = samples[i]
-            let x = raw.isFinite ? Double(raw) : 0.0
+            // Clamp extreme finite inputs to [-64, 64] so biquad state and Float(y) can never overflow to ±Inf.
+            let x = raw.isFinite ? min(64.0, max(-64.0, Double(raw))) : 0.0
             let y = b0 * x + z1
             z1 = b1 * x - a1 * y + z2
             z2 = b2 * x - a2 * y
-            samples[i] = Float(y)
+            let out = Float(y)
+            samples[i] = out.isFinite ? out : 0.0
         }
         channelStates[channelIndex] = BiquadState(z1: z1, z2: z2)
     }

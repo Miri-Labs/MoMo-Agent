@@ -2275,21 +2275,29 @@ def main() -> int:
         and "EnhancedPlaybackAudioRenderer.renderEnhancedWAV(" in desktop_audio_player_swift
         and "EnhancedPlaybackAudioRenderer.renderEnhancedCAF(" in desktop_audio_player_swift
         and "SpeechPlaybackPipeline.isEnhancementEnabled" in desktop_audio_player_swift
+        and "withTaskCancellationHandler" in desktop_audio_player_swift
         and "import MoMoAudioDSP" in desktop_voiceprints_swift
-        and "EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData:" in desktop_voiceprints_swift,
-        "DesktopAudioPlayer.swift & DesktopVoiceprints.swift: Mac transcript and voiceprint playback must route through MoMoAudioDSP",
+        and "EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData:" in desktop_voiceprints_swift
+        and "playGeneration" in desktop_voiceprints_swift
+        and "withTaskCancellationHandler" in desktop_voiceprints_swift,
+        "DesktopAudioPlayer.swift & DesktopVoiceprints.swift: Mac transcript and voiceprint playback must route through MoMoAudioDSP with detached cancellation forwarding and generation fencing",
     )
+    earphone_capture_swift = read("Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift")
     check(
         "import MoMoAudioDSP" in playback_session_swift
         and "SpeechPlaybackPipeline.isEnhancementEnabled" in playback_session_swift
+        and "enhancedWAVCache" in playback_session_swift
         and "source.enhancedWAVData(" in playback_session_swift
         and "source.writeEnhancedClip(" in playback_session_swift
         and "import MoMoAudioDSP" in playback_pcm_reader_swift
         and "EnhancedPlaybackAudioRenderer.renderEnhancedWAV(" in playback_pcm_reader_swift
         and "EnhancedPlaybackAudioRenderer.renderEnhancedCAF(" in playback_pcm_reader_swift
         and "import MoMoAudioDSP" in speaker_profiles_swift
-        and "EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData:" in speaker_profiles_swift,
-        "PlaybackAudioSession.swift / PlaybackPCMReader.swift / SpeakerProfilesView.swift: iPhone playback and voiceprint previews must route through MoMoAudioDSP",
+        and "EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData:" in speaker_profiles_swift
+        and "VoiceprintSamplePlaybackCoordinator" in speaker_profiles_swift
+        and "acquireAudioSessionLease(" in earphone_capture_swift
+        and "releaseAudioSessionLease(" in earphone_capture_swift,
+        "PlaybackAudioSession.swift / PlaybackPCMReader.swift / SpeakerProfilesView.swift / EarphoneCaptureRuntime.swift: iPhone playback and voiceprint previews must route through MoMoAudioDSP with WAV caching and UUID-leased audio-session coordination",
     )
     check(
         not re.search(r"AVAudioFile\s*\(\s*forWriting:\s*url\b", dsp_renderer_swift)

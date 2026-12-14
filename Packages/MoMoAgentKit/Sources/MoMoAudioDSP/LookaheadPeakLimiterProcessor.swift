@@ -84,8 +84,8 @@ public struct LookaheadPeakLimiterProcessor: AudioSignalProcessor, Sendable, Equ
     }
 
     public mutating func processMultiChannel(_ channels: [UnsafeMutableBufferPointer<Float>]) {
-        guard let first = channels.first, !first.isEmpty else { return }
-        let frameCount = first.count
+        let frameCount = channels.map(\.count).min() ?? 0
+        guard frameCount > 0 else { return }
         let channelCount = channels.count
         let L = max(1, lookaheadFrames)
 

@@ -99,11 +99,12 @@ public struct SpeechPlaybackPipeline: Sendable {
 
         /// Processes non-interleaved multi-channel chunks and returns latency-aligned output frames.
         public mutating func processMultiChannelChunk(_ input: [[Float]]) -> [[Float]] {
-            guard let first = input.first, !first.isEmpty else {
+            let frameCount = input.map(\.count).min() ?? 0
+            guard !input.isEmpty, frameCount > 0 else {
                 return Array(repeating: [], count: max(1, input.count))
             }
-            if stages.isEmpty { return input }
-            var work = input
+            var work = input.map { $0.count == frameCount ? $0 : Array($0.prefix(frameCount)) }
+            if stages.isEmpty { return work }
             runStages(&work, fromStage: 0)
             return discardPriming(&work)
         }
@@ -154,7 +155,7 @@ public struct SpeechPlaybackPipeline: Sendable {
         }
 
         private mutating func discardPriming(_ buffers: inout [[Float]]) -> [[Float]] {
-            let count = buffers.first?.count ?? 0
+            let count = buffers.map(\.count).min() ?? 0
             guard primingToDiscard > 0 else { return buffers }
             if count <= primingToDiscard {
                 primingToDiscard -= count
@@ -274,7 +275,8 @@ public struct SpeechPlaybackPipeline: Sendable {
         sampleRate: Double,
         analysis: AudioSignalAnalysis? = nil
     ) {
-        guard let first = channels.first, !first.isEmpty, !stages.isEmpty else { return }
+        let frameCount = channels.map(\.count).min() ?? 0
+        guard !channels.isEmpty, frameCount > 0, !stages.isEmpty else { return }
         let resolvedAnalysis = analysis ?? AudioSignalAnalyzer.analyze(
             channels: channels,
             sampleRate: sampleRate,

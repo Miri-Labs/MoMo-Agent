@@ -26,6 +26,7 @@ public enum EnhancedPlaybackAudioRendererError: Error, LocalizedError, Sendable,
 public enum EnhancedPlaybackAudioRenderer {
     private static let streamChunkFrames: AVAudioFrameCount = 8_192
     private static let maxInMemoryWAVFrames: Int64 = 16_000_000
+    private static let subrangeContextPaddingSeconds: Double = 2.5
 
     /// Renders an audio file (or frame slice) through `pipeline` into a 16-bit PCM WAV `Data` buffer.
     public static func renderEnhancedWAV(
@@ -65,18 +66,14 @@ public enum EnhancedPlaybackAudioRenderer {
         }
 
         // Pass 1: Fast O(1)-memory prescan (skipped for passthrough).
-        let analysis: AudioSignalAnalysis?
-        if pipeline.isPassthrough {
-            analysis = nil
-        } else {
-            analysis = try AudioSignalAnalyzer.analyze(
-                file: probeFile,
-                startFrame: start,
-                endFrame: end,
-                highPassCutoffHz: pipeline.analysisHighPassCutoffHz,
-                cancellationCheck: cancellationCheck
-            )
-        }
+        let analysis = try prescanAnalysis(
+            for: probeFile,
+            start: start,
+            end: end,
+            sampleRate: rawRate,
+            pipeline: pipeline,
+            cancellationCheck: cancellationCheck
+        )
 
         // Pass 2: Open a fresh AVAudioFile so compressed AAC/M4A decoders always start from clean priming state.
         try cancellationCheck()
@@ -214,18 +211,14 @@ public enum EnhancedPlaybackAudioRenderer {
             throw EnhancedPlaybackAudioRendererError.invalidAudioFormat
         }
 
-        let analysis: AudioSignalAnalysis?
-        if pipeline.isPassthrough {
-            analysis = nil
-        } else {
-            analysis = try AudioSignalAnalyzer.analyze(
-                file: probeFile,
-                startFrame: start,
-                endFrame: end,
-                highPassCutoffHz: pipeline.analysisHighPassCutoffHz,
-                cancellationCheck: cancellationCheck
-            )
-        }
+        let analysis = try prescanAnalysis(
+            for: probeFile,
+            start: start,
+            end: end,
+            sampleRate: rawRate,
+            pipeline: pipeline,
+            cancellationCheck: cancellationCheck
+        )
 
         var succeeded = false
         defer {
@@ -283,6 +276,33 @@ public enum EnhancedPlaybackAudioRenderer {
 
     // MARK: - Helpers
 
+    /// Runs Pass-1 prescan. For sub-ranges of a longer file, extends noise-floor scanning by ±2.5 s
+    /// into surrounding audio so tightly trimmed speech-only utterances keep an accurate room floor
+    /// while `speechLevelDb` / `initialSpeechDb` / `hasLeadingSpeech` stay strictly scoped to `[start, end]`.
+    private static func prescanAnalysis(
+        for file: AVAudioFile,
+        start: AVAudioFramePosition,
+        end: AVAudioFramePosition,
+        sampleRate: Double,
+        pipeline: SpeechPlaybackPipeline,
+        cancellationCheck: () throws -> Void
+    ) throws -> AudioSignalAnalysis? {
+        guard !pipeline.isPassthrough else { return nil }
+        let padFrames = AVAudioFramePosition((sampleRate * subrangeContextPaddingSeconds).rounded())
+        let isSubrange = (start > 0) || (end < file.length)
+        let contextStart = isSubrange ? max(0, start - padFrames) : start
+        let contextEnd = isSubrange ? min(file.length, end + padFrames) : end
+        return try AudioSignalAnalyzer.analyze(
+            file: file,
+            startFrame: start,
+            endFrame: end,
+            contextStartFrame: contextStart,
+            contextEndFrame: contextEnd,
+            highPassCutoffHz: pipeline.analysisHighPassCutoffHz,
+            cancellationCheck: cancellationCheck
+        )
+    }
+
     private static func extractChannels(
         from buffer: AVAudioPCMBuffer,
         sourceChannelCount: Int,
@@ -323,8 +343,8 @@ public enum EnhancedPlaybackAudioRenderer {
         format: AVAudioFormat,
         to file: AVAudioFile
     ) throws -> Int {
-        guard let first = channels.first, !first.isEmpty else { return 0 }
-        let frameCount = first.count
+        let frameCount = channels.map(\.count).min() ?? 0
+        guard frameCount > 0 else { return 0 }
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
               let dstData = outBuffer.floatChannelData else {
             throw EnhancedPlaybackAudioRendererError.renderFailed
@@ -348,8 +368,9 @@ public enum EnhancedPlaybackAudioRenderer {
         scaledScratch: inout [Float],
         clippedScratch: inout [Float]
     ) throws -> Int {
-        guard let first = channels.first, !first.isEmpty else { return frameOffset }
-        let n = min(first.count, max(0, maxFrames - frameOffset))
+        let minChannelCount = channels.map(\.count).min() ?? 0
+        guard let first = channels.first, minChannelCount > 0 else { return frameOffset }
+        let n = min(minChannelCount, max(0, maxFrames - frameOffset))
         guard n > 0 else { return frameOffset }
         let channelCount = channels.count
 

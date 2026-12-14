@@ -65,7 +65,12 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored private var lastPoll: TimeInterval?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var pendingOperations = 0
-    @ObservationIgnored private var yielded = false
+    @ObservationIgnored private var audioSessionLeases: Set<UUID> = []
+    @ObservationIgnored private var activeYieldOperation: Task<Void, Never>?
+    private static let legacyYieldLeaseID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    var isAudioSessionYielded: Bool { !audioSessionLeases.isEmpty }
+    var activeAudioSessionLeaseCount: Int { audioSessionLeases.count }
+    private var yielded: Bool { !audioSessionLeases.isEmpty }
     @ObservationIgnored private var delivering = false
     @ObservationIgnored private var deliveryRequested = false
 
@@ -175,23 +180,63 @@ final class EarphoneCaptureRuntime {
 
     // MARK: In-app audio
 
+    /// Acquires a unique audio-session yield lease. Any concurrent caller awaits the in-flight
+    /// capture pause/engine shutdown before returning so playback never races a stopping HFP engine.
+    func acquireAudioSessionLease() async -> UUID {
+        let leaseID = UUID()
+        let wasYielded = !audioSessionLeases.isEmpty
+        audioSessionLeases.insert(leaseID)
+        await awaitYieldShutdown(wasAlreadyYielded: wasYielded)
+        return leaseID
+    }
+
+    /// Releases a previously acquired lease and reclaims earphone capture only once all leases clear.
+    func releaseAudioSessionLease(_ leaseID: UUID) {
+        guard audioSessionLeases.remove(leaseID) != nil else { return }
+        guard audioSessionLeases.isEmpty else { return }
+        evaluate(trigger: "reclaim")
+    }
+
+    /// Awaits any in-flight yield shutdown without acquiring an additional lease.
+    func awaitPendingAudioSessionYield() async {
+        if let activeYieldOperation {
+            await activeYieldOperation.value
+        }
+    }
+
     /// Recording playback and chat dictation reconfigure the shared session; capture steps aside until they end.
-    /// Idempotent, because one playback may activate the session once per part.
+    /// Idempotent compatibility wrapper backed by a dedicated legacy lease ID.
     func yieldAudioSession() async {
-        guard !yielded else { return }
-        yielded = true
-        guard sessionID != nil else { return }
-        await perform(waiting: { [self] in
-            await finishEpoch(reason: .paused)
-            stopEngine()
-            target = nil
-        })
+        let wasYielded = !audioSessionLeases.isEmpty
+        audioSessionLeases.insert(Self.legacyYieldLeaseID)
+        await awaitYieldShutdown(wasAlreadyYielded: wasYielded)
     }
 
     func reclaimAudioSession() {
-        guard yielded else { return }
-        yielded = false
-        evaluate(trigger: "reclaim")
+        releaseAudioSessionLease(Self.legacyYieldLeaseID)
+    }
+
+    private func awaitYieldShutdown(wasAlreadyYielded: Bool) async {
+        if let activeYieldOperation {
+            await activeYieldOperation.value
+            return
+        }
+        guard !wasAlreadyYielded, sessionID != nil else { return }
+        let shutdown = Task { @MainActor [self] in
+            await perform(waiting: { [self] in
+                await finishEpoch(reason: .paused)
+                stopEngine()
+                target = nil
+            })
+        }
+        activeYieldOperation = shutdown
+        await shutdown.value
+        if activeYieldOperation == shutdown {
+            activeYieldOperation = nil
+        }
+        if audioSessionLeases.isEmpty {
+            evaluate(trigger: "reclaim")
+        }
     }
 
     // MARK: Switching

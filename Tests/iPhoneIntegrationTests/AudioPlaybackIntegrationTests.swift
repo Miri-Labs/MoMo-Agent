@@ -1,8 +1,10 @@
 import AVFoundation
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MoMoArchive
 import MoMoContracts
+import MoMoRecording
 @testable import MoMoAgent
 
 @MainActor
@@ -443,6 +445,269 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
         }
     }
 
+    // MARK: - Round-1 Review Regressions (P1-1 & P2-4)
+
+    func testEarphoneCaptureRuntimeMultiLeaseConcurrencyAndReclaim() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoEarphoneLease-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root.appendingPathComponent("Recording", isDirectory: true))
+        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("Archive", isDirectory: true), receiverDeviceID: UUID())
+        let suiteName = "com.momoagent.tests.earphone.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = CaptureDeviceSettings(defaults: defaults)
+        let runtime = EarphoneCaptureRuntime(
+            store: store,
+            archive: archive,
+            deviceID: UUID(),
+            sourceBuild: "lease-test",
+            directory: root.appendingPathComponent("Earphone", isDirectory: true),
+            settings: settings
+        )
+
+        XCTAssertFalse(runtime.isAudioSessionYielded)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 0)
+
+        // Two concurrent UUID leases (e.g. transcript playback + voiceprint preview)
+        async let leaseATask = runtime.acquireAudioSessionLease()
+        async let leaseBTask = runtime.acquireAudioSessionLease()
+        let (leaseA, leaseB) = await (leaseATask, leaseBTask)
+        XCTAssertNotEqual(leaseA, leaseB)
+        XCTAssertTrue(runtime.isAudioSessionYielded)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 2)
+
+        // Legacy yield/reclaim must use its own separate lease slot and never clear UUID leases.
+        await runtime.yieldAudioSession()
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 3)
+        runtime.reclaimAudioSession()
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 2)
+        XCTAssertTrue(runtime.isAudioSessionYielded)
+
+        // Releasing only leaseA keeps yielded == true until leaseB also releases.
+        runtime.releaseAudioSessionLease(leaseA)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 1)
+        XCTAssertTrue(runtime.isAudioSessionYielded)
+
+        // Duplicate release of leaseA is idempotent and does not affect leaseB.
+        runtime.releaseAudioSessionLease(leaseA)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 1)
+
+        // Final release restores yielded == false cleanly.
+        runtime.releaseAudioSessionLease(leaseB)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 0)
+        XCTAssertFalse(runtime.isAudioSessionYielded)
+    }
+
+    func testVoiceprintCoordinatorLifecycleRacesBackgroundAndInterruptionsReleaseLease() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoVoiceprintCoord-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root.appendingPathComponent("Recording", isDirectory: true))
+        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("Archive", isDirectory: true), receiverDeviceID: UUID())
+        let suiteName = "com.momoagent.tests.vpcoord.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let earphone = EarphoneCaptureRuntime(
+            store: store,
+            archive: archive,
+            deviceID: UUID(),
+            sourceBuild: "vp-test",
+            directory: root.appendingPathComponent("Earphone", isDirectory: true),
+            settings: CaptureDeviceSettings(defaults: defaults)
+        )
+
+        let wavData = Self.makeTinyTestWAVData(durationSec: 1.0)
+        let coordinator = VoiceprintSamplePlaybackCoordinator(
+            acquireLease: { await earphone.acquireAudioSessionLease() },
+            releaseLease: { earphone.releaseAudioSessionLease($0) },
+            activateSession: {},
+            deactivateSession: {},
+            makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
+            startPlayer: { _ in true }
+        )
+        addTeardownBlock { coordinator.stop() }
+
+        // 1. Double-tap while loading cancels and never leaves a dangling lease or playing state.
+        var fetchAContinuation: CheckedContinuation<Data, Error>?
+        coordinator.toggle(
+            id: "A",
+            fetchAudio: {
+                try await withCheckedThrowingContinuation { cont in
+                    fetchAContinuation = cont
+                }
+            },
+            onFailure: { XCTFail("Unexpected failure: \($0)") }
+        )
+        XCTAssertEqual(coordinator.loadingID, "A")
+        try await Task.sleep(for: .milliseconds(20))
+        // Second tap while still loading cancels A
+        coordinator.toggle(id: "A", fetchAudio: { wavData }, onFailure: { XCTFail($0) })
+        XCTAssertNil(coordinator.loadingID)
+        XCTAssertNil(coordinator.playingID)
+        fetchAContinuation?.resume(returning: wavData)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(coordinator.playingID)
+        XCTAssertFalse(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+
+        // 2. Rapid A -> B switch while A is still fetching: B wins, stale A releases cleanly without killing B.
+        var slowFetchA: CheckedContinuation<Data, Error>?
+        coordinator.toggle(
+            id: "A",
+            fetchAudio: {
+                try await withCheckedThrowingContinuation { cont in
+                    slowFetchA = cont
+                }
+            },
+            onFailure: { XCTFail("Unexpected failure A: \($0)") }
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        coordinator.toggle(id: "B", fetchAudio: { wavData }, onFailure: { XCTFail("Unexpected failure B: \($0)") })
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(coordinator.playingID, "B")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+        XCTAssertTrue(earphone.isAudioSessionYielded)
+
+        // Now complete stale A late; B must remain playing with exactly 1 active lease!
+        slowFetchA?.resume(returning: wavData)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(coordinator.playingID, "B")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        // 2b. Rapid A -> B -> A where attempt-1 A finishes AFTER attempt-3 A started: attempt-3 A must stay playing.
+        coordinator.stop()
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+        var slowFirstA: CheckedContinuation<Data, Error>?
+        coordinator.toggle(
+            id: "A",
+            fetchAudio: {
+                try await withCheckedThrowingContinuation { cont in slowFirstA = cont }
+            },
+            onFailure: { XCTFail("Unexpected failure A1: \($0)") }
+        )
+        try await Task.sleep(for: .milliseconds(15))
+        coordinator.toggle(id: "B", fetchAudio: { wavData }, onFailure: { XCTFail("Unexpected failure B2: \($0)") })
+        try await Task.sleep(for: .milliseconds(15))
+        coordinator.toggle(id: "A", fetchAudio: { wavData }, onFailure: { XCTFail("Unexpected failure A3: \($0)") })
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(coordinator.playingID, "A")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+        slowFirstA?.resume(returning: wavData)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(coordinator.playingID, "A")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        // 3. Backgrounding via scenePhase != .active stops preview and releases lease immediately.
+        coordinator.handleScenePhaseChange(.background)
+        XCTAssertNil(coordinator.playingID)
+        XCTAssertFalse(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+
+        // 4. System interruption, route loss (.oldDeviceUnavailable), and mediaServicesWereReset all stop & release lease.
+        let notifications: [(Notification.Name, [AnyHashable: Any]?)] = [
+            (AVAudioSession.interruptionNotification, [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]),
+            (AVAudioSession.routeChangeNotification, [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue]),
+            (AVAudioSession.mediaServicesWereResetNotification, nil),
+        ]
+        for (name, userInfo) in notifications {
+            coordinator.toggle(id: "C", fetchAudio: { wavData }, onFailure: { XCTFail($0) })
+            try await Task.sleep(for: .milliseconds(40))
+            XCTAssertEqual(coordinator.playingID, "C")
+            XCTAssertTrue(earphone.isAudioSessionYielded)
+
+            NotificationCenter.default.post(name: name, object: nil, userInfo: userInfo)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while (coordinator.playingID != nil || earphone.isAudioSessionYielded) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(coordinator.playingID, "Notification \(name.rawValue) must stop preview playback")
+            XCTAssertFalse(earphone.isAudioSessionYielded, "Notification \(name.rawValue) must release earphone lease")
+            XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+        }
+    }
+
+    func testPlaybackAudioSessionEnhancedWAVCacheHitEvictionAndEnhancementOffFallback() async throws {
+        let fixture = try await makeRecording()
+
+        // 1. Enhancement enabled: play -> pause -> resume -> seek reuses cached WAV without repeated double-pass decode.
+        let probeOn = PlaybackSessionProbe(enhancementEnabled: true)
+        let sessionOn = probeOn.owner()
+        let playbackOn = AudioPlaybackController(archive: fixture.archive, audioSession: sessionOn)
+        addTeardownBlock { await playbackOn.stop(deactivateImmediately: true) }
+
+        try await playbackOn.play(.transcript(fixture.source))
+        let rendersAfterPlay = await sessionOn.enhancedRenderCount()
+        let cachedAfterPlay = await sessionOn.cachedEnhancedWAVCount()
+        XCTAssertEqual(rendersAfterPlay, 1)
+        XCTAssertEqual(cachedAfterPlay, 1)
+
+        await playbackOn.pause()
+        try await playbackOn.resume()
+        let rendersAfterResume = await sessionOn.enhancedRenderCount()
+        XCTAssertEqual(rendersAfterResume, 1, "pause -> resume on same segment must hit WAV cache")
+
+        try await playbackOn.seek(to: 1.5, continuePlaying: true)
+        let rendersAfterSeek = await sessionOn.enhancedRenderCount()
+        XCTAssertEqual(rendersAfterSeek, 1, "seek within same segment must hit WAV cache")
+
+        // Immediate hardware deactivation clears the WAV cache cleanly.
+        await playbackOn.stop(deactivateImmediately: true)
+        let cachedAfterDeactivate = await sessionOn.cachedEnhancedWAVCount()
+        XCTAssertEqual(cachedAfterDeactivate, 0, "deactivateHardwareImmediately must clear WAV cache")
+
+        // Replaying after cache clear renders fresh once.
+        try await playbackOn.play(.transcript(fixture.source))
+        let rendersAfterClearAndReplay = await sessionOn.enhancedRenderCount()
+        XCTAssertEqual(rendersAfterClearAndReplay, 2)
+        await playbackOn.stop(deactivateImmediately: true)
+
+        // 2. Enhancement disabled override: plays raw audio cleanly with zero DSP renders and zero WAV cache usage.
+        let probeOff = PlaybackSessionProbe(enhancementEnabled: false)
+        let sessionOff = probeOff.owner()
+        let playbackOff = AudioPlaybackController(archive: fixture.archive, audioSession: sessionOff)
+        addTeardownBlock { await playbackOff.stop(deactivateImmediately: true) }
+
+        try await playbackOff.play(.transcript(fixture.source))
+        XCTAssertEqual(playbackOff.snapshot?.state, .playing)
+        let rendersWhenOff = await sessionOff.enhancedRenderCount()
+        let cachedWhenOff = await sessionOff.cachedEnhancedWAVCount()
+        XCTAssertEqual(rendersWhenOff, 0, "Disabled enhancement override must skip DSP rendering")
+        XCTAssertEqual(cachedWhenOff, 0)
+        await playbackOff.stop(deactivateImmediately: true)
+    }
+
+    private static func makeTinyTestWAVData(durationSec: Double, sampleRate: Int = 16_000) -> Data {
+        let frameCount = Int(Double(sampleRate) * durationSec)
+        let pcmByteCount = frameCount * 2
+        var wav = Data(capacity: 44 + pcmByteCount)
+        func appendASCII(_ s: String) { wav.append(contentsOf: s.utf8) }
+        func appendU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) } }
+        func appendU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) } }
+        appendASCII("RIFF")
+        appendU32(UInt32(36 + pcmByteCount))
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendU32(16)
+        appendU16(1)
+        appendU16(1)
+        appendU32(UInt32(sampleRate))
+        appendU32(UInt32(sampleRate * 2))
+        appendU16(2)
+        appendU16(16)
+        appendASCII("data")
+        appendU32(UInt32(pcmByteCount))
+        for i in 0..<frameCount {
+            var sample = Int16(sin(Double(i) * 2.0 * .pi * 440.0 / Double(sampleRate)) * 4_000).littleEndian
+            withUnsafeBytes(of: &sample) { wav.append(contentsOf: $0) }
+        }
+        return wav
+    }
+
     func makeRecording(frames: FrameRange? = nil) async throws -> (archive: ArchiveStore, source: SourceReference, audioURL: URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID())", isDirectory: true)
         let runID = UUID()
@@ -492,6 +757,7 @@ private final class PlaybackSessionProbe: @unchecked Sendable {
     private let blockDeactivation: Bool
     private let failActivation: Bool
     private let blockPreparation: Bool
+    private let enhancementEnabled: Bool
     private var recorded: [Operation] = []
     private var mainThread = false
     private var preparedPlayers = 0
@@ -499,11 +765,13 @@ private final class PlaybackSessionProbe: @unchecked Sendable {
     private var startPositions: [TimeInterval] = []
 
     init(blockActivation: Bool = false, blockDeactivation: Bool = false,
-         failActivation: Bool = false, blockPreparation: Bool = false) {
+         failActivation: Bool = false, blockPreparation: Bool = false,
+         enhancementEnabled: Bool = true) {
         self.blockActivation = blockActivation
         self.blockDeactivation = blockDeactivation
         self.failActivation = failActivation
         self.blockPreparation = blockPreparation
+        self.enhancementEnabled = enhancementEnabled
         playbackStarted.assertForOverFulfill = false
     }
 
@@ -520,7 +788,8 @@ private final class PlaybackSessionProbe: @unchecked Sendable {
         PlaybackAudioSession(activate: { [self] in try activate() },
                              deactivate: { [self] in try deactivate() },
                              prepare: { [self] in try prepare($0) },
-                             start: { [self] in start($0) })
+                             start: { [self] in start($0) },
+                             enhancementEnabled: { [self] in enhancementEnabled })
     }
 
     private func record(_ operation: Operation) -> Bool {

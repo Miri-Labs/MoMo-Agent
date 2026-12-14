@@ -94,8 +94,8 @@ public struct VocalCompressorProcessor: AudioSignalProcessor, Sendable, Equatabl
     }
 
     public mutating func processMultiChannel(_ channels: [UnsafeMutableBufferPointer<Float>]) {
-        guard let first = channels.first, !first.isEmpty else { return }
-        let frameCount = first.count
+        let frameCount = channels.map(\.count).min() ?? 0
+        guard frameCount > 0 else { return }
         let channelCount = channels.count
         let invChannels = 1.0 / Double(channelCount)
 

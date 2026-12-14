@@ -118,17 +118,25 @@ public enum AudioSignalAnalyzer {
     }
 
     /// Streams an audio file range in O(1) memory to compute `AudioSignalAnalysis`.
+    /// When `contextStartFrame`/`contextEndFrame` expand beyond `[startFrame, endFrame]`,
+    /// background noise floor is estimated across the wider context window while `speechLevelDb`,
+    /// `initialSpeechDb`, `peakDb`, and `hasLeadingSpeech` strictly measure `[startFrame, endFrame]`.
     public static func analyze(
         file: AVAudioFile,
         startFrame: AVAudioFramePosition,
         endFrame: AVAudioFramePosition,
+        contextStartFrame: AVAudioFramePosition? = nil,
+        contextEndFrame: AVAudioFramePosition? = nil,
         highPassCutoffHz: Double? = 90.0,
         cancellationCheck: () throws -> Void = {}
     ) throws -> AudioSignalAnalysis {
         let format = file.processingFormat
         let sampleRate = format.sampleRate
         let channelCount = Int(format.channelCount)
-        guard sampleRate.isFinite, sampleRate > 0, channelCount > 0, endFrame > startFrame else {
+        let fileLength = file.length
+        let clampedStart = max(0, min(startFrame, fileLength))
+        let clampedEnd = max(clampedStart, min(endFrame, fileLength))
+        guard sampleRate.isFinite, sampleRate > 0, channelCount > 0, clampedEnd > clampedStart else {
             return AudioSignalAnalysis(
                 noiseFloorDb: -60.0,
                 speechLevelDb: -120.0,
@@ -137,19 +145,28 @@ public enum AudioSignalAnalyzer {
                 hasLeadingSpeech: false
             )
         }
+        let scanStart = max(0, min(contextStartFrame ?? clampedStart, clampedStart))
+        let scanEnd = min(fileLength, max(contextEndFrame ?? clampedEnd, clampedEnd))
+        let hasExtendedContext = (scanStart < clampedStart) || (scanEnd > clampedEnd)
+
         let chunkCapacity: AVAudioFrameCount = 8_192
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else {
             throw EnhancedPlaybackAudioRendererError.renderFailed
         }
-        var accumulator = FrameAccumulator(
+        var targetAccumulator = FrameAccumulator(
             sampleRate: sampleRate,
             channelCount: channelCount,
             highPassCutoffHz: highPassCutoffHz
         )
-        file.framePosition = startFrame
-        while file.framePosition < endFrame {
+        var contextAccumulator: FrameAccumulator? = hasExtendedContext
+            ? FrameAccumulator(sampleRate: sampleRate, channelCount: channelCount, highPassCutoffHz: highPassCutoffHz)
+            : nil
+
+        file.framePosition = scanStart
+        while file.framePosition < scanEnd {
             try cancellationCheck()
-            let remaining = endFrame - file.framePosition
+            let chunkStart = file.framePosition
+            let remaining = scanEnd - chunkStart
             let toRead = AVAudioFrameCount(min(Int64(chunkCapacity), remaining))
             try file.read(into: buffer, frameCount: toRead)
             let readFrames = Int(buffer.frameLength)
@@ -157,14 +174,30 @@ public enum AudioSignalAnalyzer {
             guard let floatData = buffer.floatChannelData else {
                 throw EnhancedPlaybackAudioRendererError.invalidAudioFormat
             }
-            var ptrs: [UnsafeBufferPointer<Float>] = []
-            ptrs.reserveCapacity(channelCount)
-            for ch in 0..<channelCount {
-                ptrs.append(UnsafeBufferPointer(start: floatData[ch], count: readFrames))
+            if contextAccumulator != nil {
+                var fullPtrs: [UnsafeBufferPointer<Float>] = []
+                fullPtrs.reserveCapacity(channelCount)
+                for ch in 0..<channelCount {
+                    fullPtrs.append(UnsafeBufferPointer(start: floatData[ch], count: readFrames))
+                }
+                contextAccumulator?.consume(channels: fullPtrs)
             }
-            accumulator.consume(channels: ptrs)
+            let chunkEnd = chunkStart + AVAudioFramePosition(readFrames)
+            let overlapStart = max(chunkStart, clampedStart)
+            let overlapEnd = min(chunkEnd, clampedEnd)
+            if overlapEnd > overlapStart {
+                let offset = Int(overlapStart - chunkStart)
+                let count = Int(overlapEnd - overlapStart)
+                var targetPtrs: [UnsafeBufferPointer<Float>] = []
+                targetPtrs.reserveCapacity(channelCount)
+                for ch in 0..<channelCount {
+                    targetPtrs.append(UnsafeBufferPointer(start: floatData[ch].advanced(by: offset), count: count))
+                }
+                targetAccumulator.consume(channels: targetPtrs)
+            }
         }
-        return accumulator.finalize()
+        let contextFloorDb = contextAccumulator?.estimateNoiseFloorDb()
+        return targetAccumulator.finalize(contextNoiseFloorDb: contextFloorDb)
     }
 
     private struct FrameAccumulator {
@@ -215,8 +248,8 @@ public enum AudioSignalAnalyzer {
         }
 
         mutating func consume(channels: [UnsafeBufferPointer<Float>]) {
-            guard let first = channels.first, !first.isEmpty else { return }
-            let frameCount = first.count
+            let frameCount = channels.map(\.count).min() ?? 0
+            guard frameCount > 0 else { return }
             let activeChannels = channels.count
 
             // 1. Update raw peak across all channels via vDSP (with non-finite fallback).
@@ -295,11 +328,30 @@ public enum AudioSignalAnalyzer {
             }
         }
 
-        mutating func finalize() -> AudioSignalAnalysis {
+        mutating func estimateNoiseFloorDb() -> Float? {
+            flushPendingFrameIfNeeded()
+            guard !frameDb.isEmpty else { return nil }
+            let sorted = frameDb.sorted()
+            let count = sorted.count
+            let p05 = sorted[min(count - 1, Int(Double(count - 1) * 0.05))]
+            let p15 = sorted[min(count - 1, Int(Double(count - 1) * 0.15))]
+            let p25 = sorted[min(count - 1, Int(Double(count - 1) * 0.25))]
+            let hasFlatNoiseFloor = (p15 - p05) <= 2.0 && (p25 - p05) <= 3.5
+            let rawFloor = hasFlatNoiseFloor ? p15 : p05
+            return min(maxNoiseFloorDb, max(minNoiseFloorDb, rawFloor))
+        }
+
+        private mutating func flushPendingFrameIfNeeded() {
             if pendingCount > 0 && (frameDb.isEmpty || pendingCount >= frameLength / 2) {
                 let msq = pendingEnergy / Double(pendingCount)
                 frameDb.append(Float(10.0 * log10(max(msq, 1e-12))))
+                pendingEnergy = 0
+                pendingCount = 0
             }
+        }
+
+        mutating func finalize(contextNoiseFloorDb: Float? = nil) -> AudioSignalAnalysis {
+            flushPendingFrameIfNeeded()
             let peakDb = maxAbsPeak > 1e-6 ? Float(20.0 * log10(Double(maxAbsPeak))) : -120.0
             guard !frameDb.isEmpty else {
                 return AudioSignalAnalysis(
@@ -322,7 +374,13 @@ public enum AudioSignalAnalyzer {
             // fall back to P05 on tightly trimmed 1–3 s speech-only clips where P15 lands inside active speech.
             let hasFlatNoiseFloor = (p15 - p05) <= 2.0 && (p25 - p05) <= 3.5
             let rawFloor = hasFlatNoiseFloor ? p15 : p05
-            let noiseFloorDb = min(maxNoiseFloorDb, max(minNoiseFloorDb, rawFloor))
+            let targetFloorDb = min(maxNoiseFloorDb, max(minNoiseFloorDb, rawFloor))
+            let noiseFloorDb: Float
+            if let contextNoiseFloorDb {
+                noiseFloorDb = min(targetFloorDb, min(maxNoiseFloorDb, max(minNoiseFloorDb, contextNoiseFloorDb)))
+            } else {
+                noiseFloorDb = targetFloorDb
+            }
 
             let initialFrameCount = max(1, Int((initialWindowSeconds / frameDurationSeconds).rounded()))
             let initialSlice = frameDb.prefix(initialFrameCount)

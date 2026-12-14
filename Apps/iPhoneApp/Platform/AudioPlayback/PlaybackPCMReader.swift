@@ -6,11 +6,13 @@ import MoMoAudioDSP
 /// Queue/actor-confined decoder. At most 8,192 decoded frames are resident at once.
 final class PlaybackPCMReader {
     private static let maxInMemoryClipSeconds: Double = 120
-    private let sourceURL: URL
+    let sourceURL: URL
     private let file: AVAudioFile
     private let start: AVAudioFramePosition
     private let end: AVAudioFramePosition
     let duration: Double
+    var startFrame: AVAudioFramePosition { start }
+    var endFrame: AVAudioFramePosition { end }
     var coversEntireFile: Bool { start == 0 && end == file.length }
     var canBuildInMemoryWAV: Bool {
         duration <= Self.maxInMemoryClipSeconds && (end - start) > 0 && (end - start) <= 16_000_000
