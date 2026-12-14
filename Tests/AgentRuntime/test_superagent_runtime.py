@@ -138,29 +138,29 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         for i in range(1, 6):
             self.append_window(payload, start + i * 300, *[f"路边有棵树 {k}" for k in range(6)])
         self.append_window(payload, start + 1800, "行，就这么定了。")
-        with patch("recording_triage._screen", return_value=Mock(text="PASS 2", usage=None)) as model:
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)) as model:
             await self.triage.step()
-            self.assertIn("[2] [他人:同事] " + proposal, model.call_args.args[1])
+            self.assertIn("[他人:同事] " + proposal, model.call_args.args[1])
         self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
         restored = RecordingTriage(self.data, self.gateway.bridge, asyncio.Event())
         with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)):
             for _ in range(5):
                 await restored.step()
-        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage=None)) as model:
+        with patch("recording_triage._screen", return_value=Mock(text="CONTEXT", usage=None)) as model:
             await restored.step()
-            self.assertIn(proposal, model.call_args.args[1])
+            self.assertNotIn(proposal, model.call_args.args[1])
         event, = self.gateway.bridge.list_triggers(0)[0]
         self.assertIn("行，就这么定了。", event["text"])
         self.assertIn("[他人:同事] " + proposal, event["text"])
-        self.assertNotIn("早上好。", event["text"])
+        self.assertIn("早上好。", event["text"])
         self.assertFalse(event["human"])
         self.assertEqual(restored.status()["handoffs"], 1)
 
-    async def test_references_do_not_cross_sources_or_silence_and_invalid_numbers_cannot_drop_speech(self):
+    async def test_context_does_not_cross_sources_or_silence_and_invalid_verdict_cannot_drop_speech(self):
         payload = make_source_payload("讨论", [])
         start = time.time() - 2000
         self.append_window(payload, start, "展板得有人去取。")
-        with patch("recording_triage._screen", return_value=Mock(text="PASS 1", usage=None)):
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)):
             await self.triage.step()
         self.append_window(make_source_payload("讨论", []), start + 10, "那就我吧。")
         self.append_window(payload, start + 1800, "行。")
@@ -169,38 +169,73 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
                 await self.triage.step()
                 self.assertNotIn("展板", model.call_args.args[1])
         self.assertEqual(self.triage.status()["handoffs"], 2)
-        self.assertEqual(self.triage.db.execute("SELECT count(*) FROM recording_references").fetchone()[0], 1)
+        for event in self.gateway.bridge.list_triggers(0)[0]:
+            self.assertNotIn("展板", event["text"])
 
-    async def test_many_short_proposals_and_changes_still_include_the_opening(self):
+    async def test_ambiguous_response_recovers_middle_and_correction_but_not_future_speech(self):
         payload = make_source_payload("讨论", [])
-        start = time.time() - 1000
-        self.append_window(payload, start, *[f"报价第{i}版。" for i in range(1, 9)], "嗯", "好", "行", "看看")
-        self.append_window(payload, start + 300, "还是最早那版。")
-        with patch("recording_triage._screen", side_effect=[
-            Mock(text="KEEP 1 2 3 4 5 6 7 8", usage=None), Mock(text="KEEP", usage=None),
-        ]) as model:
-            await self.triage.step()
-            await self.triage.step()
-            for i in range(1, 9):
-                self.assertIn(f"报价第{i}版。", model.call_args.args[1])
-
-    async def test_empty_model_answer_keeps_opening_and_correction_in_long_discussion(self):
-        payload = make_source_payload("讨论", [])
-        start = time.time() - 600
-        self.append_window(payload, start, "讨论排期。", "合肥试点由小林负责。",
-                           *[f"细节{i}：" + "背景" * 30 for i in range(20)], "更正，周五交报告。")
+        start = time.time() - 900
+        middle = "完整条件：" + "交付细节" * 100 + "每次都要验收。"
+        self.append_window(payload, start, "合肥试点由小林负责。", *[f"背景 {i}" for i in range(20)],
+                           middle, *[f"讨论 {i}" for i in range(20)], "更正，周五交报告。")
         self.append_window(payload, start + 300, "好。", "嗯。", "对。", "谢谢。")
         self.append_window(payload, start + 500, "按刚才的办。")
+        self.append_window(payload, start + 600, "未来才发生的事。")
         with patch("recording_triage._screen", side_effect=[
-            Mock(text="", usage=None), Mock(text="PASS", usage=None), Mock(text="KEEP", usage=None),
+            Mock(text="PASS", usage=None), Mock(text="PASS", usage=None), Mock(text="", usage=None),
         ]) as model:
             for _ in range(3):
                 await self.triage.step()
-            prompt = model.call_args.args[1]
-            self.assertIn("合肥试点由小林负责。", prompt)
-            self.assertIn("更正，周五交报告。", prompt)
-            self.assertIn("部分前文省略", prompt)
-        self.assertEqual(self.triage.status()["handoffs"], 2)
+            self.assertNotIn(middle, model.call_args.args[1])
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        text = event["text"]
+        self.assertLess(text.index("合肥试点由小林负责。"), text.index(middle))
+        self.assertLess(text.index(middle), text.index("更正，周五交报告。"))
+        self.assertNotIn("未来才发生的事", text)
+        self.assertEqual(text.count("谢谢。"), 1)
+
+    async def test_complete_adjacent_utterance_and_no_history_fetch_for_clear_verdicts(self):
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 600
+        question = "采购的要求是" + "追加细节" * 100 + "可以吗？"
+        self.append_window(payload, start, "更早的发言。", question)
+        self.append_window(payload, start + 300, "周五签约。")
+        with patch("recording_triage._prior_evidence") as lookup, patch(
+            "recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("PASS", "KEEP")]
+        ) as model:
+            await self.triage.step()
+            await self.triage.step()
+            self.assertIn(question, model.call_args.args[1])
+            self.assertNotIn("更早的发言。", model.call_args.args[1])
+            lookup.assert_not_called()
+
+    async def test_long_history_is_paged_instead_of_copied_into_every_handoff(self):
+        from recording_triage import READ_HISTORY
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 900
+        self.append_window(payload, start - 1800, "另一个会议的内容。")
+        self.append_window(payload, start, "本轮提议是延期两周。",
+                           *[f"背景 {i}：" + "细节" * 80 for i in range(80)], "改为延期一周，行吗？")
+        self.append_window(payload, start + 300, "那就这样。")
+        self.append_window(payload, start + 400, "之后同步的内容。")
+        with patch("recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("PASS", "PASS", "CONTEXT")]):
+            await self.triage.step()
+            await self.triage.step()
+            await self.triage.step()
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn(READ_HISTORY, event["text"])
+        self.assertNotIn("背景 30", event["text"])
+        pages, cursor = self.gateway._transcript_thread_messages(event["source_id"], message_id=event["id"])
+        self.assertIn("那就这样。", pages[-1]["text"])
+        self.assertTrue(cursor)
+        while cursor:
+            older, cursor = self.gateway._transcript_thread_messages(event["source_id"], message_id=event["id"], cursor=cursor)
+            pages = older + pages
+        recovered = "\n".join(page["text"] for page in pages)
+        self.assertNotIn("另一个会议的内容", recovered)
+        self.assertNotIn("之后同步的内容", recovered)
+        self.assertLess(recovered.index("本轮提议是延期两周。"), recovered.index("背景 30"))
+        self.assertLess(recovered.index("背景 30"), recovered.index("改为延期一周，行吗？"))
 
     async def test_later_reference_survives_coalescing_without_becoming_new_speech(self):
         from superagent_gateway import _split_transcript_trigger_text
@@ -209,7 +244,7 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.append_window(payload, start, "还有一个风险。")
         self.append_window(payload, start + 300, "周五取回展板。", "一", "二", "三", "四")
         self.append_window(payload, start + 600, "那我去。")
-        with patch("recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("KEEP", "PASS 1", "KEEP")]):
+        with patch("recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("KEEP", "PASS", "CONTEXT")]):
             for _ in range(3):
                 await self.triage.step()
         self.assertEqual(self.gateway.bridge.coalesce_unpolled_transcripts(), 1)
@@ -219,16 +254,36 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("展板", "\n".join(body))
         self.assertEqual("\n".join(prior).count("周五取回展板。"), 1)
 
+    async def test_long_recording_fits_configured_window_in_one_call(self):
+        self.ingest("闲聊" * 2600 + "明早给客户方案")
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 128000}}), patch(
+            "recording_triage._screen", return_value=Mock(text="KEEP", usage=None)
+        ) as model:
+            await self.triage.step()
+            model.assert_called_once()
+            self.assertIn("明早给客户方案", model.call_args.args[1])
+
     async def test_long_recording_restart_preserves_tail_and_permissions(self):
         from recording_triage import RecordingTriage
-        self.ingest("闲聊" * 2600 + "明早给客户方案")
-        with patch("recording_triage._screen", side_effect=[Mock(text="PASS", usage=None), Mock(text="KEEP", usage=None)]) as model:
+        speech = "闲聊" * 2600 + "明早给客户方案"
+        self.ingest(speech)
+        parts = []
+
+        def screen(data, prompt):
+            part = json.loads(prompt)["recording"]
+            parts.append(part)
+            return Mock(text="KEEP" if "明早给客户方案" in part else "PASS", usage=None)
+
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 8192}}), patch(
+            "recording_triage._screen", side_effect=screen
+        ):
             await self.triage.step()
-            self.assertNotIn("明早给客户方案", model.call_args.args[1])
+            self.assertNotIn("明早给客户方案", parts[0])
             restored = RecordingTriage(self.data, self.gateway.bridge, asyncio.Event())
-            await restored.step()
-            self.assertIn("明早给客户方案", model.call_args.args[1])
-            self.assertEqual(restored.status()["estimated_calls"], 2)
+            while restored.status()["pending"]:
+                await restored.step()
+            self.assertIn(speech, "".join(parts))
+            self.assertEqual(restored.status()["estimated_calls"], len(parts))
             self.assertEqual(restored.status()["handoffs"], 1)
         event, = self.gateway.bridge.list_triggers(0)[0]
         self.assertIn("明早给客户方案", event["text"])
@@ -4192,7 +4247,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     cstore.close()
                 sid = synced["source_id"]
 
-                # Append one more span to also verify [近期前文参考] is capped to <= 300 chars and omits proactive_feedback.
+                # Check that the adjacent utterance is preserved without proactive_feedback.
                 gateway._cached_tickets = [
                     {
                         "id": "tkt_ctx_check",
@@ -4257,7 +4312,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("life_context", ctx_prev["body"])
 
                 # Reordered trigger: even with 6 open tickets + prior context, new speech appears right after header (inside first 600 chars),
-                # with [近期相关工单] and [近期前文参考] moved after the new body, and [近期前文参考] capped at <= 300 chars.
+                # with [近期相关工单] and [近期前文参考] moved after the new body.
                 gateway._cached_tickets = [
                     {
                         "id": f"tkt_ctx_check_{idx}",
@@ -4293,7 +4348,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(ev2["text"].index(new_speech), ev2["text"].index("[近期相关工单："))
                 self.assertLess(ev2["text"].index("[近期相关工单："), ev2["text"].index("[近期前文参考]"))
                 prior_section = ev2["text"].split("[近期前文参考]\n", 1)[1]
-                self.assertLessEqual(len(prior_section), 300)
+                self.assertIn(long_spans[-1], prior_section)
                 self.assertNotIn("近期互动反馈", ev2["text"])
 
                 # Context lookup on a reordered trigger still anchors on the NEW speech (not the trailing [近期前文参考]).

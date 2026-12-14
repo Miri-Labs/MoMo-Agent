@@ -301,7 +301,7 @@ MOMO_PROMPT_CONFIG = {
         "runtime/admission": {
             "text": (
                 "对同步录音（momo:transcript:*，strength=inferred），**仅当候选卡片未截断（不含 `chars`/`read`）且为单条触发（无 `batch`）**、且卡片已清楚显示只是日常闲聊、噪音、碎片或与近期工单重复且无新增诉求时，才可直接通过 `orchestrator_route`（`kind='ignore'`）安静结案；凡卡片已被截断（含 `chars`/`read`）、包含 `batch`、可能触及启用规则、存在行动线索或需核实上下文的录音，以及全维生活态势脉搏（momo:pulse:* / life_signals），必须先调用 orchestrator_eval 阅读完整记录与窗口上下文，按需用 orchestrator_eval_read 补读同源前文、近期工单（含 `user_engagement`）和 `proactive_feedback`（过去 7 天主人真实回复 vs 忽略的推送镜像），禁止仅凭截断卡片直接 ignore。"
-                "关联指代、后续结论或证据不清楚时，用 orchestrator_eval_read 读取 message 或 thread，按 next_cursor / next_offset 续读。\n"
+                "标注「需回查同场前文」时，先核实本次回应对应的提议和后续变更。关联指代、后续结论或证据不清楚时，用 orchestrator_eval_read 读取 message 或 thread，按 next_cursor / next_offset 续读。\n"
                 "从材料本身发现真正值得推进的具体问题、根因查证、跨源冲突、待办落地或需主人一键确认的决策——任务的题材、发起人和交付形式不限，绝不以“用户本人是否亲口发言或立下承诺”作为准入前提。"
                 "录音中的 `[未确认说话人:...]` 表示声纹未命中的同场发言者（在手表、远场或多人讨论中可能就是用户本人或同场伙伴），`[他人:姓名]` 表示已识别的其他说话人：保留每个人的观点与承诺归属，不要把已确认他人说的‘我去做’直接写成用户个人待办。\n"
                 "【核心品味标尺（先问自己这一句）】「如果我现在像真人搭档一样给主人弹一条消息，他是会觉得『幸好有你 / 帮大忙了』，还是会皱眉划走心想『这事我刚聊完，你写篇文档发我干嘛』？」结合 `proactive_feedback` 里的真实忽略样例校准标准——主人无视的是把会议话换壳复述的「一页验收卡/回归集/巡检卡/复评清单 `.md`」，**绝不是**帮他省掉两小时前端搭建工作的可交互 `.html` 原型或一键确认的 `momo-choices` 卡片。\n"
@@ -681,6 +681,13 @@ def _parse_custom_context_window(raw: object) -> int | None:
     return None
 
 
+def model_context_window(model_cfg: dict) -> int | None:
+    window = _parse_custom_context_window(model_cfg.get("context_length"))
+    if window is None and model_cfg.get("provider") == "deepseek":
+        return _DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+    return window
+
+
 def _normalize_google_gemini_base_url(base_url: str) -> str:
     """Normalize a Google Gemini OpenAI-compat URL (e.g. .../v1beta/openai) to its native Gemini base URL."""
     parsed = urlsplit(base_url)
@@ -805,9 +812,7 @@ def resolve_superagent_llm(data: Path) -> dict:
 
         custom_api = "openai-responses" if host == "api.openai.com" else "openai-completions"
         model_entry: dict = {"id": model_id, "input": ["text", "image"]}
-        context_window = _parse_custom_context_window(model_cfg.get("context_length"))
-        if context_window is None and provider == "deepseek":
-            context_window = _DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+        context_window = model_context_window(model_cfg)
         if context_window is not None:
             model_entry["contextWindow"] = context_window
         provider_entry = {
