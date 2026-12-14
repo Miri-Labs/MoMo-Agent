@@ -205,6 +205,10 @@ final class WatchRuntime {
     @ObservationIgnored private var widgetRevision: UInt64 = 0
     @ObservationIgnored private var widgetHasQueueObservation = false
     @ObservationIgnored nonisolated(unsafe) private var powerObservationTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private let foregroundMaintenance: (@Sendable () -> Bool)?
+    @ObservationIgnored private var fileProtectionRepaired = false
+    @ObservationIgnored nonisolated(unsafe) private var foregroundMaintenanceTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundMaintenanceTaskID: UUID?
     #if DEBUG && targetEnvironment(simulator)
     @ObservationIgnored private var simulatorTestCapture = false
 
@@ -228,7 +232,8 @@ final class WatchRuntime {
          audioSession: WatchAudioSession = WatchAudioSession(),
          continuitySession: any WatchContinuityManaging = WatchContinuitySession(),
          archiveRecovery: @escaping @Sendable (RecordingStore) async throws -> RecordingRecoveryReport = { try await $0.recover() },
-         recoverySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+         recoverySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         foregroundMaintenance: (@Sendable () -> Bool)? = nil) {
         self.store = store; self.encoderDirectory = encoderDirectory; self.sourceDeviceID = sourceDeviceID
         self.sourceBuild = sourceBuild; self.controls = controls; self.transport = transport
         self.capacityReader = capacityReader
@@ -239,6 +244,7 @@ final class WatchRuntime {
         self.statusPublisher = { snapshot in _ = try transport.updateStatus(snapshot) }
         self.archiveRecovery = archiveRecovery
         self.recoverySleep = recoverySleep
+        self.foregroundMaintenance = foregroundMaintenance
         captureMeter.setVisible(false)
         audioSession.onEvent = { [weak self] event in await self?.handleAudioEvent(event) }
         continuitySession.onUpdate = { [weak self] in
@@ -262,6 +268,7 @@ final class WatchRuntime {
 
     deinit {
         for task in powerObservationTasks { task.cancel() }
+        foregroundMaintenanceTask?.cancel()
     }
 
     func bootstrap() async {
@@ -310,6 +317,7 @@ final class WatchRuntime {
             publishWidgetStatus()
             activateConnectivity()
             requestReconciliation(flushAudio: true)
+            scheduleForegroundMaintenanceIfNeeded()
             #if DEBUG && targetEnvironment(simulator)
             if simulatorTestCapture, ProcessInfo.processInfo.environment["MOMO_WATCH_TEST_SYNC_FAILURE"] == "1" {
                 transportSyncFailure = String(localized: "连接暂时中断，原音已保留。")
@@ -363,6 +371,7 @@ final class WatchRuntime {
         if let began = presentationBeganAt { presentationSeconds += max(0, now - began) }
         presentationBeganAt = active ? now : nil
         presentationActive = active
+        if !active { cancelForegroundMaintenance() }
         captureMeter.setVisible(active)
         progressDelivery?.setPresentationActive(active)
     }
@@ -392,6 +401,32 @@ final class WatchRuntime {
             }
         }
         await resumeSynchronization()
+        if ready { scheduleForegroundMaintenanceIfNeeded() }
+    }
+
+    private func scheduleForegroundMaintenanceIfNeeded() {
+        guard !connectivityGrant, presentationActive, !fileProtectionRepaired,
+              foregroundMaintenanceTask == nil, let maintenance = foregroundMaintenance else { return }
+        let id = UUID()
+        foregroundMaintenanceTaskID = id
+        foregroundMaintenanceTask = Task.detached(priority: .utility) { [weak self] in
+            let completed = maintenance()
+            let cancelled = Task.isCancelled
+            await MainActor.run {
+                guard let self, self.foregroundMaintenanceTaskID == id else { return }
+                if completed && !cancelled {
+                    self.fileProtectionRepaired = true
+                }
+                self.foregroundMaintenanceTask = nil
+                self.foregroundMaintenanceTaskID = nil
+            }
+        }
+    }
+
+    func cancelForegroundMaintenance() {
+        foregroundMaintenanceTask?.cancel()
+        foregroundMaintenanceTask = nil
+        foregroundMaintenanceTaskID = nil
     }
 
     func retryRecordingBacklog() async {
@@ -491,6 +526,7 @@ final class WatchRuntime {
     }
 
     func beginConnectivityGrant() {
+        cancelForegroundMaintenance()
         energyCounters.connectivityGrants += 1
         connectivityGrant = true
         flushAudioBatch = true
@@ -1498,7 +1534,7 @@ final class WatchRuntime {
                         case .reconcileResponse(let response):
                             guard try await store.boundReceiver() != nil, pendingReceiver == nil else { continue }
                             do {
-                                let outcome = try await store.applyReconciliationResponse(response)
+                                let outcome = try await store.applyReconciliationResponse(response, pruneHistory: !connectivityGrant)
                                 if !outcome.retryChunkIDs.isEmpty {
                                     transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
                                 }
@@ -1580,12 +1616,14 @@ final class WatchRuntime {
                 // A processed response can outlive a failed platform stop; its durable deletion remains pending.
                 guard grantID == startingGrant else { return }
                 if connectivityGrant {
-                    // No archive-wide JSON decoding, hashing or bulk file removal under a WC grant.
+                    // No archive-wide JSON decoding, hashing, historical pruning, or bulk file removal under a WC grant.
                     if !grantCleaned {
-                        let cleaned = try await store.cleanupAcknowledgedChunks(limit: 1)
+                        let cleaned = try await store.cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)
                         if !cleaned.isEmpty { grantCleaned = true }
                     }
-                    pendingChunkCount = try await store.pendingChunkCount()
+                    let pendingSummary = try await store.pendingByteSummary()
+                    pendingChunkCount = pendingSummary.pendingChunkCount
+                    pendingBytes = pendingSummary.pendingBytes
                 } else {
                     for deletion in try await store.pendingDeletions() where deletion.libraryInstanceID != nil { try await applyDeletion(deletion) }
                     _ = try await store.cleanupAcknowledgedChunks()
@@ -1636,7 +1674,7 @@ final class WatchRuntime {
                     var fileSubmissionError: Error?
                     if localBulkSyncTask == nil {
                         do {
-                            try await submitFileBatch(maximumScanned: connectivityGrant ? 256 : 512)
+                            try await submitFileBatch(maximumScanned: connectivityGrant ? 32 : 512)
                         } catch {
                             fileSubmissionError = error
                         }
@@ -1907,7 +1945,7 @@ final class WatchRuntime {
                 pendingAudioSubmissionTimes.removeAll()
             } else if let previous, end > previous {
                 let now = ProcessInfo.processInfo.systemUptime
-                for entry in try await store.pendingChunkPage(after: previous, through: end, limit: 64) {
+                for entry in try await store.pendingChunkPage(after: previous, through: end, limit: connectivityGrant ? 16 : 64) {
                     let id = entry.chunk.envelope.manifest.chunkID
                     if pendingAudioSubmissionTimes[id] == nil {
                         pendingAudioSubmissionTimes[id] = now

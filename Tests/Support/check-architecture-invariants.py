@@ -1451,7 +1451,7 @@ def main() -> int:
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
         and "pendingAudioSubmissionTimes.removeAll()" in admit_block
-        and "pendingChunkPage(after: previous, through: end, limit: 64)" in admit_block
+        and "pendingChunkPage(after: previous, through: end, limit: connectivityGrant ? 16 : 64)" in admit_block
         and sealed_idx != -1
         and "requestReconciliation(flushAudio: false)" in sealed_block
         and "requestReconciliation(flushAudio: true)" not in sealed_block
@@ -1969,6 +1969,73 @@ def main() -> int:
         android_markdown_js,
     ):
         FAILURES.append(f"Android WebView contract: {violation}")
+
+    # 38. Today todo rollover parity: unbounded rollover across interest_reading.py &
+    #     situational_context.py (all incomplete todos roll over without collapsing),
+    #     morning rollover before list_today_editions, and refresh preservation
+    sit_ctx_py = read("Apps/MacApp/Context/situational_context.py")
+    ir_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingModels.swift")
+    m_load_today_ed = re.search(r"def load_today_edition\([\s\S]{0,6000}?\n    # ── Daily Work & Life Todos", ir_py)
+    m_rollover_fn = re.search(r"def rollover_pending_todos\([\s\S]{0,10000}?\n    def load_prior_auto_candidates\(", ir_py)
+    m_save_auto = re.search(r"def save_auto_todos\([\s\S]{0,8000}?\n    def add_manual_todo\(", ir_py)
+    m_sit_todos = re.search(r"def _load_open_today_todos\([\s\S]{0,12000}?\ndef read_situational_context\(", sit_ctx_py)
+    check(
+        bool(m_rollover_fn)
+        and "WHERE completed = 0" in m_rollover_fn.group(0)
+        and "AND (origin = 'manual' OR status = 'confirmed')" not in m_rollover_fn.group(0)
+        and bool(m_sit_todos)
+        and "AND day <= ?" in m_sit_todos.group(0)
+        and '"is_aging_backlog": False' in m_sit_todos.group(0)
+        and bool(m_load_today_ed)
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(") != -1
+        and m_load_today_ed.group(0).find("self.list_today_editions(") != -1
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(")
+        < m_load_today_ed.group(0).find("self.list_today_editions(")
+        and bool(m_save_auto)
+        and "carried_from_day=''" in m_save_auto.group(0).replace(" ", "")
+        and "AgingBacklogView" not in today_ui
+        and "carriedDays > Self.agingCollapseThresholdDays" not in ir_models_swift,
+        "interest_reading.py / situational_context.py / TodayMagazineView.swift: all incomplete todos must roll over without day caps or aging collapse, morning rollover must run before list_today_editions, and save_auto_todos must preserve carried-over auto todos",
+    )
+
+    # 39. Watch cold-wake WatchConnectivity 2.00s CPU watchdog budget invariants
+    watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
+    watch_delegate_swift = read("Apps/WatchApp/Platform/WatchApplicationDelegate.swift")
+    recording_status_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift")
+    m_set_presentation = re.search(r"func setPresentationActive\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    m_begin_grant = re.search(r"func beginConnectivityGrant\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    check(
+        "Task.detached" not in watch_composition_swift
+        and "Self.repairProtectionTreeIfNeeded(at: support)" in watch_composition_swift
+        and '".protection-repaired-v1"' in watch_composition_swift
+        and "guard !Task.isCancelled, skippedErrors == 0 else { return .incomplete }" in watch_composition_swift
+        and "runtime?.cancelForegroundMaintenance()" in watch_delegate_swift,
+        "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, error-checked, foreground-only (no Task.detached in WatchComposition), and cancelled on background/grant",
+    )
+    m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,600}?\n    \}", recording_status_swift)
+    check(
+        bool(m_cold_status
+             and "pendingByteSummary()" in m_cold_status.group(0)
+             and "queueSummary(" not in m_cold_status.group(0))
+        and "public func pendingByteSummary()" in recording_status_swift
+        and "idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)" in recording_store_swift
+        and "idx_chunks_state_bytes ON chunks(state, byte_count)" in recording_store_swift
+        and "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?" in recording_store_swift
+        and "epoch_id IS NULL OR frame_end IS NULL" not in recording_store_swift
+        and "UNION ALL" in recording_store_swift
+        and "guard metadata.byteCount > 0" in recording_store_swift,
+        "RecordingStatus.swift & RecordingStore.swift: coldStatus and sealedEndFrame must use covering indexed columns (epoch_id, frame_end, byte_count) with UNION ALL (no unindexed OR) and byteCount > 0 validation",
+    )
+    check(
+        "cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)" in watch_runtime_swift
+        and "applyReconciliationResponse(response, pruneHistory: !connectivityGrant)" in watch_runtime_swift
+        and "submitFileBatch(maximumScanned: connectivityGrant ? 32 : 512)" in watch_runtime_swift
+        and "store.pendingByteSummary()" in watch_runtime_swift
+        and "!fileProtectionRepaired" in watch_runtime_swift
+        and bool(m_set_presentation and "cancelForegroundMaintenance()" in m_set_presentation.group(0))
+        and bool(m_begin_grant and "cancelForegroundMaintenance()" in m_begin_grant.group(0)),
+        "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
+    )
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

@@ -461,6 +461,248 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         ))
     }
 
+    func testProtectionRepairRunsOnceWithMarkerAndRespectsCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-watch-protection-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let activeDir = root.appendingPathComponent("Active", isDirectory: true)
+        let nestedDir = activeDir.appendingPathComponent("CaptureReady/chunk-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: nestedDir.appendingPathComponent("audio"))
+
+        let markerURL = WatchComposition.protectionRepairMarkerURL(in: activeDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
+        XCTAssertEqual(WatchComposition.repairProtectionTreeIfNeeded(at: activeDir), .repaired)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path))
+        XCTAssertEqual(
+            WatchComposition.repairProtectionTreeIfNeeded(at: activeDir),
+            .alreadyRepaired,
+            "Once repaired and marked, subsequent launches must skip recursive directory traversal."
+        )
+
+        // Unreadable child directory must return .incomplete without writing a permanent marker.
+        let blockedDir = root.appendingPathComponent("Blocked", isDirectory: true)
+        let lockedSubdir = blockedDir.appendingPathComponent("Locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedSubdir, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: lockedSubdir.appendingPathComponent("audio"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedSubdir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedSubdir.path) }
+        XCTAssertEqual(WatchComposition.repairProtectionTreeIfNeeded(at: blockedDir), .incomplete)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: WatchComposition.protectionRepairMarkerURL(in: blockedDir).path),
+            "Transient directory/permission errors must not lock the tree behind a permanent completion marker."
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedSubdir.path)
+        XCTAssertEqual(WatchComposition.repairProtectionTreeIfNeeded(at: blockedDir), .repaired)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: WatchComposition.protectionRepairMarkerURL(in: blockedDir).path))
+
+        let cancelledDir = root.appendingPathComponent("Cancelled", isDirectory: true)
+        try FileManager.default.createDirectory(at: cancelledDir, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: cancelledDir.appendingPathComponent("file"))
+        let cancelledResult = await Task.detached { () -> WatchComposition.ProtectionRepairOutcome in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return WatchComposition.repairProtectionTreeIfNeeded(at: cancelledDir)
+        }.value
+        XCTAssertEqual(cancelledResult, .incomplete)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: WatchComposition.protectionRepairMarkerURL(in: cancelledDir).path),
+            "Cancelled repair must not write the completion marker."
+        )
+    }
+
+    func testForegroundMaintenanceSkipsColdConnectivityGrantCancelsAndMemoizesCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-watch-maintenance-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root)
+        let controls = try ControlInbox(directory: root.appendingPathComponent("ControlInbox", isDirectory: true))
+        let transport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in throw ReliabilityTestError.unexpectedConnectivity },
+            preserveControl: { try controls.preserve($0) },
+            event: { _ in }
+        )
+        let audioSession = WatchAudioSession()
+        defer { audioSession.close() }
+
+        let probe = MaintenanceProbe()
+        let runtime = WatchRuntime(
+            store: store,
+            encoderDirectory: root.appendingPathComponent("Encoding", isDirectory: true),
+            sourceDeviceID: UUID(),
+            sourceBuild: "watch-reliability-test",
+            controls: controls,
+            transport: transport,
+            audioSession: audioSession,
+            foregroundMaintenance: {
+                probe.runUntilCancelledOrReleased()
+            }
+        )
+        runtime.configureSimulatorTestCapture()
+        runtime.setPresentationActive(false)
+
+        XCTAssertEqual(probe.starts, 0, "Cold WatchRuntime init must never start recursive maintenance.")
+
+        runtime.beginConnectivityGrant()
+        _ = await runtime.drainBackgroundConnectivity()
+        runtime.endConnectivityGrant()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(probe.starts, 0, "WatchConnectivity background grant must never run foreground maintenance.")
+
+        await runtime.bootstrap()
+        XCTAssertTrue(runtime.ready, runtime.failure ?? "Bootstrap failed.")
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(probe.starts, 0, "Background bootstrap (presentationActive=false) must not run foreground maintenance.")
+
+        runtime.setPresentationActive(true)
+        await runtime.foreground()
+
+        let startDeadline = ContinuousClock.now + .seconds(2)
+        while probe.starts == 0 {
+            guard ContinuousClock.now < startDeadline else {
+                XCTFail("Foreground transition after ready bootstrap must start deferred maintenance.")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(probe.starts, 1)
+
+        runtime.cancelForegroundMaintenance()
+        let cancelDeadline = ContinuousClock.now + .seconds(2)
+        while !probe.sawCancellation {
+            guard ContinuousClock.now < cancelDeadline else {
+                XCTFail("Entering background must cancel in-flight foreground maintenance.")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(probe.sawCancellation)
+
+        // After cancellation, a subsequent wrist raise retries and, once completed, memoizes completion in-process.
+        probe.allowImmediateCompletion()
+        await runtime.foreground()
+        let secondDeadline = ContinuousClock.now + .seconds(2)
+        while probe.completions == 0 {
+            guard ContinuousClock.now < secondDeadline else {
+                XCTFail("Cancelled maintenance must retry and complete on next foreground.")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(probe.starts, 2)
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Further foreground transitions must not spawn additional detached maintenance tasks.
+        runtime.setPresentationActive(false)
+        runtime.setPresentationActive(true)
+        await runtime.foreground()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(probe.starts, 2, "Completed foreground maintenance must not spawn again in the same process.")
+    }
+
+    func testWarmConnectivityGrantPartialDrainUpdatesPendingCountAndBytesTogether() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-watch-grant-bytes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root)
+        let audioURL = root.appendingPathComponent("sample.pcm")
+        let audioData = Data(repeating: 0x2A, count: 4096)
+        try audioData.write(to: audioURL)
+        let audioHash = try ContentHash.sha256(fileAt: audioURL)
+        let sessionID = UUID()
+        let epochID = UUID()
+        let sourceDeviceID = UUID()
+        let receiverDeviceID = UUID()
+        let libraryID = UUID()
+        try await store.bindReceiver(deviceID: receiverDeviceID, libraryInstanceID: libraryID)
+
+        var envelopes: [ManifestEnvelope] = []
+        for sequence in 0..<2 {
+            let envelope = try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: sessionID,
+                epochID: epochID,
+                sourceDeviceID: sourceDeviceID,
+                sourceBuild: "watch-reliability-test",
+                sequence: Int64(sequence),
+                frames: FrameRange(start: Int64(sequence) * 160, count: 160),
+                timebaseHz: 16_000,
+                wallClockAnchor: Date(timeIntervalSince1970: 1_762_070_400),
+                timezoneOffset: 0,
+                codec: .pcmInt16,
+                sampleRate: 16_000,
+                channels: 1,
+                decodedFrameCount: 160,
+                byteCount: Int64(audioData.count),
+                audioSHA256: audioHash,
+                sourceKind: .fixture
+            ))
+            _ = try await store.sealChunk(audioAt: audioURL, envelope: envelope)
+            envelopes.append(envelope)
+        }
+
+        let controls = try ControlInbox(directory: root.appendingPathComponent("ControlInbox", isDirectory: true))
+        let transport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in throw ReliabilityTestError.unexpectedConnectivity },
+            preserveControl: { try controls.preserve($0) },
+            event: { _ in }
+        )
+        let audioSession = WatchAudioSession()
+        defer { audioSession.close() }
+        let runtime = WatchRuntime(
+            store: store,
+            encoderDirectory: root.appendingPathComponent("Encoding", isDirectory: true),
+            sourceDeviceID: sourceDeviceID,
+            sourceBuild: "watch-reliability-test",
+            controls: controls,
+            transport: transport,
+            audioSession: audioSession
+        )
+        runtime.configureSimulatorTestCapture()
+        await runtime.bootstrap()
+        XCTAssertTrue(runtime.ready, runtime.failure ?? "Bootstrap failed.")
+        // Let bootstrap's initial async reconciliation pass finish before entering a warm grant.
+        try await Task.sleep(for: .milliseconds(100))
+
+        let beforeSnapshot = try await runtime.statusSnapshot()
+        guard case .watch(let beforePayload) = beforeSnapshot.payload else {
+            XCTFail("Expected watch status payload")
+            return
+        }
+        XCTAssertEqual(beforePayload.pendingChunkCount, 2)
+        XCTAssertEqual(beforePayload.pendingBytes, Int64(audioData.count * 2))
+
+        // Acknowledge one of the two chunks, then run a warm background connectivityGrant reconcile.
+        let receipt = try Receipt(
+            receiverDeviceID: receiverDeviceID,
+            libraryInstanceID: libraryID,
+            chunkID: envelopes[0].manifest.chunkID,
+            audioSHA256: audioHash,
+            manifestSHA256: envelopes[0].manifestSHA256
+        )
+        _ = try await store.applyReceipt(receipt)
+
+        runtime.beginConnectivityGrant()
+        _ = await runtime.drainBackgroundConnectivity()
+        let duringGrant = try await runtime.statusSnapshot()
+        runtime.endConnectivityGrant()
+
+        guard case .watch(let afterPayload) = duringGrant.payload else {
+            XCTFail("Expected watch status payload")
+            return
+        }
+        XCTAssertEqual(afterPayload.pendingChunkCount, 1)
+        XCTAssertEqual(
+            afterPayload.pendingBytes,
+            Int64(audioData.count),
+            "Warm connectivityGrant partial drain must update pendingBytes alongside pendingChunkCount."
+        )
+    }
+
     private func makeFixture(capacityReader: CaptureCapacityReader = .live) async throws -> ReliabilityFixture {
         var root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
@@ -583,6 +825,37 @@ private final class CapacityAdmissionReads: @unchecked Sendable {
     private var count = 0
     func next() -> Int { lock.withLock { count += 1; return count } }
     var value: Int { lock.withLock { count } }
+}
+private final class MaintenanceProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _starts = 0
+    private var _completions = 0
+    private var _sawCancellation = false
+    private var _completeImmediately = false
+    var starts: Int { lock.withLock { _starts } }
+    var completions: Int { lock.withLock { _completions } }
+    var sawCancellation: Bool { lock.withLock { _sawCancellation } }
+    func allowImmediateCompletion() { lock.withLock { _completeImmediately = true } }
+    func runUntilCancelledOrReleased() -> Bool {
+        let immediate = lock.withLock { () -> Bool in
+            _starts += 1
+            return _completeImmediately
+        }
+        if immediate {
+            lock.withLock { _completions += 1 }
+            return true
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if Task.isCancelled {
+                lock.withLock { _sawCancellation = true }
+                return false
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        lock.withLock { _completions += 1 }
+        return true
+    }
 }
 private enum ReliabilityTestError: Error {
     case timedOut(String), inputEndedWithoutRejection, captureStopped, invalidDirectory
