@@ -224,14 +224,11 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
     try:
         from interest_reading import (
             InterestReadingStore,
-            TODO_AUTO_ROLLOVER_DAYS,
-            TODO_ROLLOVER_AGING_DAYS,
             _EPHEMERAL_DUE_RE,
             logical_today_day,
         )
 
         active_day = logical_today_day(base, now=now_ts)
-        auto_cutoff = (_dt.date.fromisoformat(active_day) - _dt.timedelta(days=TODO_AUTO_ROLLOVER_DAYS)).isoformat()
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
             conn.row_factory = sqlite3.Row
             tables = {
@@ -249,28 +246,21 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
             origin_day_expr = "origin_day" if has_origin_day else "day AS origin_day"
             reset_day_expr = "carried_reset_day" if has_reset_day else "'' AS carried_reset_day"
             hint_expr = "completion_hint" if has_hint else "'' AS completion_hint"
-            if has_reset_day and has_origin_day:
-                base_day_expr = "COALESCE(NULLIF(carried_reset_day, ''), NULLIF(origin_day, ''), day)"
-            elif has_origin_day:
-                base_day_expr = "COALESCE(NULLIF(origin_day, ''), day)"
-            else:
-                base_day_expr = "day"
             committed_cond = "(origin = 'manual' OR status = 'confirmed')" if has_status else "origin = 'manual'"
-            rollover_cond = f"({committed_cond} OR {base_day_expr} >= ?)"
             rows = conn.execute(
                 f"""SELECT id, day, category, title, detail, due, source, {status_expr}, completed,
                            origin, {origin_day_expr}, {reset_day_expr}, {hint_expr}, sort_order, created_at
                     FROM today_todos
                     WHERE dismissed = 0
                       AND completed = 0
-                      AND (day = ? OR (day < ? AND {rollover_cond}))
+                      AND day <= ?
                     ORDER BY CASE WHEN day = ? THEN 0 ELSE 1 END,
                              CASE WHEN {committed_cond} THEN 0 ELSE 1 END,
                              day DESC,
                              CASE category WHEN 'work' THEN 0 ELSE 1 END,
                              sort_order ASC,
                              created_at ASC""",
-                (active_day, active_day, auto_cutoff, active_day),
+                (active_day, active_day),
             ).fetchall()
 
             has_auto_rollover = any(
@@ -292,9 +282,9 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
                 for closed in conn.execute(
                     """SELECT day, title
                        FROM today_todos
-                       WHERE day >= ? AND day <= ?
+                       WHERE day <= ?
                          AND (completed = 1 OR dismissed = 1)""",
-                    (auto_cutoff, active_day),
+                    (active_day,),
                 ).fetchall():
                     k = InterestReadingStore._normalize_todo_key(str(closed["title"] or ""))
                     cday = str(closed["day"] or "")
@@ -337,7 +327,7 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
                     "origin": origin,
                     "origin_day": origin_day,
                     "carried_days": carried_days,
-                    "is_aging_backlog": carried_days > TODO_ROLLOVER_AGING_DAYS,
+                    "is_aging_backlog": False,
                     "completion_hint": str(r["completion_hint"] or "") if row_day == active_day else "",
                 },
             ))

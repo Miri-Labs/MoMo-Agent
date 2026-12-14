@@ -778,14 +778,14 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         store.toggle_todo("2026-11-28", a_completed["id"], True, now=t0 + 4)
         store.dismiss_todo("2026-11-28", a_dismissed["id"], now=t0 + 5)
 
-        # Roll forward 5 days to 2026-12-03: only incomplete manual & confirmed move in-place
+        # Roll forward 5 days to 2026-12-03: ALL incomplete non-dismissed todos (manual, confirmed, AND auto/suggested) move in-place
         moved = store.rollover_pending_todos("2026-12-03")
-        self.assertEqual(moved, 3)
+        self.assertEqual(moved, 4)
         # Strictly idempotent
         self.assertEqual(store.rollover_pending_todos("2026-12-03"), 0)
 
         dec03 = {it["id"]: it for it in store.load_todos("2026-12-03")}
-        self.assertEqual(set(dec03.keys()), {m_ephemeral["id"], m_concrete["id"], a_confirmed["id"]})
+        self.assertEqual(set(dec03.keys()), {m_ephemeral["id"], m_concrete["id"], a_confirmed["id"], a_suggested["id"]})
         # Single-entity move: origin_day preserved, carried_days == 5, ephemeral "今天" cleared, concrete "本周五" kept
         self.assertEqual(dec03[m_ephemeral["id"]]["origin_day"], "2026-11-28")
         self.assertEqual(dec03[m_ephemeral["id"]]["carried_days"], 5)
@@ -793,10 +793,13 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(dec03[m_concrete["id"]]["due"], "本周五")
         self.assertEqual(dec03[a_confirmed["id"]]["carried_days"], 5)
         self.assertEqual(dec03[a_confirmed["id"]]["due"], "")
+        self.assertEqual(dec03[a_suggested["id"]]["origin_day"], "2026-11-28")
+        self.assertEqual(dec03[a_suggested["id"]]["carried_days"], 5)
+        self.assertEqual(dec03[a_suggested["id"]]["due"], "")
 
-        # Original day retains only untouched auto+suggested and completed (no duplicate ghost rows!)
+        # Original day retains only completed (and dismissed hidden) — no duplicate ghost rows!
         nov28_visible = {it["id"]: it for it in store.load_todos("2026-11-28")}
-        self.assertEqual(set(nov28_visible.keys()), {a_suggested["id"], a_completed["id"]})
+        self.assertEqual(set(nov28_visible.keys()), {a_completed["id"]})
         self.assertTrue(nov28_visible[a_completed["id"]]["completed"])
 
         # Cross-day offline mutation resilience: stale day="2026-11-28" still toggles rolled-over item cleanly
@@ -933,7 +936,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertTrue(comp_body["item"]["completed"])
         self.assertEqual(comp_body["item"]["completion_hint"], "")
 
-        # 6. Aging backlog item can be renewed via bridge & listed with is_aging_backlog flag
+        # 6. Multi-day carried item stays uncollapsed (is_aging_backlog=False) and can still be renewed via bridge
         old_item = store.add_manual_todo(aging_day, "life", "预约宠物年度体检", now=time.time() - 7 * 86_400.0)
         list_resp = await self.client.post(
             "/momo/internal/superagent/pim",
@@ -943,9 +946,9 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(list_resp.status, 200)
         listed = await list_resp.json()
         self.assertTrue(listed["ok"])
-        self.assertEqual(listed["counts"]["aging_backlog"], 1)
+        self.assertEqual(listed["counts"]["aging_backlog"], 0)
         by_id = {it["id"]: it for it in listed["todos"]}
-        self.assertTrue(by_id[old_item["id"]]["is_aging_backlog"])
+        self.assertFalse(by_id[old_item["id"]]["is_aging_backlog"])
         self.assertEqual(by_id[old_item["id"]]["carried_days"], 7)
 
         renew_resp = await self.client.post(
@@ -1110,7 +1113,7 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             # Rollover alone must NOT mark today's AI todo generation as done.
             self.assertFalse(store.has_todos_for_day("2026-12-03"))
 
-    def test_auto_todo_bounded_rollover_survives_refresh_dedups_closed_and_expires_after_window(self) -> None:
+    def test_auto_todo_unbounded_rollover_survives_refresh_dedups_closed_and_never_collapses(self) -> None:
         import datetime as _dt
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1118,12 +1121,26 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             store = ir.InterestReadingStore(base)
             t0 = _dt.datetime(2026, 12, 8, 10, 0).timestamp()
 
-            # Legacy untouched auto todo from 4 days earlier must NOT be dredged up on rollover.
-            stale_auto = store.save_auto_todos(
+            # Older untouched auto todo (4 days earlier) MUST also roll over without expiring,
+            # while an older duplicate of an item completed on Dec 9 must be retired rather than resurrected.
+            dec08_items = store.save_auto_todos(
                 "2026-12-08",
-                [{"category": "work", "title": "四天前的历史自动建议", "source": "飞书"}],
+                [
+                    {"category": "work", "title": "四天前的历史未完成待办", "source": "飞书"},
+                    {"category": "work", "title": "后来已完成的旧重复项", "source": "飞书"},
+                ],
                 now=t0,
+            )
+            older_auto = next(x for x in dec08_items if x["title"] == "四天前的历史未完成待办")
+            completed_later_dup = next(x for x in dec08_items if x["title"] == "后来已完成的旧重复项")
+
+            dec09_done = store.save_auto_todos(
+                "2026-12-09",
+                [{"category": "work", "title": "后来已完成的旧重复项", "source": "飞书"}],
+                now=t0 + 86400,
             )[0]
+            store.toggle_todo("2026-12-09", dec09_done["id"], True, now=t0 + 86400 + 10)
+
             # Day 0 (2026-12-11): open auto todo, dismissed auto todo, and an auto todo later dismissed on Dec 12.
             dec11_items = store.save_auto_todos(
                 "2026-12-11",
@@ -1139,7 +1156,7 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             dismissed_auto = next(x for x in dec11_items if x["title"] == "已忽略的琐事")
             store.dismiss_todo("2026-12-11", dismissed_auto["id"], now=t0 + 3 * 86400 + 10)
 
-            # Simulate Dec 12 already having a dismissed copy with the same title (upgrade safety).
+            # Simulate Dec 12 already having a dismissed copy with the same title.
             dec12_existing = store.save_auto_todos(
                 "2026-12-12",
                 [{"category": "work", "title": "帮郭明玥查剩余积分", "source": "飞书"}],
@@ -1147,18 +1164,23 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             )[0]
             store.dismiss_todo("2026-12-12", dec12_existing["id"], now=t0 + 4 * 86400 + 10)
 
-            # Day 1 (2026-12-12): only open_auto rolls over; stale_auto (>3d), dismissed_auto, and dup_auto do not.
+            # Day 1 (2026-12-12): BOTH open_auto (1d) and older_auto (4d) roll over; dismissed/completed duplicates do not resurrect.
             moved = store.rollover_pending_todos("2026-12-12")
-            self.assertEqual(moved, 1)
+            self.assertEqual(moved, 2)
+            # Second call is a zero-row no-op (stale duplicates were retired on first pass).
+            self.assertEqual(store.rollover_pending_todos("2026-12-12"), 0)
+
             dec12 = {it["id"]: it for it in store.load_todos("2026-12-12")}
-            self.assertEqual(set(dec12.keys()), {open_auto["id"]})
+            self.assertEqual(set(dec12.keys()), {open_auto["id"], older_auto["id"]})
             self.assertEqual(dec12[open_auto["id"]]["origin_day"], "2026-12-11")
             self.assertEqual(dec12[open_auto["id"]]["carried_days"], 1)
             self.assertEqual(dec12[open_auto["id"]]["due"], "")
-            self.assertEqual([it["id"] for it in store.load_todos("2026-12-08")], [stale_auto["id"]])
+            self.assertEqual(dec12[older_auto["id"]]["origin_day"], "2026-12-08")
+            self.assertEqual(dec12[older_auto["id"]]["carried_days"], 4)
             self.assertNotIn(dup_auto["id"], dec12)
+            self.assertNotIn(completed_later_dup["id"], dec12)
 
-            # Daytime save_auto_todos refresh must keep carried-over auto todo and dedup against same title.
+            # Daytime save_auto_todos refresh must keep carried-over auto todos and dedup against same title.
             after_refresh = store.save_auto_todos(
                 "2026-12-12",
                 [
@@ -1169,25 +1191,24 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             )
             by_id = {it["id"]: it for it in after_refresh}
             self.assertIn(open_auto["id"], by_id)
+            self.assertIn(older_auto["id"], by_id)
             self.assertEqual(by_id[open_auto["id"]]["carried_days"], 1)
             self.assertEqual(sum(1 for it in after_refresh if it["title"] == "核对 Estrella 账单地址"), 1)
             self.assertEqual(sum(1 for it in after_refresh if it["title"] == "今天新抽取的工作项"), 1)
 
-            # Subsequent empty refresh clears same-day suggestion but STILL preserves carried-over auto todo.
+            # Subsequent empty refresh clears same-day suggestion but STILL preserves both carried-over auto todos.
             after_empty = store.save_auto_todos("2026-12-12", [], now=t0 + 4 * 86400 + 120)
-            self.assertEqual([it["id"] for it in after_empty], [open_auto["id"]])
+            self.assertEqual({it["id"] for it in after_empty}, {open_auto["id"], older_auto["id"]})
 
-            # Day 2 (2026-12-13) and Day 3 (2026-12-14): continues rolling over up to TODO_AUTO_ROLLOVER_DAYS (3).
-            self.assertEqual(store.rollover_pending_todos("2026-12-13"), 1)
-            self.assertEqual(store.load_todos("2026-12-13")[0]["carried_days"], 2)
-            self.assertEqual(store.rollover_pending_todos("2026-12-14"), 1)
-            self.assertEqual(store.load_todos("2026-12-14")[0]["carried_days"], 3)
-
-            # Day 4 (2026-12-15): expires cleanly after 3 days, stays archived on Dec 14, and won't loop back via candidates.
-            self.assertEqual(store.rollover_pending_todos("2026-12-15"), 0)
-            self.assertEqual(store.load_todos("2026-12-15"), [])
-            self.assertEqual([it["id"] for it in store.load_todos("2026-12-14")], [open_auto["id"]])
-            self.assertEqual(store.load_prior_auto_candidates("2026-12-15"), [])
+            # Day 7 (2026-12-18): continues rolling over indefinitely and never collapses (is_aging_backlog=False).
+            self.assertEqual(store.rollover_pending_todos("2026-12-18"), 2)
+            listed = store.list_today_todos(day="2026-12-18", now=_dt.datetime(2026, 12, 18, 10, 0).timestamp())
+            self.assertEqual(listed["counts"]["aging_backlog"], 0)
+            listed_by_id = {it["id"]: it for it in listed["todos"]}
+            self.assertEqual(listed_by_id[open_auto["id"]]["carried_days"], 7)
+            self.assertEqual(listed_by_id[older_auto["id"]]["carried_days"], 10)
+            self.assertFalse(listed_by_id[open_auto["id"]]["is_aging_backlog"])
+            self.assertFalse(listed_by_id[older_auto["id"]]["is_aging_backlog"])
 
     def test_generate_today_todos_dedup_prior_candidates_and_completion_hints(self) -> None:
         import datetime as _dt

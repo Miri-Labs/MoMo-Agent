@@ -127,8 +127,6 @@ VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
 VALID_TODO_STATUSES: frozenset[str] = frozenset({"confirmed", "suggested"})
 VALID_TODO_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"confirmed", "completed", "dismissed", "manual_added", "delegated", "renewed"})
 TODO_FEEDBACK_DAYS = 21
-TODO_ROLLOVER_AGING_DAYS = 3
-TODO_AUTO_ROLLOVER_DAYS = TODO_ROLLOVER_AGING_DAYS
 TODO_PRIOR_AUTO_CANDIDATE_DAYS = 2
 _EPHEMERAL_DUE_RE = re.compile(r"^(?:今天|今日|今晚)(?:[\s·,，:：\-]*.*)?$")
 
@@ -917,25 +915,22 @@ class InterestReadingStore:
         return item
 
     def rollover_pending_todos(self, target_day: str, *, conn: sqlite3.Connection | None = None) -> int:
-        """Idempotently move prior incomplete todos in-place to target_day.
+        """Idempotently move all prior incomplete todos in-place to target_day.
 
         - Single-entity movement: preserves `id` and `origin_day`, advances `day = target_day`,
           never duplicates rows across days, and stays compatible with offline mutation outboxes.
-        - Tier 1 (`origin = 'manual'` or `status = 'confirmed'`, including MoMo-created / delegated
-          items): always rolls over until completed or dismissed (collapsing into "之前未完成"
-          after `TODO_ROLLOVER_AGING_DAYS`).
-        - Tier 2 (`origin = 'auto' AND status = 'suggested'`): rolls over in-place while within
-          `TODO_AUTO_ROLLOVER_DAYS` (3 days) of its origin day and not colliding with an item
-          already present or closed on/after its day; older untouched suggestions expire cleanly
-          without dredging up legacy backlog on upgrade.
+        - Every incomplete, non-dismissed todo (manual, MoMo-created, confirmed, or auto-extracted)
+          continues rolling over indefinitely until completed or dismissed.
+        - Older `auto + suggested` duplicates whose normalized title already exists on `target_day`
+          or was completed/dismissed on or after their day are softly retired (without recording
+          negative feedback) so they never resurrect closed items or rescan on future loads.
         - Completed & dismissed todos stay archived on their original day forever.
         """
         clean_day = str(target_day or "").strip()
-        parsed_target = self._parse_iso_day(clean_day)
-        if parsed_target is None:
+        if self._parse_iso_day(clean_day) is None:
             return 0
-        auto_cutoff = (parsed_target - _dt.timedelta(days=TODO_AUTO_ROLLOVER_DAYS)).isoformat()
         moved = 0
+        retired = 0
         cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
         with cm as active_conn:
             rows = active_conn.execute(
@@ -944,16 +939,11 @@ class InterestReadingStore:
                    WHERE completed = 0
                      AND dismissed = 0
                      AND day < ?
-                     AND (
-                         origin = 'manual'
-                         OR status = 'confirmed'
-                         OR COALESCE(NULLIF(carried_reset_day, ''), NULLIF(origin_day, ''), day) >= ?
-                     )
                    ORDER BY CASE WHEN origin = 'manual' OR status = 'confirmed' THEN 0 ELSE 1 END ASC,
                             day DESC,
                             sort_order ASC,
                             created_at ASC""",
-                (clean_day, auto_cutoff),
+                (clean_day,),
             ).fetchall()
             if not rows:
                 return 0
@@ -975,9 +965,9 @@ class InterestReadingStore:
                 for closed in active_conn.execute(
                     """SELECT day, title
                        FROM today_todos
-                       WHERE day >= ? AND day <= ?
+                       WHERE day <= ?
                          AND (completed = 1 OR dismissed = 1)""",
-                    (auto_cutoff, clean_day),
+                    (clean_day,),
                 ).fetchall():
                     k = self._normalize_todo_key(str(closed["title"] or ""))
                     cday = str(closed["day"] or "")
@@ -991,6 +981,11 @@ class InterestReadingStore:
                 key = self._normalize_todo_key(str(r["title"] or ""))
                 if not is_committed:
                     if key and (key in seen_target_keys or latest_closed_day.get(key, "") >= old_day):
+                        active_conn.execute(
+                            "UPDATE today_todos SET dismissed = 1, completion_hint = '' WHERE id = ?",
+                            (str(r["id"]),),
+                        )
+                        retired += 1
                         continue
                 if key:
                     seen_target_keys.add(key)
@@ -1007,7 +1002,7 @@ class InterestReadingStore:
                     (clean_day, origin_day, old_day, next_due, str(r["id"])),
                 )
                 moved += 1
-            if moved > 0:
+            if moved > 0 or retired > 0:
                 active_conn.commit()
         return moved
 
@@ -1076,6 +1071,14 @@ class InterestReadingStore:
             return []
         cutoff = (parsed - _dt.timedelta(days=max(0, int(lookback_days)))).isoformat()
         with closing(self._connect()) as conn:
+            open_target_keys = {
+                self._normalize_todo_key(str(r["title"] or ""))
+                for r in conn.execute(
+                    "SELECT title FROM today_todos WHERE day = ? AND completed = 0 AND dismissed = 0",
+                    (target_day,),
+                ).fetchall()
+            }
+            open_target_keys.discard("")
             rows = conn.execute(
                 """SELECT title
                    FROM today_todos
@@ -1086,7 +1089,7 @@ class InterestReadingStore:
                 (cutoff, target_day, max(1, int(limit) * 2)),
             ).fetchall()
         out: list[str] = []
-        seen: set[str] = set()
+        seen: set[str] = set(open_target_keys)
         for r in rows:
             title = str(r["title"] or "").strip()
             key = self._normalize_todo_key(title)
@@ -1556,10 +1559,7 @@ class InterestReadingStore:
     @staticmethod
     def _annotate_todo_for_agent(item: dict[str, Any]) -> dict[str, Any]:
         annotated = dict(item)
-        annotated["is_aging_backlog"] = bool(
-            not annotated.get("completed")
-            and int(annotated.get("carried_days") or 0) > TODO_ROLLOVER_AGING_DAYS
-        )
+        annotated["is_aging_backlog"] = False
         return annotated
 
     def list_today_todos(

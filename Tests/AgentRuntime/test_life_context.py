@@ -348,8 +348,8 @@ class HolisticLifeContextTests(unittest.TestCase):
             self.assertEqual(sit_empty["schedule"]["today_todos"], [])
             self.assertFalse((self.data / "runtime/interest_reading.sqlite").exists())
 
-            # Seed today's work todo + a 5-day aging carried-over life todo + a completed todo (excluded from open snapshot)
-            # + yesterday's open auto todo (rolls over within 3d window) + a 4-day-old stale auto todo (expired)
+            # Seed today's work todo + a 5-day carried-over life todo + a completed todo (excluded from open snapshot)
+            # + yesterday's open auto todo + a 4-day-old open auto todo (all roll over indefinitely without collapsing)
             # + yesterday's open auto todo whose title was already dismissed today (must not resurrect).
             ir_store = ir.InterestReadingStore(self.data)
             work_res = ir_store.create_today_todo(
@@ -370,7 +370,7 @@ class HolisticLifeContextTests(unittest.TestCase):
                 now=self.now_ts - 86400,
             )
             yest_auto = next(x for x in yest_autos if x["title"] == "跟进客户账单地址确认")
-            stale_auto = ir_store.save_auto_todos(
+            older_auto = ir_store.save_auto_todos(
                 "2026-11-13",
                 [{"category": "work", "title": "超过三天的历史自动建议", "source": "飞书"}],
                 now=self.now_ts - 4 * 86400,
@@ -390,13 +390,15 @@ class HolisticLifeContextTests(unittest.TestCase):
             self.assertIn(work_res["item"]["id"], by_id)
             self.assertIn(aging["id"], by_id)
             self.assertIn(yest_auto["id"], by_id)
+            self.assertIn(older_auto["id"], by_id)
             self.assertEqual(by_id[yest_auto["id"]]["carried_days"], 1)
             self.assertEqual(by_id[yest_auto["id"]]["due"], "")
             self.assertFalse(by_id[yest_auto["id"]]["is_aging_backlog"])
-            self.assertNotIn(stale_auto["id"], by_id)
+            self.assertEqual(by_id[older_auto["id"]]["carried_days"], 4)
+            self.assertFalse(by_id[older_auto["id"]]["is_aging_backlog"])
             self.assertNotIn("已删的昨日重复建议", [td["title"] for td in open_todos])
             self.assertNotIn(done_res["item"]["id"], by_id)
-            self.assertTrue(by_id[aging["id"]]["is_aging_backlog"])
+            self.assertFalse(by_id[aging["id"]]["is_aging_backlog"])
             self.assertEqual(by_id[aging["id"]]["carried_days"], 5)
 
             pack = life_context.build_life_context_pack(
@@ -408,7 +410,10 @@ class HolisticLifeContextTests(unittest.TestCase):
                 now=self.now_ts,
             )
             digest_todos = pack["ambient_situation"]["today_todos"]
-            self.assertEqual([t["title"] for t in digest_todos], ["对齐发布窗口", "跟进客户账单地址确认", "预约宠物年度体检"])
+            self.assertEqual(
+                [t["title"] for t in digest_todos],
+                ["对齐发布窗口", "跟进客户账单地址确认", "超过三天的历史自动建议", "预约宠物年度体检"],
+            )
 
             brief = life_pulse.format_pulse_brief(
                 sit,
@@ -419,7 +424,8 @@ class HolisticLifeContextTests(unittest.TestCase):
             self.assertIn("MoMo 今日待办", brief)
             self.assertIn("对齐发布窗口", brief)
             self.assertIn("预约宠物年度体检", brief)
-            self.assertIn("已顺延5天·之前未完成", brief)
+            self.assertIn("已顺延5天", brief)
+            self.assertNotIn("之前未完成", brief)
         finally:
             store.close()
 
