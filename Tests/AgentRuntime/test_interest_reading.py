@@ -1238,7 +1238,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
                 post_save_release.set()
             self.assertTrue(post_save_stop and post_save_stop[0].is_set())
             self.assertIn("notify_today", timeline)
-            mock_sched_bf.assert_called_once_with("2026-12-13")
+            mock_sched_bf.assert_called_once_with("2026-12-13", replace=True)
 
         # 5. Backfill partial save notifies Today incrementally even if a later cover hits outer timeout;
         #    explicit task cancellation sets stop_evt immediately.
@@ -1369,6 +1369,194 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         loaded_e2e = store.load_edition(day="2026-12-16", fallback_recent_days=0)
         self.assertIsNotNone(loaded_e2e["items"][0]["image_file"])
         self.assertTrue((store.images_dir / loaded_e2e["items"][0]["image_file"]).is_file())
+
+    async def test_gateway_force_refresh_supersedes_backfill_and_replaces_other_days(self) -> None:
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        store = ir.InterestReadingStore(self.data_dir)
+        day = "2026-12-18"
+        fixed_now = 1797241000.0
+        v1_jpg = _make_jpeg_bytes(1536, 1024, color=(180, 120, 100))
+        v2_jpg = _make_jpeg_bytes(1536, 1024, color=(110, 165, 190))
+
+        # 1. Gateway force=True refresh cancels V1 backfill immediately, schedules V2 backfill (not dropped),
+        #    and even an uncooperative V1 worker unblocking later cannot clobber V2 or wipe V2's handle.
+        store.save_edition(
+            day,
+            [
+                {
+                    "id": "id_v1",
+                    "day": day,
+                    "title": "Edition V1 Story",
+                    "source": "Example",
+                    "url": "https://example.org/v1",
+                    "hook": "V1 card",
+                    "reason": "Stale edition",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+            ],
+            status="ready",
+            now=fixed_now,
+        )
+
+        v1_started = threading.Event()
+        release_v1 = threading.Event()
+        v2_started = threading.Event()
+        release_v2 = threading.Event()
+        stops_by_item: dict[str, threading.Event] = {}
+
+        def _fake_make_cover_gen(_base, *, stop=None):
+            def _gen(item: dict) -> bytes | None:
+                item_id = str(item.get("id") or "")
+                stops_by_item[item_id] = stop
+                if item_id == "id_v1":
+                    v1_started.set()
+                    release_v1.wait(timeout=5.0)
+                    return v1_jpg
+                if item_id == "id_v2":
+                    v2_started.set()
+                    release_v2.wait(timeout=5.0)
+                    return v2_jpg
+                return None
+
+            return _gen
+
+        def _fake_generate_v2(_data_dir, *, day=None, stop=None, fill_covers=True):
+            return store.save_edition(
+                day,
+                [
+                    {
+                        "id": "id_v2",
+                        "day": day,
+                        "title": "Edition V2 Story",
+                        "source": "Example",
+                        "url": "https://example.org/v2",
+                        "hook": "V2 card",
+                        "reason": "Fresh replacement edition",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    }
+                ],
+                status="ready",
+                now=fixed_now,
+            )
+
+        with patch.object(ir, "_make_subscribed_cover_generator", side_effect=_fake_make_cover_gen), patch.object(
+            ir, "generate_interest_reading", side_effect=_fake_generate_v2
+        ):
+            try:
+                t_bf_v1 = self.gateway._schedule_reading_cover_backfill(day)
+                self.assertIsNotNone(t_bf_v1)
+                assert t_bf_v1 is not None
+                self.assertTrue(await asyncio.to_thread(v1_started.wait, 5.0))
+                self.assertFalse(stops_by_item["id_v1"].is_set())
+
+                t_gen_v2 = self.gateway._schedule_interest_reading(day, force=True)
+                self.assertIsNotNone(t_gen_v2)
+                assert t_gen_v2 is not None
+                # Cancelling V1 backfill must fire immediately on refresh admission.
+                self.assertTrue(stops_by_item["id_v1"].is_set())
+                self.assertTrue(t_bf_v1.cancelling() > 0 or t_bf_v1.cancelled())
+
+                await t_gen_v2
+                t_bf_v2 = self.gateway._reading_cover_backfill_task
+                self.assertIsNotNone(t_bf_v2)
+                assert t_bf_v2 is not None
+                self.assertIsNot(t_bf_v2, t_bf_v1)
+                self.assertEqual(self.gateway._reading_cover_backfill_day, day)
+                self.assertTrue(await asyncio.to_thread(v2_started.wait, 5.0))
+
+                # Let stale V1 unblock while V2 is still active; V1's finally must NOT clear V2's handle.
+                release_v1.set()
+                try:
+                    await t_bf_v1
+                except asyncio.CancelledError:
+                    pass
+                self.assertIs(self.gateway._reading_cover_backfill_task, t_bf_v2)
+                self.assertEqual(self.gateway._reading_cover_backfill_day, day)
+
+                release_v2.set()
+                filled_v2 = await t_bf_v2
+                self.assertEqual(filled_v2, 1)
+                self.assertIsNone(self.gateway._reading_cover_backfill_task)
+                self.assertIsNone(self.gateway._reading_cover_backfill_day)
+                self.assertEqual(len(self.gateway._reading_cover_backfill_draining), 0)
+            finally:
+                release_v1.set()
+                release_v2.set()
+
+        loaded = store.load_edition(day=day, fallback_recent_days=0)
+        self.assertEqual([it["id"] for it in loaded["items"]], ["id_v2"])
+        self.assertIsNotNone(loaded["items"][0]["image_file"])
+        self.assertTrue((store.images_dir / loaded["items"][0]["image_file"]).is_file())
+
+        # 2. Different-day backfill replacement cancels day_1 and runs day_2 instead of dropping day_2.
+        d1_started = threading.Event()
+        d1_release = threading.Event()
+        d2_ran = threading.Event()
+        seen_stops: dict[str, threading.Event] = {}
+
+        def _fake_bf_days(_data_dir, *, day=None, stop=None, on_cover_saved=None):
+            seen_stops[str(day)] = stop
+            if day == "2026-12-19":
+                d1_started.set()
+                d1_release.wait(timeout=5.0)
+                return 0
+            if day == "2026-12-20":
+                d2_ran.set()
+                return 1
+            return 0
+
+        with patch.object(ir, "backfill_missing_reading_covers", side_effect=_fake_bf_days):
+            try:
+                t_d1 = self.gateway._schedule_reading_cover_backfill("2026-12-19")
+                assert t_d1 is not None
+                self.assertTrue(await asyncio.to_thread(d1_started.wait, 5.0))
+                self.assertFalse(seen_stops["2026-12-19"].is_set())
+
+                t_d2 = self.gateway._schedule_reading_cover_backfill("2026-12-20")
+                assert t_d2 is not None
+                self.assertIsNot(t_d2, t_d1)
+                self.assertTrue(seen_stops["2026-12-19"].is_set())
+                self.assertEqual(self.gateway._reading_cover_backfill_day, "2026-12-20")
+
+                filled_d2 = await t_d2
+                self.assertEqual(filled_d2, 1)
+                self.assertTrue(d2_ran.is_set())
+                d1_release.set()
+                try:
+                    await t_d1
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                d1_release.set()
+
+        # 3. Same-day passive dedup (replace=False) returns the same running task without cancelling it.
+        dedup_started = threading.Event()
+        dedup_release = threading.Event()
+        dedup_stops: list[threading.Event] = []
+
+        def _fake_bf_dedup(_data_dir, *, day=None, stop=None, on_cover_saved=None):
+            dedup_stops.append(stop)
+            dedup_started.set()
+            dedup_release.wait(timeout=5.0)
+            return 1
+
+        with patch.object(ir, "backfill_missing_reading_covers", side_effect=_fake_bf_dedup):
+            try:
+                t_first = self.gateway._schedule_reading_cover_backfill("2026-12-21")
+                assert t_first is not None
+                self.assertTrue(await asyncio.to_thread(dedup_started.wait, 5.0))
+                t_second = self.gateway._schedule_reading_cover_backfill("2026-12-21")
+                self.assertIs(t_second, t_first)
+                self.assertFalse(dedup_stops[0].is_set())
+                dedup_release.set()
+                self.assertEqual(await t_first, 1)
+            finally:
+                dedup_release.set()
 
 
 class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
@@ -2094,6 +2282,116 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             self.assertEqual(by_id_after["ir_good_photo"]["image_file"], good_fn)
             self.assertFalse(ir.item_needs_cover_backfill(by_id_after["ir_bad_tc"], store.images_dir, allow_ocr=False))
             self.assertFalse(ir.item_needs_cover_backfill(by_id_after["ir_good_photo"], store.images_dir, allow_ocr=False))
+
+    def test_backfill_cas_prevents_stale_edition_clobber_and_aborts_remaining_items(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            day = "2026-12-17"
+            fixed_now = 1797240000.0
+            gen_bytes = _make_jpeg_bytes(1536, 1024, color=(205, 185, 165))
+
+            v1_items = [
+                {
+                    "id": f"id_v1_{suffix}",
+                    "day": day,
+                    "title": f"V1 Article {suffix}",
+                    "source": "Example",
+                    "url": f"https://example.org/v1-{suffix}",
+                    "hook": f"V1 hook {suffix}",
+                    "reason": "Stale V1 item",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+                for suffix in ("a", "b", "c")
+            ]
+            ed_v1 = store.save_edition(day, v1_items, status="ready", now=fixed_now)
+            self.assertEqual(ed_v1["generated_at"], fixed_now)
+
+            # Atomic loader returns status, raw_items, and exact persisted generated_at; legacy loader stays intact.
+            st_atom, raw_atom, gen_atom = store.load_raw_edition_items_with_generated_at(day)
+            self.assertEqual(st_atom, "ready")
+            self.assertEqual([it["id"] for it in raw_atom], ["id_v1_a", "id_v1_b", "id_v1_c"])
+            self.assertEqual(gen_atom, fixed_now)
+            st_legacy, raw_legacy = store.load_raw_edition_items(day)
+            self.assertEqual((st_legacy, [it["id"] for it in raw_legacy]), ("ready", ["id_v1_a", "id_v1_b", "id_v1_c"]))
+
+            v1_started = threading.Event()
+            release_v1 = threading.Event()
+            called_ids: list[str] = []
+            called_lock = threading.Lock()
+            on_saved_calls: list[int] = []
+            result_box: list[int] = []
+
+            def _blocking_v1_gen(item: dict) -> bytes | None:
+                item_id = str(item.get("id") or "")
+                with called_lock:
+                    called_ids.append(item_id)
+                v1_started.set()
+                release_v1.wait(timeout=5.0)
+                return gen_bytes
+
+            worker = threading.Thread(
+                target=lambda: result_box.append(
+                    ir.backfill_missing_reading_covers(
+                        base,
+                        day=day,
+                        cover_generator=_blocking_v1_gen,
+                        on_cover_saved=on_saved_calls.append,
+                    )
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertTrue(v1_started.wait(timeout=5.0))
+
+            # Replace V1 with V2 using the EXACT same timestamp: save_edition must strictly bump generated_at!
+            v2_items = [
+                {
+                    "id": "id_v2",
+                    "day": day,
+                    "title": "V2 Fresh Article",
+                    "source": "Example",
+                    "url": "https://example.org/v2",
+                    "hook": "Fresh replacement",
+                    "reason": "Must survive stale V1 backfill",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+            ]
+            ed_v2 = store.save_edition(day, v2_items, status="ready", now=fixed_now)
+            self.assertGreater(ed_v2["generated_at"], ed_v1["generated_at"])
+            # Direct CAS call with stale V1 timestamp modifies 0 rows and returns False.
+            self.assertFalse(
+                store.update_edition_items(day, v1_items, expected_generated_at=ed_v1["generated_at"])
+            )
+
+            release_v1.set()
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+
+            # Stale backfill must NOT overwrite V2, must NOT fire on_cover_saved, must report 0 filled,
+            # and must abort early without starting the queued 3rd item (id_v1_c).
+            self.assertEqual(result_box, [0])
+            self.assertEqual(on_saved_calls, [])
+            self.assertNotIn("id_v1_c", called_ids)
+            loaded = store.load_edition(day=day, fallback_recent_days=0)
+            self.assertEqual([it["id"] for it in loaded["items"]], ["id_v2"])
+            self.assertIsNone(loaded["items"][0]["image_file"])
+
+            # CAS with V2's current generated_at succeeds cleanly.
+            v2_cover_name = "cccccccccccccccccccccccc.jpg"
+            store.images_dir.mkdir(parents=True, exist_ok=True)
+            (store.images_dir / v2_cover_name).write_bytes(gen_bytes)
+            v2_with_cover = [dict(v2_items[0], image_file=v2_cover_name)]
+            self.assertTrue(
+                store.update_edition_items(day, v2_with_cover, expected_generated_at=ed_v2["generated_at"])
+            )
+            loaded_after_v2 = store.load_edition(day=day, fallback_recent_days=0)
+            self.assertEqual([it["id"] for it in loaded_after_v2["items"]], ["id_v2"])
+            self.assertEqual(loaded_after_v2["items"][0]["image_file"], v2_cover_name)
 
 
 if __name__ == "__main__":
