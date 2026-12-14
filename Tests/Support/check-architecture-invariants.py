@@ -1802,6 +1802,62 @@ def main() -> int:
             ),
             "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
         )
+        chat_policy_cls = _find_class_ast(pol_ast, "InteractiveChatPolicy")
+        chat_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="InteractiveChatPolicy")
+        mixin_cls = _find_class_ast(pol_ast, "_GrantAwarePolicyMixin")
+        mixin_allow_once = _find_func_ast(pol_ast, "_allow_once", class_name="_GrantAwarePolicyMixin")
+        mixin_hard_floor = _find_func_ast(pol_ast, "_evaluate_sensitive_hard_floor", class_name="_GrantAwarePolicyMixin")
+        mixin_workflow = _find_func_ast(pol_ast, "_evaluate_workflow_escalation", class_name="_GrantAwarePolicyMixin")
+        ro_eval = _find_func_ast(pol_ast, "evaluate", class_name="ReadOnlyPolicy")
+        scoped_eval = _find_func_ast(pol_ast, "evaluate", class_name="ScopedWorktreePolicy")
+        chat_reexported_in_acp = {
+            alias.name
+            for n in ast.walk(acp_ast)
+            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith("policies")
+            for alias in n.names
+        }
+        agy_gateway_src = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
+        agy_triage_src = read("Apps/MacApp/Runtime/backends/agy/triage.py")
+        gw_ast = ast.parse(agy_gateway_src, filename="gateway.py")
+        tr_ast = ast.parse(agy_triage_src, filename="triage.py")
+        gw_dispatch = _find_func_ast(gw_ast, "_dispatch_chat_trigger", class_name="AgyGateway")
+        tr_worker_run = _find_func_ast(tr_ast, "run_task", class_name="AgyWorkerRunner")
+        check(
+            bool(
+                chat_policy_cls is not None
+                and chat_policy_eval is not None
+                and mixin_cls is not None
+                and mixin_allow_once is not None
+                and mixin_hard_floor is not None
+                and mixin_workflow is not None
+                and ro_eval is not None
+                and scoped_eval is not None
+                and _ast_has_call(mixin_allow_once, "_pick_option_id", required_keywords={"allow": True})
+                and _ast_has_call(mixin_hard_floor, "_is_sensitive_path")
+                and _ast_has_call(mixin_hard_floor, "_command_touches_sensitive_path")
+                and _ast_has_call(mixin_hard_floor, "_is_credential_container_dir")
+                and _ast_has_call(mixin_workflow, "_hash_workflow_script_file")
+                and _ast_has_call(chat_policy_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_is_policy_config_path")
+                and _ast_has_call(chat_policy_eval, "_command_mutates_policy_config")
+                and _ast_has_call(chat_policy_eval, "_is_shell_tool_call")
+                and _ast_has_call(chat_policy_eval, "_allow_once", attr_only=True)
+                and _ast_has_call(scoped_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
+                and _ast_has_call(scoped_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(scoped_eval, "_is_shell_tool_call")
+                and _ast_has_call(ro_eval, "_is_workflow_tool_call")
+                and _ast_has_call(ro_eval, "_is_shell_tool_call")
+                and not _ast_contains_non_docstring_str(chat_policy_cls, "allow_always")
+                and not _ast_contains_non_docstring_str(mixin_cls, "allow_always")
+                and {"InteractiveChatPolicy", "build_chat_policy"}.issubset(chat_reexported_in_acp)
+                and gw_dispatch is not None
+                and _ast_has_call(gw_dispatch, "build_chat_policy", required_kw_names={"mode", "data_dir", "agy_session_id"})
+                and tr_worker_run is not None
+                and _ast_has_call(tr_worker_run, "ScopedWorktreePolicy", required_kw_names={"data_dir", "agy_session_id"})
+            ),
+            "backends/agy/{policies,acp_client,gateway,triage}.py: InteractiveChatPolicy and ScopedWorktreePolicy must share _evaluate_sensitive_hard_floor & digest-bound _evaluate_workflow_escalation, protect profile/config.yaml in confirm_destructive, never select allow_always, re-export via acp_client.py, and bind data_dir & agy_session_id in gateway.py & triage.py",
+        )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
 

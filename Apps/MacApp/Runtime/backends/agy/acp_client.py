@@ -24,6 +24,8 @@ import time
 from typing import Any
 
 from .policies import (
+    AGY_CHAT_PERMISSION_MODES,
+    DEFAULT_AGY_CHAT_PERMISSION_MODE,
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
@@ -31,6 +33,7 @@ from .policies import (
     DenyAllPolicy,
     EscalationRecord,
     ImageGeneratorOnlyPolicy,
+    InteractiveChatPolicy,
     McpOnlyPolicy,
     OneTimeGrantStore,
     PermissionDecision,
@@ -41,7 +44,9 @@ from .policies import (
     _decision_to_rpc_result,
     _normalize_grant_target,
     _pick_option_id,
+    build_chat_policy,
     format_escalations_as_momo_choices,
+    normalize_chat_permission_mode,
     sanitize_model_momo_choices,
 )
 
@@ -675,6 +680,8 @@ class AgyAcpClient:
 
 
 __all__ = [
+    "AGY_CHAT_PERMISSION_MODES",
+    "DEFAULT_AGY_CHAT_PERMISSION_MODE",
     "DEFAULT_AGY_CLI_DIR_NAME",
     "DREAM_MCP_READ_TOOLS",
     "MOMO_MCP_NETWORK_READ_TOOLS",
@@ -689,6 +696,7 @@ __all__ = [
     "DenyAllPolicy",
     "EscalationRecord",
     "ImageGeneratorOnlyPolicy",
+    "InteractiveChatPolicy",
     "McpOnlyPolicy",
     "OneTimeGrantStore",
     "PermissionDecision",
@@ -699,7 +707,9 @@ __all__ = [
     "_decision_to_rpc_result",
     "_normalize_grant_target",
     "_pick_option_id",
+    "build_chat_policy",
     "ensure_isolated_agy_cli_dir",
     "format_escalations_as_momo_choices",
+    "normalize_chat_permission_mode",
     "sanitize_model_momo_choices",
 ]
