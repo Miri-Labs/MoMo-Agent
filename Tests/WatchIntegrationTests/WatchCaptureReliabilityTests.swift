@@ -1,4 +1,5 @@
 import AVFAudio
+import CoreLocation
 import Foundation
 import SQLite3
 import XCTest
@@ -703,7 +704,308 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         )
     }
 
-    private func makeFixture(capacityReader: CaptureCapacityReader = .live) async throws -> ReliabilityFixture {
+    func testCoreLocationContinuityStateMachinePermissionsErrorsAndIdempotency() async throws {
+        let backend = FakeLocationContinuityBackend()
+        let session = WatchContinuitySession(backend: backend)
+        var observedStatuses: [WatchContinuityStatus] = []
+        session.onUpdate = { observedStatuses.append(session.status) }
+
+        // Missing UIBackgroundModes location must fail closed without touching allowsBackgroundLocationUpdates.
+        backend.supportsBackgroundLocation = false
+        backend.authorizationStatus = .authorizedWhenInUse
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .unavailable)
+        XCTAssertFalse(session.isActive)
+        XCTAssertEqual(backend.startCount, 0)
+
+        // Background ensureActive while notDetermined must never prompt.
+        backend.supportsBackgroundLocation = true
+        backend.authorizationStatus = .notDetermined
+        backend.isApplicationActive = false
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .inactive)
+        XCTAssertEqual(backend.requestAuthCount, 0)
+
+        // Foreground ensureActive prompts once; stop() during awaitingPermission clears the latch.
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .awaitingPermission)
+        XCTAssertEqual(backend.requestAuthCount, 1)
+        await session.ensureActive()
+        XCTAssertEqual(backend.requestAuthCount, 1, "Duplicate ensureActive must not re-prompt while awaiting permission.")
+
+        await session.stop()
+        XCTAssertEqual(session.status, .inactive)
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .awaitingPermission)
+        XCTAssertEqual(backend.requestAuthCount, 2, "stop() must reset prompt latch for subsequent recordings.")
+
+        // Wrist-down dismissal without answering clears the latch when off-foreground.
+        backend.isApplicationActive = false
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .inactive)
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .awaitingPermission)
+        XCTAssertEqual(backend.requestAuthCount, 3)
+
+        // Authorization callback arriving off-foreground (e.g. during alert dismissal or external Settings change)
+        // must NOT create a silently dead off-foreground CLBackgroundActivitySession or falsely report .active.
+        backend.isApplicationActive = false
+        backend.authorizationStatus = .authorizedWhenInUse
+        backend.onAuthorizationChange?(.authorizedWhenInUse)
+        XCTAssertEqual(session.status, .inactive)
+        XCTAssertFalse(session.isActive)
+        XCTAssertEqual(backend.startCount, 0)
+
+        // Once foregrounded (scenePhase == .active -> foreground()), ensureActive() creates a genuinely live session.
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .active)
+        XCTAssertTrue(session.isActive)
+        XCTAssertEqual(backend.startCount, 1)
+
+        // Background ensureActive while already active must stay a no-op (never recreate CLBackgroundActivitySession).
+        backend.isApplicationActive = false
+        let stopsBeforeBackgroundEnsure = backend.stopCount
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .active)
+        XCTAssertEqual(backend.startCount, 1)
+        XCTAssertEqual(backend.stopCount, stopsBeforeBackgroundEnsure)
+
+        // Transient locationUnknown errors must keep continuity alive.
+        backend.onLocationError?(CLError(.locationUnknown))
+        XCTAssertEqual(session.status, .active)
+        XCTAssertTrue(session.isActive)
+
+        // CLBackgroundActivitySession diagnostic insufficientlyInUse must stop the dead session cleanly
+        // so the next foreground return can re-arm a real session instead of permanently lying .active.
+        backend.onSessionDiagnostic?(WatchLocationSessionDiagnostic(
+            authorizationDenied: false,
+            authorizationDeniedGlobally: false,
+            authorizationRestricted: false,
+            insufficientlyInUse: true
+        ))
+        XCTAssertEqual(session.status, .inactive)
+        XCTAssertFalse(session.isActive)
+        XCTAssertEqual(backend.stopCount, stopsBeforeBackgroundEnsure + 1)
+
+        // Re-arm in foreground, then verify global location denial diagnostic degrades cleanly to .unavailable.
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .active)
+        XCTAssertEqual(backend.startCount, 2)
+
+        backend.onSessionDiagnostic?(WatchLocationSessionDiagnostic(
+            authorizationDenied: false,
+            authorizationDeniedGlobally: true,
+            authorizationRestricted: false,
+            insufficientlyInUse: false
+        ))
+        XCTAssertEqual(session.status, .unavailable)
+        XCTAssertFalse(session.isActive)
+
+        // Runtime CLError.denied stops background location cleanly and degrades to audio-only.
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .active)
+        XCTAssertEqual(backend.startCount, 3)
+
+        backend.authorizationStatus = .denied
+        backend.onLocationError?(CLError(.denied))
+        XCTAssertEqual(session.status, .unavailable)
+        XCTAssertFalse(session.isActive)
+
+        // Returning to foreground after re-enabling permission re-activates cleanly.
+        backend.authorizationStatus = .authorizedWhenInUse
+        backend.isApplicationActive = true
+        await session.ensureActive()
+        XCTAssertEqual(session.status, .active)
+        XCTAssertEqual(backend.startCount, 4)
+
+        await session.stop()
+        XCTAssertEqual(session.status, .inactive)
+        XCTAssertFalse(session.isActive)
+        XCTAssertFalse(observedStatuses.isEmpty)
+    }
+
+    func testContinuityLifecycleToggleAndPreflightFailureGuard() async throws {
+        // 1. Preflight refusal must never start continuity or prompt for location.
+        let lowSpaceBackend = FakeLocationContinuityBackend()
+        let lowSpaceSession = WatchContinuitySession(backend: lowSpaceBackend)
+        let lowSpaceFixture = try await makeFixture(
+            capacityReader: CaptureCapacityReader { _ in 1 },
+            continuitySession: lowSpaceSession
+        )
+        do {
+            try await lowSpaceFixture.runtime.start()
+            XCTFail("Expected preflight capacity failure.")
+        } catch CaptureCapacityError.insufficient {}
+        XCTAssertEqual(lowSpaceBackend.startCount, 0)
+        XCTAssertEqual(lowSpaceBackend.requestAuthCount, 0)
+        XCTAssertFalse(lowSpaceFixture.runtime.continuityActive)
+
+        // 2. Normal capture activates continuity after launchEpoch, supports toggling, and persists preference.
+        let backend = FakeLocationContinuityBackend()
+        let session = WatchContinuitySession(backend: backend)
+        let fixture = try await makeFixture(continuitySession: session)
+        let runtime = fixture.runtime
+        XCTAssertTrue(runtime.continuityEnabled)
+
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        XCTAssertEqual(runtime.continuityStatus, .active)
+        XCTAssertTrue(runtime.continuityActive)
+        XCTAssertEqual(backend.startCount, 1)
+
+        await runtime.setContinuityEnabled(false)
+        XCTAssertFalse(runtime.continuityEnabled)
+        XCTAssertFalse(runtime.continuityActive)
+        XCTAssertEqual(runtime.continuityStatus, .inactive)
+        XCTAssertEqual(backend.stopCount, 1)
+
+        // Reloading runtime from the same rootURL must preserve continuityEnabled == false.
+        let reloadedControls = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("ControlInbox", isDirectory: true))
+        let reloadedTransport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in throw ReliabilityTestError.unexpectedConnectivity },
+            preserveControl: { try reloadedControls.preserve($0) }, event: { _ in })
+        let reloadedBackend = FakeLocationContinuityBackend()
+        let reloadedRuntime = WatchRuntime(
+            store: fixture.store,
+            encoderDirectory: fixture.rootURL.appendingPathComponent("Encoding", isDirectory: true),
+            sourceDeviceID: UUID(),
+            sourceBuild: "watch-reliability-test",
+            controls: reloadedControls,
+            transport: reloadedTransport,
+            continuitySession: WatchContinuitySession(backend: reloadedBackend)
+        )
+        XCTAssertFalse(reloadedRuntime.continuityEnabled)
+
+        // Re-enabling while recording immediately re-activates continuity.
+        await runtime.setContinuityEnabled(true)
+        XCTAssertTrue(runtime.continuityEnabled)
+        XCTAssertTrue(runtime.continuityActive)
+        XCTAssertEqual(backend.startCount, 2)
+
+        try await runtime.stop()
+        XCTAssertFalse(runtime.continuityActive)
+        XCTAssertEqual(runtime.continuityStatus, .inactive)
+        XCTAssertGreaterThanOrEqual(backend.stopCount, 2)
+    }
+
+    func testInterruptionHoldTimeoutAndLowBatteryCutoffReleaseContinuity() async throws {
+        // Part A: Interruption hold timeout releases continuity and suppresses stale background resume until foreground.
+        let backend = FakeLocationContinuityBackend()
+        let session = WatchContinuitySession(backend: backend)
+        let fixture = try await makeFixture(
+            continuitySession: session,
+            interruptionHoldTimeout: .milliseconds(250),
+            isBatteryLowForContinuity: { false }
+        )
+        let runtime = fixture.runtime
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        XCTAssertTrue(runtime.continuityActive)
+
+        runtime.setPresentationActive(false)
+        backend.isApplicationActive = false
+        fixture.audioSession.microphoneGate.interruptionBegan()
+        await runtime.handleAudioEvent(.interruptionBegan)
+        XCTAssertEqual(runtime.captureState.activity, .interrupted)
+        XCTAssertTrue(runtime.continuityActive, "Continuity must remain active during bounded interruption window.")
+
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(runtime.continuityActive, "Continuity must stop once interruption hold timeout expires.")
+        XCTAssertEqual(runtime.captureState.activity, .interrupted)
+        XCTAssertNotNil(runtime.failure)
+
+        // Late background interruptionEnded after cutoff must not auto-restart until foreground.
+        fixture.audioSession.microphoneGate.interruptionEnded(shouldResume: false)
+        await runtime.handleAudioEvent(.interruptionEnded(shouldResume: false))
+        XCTAssertEqual(runtime.captureState.activity, .interrupted)
+        XCTAssertFalse(runtime.continuityActive)
+
+        // Returning to foreground clears timeout expiry, restores continuity, and resumes capture.
+        runtime.setPresentationActive(true)
+        backend.isApplicationActive = true
+        await runtime.foreground()
+        try await waitForSamples(runtime, store: fixture.store)
+        XCTAssertTrue(runtime.continuityActive)
+
+        // Part B: Toggling continuity off then on while .interrupted must re-arm the bounded hold timeout,
+        // and cancelling/re-arming across consecutive interruptions must not orphan the newer hold task.
+        fixture.audioSession.microphoneGate.interruptionBegan()
+        await runtime.handleAudioEvent(.interruptionBegan)
+        XCTAssertEqual(runtime.captureState.activity, .interrupted)
+        await runtime.setContinuityEnabled(false)
+        XCTAssertFalse(runtime.continuityActive)
+        await runtime.setContinuityEnabled(true)
+        XCTAssertTrue(runtime.continuityActive)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(runtime.continuityActive, "Re-enabling continuity while interrupted must still obey the hold timeout.")
+        try await runtime.stop()
+
+        // Part C: Low battery during background interruption cuts off continuity immediately,
+        // AND opening MoMo Agent in foreground still resumes audio-only without flashing CoreLocation.
+        var batteryLow = false
+        let lowBatteryBackend = FakeLocationContinuityBackend()
+        let lowBatterySession = WatchContinuitySession(backend: lowBatteryBackend)
+        let lowBatteryFixture = try await makeFixture(
+            continuitySession: lowBatterySession,
+            interruptionHoldTimeout: .seconds(60),
+            isBatteryLowForContinuity: { batteryLow }
+        )
+        let lowBatteryRuntime = lowBatteryFixture.runtime
+        try await lowBatteryRuntime.start()
+        try await waitForSamples(lowBatteryRuntime, store: lowBatteryFixture.store)
+        XCTAssertTrue(lowBatteryRuntime.continuityActive)
+        let startsBeforeLowBattery = lowBatteryBackend.startCount
+
+        batteryLow = true
+        lowBatteryRuntime.setPresentationActive(false)
+        lowBatteryBackend.isApplicationActive = false
+        lowBatteryFixture.audioSession.microphoneGate.interruptionBegan()
+        await lowBatteryRuntime.handleAudioEvent(.interruptionBegan)
+        XCTAssertEqual(lowBatteryRuntime.captureState.activity, .interrupted)
+        XCTAssertFalse(lowBatteryRuntime.continuityActive, "Low battery during background interruption must release continuity immediately.")
+
+        // User obeys the prompt and opens MoMo Agent while battery is still low: audio MUST resume cleanly without starting CoreLocation.
+        lowBatteryRuntime.setPresentationActive(true)
+        lowBatteryBackend.isApplicationActive = true
+        lowBatteryFixture.audioSession.microphoneGate.interruptionEnded(shouldResume: false)
+        await lowBatteryRuntime.foreground()
+        try await waitForSamples(lowBatteryRuntime, store: lowBatteryFixture.store)
+        XCTAssertEqual(lowBatteryRuntime.captureState.activity, .recording)
+        XCTAssertFalse(lowBatteryRuntime.continuityActive)
+        XCTAssertEqual(lowBatteryBackend.startCount, startsBeforeLowBattery, "Foreground resume at low battery must not flash CoreLocation.")
+
+        // Part D: Audio-only mode (continuityEnabled == false) must not be blocked by low-battery continuity cutoff.
+        await lowBatteryRuntime.setContinuityEnabled(false)
+        lowBatteryRuntime.setPresentationActive(false)
+        lowBatteryFixture.audioSession.microphoneGate.interruptionBegan()
+        await lowBatteryRuntime.handleAudioEvent(.interruptionBegan)
+        XCTAssertEqual(lowBatteryRuntime.captureState.activity, .interrupted)
+        lowBatteryFixture.audioSession.microphoneGate.interruptionEnded(shouldResume: false)
+        await lowBatteryRuntime.handleAudioEvent(.interruptionEnded(shouldResume: false))
+        let resumeDeadline = ContinuousClock.now + .seconds(5)
+        while lowBatteryRuntime.captureState.activity != .recording, ContinuousClock.now < resumeDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(lowBatteryRuntime.captureState.activity, .recording)
+        lowBatteryRuntime.setPresentationActive(true)
+        try await waitForSamples(lowBatteryRuntime, store: lowBatteryFixture.store)
+        XCTAssertEqual(lowBatteryRuntime.captureState.activity, .recording)
+        XCTAssertFalse(lowBatteryRuntime.continuityActive)
+        try await lowBatteryRuntime.stop()
+    }
+
+    private func makeFixture(
+        capacityReader: CaptureCapacityReader = .live,
+        continuitySession: (any WatchContinuityManaging)? = nil,
+        interruptionHoldTimeout: Duration = .seconds(3_600),
+        isBatteryLowForContinuity: (@MainActor () -> Bool)? = nil
+    ) async throws -> ReliabilityFixture {
         var root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
         for component in ["MoMoAgentSimulatorTests", UUID().uuidString] {
@@ -721,7 +1023,10 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let audioSession = WatchAudioSession()
         let runtime = WatchRuntime(store: store, encoderDirectory: root.appendingPathComponent("Encoding", isDirectory: true),
             sourceDeviceID: UUID(), sourceBuild: "watch-reliability-test", controls: controls, transport: transport,
-            capacityReader: capacityReader, audioSession: audioSession)
+            capacityReader: capacityReader, audioSession: audioSession,
+            continuitySession: continuitySession,
+            interruptionHoldTimeout: interruptionHoldTimeout,
+            isBatteryLowForContinuity: isBatteryLowForContinuity)
         runtime.configureSimulatorTestCapture()
         let fixture = ReliabilityFixture(runtime: runtime, store: store, audioSession: audioSession, rootURL: root)
         addTeardownBlock { @MainActor in
@@ -857,6 +1162,31 @@ private final class MaintenanceProbe: @unchecked Sendable {
         return true
     }
 }
+@MainActor
+private final class FakeLocationContinuityBackend: WatchLocationContinuityBackend {
+    var authorizationStatus: CLAuthorizationStatus = .authorizedWhenInUse
+    var supportsBackgroundLocation = true
+    var isApplicationActive = true
+    var onAuthorizationChange: (@MainActor (CLAuthorizationStatus) -> Void)?
+    var onLocationError: (@MainActor (Error) -> Void)?
+    var onSessionDiagnostic: (@MainActor (WatchLocationSessionDiagnostic) -> Void)?
+    private(set) var requestAuthCount = 0
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+
+    func requestWhenInUseAuthorization() {
+        requestAuthCount += 1
+    }
+
+    func startBackgroundLocation() {
+        startCount += 1
+    }
+
+    func stopBackgroundLocation() {
+        stopCount += 1
+    }
+}
+
 private enum ReliabilityTestError: Error {
     case timedOut(String), inputEndedWithoutRejection, captureStopped, invalidDirectory
     case unexpectedConnectivity, incompleteAudio, sqlite(Int32)
