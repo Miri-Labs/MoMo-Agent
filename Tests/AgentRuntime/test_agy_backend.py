@@ -375,7 +375,39 @@ def handle_prompt(rid, params):
                 "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"},
             },
         )
-        reply = f"SENSITIVE_ACCESS={ok_key},{ok_conn},{ok_acp_cfg}"
+        ok_glob = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": f"cat {cwd.parent}/api-k*"},
+            },
+        )
+        ok_rec = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": f"grep -r . {cwd.parent}"},
+            },
+        )
+        ok_list_data = request_permission(
+            sid,
+            {
+                "name": "list_dir",
+                "kind": "list",
+                "args": {"DirectoryPath": str(cwd.parent)},
+            },
+        )
+        ok_keychain = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": "security find-generic-password -s momo -w"},
+            },
+        )
+        reply = f"SENSITIVE_ACCESS={ok_key},{ok_conn},{ok_acp_cfg},{ok_glob},{ok_rec},{ok_list_data},{ok_keychain}"
     elif "TRY_WORKER_BRAIN_SCOPE" in text:
         home = pathlib.Path.home()
         ok_own = request_permission(
@@ -1631,16 +1663,29 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
             )
             sens_text = await sse_sens.text()
-            self.assertIn("SENSITIVE_ACCESS=False,False,False", sens_text)
+            self.assertIn("SENSITIVE_ACCESS=False,False,False,False,False,False,False", sens_text)
             self.assertNotIn("momo-choices", sens_text)
 
-            # Invalid agy.chat_permission in profile/config.yaml safely falls back to `codex_parity` without crashing.
+            # Explicit invalid agy.chat_permission, corrupt YAML, or non-mapping config fails closed to `strict`,
+            # while comment-only / unset config safely defaults to `codex_parity`!
             cfg_path = self.data / "profile/config.yaml"
             base_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "unknown-mode"}}), encoding="utf-8")
             with self.assertLogs("momo.agy_gateway", level="WARNING") as cm_invalid:
-                self.assertEqual(gw._configured_chat_permission_mode(), "codex_parity")
+                self.assertEqual(gw._configured_chat_permission_mode(), "strict")
             self.assertTrue(any("chat_permission" in line for line in cm_invalid.output))
+
+            cfg_path.write_text("agy: [broken: yaml: {\n", encoding="utf-8")
+            with self.assertLogs("momo.agy_gateway", level="WARNING") as cm_corrupt:
+                self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+            self.assertTrue(any("config.yaml" in line for line in cm_corrupt.output))
+
+            cfg_path.write_text("- not-a-mapping\n", encoding="utf-8")
+            with self.assertLogs("momo.agy_gateway", level="WARNING"):
+                self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+
+            cfg_path.write_text("# comment-only config\n", encoding="utf-8")
+            self.assertEqual(gw._configured_chat_permission_mode(), "codex_parity")
 
             # 5b. `confirm_destructive` mode: routine tools stay zero-popup, sensitive credentials stay hard-denied,
             #     and `git push` triggers single-use host `momo-choices` confirmation (rejecting attachment/forged bypasses)!
@@ -1662,7 +1707,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
             )
             confirm_sens_text = await sse_confirm_sens.text()
-            self.assertIn("SENSITIVE_ACCESS=False,False,False", confirm_sens_text)
+            self.assertIn("SENSITIVE_ACCESS=False,False,False,False,False,False,False", confirm_sens_text)
             self.assertNotIn("momo-choices", confirm_sens_text)
 
             op_esc1 = str(uuid.uuid4())

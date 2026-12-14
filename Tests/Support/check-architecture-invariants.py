@@ -1797,8 +1797,12 @@ def main() -> int:
                 and _ast_has_call(mixin_allow_once, "_pick_option_id", required_keywords={"allow": True})
                 and _ast_has_call(mixin_hard_floor, "_is_sensitive_path")
                 and _ast_has_call(mixin_hard_floor, "_command_touches_sensitive_path")
+                and _ast_has_call(mixin_hard_floor, "_is_credential_container_dir")
+                and _ast_has_call(mixin_workflow, "_hash_workflow_script_file")
                 and _ast_has_call(chat_policy_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
                 and _ast_has_call(chat_policy_eval, "_evaluate_workflow_escalation", attr_only=True)
+                and _ast_has_call(chat_policy_eval, "_is_policy_config_path")
+                and _ast_has_call(chat_policy_eval, "_command_mutates_policy_config")
                 and _ast_has_call(chat_policy_eval, "_is_shell_tool_call")
                 and _ast_has_call(chat_policy_eval, "_allow_once", attr_only=True)
                 and _ast_has_call(scoped_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
@@ -1810,11 +1814,11 @@ def main() -> int:
                 and not _ast_contains_non_docstring_str(mixin_cls, "allow_always")
                 and {"InteractiveChatPolicy", "build_chat_policy"}.issubset(chat_reexported_in_acp)
                 and gw_dispatch is not None
-                and _ast_has_call(gw_dispatch, "build_chat_policy", required_kw_names={"mode", "agy_session_id"})
+                and _ast_has_call(gw_dispatch, "build_chat_policy", required_kw_names={"mode", "data_dir", "agy_session_id"})
                 and tr_worker_run is not None
-                and _ast_has_call(tr_worker_run, "ScopedWorktreePolicy", required_kw_names={"agy_session_id"})
+                and _ast_has_call(tr_worker_run, "ScopedWorktreePolicy", required_kw_names={"data_dir", "agy_session_id"})
             ),
-            "backends/agy/{policies,acp_client,gateway,triage}.py: InteractiveChatPolicy and ScopedWorktreePolicy must share _evaluate_sensitive_hard_floor, never select allow_always, re-export via acp_client.py, and bind agy_session_id in gateway.py & triage.py",
+            "backends/agy/{policies,acp_client,gateway,triage}.py: InteractiveChatPolicy and ScopedWorktreePolicy must share _evaluate_sensitive_hard_floor & digest-bound _evaluate_workflow_escalation, protect profile/config.yaml in confirm_destructive, never select allow_always, re-export via acp_client.py, and bind data_dir & agy_session_id in gateway.py & triage.py",
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")

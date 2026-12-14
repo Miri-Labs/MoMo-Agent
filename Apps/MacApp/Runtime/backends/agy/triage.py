@@ -389,6 +389,7 @@ class AgyWorkerRunner:
                 momo_cli_path=self.momo_cli_path,
                 allowed_read_roots=(self.data_dir / "workspace",),
                 allow_momo_cli_writes=True,
+                data_dir=self.data_dir,
                 agy_session_id=sid,
                 grant_store=self._grant_store,
                 scope_id=effective_grant_scope,

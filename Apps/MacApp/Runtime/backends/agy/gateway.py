@@ -328,29 +328,74 @@ class AgyGateway(SuperAgentGateway):
         return super()._format_recording_reference_prompt(operation_id)
 
     def _configured_chat_permission_mode(self) -> str:
-        """Read optional `agy.chat_permission` from `profile/config.yaml`, safely defaulting to `codex_parity`."""
-        try:
-            from model_setup import load_config
+        """Read optional `agy.chat_permission` from `profile/config.yaml`.
 
-            config = load_config(self.data)
+        Unset/empty defaults to `codex_parity`; corrupt YAML or explicit invalid values fail closed to `strict`.
+        """
+        try:
+            from model_setup import profile_directory
+
+            cfg_file = profile_directory(self.data) / "config.yaml"
         except Exception as exc:
-            log.warning("AGY failed reading profile/config.yaml for chat_permission; using default: %s", exc)
+            log.warning("AGY failed locating profile/config.yaml for chat_permission; failing closed to 'strict': %s", exc)
+            return "strict"
+        if not cfg_file.exists():
             return DEFAULT_AGY_CHAT_PERMISSION_MODE
-        if not isinstance(config, dict) or "agy" not in config or config["agy"] is None:
+        try:
+            raw = cfg_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            log.warning("AGY failed reading profile/config.yaml for chat_permission; failing closed to 'strict': %s", exc)
+            return "strict"
+        if not raw.strip():
             return DEFAULT_AGY_CHAT_PERMISSION_MODE
-        agy_cfg = config.get("agy")
-        if not isinstance(agy_cfg, dict):
+
+        parsed: Any = None
+        parsed_ok = False
+        parse_err: Exception | None = None
+        try:
+            parsed = json.loads(raw)
+            parsed_ok = True
+        except json.JSONDecodeError as json_exc:
+            parse_err = json_exc
+            for loader in ("yaml", "ruamel.yaml"):
+                try:
+                    if loader == "yaml":
+                        import yaml
+
+                        parsed = yaml.safe_load(raw)
+                    else:
+                        from ruamel.yaml import YAML
+
+                        parsed = YAML(typ="safe").load(raw)
+                    parsed_ok = True
+                    parse_err = None
+                    break
+                except ImportError:
+                    continue
+                except Exception as yaml_exc:
+                    parse_err = yaml_exc
+                    break
+
+        if not parsed_ok:
             log.warning(
-                "Invalid 'agy' section in profile/config.yaml; falling back to '%s'",
-                DEFAULT_AGY_CHAT_PERMISSION_MODE,
+                "AGY failed parsing profile/config.yaml for chat_permission; failing closed to 'strict': %s",
+                parse_err,
             )
+            return "strict"
+        if parsed is None:
             return DEFAULT_AGY_CHAT_PERMISSION_MODE
+        if not isinstance(parsed, dict):
+            log.warning("Invalid top-level profile/config.yaml structure; failing closed to 'strict'")
+            return "strict"
+        if "agy" not in parsed or parsed["agy"] is None:
+            return DEFAULT_AGY_CHAT_PERMISSION_MODE
+        agy_cfg = parsed.get("agy")
+        if not isinstance(agy_cfg, dict):
+            log.warning("Invalid 'agy' section in profile/config.yaml; failing closed to 'strict'")
+            return "strict"
         mode, valid = normalize_chat_permission_mode(agy_cfg.get("chat_permission"))
         if not valid:
-            log.warning(
-                "Invalid agy.chat_permission setting in profile/config.yaml; falling back to '%s'",
-                DEFAULT_AGY_CHAT_PERMISSION_MODE,
-            )
+            log.warning("Invalid agy.chat_permission setting in profile/config.yaml; failing closed to 'strict'")
         return mode
 
     def _build_main_chat_system_prompt(self, *, memory_snapshot: str, chat_mode: str = "standard") -> str:
@@ -1076,6 +1121,7 @@ class AgyGateway(SuperAgentGateway):
                         momo_cli_path=self._momo_cli_path,
                         allowed_read_roots=(workspace,),
                         allow_momo_cli_writes=True,
+                        data_dir=self.data,
                         agy_session_id=active_sid,
                         grant_store=self._grant_store,
                         scope_id=grant_scope,

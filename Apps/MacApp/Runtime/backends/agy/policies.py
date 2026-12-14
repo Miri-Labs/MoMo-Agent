@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 import contextlib
 from dataclasses import dataclass
+import fnmatch
+import glob
 import hashlib
 import html
 import json
@@ -384,6 +386,18 @@ def _extract_inline_scripts(tool_call: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(scripts))
 
 
+def _extract_workflow_script_paths(tool_call: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for mapping in (args, raw):
+        for key in _WORKFLOW_SCRIPT_PATH_KEYS:
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                found.append(val.strip())
+    return list(dict.fromkeys(found))
+
+
 def _is_workflow_tool_call(
     tool_call: dict[str, Any],
     *,
@@ -395,14 +409,7 @@ def _is_workflow_tool_call(
     scripts = _extract_inline_scripts(tool_call) if inline_scripts is None else inline_scripts
     if scripts:
         return True
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
-    for mapping in (args, raw):
-        for key in _WORKFLOW_SCRIPT_PATH_KEYS:
-            val = mapping.get(key)
-            if isinstance(val, str) and val.strip():
-                return True
-    return False
+    return bool(_extract_workflow_script_paths(tool_call))
 
 
 def _is_shell_tool_call(
@@ -620,17 +627,353 @@ _DOUBLE_QUOTED_RE = re.compile(r'"([^"\r\n]+)"')
 _BACKTICK_QUOTED_RE = re.compile(r"`([^`\r\n]+)`")
 _CMD_PATH_TOKEN_RE = re.compile(r"""[^\s;|&<>()\[\]{}'"`=,;:]+""")
 
+_MACOS_SECURITY_ALWAYS_SENSITIVE_SUBCMDS = frozenset({
+    "find-generic-password",
+    "find-internet-password",
+    "find-certificate",
+    "find-identity",
+    "dump-keychain",
+    "unlock-keychain",
+    "show-keychain-info",
+    "export-smartcard",
+    "add-generic-password",
+    "add-internet-password",
+    "delete-generic-password",
+    "delete-internet-password",
+    "set-keychain-password",
+    "get-keychain-path",
+    "list-keychains",
+    "login-keychain",
+    "default-keychain",
+})
+_MACOS_SECURITY_ALL_SENSITIVE_SUBCMDS = _MACOS_SECURITY_ALWAYS_SENSITIVE_SUBCMDS | frozenset({
+    "export",
+    "import",
+    "find-key",
+})
+_MACOS_SECURITY_SUBCMD_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    + "|".join(re.escape(s) for s in sorted(_MACOS_SECURITY_ALWAYS_SENSITIVE_SUBCMDS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_MACOS_SECURITY_ARRAY_CALL_RE = re.compile(
+    r"""['"](?:[^'"]*[/\\])?security['"]\s*,\s*(?:['"]-[a-zA-Z]+['"]\s*,\s*)*['"](?:"""
+    + "|".join(re.escape(s) for s in sorted(_MACOS_SECURITY_ALL_SENSITIVE_SUBCMDS, key=len, reverse=True))
+    + r""")['"]""",
+    re.IGNORECASE,
+)
+
+_MOMO_DATA_DISK_MARKERS = frozenset({
+    "api-key",
+    "momo-bridge.json",
+    "momo-agent-acp",
+    "oauth_creds.json",
+    "google_accounts.json",
+})
+_GENERIC_SENSITIVE_GLOB_TARGETS = (
+    "api-key",
+    "auth.json",
+    "momo-bridge.json",
+    "oauth_creds.json",
+    "google_accounts.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".env",
+    ".env.local",
+    ".netrc",
+    "server.pem",
+    "server.key",
+    "cert.p12",
+    "login.keychain-db",
+    "relay-0123456789abcdef01234567.json",
+)
+_BENIGN_GLOB_DECOYS = (
+    "readme.md",
+    "notes.txt",
+    "app.py",
+    "index.ts",
+    "data.json",
+    "config.yaml",
+    "output.txt",
+    "file.log",
+    ".gitignore",
+)
+_SHELL_WRAPPER_CMDS = frozenset({"env", "command", "nohup", "nice", "time", "sudo", "xargs"})
+_SHELL_DIR_INSPECT_CMDS = frozenset({"ls", "tree", "dir", "du", "stat"})
+_SHELL_PATTERN_SEARCH_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack"})
+_SHELL_ALWAYS_RECURSIVE_OR_ARCHIVE_CMDS = frozenset({
+    "rg",
+    "ag",
+    "ack",
+    "find",
+    "fd",
+    "tree",
+    "du",
+    "tar",
+    "zip",
+    "rsync",
+    "ditto",
+    "pax",
+    "cpio",
+    "7z",
+    "rar",
+    "jar",
+})
+_SHELL_RECURSIVE_OR_ARCHIVE_CMDS = _SHELL_ALWAYS_RECURSIVE_OR_ARCHIVE_CMDS | frozenset({
+    "grep",
+    "egrep",
+    "fgrep",
+    "cp",
+    "mv",
+    "scp",
+})
+_SEARCH_VALUE_FLAGS = frozenset({
+    "-e",
+    "-f",
+    "-m",
+    "-A",
+    "-B",
+    "-C",
+    "-g",
+    "-t",
+    "-T",
+    "-M",
+    "-d",
+    "--regexp",
+    "--file",
+    "--max-count",
+    "--glob",
+    "--iglob",
+    "--type",
+    "--type-not",
+    "--include",
+    "--exclude",
+    "--exclude-dir",
+    "--exclude-from",
+    "--devices",
+    "--directories",
+})
+_GLOB_META_CHARS = ("*", "?", "[")
+_MAX_GLOB_EXPANSION_HITS = 512
+_MAX_WORKFLOW_SCRIPT_BYTES = 4 * 1024 * 1024
+_PROFILE_DIR_RE = re.compile(r"(?<![A-Za-z0-9_])profile(?![A-Za-z0-9_])", re.IGNORECASE)
+_CONFIG_YAML_RE = re.compile(r"(?<![A-Za-z0-9_])config\.yaml(?![A-Za-z0-9_])", re.IGNORECASE)
+_PURE_READONLY_CONFIG_CMDS = frozenset({"cat", "head", "tail", "wc", "stat", "file", "less", "more", "grep", "rg"})
+
+
+def _canonical_home_and_data(
+    data_dir: Path | None,
+    home_dir: Path | None,
+) -> tuple[Path, Path | None]:
+    base_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    home_real = Path(os.path.realpath(str(base_home)))
+    data_real = Path(os.path.realpath(str(Path(data_dir).expanduser()))) if data_dir is not None else None
+    return home_real, data_real
+
+
+def _resolve_real_path(path_str: str, *, base_cwd: Path | None = None) -> Path | None:
+    norm = _normalize_candidate_path(path_str)
+    if not norm or "\x00" in norm:
+        return None
+    try:
+        cand = Path(norm).expanduser()
+        if not cand.is_absolute() and base_cwd is not None:
+            cand = base_cwd / cand
+        if not cand.is_absolute():
+            return None
+        return Path(os.path.realpath(str(cand)))
+    except (OSError, ValueError):
+        return None
+
+
+def _dir_has_momo_data_markers(dir_real: Path) -> bool:
+    try:
+        if not dir_real.is_dir():
+            return False
+        for marker in _MOMO_DATA_DISK_MARKERS:
+            if os.path.lexists(str(dir_real / marker)):
+                return True
+        if os.path.lexists(str(dir_real / "connectors" / "config.json")):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _credential_container_expected_entries(
+    dir_real: Path,
+    *,
+    data_real: Path | None,
+    home_real: Path,
+) -> tuple[str, ...] | None:
+    """Return sensitive entry names if `dir_real` is a known credential container directory."""
+    if _is_sensitive_path(str(dir_real)):
+        return ("*",)
+    if data_real is not None:
+        if dir_real == data_real:
+            return ("api-key", "auth.json", "momo-bridge.json", ".env", ".env.local", "connectors", "profile", "access")
+        if dir_real == data_real / "connectors":
+            return ("config.json",)
+        if dir_real == data_real / "profile":
+            return (".env", ".env.local", ".env.production", "api-key", "auth.json")
+        if dir_real == data_real / "access":
+            return ("relay-0123456789abcdef01234567.json",)
+
+    parts_lower = tuple(p.lower() for p in dir_real.parts)
+    if dir_real == home_real / ".gemini" or (len(parts_lower) >= 1 and parts_lower[-1] == ".gemini"):
+        return ("oauth_creds.json", "google_accounts.json", "antigravity-cli")
+    if dir_real == home_real / ".gemini" / "antigravity-cli" or (
+        len(parts_lower) >= 2 and parts_lower[-2:] == (".gemini", "antigravity-cli")
+    ):
+        return ("settings.json", "daemon", "momo-agent-acp")
+
+    if _dir_has_momo_data_markers(dir_real):
+        return (
+            "api-key",
+            "auth.json",
+            "momo-bridge.json",
+            ".env",
+            ".env.local",
+            "connectors",
+            "profile",
+            "access",
+            "oauth_creds.json",
+            "google_accounts.json",
+            "momo-agent-acp",
+        )
+    name_lower = dir_real.name.lower()
+    if name_lower == "connectors" and (
+        os.path.lexists(str(dir_real / "config.json")) or _dir_has_momo_data_markers(dir_real.parent)
+    ):
+        return ("config.json",)
+    if name_lower == "profile" and _dir_has_momo_data_markers(dir_real.parent):
+        return (".env", ".env.local", ".env.production", "api-key", "auth.json")
+    if name_lower == "access" and _dir_has_momo_data_markers(dir_real.parent):
+        return ("relay-0123456789abcdef01234567.json",)
+    return None
+
+
+def _is_credential_container_dir(
+    path_str: str,
+    *,
+    base_cwd: Path | None = None,
+    data_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> bool:
+    dir_real = _resolve_real_path(path_str, base_cwd=base_cwd)
+    if dir_real is None:
+        return False
+    home_real, data_real = _canonical_home_and_data(data_dir, home_dir)
+    return _credential_container_expected_entries(dir_real, data_real=data_real, home_real=home_real) is not None
+
+
+def _is_broad_credential_ancestor_dir(
+    path_str: str,
+    *,
+    base_cwd: Path | None = None,
+    data_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> bool:
+    """True for broad ancestors (`~`, `/`, `/Users`, or `~/Library/...` ancestors of `<data>`) unsafe to traverse recursively."""
+    dir_real = _resolve_real_path(path_str, base_cwd=base_cwd)
+    if dir_real is None:
+        return False
+    home_real, data_real = _canonical_home_and_data(data_dir, home_dir)
+    if dir_real == Path(dir_real.anchor):
+        return True
+    if dir_real == home_real or home_real.is_relative_to(dir_real):
+        return True
+    if (
+        data_real is not None
+        and data_real != dir_real
+        and data_real.is_relative_to(dir_real)
+        and dir_real.is_relative_to(home_real)
+    ):
+        return True
+    return False
+
+
+def _is_policy_config_path(
+    path_str: str,
+    *,
+    base_cwd: Path | None = None,
+    data_dir: Path | None = None,
+) -> bool:
+    """True when `path_str` resolves to MoMo's `<data>/profile/config.yaml` (preventing `confirm_destructive` self-escalation)."""
+    resolved = _resolve_real_path(path_str, base_cwd=base_cwd)
+    if resolved is None:
+        return False
+    if data_dir is not None:
+        cfg_real = Path(os.path.realpath(str(Path(data_dir).expanduser() / "profile" / "config.yaml")))
+        if resolved == cfg_real:
+            return True
+    if len(resolved.parts) >= 2 and resolved.parts[-2].lower() == "profile" and resolved.parts[-1].lower() == "config.yaml":
+        if data_dir is None or _dir_has_momo_data_markers(resolved.parent.parent):
+            return True
+    return False
+
+
+def _command_mutates_policy_config(
+    cmd: str,
+    *,
+    base_cwd: Path | None = None,
+    data_dir: Path | None = None,
+) -> bool:
+    """Best-effort detection of shell commands that could mutate `<data>/profile/config.yaml` in `confirm_destructive` mode."""
+    if not cmd:
+        return False
+    unquoted = _RAW_QUOTE_BACKSLASH_RE.sub("", cmd)
+    touches_cfg = bool(
+        (_PROFILE_DIR_RE.search(cmd) and _CONFIG_YAML_RE.search(cmd))
+        or (_PROFILE_DIR_RE.search(unquoted) and _CONFIG_YAML_RE.search(unquoted))
+    )
+    if not touches_cfg:
+        anchored_base = _anchor_dir(base_cwd) if base_cwd is not None else None
+        effective_cwds = _extract_cd_cwds(cmd, anchored_base)
+        check_cwds: tuple[Path | None, ...] = tuple(effective_cwds) if effective_cwds else (None,)
+        tokens: list[str] = []
+        with contextlib.suppress(ValueError):
+            tokens = shlex.split(cmd)
+        scan_items: list[str] = list(tokens)
+        for src in (cmd, *tokens):
+            for pat in (_SINGLE_QUOTED_RE, _DOUBLE_QUOTED_RE, _BACKTICK_QUOTED_RE, _CMD_PATH_TOKEN_RE):
+                scan_items.extend(pat.findall(src))
+        for raw_tok in scan_items:
+            tok = raw_tok.strip().lstrip("@")
+            if not tok or (tok.startswith("-") and "/" not in tok and "\\" not in tok):
+                continue
+            for cwd in check_cwds:
+                if _is_policy_config_path(tok, base_cwd=cwd, data_dir=data_dir):
+                    touches_cfg = True
+                    break
+            if touches_cfg:
+                break
+    if not touches_cfg:
+        return False
+
+    ok, single_tokens, _ = _tokenize_single_shell_command(cmd)
+    if ok and single_tokens:
+        exe = Path(single_tokens[0]).name.lower()
+        if exe in _PURE_READONLY_CONFIG_CMDS:
+            return False
+    return True
+
 
 def _matches_sensitive_compound(text: str) -> bool:
     if _AGY_CLI_DIR_RE.search(text) and _AGY_CLI_SENSITIVE_ENTRY_RE.search(text):
         return True
     if _CONNECTORS_DIR_RE.search(text) and _CONFIG_JSON_RE.search(text):
         return True
+    if _MACOS_SECURITY_SUBCMD_RE.search(text) or _MACOS_SECURITY_ARRAY_CALL_RE.search(text):
+        return True
     return False
 
 
 def _raw_command_touches_sensitive_target(cmd: str) -> bool:
-    """Return True if raw command text (or quote/backslash-normalized text) references a sensitive target or `.git`."""
+    """Return True if raw command text (or quote/backslash-normalized text) references a sensitive target, Keychain CLI, or `.git`."""
     if not cmd:
         return False
     if _RAW_SENSITIVE_TARGET_RE.search(cmd) or _matches_sensitive_compound(cmd):
@@ -639,13 +982,316 @@ def _raw_command_touches_sensitive_target(cmd: str) -> bool:
     return unquoted != cmd and bool(_RAW_SENSITIVE_TARGET_RE.search(unquoted) or _matches_sensitive_compound(unquoted))
 
 
+def _strip_shell_command_prefixes(tokens: Sequence[str]) -> list[str]:
+    """Strip leading `KEY=VAL` env assignments and transparent wrappers (`env`, `command`, `nohup`, `nice`, `time`, `sudo`, `xargs`)."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+            idx += 1
+            continue
+        base = Path(_RAW_QUOTE_BACKSLASH_RE.sub("", tok)).name.lower()
+        if base in _SHELL_WRAPPER_CMDS:
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if base == "env" and flag in ("-u", "-C", "-S"):
+                    idx += 1
+                elif base == "nice" and flag == "-n":
+                    idx += 1
+                elif base == "sudo" and flag in ("-u", "-g", "-C", "-p"):
+                    idx += 1
+                elif base == "xargs" and flag in ("-I", "-L", "-n", "-P", "-d", "-E"):
+                    idx += 1
+            continue
+        break
+    return list(tokens[idx:])
+
+
+def _segment_invokes_macos_security(cmd_tokens: Sequence[str]) -> bool:
+    """Detect macOS `security` / `/usr/bin/security` CLI Keychain extraction or unlock subcommands."""
+    if not cmd_tokens:
+        return False
+    exe = Path(_RAW_QUOTE_BACKSLASH_RE.sub("", cmd_tokens[0])).name.lower()
+    if exe != "security":
+        return False
+    idx = 1
+    n = len(cmd_tokens)
+    while idx < n:
+        tok = _RAW_QUOTE_BACKSLASH_RE.sub("", cmd_tokens[idx]).strip()
+        if not tok:
+            idx += 1
+            continue
+        if tok == "-i":
+            return True
+        if tok == "-p":
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok.lower() in _MACOS_SECURITY_ALL_SENSITIVE_SUBCMDS
+    return False
+
+
+def _wildcard_token_touches_sensitive(
+    pat_str: str,
+    *,
+    base_cwd: Path | None,
+    data_dir: Path | None,
+    home_dir: Path | None,
+) -> bool:
+    """Detect shell wildcard tokens (`*`, `?`, `[`) that expand to or statically match sensitive credentials."""
+    norm = _normalize_candidate_path(pat_str)
+    if not norm or "\x00" in norm or not any(ch in norm for ch in _GLOB_META_CHARS):
+        return False
+    try:
+        expanded = os.path.expanduser(norm)
+    except (OSError, ValueError):
+        return True
+
+    full_pat: str | None = None
+    if os.path.isabs(expanded):
+        full_pat = os.path.normpath(expanded)
+    elif base_cwd is not None:
+        full_pat = os.path.normpath(os.path.join(str(base_cwd), expanded))
+
+    home_real, data_real = _canonical_home_and_data(data_dir, home_dir)
+
+    if full_pat is not None:
+        parts = Path(full_pat).parts
+        first_glob_idx = next((i for i, part in enumerate(parts) if any(ch in part for ch in _GLOB_META_CHARS)), -1)
+        if first_glob_idx >= 0:
+            static_prefix = Path(*parts[:first_glob_idx]) if first_glob_idx > 0 else None
+            glob_tail = parts[first_glob_idx:]
+            if static_prefix is not None:
+                if _is_sensitive_path(str(static_prefix)):
+                    return True
+                prefix_real = _resolve_real_path(str(static_prefix))
+                if prefix_real is not None:
+                    entries = _credential_container_expected_entries(prefix_real, data_real=data_real, home_real=home_real)
+                    if entries is not None:
+                        if "**" in glob_tail or entries == ("*",):
+                            return True
+                        first_glob = glob_tail[0].lower()
+                        if any(fnmatch.fnmatchcase(e.lower(), first_glob) for e in entries):
+                            return True
+                    if _is_broad_credential_ancestor_dir(str(prefix_real), data_dir=data_dir, home_dir=home_dir):
+                        if "**" in glob_tail:
+                            return True
+                        if prefix_real == home_real:
+                            first_glob = glob_tail[0].lower()
+                            if any(
+                                fnmatch.fnmatchcase(h_entry, first_glob)
+                                for h_entry in (".ssh", ".aws", ".gnupg", ".gemini", ".netrc", "library")
+                            ):
+                                return True
+
+        # Disk glob expansion (bounded so broad recursive globs cannot hang).
+        with contextlib.suppress(OSError, ValueError):
+            for hit_idx, hit in enumerate(glob.iglob(full_pat, recursive=("**" in full_pat))):
+                if hit_idx >= _MAX_GLOB_EXPANSION_HITS:
+                    break
+                if _is_sensitive_path(hit):
+                    return True
+                if "**" in full_pat and _is_credential_container_dir(hit, data_dir=data_dir, home_dir=home_dir):
+                    return True
+
+    # Generic sensitive-stem fallback (catches `api-k*`, `oauth_cred*`, `.env*`, `relay-*`, `*.pem` even off-disk).
+    leaf = Path(full_pat or expanded).name.lower()
+    if any(ch in leaf for ch in _GLOB_META_CHARS):
+        if any(fnmatch.fnmatchcase(s, leaf) for s in _GENERIC_SENSITIVE_GLOB_TARGETS) and not any(
+            fnmatch.fnmatchcase(b, leaf) for b in _BENIGN_GLOB_DECOYS
+        ):
+            return True
+    return False
+
+
+def _extract_shell_dir_cmd_targets(exe: str, args: Sequence[str]) -> tuple[bool, list[str]]:
+    """Return `(is_recursive_or_archive, target_path_args)` for a directory/search/archive/copy command."""
+    is_recursive = exe in _SHELL_ALWAYS_RECURSIVE_OR_ARCHIVE_CMDS
+    targets: list[str] = []
+
+    if exe in _SHELL_PATTERN_SEARCH_CMDS:
+        has_explicit_pattern = False
+        positionals: list[str] = []
+        idx = 0
+        end_of_opts = False
+        while idx < len(args):
+            tok = args[idx]
+            if end_of_opts:
+                positionals.append(tok)
+                idx += 1
+                continue
+            if tok == "--":
+                end_of_opts = True
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                flag_name = tok.split("=", 1)[0]
+                if flag_name in ("-r", "-R", "--recursive", "--dereference-recursive"):
+                    is_recursive = True
+                elif not tok.startswith("--") and any(ch in ("r", "R") for ch in tok[1:]):
+                    is_recursive = True
+                elif flag_name in ("-d", "--directories") and (
+                    ("recurse" in tok.lower())
+                    or (idx + 1 < len(args) and args[idx + 1].lower() == "recurse")
+                ):
+                    is_recursive = True
+                if flag_name in ("-e", "-f", "--regexp", "--file"):
+                    has_explicit_pattern = True
+                if flag_name in _SEARCH_VALUE_FLAGS and "=" not in tok:
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            positionals.append(tok)
+            idx += 1
+        targets = positionals if has_explicit_pattern else positionals[1:]
+        return is_recursive, targets
+
+    if exe == "tar":
+        idx = 0
+        if args and not args[0].startswith("-"):
+            # BSD/GNU short cluster without leading dash, e.g. `tar cf - <data>`.
+            opt_cluster = args[0]
+            idx = 1
+            if "f" in opt_cluster and idx < len(args):
+                idx += 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                targets.extend(args[idx + 1 :])
+                break
+            if tok in ("-C", "--directory") and idx + 1 < len(args):
+                targets.append(args[idx + 1])
+                idx += 2
+                continue
+            if tok.startswith("--directory="):
+                targets.append(tok.split("=", 1)[1])
+                idx += 1
+                continue
+            if tok in ("-f", "--file") and idx + 1 < len(args):
+                idx += 2
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and tok.endswith("f") and idx + 1 < len(args):
+                idx += 2
+                continue
+            if not tok.startswith("-") and tok != "-":
+                targets.append(tok)
+            idx += 1
+        return True, targets
+
+    idx = 0
+    end_of_opts = False
+    while idx < len(args):
+        tok = args[idx]
+        if end_of_opts:
+            targets.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            end_of_opts = True
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            flag_name = tok.split("=", 1)[0]
+            if exe in ("cp", "scp"):
+                if flag_name in ("-r", "-R", "-a", "--recursive", "--archive") or (
+                    not tok.startswith("--") and any(ch in ("r", "R", "a") for ch in tok[1:])
+                ):
+                    is_recursive = True
+            elif exe == "ls":
+                if flag_name in ("-R", "--recursive") or (not tok.startswith("--") and "R" in tok[1:]):
+                    is_recursive = True
+            if flag_name in ("-t", "--target-directory") and "=" not in tok and idx + 1 < len(args):
+                targets.append(args[idx + 1])
+                idx += 2
+                continue
+            if tok.startswith("--target-directory="):
+                targets.append(tok.split("=", 1)[1])
+                idx += 1
+                continue
+            idx += 1
+            continue
+        targets.append(tok)
+        idx += 1
+    return is_recursive, targets
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command on unquoted `;`, `|`, `||`, `&&`, and newlines while preserving quoted strings."""
+    segments: list[str] = []
+    cur: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            cur.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                cur.append(ch)
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            cur.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n", "\r"):
+            segments.append("".join(cur))
+            cur.clear()
+            i += 1
+            continue
+        if ch == "|":
+            segments.append("".join(cur))
+            cur.clear()
+            i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+            continue
+        if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+            segments.append("".join(cur))
+            cur.clear()
+            i += 2
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        segments.append("".join(cur))
+    return segments
+
+
 def _extract_cd_cwds(cmd: str, base_cwd: Path | None) -> list[Path]:
     """Collect directories targeted by `cd` / `pushd` within shell segments to catch `cd <dir> && cat <file>`."""
     cwds: list[Path] = []
     if base_cwd is not None:
         cwds.append(_anchor_dir(base_cwd))
     cur_cwd = cwds[0] if cwds else None
-    for segment in _SHELL_SEGMENT_SPLIT_RE.split(cmd):
+    for segment in _split_shell_segments(cmd):
         seg = segment.strip()
         if not seg:
             continue
@@ -653,8 +1299,9 @@ def _extract_cd_cwds(cmd: str, base_cwd: Path | None) -> list[Path]:
             tokens = shlex.split(seg)
         except ValueError:
             tokens = seg.split()
-        if len(tokens) >= 2 and tokens[0] in ("cd", "pushd"):
-            target = next((t for t in tokens[1:] if t not in ("--", "-L", "-P")), "")
+        cmd_tokens = _strip_shell_command_prefixes(tokens)
+        if len(cmd_tokens) >= 2 and cmd_tokens[0] in ("cd", "pushd"):
+            target = next((t for t in cmd_tokens[1:] if t not in ("--", "-L", "-P")), "")
             if target and target != "-":
                 norm = _normalize_candidate_path(target)
                 with contextlib.suppress(OSError, ValueError):
@@ -669,19 +1316,111 @@ def _extract_cd_cwds(cmd: str, base_cwd: Path | None) -> list[Path]:
     return cwds
 
 
-def _command_touches_sensitive_path(cmd: str, *, base_cwd: Path | None = None) -> bool:
-    """Detect sensitive credential targets in shell commands/scripts including symlink indirection and escaped quotes."""
+def _command_touches_sensitive_path(
+    cmd: str,
+    *,
+    base_cwd: Path | None = None,
+    data_dir: Path | None = None,
+    home_dir: Path | None = None,
+    _depth: int = 0,
+) -> bool:
+    """Best-effort client-side detection of sensitive targets, Keychain CLIs, wildcards, and directory traversal."""
     if not cmd:
         return False
     if _raw_command_touches_sensitive_target(cmd):
         return True
 
     anchored_base = _anchor_dir(base_cwd) if base_cwd is not None else None
-    effective_cwds = _extract_cd_cwds(cmd, anchored_base)
-    for cwd_cand in effective_cwds:
-        if anchored_base is None or cwd_cand != anchored_base:
-            if _is_sensitive_path(str(cwd_cand)):
-                return True
+    effective_cwds: list[Path] = [anchored_base] if anchored_base is not None else []
+    cur_cwd = anchored_base
+    segment_wildcard_args: list[tuple[str, Path | None]] = []
+
+    for segment in _split_shell_segments(cmd):
+        seg = segment.strip()
+        if not seg:
+            continue
+        try:
+            seg_tokens = shlex.split(seg)
+        except ValueError:
+            seg_tokens = seg.split()
+        cmd_tokens = _strip_shell_command_prefixes(seg_tokens)
+        if not cmd_tokens:
+            continue
+
+        exe_raw = cmd_tokens[0]
+        if exe_raw in ("cd", "pushd") and len(cmd_tokens) >= 2:
+            target = next((t for t in cmd_tokens[1:] if t not in ("--", "-L", "-P")), "")
+            if target and target != "-":
+                norm = _normalize_candidate_path(target)
+                with contextlib.suppress(OSError, ValueError):
+                    cand = Path(norm).expanduser()
+                    if not cand.is_absolute() and cur_cwd is not None:
+                        cand = cur_cwd / cand
+                    if cand.is_absolute():
+                        anchored = Path(os.path.abspath(str(cand)))
+                        if _is_sensitive_path(str(anchored)):
+                            return True
+                        if anchored not in effective_cwds:
+                            effective_cwds.append(anchored)
+                        cur_cwd = anchored
+            continue
+
+        if _segment_invokes_macos_security(cmd_tokens):
+            return True
+
+        exe = Path(_RAW_QUOTE_BACKSLASH_RE.sub("", exe_raw)).name.lower()
+        if _depth < 2 and exe in ("sh", "bash", "zsh", "dash", "ksh"):
+            for c_idx in range(1, len(cmd_tokens) - 1):
+                flag_tok = cmd_tokens[c_idx]
+                if flag_tok == "-c" or (
+                    flag_tok.startswith("-") and not flag_tok.startswith("--") and flag_tok.endswith("c")
+                ):
+                    if _command_touches_sensitive_path(
+                        cmd_tokens[c_idx + 1],
+                        base_cwd=cur_cwd,
+                        data_dir=data_dir,
+                        home_dir=home_dir,
+                        _depth=_depth + 1,
+                    ):
+                        return True
+                    break
+
+        for arg_tok in cmd_tokens[1:]:
+            if any(ch in arg_tok for ch in _GLOB_META_CHARS) and not (
+                arg_tok.startswith("-") and "/" not in arg_tok and "\\" not in arg_tok
+            ):
+                segment_wildcard_args.append((arg_tok, cur_cwd))
+
+        if exe in (_SHELL_DIR_INSPECT_CMDS | _SHELL_RECURSIVE_OR_ARCHIVE_CMDS):
+            is_recursive, dir_targets = _extract_shell_dir_cmd_targets(exe, cmd_tokens[1:])
+            if not dir_targets and cur_cwd is not None and exe in (
+                _SHELL_DIR_INSPECT_CMDS | _SHELL_PATTERN_SEARCH_CMDS | frozenset({"find", "fd", "tar"})
+            ):
+                dir_targets = [str(cur_cwd)]
+            for target_arg in dir_targets:
+                if _is_credential_container_dir(
+                    target_arg,
+                    base_cwd=cur_cwd,
+                    data_dir=data_dir,
+                    home_dir=home_dir,
+                ):
+                    return True
+                if is_recursive and _is_broad_credential_ancestor_dir(
+                    target_arg,
+                    base_cwd=cur_cwd,
+                    data_dir=data_dir,
+                    home_dir=home_dir,
+                ):
+                    return True
+
+    for pat_tok, pat_cwd in segment_wildcard_args:
+        if _wildcard_token_touches_sensitive(
+            pat_tok,
+            base_cwd=pat_cwd,
+            data_dir=data_dir,
+            home_dir=home_dir,
+        ):
+            return True
 
     shlex_tokens: list[str] = []
     with contextlib.suppress(ValueError):
@@ -722,6 +1461,15 @@ def _command_touches_sensitive_path(cmd: str, *, base_cwd: Path | None = None) -
                 or cleaned.startswith(("~", "."))
                 or cleaned.lower().startswith("file://")
             )
+            if has_path_syntax and any(ch in norm for ch in _GLOB_META_CHARS):
+                for cwd in check_cwds:
+                    if _wildcard_token_touches_sensitive(
+                        cleaned,
+                        base_cwd=cwd,
+                        data_dir=data_dir,
+                        home_dir=home_dir,
+                    ):
+                        return True
             for cwd in check_cwds:
                 try:
                     cand = Path(norm).expanduser()
@@ -1339,7 +2087,7 @@ def _is_mutating_external_cli(cmd: str) -> bool:
         return False
     if _GH_WRITE_SUBCMDS.search(cmd) or _MOMO_CLI_DISCONNECT_RE.search(cmd):
         return True
-    for segment in _SHELL_SEGMENT_SPLIT_RE.split(cmd):
+    for segment in _split_shell_segments(cmd):
         seg = segment.strip()
         if not seg or "lark-cli" not in seg.lower():
             continue
@@ -2118,24 +2866,55 @@ AGY_CHAT_PERMISSION_MODES: frozenset[str] = frozenset({
 })
 
 
+def _hash_workflow_script_file(path_str: str, *, base_cwd: Path) -> tuple[bool, str]:
+    """Return `(ok, sha256_prefix_or_sentinel)` for a `run_workflow` `ScriptPath` file."""
+    norm = _normalize_candidate_path(path_str)
+    if not norm or "\x00" in norm:
+        return False, ""
+    try:
+        cand = Path(norm).expanduser()
+        if not cand.is_absolute():
+            cand = base_cwd / cand
+        resolved = Path(os.path.realpath(str(cand)))
+    except (OSError, ValueError):
+        return False, ""
+    if _is_sensitive_path(str(resolved)):
+        return False, ""
+    try:
+        st = os.stat(str(resolved))
+    except FileNotFoundError:
+        return True, "missing"
+    except OSError:
+        return False, ""
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_WORKFLOW_SCRIPT_BYTES:
+        return False, ""
+    try:
+        data = resolved.read_bytes()
+    except OSError:
+        return False, ""
+    return True, hashlib.sha256(data).hexdigest()[:12]
+
+
 def normalize_chat_permission_mode(raw: Any) -> tuple[str, bool]:
-    """Return `(canonical_mode, was_valid)` safely defaulting to `DEFAULT_AGY_CHAT_PERMISSION_MODE`."""
+    """Return `(canonical_mode, was_valid)`: default to `codex_parity` when unset/empty, fail closed to `strict` on invalid values."""
     if raw is None:
         return DEFAULT_AGY_CHAT_PERMISSION_MODE, True
     if not isinstance(raw, str):
-        return DEFAULT_AGY_CHAT_PERMISSION_MODE, False
+        return "strict", False
     cleaned = raw.strip().lower()
     if not cleaned:
         return DEFAULT_AGY_CHAT_PERMISSION_MODE, True
     if cleaned in AGY_CHAT_PERMISSION_MODES:
         return cleaned, True
-    return DEFAULT_AGY_CHAT_PERMISSION_MODE, False
+    return "strict", False
 
 
 class _GrantAwarePolicyMixin:
-    """Shared single-use confirmation grant & non-persistent `allow_once` helpers."""
+    """Shared single-use confirmation grant, best-effort sensitive guardrail & non-persistent `allow_once` helpers."""
 
     worktree_root: Path
+    data_dir: Path | None
+    _agy_home_dir: Path | None
     grant_store: OneTimeGrantStore | None
     scope_id: str
 
@@ -2166,14 +2945,24 @@ class _GrantAwarePolicyMixin:
     def _has_grant(self, target: str) -> bool:
         if not self.grant_store or not self.scope_id or not target:
             return False
-        if _command_touches_sensitive_path(target, base_cwd=self.worktree_root):
+        if _command_touches_sensitive_path(
+            target,
+            base_cwd=self.worktree_root,
+            data_dir=self.data_dir,
+            home_dir=self._agy_home_dir,
+        ):
             return False
         return self.grant_store.has_grant(self.scope_id, target)
 
     def _try_consume_grant(self, target: str, options: list[dict[str, Any]]) -> PermissionDecision | None:
         if not self.grant_store or not self.scope_id or not target:
             return None
-        if _command_touches_sensitive_path(target, base_cwd=self.worktree_root):
+        if _command_touches_sensitive_path(
+            target,
+            base_cwd=self.worktree_root,
+            data_dir=self.data_dir,
+            home_dir=self._agy_home_dir,
+        ):
             return None
         opt_id = _pick_option_id(options, allow=True)
         if options and opt_id is None:
@@ -2189,7 +2978,15 @@ class _GrantAwarePolicyMixin:
     def _try_consume_all_grants(self, targets: Sequence[str], options: list[dict[str, Any]]) -> PermissionDecision | None:
         if not self.grant_store or not self.scope_id or not targets:
             return None
-        if any(_command_touches_sensitive_path(t, base_cwd=self.worktree_root) for t in targets):
+        if any(
+            _command_touches_sensitive_path(
+                t,
+                base_cwd=self.worktree_root,
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            )
+            for t in targets
+        ):
             return None
         opt_id = _pick_option_id(options, allow=True)
         if options and opt_id is None:
@@ -2248,7 +3045,17 @@ class _GrantAwarePolicyMixin:
         is_shell: bool,
         inline_scripts: Sequence[str],
     ) -> tuple[PermissionDecision | None, str]:
-        """Non-overridable sensitive-credential hard floor shared across all chat & worker policies."""
+        """Best-effort client-side sensitive-credential guardrail shared across chat & worker policies.
+
+        Note: Once arbitrary shell/interpreters are permitted (e.g. `codex_parity`), static client-side
+        inspection cannot exhaustively defeat dynamic variable or interpreter string concatenation;
+        OS-level isolation relies on `--sandbox` and host file permissions.
+        """
+        name = str(tool_call.get("name") or "").strip().lower()
+        kind = str(tool_call.get("kind") or "").strip().lower()
+        is_recursive_search_tool = mcp is None and (name in _RECURSIVE_SEARCH_TOOL_NAMES or kind == "search")
+        is_dir_list_tool = mcp is None and (name in {"list_dir", "ls"} or kind == "list")
+
         if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
             return self._hard_deny(options, f"Blocked tool running in sensitive directory: {tool_cwd.name}"), ""
 
@@ -2257,6 +3064,41 @@ class _GrantAwarePolicyMixin:
                 return self._hard_deny(options, f"Blocked access to sensitive path: {Path(p).name}"), ""
             if is_file_mutation and _is_write_protected_path(p, base_cwd=base_cwd):
                 return self._hard_deny(options, f"Blocked write to protected/sensitive file: {Path(p).name}"), ""
+            if any(ch in p for ch in _GLOB_META_CHARS) and _wildcard_token_touches_sensitive(
+                p,
+                base_cwd=base_cwd,
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            ):
+                return self._hard_deny(options, f"Blocked wildcard access to sensitive path: {Path(p).name}"), ""
+            if (is_dir_list_tool or is_recursive_search_tool) and _is_credential_container_dir(
+                p,
+                base_cwd=base_cwd,
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            ):
+                return self._hard_deny(options, f"Blocked directory inspection on credential container: {Path(p).name}"), ""
+            if is_recursive_search_tool and _is_broad_credential_ancestor_dir(
+                p,
+                base_cwd=base_cwd,
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            ):
+                return self._hard_deny(options, "Blocked recursive search on broad credential ancestor directory."), ""
+
+        if (is_dir_list_tool or is_recursive_search_tool) and not paths and tool_cwd is not None:
+            if _is_credential_container_dir(
+                str(tool_cwd),
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            ):
+                return self._hard_deny(options, f"Blocked directory inspection on credential container: {tool_cwd.name}"), ""
+            if is_recursive_search_tool and _is_broad_credential_ancestor_dir(
+                str(tool_cwd),
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            ):
+                return self._hard_deny(options, "Blocked recursive search on broad credential ancestor directory."), ""
 
         if mcp is not None:
             server, tool, call_args = mcp
@@ -2279,23 +3121,54 @@ class _GrantAwarePolicyMixin:
                         return self._hard_deny(options, f"Blocked MCP access to sensitive path: {Path(p).name}"), ""
 
         for script in inline_scripts:
-            if _command_touches_sensitive_path(script, base_cwd=base_cwd):
+            if _command_touches_sensitive_path(
+                script,
+                base_cwd=base_cwd,
+                data_dir=self.data_dir,
+                home_dir=self._agy_home_dir,
+            ):
                 return (
                     self._hard_deny(
                         options,
-                        "Blocked inline workflow script referencing protected/sensitive path or git internals.",
+                        "Blocked inline workflow script referencing protected/sensitive path or credential command.",
                     ),
                     "",
                 )
 
+        for script_path in _extract_workflow_script_paths(tool_call):
+            resolved_script = _resolve_real_path(script_path, base_cwd=base_cwd)
+            if resolved_script is not None:
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    st = os.stat(str(resolved_script))
+                    if stat.S_ISREG(st.st_mode) and st.st_size <= _MAX_WORKFLOW_SCRIPT_BYTES:
+                        script_text = resolved_script.read_text(encoding="utf-8", errors="ignore")
+                        if _command_touches_sensitive_path(
+                            script_text,
+                            base_cwd=resolved_script.parent,
+                            data_dir=self.data_dir,
+                            home_dir=self._agy_home_dir,
+                        ):
+                            return (
+                                self._hard_deny(
+                                    options,
+                                    "Blocked workflow script file referencing protected/sensitive path or credential command.",
+                                ),
+                                "",
+                            )
+
         cmd = _extract_command_line(tool_call) if (is_shell or _has_explicit_command_input(tool_call)) else ""
         if is_shell and not cmd:
             return self._hard_deny(options, "Empty shell command denied."), ""
-        if cmd and _command_touches_sensitive_path(cmd, base_cwd=base_cwd):
+        if cmd and _command_touches_sensitive_path(
+            cmd,
+            base_cwd=base_cwd,
+            data_dir=self.data_dir,
+            home_dir=self._agy_home_dir,
+        ):
             return (
                 self._hard_deny(
                     options,
-                    "Blocked command referencing protected/sensitive path or git internals.",
+                    "Blocked command referencing protected/sensitive path, Keychain CLI, or credential container.",
                 ),
                 "",
             )
@@ -2308,12 +3181,33 @@ class _GrantAwarePolicyMixin:
         *,
         paths: Sequence[str],
         inline_scripts: Sequence[str],
+        base_cwd: Path,
     ) -> PermissionDecision:
-        """Require digest-bound single-use user confirmation for `run_workflow` script executions."""
-        wf_ref = paths[0] if paths else (str(tool_call.get("title") or "").strip() or "inline-script")
+        """Require content-digest-bound single-use user confirmation for `run_workflow` script executions."""
+        script_paths = _extract_workflow_script_paths(tool_call)
+        wf_ref = (
+            script_paths[0]
+            if script_paths
+            else (paths[0] if paths else (str(tool_call.get("title") or "").strip() or "inline-script"))
+        )
+        digest_parts: list[str] = []
+        for sp in script_paths:
+            ok_hash, file_digest = _hash_workflow_script_file(sp, base_cwd=base_cwd)
+            if not ok_hash:
+                return self._hard_deny(
+                    options,
+                    f"Workflow ScriptPath '{Path(sp).name}' is unreadable, oversized, or not a regular file.",
+                )
+            digest_parts.append(f"file:{file_digest}")
         if inline_scripts:
-            digest = hashlib.sha256("\0".join(inline_scripts).encode("utf-8")).hexdigest()[:12]
-            wf_target = f"run_workflow:{wf_ref}#{digest}"
+            inline_digest = hashlib.sha256("\0".join(inline_scripts).encode("utf-8")).hexdigest()[:12]
+            digest_parts.append(f"inline:{inline_digest}")
+        if len(digest_parts) == 1:
+            single_digest = digest_parts[0].split(":", 1)[1]
+            wf_target = f"run_workflow:{wf_ref}#{single_digest}"
+        elif len(digest_parts) > 1:
+            combined = hashlib.sha256("\0".join(digest_parts).encode("utf-8")).hexdigest()[:12]
+            wf_target = f"run_workflow:{wf_ref}#{combined}"
         else:
             wf_target = f"run_workflow:{wf_ref}"
         if granted := self._try_consume_grant(wf_target, options):
@@ -2330,8 +3224,9 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
     """Permission policy confining Worker & strict-mode Chat writes strictly to an isolated worktree root.
 
     - Permits read-only inspection strictly within `(worktree_root, *allowed_read_roots)` plus
-      non-recursive single-file reads inside AGY's `mcp/momo/` and current session `brain/<session_id>/`
-      runtime cache trees (excluding secrets, directories under `brain/`, and symlinks).
+      single-file reads inside AGY's `mcp/momo/` (with `list_dir` allowed only on `mcp/momo` itself)
+      and current session `brain/<session_id>/` (strictly single-file reads only; no directory
+      listing or recursive search on `brain/`, excluding secrets and symlinks).
     - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath & anchored tool Cwd).
     - Permits `momo-cli` & MoMo host MCP tools (read + optional local MoMo state ops) and strictly
       non-interpreter local worktree utilities (no python/node/awk/sed inline code execution).
@@ -2348,6 +3243,7 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
         allowed_read_roots: Sequence[Path] = (),
         allow_momo_cli_writes: bool = True,
         allow_agy_runtime_cache_reads: bool = True,
+        data_dir: Path | None = None,
         agy_home_dir: Path | None = None,
         agy_session_id: str = "",
         grant_store: OneTimeGrantStore | None = None,
@@ -2358,6 +3254,7 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
         self.allowed_read_roots = tuple(_anchor_dir(r) for r in allowed_read_roots)
         self.allow_momo_cli_writes = allow_momo_cli_writes
         self.allow_agy_runtime_cache_reads = bool(allow_agy_runtime_cache_reads)
+        self.data_dir = _anchor_dir(data_dir) if data_dir is not None else None
         self._agy_home_dir = Path(agy_home_dir) if agy_home_dir is not None else None
         self.agy_session_id = str(agy_session_id or "").strip()
         self.grant_store = grant_store
@@ -2441,6 +3338,7 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                 options,
                 paths=paths,
                 inline_scripts=inline_scripts,
+                base_cwd=base_cwd,
             )
 
         # 1. File edits / writes / deletes: MUST target paths strictly inside worktree_root.
@@ -2729,17 +3627,22 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
 
     Modes:
     - ``"codex_parity"`` (default): Permits non-sensitive tool calls via ``allow_once`` with zero
-      tool-approval popups while enforcing a non-overridable sensitive-credential hard floor.
+      tool-approval popups (including foreground access to shared ``brain/*``, matching Codex parity)
+      while enforcing a best-effort client-side sensitive-credential guardrail.
     - ``"confirm_destructive"``: Permits non-sensitive reads, workspace mutations, MoMo MCP tools,
-      and routine local/read-only CLI commands; escalates irreversible/external destructive commands,
-      mutating external CLIs, foreign MCP tools, ``run_workflow`` scripts, and out-of-workspace
-      writes via ``OneTimeGrantStore``.
+      and routine local/read-only CLI commands; write-protects ``<data>/profile/config.yaml`` against
+      silent self-escalation; escalates irreversible/external destructive commands, mutating external
+      CLIs, foreign MCP tools, ``run_workflow`` scripts (content-digest bound), and out-of-workspace
+      writes via ``OneTimeGrantStore``. For arbitrary shell/interpreters, client-side command
+      inspection is a best-effort guardrail; OS-level boundaries rely on ``--sandbox`` and host
+      process permissions.
 
-    In all modes, sensitive credentials (``api-key``, ``auth.json``, ``momo-bridge.json``,
-    ``connectors/config.json``, ``.env*``, ``.ssh``, ``.aws``, ``.gnupg``, Keychain,
-    ``*.pem``/``*.key``/``*.p12``, ``momo-agent-acp/``, ``antigravity-cli/settings.json``,
-    ``oauth_creds.json``, and symlinks resolving to them) are silently hard-denied
-    (``escalation=None``) and persistent non-``allow_once`` options are NEVER selected.
+    In all modes, known sensitive credentials (``api-key``, ``auth.json``, ``momo-bridge.json``,
+    ``connectors/config.json``, ``relay-*.json``, ``.env*``, ``.ssh``, ``.aws``, ``.gnupg``,
+    Keychain files & macOS ``security`` CLI extraction subcommands, ``*.pem``/``*.key``/``*.p12``,
+    ``momo-agent-acp/``, ``antigravity-cli/settings.json``, ``oauth_creds.json``, wildcard/directory
+    traversal over credential containers/ancestors, and symlinks resolving to them) are silently
+    hard-denied (``escalation=None``) and persistent non-``allow_once`` options are NEVER selected.
     """
 
     def __init__(
@@ -2747,9 +3650,9 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
         worktree_root: Path,
         *,
         mode: str = DEFAULT_AGY_CHAT_PERMISSION_MODE,
-        momo_cli_path: Path | None = None,
-        allowed_read_roots: Sequence[Path] = (),
         allow_momo_cli_writes: bool = True,
+        data_dir: Path | None = None,
+        agy_home_dir: Path | None = None,
         grant_store: OneTimeGrantStore | None = None,
         scope_id: str = "",
     ) -> None:
@@ -2760,9 +3663,9 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
             )
         self.worktree_root = _anchor_dir(worktree_root)
         self.mode = normalized
-        self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
-        self.allowed_read_roots = tuple(_anchor_dir(r) for r in allowed_read_roots)
         self.allow_momo_cli_writes = allow_momo_cli_writes
+        self.data_dir = _anchor_dir(data_dir) if data_dir is not None else None
+        self._agy_home_dir = Path(agy_home_dir) if agy_home_dir is not None else None
         self.grant_store = grant_store
         self.scope_id = str(scope_id or "").strip()
 
@@ -2785,7 +3688,7 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
         is_shell = _is_shell_tool_call(tool_call, mcp=mcp, is_workflow=is_workflow)
         paths = _extract_tool_paths(tool_call)
 
-        # ── Universal sensitive-credential hard floor (all modes, escalation=None) ──
+        # ── Shared best-effort client-side sensitive-credential guardrail (all modes) ──
         denied, cmd = self._evaluate_sensitive_hard_floor(
             tool_call,
             options,
@@ -2831,11 +3734,18 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
                 options,
                 paths=paths,
                 inline_scripts=inline_scripts,
+                base_cwd=base_cwd,
             )
 
         if is_file_mutation:
             if not paths:
                 return self._hard_deny(options, "Mutation tool omitted target path; denied for safety.")
+            for p in paths:
+                if _is_policy_config_path(p, base_cwd=base_cwd, data_dir=self.data_dir):
+                    return self._hard_deny(
+                        options,
+                        "Blocked write to protected MoMo policy config (profile/config.yaml) in confirm_destructive mode.",
+                    )
             outside_paths = [p for p in paths if not _path_is_within(p, self.worktree_root, base_cwd=base_cwd)]
             if outside_paths:
                 if granted := self._try_consume_all_grants(outside_paths, options):
@@ -2850,6 +3760,11 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
             return self._allow_once(options, "File mutation within workspace permitted.")
 
         if is_shell:
+            if _command_mutates_policy_config(cmd, base_cwd=base_cwd, data_dir=self.data_dir):
+                return self._hard_deny(
+                    options,
+                    "Blocked shell mutation of protected MoMo policy config (profile/config.yaml) in confirm_destructive mode.",
+                )
             if _EXTERNAL_OR_DESTRUCTIVE_RE.search(cmd) or _CURL_MUTATING_RE.search(cmd):
                 if granted := self._try_consume_grant(cmd, options):
                     return granted
@@ -2893,6 +3808,7 @@ def build_chat_policy(
     allowed_read_roots: Sequence[Path] = (),
     allow_momo_cli_writes: bool = True,
     allow_agy_runtime_cache_reads: bool = True,
+    data_dir: Path | None = None,
     agy_home_dir: Path | None = None,
     agy_session_id: str = "",
     grant_store: OneTimeGrantStore | None = None,
@@ -2907,6 +3823,7 @@ def build_chat_policy(
             allowed_read_roots=allowed_read_roots,
             allow_momo_cli_writes=allow_momo_cli_writes,
             allow_agy_runtime_cache_reads=allow_agy_runtime_cache_reads,
+            data_dir=data_dir,
             agy_home_dir=agy_home_dir,
             agy_session_id=agy_session_id,
             grant_store=grant_store,
@@ -2915,9 +3832,9 @@ def build_chat_policy(
     return InteractiveChatPolicy(
         worktree_root,
         mode=resolved_mode,
-        momo_cli_path=momo_cli_path,
-        allowed_read_roots=allowed_read_roots,
         allow_momo_cli_writes=allow_momo_cli_writes,
+        data_dir=data_dir,
+        agy_home_dir=agy_home_dir,
         grant_store=grant_store,
         scope_id=scope_id,
     )
