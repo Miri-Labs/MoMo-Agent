@@ -83,7 +83,9 @@ struct SettingsView: View {
                         archive: archive,
                         remoteAgent: remoteAgent,
                         uploader: uploader,
-                        onSpeakersChanged: onSpeakersChanged
+                        onSpeakersChanged: onSpeakersChanged,
+                        sessionWillActivate: earphone.map { runtime in { await runtime.yieldAudioSession() } },
+                        sessionDidDeactivate: earphone.map { runtime in { runtime.reclaimAudioSession() } }
                     )
                 }
             }

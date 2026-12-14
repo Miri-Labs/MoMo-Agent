@@ -3,6 +3,20 @@ import SwiftUI
 import UniformTypeIdentifiers
 import MoMoAgentClient
 import MoMoArchive
+import MoMoAudioDSP
+
+private func makeEnhancedVoiceprintPlayer(rawData: Data) async throws -> AVAudioPlayer {
+    guard SpeechPlaybackPipeline.isEnhancementEnabled else {
+        return try AVAudioPlayer(data: rawData)
+    }
+    let enhanced: Data? = await Task.detached(priority: .userInitiated) {
+        try? EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData: rawData, pipeline: .speechClarity())
+    }.value
+    if let enhanced, let player = try? AVAudioPlayer(data: enhanced, fileTypeHint: AVFileType.wav.rawValue) {
+        return player
+    }
+    return try AVAudioPlayer(data: rawData)
+}
 
 private final class SampleClipPlayerDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     var onFinish: (@Sendable () -> Void)?
@@ -17,6 +31,8 @@ struct SpeakerProfilesView: View {
     var remoteAgent: PhoneRemoteAgent? = nil
     var uploader: AudioUploadCoordinator? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
+    var sessionWillActivate: (() async -> Void)? = nil
+    var sessionDidDeactivate: (() -> Void)? = nil
 
     @State private var macProfiles: [VoiceprintProfile] = []
     @State private var localPeople: [SpeakerProfile] = []
@@ -136,6 +152,8 @@ struct SpeakerProfilesView: View {
                     remoteAgent: remoteAgent,
                     client: client,
                     profile: profile,
+                    sessionWillActivate: sessionWillActivate,
+                    sessionDidDeactivate: sessionDidDeactivate,
                     onChanged: {
                         await reload()
                         await uploader?.syncRemoteTranscriptsFromMac(force: true)
@@ -313,12 +331,21 @@ struct SpeakerProfilesView: View {
         stopListPlayback()
         loadingPlayID = profile.id
         defer { if loadingPlayID == profile.id { loadingPlayID = nil } }
+        var sessionYielded = false
         do {
             let data = try await client.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
+            guard loadingPlayID == profile.id else { return }
+            let player = try await makeEnhancedVoiceprintPlayer(rawData: data)
+            guard loadingPlayID == profile.id else { return }
+            await sessionWillActivate?()
+            sessionYielded = true
+            guard loadingPlayID == profile.id else {
+                sessionDidDeactivate?()
+                return
+            }
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
-            let player = try AVAudioPlayer(data: data)
             let pid = profile.id
             listPlayerDelegate.onFinish = {
                 Task { @MainActor in
@@ -328,20 +355,30 @@ struct SpeakerProfilesView: View {
                 }
             }
             player.delegate = listPlayerDelegate
-            guard player.play() else { return }
+            guard player.play() else {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                sessionDidDeactivate?()
+                return
+            }
             listPlayer = player
             playingProfileID = profile.id
         } catch {
+            if sessionYielded {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                sessionDidDeactivate?()
+            }
             failure = error.localizedDescription
         }
     }
 
     private func stopListPlayback() {
+        loadingPlayID = nil
         listPlayer?.stop()
         listPlayer = nil
         if playingProfileID != nil {
             playingProfileID = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            sessionDidDeactivate?()
         }
     }
 
@@ -459,6 +496,8 @@ private struct MacVoiceprintPersonDetailSheet: View {
     let remoteAgent: PhoneRemoteAgent
     let client: AgentClient
     @State var profile: VoiceprintProfile
+    var sessionWillActivate: (() async -> Void)? = nil
+    var sessionDidDeactivate: (() -> Void)? = nil
     let onChanged: () async -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -719,40 +758,55 @@ private struct MacVoiceprintPersonDetailSheet: View {
         loadingSampleID = sample.id
         error = nil
         defer { if loadingSampleID == sample.id { loadingSampleID = nil } }
+        var sessionYielded = false
         do {
             let data = try await client.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
+            guard loadingSampleID == sample.id else { return }
+            let player = try await makeEnhancedVoiceprintPlayer(rawData: data)
+            guard loadingSampleID == sample.id else { return }
+            await sessionWillActivate?()
+            sessionYielded = true
+            guard loadingSampleID == sample.id else {
+                sessionDidDeactivate?()
+                return
+            }
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
-            let player = try AVAudioPlayer(data: data)
             let sampleID = sample.id
             playerDelegate.onFinish = {
                 Task { @MainActor in
                     if playingSampleID == sampleID {
-                        playingSampleID = nil
-                        samplePlayer = nil
-                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                        stopSamplePlayback()
                     }
                 }
             }
             player.delegate = playerDelegate
             guard player.play() else {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                sessionDidDeactivate?()
                 error = "无法播放音频。"
                 return
             }
             samplePlayer = player
             playingSampleID = sample.id
         } catch {
+            if sessionYielded {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                sessionDidDeactivate?()
+            }
             self.error = error.localizedDescription
         }
     }
 
     private func stopSamplePlayback() {
+        loadingSampleID = nil
         samplePlayer?.stop()
         samplePlayer = nil
         if playingSampleID != nil {
             playingSampleID = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            sessionDidDeactivate?()
         }
     }
 }

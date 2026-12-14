@@ -3,7 +3,21 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 import MoMoAgentClient
+import MoMoAudioDSP
 import MoMoMacSpeech
+
+private func makeEnhancedVoiceprintPlayer(rawData: Data) async throws -> AVAudioPlayer {
+    guard SpeechPlaybackPipeline.isEnhancementEnabled else {
+        return try AVAudioPlayer(data: rawData)
+    }
+    let enhanced: Data? = await Task.detached(priority: .userInitiated) {
+        try? EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData: rawData, pipeline: .speechClarity())
+    }.value
+    if let enhanced, let player = try? AVAudioPlayer(data: enhanced, fileTypeHint: AVFileType.wav.rawValue) {
+        return player
+    }
+    return try AVAudioPlayer(data: rawData)
+}
 
 private final class MacSampleClipDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     var onFinish: (@Sendable () -> Void)?
@@ -450,7 +464,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
         stopPlayback()
         do {
             let data = try await model.fetchVoiceprintSampleAudio(profileID: profileID, sampleID: sampleID)
-            let p = try AVAudioPlayer(data: data)
+            let p = try await makeEnhancedVoiceprintPlayer(rawData: data)
             let pid = profileID
             clipDelegate.onFinish = {
                 Task { @MainActor in
@@ -653,7 +667,7 @@ private struct EditVoiceprintProfileSheet: View {
     private func playSample(_ sample: VoiceprintSample) async {
         do {
             let data = try await model.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
-            let p = try AVAudioPlayer(data: data)
+            let p = try await makeEnhancedVoiceprintPlayer(rawData: data)
             p.play()
             clipPlayer = p
         } catch { self.error = error.localizedDescription }

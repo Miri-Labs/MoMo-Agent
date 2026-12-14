@@ -209,6 +209,8 @@
 		A16D305DEB1E80C1977CC628 /* EarphoneStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DC8F73657B55FB254BD5E98 /* EarphoneStatusView.swift */; };
 		A1A01111FA7FF1FE236801E9 /* DesktopMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1173742A35D700E6FACE7E4E /* DesktopMemory.swift */; };
 		A278E404CA0704E68A45A8AE /* DesktopPreparationProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94F9C6BA6AE0118960A338F0 /* DesktopPreparationProgress.swift */; };
+		A33500020001000100010001 /* MoMoAudioDSP in Frameworks */ = {isa = PBXBuildFile; productRef = A33500010001000100010001 /* MoMoAudioDSP */; };
+		A33500020001000100010002 /* MoMoAudioDSP in Frameworks */ = {isa = PBXBuildFile; productRef = A33500010001000100010002 /* MoMoAudioDSP */; };
 		A546F271360B50DCE64AA649 /* AttachmentPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 513D8E755734D80C5815200D /* AttachmentPresentation.swift */; };
 		A55BCAD92B5F30A71E79B4C5 /* ClientTypography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EF63B479F5C20FCDF1411C0 /* ClientTypography.swift */; };
 		A64A235F8E87D0AC6B53B709 /* ChatMicrophoneRecording.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9DAE6740A6FF13FDFDECE9E /* ChatMicrophoneRecording.swift */; };
@@ -740,6 +742,7 @@
 				F9BBB1214621076B1E06AAB7 /* MoMoLink in Frameworks */,
 				68C179D96930EA5E9BC9A5C3 /* MoMoArchive in Frameworks */,
 				5A1BC6B5EF24A71EDD658328 /* MoMoRecording in Frameworks */,
+				A33500020001000100010001 /* MoMoAudioDSP in Frameworks */,
 				6D9AC1484ABB3F016C6794E2 /* MoMoAgentClient in Frameworks */,
 				81F937C841471B733CEFF3D2 /* MoMoWeb in Frameworks */,
 				92D309EF6CF45BAB3E979C56 /* MoMoAgentRTC in Frameworks */,
@@ -754,6 +757,7 @@
 				EE7D0BDF5CEEEDF9780C3928 /* MoMoAgentClient in Frameworks */,
 				B8862B23C79B4C02CE769519 /* MoMoAgentRTC in Frameworks */,
 				1C08F3BA8880C3163491F73C /* MoMoContracts in Frameworks */,
+				A33500020001000100010002 /* MoMoAudioDSP in Frameworks */,
 				6D1AC3666F89B382F90BEE11 /* MoMoMacSpeech in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1485,6 +1489,7 @@
 				88C298ED947B4BC0DCA3681E /* MoMoLink */,
 				5244ECFD3E73AC3B2653B845 /* MoMoArchive */,
 				E817ED3F1E096CFB47A4C36D /* MoMoRecording */,
+				A33500010001000100010001 /* MoMoAudioDSP */,
 				2E10051AC6C1CF63555010E6 /* MoMoAgentClient */,
 				1B91B02DCF8B9116DC999462 /* MoMoWeb */,
 				B483B927F54A60317D80D67A /* MoMoAgentRTC */,
@@ -1673,6 +1678,7 @@
 				B3FA4D4B6905AEA78046725A /* MoMoAgentClient */,
 				BB0512C74F5869A62ADD69D7 /* MoMoAgentRTC */,
 				01F3E9BFFEB19F1B7238E3F8 /* MoMoContracts */,
+				A33500010001000100010002 /* MoMoAudioDSP */,
 				F73F5F850029A4471F1679D1 /* MoMoMacSpeech */,
 			);
 			productName = MoMoAgentMac;
@@ -3164,6 +3170,14 @@
 		8E5D7FFD0BBAC9BF44FF9253 /* MoMoLink */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = MoMoLink;
+		};
+		A33500010001000100010001 /* MoMoAudioDSP */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MoMoAudioDSP;
+		};
+		A33500010001000100010002 /* MoMoAudioDSP */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MoMoAudioDSP;
 		};
 		B3FA4D4B6905AEA78046725A /* MoMoAgentClient */ = {
 			isa = XCSwiftPackageProductDependency;

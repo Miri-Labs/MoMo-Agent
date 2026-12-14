@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MoMoArchive
+import MoMoAudioDSP
 
 /// The queue owns the player and session. The lock only publishes cancellation; it never covers native calls.
 final class PlaybackAudioSession: @unchecked Sendable {
@@ -133,17 +134,35 @@ final class PlaybackAudioSession: @unchecked Sendable {
             logicalDuration = source.duration
             guard offset.isFinite, offset >= 0, offset < logicalDuration else { throw PlaybackError.unavailable }
             let audio: AVAudioPlayer
-            if source.coversEntireFile {
-                audio = try AVAudioPlayer(contentsOf: part.lease.audioURL)
-            } else if source.canBuildInMemoryWAV {
-                let wav = try source.wavData { [self] in try requireRequested(attempt) }
-                audio = try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
+            if SpeechPlaybackPipeline.isEnhancementEnabled {
+                if source.canBuildInMemoryWAV {
+                    do {
+                        let wav = try source.enhancedWAVData(pipeline: .speechClarity()) { [self] in try requireRequested(attempt) }
+                        audio = try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try requireRequested(attempt)
+                        audio = try makeRawPlayer(for: source, part: part, attempt: attempt)
+                    }
+                } else {
+                    // Stream > 120s segments with O(1) memory while preserving exact frame boundaries.
+                    let clip = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID()).caf")
+                    temporaryClip = clip
+                    do {
+                        try source.writeEnhancedClip(to: clip, pipeline: .speechClarity()) { [self] in try requireRequested(attempt) }
+                        audio = try AVAudioPlayer(contentsOf: clip)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try? FileManager.default.removeItem(at: clip)
+                        temporaryClip = nil
+                        try requireRequested(attempt)
+                        audio = try makeRawPlayer(for: source, part: part, attempt: attempt)
+                    }
+                }
             } else {
-                // A citation must end at its frame boundary in the native player, not at the next UI poll.
-                let clip = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID()).caf")
-                temporaryClip = clip
-                try source.writeClip(to: clip) { [self] in try requireRequested(attempt) }
-                audio = try AVAudioPlayer(contentsOf: clip)
+                audio = try makeRawPlayer(for: source, part: part, attempt: attempt)
             }
             player = audio
             completion.reset(for: audio)
@@ -154,6 +173,21 @@ final class PlaybackAudioSession: @unchecked Sendable {
         } catch {
             stopPlayer()
             throw error
+        }
+    }
+
+    private func makeRawPlayer(for source: PlaybackPCMReader, part: AudioPlaybackPart, attempt: UInt64) throws -> AVAudioPlayer {
+        if source.coversEntireFile {
+            return try AVAudioPlayer(contentsOf: part.lease.audioURL)
+        } else if source.canBuildInMemoryWAV {
+            let wav = try source.wavData { [self] in try requireRequested(attempt) }
+            return try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
+        } else {
+            // A citation must end at its frame boundary in the native player, not at the next UI poll.
+            let clip = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID()).caf")
+            temporaryClip = clip
+            try source.writeClip(to: clip) { [self] in try requireRequested(attempt) }
+            return try AVAudioPlayer(contentsOf: clip)
         }
     }
 

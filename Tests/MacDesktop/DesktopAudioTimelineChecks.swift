@@ -63,6 +63,14 @@ enum DesktopAudioTimelineChecks {
     }
 
     @MainActor
+    private static func waitUntilPlaying(_ player: DesktopRecordingAudioPlayer, timeoutMs: Int = 2_000) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
+        while !player.isPlaying && player.error == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @MainActor
     static func main() async throws {
         // 1. Contiguous chunks & cross-chunk sentence range mapping
         let c0 = try makeChunk(id: "c0", seq: 0, recordedAt: 1_000)
@@ -152,6 +160,7 @@ enum DesktopAudioTimelineChecks {
 
         player.seek(toOffset: 0.4)
         player.togglePlayPause()
+        try await waitUntilPlaying(player)
         precondition(player.isPlaying && player.activeSpanID == "spA")
         player.toggleSpan(id: "spA", startWallClock: 10_000.2, endWallClock: 10_000.9)
         let pausedAt = player.currentTimeSec
@@ -162,12 +171,13 @@ enum DesktopAudioTimelineChecks {
 
         player.toggleSpan(id: "spA", startWallClock: 10_000.2, endWallClock: 10_000.9)
         precondition(player.activeSpanID == "spA")
+        try await waitUntilPlaying(player)
         if player.error == nil {
             precondition(player.isPlaying)
             // Clicking same active span pauses while keeping activeSpanID
             player.toggleSpan(id: "spA", startWallClock: 10_000.2, endWallClock: 10_000.9)
             precondition(!player.isPlaying && player.activeSpanID == "spA")
-            // Clicking a second span switches immediately to spB
+            // Clicking a second span switches immediately to spB (cache hit -> 0 ms synchronous!)
             player.toggleSpan(id: "spB", startWallClock: 10_001.1, endWallClock: 10_001.8)
             precondition(player.isPlaying && player.activeSpanID == "spB")
         }
@@ -178,11 +188,16 @@ enum DesktopAudioTimelineChecks {
 
             player.load(sourceID: "trimmed", chunks: [liveChunk], windowStart: 10_000.5, windowEnd: 10_000.8)
             player.togglePlayPause()
+            try await waitUntilPlaying(player)
             try await Task.sleep(for: .milliseconds(450))
             precondition(!player.isPlaying)
             precondition(abs(player.currentTimeSec - 0.3) < 0.001)
         }
+        // Rapid stop during load must never leave playback running afterward
+        player.load(sourceID: "race", chunks: [liveChunk])
+        player.togglePlayPause()
         player.stop()
+        try await Task.sleep(for: .milliseconds(50))
         precondition(!player.isPlaying && player.activeSpanID == nil)
 
         print("Desktop audio timeline and per-span playback checks passed")

@@ -107,6 +107,8 @@ targets:
         product: MoMoAgentRTC
       - package: MoMoAgentKit
         product: MoMoContracts
+      - package: MoMoAgentKit
+        product: MoMoAudioDSP
       - package: MoMoMacSpeech
         product: MoMoMacSpeech
   MoMoAgent:
@@ -213,6 +215,8 @@ targets:
         product: MoMoArchive
       - package: MoMoAgentKit
         product: MoMoRecording
+      - package: MoMoAgentKit
+        product: MoMoAudioDSP
       - package: MoMoAgentAgentClient
         product: MoMoAgentClient
       - package: MoMoAgentWeb
