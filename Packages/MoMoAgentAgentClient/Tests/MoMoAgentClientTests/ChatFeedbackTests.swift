@@ -1,0 +1,612 @@
+import Foundation
+import XCTest
+@testable import MoMoAgentClient
+
+@MainActor
+final class ChatFeedbackTests: XCTestCase {
+    private func makeStore(_ wire: FeedbackTestWire) async throws -> (RemoteTaskStore, URL, AgentClient, AgentConnection) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://feedback.invalid")!
+        )
+        await wire.configure(connection)
+        let client = try AgentClient(
+            baseURL: connection.baseURL,
+            credential: "fixture-token",
+            assistantID: connection.assistantID,
+            transport: wire
+        )
+        let file = folder.appendingPathComponent("journal.json")
+        return (try RemoteTaskStore(file: file, connection: connection, client: client), file, client, connection)
+    }
+
+    func testBackwardCompatibleDecodingWithoutFeedbackFields() throws {
+        let legacySnapshotJSON = """
+        {
+          "conversation_id": "conv-1",
+          "cursor": 5,
+          "messages": {
+            "data": [
+              {"id": "assistant-1", "seq": 1, "role": "assistant", "content": "你好", "created_at": 1700000000}
+            ],
+            "next_cursor": 1,
+            "has_more": false
+          },
+          "runs": [],
+          "background_work": [],
+          "message_states": {}
+        }
+        """
+        let snapshot = try JSONDecoder().decode(ConversationSnapshot.self, from: Data(legacySnapshotJSON.utf8))
+        XCTAssertNil(snapshot.messageFeedback)
+        XCTAssertNil(snapshot.choiceStates)
+        XCTAssertNil(snapshot.messages.messageFeedback)
+        XCTAssertNil(snapshot.messages.choiceStates)
+        XCTAssertEqual(snapshot.messages.data.count, 1)
+    }
+
+    func testSnapshotPersistencePaginationAndOptimisticFeedbackWithRollback() async throws {
+        let wire = FeedbackTestWire()
+        let (store, file, client, connection) = try await makeStore(wire)
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-20", "seq": 20, "role": "assistant", "content": "最新建议", "created_at": 1734169200.0]
+            ],
+            hasMore: true,
+            messageFeedback: ["assistant-20": "thumbs_up"],
+            choiceStates: [
+                "assistant-20:card-0": [
+                    "message_id": "assistant-20",
+                    "card_key": "card-0",
+                    "card_id": "",
+                    "card_kind": "decision",
+                    "card_topic": "calendar",
+                    "card_title": "加进日历",
+                    "disposition": "decline",
+                    "status": "declined",
+                    "selected_option_ids": [],
+                    "selected_labels": ["不推进"],
+                    "unselected_labels": [],
+                    "reason": "临时改期",
+                    "updated_at": 1734169205.0
+                ]
+            ]
+        )
+        await wire.seedOlderPage(
+            messages: [
+                ["id": "assistant-10", "seq": 10, "role": "assistant", "content": "历史消息", "created_at": 1734169000.0]
+            ],
+            messageFeedback: ["assistant-10": "thumbs_up"],
+            choiceStates: [
+                "assistant-10:card-0": [
+                    "message_id": "assistant-10",
+                    "card_key": "card-0",
+                    "card_kind": "choice",
+                    "disposition": "proceed",
+                    "status": "submitted",
+                    "selected_labels": ["确认保留"]
+                ]
+            ]
+        )
+
+        await store.catchUpInbox()
+        XCTAssertEqual(store.messageFeedback["assistant-20"], "thumbs_up")
+        XCTAssertEqual(store.choiceStates["assistant-20:card-0"]?.reason, "临时改期")
+        XCTAssertTrue(store.hasOlderMessages)
+
+        // Load older page and verify embedded historical feedback merges in.
+        let loaded = await store.loadOlderPage()
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(store.messageFeedback["assistant-10"], "thumbs_up")
+        XCTAssertEqual(store.choiceStates["assistant-10:card-0"]?.status, "submitted")
+
+        // Verify hot-tail persistence restores snapshot feedback across restart.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopened.messageFeedback["assistant-20"], "thumbs_up")
+        XCTAssertEqual(reopened.choiceStates["assistant-20:card-0"]?.status, "declined")
+
+        // Clear thumbs-up succeeds with Idempotency-Key matching operation_id.
+        let opClear = UUID()
+        let cleared = await reopened.setMessageFeedback(messageID: "assistant-20", reaction: nil, operationID: opClear)
+        XCTAssertTrue(cleared)
+        XCTAssertNil(reopened.messageFeedback["assistant-20"])
+        let lastFeedbackReq = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "POST")
+        XCTAssertEqual(lastFeedbackReq?.value(forHTTPHeaderField: "Idempotency-Key"), opClear.uuidString.lowercased())
+
+        // Rollback on failure restores previous state.
+        await wire.setFailNextFeedback(true)
+        let failedSet = await reopened.setMessageFeedback(messageID: "assistant-20", reaction: "thumbs_up")
+        XCTAssertFalse(failedSet)
+        XCTAssertNil(reopened.messageFeedback["assistant-20"], "Failed feedback mutation must roll back optimistic value")
+    }
+
+    func testChoiceProceedMergesRunWithoutDuplicatePostAndDeclineUpdatesReason() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-30", "seq": 30, "role": "assistant", "content": "两个选择", "created_at": 1734169300.0]
+            ],
+            hasMore: false
+        )
+        await store.catchUpInbox()
+
+        // 1. Proceed returns run and seamlessly merges into sharedRuns without posting /conversation/messages.
+        let proceedOp = UUID()
+        let proceedResponse = await store.respondToChoice(
+            ChatChoiceDecisionRequest(
+                messageID: "assistant-30",
+                cardKey: "prop_cal",
+                cardID: "prop_cal",
+                cardKind: "decision",
+                cardTopic: "calendar",
+                cardTitle: "加入日历",
+                disposition: "proceed",
+                selectedOptionIDs: ["proceed"],
+                selectedLabels: ["推进"],
+                replyText: "把联调加入日历",
+                sendReply: true,
+                updateReason: false
+            ),
+            operationID: proceedOp
+        )
+        XCTAssertEqual(proceedResponse?.choiceState?.status, "submitted")
+        XCTAssertEqual(proceedResponse?.run?.runID, "run_momo_choice_1")
+        XCTAssertEqual(store.choiceStates["assistant-30:prop_cal"]?.status, "submitted")
+        XCTAssertTrue(store.sharedRuns.contains(where: { $0.runID == "run_momo_choice_1" && $0.status == "queued" }))
+        let messagePostCount = await wire.countRequests(matching: "/momo/v1/conversation/messages", method: "POST")
+        XCTAssertEqual(messagePostCount, 0, "Proceed must never fire a duplicate /conversation/messages POST")
+        let choiceReq = await wire.lastRequest(matching: "/momo/v1/conversation/choices/respond", method: "POST")
+        XCTAssertEqual(choiceReq?.value(forHTTPHeaderField: "Idempotency-Key"), proceedOp.uuidString.lowercased())
+
+        // 2. Decline + post-decline reason update without triggering chat reply.
+        let declineResponse = await store.respondToChoice(
+            ChatChoiceDecisionRequest(
+                messageID: "assistant-30",
+                cardKey: "card-1",
+                cardKind: "choice",
+                cardTitle: "怎么处理待办",
+                disposition: "decline",
+                selectedLabels: ["先不用"],
+                unselectedLabels: ["保留", "完成"],
+                sendReply: false,
+                updateReason: false
+            )
+        )
+        XCTAssertEqual(declineResponse?.choiceState?.status, "declined")
+        XCTAssertNil(declineResponse?.run)
+        XCTAssertEqual(store.choiceStates["assistant-30:card-1"]?.reason, "")
+
+        let reasonResponse = await store.respondToChoice(
+            ChatChoiceDecisionRequest(
+                messageID: "assistant-30",
+                cardKey: "card-1",
+                cardKind: "choice",
+                cardTitle: "怎么处理待办",
+                disposition: "decline",
+                reason: "我自己改时间",
+                sendReply: false,
+                updateReason: true
+            )
+        )
+        XCTAssertEqual(reasonResponse?.choiceState?.reason, "我自己改时间")
+        XCTAssertEqual(store.choiceStates["assistant-30:card-1"]?.reason, "我自己改时间")
+
+        // 3. Failure rolls back optimistic choice state.
+        await wire.setFailNextChoice(true)
+        let failedChoice = await store.respondToChoice(
+            ChatChoiceDecisionRequest(
+                messageID: "assistant-30",
+                cardKey: "card-2",
+                cardKind: "decision",
+                cardTitle: "失败回滚测试",
+                disposition: "decline"
+            )
+        )
+        XCTAssertNil(failedChoice)
+        XCTAssertNil(store.choiceStates["assistant-30:card-2"])
+    }
+
+    func testResourceChangedChatFeedbackTriggersIncrementalSyncAndClearsRemovedIDs() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-1", "seq": 1, "role": "assistant", "content": "第一条", "created_at": 1734169000.0],
+                ["id": "assistant-2", "seq": 2, "role": "assistant", "content": "第二条", "created_at": 1734169010.0]
+            ],
+            hasMore: false,
+            messageFeedback: ["assistant-1": "thumbs_up"]
+        )
+        await wire.setIncrementalFeedback(
+            messageFeedback: ["assistant-2": "thumbs_up"],
+            clearedMessageIDs: ["assistant-1"],
+            choiceStates: [
+                "assistant-2:card-0": [
+                    "message_id": "assistant-2",
+                    "card_key": "card-0",
+                    "card_kind": "decision",
+                    "disposition": "decline",
+                    "status": "declined",
+                    "reason": "跨端同步原因",
+                    "updated_at": 1734169500.0
+                ]
+            ],
+            serverTs: 1734169500.25
+        )
+        await wire.enqueueDomainEvent(resource: "chat_feedback")
+
+        var invalidated: [ConversationDomainResource] = []
+        store.onResourceInvalidated = { invalidated.append($0) }
+
+        store.foreground()
+        for _ in 0..<100 {
+            if store.feedbackServerTs == 1734169500.25 && store.messageFeedback["assistant-1"] == nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.background()
+
+        XCTAssertTrue(invalidated.contains(.chatFeedback))
+        XCTAssertNil(store.messageFeedback["assistant-1"], "cleared_message_ids must remove stale local reactions")
+        XCTAssertEqual(store.messageFeedback["assistant-2"], "thumbs_up")
+        XCTAssertEqual(store.choiceStates["assistant-2:card-0"]?.reason, "跨端同步原因")
+        XCTAssertEqual(store.feedbackServerTs, 1734169500.25)
+
+        // Second incremental sync passes after_ts query param.
+        await store.refreshConversationFeedbackIncremental()
+        let feedbackGet = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "GET")
+        XCTAssertTrue(feedbackGet?.url?.query?.contains("after_ts=1734169500.250000") == true)
+    }
+
+    func testLearnedPreferencesEndpointsEnforceStrictBodyAndIdempotencyKey() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+
+        let list = try await store.fetchLearnedPreferences()
+        XCTAssertEqual(list.pendingProposals.count, 1)
+        XCTAssertEqual(list.items.count, 1)
+        XCTAssertEqual(list.counts.pending, 1)
+
+        let opDecide = UUID()
+        let decided = try await store.decideLearnedPreferenceProposal(proposalID: "prop_1", action: "approve", operationID: opDecide)
+        XCTAssertTrue(decided.ok)
+        XCTAssertEqual(decided.item?.status, "active")
+        let decideReq = await wire.lastRequest(matching: "/momo/v1/memories/learned-preferences/decide", method: "POST")
+        XCTAssertEqual(decideReq?.value(forHTTPHeaderField: "Idempotency-Key"), opDecide.uuidString.lowercased())
+        let decideKeys = Set((try JSONSerialization.jsonObject(with: decideReq?.httpBody ?? Data()) as? [String: Any] ?? [:]).keys)
+        XCTAssertEqual(decideKeys, ["proposal_id", "action"])
+
+        let opEdit = UUID()
+        let edited = try await store.editLearnedPreference(ruleID: "rule_1", ruleText: "22:00 后不再主动推送复盘", operationID: opEdit)
+        XCTAssertTrue(edited.ok)
+        XCTAssertEqual(edited.item?.userEdited, true)
+        let editReq = await wire.lastRequest(matching: "/momo/v1/memories/learned-preferences/edit", method: "POST")
+        XCTAssertEqual(editReq?.value(forHTTPHeaderField: "Idempotency-Key"), opEdit.uuidString.lowercased())
+        let editKeys = Set((try JSONSerialization.jsonObject(with: editReq?.httpBody ?? Data()) as? [String: Any] ?? [:]).keys)
+        XCTAssertEqual(editKeys, ["rule_id", "rule_text"])
+
+        let opRevoke = UUID()
+        let revoked = try await store.revokeLearnedPreference(ruleID: "rule_1", restore: false, operationID: opRevoke)
+        XCTAssertTrue(revoked.ok)
+        XCTAssertFalse(revoked.restored)
+        let revokeReq = await wire.lastRequest(matching: "/momo/v1/memories/learned-preferences/revoke", method: "POST")
+        XCTAssertEqual(revokeReq?.value(forHTTPHeaderField: "Idempotency-Key"), opRevoke.uuidString.lowercased())
+        let revokeKeys = Set((try JSONSerialization.jsonObject(with: revokeReq?.httpBody ?? Data()) as? [String: Any] ?? [:]).keys)
+        XCTAssertEqual(revokeKeys, ["rule_id", "restore"])
+
+        let restored = try await store.revokeLearnedPreference(ruleID: "rule_1", restore: true)
+        XCTAssertTrue(restored.restored)
+    }
+}
+
+private actor FeedbackTestWire: AgentTransport {
+    private var connection: AgentConnection?
+    private var recordedRequests: [URLRequest] = []
+    private var snapshotMessages: [[String: Any]] = []
+    private var snapshotHasMore = false
+    private var snapshotFeedback: [String: String] = [:]
+    private var snapshotChoices: [String: [String: Any]] = [:]
+    private var olderMessages: [[String: Any]] = []
+    private var olderFeedback: [String: String] = [:]
+    private var olderChoices: [String: [String: Any]] = [:]
+    private var incrementalFeedback: [String: String] = [:]
+    private var incrementalCleared: [String] = []
+    private var incrementalChoices: [String: [String: Any]] = [:]
+    private var incrementalServerTs: Double = 1734169400.0
+    private var pendingDomainResources: [String] = []
+    private var failNextFeedback = false
+    private var failNextChoice = false
+
+    func configure(_ value: AgentConnection) { connection = value }
+    func setFailNextFeedback(_ flag: Bool) { failNextFeedback = flag }
+    func setFailNextChoice(_ flag: Bool) { failNextChoice = flag }
+    func enqueueDomainEvent(resource: String) { pendingDomainResources.append(resource) }
+
+    func seedSnapshot(
+        messages: [[String: Any]],
+        hasMore: Bool,
+        messageFeedback: [String: String] = [:],
+        choiceStates: [String: [String: Any]] = [:]
+    ) {
+        snapshotMessages = messages
+        snapshotHasMore = hasMore
+        snapshotFeedback = messageFeedback
+        snapshotChoices = choiceStates
+    }
+
+    func seedOlderPage(
+        messages: [[String: Any]],
+        messageFeedback: [String: String] = [:],
+        choiceStates: [String: [String: Any]] = [:]
+    ) {
+        olderMessages = messages
+        olderFeedback = messageFeedback
+        olderChoices = choiceStates
+    }
+
+    func setIncrementalFeedback(
+        messageFeedback: [String: String],
+        clearedMessageIDs: [String],
+        choiceStates: [String: [String: Any]],
+        serverTs: Double
+    ) {
+        incrementalFeedback = messageFeedback
+        incrementalCleared = clearedMessageIDs
+        incrementalChoices = choiceStates
+        incrementalServerTs = serverTs
+    }
+
+    func lastRequest(matching path: String, method: String) -> URLRequest? {
+        recordedRequests.last { $0.url?.path == path && ($0.httpMethod ?? "GET") == method }
+    }
+
+    func countRequests(matching path: String, method: String) -> Int {
+        recordedRequests.filter { $0.url?.path == path && ($0.httpMethod ?? "GET") == method }.count
+    }
+
+    func open(_ request: URLRequest) async throws -> AgentByteStream? {
+        recordedRequests.append(request)
+        guard let conn = connection, let url = request.url else {
+            return makeJSONStream(status: 500, body: ["error": ["code": "not_configured", "message": "not configured"]])
+        }
+        let method = request.httpMethod ?? "GET"
+        let path = url.path
+
+        if method == "GET", path == "/momo/v1/conversation" {
+            return makeJSONStream(status: 200, body: [
+                "conversation_id": "conv-main",
+                "session_id": "momo-main-" + conn.assistantID.uuidString.lowercased(),
+                "assistant_id": conn.assistantID.uuidString.lowercased(),
+                "instance_id": conn.instanceID.uuidString.lowercased(),
+                "read_through": 0,
+                "capabilities": [
+                    "shared_conversation": true,
+                    "server_owned_completion": true,
+                    "durable_steering": true,
+                    "independent_chat_while_waiting": true,
+                    "system_push": true,
+                    "conversation_events": true,
+                    "domain_events": true,
+                    "chat_feedback": true,
+                    "message_idempotency": ["supported": true, "durable": true, "retention_seconds": 3600]
+                ]
+            ])
+        }
+
+        if method == "GET", path == "/momo/v1/conversation/snapshot" {
+            let maxSeq = snapshotMessages.compactMap { $0["seq"] as? Int }.max() ?? 0
+            return makeJSONStream(status: 200, body: [
+                "conversation_id": "conv-main",
+                "cursor": max(1, maxSeq),
+                "messages": [
+                    "data": snapshotMessages,
+                    "next_cursor": maxSeq,
+                    "has_more": snapshotHasMore,
+                    "message_feedback": snapshotFeedback,
+                    "choice_states": snapshotChoices
+                ],
+                "runs": [],
+                "background_work": [],
+                "message_states": [:],
+                "message_feedback": snapshotFeedback,
+                "choice_states": snapshotChoices
+            ])
+        }
+
+        if method == "GET", path == "/momo/v1/conversation/messages" {
+            let minSeq = olderMessages.compactMap { $0["seq"] as? Int }.min() ?? 0
+            return makeJSONStream(status: 200, body: [
+                "data": olderMessages,
+                "next_cursor": minSeq,
+                "has_more": false,
+                "message_feedback": olderFeedback,
+                "choice_states": olderChoices
+            ])
+        }
+
+        if method == "GET", path == "/momo/v1/conversation/subscribe" {
+            var frames: [Data] = []
+            let ready = try JSONSerialization.data(withJSONObject: [
+                "conversation_id": "conv-main",
+                "kind": "ready",
+                "head_cursor": 2
+            ])
+            frames.append(Data("data: ".utf8) + ready + Data("\n\n".utf8))
+            for resource in pendingDomainResources {
+                let evt = try JSONSerialization.data(withJSONObject: [
+                    "conversation_id": "conv-main",
+                    "kind": "resource.changed",
+                    "resource": resource
+                ])
+                frames.append(Data("event: resource.changed\ndata: ".utf8) + evt + Data("\n\n".utf8))
+            }
+            pendingDomainResources.removeAll()
+            let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                for frame in frames { continuation.yield(frame) }
+                let sleeper = Task {
+                    try? await Task.sleep(for: .seconds(5))
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in sleeper.cancel() }
+            }
+            return AgentByteStream(status: 200, contentType: "text/event-stream", chunks: chunks)
+        }
+
+        if method == "GET", path == "/momo/v1/conversation/feedback" {
+            return makeJSONStream(status: 200, body: [
+                "message_feedback": incrementalFeedback,
+                "cleared_message_ids": incrementalCleared,
+                "choice_states": incrementalChoices,
+                "server_ts": incrementalServerTs
+            ])
+        }
+
+        if method == "POST", path == "/momo/v1/conversation/feedback" {
+            if failNextFeedback {
+                failNextFeedback = false
+                return makeJSONStream(status: 500, body: ["error": ["code": "boom", "message": "failed"]])
+            }
+            let obj = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            let reaction = obj["reaction"] as? String
+            return makeJSONStream(status: 200, body: [
+                "ok": true,
+                "idempotent": false,
+                "changed": true,
+                "message_id": obj["message_id"] as? String ?? "",
+                "reaction": reaction ?? NSNull(),
+                "updated_at": 1734169350.0
+            ])
+        }
+
+        if method == "POST", path == "/momo/v1/conversation/choices/respond" {
+            if failNextChoice {
+                failNextChoice = false
+                return makeJSONStream(status: 500, body: ["error": ["code": "boom", "message": "failed"]])
+            }
+            let obj = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            let disposition = obj["disposition"] as? String ?? "decline"
+            let status = disposition == "proceed" ? "submitted" : "declined"
+            let choiceState: [String: Any] = [
+                "message_id": obj["message_id"] as? String ?? "",
+                "card_key": obj["card_key"] as? String ?? "",
+                "card_id": obj["card_id"] as? String ?? "",
+                "card_kind": obj["card_kind"] as? String ?? "choice",
+                "card_topic": obj["card_topic"] as? String ?? "",
+                "card_title": obj["card_title"] as? String ?? "",
+                "disposition": disposition,
+                "status": status,
+                "selected_option_ids": obj["selected_option_ids"] as? [String] ?? [],
+                "selected_labels": obj["selected_labels"] as? [String] ?? [],
+                "unselected_labels": obj["unselected_labels"] as? [String] ?? [],
+                "reason": obj["reason"] as? String ?? "",
+                "operation_id": obj["operation_id"] as? String ?? "",
+                "updated_at": 1734169360.0
+            ]
+            var resp: [String: Any] = [
+                "ok": true,
+                "idempotent": false,
+                "changed": true,
+                "already_decided": false,
+                "choice_state": choiceState
+            ]
+            if disposition == "proceed" {
+                resp["run"] = [
+                    "run_id": "run_momo_choice_1",
+                    "status": "queued"
+                ]
+            } else {
+                resp["run"] = NSNull()
+            }
+            return makeJSONStream(status: 200, body: resp)
+        }
+
+        if method == "GET", path == "/momo/v1/memories/learned-preferences" {
+            return makeJSONStream(status: 200, body: [
+                "pending_proposals": [[
+                    "id": "prop_1",
+                    "rule_text": "方案对比先给表格",
+                    "target_file": "LEARNINGS.md",
+                    "category": "thumb",
+                    "source_tag": "来自 3 次赞成",
+                    "evidence_quote": "对比表很清楚",
+                    "status": "pending",
+                    "created_at": 1734169000.0
+                ]],
+                "items": [[
+                    "id": "rule_1",
+                    "rule_text": "22:00 后不推工作复盘",
+                    "target_file": "PROACTIVE_PREFERENCES.md",
+                    "category": "decision",
+                    "status": "active",
+                    "source_tag": "来自不推进说明",
+                    "evidence_quote": "十点后别推了",
+                    "hit_count": 2,
+                    "distinct_days": 2,
+                    "user_edited": false
+                ]],
+                "counts": ["pending": 1, "active": 1, "observing": 0]
+            ])
+        }
+
+        if method == "POST", path == "/momo/v1/memories/learned-preferences/decide" {
+            let obj = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            return makeJSONStream(status: 200, body: [
+                "ok": true,
+                "changed": true,
+                "proposal": ["id": obj["proposal_id"] as? String ?? "", "rule_text": "方案对比先给表格", "status": "approved"],
+                "item": ["id": "rule_new", "rule_text": "方案对比先给表格", "category": "thumb", "status": "active", "source_tag": "来自 3 次赞成"]
+            ])
+        }
+
+        if method == "POST", path == "/momo/v1/memories/learned-preferences/edit" {
+            let obj = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            return makeJSONStream(status: 200, body: [
+                "ok": true,
+                "changed": true,
+                "item": [
+                    "id": obj["rule_id"] as? String ?? "",
+                    "rule_text": obj["rule_text"] as? String ?? "",
+                    "category": "decision",
+                    "status": "active",
+                    "source_tag": "已编辑",
+                    "user_edited": true
+                ]
+            ])
+        }
+
+        if method == "POST", path == "/momo/v1/memories/learned-preferences/revoke" {
+            let obj = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            let restore = obj["restore"] as? Bool ?? false
+            return makeJSONStream(status: 200, body: [
+                "ok": true,
+                "changed": true,
+                "restored": restore,
+                "item": [
+                    "id": obj["rule_id"] as? String ?? "",
+                    "rule_text": "22:00 后不推工作复盘",
+                    "category": "decision",
+                    "status": restore ? "active" : "revoked",
+                    "source_tag": "来自不推进说明"
+                ]
+            ])
+        }
+
+        return makeJSONStream(status: 404, body: ["error": ["code": "not_found", "message": path]])
+    }
+
+    private func makeJSONStream(status: Int, body: [String: Any]) -> AgentByteStream {
+        let data = (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            continuation.yield(data)
+            continuation.finish()
+        }
+        return AgentByteStream(status: status, contentType: "application/json", chunks: chunks)
+    }
+}

@@ -92,6 +92,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.momoagent.android.R
 import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentLink
+import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ConversationWork
 import com.momoagent.android.data.parseAgentLink
@@ -285,6 +286,67 @@ fun ChatScreen(
                 "link" -> value.optString("value").takeIf { it.isNotBlank() }?.let(::openAgentLink)
                 "copy" -> value.optString("value").takeIf { it.isNotBlank() }?.let { copyText(context, it) }
                 "retryMessage" -> value.optString("turnID").takeIf { it.isNotBlank() }?.let(store::retry)
+                "loadOlder" -> {
+                    val sid = value.optString("sessionID")
+                    if (sid.isBlank() || sid == store.connection.assistantID) {
+                        store.loadOlderPage()
+                    }
+                }
+                "quickReply" -> {
+                    val sid = value.optString("sessionID")
+                    val text = value.optString("text").trim()
+                    if (text.isNotEmpty() && text.length <= 2000 && (sid.isBlank() || sid == store.connection.assistantID)) {
+                        store.sendQuickReply(text)
+                    }
+                }
+                "messageFeedback" -> {
+                    val sid = value.optString("sessionID")
+                    val messageID = value.optString("messageID")
+                    if (sid == store.connection.assistantID &&
+                        messageID.isNotEmpty() &&
+                        state.messages.any { it.id == messageID && it.role == "assistant" }
+                    ) {
+                        val reaction = if (value.isNull("reaction")) null else value.optString("reaction").takeIf { it == "thumbs_up" }
+                        store.setMessageFeedback(messageID, reaction)
+                    }
+                }
+                "choiceDecision" -> {
+                    val sid = value.optString("sessionID")
+                    val messageID = value.optString("messageID")
+                    val cardKey = value.optString("cardKey")
+                    val disposition = value.optString("disposition")
+                    if (sid == store.connection.assistantID &&
+                        messageID.isNotEmpty() &&
+                        cardKey.isNotEmpty() &&
+                        disposition in setOf("proceed", "decline", "defer") &&
+                        state.messages.any { it.id == messageID && it.role == "assistant" }
+                    ) {
+                        fun stringList(key: String): List<String> {
+                            val arr = value.optJSONArray(key) ?: return emptyList()
+                            return (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { it.isNotEmpty() } }
+                        }
+                        val operationID = UUID.randomUUID().toString().lowercase()
+                        store.respondToChoice(
+                            ChoiceRespondBody(
+                                operationID = operationID,
+                                messageID = messageID,
+                                cardKey = cardKey,
+                                cardID = value.optString("cardID"),
+                                cardKind = value.optString("cardKind", "choice"),
+                                cardTopic = value.optString("cardTopic"),
+                                cardTitle = value.optString("cardTitle"),
+                                disposition = disposition,
+                                selectedOptionIDs = stringList("selectedOptionIDs"),
+                                selectedLabels = stringList("selectedLabels"),
+                                unselectedLabels = stringList("unselectedLabels"),
+                                replyText = value.optString("replyText"),
+                                reason = value.optString("reason"),
+                                sendReply = value.optBoolean("sendReply", disposition == "proceed"),
+                                updateReason = value.optBoolean("updateReason", false),
+                            ),
+                        )
+                    }
+                }
                 "attachment" -> {
                     val id = value.optString("attachmentID")
                     findAttachment(state, id)?.let { preview = it }

@@ -9,11 +9,15 @@ struct ConversationSnapshot: Decodable, Sendable {
     let backgroundWork: [ConversationWork]
     let messageStates: [String: String]
     let providerNotice: ProviderServiceNotice?
+    let messageFeedback: [String: String]?
+    let choiceStates: [String: ChatChoiceState]?
     enum CodingKeys: String, CodingKey {
         case cursor, messages, runs
         case runsBefore = "runs_before"
         case conversationID = "conversation_id", backgroundWork = "background_work", messageStates = "message_states"
         case providerNotice = "provider_notice"
+        case messageFeedback = "message_feedback"
+        case choiceStates = "choice_states"
     }
 }
 

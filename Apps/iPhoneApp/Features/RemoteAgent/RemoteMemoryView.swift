@@ -1,5 +1,6 @@
 import SwiftUI
 import MoMoAgentClient
+import MoMoContracts
 
 @MainActor @Observable
 final class RemoteMemoryProjection {
@@ -44,6 +45,7 @@ final class RemoteMemoryProjection {
 struct RemoteMemoryView: View {
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
+    var learnedPreferencesRefreshToken: Int = 0
     @Binding var notebookTarget: String?
     var allowsAutoRefresh: () -> Bool = { true }
     var onSelectBriefingCard: ((DreamBriefingCard) -> Void)? = nil
@@ -51,6 +53,7 @@ struct RemoteMemoryView: View {
     @State private var searchQuery = ""
     @State private var expandedFolderIDs: Set<String>? = nil
     @State private var projection = RemoteMemoryProjection()
+    @State private var learnedPreferencesActiveCount: Int? = nil
     @Environment(\.colorScheme) private var scheme
 
     private var vaultTree: MemoryVaultTree {
@@ -139,6 +142,9 @@ struct RemoteMemoryView: View {
                 }
 
                 if visibleTree.isEmpty {
+                    if taskStore != nil && showsLearnedPreferencesRow {
+                        learnedPreferencesDirectoryRow(colors: colors)
+                    }
                     ContentUnavailableView {
                         Label(
                             vaultTree.isEmpty ? String(localized: "还没有记忆") : String(localized: "没有匹配的笔记"),
@@ -170,10 +176,16 @@ struct RemoteMemoryView: View {
                         }
                     }
 
+                    let hasCoreFolder = visibleTree.rootFolders.contains(where: { $0.id == "core" })
+                    if taskStore != nil && showsLearnedPreferencesRow && !hasCoreFolder {
+                        learnedPreferencesDirectoryRow(colors: colors)
+                    }
+
                     ForEach(visibleTree.rootFolders) { rootFolder in
                         let showHeader = !showsSingleFlatCoreOnly
                         let expanded = !showHeader || isFolderExpanded(rootFolder.id)
                         let childRows = expanded ? flattenedSubtreeRows(under: rootFolder, baseDepth: showHeader ? 1 : 0) : []
+                        let showLearnedHere = taskStore != nil && showsLearnedPreferencesRow && rootFolder.id == "core"
 
                         VStack(alignment: .leading, spacing: 4) {
                             if showHeader {
@@ -183,7 +195,7 @@ struct RemoteMemoryView: View {
                                         isExpanded: expanded,
                                         onToggle: { toggleFolder(rootFolder.id) }
                                     )
-                                    if expanded && !childRows.isEmpty {
+                                    if expanded && (!childRows.isEmpty || showLearnedHere) {
                                         Divider()
                                             .overlay(colors.line.opacity(0.6))
                                             .padding(.horizontal, 12)
@@ -193,6 +205,16 @@ struct RemoteMemoryView: View {
 
                             if expanded {
                                 LazyVStack(alignment: .leading, spacing: 2) {
+                                    if showLearnedHere {
+                                        learnedPreferencesDirectoryRow(colors: colors)
+                                            .padding(.leading, showHeader ? 14 : 0)
+                                        if !childRows.isEmpty {
+                                            Divider()
+                                                .overlay(colors.line.opacity(0.45))
+                                                .padding(.leading, 12 + (showHeader ? 14 : 0))
+                                                .padding(.trailing, 12)
+                                        }
+                                    }
                                     ForEach(Array(childRows.enumerated()), id: \.element.id) { idx, row in
                                         VStack(alignment: .leading, spacing: 0) {
                                             switch row {
@@ -274,6 +296,54 @@ struct RemoteMemoryView: View {
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery)) {
             await projection.update(.init(memories: sync.memories, query: trimmedQuery))
         }
+        .task(id: learnedPreferencesRefreshToken) {
+            guard allowsAutoRefresh(), let store = taskStore else { return }
+            if let fetched = try? await store.fetchLearnedPreferences() {
+                learnedPreferencesActiveCount = fetched.counts.active
+            }
+        }
+    }
+
+    private var showsLearnedPreferencesRow: Bool {
+        trimmedQuery.isEmpty
+            || String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle).localizedStandardContains(trimmedQuery)
+    }
+
+    private func learnedPreferencesDirectoryRow(colors: MemoryNotebookPalette) -> some View {
+        NavigationLink {
+            LearnedPreferencesView(
+                store: taskStore,
+                refreshTrigger: learnedPreferencesRefreshToken,
+                onActiveCountChanged: { learnedPreferencesActiveCount = $0 }
+            )
+            .navigationTitle(Text("学到的偏好", bundle: AppLanguage.resourceBundle))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .tabBar)
+        } label: {
+            HStack(alignment: .center, spacing: 10) {
+                Text("学到的偏好", bundle: AppLanguage.resourceBundle)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(colors.ink.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if let count = learnedPreferencesActiveCount, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(colors.secondaryInk.opacity(0.82))
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(colors.secondaryInk.opacity(0.5))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("remote.memoryRow.learnedPreferences")
     }
 
     private static func cleanExcerpt(_ raw: String) -> String {

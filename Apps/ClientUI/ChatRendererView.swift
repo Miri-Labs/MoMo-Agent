@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import OSLog
+import MoMoAgentClient
 import MoMoContracts
 #if os(iOS)
 import UIKit.UIGestureRecognizerSubclass
@@ -43,6 +44,8 @@ struct ChatRendererView: View {
     var onAttachment: (UUID) -> Void = { _ in }
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
+    var onMessageFeedback: (String, String?) -> Void = { _, _ in }
+    var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -73,7 +76,7 @@ struct ChatRendererView: View {
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, messageFeedback: onMessageFeedback, choiceDecision: onChoiceDecision, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -377,6 +380,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let attachment: (UUID) -> Void
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
+    let messageFeedback: (String, String?) -> Void
+    let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
 
@@ -388,6 +393,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.attachment = attachment
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
+        coordinator.onMessageFeedback = messageFeedback
+        coordinator.onChoiceDecision = choiceDecision
         coordinator.onLoadOlder = loadOlder
         coordinator.onDismissKeyboard = dismissKeyboard
         if let composerScroll {
@@ -480,6 +487,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.attachment = attachment
         context.coordinator.retryMessage = retryMessage
         context.coordinator.quickReply = quickReply
+        context.coordinator.onMessageFeedback = messageFeedback
+        context.coordinator.onChoiceDecision = choiceDecision
         context.coordinator.onLoadOlder = loadOlder
         context.coordinator.onDismissKeyboard = dismissKeyboard
         if let composerScroll {
@@ -609,6 +618,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var attachment: (UUID) -> Void = { _ in }
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
+    var onMessageFeedback: (String, String?) -> Void = { _, _ in }
+    var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     var rendered: () -> Void = {}
@@ -629,6 +640,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     #else
     fileprivate var pendingMacCopyText: String?
     fileprivate var pendingMacCodeText: String?
+    fileprivate var pendingMacFeedbackTarget: (messageID: String, nextReaction: String?)?
     #endif
     fileprivate var lastAppliedDark: Bool?
     #if os(iOS)
@@ -788,6 +800,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
               previous.snapshot.hasOlderMessages == next.snapshot.hasOlderMessages,
               previous.snapshot.loadingOlderMessages == next.snapshot.loadingOlderMessages,
               previous.snapshot.olderMessagesError == next.snapshot.olderMessagesError,
+              previous.snapshot.messageFeedback == next.snapshot.messageFeedback,
+              previous.snapshot.choiceStates == next.snapshot.choiceStates,
               previous.snapshot.messages.count == next.snapshot.messages.count,
               let prevLast = previous.snapshot.messages.last,
               let nextLast = next.snapshot.messages.last,
@@ -964,6 +978,47 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                let snapshot = pending?.snapshot ?? sent?.snapshot,
                value["sessionID"] == snapshot.sessionID {
                 quickReply(rawText)
+            }
+        case "messageFeedback":
+            if let value = body["value"] as? [String: Any],
+               let sessionID = value["sessionID"] as? String,
+               let messageID = value["messageID"] as? String,
+               !messageID.isEmpty,
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               sessionID == snapshot.sessionID,
+               snapshot.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state == "complete" }) {
+                let rawReaction = value["reaction"] as? String
+                let reaction: String? = (rawReaction == "thumbs_up") ? "thumbs_up" : nil
+                onMessageFeedback(messageID, reaction)
+            }
+        case "choiceDecision":
+            if let value = body["value"] as? [String: Any],
+               let sessionID = value["sessionID"] as? String,
+               let messageID = value["messageID"] as? String,
+               let cardKey = value["cardKey"] as? String,
+               let disposition = value["disposition"] as? String,
+               !messageID.isEmpty, !cardKey.isEmpty,
+               ["proceed", "decline", "defer"].contains(disposition),
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               sessionID == snapshot.sessionID,
+               snapshot.messages.contains(where: { $0.id == messageID && $0.role == "assistant" }) {
+                let request = ChatChoiceDecisionRequest(
+                    messageID: messageID,
+                    cardKey: cardKey,
+                    cardID: (value["cardID"] as? String) ?? "",
+                    cardKind: (value["cardKind"] as? String) ?? "choice",
+                    cardTopic: (value["cardTopic"] as? String) ?? "",
+                    cardTitle: (value["cardTitle"] as? String) ?? "",
+                    disposition: disposition,
+                    selectedOptionIDs: (value["selectedOptionIDs"] as? [String]) ?? [],
+                    selectedLabels: (value["selectedLabels"] as? [String]) ?? [],
+                    unselectedLabels: (value["unselectedLabels"] as? [String]) ?? [],
+                    replyText: (value["replyText"] as? String) ?? "",
+                    reason: (value["reason"] as? String) ?? "",
+                    sendReply: (value["sendReply"] as? Bool) ?? (disposition == "proceed"),
+                    updateReason: (value["updateReason"] as? Bool) ?? false
+                )
+                onChoiceDecision(request)
             }
         case "loadOlder":
             if let value = body["value"] as? [String: Any],
@@ -1294,18 +1349,48 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
         var copyText: String? = nil
         var codeText: String? = nil
+        var hitMessageID = ""
+        var hitIsUser = true
         if let pressed = pressedBubble, pressed.timestamp.duration(to: .now) < .milliseconds(700), pressed.hit, !pressed.copyText.isEmpty {
             copyText = pressed.copyText
             codeText = pressed.codeText.isEmpty ? nil : pressed.codeText
+            hitMessageID = pressed.messageID
+            hitIsUser = pressed.isUser
         } else if let region = bubbleRegions.first(where: { $0.viewportRect.insetBy(dx: -4, dy: -4).contains(vpPoint) }) {
             copyText = region.copyText
             codeText = region.codeBlocks.first(where: { $0.viewportRect.contains(vpPoint) })?.text
+            hitMessageID = region.messageID
+            hitIsUser = region.isUser
+        }
+
+        pendingMacFeedbackTarget = nil
+        let activeSnapshot = pending?.snapshot ?? sent?.snapshot
+        let canFeedback = !hitIsUser && !hitMessageID.isEmpty
+            && !hitMessageID.hasPrefix("outgoing-")
+            && !hitMessageID.hasPrefix("local-")
+            && !hitMessageID.hasSuffix(":streaming")
+            && (activeSnapshot?.messages.contains(where: { $0.id == hitMessageID && $0.role == "assistant" && $0.state == "complete" }) == true)
+        let makeFeedbackMenuItem: () -> NSMenuItem? = { [weak self] in
+            guard let self, canFeedback else { return nil }
+            let isLiked = activeSnapshot?.messageFeedback[hitMessageID] == "thumbs_up"
+            self.pendingMacFeedbackTarget = (hitMessageID, isLiked ? nil : "thumbs_up")
+            let item = NSMenuItem(
+                title: isLiked ? String(localized: "取消赞成", bundle: AppLanguage.resourceBundle) : String(localized: "赞成", bundle: AppLanguage.resourceBundle),
+                action: #selector(toggleMacMessageFeedback(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.image = NSImage(systemSymbolName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup", accessibilityDescription: nil)
+            return item
         }
 
         if hasNativeSelectionCopy {
             if let copyText {
                 pendingMacCopyText = copyText
                 menu.addItem(.separator())
+                if let feedbackItem = makeFeedbackMenuItem() {
+                    menu.addItem(feedbackItem)
+                }
                 let fullItem = NSMenuItem(title: String(localized: "拷贝整条消息", bundle: AppLanguage.resourceBundle),
                                           action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
                 fullItem.target = self
@@ -1317,6 +1402,10 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
         menu.removeAllItems()
         guard let copyText else { return }
+        if let feedbackItem = makeFeedbackMenuItem() {
+            menu.addItem(feedbackItem)
+            menu.addItem(.separator())
+        }
         pendingMacCopyText = copyText
         let copyItem = NSMenuItem(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),
                                   action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
@@ -1331,6 +1420,12 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             codeItem.target = self
             codeItem.image = NSImage(systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: nil)
             menu.addItem(codeItem)
+        }
+    }
+
+    @objc private func toggleMacMessageFeedback(_ sender: Any?) {
+        if let target = pendingMacFeedbackTarget {
+            onMessageFeedback(target.messageID, target.nextReaction)
         }
     }
 
@@ -1361,18 +1456,36 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         let copyText = hit.copyText
         let codeText = hit.codeText
         let messageID = hit.messageID
-        let canRegenerate = (pending?.snapshot.canRegenerate == true) && (pending?.snapshot.busy == false) && !hit.isUser && !messageID.isEmpty
+        let activeSnapshot = pending?.snapshot ?? sent?.snapshot
+        let canRegenerate = (activeSnapshot?.canRegenerate == true) && (activeSnapshot?.busy == false) && !hit.isUser && !messageID.isEmpty
+        let canFeedback = !hit.isUser && !messageID.isEmpty
+            && !messageID.hasPrefix("outgoing-")
+            && !messageID.hasPrefix("local-")
+            && !messageID.hasSuffix(":streaming")
+            && (activeSnapshot?.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state == "complete" }) == true)
+        let isLiked = activeSnapshot?.messageFeedback[messageID] == "thumbs_up"
 
         // Pre-warm exact DOM glyph boxes while the user inspects the context menu so tapping "选择文本" activates in <1ms.
         prefetchBubbleSelectionLayout(hitID)
 
         return UIContextMenuConfiguration(identifier: hitID as NSString, previewProvider: nil) { [weak self] _ in
-            var actions: [UIMenuElement] = [
+            var actions: [UIMenuElement] = []
+            if canFeedback {
+                actions.append(
+                    UIAction(
+                        title: isLiked ? String(localized: "取消赞成", bundle: AppLanguage.resourceBundle) : String(localized: "赞成", bundle: AppLanguage.resourceBundle),
+                        image: UIImage(systemName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                    ) { [weak self] _ in
+                        self?.onMessageFeedback(messageID, isLiked ? nil : "thumbs_up")
+                    }
+                )
+            }
+            actions.append(
                 UIAction(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),
                          image: UIImage(systemName: "doc.on.doc")) { _ in
                     ChatWebCoordinator.copyTextToPasteboard(copyText)
                 }
-            ]
+            )
             if let codeText, !codeText.isEmpty {
                 actions.append(
                     UIAction(title: String(localized: "拷贝代码", bundle: AppLanguage.resourceBundle),

@@ -121,6 +121,14 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var cachedDisplayMessages: (revision: UInt64, items: [ConversationMessage])?
     @ObservationIgnored private var cachedTaskActivity: (tasksRev: UInt64, displayRev: UInt64, workRev: UInt64, waitingForReply: Bool, hasActiveTask: Bool)?
     public private(set) var sharedRunReplies: [String: RemoteReply] = [:]
+    public private(set) var messageFeedback: [String: String] = [:]
+    public private(set) var choiceStates: [String: ChatChoiceState] = [:]
+    @ObservationIgnored public private(set) var feedbackServerTs: Double? = nil
+    @ObservationIgnored private var feedbackRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var feedbackRefreshPending = false
+    @ObservationIgnored private var feedbackMutationCounter: UInt64 = 0
+    @ObservationIgnored private var pendingFeedbackMutations: [String: UInt64] = [:]
+    @ObservationIgnored private var pendingChoiceMutations: [String: UInt64] = [:]
     public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
     public private(set) var providerNotice: ProviderServiceNotice?
@@ -794,6 +802,8 @@ public final class RemoteTaskStore {
         var pendingCancellations: [String: Cancellation]? = nil
         var pendingReports: [String: UUID]? = nil
         var recoveredSupplements: Set<String>? = nil
+        var messageFeedback: [String: String]? = nil
+        var choiceStates: [String: ChatChoiceState]? = nil
     }
 
     public init(file: URL, connection: AgentConnection, client: AgentClient, now: @escaping () -> Date = Date.init) throws {
@@ -964,6 +974,8 @@ public final class RemoteTaskStore {
             snapshotRunsBefore = saved.snapshotRunsBefore
             sharedRuns = resolvedSharedRuns; backgroundWork = resolvedBackgroundWork
             workOverview = saved.workOverview
+            messageFeedback = saved.messageFeedback ?? [:]
+            choiceStates = saved.choiceStates ?? [:]
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
             if migratedLegacyPrefix { try persist(tasks: tasks, draft: draft) }
             else if compactedOnInit { scheduleCheckpointSave() }
@@ -1628,6 +1640,7 @@ public final class RemoteTaskStore {
                         let previous = messages
                         do { try mergeConversationMessages(page.data, fromHistory: true) }
                         catch { messages = previous; messageCursor = after; throw error }
+                        mergeEmbeddedFeedback(from: page)
                         let saved = persistInBackground()
                         outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, saved)
                         clearPendingNotificationIfSatisfied()
@@ -1687,6 +1700,8 @@ public final class RemoteTaskStore {
         notificationCatchUp?.cancel(); notificationCatchUp = nil; notificationCatchUpID = nil
         retryNotificationAfterRead = false
         snapshotRunHistory?.cancel(); snapshotRunHistory = nil
+        feedbackRefreshTask?.cancel(); feedbackRefreshTask = nil
+        feedbackRefreshPending = false
         isLoadingOlderMessages = false
         warming?.cancel(); warming = nil
         lifetime = UUID()
@@ -1936,6 +1951,7 @@ public final class RemoteTaskStore {
                 let known = Set(messages.map(\.id))
                 messages += page.data.filter { !known.contains($0.id) }
                 messages.sort { $0.seq < $1.seq }; messageCursor = page.nextCursor
+                mergeEmbeddedFeedback(from: page)
                 do { try persist(tasks: tasks, draft: draft) }
                 catch { messages = oldMessages; messageCursor = oldCursor; return }
                 if !page.hasMore { initialMessagesSynced = true; break }
@@ -2039,6 +2055,251 @@ public final class RemoteTaskStore {
         let detail = try await client.workDetail(id: id)
         for item in detail.attachments { cachedWorkAttachments[item.id] = item }
         return detail
+    }
+
+    @discardableResult
+    public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID()) async -> Bool {
+        let trimmedID = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return false }
+        let normalized: String? = (reaction == "thumbs_up") ? "thumbs_up" : nil
+        let previous = messageFeedback[trimmedID]
+        feedbackMutationCounter &+= 1
+        let token = feedbackMutationCounter
+        pendingFeedbackMutations[trimmedID] = token
+        if let normalized {
+            messageFeedback[trimmedID] = normalized
+        } else {
+            messageFeedback.removeValue(forKey: trimmedID)
+        }
+        do {
+            let response = try await request(source: "messageFeedback") {
+                try await client.setMessageFeedback(messageID: trimmedID, reaction: normalized, operationID: operationID)
+            }
+            if pendingFeedbackMutations[trimmedID] == token {
+                pendingFeedbackMutations.removeValue(forKey: trimmedID)
+                if let confirmed = response.reaction, !confirmed.isEmpty {
+                    messageFeedback[trimmedID] = confirmed
+                } else {
+                    messageFeedback.removeValue(forKey: trimmedID)
+                }
+                scheduleCheckpointSave()
+            }
+            return true
+        } catch {
+            if pendingFeedbackMutations[trimmedID] == token {
+                pendingFeedbackMutations.removeValue(forKey: trimmedID)
+                if let previous {
+                    messageFeedback[trimmedID] = previous
+                } else {
+                    messageFeedback.removeValue(forKey: trimmedID)
+                }
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public func respondToChoice(
+        _ decision: ChatChoiceDecisionRequest,
+        operationID: UUID = UUID()
+    ) async -> ChoiceRespondResponse? {
+        guard !decision.messageID.isEmpty, !decision.cardKey.isEmpty else { return nil }
+        let stateKey = "\(decision.messageID):\(decision.cardKey)"
+        let previous = choiceStates[stateKey]
+        feedbackMutationCounter &+= 1
+        let token = feedbackMutationCounter
+        pendingChoiceMutations[stateKey] = token
+        let optimisticStatus = decision.disposition == "proceed" ? "submitted" : "declined"
+        let optimistic = ChatChoiceState(
+            messageID: decision.messageID,
+            cardKey: decision.cardKey,
+            cardID: decision.cardID.isEmpty ? (previous?.cardID ?? "") : decision.cardID,
+            cardKind: decision.cardKind.isEmpty ? (previous?.cardKind ?? "choice") : decision.cardKind,
+            cardTopic: decision.cardTopic.isEmpty ? (previous?.cardTopic ?? "") : decision.cardTopic,
+            cardTitle: decision.cardTitle.isEmpty ? (previous?.cardTitle ?? "") : decision.cardTitle,
+            disposition: decision.updateReason ? (previous?.disposition ?? decision.disposition) : decision.disposition,
+            status: decision.updateReason ? (previous?.status ?? optimisticStatus) : optimisticStatus,
+            selectedOptionIDs: decision.updateReason ? (previous?.selectedOptionIDs ?? decision.selectedOptionIDs) : decision.selectedOptionIDs,
+            selectedLabels: decision.updateReason ? (previous?.selectedLabels ?? decision.selectedLabels) : decision.selectedLabels,
+            unselectedLabels: decision.updateReason ? (previous?.unselectedLabels ?? decision.unselectedLabels) : decision.unselectedLabels,
+            reason: decision.updateReason ? decision.reason : (decision.disposition == "proceed" ? "" : decision.reason),
+            replyMessageID: previous?.replyMessageID,
+            operationID: operationID.uuidString.lowercased(),
+            updatedAt: now().timeIntervalSince1970
+        )
+        choiceStates[stateKey] = optimistic
+        do {
+            let response = try await request(source: "choiceRespond") {
+                try await client.respondToChoice(decision, operationID: operationID)
+            }
+            if pendingChoiceMutations[stateKey] == token {
+                pendingChoiceMutations.removeValue(forKey: stateKey)
+                if let authoritative = response.choiceState {
+                    choiceStates[stateKey] = authoritative
+                }
+            }
+            if let run = response.run, !run.runID.isEmpty {
+                _ = try? applyLiveRun(run)
+                if subscription == nil {
+                    await receiveSharedMessages()
+                }
+            }
+            scheduleCheckpointSave()
+            return response
+        } catch {
+            if pendingChoiceMutations[stateKey] == token {
+                pendingChoiceMutations.removeValue(forKey: stateKey)
+                if let previous {
+                    choiceStates[stateKey] = previous
+                } else {
+                    choiceStates.removeValue(forKey: stateKey)
+                }
+            }
+            return nil
+        }
+    }
+
+    public func refreshConversationFeedbackIncremental() async {
+        guard canContactServer, !serverIsThrottling else { return }
+        let generation = lifetime
+        do {
+            let snap = try await request(source: "feedbackSync", bestEffort: true) {
+                try await client.fetchConversationFeedback(afterTs: feedbackServerTs)
+            }
+            guard generation == lifetime else { return }
+            var changed = false
+            for (mid, reaction) in snap.messageFeedback where pendingFeedbackMutations[mid] == nil {
+                if messageFeedback[mid] != reaction {
+                    messageFeedback[mid] = reaction
+                    changed = true
+                }
+            }
+            for clearedID in snap.clearedMessageIDs where pendingFeedbackMutations[clearedID] == nil {
+                if messageFeedback.removeValue(forKey: clearedID) != nil {
+                    changed = true
+                }
+            }
+            for (key, state) in snap.choiceStates where pendingChoiceMutations[key] == nil {
+                if choiceStates[key] != state {
+                    choiceStates[key] = state
+                    changed = true
+                }
+            }
+            if let ts = snap.serverTs {
+                feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+            }
+            if changed {
+                scheduleCheckpointSave()
+            }
+        } catch {
+            // Best-effort sync; next snapshot or invalidation reconciles cleanly.
+        }
+    }
+
+    private func scheduleIncrementalFeedbackRefresh() {
+        if feedbackRefreshTask != nil {
+            feedbackRefreshPending = true
+            return
+        }
+        let generation = lifetime
+        feedbackRefreshTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.lifetime == generation {
+                    self.feedbackRefreshTask = nil
+                    self.feedbackRefreshPending = false
+                }
+            }
+            guard let self else { return }
+            repeat {
+                self.feedbackRefreshPending = false
+                await self.refreshConversationFeedbackIncremental()
+            } while self.feedbackRefreshPending && !Task.isCancelled && self.lifetime == generation
+        }
+    }
+
+    private func mergeEmbeddedFeedback(from page: ConversationPage) {
+        if let incomingFeedback = page.messageFeedback {
+            for (mid, reaction) in incomingFeedback where pendingFeedbackMutations[mid] == nil {
+                if messageFeedback[mid] != reaction {
+                    messageFeedback[mid] = reaction
+                }
+            }
+        }
+        if let incomingChoices = page.choiceStates {
+            for (key, state) in incomingChoices where pendingChoiceMutations[key] == nil {
+                if choiceStates[key] != state {
+                    choiceStates[key] = state
+                }
+            }
+        }
+    }
+
+    private func applySnapshotFeedback(
+        messageFeedback incomingFeedback: [String: String]?,
+        choiceStates incomingChoices: [String: ChatChoiceState]?,
+        pageMessageIDs: Set<String>
+    ) {
+        if let incomingFeedback {
+            var nextFeedback = messageFeedback
+            for id in pageMessageIDs where pendingFeedbackMutations[id] == nil {
+                if let reaction = incomingFeedback[id] {
+                    nextFeedback[id] = reaction
+                } else {
+                    nextFeedback.removeValue(forKey: id)
+                }
+            }
+            for (id, reaction) in incomingFeedback where pendingFeedbackMutations[id] == nil {
+                nextFeedback[id] = reaction
+            }
+            if nextFeedback != messageFeedback {
+                messageFeedback = nextFeedback
+            }
+        }
+        if let incomingChoices {
+            var nextChoices = choiceStates
+            for (key, state) in incomingChoices where pendingChoiceMutations[key] == nil {
+                nextChoices[key] = state
+            }
+            if nextChoices != choiceStates {
+                choiceStates = nextChoices
+            }
+        }
+    }
+
+    public func fetchLearnedPreferences() async throws -> LearnedPreferencesResponse {
+        try await request(source: "learnedPreferences") {
+            try await client.fetchLearnedPreferences()
+        }
+    }
+
+    public func decideLearnedPreferenceProposal(
+        proposalID: String,
+        action: String,
+        operationID: UUID = UUID()
+    ) async throws -> LearnedPreferenceDecideResponse {
+        try await request(source: "learnedPreferencesDecide") {
+            try await client.decideLearnedPreferenceProposal(proposalID: proposalID, action: action, operationID: operationID)
+        }
+    }
+
+    public func editLearnedPreference(
+        ruleID: String,
+        ruleText: String,
+        operationID: UUID = UUID()
+    ) async throws -> LearnedPreferenceEditResponse {
+        try await request(source: "learnedPreferencesEdit") {
+            try await client.editLearnedPreference(ruleID: ruleID, ruleText: ruleText, operationID: operationID)
+        }
+    }
+
+    public func revokeLearnedPreference(
+        ruleID: String,
+        restore: Bool = false,
+        operationID: UUID = UUID()
+    ) async throws -> LearnedPreferenceRevokeResponse {
+        try await request(source: "learnedPreferencesRevoke") {
+            try await client.revokeLearnedPreference(ruleID: ruleID, restore: restore, operationID: operationID)
+        }
     }
     private func cancel(id: String, generation: Int, targetRunID: String? = nil) async {
         if pendingCancellations[id] == nil { pendingCancellations[id] = Cancellation(operationID: UUID(), generation: generation, targetRunID: targetRunID) }
@@ -2603,6 +2864,7 @@ public final class RemoteTaskStore {
         let oldReplies = sharedRunReplies, oldRecovered = recoveredSupplements
         let oldCursor = eventCursor, oldMessageCursor = messageCursor, oldBefore = olderMessagesBefore
         let oldRunsBefore = snapshotRunsBefore
+        let oldMessageFeedback = messageFeedback, oldChoiceStates = choiceStates
         do {
             let snapshotMin = value.messages.data.map(\.seq).min()
             let localBridgesSnapshot = !oldMessages.isEmpty && snapshotMin != nil && oldMessageCursor >= snapshotMin! - 1
@@ -2693,6 +2955,13 @@ public final class RemoteTaskStore {
                 pruneSharedRunReplies()
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
+            let snapshotFeedback = value.messageFeedback ?? value.messages.messageFeedback
+            let snapshotChoices = value.choiceStates ?? value.messages.choiceStates
+            applySnapshotFeedback(
+                messageFeedback: snapshotFeedback,
+                choiceStates: snapshotChoices,
+                pageMessageIDs: Set(value.messages.data.map(\.id))
+            )
             if !preservingReplay { eventCursor = value.cursor }
             snapshotRunsBefore = value.runsBefore
             if persistImmediately {
@@ -2708,6 +2977,7 @@ public final class RemoteTaskStore {
             sharedRunReplies = oldReplies; recoveredSupplements = oldRecovered
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
             snapshotRunsBefore = oldRunsBefore
+            messageFeedback = oldMessageFeedback; choiceStates = oldChoiceStates
             throw error
         }
         finishConfirmedPost()
@@ -2772,6 +3042,9 @@ public final class RemoteTaskStore {
         if value.kind == "resource.changed" {
             liveConnectionConfirmed()
             if let raw = value.resource, let resource = ConversationDomainResource(rawValue: raw) {
+                if resource == .chatFeedback {
+                    scheduleIncrementalFeedbackRefresh()
+                }
                 onResourceInvalidated?(resource)
             }
             return
@@ -2921,6 +3194,7 @@ public final class RemoteTaskStore {
                     throw StoreError.invalidResponse
                 }
                 try self.mergeConversationMessages(page.data, fromHistory: true)
+                self.mergeEmbeddedFeedback(from: page)
                 self.olderMessagesBefore = page.hasMore ? page.nextCursor : nil
                 self.olderMessagesError = nil
                 return page.data.isEmpty ? .reachedBeginning : .loaded
@@ -3102,6 +3376,9 @@ public final class RemoteTaskStore {
                 pendingCancellations: pendingCancellations
             )
             : sharedRuns
+        let persistedMessageIDs = Set(persistedMessages.map(\.id))
+        let persistedFeedback = messageFeedback.filter { persistedMessageIDs.contains($0.key) }
+        let persistedChoices = choiceStates.filter { persistedMessageIDs.contains($0.value.messageID) }
         let doc = Document(
             connection: connection,
             sessionID: sessionID,
@@ -3123,7 +3400,9 @@ public final class RemoteTaskStore {
             steeringTarget: effectiveSteering,
             pendingCancellations: pendingCancellations,
             pendingReports: pendingReports,
-            recoveredSupplements: persistedRecoveredSupplements
+            recoveredSupplements: persistedRecoveredSupplements,
+            messageFeedback: persistedFeedback.isEmpty ? nil : persistedFeedback,
+            choiceStates: persistedChoices.isEmpty ? nil : persistedChoices
         )
         return (doc, sanitizedTasks, gen, docDraftRev, docOutboxRev)
     }

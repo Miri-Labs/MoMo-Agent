@@ -39,6 +39,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
         var delivery: String? = nil
         var deliveryError: String? = nil
         var deliveryAction: String? = nil
+        var reaction: String? = nil
     }
     let sessionID: String
     let locale: String
@@ -53,6 +54,8 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
     var hasOlderMessages = false
     var loadingOlderMessages = false
     var olderMessagesError: String? = nil
+    var messageFeedback: [String: String] = [:]
+    var choiceStates: [String: ChatChoiceState] = [:]
     let readingPosition: ChatReadingPosition?
 
     func isSameSessionRenderEquivalent(to other: ChatRenderSnapshot) -> Bool {
@@ -69,6 +72,8 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             && hasOlderMessages == other.hasOlderMessages
             && loadingOlderMessages == other.loadingOlderMessages
             && olderMessagesError == other.olderMessagesError
+            && messageFeedback == other.messageFeedback
+            && choiceStates == other.choiceStates
             && messages == other.messages
     }
 
@@ -269,6 +274,8 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
         hasOlderMessages = store.hasOlderMessages
         loadingOlderMessages = store.isLoadingOlderMessages
         olderMessagesError = store.olderMessagesError
+        messageFeedback = store.messageFeedback
+        choiceStates = store.choiceStates
         var receiptHasher = Hasher()
         receiptHasher.combine(displayed.count)
         for row in displayed where row.role == "user" {
@@ -435,6 +442,13 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                     mergedRemoteRows.append(contentsOf: bucket)
                 }
                 mergedRemoteRows.append(remoteRows[index])
+            }
+        }
+        if !messageFeedback.isEmpty {
+            for index in mergedRemoteRows.indices where mergedRemoteRows[index].role == "assistant" {
+                if let reaction = messageFeedback[mergedRemoteRows[index].id] {
+                    mergedRemoteRows[index].reaction = reaction
+                }
             }
         }
         messages = legacyLocalRows + mergedRemoteRows + tailOutboxRows

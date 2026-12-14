@@ -48,7 +48,13 @@
   let cachedScrollHeight = 0;
   let bubbleSyncFrame = null, bubbleSyncTimer = null, lastBubbleRegionsSig = null;
   let referenceNowMs = Date.now(), previousTurnCount = -1;
-  const choiceSpecs = new Map(), choiceStates = new Map();
+  const choiceSpecs = new Map(), choiceUiStates = new Map(), choiceCardContext = new Map();
+  const optimisticReactions = new Map();
+  const SVG_THUMB_OUTLINE = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M7 10v12" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_THUMB_SOLID = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><rect x="2" y="10" width="4.2" height="12" rx="1.6" fill="currentColor"/><path d="M8.2 10.1a1.6 1.6 0 0 0 .5-.66L12 2.4a2.85 2.85 0 0 1 3.15 3.4L14.2 10h5.63a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H8.2V10.1Z" fill="currentColor"/></svg>';
+  const SVG_CHECK = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5 6.5 11.5 12.5 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_CHECK_CIRCLE = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="var(--paper)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_PENCIL = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L5.6 12.4 2.5 13.5l1.1-3.1 7.7-7.9Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const post = (type, value) => window.webkit?.messageHandlers?.chat?.postMessage({ type, value });
   const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   core.installRecordingSourceLinks(marked);
@@ -108,27 +114,152 @@
     document.documentElement.dataset.activityAnimating = String(active);
     brandMotion.update(visibleActivity && phase !== 'waiting', reduced || motionPreference.matches);
   }
-  function getChoiceState(id) {
-    let state = choiceStates.get(id);
-    if (!state) { state = { selected: new Set(), status: 'open', sentText: '' }; choiceStates.set(id, state); }
+  function getChoiceUiState(stateKey) {
+    let state = choiceUiStates.get(stateKey);
+    if (!state) {
+      state = { selected: new Set(), status: 'open', doneText: '', reasonDraft: '', reasonSaved: '', editingReason: false, justSaved: false, syncedFromServer: false };
+      choiceUiStates.set(stateKey, state);
+    }
     return state;
   }
-  function renderChoiceCard(card, spec) {
-    const state = getChoiceState(spec.id);
+  function reconcileChoiceState(stateKey, spec, serverState) {
+    const state = getChoiceUiState(stateKey);
+    if (!serverState || typeof serverState !== 'object') {
+      if (state.syncedFromServer) {
+        state.status = 'open';
+        state.doneText = '';
+        state.reasonSaved = '';
+        state.reasonDraft = '';
+        state.editingReason = false;
+        state.justSaved = false;
+        state.syncedFromServer = false;
+      }
+      return state;
+    }
+    const rawStatus = String(serverState.status || '').toLowerCase();
+    const rawDisposition = String(serverState.disposition || '').toLowerCase();
+    const resolvedStatus = (rawStatus === 'submitted' || rawDisposition === 'proceed') ? 'submitted' : 'declined';
+    const labels = Array.isArray(serverState.selected_labels) ? serverState.selected_labels
+      : Array.isArray(serverState.selectedLabels) ? serverState.selectedLabels : [];
+    const doneText = spec.mode === 'binary'
+      ? (spec.title || labels[0] || spec.submitLabel)
+      : (labels.filter(Boolean).join(' · ') || state.doneText || spec.title);
+    const serverReason = String(serverState.reason || '').trim();
+    state.status = resolvedStatus;
+    if (resolvedStatus === 'submitted') {
+      state.doneText = doneText;
+      state.editingReason = false;
+    } else if (!state.editingReason) {
+      state.reasonSaved = serverReason;
+    }
+    state.syncedFromServer = true;
+    return state;
+  }
+  function choiceRenderSignature(spec, stateKey, state) {
+    return JSON.stringify([
+      spec.id,
+      stateKey,
+      state.status,
+      state.editingReason,
+      state.editingReason ? '' : state.reasonSaved,
+      state.justSaved,
+      state.doneText,
+      [...state.selected].sort((a, b) => a - b)
+    ]);
+  }
+  function renderChoiceCard(card, spec, stateKey, state, force = false) {
+    const sig = choiceRenderSignature(spec, stateKey, state);
+    if (!force && card.dataset.renderSig === sig) return;
+    if (!force && state.editingReason) {
+      const existingInput = card.querySelector('input[data-decline-reason]');
+      if (existingInput && existingInput.dataset.declineReason === stateKey) {
+        card.dataset.renderSig = sig;
+        return;
+      }
+    }
+    card.dataset.renderSig = sig;
     card.dataset.choiceId = spec.id;
+    card.dataset.stateKey = stateKey;
+    card.dataset.mode = spec.mode;
     card.dataset.multi = spec.multi ? 'true' : 'false';
     card.dataset.status = state.status;
+    card.setAttribute('data-markdown-copy', 'exclude');
     card.replaceChildren();
     if (spec.title) card.append(element('div', 'momo-choice-title', spec.title));
     if (state.status === 'submitted') {
       const done = element('div', 'momo-choice-done');
-      done.append(element('span', 'momo-choice-done-badge', t('已发送')));
-      done.append(element('span', 'momo-choice-done-text', state.sentText.replace(/\n+/g, ' · ')));
+      done.append(element('span', 'momo-choice-done-badge', spec.doneSubmitBadge));
+      const summary = state.doneText || spec.title || spec.submitLabel;
+      if (summary) done.append(element('span', 'momo-choice-done-text', summary.replace(/\n+/g, ' · ')));
       card.append(done);
       return;
     }
-    if (state.status === 'dismissed') {
-      card.append(element('div', 'momo-choice-dismissed', t('已跳过')));
+    if (state.status === 'declined') {
+      const row = element('div', 'decline-inline-row');
+      row.append(element('span', 'momo-choice-done-badge declined', spec.doneDismissBadge));
+      if (state.editingReason) {
+        const composer = element('div', 'pill-composer');
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.dataset.declineReason = stateKey;
+        input.value = state.reasonDraft;
+        input.placeholder = t('补充原因…');
+        input.setAttribute('aria-label', t('补充原因…'));
+        const saveBtn = element('button', 'pill-send');
+        saveBtn.type = 'button';
+        saveBtn.dataset.action = 'choiceSaveReason';
+        saveBtn.dataset.stateKey = stateKey;
+        saveBtn.setAttribute('aria-label', t('保存原因'));
+        saveBtn.disabled = !state.reasonDraft.trim();
+        // Bundled static icon, never model HTML.
+        saveBtn.innerHTML = SVG_CHECK;
+        composer.append(input, saveBtn);
+        row.append(composer);
+      } else if (state.reasonSaved.trim()) {
+        const saved = element('div', state.justSaved ? 'saved-reason-inline just-saved' : 'saved-reason-inline');
+        saved.dataset.openReasonRow = stateKey;
+        const textSpan = element('span', 'saved-reason-text', state.reasonSaved.trim());
+        textSpan.title = state.reasonSaved.trim();
+        const slot = element('span', 'saved-check-slot');
+        const checkIcon = element('span', 'saved-check-icon');
+        checkIcon.setAttribute('aria-label', t('已记录'));
+        checkIcon.innerHTML = SVG_CHECK_CIRCLE;
+        const editBtn = element('button', 'saved-edit-btn');
+        editBtn.type = 'button';
+        editBtn.dataset.action = 'choiceOpenReason';
+        editBtn.dataset.stateKey = stateKey;
+        editBtn.setAttribute('aria-label', t('修改原因'));
+        editBtn.innerHTML = SVG_PENCIL;
+        slot.append(checkIcon, editBtn);
+        saved.append(textSpan, slot);
+        row.append(saved);
+      } else {
+        const reasonBtn = element('button', 'icon-subtle reason-trigger');
+        reasonBtn.type = 'button';
+        reasonBtn.dataset.action = 'choiceOpenReason';
+        reasonBtn.dataset.stateKey = stateKey;
+        reasonBtn.setAttribute('aria-label', t('补充原因…'));
+        const iconWrap = element('span');
+        iconWrap.innerHTML = SVG_PENCIL;
+        reasonBtn.append(iconWrap.firstChild, element('span', '', t('原因')));
+        row.append(reasonBtn);
+      }
+      card.append(row);
+      return;
+    }
+    if (spec.mode === 'binary') {
+      if (spec.detail) card.append(element('div', 'momo-choice-summary', spec.detail));
+      const actions = element('div', 'momo-choice-actions');
+      const submitBtn = element('button', 'momo-choice-submit', spec.submitLabel);
+      submitBtn.type = 'button';
+      submitBtn.dataset.action = 'choiceSubmit';
+      submitBtn.dataset.stateKey = stateKey;
+      const dismissBtn = element('button', 'momo-choice-dismiss outlined', spec.dismissLabel);
+      dismissBtn.type = 'button';
+      dismissBtn.dataset.action = 'choiceDismiss';
+      dismissBtn.dataset.stateKey = stateKey;
+      actions.append(submitBtn, dismissBtn);
+      card.append(actions);
       return;
     }
     const list = element('div', 'momo-choice-list');
@@ -137,7 +268,7 @@
       const row = element('button', 'momo-choice-opt');
       row.type = 'button';
       row.dataset.action = 'choiceToggle';
-      row.dataset.choiceId = spec.id;
+      row.dataset.stateKey = stateKey;
       row.dataset.index = String(idx);
       row.setAttribute('aria-pressed', picked ? 'true' : 'false');
       if (picked) row.classList.add('selected');
@@ -155,20 +286,115 @@
     const submitBtn = element('button', 'momo-choice-submit', submitText);
     submitBtn.type = 'button';
     submitBtn.dataset.action = 'choiceSubmit';
-    submitBtn.dataset.choiceId = spec.id;
+    submitBtn.dataset.stateKey = stateKey;
     submitBtn.disabled = count === 0;
     const dismissBtn = element('button', 'momo-choice-dismiss', spec.dismissLabel);
     dismissBtn.type = 'button';
     dismissBtn.dataset.action = 'choiceDismiss';
-    dismissBtn.dataset.choiceId = spec.id;
+    dismissBtn.dataset.stateKey = stateKey;
     actions.append(submitBtn, dismissBtn);
     card.append(actions);
   }
-  function buildChoiceCard(spec) {
+  function buildChoiceCardPlaceholder(spec) {
     choiceSpecs.set(spec.id, spec);
     const card = element('div', 'momo-choice-card');
-    renderChoiceCard(card, spec);
+    card.dataset.specId = spec.id;
+    card.setAttribute('data-markdown-copy', 'exclude');
     return card;
+  }
+  function syncChoiceCardsForTurn(view, turn) {
+    const cards = view.parts.querySelectorAll('.momo-choice-card[data-spec-id]');
+    if (!cards.length) return;
+    const indexByMessage = new Map();
+    const serverMap = latest?.choiceStates || {};
+    for (const card of cards) {
+      const spec = choiceSpecs.get(card.dataset.specId);
+      if (!spec) continue;
+      const proseNode = card.closest('.prose');
+      const messageID = proseNode?.dataset.sourceMessage || turn.messageID || '';
+      const cardIndex = indexByMessage.get(messageID) || 0;
+      indexByMessage.set(messageID, cardIndex + 1);
+      const cardKey = core.resolveChoiceCardKey(spec, cardIndex);
+      const stateKey = core.choiceStateKey(messageID, cardKey);
+      card.dataset.cardKey = cardKey;
+      card.dataset.messageId = messageID;
+      card.dataset.cardIndex = String(cardIndex);
+      choiceCardContext.set(stateKey, { spec, messageID, cardKey, cardIndex });
+      const state = reconcileChoiceState(stateKey, spec, serverMap[stateKey]);
+      renderChoiceCard(card, spec, stateKey, state, false);
+    }
+  }
+  function commitDeclineReason(stateKey, card) {
+    const ctx = choiceCardContext.get(stateKey);
+    if (!ctx) return;
+    const state = getChoiceUiState(stateKey);
+    const txt = state.reasonDraft.trim();
+    if (!txt) return;
+    state.reasonSaved = txt;
+    state.editingReason = false;
+    state.justSaved = true;
+    if (card) renderChoiceCard(card, ctx.spec, stateKey, state, true);
+    setTimeout(() => {
+      state.justSaved = false;
+      const liveCard = root.querySelector(`.momo-choice-card[data-state-key="${CSS.escape ? CSS.escape(stateKey) : stateKey}"]`);
+      if (liveCard && !state.editingReason) {
+        liveCard.querySelector('.saved-reason-inline')?.classList.remove('just-saved');
+      }
+    }, 750);
+    const payload = core.buildChoiceDecisionPayload(ctx.spec, {
+      sessionID: session,
+      messageID: ctx.messageID,
+      cardKey: ctx.cardKey,
+      cardIndex: ctx.cardIndex,
+      disposition: 'decline',
+      reason: txt,
+      sendReply: false,
+      updateReason: true
+    });
+    if (payload && ctx.messageID) post('choiceDecision', payload);
+  }
+  function isFeedbackEligibleMessage(turn) {
+    const mid = String(turn?.messageID || '');
+    return turn?.role === 'assistant'
+      && turn?.state === 'complete'
+      && Boolean(turn?.text && turn.text.trim())
+      && Boolean(mid)
+      && !mid.startsWith('outgoing-')
+      && !mid.startsWith('local-')
+      && !mid.endsWith(':streaming');
+  }
+  function resolvedReactionForMessage(turn) {
+    const mid = String(turn?.messageID || '');
+    if (!mid) return null;
+    const serverVal = (latest?.messageFeedback && Object.prototype.hasOwnProperty.call(latest.messageFeedback, mid))
+      ? latest.messageFeedback[mid]
+      : (turn.reaction || null);
+    const opt = optimisticReactions.get(mid);
+    if (opt) {
+      if (serverVal === opt.value || (performance.now() - opt.at) > 400) {
+        optimisticReactions.delete(mid);
+        return serverVal;
+      }
+      return opt.value;
+    }
+    return serverVal;
+  }
+  function applyThumbVisual(thumbBtn, actionsEl, liked, pop = false) {
+    const nextStr = String(Boolean(liked));
+    if (thumbBtn.dataset.liked !== nextStr) {
+      thumbBtn.dataset.liked = nextStr;
+      thumbBtn.classList.toggle('active', Boolean(liked));
+      thumbBtn.setAttribute('aria-pressed', nextStr);
+      thumbBtn.setAttribute('aria-label', liked ? t('取消赞成') : t('赞成'));
+      // Bundled static icon, never model HTML.
+      thumbBtn.innerHTML = liked ? SVG_THUMB_SOLID : SVG_THUMB_OUTLINE;
+    }
+    actionsEl.classList.toggle('active', Boolean(liked));
+    if (pop) {
+      thumbBtn.classList.remove('pop');
+      void thumbBtn.offsetWidth;
+      thumbBtn.classList.add('pop');
+    }
   }
   function sanitized(html) {
     const template = document.createElement('template');
@@ -188,7 +414,7 @@
       if (language.toLowerCase() === 'momo-choices' && code) {
         const spec = core.parseChoiceSpec(code.textContent || '');
         if (spec) {
-          pre.replaceWith(buildChoiceCard(spec));
+          pre.replaceWith(buildChoiceCardPlaceholder(spec));
           return;
         }
       }
@@ -203,7 +429,7 @@
     template.content.querySelectorAll('code').forEach(code => {
       if (code.closest('pre,a')) return;
       const raw = (code.textContent || '').trim();
-      if (/^(?:(?:projects|topics|people|journal)\/[^\s/]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md)$/i.test(raw)) {
+      if (core.isMemoryNotePath(raw)) {
         const link = element('a','memory-note-link',`📔 ${raw}`);
         link.href = 'momoagent://memory/' + raw.split('/').map(encodeURIComponent).join('/');
         link.rel = 'noopener noreferrer';
@@ -627,6 +853,7 @@
       piece.node.dataset.sourceMessage = part.messageID || '';
     });
     for (const [id,piece] of view.pieces) if (!ids.has(id)) { piece.node.remove(); view.pieces.delete(id); }
+    syncChoiceCardsForTurn(view, turn);
     if (turn.attachments.length) {
       const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));
       if (view.attachmentSignature !== attachmentSignature) {
@@ -666,15 +893,28 @@
     }
     if (!view.actions) {
       view.actions = element('div','actions');
+      const thumbBtn = replyButton(t("赞成"), 'feedbackThumbUp', SVG_THUMB_OUTLINE);
+      thumbBtn.classList.add('thumb-btn');
+      thumbBtn.setAttribute('aria-pressed', 'false');
+      thumbBtn.dataset.liked = 'false';
       view.actions.append(
+        thumbBtn,
         replyButton(t("重新生成回复"),'regenerate','<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="M16 7a6.3 6.3 0 1 0 .2 5M16 3.5V7h-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'),
         element('span','end-status')
       );
       view.node.append(view.actions);
     }
-    view.actions.hidden = turn.state === 'streaming' || !turn.text || (latest.canRegenerate === false && !['failed','truncated'].includes(turn.state));
+    const canThumb = isFeedbackEligibleMessage(turn);
+    const showRegenerate = latest.canRegenerate !== false;
+    const hasStatus = ['failed','truncated'].includes(turn.state);
+    const isLiked = canThumb && resolvedReactionForMessage(turn) === 'thumbs_up';
+    const thumbBtn = view.actions.querySelector('[data-action=feedbackThumbUp]');
+    thumbBtn.hidden = !canThumb;
+    applyThumbVisual(thumbBtn, view.actions, isLiked, false);
+    view.actions.classList.toggle('has-status', hasStatus);
+    view.actions.hidden = turn.state === 'streaming' || !turn.text || (!canThumb && !showRegenerate && !hasStatus);
     view.actions.querySelector('[data-action=regenerate]').disabled = latest.busy;
-    view.actions.querySelector('[data-action=regenerate]').hidden = latest.canRegenerate === false;
+    view.actions.querySelector('[data-action=regenerate]').hidden = !showRegenerate;
     view.actions.dataset.message = turn.messageID;
     view.actions.dataset.text = turn.text;
     view.actions.querySelector('.end-status').textContent = { failed:t("回复中断"), truncated:t("已达到回复长度上限") }[turn.state] || '';
@@ -1018,6 +1258,7 @@
       lastJumpAria = t('回到最新消息');
       jump.setAttribute('aria-label', lastJumpAria);
       views.clear(); root.replaceChildren();
+      choiceSpecs.clear(); choiceCardContext.clear();
       cachedScrollHeight = 0;
       previousTurnCount = -1; referenceNowMs = Date.now();
     }
@@ -1035,6 +1276,7 @@
       clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
       pendingPrependAnchor = null;
       session = snapshot.sessionID; views.clear(); root.replaceChildren(); pin.reset(); first = true; focusedRequest = null;
+      choiceSpecs.clear(); choiceUiStates.clear(); choiceCardContext.clear(); optimisticReactions.clear();
       previousTurnCount = -1; referenceNowMs = Date.now();
       previousBusy = false; previousStopped = false; previousActivity = 'idle';
       lastReading = null; userScrolling = false; wheelScrolling = false;
@@ -1123,7 +1365,7 @@
           }
         }
         const links = [];
-        for (const el of node.querySelectorAll('a, button, summary')) {
+        for (const el of node.querySelectorAll('a, button, summary, input, .momo-choice-card')) {
           const lr = el.getBoundingClientRect();
           if (lr.width > 0 && lr.height > 0) {
             links.push({ x: lr.left - ox, y: lr.top - oy, vpX: lr.left, vpY: lr.top, width: lr.width, height: lr.height });
@@ -1280,7 +1522,7 @@
       id: bubble.dataset.bubbleId || '',
       messageID: bubble.dataset.messageId || '',
       isUser: bubble.classList.contains('user-bubble'),
-      isLink: Boolean(target.closest('a,button,summary')),
+      isLink: Boolean(target.closest('a,button,summary,input,.momo-choice-card')),
       docX: r.left - docRect.left,
       docY: r.top - docRect.top,
       dx: r.left - event.clientX,
@@ -1297,10 +1539,34 @@
   document.addEventListener('click',event => {
     const anchor = event.target.closest('a');
     if (anchor) { event.preventDefault(); post('link',anchor.getAttribute('href')); return; }
+    const savedRow = event.target.closest('[data-open-reason-row]');
+    if (savedRow && !event.target.closest('button[data-action]')) {
+      const sk = savedRow.dataset.openReasonRow;
+      const ctx = choiceCardContext.get(sk), card = savedRow.closest('.momo-choice-card');
+      if (ctx && card) {
+        const state = getChoiceUiState(sk);
+        state.editingReason = true;
+        state.reasonDraft = state.reasonSaved;
+        renderChoiceCard(card, ctx.spec, sk, state, true);
+        card.querySelector('input[data-decline-reason]')?.focus();
+      }
+      return;
+    }
     const action = event.target.closest('button[data-action]');
     if (!action) return;
     if (action.dataset.action === 'loadOlder') {
       requestOlderMessages();
+      return;
+    }
+    if (action.dataset.action === 'feedbackThumbUp') {
+      const actionsEl = action.closest('.actions');
+      const messageID = actionsEl?.dataset.message || '';
+      if (!messageID) return;
+      const currentlyLiked = action.dataset.liked === 'true';
+      const nextReaction = currentlyLiked ? null : 'thumbs_up';
+      optimisticReactions.set(messageID, { value: nextReaction, at: performance.now() });
+      applyThumbVisual(action, actionsEl, nextReaction === 'thumbs_up', true);
+      post('messageFeedback', { sessionID: session, messageID, reaction: nextReaction });
       return;
     }
     if (action.dataset.action === 'regenerate') {
@@ -1308,40 +1574,112 @@
       return;
     }
     if (action.dataset.action === 'choiceToggle') {
-      const cid = action.dataset.choiceId, idx = Number(action.dataset.index);
-      const spec = choiceSpecs.get(cid), card = action.closest('.momo-choice-card');
-      if (!spec || !card || !Number.isInteger(idx)) return;
-      const state = getChoiceState(cid);
+      const sk = action.dataset.stateKey, idx = Number(action.dataset.index);
+      const ctx = choiceCardContext.get(sk), card = action.closest('.momo-choice-card');
+      if (!ctx || !card || !Number.isInteger(idx)) return;
+      const state = getChoiceUiState(sk);
       if (state.status !== 'open') return;
-      if (spec.multi) {
+      if (ctx.spec.multi) {
         if (state.selected.has(idx)) state.selected.delete(idx);
         else state.selected.add(idx);
       } else {
         state.selected = new Set([idx]);
       }
-      renderChoiceCard(card, spec);
+      renderChoiceCard(card, ctx.spec, sk, state, true);
       return;
     }
     if (action.dataset.action === 'choiceSubmit') {
-      const cid = action.dataset.choiceId, spec = choiceSpecs.get(cid), card = action.closest('.momo-choice-card');
-      if (!spec || !card) return;
-      const state = getChoiceState(cid);
-      if (state.status !== 'open' || state.selected.size === 0) return;
-      const text = core.formatChoiceReply(spec, [...state.selected]);
-      if (!text) return;
+      const sk = action.dataset.stateKey, ctx = choiceCardContext.get(sk), card = action.closest('.momo-choice-card');
+      if (!ctx || !card) return;
+      const state = getChoiceUiState(sk);
+      if (state.status !== 'open') return;
+      if (ctx.spec.mode !== 'binary' && state.selected.size === 0) return;
+      const payload = core.buildChoiceDecisionPayload(ctx.spec, {
+        sessionID: session,
+        messageID: ctx.messageID,
+        cardKey: ctx.cardKey,
+        cardIndex: ctx.cardIndex,
+        disposition: 'proceed',
+        selectedIndices: [...state.selected],
+        sendReply: true,
+        updateReason: false
+      });
+      if (!payload || !payload.replyText) return;
       state.status = 'submitted';
-      state.sentText = text;
-      renderChoiceCard(card, spec);
-      post('quickReply', { sessionID: session, text });
+      state.editingReason = false;
+      state.doneText = ctx.spec.mode === 'binary'
+        ? (ctx.spec.title || ctx.spec.submitLabel)
+        : payload.selectedLabels.join(' · ');
+      renderChoiceCard(card, ctx.spec, sk, state, true);
+      if (ctx.messageID) post('choiceDecision', payload);
+      else post('quickReply', { sessionID: session, text: payload.replyText });
       return;
     }
     if (action.dataset.action === 'choiceDismiss') {
-      const cid = action.dataset.choiceId, spec = choiceSpecs.get(cid), card = action.closest('.momo-choice-card');
-      if (!spec || !card) return;
-      const state = getChoiceState(cid);
-      state.status = 'dismissed';
-      renderChoiceCard(card, spec);
+      const sk = action.dataset.stateKey, ctx = choiceCardContext.get(sk), card = action.closest('.momo-choice-card');
+      if (!ctx || !card) return;
+      const state = getChoiceUiState(sk);
+      if (state.status !== 'open') return;
+      state.status = 'declined';
+      state.editingReason = true;
+      state.reasonDraft = state.reasonSaved;
+      state.justSaved = false;
+      renderChoiceCard(card, ctx.spec, sk, state, true);
+      card.querySelector('input[data-decline-reason]')?.focus();
+      const payload = core.buildChoiceDecisionPayload(ctx.spec, {
+        sessionID: session,
+        messageID: ctx.messageID,
+        cardKey: ctx.cardKey,
+        cardIndex: ctx.cardIndex,
+        disposition: 'decline',
+        reason: '',
+        sendReply: false,
+        updateReason: false
+      });
+      if (payload && ctx.messageID) post('choiceDecision', payload);
       return;
+    }
+    if (action.dataset.action === 'choiceOpenReason') {
+      const sk = action.dataset.stateKey, ctx = choiceCardContext.get(sk), card = action.closest('.momo-choice-card');
+      if (!ctx || !card) return;
+      const state = getChoiceUiState(sk);
+      state.editingReason = true;
+      state.reasonDraft = state.reasonSaved;
+      renderChoiceCard(card, ctx.spec, sk, state, true);
+      card.querySelector('input[data-decline-reason]')?.focus();
+      return;
+    }
+    if (action.dataset.action === 'choiceSaveReason') {
+      const sk = action.dataset.stateKey, card = action.closest('.momo-choice-card');
+      if (sk) commitDeclineReason(sk, card);
+      return;
+    }
+  });
+  document.addEventListener('input', event => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || !target.dataset.declineReason) return;
+    const sk = target.dataset.declineReason;
+    const state = getChoiceUiState(sk);
+    state.reasonDraft = target.value;
+    const saveBtn = target.closest('.pill-composer')?.querySelector('[data-action="choiceSaveReason"]');
+    if (saveBtn) saveBtn.disabled = !target.value.trim();
+  });
+  document.addEventListener('keydown', event => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || !target.dataset.declineReason) return;
+    const sk = target.dataset.declineReason;
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      commitDeclineReason(sk, target.closest('.momo-choice-card'));
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      const ctx = choiceCardContext.get(sk), card = target.closest('.momo-choice-card');
+      if (!ctx || !card) return;
+      const state = getChoiceUiState(sk);
+      state.editingReason = false;
+      renderChoiceCard(card, ctx.spec, sk, state, true);
     }
   });
   function scrollToBottom(animate = false) {
@@ -1399,7 +1737,10 @@
   window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
   window.addEventListener('wheel',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
   window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
-  window.addEventListener('keydown',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); });
+  window.addEventListener('keydown',event => {
+    if (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable]')) return;
+    pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent();
+  });
   const finishTouch = () => { userScrolling = false; };
   window.addEventListener('touchend',finishTouch,{ passive:true });
   window.addEventListener('touchcancel',finishTouch,{ passive:true });

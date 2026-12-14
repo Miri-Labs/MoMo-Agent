@@ -146,4 +146,72 @@ class AgentApiTest {
 
         assertTrue(result.isFailure)
     }
+
+    @Test
+    fun feedbackChoicesAndLearnedPreferencesEnforceWireContractAndIdempotencyKey() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"idempotent":false,"changed":true,"message_id":"assistant-1","reaction":"thumbs_up","updated_at":1734169200.0}"""),
+        )
+        val fb = api.setMessageFeedback(connection(), "credential", "assistant-1", "thumbs_up", "op-fb-1")
+        assertEquals("thumbs_up", fb.reaction)
+        val fbReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("/momo/v1/conversation/feedback", fbReq.path)
+        assertEquals("op-fb-1", fbReq.getHeader("Idempotency-Key"))
+        assertTrue(fbReq.body.readUtf8().contains("\"reaction\":\"thumbs_up\""))
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"ok":true,"idempotent":false,"changed":true,"already_decided":false,"choice_state":{"message_id":"assistant-1","card_key":"card-0","card_kind":"decision","disposition":"proceed","status":"submitted","selected_labels":["推进"]},"run":{"run_id":"run_1","status":"queued"}}""",
+                ),
+        )
+        val choice = api.respondToChoice(
+            connection(),
+            "credential",
+            ChoiceRespondBody(
+                operationID = "op-choice-1",
+                messageID = "assistant-1",
+                cardKey = "card-0",
+                cardKind = "decision",
+                disposition = "proceed",
+                selectedOptionIDs = listOf("proceed"),
+                selectedLabels = listOf("推进"),
+                replyText = "推进此事",
+                sendReply = true,
+            ),
+        )
+        assertEquals("submitted", choice.choiceState?.status)
+        assertEquals("run_1", choice.run?.runID)
+        val choiceReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("/momo/v1/conversation/choices/respond", choiceReq.path)
+        assertEquals("op-choice-1", choiceReq.getHeader("Idempotency-Key"))
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"message_feedback":{"assistant-2":"thumbs_up"},"cleared_message_ids":["assistant-1"],"choice_states":{},"server_ts":1734169500.5}"""),
+        )
+        val sync = api.fetchConversationFeedback(connection(), "credential", afterTs = 1734169200.0)
+        assertEquals(listOf("assistant-1"), sync.clearedMessageIDs)
+        assertEquals("thumbs_up", sync.messageFeedback["assistant-2"])
+        val syncReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("/momo/v1/conversation/feedback?after_ts=1734169200.000000", syncReq.path)
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"changed":true,"proposal":{"id":"prop_1","status":"approved"},"item":{"id":"rule_1","rule_text":"简明收口","category":"thumb","status":"active"}}"""),
+        )
+        val decided = api.decideLearnedPreferenceProposal(connection(), "credential", "prop_1", "approve", "op-dec-1")
+        assertEquals("active", decided.item?.status)
+        val decReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("/momo/v1/memories/learned-preferences/decide", decReq.path)
+        assertEquals("op-dec-1", decReq.getHeader("Idempotency-Key"))
+        val decBody = decReq.body.readUtf8()
+        assertTrue(decBody.contains("\"proposal_id\":\"prop_1\""))
+        assertTrue(!decBody.contains("operation_id"))
+    }
 }

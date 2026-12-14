@@ -1,5 +1,6 @@
 package com.momoagent.android.remote
 
+import com.momoagent.android.data.ChatChoiceState
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -15,6 +16,11 @@ data class ChatRenderPayload(
     val canRegenerate: Boolean = false,
     val contextState: String = "idle",
     val waitingForReply: Boolean? = null,
+    val hasOlderMessages: Boolean = false,
+    val loadingOlderMessages: Boolean = false,
+    val olderMessagesError: String? = null,
+    val messageFeedback: Map<String, String> = emptyMap(),
+    val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
     val readingPosition: JsonObject? = null,
     val appearance: RenderAppearance,
 )
@@ -37,6 +43,7 @@ data class RenderMessage(
     val sentAtMs: Double? = null,
     val delivery: String? = null,
     val deliveryError: String? = null,
+    val reaction: String? = null,
 )
 
 @Serializable

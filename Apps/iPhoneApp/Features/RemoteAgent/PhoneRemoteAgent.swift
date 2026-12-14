@@ -71,6 +71,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteTranscriptsInvalidated: (@MainActor () -> Void)?
     private(set) var connection: AgentConnection?
+    private(set) var learnedPreferencesRefreshToken = 0
     var failure: String?
     @ObservationIgnored private(set) var readingPosition: ChatReadingPosition?
     var connecting: Bool { pairingInProgress || connectionManager.state == .checking }
@@ -933,7 +934,10 @@ final class PhoneRemoteAgent {
         case .illustrations:
             lifeIllustrations.requestRefresh(minimumInterval: 0)
         case .memories:
+            learnedPreferencesRefreshToken &+= 1
             Task { [weak self] in await self?.context?.refreshMemories(minimumInterval: 0) }
+        case .chatFeedback:
+            learnedPreferencesRefreshToken &+= 1
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
         case .today:

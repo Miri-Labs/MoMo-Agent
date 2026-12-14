@@ -317,4 +317,112 @@ test('chat.js escapes raw HTML momo-choices blocks while CommonMark fences and J
   const unicodeSpec = core.parseChoiceSpec('{"options":[{"label":"OK","reply":"\\u6211\\u786e\\u8ba4"}]}');
   assert.equal(core.formatChoiceReply(unicodeSpec, [0]), '我确认');
 });
+test('dual-form momo-choices supports binary decision cards, stable cardKey, and choiceDecision payloads', () => {
+  const binary = core.parseChoiceSpec(JSON.stringify({
+    id: 'prop_calendar_poc_0415',
+    kind: 'decision',
+    topic: 'calendar_sync',
+    title: '把明天 17:00 的客户 POC 评审同步进 Apple 日历？',
+    detail: '已核对明天 17:00 空闲',
+    reply: '把明天 17:00 的客户 POC 评审加进 Apple 日历'
+  }));
+  assert.equal(binary.mode, 'binary');
+  assert.equal(binary.kind, 'decision');
+  assert.equal(binary.options.length, 0);
+  assert.equal(binary.submitLabel, '推进');
+  assert.equal(binary.dismissLabel, '不推进');
+  assert.equal(binary.doneSubmitBadge, '已推进');
+  assert.equal(core.resolveChoiceCardKey(binary, 0), 'prop_calendar_poc_0415');
+  assert.equal(core.choiceStateKey('assistant-1', core.resolveChoiceCardKey(binary, 0)), 'assistant-1:prop_calendar_poc_0415');
+
+  const proceedBinary = core.buildChoiceDecisionPayload(binary, {
+    sessionID: 'main',
+    messageID: 'assistant-1',
+    cardKey: core.resolveChoiceCardKey(binary, 0),
+    disposition: 'proceed',
+    sendReply: true,
+    updateReason: true
+  });
+  assert.equal(proceedBinary.disposition, 'proceed');
+  assert.equal(proceedBinary.sendReply, true);
+  assert.equal(proceedBinary.updateReason, false);
+  assert.deepEqual(Array.from(proceedBinary.selectedOptionIDs), ['proceed']);
+  assert.deepEqual(Array.from(proceedBinary.selectedLabels), ['推进']);
+  assert.equal(proceedBinary.replyText, '把明天 17:00 的客户 POC 评审加进 Apple 日历');
+
+  const declineReason = core.buildChoiceDecisionPayload(binary, {
+    sessionID: 'main',
+    messageID: 'assistant-1',
+    cardKey: core.resolveChoiceCardKey(binary, 0),
+    disposition: 'decline',
+    reason: '临时改线下了',
+    sendReply: true,
+    updateReason: true
+  });
+  assert.equal(declineReason.disposition, 'decline');
+  assert.equal(declineReason.sendReply, false, 'Decline must never send a chat reply');
+  assert.equal(declineReason.updateReason, true);
+  assert.equal(declineReason.reason, '临时改线下了');
+  assert.equal(declineReason.replyText, '');
+
+  const binaryWithLegacyOpts = core.parseChoiceSpec(JSON.stringify({
+    kind: 'decision',
+    title: '发会议纪要给参会人',
+    options: [{ id: 'go', label: '推进', reply: '发吧' }]
+  }));
+  assert.equal(binaryWithLegacyOpts.mode, 'binary');
+  assert.equal(binaryWithLegacyOpts.options.length, 0);
+  assert.equal(binaryWithLegacyOpts.reply, '发吧');
+  assert.equal(core.resolveChoiceCardKey(binaryWithLegacyOpts, 2), 'card-2');
+
+  const emptyOptionsTitle = core.parseChoiceSpec(JSON.stringify({ title: '帮我加个日程提醒？' }));
+  assert.equal(emptyOptionsTitle.mode, 'binary');
+  assert.equal(core.parseChoiceSpec('{}'), null);
+
+  const multiChoice = core.parseChoiceSpec(JSON.stringify({
+    topic: 'release',
+    title: '要怎么处理这条待办？',
+    multi: false,
+    options: [
+      { id: 'keep', label: '确认保留', detail: '下轮发布后再核对', reply: '确认保留这条待办' },
+      { id: 'done', label: '直接标为完成', reply: '直接标为完成' }
+    ]
+  }));
+  assert.equal(multiChoice.mode, 'choice');
+  assert.equal(multiChoice.multi, false);
+  assert.equal(multiChoice.submitLabel, '确认执行');
+  assert.equal(multiChoice.dismissLabel, '先不用');
+  assert.equal(multiChoice.doneSubmitBadge, '已确认');
+  assert.equal(core.resolveChoiceCardKey(multiChoice, 1), 'card-1');
+
+  const choiceProceed = core.buildChoiceDecisionPayload(multiChoice, {
+    sessionID: 'main',
+    messageID: 'assistant-2',
+    cardKey: 'card-1',
+    disposition: 'proceed',
+    selectedIndices: [0]
+  });
+  assert.deepEqual(Array.from(choiceProceed.selectedOptionIDs), ['keep']);
+  assert.deepEqual(Array.from(choiceProceed.selectedLabels), ['确认保留']);
+  assert.deepEqual(Array.from(choiceProceed.unselectedLabels), ['直接标为完成']);
+  assert.equal(choiceProceed.replyText, '确认保留这条待办');
+  assert.equal(choiceProceed.sendReply, true);
+});
+test('memory note inline path matcher supports core preferences, learnings and nested markdown paths', () => {
+  for (const valid of ['PROACTIVE_PREFERENCES.md', 'LEARNINGS.md', 'MEMORY.md', 'USER.md', 'BRIEFING.md', 'projects/momo/plan.md', 'topics/语音.md', 'people/张三.md', 'journal/2026-12-14.md']) {
+    assert.equal(core.isMemoryNotePath(valid), true, valid);
+  }
+  for (const invalid of ['', 'plain.md', '../MEMORY.md', './projects/a.md', '/etc/passwd.md', 'projects//a.md', 'projects/a b.md', 'projects/a.txt']) {
+    assert.equal(core.isMemoryNotePath(invalid), false, invalid);
+  }
+  const turns = core.turns([{
+    id: 'assistant-9',
+    turnID: 'run-9',
+    role: 'assistant',
+    state: 'complete',
+    reaction: 'thumbs_up',
+    blocks: [{ id: 'b9', type: 'text', text: '已记录' }]
+  }]);
+  assert.equal(turns[0].reaction, 'thumbs_up');
+});
 console.log(`${passed} renderer core tests passed`);
