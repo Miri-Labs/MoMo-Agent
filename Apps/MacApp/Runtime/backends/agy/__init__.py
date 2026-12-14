@@ -46,6 +46,7 @@ from .auth import (
 from .backend import AgyBackend
 from .dream import AgyDreamRunner, DreamReadGuard, validate_dream_proposal
 from .illustrations import (
+    DEFAULT_IMAGE_TIMEOUT,
     SCENE_MEMORY_MCP_TOOLS,
     AgyIllustrationGenerator,
     clear_availability_cache,
@@ -59,10 +60,13 @@ from .mcp_bridge import (
 from .oneshot import (
     CURATOR_MCP_TOOLS,
     CURATOR_MCP_TOOL_SPECS,
+    DEFAULT_CURATOR_TIMEOUT,
     AgyAcpPool,
     AgyOneshotRunner,
+    close_shared_curator_pool,
     extract_json_payload,
     run_agy_curator_loop,
+    shared_curator_pool,
     validate_json_schema,
 )
 from .triage import AgyTriageRunner, AgyWorkerRunner, TriageDecision, WorkerResult, WorkerTrace
@@ -109,6 +113,8 @@ __all__ = [
     "CURATOR_MCP_TOOL_SPECS",
     "DEFAULT_AGY_CLI_DIR_NAME",
     "DEFAULT_AGY_MODELS",
+    "DEFAULT_CURATOR_TIMEOUT",
+    "DEFAULT_IMAGE_TIMEOUT",
     "DREAM_MCP_READ_TOOLS",
     "DenyAllPolicy",
     "DreamReadGuard",
@@ -129,6 +135,7 @@ __all__ = [
     "WorkerResult",
     "WorkerTrace",
     "clear_availability_cache",
+    "close_shared_curator_pool",
     "dream_readonly_tool_specs",
     "ensure_isolated_agy_cli_dir",
     "extract_json_payload",
@@ -143,6 +150,7 @@ __all__ = [
     "run_agy_curator_loop",
     "run_agy_gateway",
     "sanitize_model_momo_choices",
+    "shared_curator_pool",
     "validate_dream_proposal",
     "validate_json_schema",
 ]
