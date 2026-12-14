@@ -351,14 +351,6 @@ class AgyWorkerRunner:
             ),
         ])
         effective_grant_scope = str(grant_scope_id or "").strip() or tid
-        policy = ScopedWorktreePolicy(
-            worktree_root,
-            momo_cli_path=self.momo_cli_path,
-            allowed_read_roots=(self.data_dir / "workspace",),
-            allow_momo_cli_writes=True,
-            grant_store=self._grant_store,
-            scope_id=effective_grant_scope,
-        )
 
         worker_env = dict(self._env) if self._env is not None else {}
         if cli_str:
@@ -391,6 +383,15 @@ class AgyWorkerRunner:
                 system_prompt_append=sys_prompt,
                 model=self._resolve_model(),
                 mcp_servers=self._mcp_servers,
+            )
+            policy = ScopedWorktreePolicy(
+                worktree_root,
+                momo_cli_path=self.momo_cli_path,
+                allowed_read_roots=(self.data_dir / "workspace",),
+                allow_momo_cli_writes=True,
+                agy_session_id=sid,
+                grant_store=self._grant_store,
+                scope_id=effective_grant_scope,
             )
             trace.turn_count = 1
             if on_trace is not None:

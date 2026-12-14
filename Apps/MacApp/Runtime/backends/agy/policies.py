@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 import contextlib
 from dataclasses import dataclass
+import hashlib
 import html
 import json
 import os
@@ -303,6 +304,9 @@ _TOOL_PATH_KEYS = (
     "search_directory",
     "SourcePath",
     "DestinationPath",
+    "ScriptPath",
+    "script_path",
+    "scriptPath",
     "Uri",
     "uri",
     "FileUri",
@@ -352,6 +356,7 @@ def _extract_tool_paths(tool_call: dict[str, Any]) -> list[str]:
 
 
 _EXPLICIT_COMMAND_KEYS = ("CommandLine", "command", "cmd", "command_line")
+_INLINE_SCRIPT_KEYS = ("Script", "script")
 
 
 def _has_explicit_command_input(tool_call: dict[str, Any]) -> bool:
@@ -365,6 +370,22 @@ def _has_explicit_command_input(tool_call: dict[str, Any]) -> bool:
     return False
 
 
+def _extract_inline_scripts(tool_call: dict[str, Any]) -> list[str]:
+    scripts: list[str] = []
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for mapping in (args, raw):
+        for key in _INLINE_SCRIPT_KEYS:
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                scripts.append(val)
+    return list(dict.fromkeys(scripts))
+
+
+def _anchor_dir(path: Path) -> Path:
+    return Path(os.path.abspath(str(Path(path).expanduser())))
+
+
 def _extract_tool_cwd(tool_call: dict[str, Any]) -> Path | None:
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
@@ -374,6 +395,24 @@ def _extract_tool_cwd(tool_call: dict[str, Any]) -> Path | None:
             if isinstance(val, str) and val.strip():
                 return Path(_normalize_candidate_path(val)).expanduser()
     return None
+
+
+def _resolve_tool_cwd(
+    tool_call: dict[str, Any],
+    anchor_root: Path | None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve `tool_cwd` anchored to `anchor_root` so relative `Cwd` never drifts to daemon cwd."""
+    raw_cwd = _extract_tool_cwd(tool_call)
+    anchored_root = _anchor_dir(anchor_root) if anchor_root is not None else None
+    if raw_cwd is None:
+        return None, anchored_root
+    if raw_cwd.is_absolute():
+        resolved = Path(os.path.abspath(str(raw_cwd)))
+    elif anchored_root is not None:
+        resolved = Path(os.path.abspath(str(anchored_root / raw_cwd)))
+    else:
+        resolved = _anchor_dir(raw_cwd)
+    return resolved, resolved
 
 
 def _extract_command_line(tool_call: dict[str, Any]) -> str:
@@ -454,6 +493,7 @@ _SAFE_ENV_TEMPLATES = frozenset({
 
 _SENSITIVE_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
 _AGY_SENSITIVE_CLI_ENTRIES = frozenset({"settings.json", "daemon", "momo-agent-acp"})
+_RELAY_IDENTITY_FILE_RE = re.compile(r"^relay-[0-9a-f]{24}\.json$", re.IGNORECASE)
 
 
 def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
@@ -480,7 +520,16 @@ def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
             and parts_lower[idx + 1] in _AGY_SENSITIVE_CLI_ENTRIES
         ):
             return True
-    if resolved.name.lower().endswith((".pem", ".key", ".p12", ".keychain", ".keychain-db")):
+        if (
+            part_lower == "connectors"
+            and idx + 1 < len(parts_lower)
+            and parts_lower[idx + 1] == "config.json"
+        ):
+            return True
+    name_lower = resolved.name.lower()
+    if name_lower.endswith((".pem", ".key", ".p12", ".keychain", ".keychain-db")):
+        return True
+    if _RELAY_IDENTITY_FILE_RE.match(name_lower):
         return True
     return False
 
@@ -509,7 +558,9 @@ def _compile_raw_sensitive_target_re() -> re.Pattern[str]:
         plain_alt = "|".join(re.escape(p) for p in plain_parts)
         branches.append(rf"(?<![A-Za-z0-9_])(?:{plain_alt})(?![A-Za-z0-9_])")
     branches.append(r"(?<![A-Za-z0-9_])id_(?:rsa|ed25519|ecdsa|dsa)")
-    branches.append(r"antigravity-cli[/\\](?:settings\.json|daemon(?![A-Za-z0-9_]))")
+    branches.append(r"antigravity-cli[/\\]+(?:settings\.json|daemon(?![A-Za-z0-9_]))")
+    branches.append(r"connectors[/\\]+config\.json(?![A-Za-z0-9_])")
+    branches.append(r"(?<![A-Za-z0-9_])relay-[0-9a-f]{24}\.json(?![A-Za-z0-9_])")
     branches.append(r"[/\\]cookies(?![A-Za-z0-9_])")
     branches.append(r"\.(?:pem|key|p12|keychain(?:-db)?)(?![A-Za-z0-9_])")
     return re.compile("|".join(branches), re.IGNORECASE)
@@ -517,35 +568,91 @@ def _compile_raw_sensitive_target_re() -> re.Pattern[str]:
 
 _RAW_SENSITIVE_TARGET_RE = _compile_raw_sensitive_target_re()
 _RAW_QUOTE_BACKSLASH_RE = re.compile(r"['\"\\]")
+_AGY_CLI_DIR_RE = re.compile(r"(?<![A-Za-z0-9_])antigravity-cli(?![A-Za-z0-9_])", re.IGNORECASE)
+_AGY_CLI_SENSITIVE_ENTRY_RE = re.compile(r"(?<![A-Za-z0-9_])(?:settings\.json|daemon)(?![A-Za-z0-9_])", re.IGNORECASE)
+_CONNECTORS_DIR_RE = re.compile(r"(?<![A-Za-z0-9_])connectors(?![A-Za-z0-9_])", re.IGNORECASE)
+_CONFIG_JSON_RE = re.compile(r"(?<![A-Za-z0-9_])config\.json(?![A-Za-z0-9_])", re.IGNORECASE)
 _SINGLE_QUOTED_RE = re.compile(r"'([^'\r\n]+)'")
 _DOUBLE_QUOTED_RE = re.compile(r'"([^"\r\n]+)"')
 _BACKTICK_QUOTED_RE = re.compile(r"`([^`\r\n]+)`")
 _CMD_PATH_TOKEN_RE = re.compile(r"""[^\s;|&<>()\[\]{}'"`=,;:]+""")
 
 
+def _matches_sensitive_compound(text: str) -> bool:
+    if _AGY_CLI_DIR_RE.search(text) and _AGY_CLI_SENSITIVE_ENTRY_RE.search(text):
+        return True
+    if _CONNECTORS_DIR_RE.search(text) and _CONFIG_JSON_RE.search(text):
+        return True
+    return False
+
+
 def _raw_command_touches_sensitive_target(cmd: str) -> bool:
     """Return True if raw command text (or quote/backslash-normalized text) references a sensitive target or `.git`."""
     if not cmd:
         return False
-    if _RAW_SENSITIVE_TARGET_RE.search(cmd):
+    if _RAW_SENSITIVE_TARGET_RE.search(cmd) or _matches_sensitive_compound(cmd):
         return True
     unquoted = _RAW_QUOTE_BACKSLASH_RE.sub("", cmd)
-    return unquoted != cmd and bool(_RAW_SENSITIVE_TARGET_RE.search(unquoted))
+    return unquoted != cmd and bool(_RAW_SENSITIVE_TARGET_RE.search(unquoted) or _matches_sensitive_compound(unquoted))
+
+
+def _extract_cd_cwds(cmd: str, base_cwd: Path | None) -> list[Path]:
+    """Collect directories targeted by `cd` / `pushd` within shell segments to catch `cd <dir> && cat <file>`."""
+    cwds: list[Path] = []
+    if base_cwd is not None:
+        cwds.append(_anchor_dir(base_cwd))
+    cur_cwd = cwds[0] if cwds else None
+    for segment in _SHELL_SEGMENT_SPLIT_RE.split(cmd):
+        seg = segment.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        if len(tokens) >= 2 and tokens[0] in ("cd", "pushd"):
+            target = next((t for t in tokens[1:] if t not in ("--", "-L", "-P")), "")
+            if target and target != "-":
+                norm = _normalize_candidate_path(target)
+                with contextlib.suppress(OSError, ValueError):
+                    cand = Path(norm).expanduser()
+                    if not cand.is_absolute() and cur_cwd is not None:
+                        cand = cur_cwd / cand
+                    if cand.is_absolute():
+                        anchored = Path(os.path.abspath(str(cand)))
+                        if anchored not in cwds:
+                            cwds.append(anchored)
+                        cur_cwd = anchored
+    return cwds
 
 
 def _command_touches_sensitive_path(cmd: str, *, base_cwd: Path | None = None) -> bool:
-    """Detect sensitive credential targets in shell commands including symlink indirection inside args or scripts."""
+    """Detect sensitive credential targets in shell commands/scripts including symlink indirection and escaped quotes."""
     if not cmd:
         return False
     if _raw_command_touches_sensitive_target(cmd):
         return True
 
-    candidates: list[str] = []
-    with contextlib.suppress(ValueError):
-        candidates.extend(shlex.split(cmd))
-    for pattern in (_SINGLE_QUOTED_RE, _DOUBLE_QUOTED_RE, _BACKTICK_QUOTED_RE, _CMD_PATH_TOKEN_RE):
-        candidates.extend(pattern.findall(cmd))
+    anchored_base = _anchor_dir(base_cwd) if base_cwd is not None else None
+    effective_cwds = _extract_cd_cwds(cmd, anchored_base)
+    for cwd_cand in effective_cwds:
+        if anchored_base is None or cwd_cand != anchored_base:
+            if _is_sensitive_path(str(cwd_cand)):
+                return True
 
+    shlex_tokens: list[str] = []
+    with contextlib.suppress(ValueError):
+        shlex_tokens = shlex.split(cmd)
+
+    # Scan BOTH raw command text AND unescaped shlex tokens so escaped inner quotes
+    # (e.g. `python3 -c "print(open(\"/.../Application Support/.../sym\").read())"`) keep spaces intact.
+    candidates: list[str] = list(shlex_tokens)
+    scan_sources = (cmd, *shlex_tokens)
+    for src in scan_sources:
+        for pattern in (_SINGLE_QUOTED_RE, _DOUBLE_QUOTED_RE, _BACKTICK_QUOTED_RE, _CMD_PATH_TOKEN_RE):
+            candidates.extend(pattern.findall(src))
+
+    check_cwds: tuple[Path | None, ...] = tuple(effective_cwds) if effective_cwds else (None,)
     seen: set[str] = set()
     for raw_tok in candidates:
         tok = raw_tok.strip()
@@ -566,27 +673,41 @@ def _command_touches_sensitive_path(cmd: str, *, base_cwd: Path | None = None) -
             norm = _normalize_candidate_path(cleaned)
             if not norm or "\x00" in norm:
                 continue
-            try:
-                cand = Path(norm).expanduser()
-                if not cand.is_absolute() and base_cwd is not None:
-                    cand = base_cwd / cand
-            except (OSError, ValueError):
-                return True
-            looks_like_path = (
+            has_path_syntax = (
                 "/" in norm
                 or "\\" in norm
                 or cleaned.startswith(("~", "."))
                 or cleaned.lower().startswith("file://")
-                or (cand.is_absolute() and os.path.lexists(str(cand)))
             )
-            if looks_like_path and _is_sensitive_path(cleaned, base_cwd=base_cwd):
-                return True
+            for cwd in check_cwds:
+                try:
+                    cand = Path(norm).expanduser()
+                    if not cand.is_absolute() and cwd is not None:
+                        cand = cwd / cand
+                except (OSError, ValueError):
+                    return True
+                looks_like_path = has_path_syntax or (
+                    cand.is_absolute()
+                    and (os.path.lexists(str(cand)) or cleaned.lower() in ("config.json", "settings.json"))
+                )
+                if looks_like_path and _is_sensitive_path(cleaned, base_cwd=cwd):
+                    return True
     return False
 
 
-def _verify_no_symlink_inside_root(root_real: Path, rel_parts: tuple[str, ...]) -> bool:
+_SAFE_AGY_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _verify_no_symlink_inside_root(
+    root_real: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    allow_dir: bool = False,
+) -> bool:
     """Verify every existing component under `root_real` via dir_fd + O_NOFOLLOW (zero symlink escape)."""
     if any(part in ("", ".", "..") for part in rel_parts):
+        return False
+    if not rel_parts and not allow_dir:
         return False
     if not os.path.lexists(str(root_real)):
         return True
@@ -597,7 +718,7 @@ def _verify_no_symlink_inside_root(root_real: Path, rel_parts: tuple[str, ...]) 
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         return False
     if not rel_parts:
-        return True
+        return allow_dir
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
@@ -627,6 +748,8 @@ def _verify_no_symlink_inside_root(root_real: Path, rel_parts: tuple[str, ...]) 
                 dir_fd = next_fd
             else:
                 if stat.S_ISDIR(st.st_mode):
+                    if not allow_dir:
+                        return False
                     try:
                         check_fd = os.open(part, os.O_RDONLY | o_directory | o_nofollow, dir_fd=dir_fd)
                         os.close(check_fd)
@@ -650,11 +773,16 @@ def _is_safe_agy_runtime_cache_read(
     *,
     base_cwd: Path | None = None,
     home_dir: Path | None = None,
+    session_id: str = "",
+    allow_mcp_dir: bool = False,
 ) -> bool:
-    """Allow strictly read-only inspection of AGY's own runtime `mcp/` and `brain/` cache trees.
+    """Allow strictly scoped read-only file access to AGY's `mcp/momo/` and current session `brain/<session_id>/`.
 
-    Never allows `~/.gemini/antigravity-cli/momo-agent-acp/`, `settings.json`, `daemon/`,
-    credentials under `~/.gemini/`, or any symlink escaping/traversing inside `mcp/` or `brain/`.
+    - `mcp/momo/`: regular files inside `mcp/momo/` (and `mcp/momo` directory itself ONLY when `allow_mcp_dir=True`).
+    - `brain/<session_id>/`: ONLY when `session_id` is a valid single-segment ACP session ID, and ONLY regular
+      files inside `brain/<session_id>/` (never `brain/` root, never other sessions, never directories).
+    - Rejects `~/.gemini/antigravity-cli/momo-agent-acp/`, `settings.json`, `daemon/`, credentials under
+      `~/.gemini/`, sensitive filenames, and any symlink component via `dir_fd` + `O_NOFOLLOW`.
     """
     raw = _normalize_candidate_path(path_str)
     if not raw or "\x00" in raw:
@@ -663,6 +791,8 @@ def _is_safe_agy_runtime_cache_read(
         return False
     try:
         candidate = Path(raw).expanduser()
+        if ".." in candidate.parts:
+            return False
         if not candidate.is_absolute() and base_cwd is not None:
             candidate = base_cwd / candidate
         if not candidate.is_absolute():
@@ -687,11 +817,27 @@ def _is_safe_agy_runtime_cache_read(
         if os.path.lexists(str(ancestor)) and ancestor.is_symlink():
             return False
 
-    for sub in ("mcp", "brain"):
-        abs_root = home_abs / ".gemini" / "antigravity-cli" / sub
-        real_root = cli_dir / sub
-        if os.path.lexists(str(real_root)) and real_root.is_symlink():
+    allowed_specs: list[tuple[tuple[str, ...], bool]] = [
+        (("mcp", "momo"), allow_mcp_dir),
+    ]
+    sid = str(session_id or "").strip()
+    if sid and _SAFE_AGY_SESSION_ID_RE.match(sid) and not allow_mcp_dir:
+        allowed_specs.append((("brain", sid), False))
+
+    for sub_parts, allow_dir in allowed_specs:
+        # Ensure no intermediate prefix (`mcp`, `brain`, `mcp/momo`, `brain/<sid>`) is a symlink.
+        prefix_ok = True
+        walk_dir = cli_dir
+        for seg in sub_parts:
+            walk_dir = walk_dir / seg
+            if os.path.lexists(str(walk_dir)) and walk_dir.is_symlink():
+                prefix_ok = False
+                break
+        if not prefix_ok:
             continue
+
+        abs_root = home_abs.joinpath(".gemini", "antigravity-cli", *sub_parts)
+        real_root = cli_dir.joinpath(*sub_parts)
         if resolved_target != real_root and not resolved_target.is_relative_to(real_root):
             continue
         if cand_abs == real_root or cand_abs.is_relative_to(real_root):
@@ -701,7 +847,7 @@ def _is_safe_agy_runtime_cache_read(
         else:
             # Candidate only reached `real_root` via a symlink located outside the cache root.
             continue
-        if _verify_no_symlink_inside_root(real_root, rel_parts):
+        if _verify_no_symlink_inside_root(real_root, rel_parts, allow_dir=allow_dir):
             return True
     return False
 
@@ -1074,8 +1220,7 @@ _CURL_MUTATING_RE = re.compile(
 )
 
 _RM_DESTRUCTIVE_RE = re.compile(
-    r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-[a-zA-Z]*r\b[^\n;|&]*\s+-[a-zA-Z]*f\b|-[a-zA-Z]*f\b[^\n;|&]*\s+-[a-zA-Z]*r\b|--recursive\b)",
-    re.IGNORECASE,
+    r"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*\b|--recursive\b)",
 )
 
 _LARK_CLI_WRITE_VERBS = frozenset({
@@ -1110,9 +1255,35 @@ _LARK_CLI_WRITE_VERBS = frozenset({
     "upload",
     "write",
 })
+_LARK_GLOBAL_VALUE_FLAGS = frozenset({
+    "--as",
+    "--format",
+    "--profile",
+    "--config",
+    "--domain",
+    "--tenant",
+    "--user",
+    "--output",
+    "--timeout",
+    "--env",
+    "--identity",
+    "--app",
+    "-f",
+    "-p",
+    "-c",
+    "-o",
+})
+_LARK_GLOBAL_BOOL_FLAGS = frozenset({"-v", "--verbose", "--debug", "--json", "--quiet", "-q"})
+_API_MUTATING_FLAGS_RE = re.compile(
+    r"(?:(?:-X|--method)(?:=|\s+)(?:POST|PUT|PATCH|DELETE)\b|(?:^|\s)(?:--data|-d|--input)(?:=|\s|$))",
+    re.IGNORECASE,
+)
 
 _GH_WRITE_SUBCMDS = re.compile(
-    r"\bgh\s+(?:pr|issue|release|repo)\s+(?:create|merge|close|edit|comment|delete|archive)\b",
+    r"\bgh\s+(?:"
+    r"(?:pr|issue|release|repo)\s+(?:create|merge|close|edit|comment|delete|archive|review)\b"
+    r"|api\b[^\n;|&]*(?:(?:-X|--method)(?:=|\s+)(?:POST|PUT|PATCH|DELETE)\b|(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$))"
+    r")",
     re.IGNORECASE,
 )
 _MOMO_CLI_DISCONNECT_RE = re.compile(r"\bmomo-cli\b[^\n;|&]*--action(?:=|\s+)disconnect\b", re.IGNORECASE)
@@ -1120,7 +1291,7 @@ _SHELL_SEGMENT_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n\r])")
 
 
 def _is_mutating_external_cli(cmd: str) -> bool:
-    """Detect explicitly mutating external CLI invocations (e.g. `lark-cli` write subcommands)."""
+    """Detect explicitly mutating external CLI invocations (e.g. `lark-cli` write subcommands and `gh` writes)."""
     if not cmd:
         return False
     if _GH_WRITE_SUBCMDS.search(cmd) or _MOMO_CLI_DISCONNECT_RE.search(cmd):
@@ -1137,15 +1308,41 @@ def _is_mutating_external_cli(cmd: str) -> bool:
             if Path(tok).name.lower() != "lark-cli":
                 continue
             sub_tokens: list[str] = []
-            for nxt in tokens[idx + 1 : idx + 5]:
+            j = idx + 1
+            while j < len(tokens) and len(sub_tokens) < 4:
+                nxt = tokens[j]
+                if nxt == "--":
+                    break
                 if nxt.startswith("-"):
+                    flag = nxt.split("=", 1)[0].lower()
+                    if flag in _LARK_GLOBAL_VALUE_FLAGS:
+                        j += 1 if "=" in nxt else 2
+                        continue
+                    if flag in _LARK_GLOBAL_BOOL_FLAGS or not sub_tokens:
+                        j += 1
+                        continue
                     break
                 sub_tokens.append(nxt.lower())
+                j += 1
+                if nxt.startswith("+"):
+                    break
             for sub in sub_tokens:
                 parts = [p for p in re.split(r"[^a-z0-9]+", sub.lstrip("+")) if p]
                 if any(p in _LARK_CLI_WRITE_VERBS for p in parts):
                     return True
+            if "api" in sub_tokens and _API_MUTATING_FLAGS_RE.search(seg):
+                return True
     return False
+
+_SAFE_CACHE_READ_SHELL_CMDS = frozenset({"cat", "head", "tail", "wc", "file", "stat"})
+_SINGLE_FILE_READ_TOOL_NAMES = frozenset({
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "read_many_files",
+})
+_RECURSIVE_SEARCH_TOOL_NAMES = frozenset({"grep_search", "find_by_name", "search_files", "glob"})
 
 # Strictly non-interpreter, non-output-writing local inspection utilities.
 # Note: `uniq` is intentionally excluded because `uniq [input [output]]` writes to its 2nd positional arg.
@@ -1767,7 +1964,7 @@ class ReadOnlyPolicy:
         allowed_read_roots: Sequence[Path] = (),
         momo_cli_path: Path | None = None,
     ) -> None:
-        self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
+        self.allowed_read_roots = tuple(_anchor_dir(r) for r in allowed_read_roots)
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
 
     def evaluate(
@@ -1829,7 +2026,13 @@ class ReadOnlyPolicy:
                     reason=f"Read-only policy denied tool '{title}' with empty allowed_read_roots.",
                     option_id=_pick_option_id(options, allow=False),
                 )
-            base_cwd = _extract_tool_cwd(tool_call) or self.allowed_read_roots[0]
+            tool_cwd, base_cwd = _resolve_tool_cwd(tool_call, self.allowed_read_roots[0])
+            if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
+                return PermissionDecision(
+                    allow=False,
+                    reason=f"Read-only policy blocked access in sensitive directory: {tool_cwd.name}",
+                    option_id=_pick_option_id(options, allow=False),
+                )
             for p in paths:
                 if _is_sensitive_path(p, base_cwd=base_cwd):
                     return PermissionDecision(
@@ -1981,13 +2184,80 @@ class _GrantAwarePolicyMixin:
             escalation=esc,
         )
 
+    def _evaluate_sensitive_hard_floor(
+        self,
+        tool_call: dict[str, Any],
+        options: list[dict[str, Any]],
+        *,
+        tool_cwd: Path | None,
+        base_cwd: Path,
+        paths: Sequence[str],
+        mcp: tuple[str, str, dict[str, Any]] | None,
+        is_file_mutation: bool,
+        is_shell: bool,
+        inline_scripts: Sequence[str],
+    ) -> tuple[PermissionDecision | None, str]:
+        """Non-overridable sensitive-credential hard floor shared across all chat & worker policies."""
+        if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
+            return self._hard_deny(options, f"Blocked tool running in sensitive directory: {tool_cwd.name}"), ""
+
+        for p in paths:
+            if _is_sensitive_path(p, base_cwd=base_cwd):
+                return self._hard_deny(options, f"Blocked access to sensitive path: {Path(p).name}"), ""
+            if is_file_mutation and _is_write_protected_path(p, base_cwd=base_cwd):
+                return self._hard_deny(options, f"Blocked write to protected/sensitive file: {Path(p).name}"), ""
+
+        if mcp is not None:
+            server, tool, call_args = mcp
+            if server == "momo" and tool == "momo_read_daily_evidence":
+                return (
+                    self._hard_deny(
+                        options,
+                        "MCP tool 'momo/momo_read_daily_evidence' is restricted to active Dream review sessions.",
+                    ),
+                    "",
+                )
+            if server == "momo":
+                for nb_key in ("path", "from_path", "to_path"):
+                    nb_val = call_args.get(nb_key)
+                    if isinstance(nb_val, str) and nb_val.strip() and _is_sensitive_path(nb_val, base_cwd=base_cwd):
+                        return self._hard_deny(options, f"Blocked sensitive notebook path: {Path(nb_val).name}"), ""
+            else:
+                for p in _extract_paths_from_mapping(call_args):
+                    if _is_sensitive_path(p, base_cwd=base_cwd):
+                        return self._hard_deny(options, f"Blocked MCP access to sensitive path: {Path(p).name}"), ""
+
+        for script in inline_scripts:
+            if _command_touches_sensitive_path(script, base_cwd=base_cwd):
+                return (
+                    self._hard_deny(
+                        options,
+                        "Blocked inline workflow script referencing protected/sensitive path or git internals.",
+                    ),
+                    "",
+                )
+
+        cmd = _extract_command_line(tool_call) if (is_shell or _has_explicit_command_input(tool_call)) else ""
+        if is_shell and not cmd:
+            return self._hard_deny(options, "Empty shell command denied."), ""
+        if cmd and _command_touches_sensitive_path(cmd, base_cwd=base_cwd):
+            return (
+                self._hard_deny(
+                    options,
+                    "Blocked command referencing protected/sensitive path or git internals.",
+                ),
+                "",
+            )
+        return None, cmd
+
 
 class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
     """Permission policy confining Worker & strict-mode Chat writes strictly to an isolated worktree root.
 
     - Permits read-only inspection strictly within `(worktree_root, *allowed_read_roots)` plus
-      AGY's own non-sensitive `mcp/` & `brain/` runtime cache trees (excluding secrets and symlinks).
-    - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath & tool Cwd).
+      non-recursive single-file reads inside AGY's `mcp/momo/` and current session `brain/<session_id>/`
+      runtime cache trees (excluding secrets, directories under `brain/`, and symlinks).
+    - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath & anchored tool Cwd).
     - Permits `momo-cli` & MoMo host MCP tools (read + optional local MoMo state ops) and strictly
       non-interpreter local worktree utilities (no python/node/awk/sed inline code execution).
     - Rejects out-of-worktree writes and external/destructive side-effects, recording structured
@@ -2004,25 +2274,37 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
         allow_momo_cli_writes: bool = True,
         allow_agy_runtime_cache_reads: bool = True,
         agy_home_dir: Path | None = None,
+        agy_session_id: str = "",
         grant_store: OneTimeGrantStore | None = None,
         scope_id: str = "",
     ) -> None:
-        self.worktree_root = Path(worktree_root)
+        self.worktree_root = _anchor_dir(worktree_root)
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
-        self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
+        self.allowed_read_roots = tuple(_anchor_dir(r) for r in allowed_read_roots)
         self.allow_momo_cli_writes = allow_momo_cli_writes
         self.allow_agy_runtime_cache_reads = bool(allow_agy_runtime_cache_reads)
         self._agy_home_dir = Path(agy_home_dir) if agy_home_dir is not None else None
+        self.agy_session_id = str(agy_session_id or "").strip()
         self.grant_store = grant_store
         self.scope_id = str(scope_id or "").strip()
 
-    def _is_allowed_read_path(self, path_str: str, *, base_cwd: Path, roots: Sequence[Path]) -> bool:
+    def _is_allowed_read_path(
+        self,
+        path_str: str,
+        *,
+        base_cwd: Path,
+        roots: Sequence[Path],
+        allow_agy_cache: bool = False,
+        allow_mcp_dir: bool = False,
+    ) -> bool:
         if any(_path_is_within(path_str, root, base_cwd=base_cwd) for root in roots):
             return True
-        if self.allow_agy_runtime_cache_reads and _is_safe_agy_runtime_cache_read(
+        if allow_agy_cache and self.allow_agy_runtime_cache_reads and _is_safe_agy_runtime_cache_read(
             path_str,
             base_cwd=base_cwd,
             home_dir=self._agy_home_dir,
+            session_id=self.agy_session_id,
+            allow_mcp_dir=allow_mcp_dir,
         ):
             return True
         return False
@@ -2034,31 +2316,43 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
     ) -> PermissionDecision:
         name = str(tool_call.get("name") or "").strip().lower()
         kind = str(tool_call.get("kind") or "").strip().lower()
-        tool_cwd = _extract_tool_cwd(tool_call)
-        base_cwd = tool_cwd or self.worktree_root
+        tool_cwd, resolved_base = _resolve_tool_cwd(tool_call, self.worktree_root)
+        base_cwd = resolved_base if resolved_base is not None else self.worktree_root
+        mcp = _extract_mcp_call(tool_call)
+        is_file_mutation = mcp is None and (
+            kind in {"edit", "write", "delete"}
+            or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"})
+        )
+        is_shell = mcp is None and (
+            kind == "execute"
+            or name in {"run_command", "bash", "shell", "terminal"}
+            or _has_explicit_command_input(tool_call)
+        )
+        paths = _extract_tool_paths(tool_call)
+        inline_scripts = _extract_inline_scripts(tool_call)
+
+        denied, cmd = self._evaluate_sensitive_hard_floor(
+            tool_call,
+            options,
+            tool_cwd=tool_cwd,
+            base_cwd=base_cwd,
+            paths=paths,
+            mcp=mcp,
+            is_file_mutation=is_file_mutation,
+            is_shell=is_shell,
+            inline_scripts=inline_scripts,
+        )
+        if denied is not None:
+            return denied
 
         # 0. MCP tool calls: allow MoMo host MCP tools cleanly; escalate unknown MCP servers.
-        mcp = _extract_mcp_call(tool_call)
         if mcp is not None:
             server, tool, _ = mcp
             if server == "momo":
-                if tool == "momo_read_daily_evidence":
-                    return self._hard_deny(
-                        options,
-                        "MCP tool 'momo/momo_read_daily_evidence' is restricted to active Dream review sessions.",
-                    )
                 if tool in (MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS):
-                    return PermissionDecision(
-                        allow=True,
-                        reason=f"MoMo host MCP tool '{tool}' permitted.",
-                        option_id=_pick_option_id(options, allow=True),
-                    )
+                    return self._allow_once(options, f"MoMo host MCP tool '{tool}' permitted.")
                 if self.allow_momo_cli_writes and tool in MOMO_MCP_WRITE_TOOLS:
-                    return PermissionDecision(
-                        allow=True,
-                        reason=f"MoMo host MCP write tool '{tool}' permitted.",
-                        option_id=_pick_option_id(options, allow=True),
-                    )
+                    return self._allow_once(options, f"MoMo host MCP write tool '{tool}' permitted.")
             mcp_target = f"mcp:{server}/{tool}"
             if granted := self._try_consume_grant(mcp_target, options):
                 return granted
@@ -2070,8 +2364,7 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
             )
 
         # 1. File edits / writes / deletes: MUST target paths strictly inside worktree_root.
-        if kind in {"edit", "write", "delete"} or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"}):
-            paths = _extract_tool_paths(tool_call)
+        if is_file_mutation:
             if not paths:
                 return self._deny_with_escalation(
                     tool_call=tool_call,
@@ -2079,15 +2372,6 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                     reason="Mutation tool omitted target path; denied outside verified worktree.",
                     record_grant_pending=False,
                 )
-            for p in paths:
-                if _is_write_protected_path(p, base_cwd=base_cwd):
-                    return self._deny_with_escalation(
-                        tool_call=tool_call,
-                        options=options,
-                        reason=f"Blocked write to protected/sensitive file: {Path(p).name}",
-                        command_or_path=p,
-                        record_grant_pending=False,
-                    )
             outside_paths = [p for p in paths if not _path_is_within(p, self.worktree_root, base_cwd=base_cwd)]
             if outside_paths:
                 if granted := self._try_consume_all_grants(outside_paths, options):
@@ -2099,38 +2383,10 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                     reason=f"Blocked write outside isolated worktree: {missing}",
                     command_or_path=missing,
                 )
-            return PermissionDecision(
-                allow=True,
-                reason="File mutation within isolated worktree permitted.",
-                option_id=_pick_option_id(options, allow=True),
-            )
+            return self._allow_once(options, "File mutation within isolated worktree permitted.")
 
         # 2. Shell execution: allow safe momo-cli & bounded local worktree commands; block external/destructive.
-        if kind == "execute" or name in {"run_command", "bash", "shell", "terminal"}:
-            cmd = _extract_command_line(tool_call)
-            if not cmd:
-                return self._deny_with_escalation(
-                    tool_call=tool_call,
-                    options=options,
-                    reason="Empty shell command denied.",
-                    record_grant_pending=False,
-                )
-            if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
-                return self._deny_with_escalation(
-                    tool_call=tool_call,
-                    options=options,
-                    reason=f"Blocked command running in sensitive directory: {tool_cwd.name}",
-                    command_or_path=cmd,
-                    record_grant_pending=False,
-                )
-            if _command_touches_sensitive_path(cmd, base_cwd=base_cwd):
-                return self._deny_with_escalation(
-                    tool_call=tool_call,
-                    options=options,
-                    reason="Blocked command referencing protected/sensitive path or git internals.",
-                    command_or_path=cmd,
-                    record_grant_pending=False,
-                )
+        if is_shell:
             if _EXTERNAL_OR_DESTRUCTIVE_RE.search(cmd) or _CURL_MUTATING_RE.search(cmd):
                 if granted := self._try_consume_grant(cmd, options):
                     return granted
@@ -2151,19 +2407,11 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                 )
 
             if _is_readonly_momo_cli(cmd, self.momo_cli_path):
-                return PermissionDecision(
-                    allow=True,
-                    reason="Read-only momo-cli query permitted.",
-                    option_id=_pick_option_id(options, allow=True),
-                )
+                return self._allow_once(options, "Read-only momo-cli query permitted.")
             if self.allow_momo_cli_writes:
                 permitted_write, subcmd = _is_permitted_momo_cli_write(cmd, self.momo_cli_path)
                 if permitted_write:
-                    return PermissionDecision(
-                        allow=True,
-                        reason=f"Local momo-cli '{subcmd}' permitted.",
-                        option_id=_pick_option_id(options, allow=True),
-                    )
+                    return self._allow_once(options, f"Local momo-cli '{subcmd}' permitted.")
 
             ok, tokens, _ = _tokenize_single_shell_command(cmd, reject_unquoted_glob=True)
             if not ok or not tokens:
@@ -2258,7 +2506,13 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                         record_grant_pending=False,
                     )
                 arg_allowed = (
-                    self._is_allowed_read_path(arg, base_cwd=arg_base_cwd, roots=allowed_bases)
+                    self._is_allowed_read_path(
+                        arg,
+                        base_cwd=arg_base_cwd,
+                        roots=allowed_bases,
+                        allow_agy_cache=(base_cmd in _SAFE_CACHE_READ_SHELL_CMDS),
+                        allow_mcp_dir=False,
+                    )
                     if base_cmd in _SAFE_LOCAL_READ_CMDS
                     else any(_path_is_within(arg, root, base_cwd=arg_base_cwd) for root in allowed_bases)
                 )
@@ -2340,15 +2594,10 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                                     command_or_path=cmd,
                                 )
 
-            return PermissionDecision(
-                allow=True,
-                reason=f"Scoped worktree command '{base_cmd}' permitted.",
-                option_id=_pick_option_id(options, allow=True),
-            )
+            return self._allow_once(options, f"Scoped worktree command '{base_cmd}' permitted.")
 
         # 3. Read-only tools: MUST extract verifiable paths inside allowed roots (and never secrets).
         if name in _READONLY_TOOL_NAMES or kind in {"read", "search", "list"}:
-            paths = _extract_tool_paths(tool_call)
             if not paths:
                 return self._deny_with_escalation(
                     tool_call=tool_call,
@@ -2357,17 +2606,23 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                     record_grant_pending=False,
                 )
             read_roots = (self.worktree_root, *self.allowed_read_roots)
-            for p in paths:
-                if _is_sensitive_path(p, base_cwd=base_cwd):
-                    return self._deny_with_escalation(
-                        tool_call=tool_call,
-                        options=options,
-                        reason=f"Blocked reading sensitive path: {Path(p).name}",
-                        command_or_path=p,
-                        record_grant_pending=False,
-                    )
+            is_recursive_search = name in _RECURSIVE_SEARCH_TOOL_NAMES or kind == "search"
+            is_dir_list = (name in {"list_dir", "ls"} or kind == "list") and not is_recursive_search
+            is_single_file_read = (
+                (name in _SINGLE_FILE_READ_TOOL_NAMES or kind == "read")
+                and not is_recursive_search
+                and not is_dir_list
+            )
             outside_reads = [
-                p for p in paths if not self._is_allowed_read_path(p, base_cwd=base_cwd, roots=read_roots)
+                p
+                for p in paths
+                if not self._is_allowed_read_path(
+                    p,
+                    base_cwd=base_cwd,
+                    roots=read_roots,
+                    allow_agy_cache=(is_single_file_read or is_dir_list),
+                    allow_mcp_dir=is_dir_list,
+                )
             ]
             if outside_reads:
                 if granted := self._try_consume_all_grants(outside_reads, options):
@@ -2379,11 +2634,7 @@ class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
                     reason=f"Blocked read outside allowed workspace: {missing}",
                     command_or_path=missing,
                 )
-            return PermissionDecision(
-                allow=True,
-                reason="Read-only tool permitted.",
-                option_id=_pick_option_id(options, allow=True),
-            )
+            return self._allow_once(options, "Read-only tool permitted.")
 
         return self._deny_with_escalation(
             tool_call=tool_call,
@@ -2401,12 +2652,14 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
       tool-approval popups while enforcing a non-overridable sensitive-credential hard floor.
     - ``"confirm_destructive"``: Permits non-sensitive reads, workspace mutations, MoMo MCP tools,
       and routine local/read-only CLI commands; escalates irreversible/external destructive commands,
-      mutating external CLIs, foreign MCP tools, and out-of-workspace writes via ``OneTimeGrantStore``.
+      mutating external CLIs, foreign MCP tools, ``run_workflow`` scripts, and out-of-workspace
+      writes via ``OneTimeGrantStore``.
 
-    In all modes, sensitive credentials (``api-key``, ``auth.json``, ``momo-bridge.json``, ``.env*``,
-    ``.ssh``, ``.aws``, ``.gnupg``, Keychain, ``*.pem``/``*.key``/``*.p12``, ``momo-agent-acp/``,
-    ``antigravity-cli/settings.json``, ``oauth_creds.json``, and symlinks resolving to them) are
-    silently hard-denied (``escalation=None``) and ``allow_always`` is NEVER selected.
+    In all modes, sensitive credentials (``api-key``, ``auth.json``, ``momo-bridge.json``,
+    ``connectors/config.json``, ``.env*``, ``.ssh``, ``.aws``, ``.gnupg``, Keychain,
+    ``*.pem``/``*.key``/``*.p12``, ``momo-agent-acp/``, ``antigravity-cli/settings.json``,
+    ``oauth_creds.json``, and symlinks resolving to them) are silently hard-denied
+    (``escalation=None``) and persistent non-``allow_once`` options are NEVER selected.
     """
 
     def __init__(
@@ -2425,10 +2678,10 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
             raise ValueError(
                 f"InteractiveChatPolicy expects mode 'codex_parity' or 'confirm_destructive', got {mode!r}"
             )
-        self.worktree_root = Path(worktree_root)
+        self.worktree_root = _anchor_dir(worktree_root)
         self.mode = normalized
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
-        self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
+        self.allowed_read_roots = tuple(_anchor_dir(r) for r in allowed_read_roots)
         self.allow_momo_cli_writes = allow_momo_cli_writes
         self.grant_store = grant_store
         self.scope_id = str(scope_id or "").strip()
@@ -2440,57 +2693,36 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
     ) -> PermissionDecision:
         name = str(tool_call.get("name") or "").strip().lower()
         kind = str(tool_call.get("kind") or "").strip().lower()
-        tool_cwd = _extract_tool_cwd(tool_call)
-        base_cwd = tool_cwd or self.worktree_root
+        tool_cwd, resolved_base = _resolve_tool_cwd(tool_call, self.worktree_root)
+        base_cwd = resolved_base if resolved_base is not None else self.worktree_root
         mcp = _extract_mcp_call(tool_call)
+        inline_scripts = _extract_inline_scripts(tool_call)
+        is_workflow = mcp is None and (name == "run_workflow" or bool(inline_scripts))
         is_file_mutation = mcp is None and (
             kind in {"edit", "write", "delete"}
             or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"})
         )
-        is_shell = mcp is None and (
+        is_shell = mcp is None and not is_workflow and (
             kind == "execute"
             or name in {"run_command", "bash", "shell", "terminal"}
             or _has_explicit_command_input(tool_call)
         )
+        paths = _extract_tool_paths(tool_call)
 
         # ── Universal sensitive-credential hard floor (all modes, escalation=None) ──
-        if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
-            return self._hard_deny(options, f"Blocked tool running in sensitive directory: {tool_cwd.name}")
-
-        paths = _extract_tool_paths(tool_call)
-        for p in paths:
-            if _is_sensitive_path(p, base_cwd=base_cwd):
-                return self._hard_deny(options, f"Blocked access to sensitive path: {Path(p).name}")
-            if is_file_mutation and _is_write_protected_path(p, base_cwd=base_cwd):
-                return self._hard_deny(options, f"Blocked write to protected/sensitive file: {Path(p).name}")
-
-        if mcp is not None:
-            server, tool, call_args = mcp
-            if server == "momo" and tool == "momo_read_daily_evidence":
-                return self._hard_deny(
-                    options,
-                    "MCP tool 'momo/momo_read_daily_evidence' is restricted to active Dream review sessions.",
-                )
-            if server == "momo":
-                for nb_key in ("path", "from_path", "to_path"):
-                    nb_val = call_args.get(nb_key)
-                    if isinstance(nb_val, str) and nb_val.strip() and _is_sensitive_path(nb_val, base_cwd=base_cwd):
-                        return self._hard_deny(options, f"Blocked sensitive notebook path: {Path(nb_val).name}")
-            else:
-                for p in _extract_paths_from_mapping(call_args):
-                    if _is_sensitive_path(p, base_cwd=base_cwd):
-                        return self._hard_deny(options, f"Blocked MCP access to sensitive path: {Path(p).name}")
-
-        cmd = ""
-        if is_shell:
-            cmd = _extract_command_line(tool_call)
-            if not cmd:
-                return self._hard_deny(options, "Empty shell command denied.")
-            if _command_touches_sensitive_path(cmd, base_cwd=base_cwd):
-                return self._hard_deny(
-                    options,
-                    "Blocked command referencing protected/sensitive path or git internals.",
-                )
+        denied, cmd = self._evaluate_sensitive_hard_floor(
+            tool_call,
+            options,
+            tool_cwd=tool_cwd,
+            base_cwd=base_cwd,
+            paths=paths,
+            mcp=mcp,
+            is_file_mutation=is_file_mutation,
+            is_shell=is_shell,
+            inline_scripts=inline_scripts,
+        )
+        if denied is not None:
+            return denied
 
         # ── Mode 1: codex_parity (default foreground interactive chat tier) ─────────
         if self.mode == "codex_parity":
@@ -2515,6 +2747,22 @@ class InteractiveChatPolicy(_GrantAwarePolicyMixin):
                 options=options,
                 reason=f"MCP tool '{server}/{tool}' is outside MoMo allowlist and requires confirmation.",
                 command_or_path=mcp_target,
+            )
+
+        if is_workflow:
+            wf_ref = paths[0] if paths else (str(tool_call.get("title") or "").strip() or "inline-script")
+            if inline_scripts:
+                digest = hashlib.sha256("\0".join(inline_scripts).encode("utf-8")).hexdigest()[:12]
+                wf_target = f"run_workflow:{wf_ref}#{digest}"
+            else:
+                wf_target = f"run_workflow:{wf_ref}"
+            if granted := self._try_consume_grant(wf_target, options):
+                return granted
+            return self._deny_with_escalation(
+                tool_call=tool_call,
+                options=options,
+                reason="Workflow script execution requires explicit user confirmation.",
+                command_or_path=wf_target,
             )
 
         if is_file_mutation:
@@ -2578,6 +2826,7 @@ def build_chat_policy(
     allow_momo_cli_writes: bool = True,
     allow_agy_runtime_cache_reads: bool = True,
     agy_home_dir: Path | None = None,
+    agy_session_id: str = "",
     grant_store: OneTimeGrantStore | None = None,
     scope_id: str = "",
 ) -> PermissionPolicy:
@@ -2591,6 +2840,7 @@ def build_chat_policy(
             allow_momo_cli_writes=allow_momo_cli_writes,
             allow_agy_runtime_cache_reads=allow_agy_runtime_cache_reads,
             agy_home_dir=agy_home_dir,
+            agy_session_id=agy_session_id,
             grant_store=grant_store,
             scope_id=scope_id,
         )

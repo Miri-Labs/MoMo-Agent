@@ -1076,6 +1076,7 @@ class AgyGateway(SuperAgentGateway):
                         momo_cli_path=self._momo_cli_path,
                         allowed_read_roots=(workspace,),
                         allow_momo_cli_writes=True,
+                        agy_session_id=active_sid,
                         grant_store=self._grant_store,
                         scope_id=grant_scope,
                     )

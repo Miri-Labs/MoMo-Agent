@@ -19,7 +19,7 @@
 
 2. **将 Antigravity（AGY）实现为完全自包含的可选插件目录（`Apps/MacApp/Runtime/backends/agy/`）**
    - 协议层（`acp_client.py`）：统一以 `--disable-telemetry --sandbox --include-default-customizations=false --cli_dir_name momo-agent-acp` 启动 `agy acp --stdio`，从不通过 `--add-dir` 暴露 `<data>` 根目录。
-   - 安全策略层（`policies.py`）：独立维护 `DenyAllPolicy`、`McpOnlyPolicy`、`ReadOnlyPolicy`、`ScopedWorktreePolicy`、`OneTimeGrantStore` 与 `momo-choices` 确认卡格式化，所有敏感路径/凭据（`api-key`、`.env`、`.git/` 等）硬拦截不进入待授权池。
+   - 安全策略层（`policies.py`）：独立维护 `DenyAllPolicy`、`McpOnlyPolicy`、`ImageGeneratorOnlyPolicy`、`ReadOnlyPolicy`、`ScopedWorktreePolicy`、`InteractiveChatPolicy`（通过 `build_chat_policy` 与 `profile/config.yaml` 的 `agy.chat_permission` 支持 `codex_parity` 默认 / `confirm_destructive` / `strict` 三档切档）、`OneTimeGrantStore` 与 `momo-choices` 确认卡格式化；所有敏感路径与凭据（`api-key`、`auth.json`、`momo-bridge.json`、`connectors/config.json`、`.env*`、`momo-agent-acp/`、`.ssh`、`.git/` 写保护及软链跳转等）在全模式下共享静默硬拦截（`escalation=None`），永不选 `allow_always`；后台 `ScopedWorktreePolicy` 仅放行 `mcp/momo/` 与当前会话 `brain/<session_id>/` 的非递归单文件只读缓存。
    - Host HTTP MCP 桥（`mcp_bridge.py`）：按能力令牌拆分只读（Triage / Dream）与读写（Chat / Worker）权限；`momo_read_daily_evidence` 仅在宿主已登记的活跃 `momo-review-*` Dream 会话且使用只读令牌时开放，服务端二次收敛至 `DREAM_MCP_READ_TOOLS`。
    - 网关与任务隔离（`gateway.py`、`dream.py`、`oneshot.py`、`triage.py`）：复用 `SuperAgentGateway` 的会话存储、SSE、附件与 `_build_memory_review_session` Dream 基线上下文；通过独立的 `_summary_pool`、`_long_oneshot_pool`、`_triage_pool` 与 Dream 专用进程避免长任务（如 Weekly Wrapped / Dream）阻塞录音总结和聊天。
 

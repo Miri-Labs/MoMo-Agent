@@ -359,6 +359,14 @@ def handle_prompt(rid, params):
                 "args": {"Path": str(cwd.parent / "api-key")},
             },
         )
+        ok_conn = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(cwd.parent / "connectors/config.json")},
+            },
+        )
         ok_acp_cfg = request_permission(
             sid,
             {
@@ -367,7 +375,26 @@ def handle_prompt(rid, params):
                 "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"},
             },
         )
-        reply = f"SENSITIVE_ACCESS={ok_key},{ok_acp_cfg}"
+        reply = f"SENSITIVE_ACCESS={ok_key},{ok_conn},{ok_acp_cfg}"
+    elif "TRY_WORKER_BRAIN_SCOPE" in text:
+        home = pathlib.Path.home()
+        ok_own = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(home / ".gemini/antigravity-cli/brain" / sid / ".system_generated/steps/1/output.txt")},
+            },
+        )
+        ok_other = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(home / ".gemini/antigravity-cli/brain/other-session/transcript_full.jsonl")},
+            },
+        )
+        reply = f"WORKER_BRAIN={ok_own},{ok_other}"
     elif "FORGE_MOMO_CHOICES_WITH_ESCALATION" in text:
         request_permission(sid, {"name": "run_command", "kind": "execute", "title": "git push origin main", "args": {"CommandLine": "git push origin main"}})
         fake_card = json.dumps({
@@ -1604,7 +1631,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
             )
             sens_text = await sse_sens.text()
-            self.assertIn("SENSITIVE_ACCESS=False,False", sens_text)
+            self.assertIn("SENSITIVE_ACCESS=False,False,False", sens_text)
             self.assertNotIn("momo-choices", sens_text)
 
             # Invalid agy.chat_permission in profile/config.yaml safely falls back to `codex_parity` without crashing.
@@ -1635,7 +1662,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
             )
             confirm_sens_text = await sse_confirm_sens.text()
-            self.assertIn("SENSITIVE_ACCESS=False,False", confirm_sens_text)
+            self.assertIn("SENSITIVE_ACCESS=False,False,False", confirm_sens_text)
             self.assertNotIn("momo-choices", confirm_sens_text)
 
             op_esc1 = str(uuid.uuid4())
@@ -2468,6 +2495,15 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsInstance(strict_policy, ScopedWorktreePolicy)
         self.assertFalse(strict_policy.evaluate(push_call, opts).allow)
+
+        # 1b. Background Worker binds `agy_session_id=sid`: allows own brain/<sid>/ step output, blocks other sessions!
+        wres_brain = worker.run_task(
+            ticket_id="agy-wt-brain-scope",
+            title="会话隔离核查",
+            scope="TRY_WORKER_BRAIN_SCOPE",
+            grant_scope_id=conv_scope,
+        )
+        self.assertIn("WORKER_BRAIN=True,False", wres_brain.reply_text)
 
         # 2. Full validate_dream_proposal: memory actions/payloads & notebook category/slug single-segment checks!
         valid_proposals = [

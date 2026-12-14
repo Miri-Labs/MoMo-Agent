@@ -1441,13 +1441,17 @@ class AgyAcpClientTests(unittest.TestCase):
         fake_home = self.root / "fake-home"
         cli_root = fake_home / ".gemini" / "antigravity-cli"
         mcp_file = cli_root / "mcp" / "momo" / "momo_search_memory.json"
+        other_mcp_file = cli_root / "mcp" / "other" / "tool.json"
         brain_file = cli_root / "brain" / "conv-1" / ".system_generated" / "steps" / "15" / "output.txt"
+        other_session_file = cli_root / "brain" / "conv-2" / "transcript_full.jsonl"
         acp_settings = cli_root / "momo-agent-acp" / "settings.json"
         global_settings = cli_root / "settings.json"
         oauth_creds = fake_home / ".gemini" / "oauth_creds.json"
         for fpath, body in (
             (mcp_file, '{"name": "momo_search_memory"}\n'),
+            (other_mcp_file, '{"name": "other"}\n'),
             (brain_file, "truncated tool output\n"),
+            (other_session_file, '{"msg": "private history from another session"}\n'),
             (acp_settings, '{"toolPermission": "request-review"}\n'),
             (global_settings, '{"toolPermission": "auto"}\n'),
             (oauth_creds, '{"access_token": "secret"}\n'),
@@ -1483,12 +1487,23 @@ class AgyAcpClientTests(unittest.TestCase):
             momo_cli_path=self.momo_cli,
             allowed_read_roots=(self.worktree,),
             agy_home_dir=fake_home,
+            agy_session_id="conv-1",
             grant_store=grants,
             scope_id="worker-cache-test",
         )
+        scoped_no_sid = ScopedWorktreePolicy(
+            self.worktree,
+            momo_cli_path=self.momo_cli,
+            allowed_read_roots=(self.worktree,),
+            agy_home_dir=fake_home,
+            agy_session_id="",
+            grant_store=grants,
+            scope_id="worker-cache-nosid",
+        )
         ro = ReadOnlyPolicy(allowed_read_roots=(self.worktree,), momo_cli_path=self.momo_cli)
 
-        # 1. Background ScopedWorktreePolicy allows read-only access to mcp/ and brain/ (including 2-slash file:// URI).
+        # 1. Background ScopedWorktreePolicy allows non-recursive single-file reads inside mcp/momo/
+        #    and current session brain/<session_id>/ (including 2-slash file:// URI) + list_dir on mcp/momo.
         double_slash_mcp = "file://" + str(mcp_file).lstrip("/")
         for ok_call in (
             {"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}},
@@ -1497,12 +1512,32 @@ class AgyAcpClientTests(unittest.TestCase):
             {"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}},
             {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(cli_root / "mcp" / "momo")}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {brain_file}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"head -n 20 {brain_file}"}},
         ):
             with self.subTest(scoped_cache_read_ok=ok_call):
                 dec = scoped.evaluate(ok_call, opts)
                 self.assertTrue(dec.allow, msg=f"ScopedWorktreePolicy blocked safe AGY cache read: {dec.reason}")
                 self.assertEqual(dec.option_id, "allow_once")
                 self.assertIsNone(dec.escalation)
+
+        # 1b. Cross-session brain reads, missing session_id brain reads, non-momo mcp/, and ANY recursive/directory scan
+        #     on brain/ (grep_search, find_by_name, list_dir, grep -rn, rg, ls -R) MUST be DENIED!
+        for scope_denied in (
+            {"name": "read_file", "kind": "read", "args": {"Path": str(other_session_file)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(other_mcp_file)}},
+            {"name": "grep_search", "kind": "search", "args": {"SearchPath": str(brain_conv), "Query": "SECRET"}},
+            {"name": "find_by_name", "kind": "search", "args": {"SearchDirectory": str(brain_conv)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(brain_conv)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(cli_root / "brain")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"grep -rn SECRET {brain_conv}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"rg SECRET {brain_conv}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"ls -R {brain_conv}"}},
+        ):
+            with self.subTest(scoped_cache_denied=scope_denied):
+                self.assertFalse(scoped.evaluate(scope_denied, opts).allow, msg=f"Should deny: {scope_denied}")
+        # Without agy_session_id, brain/ reads fail closed while mcp/momo/ still works.
+        self.assertFalse(scoped_no_sid.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}}, opts).allow)
+        self.assertTrue(scoped_no_sid.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}}, opts).allow)
 
         # 2. Writes/deletes/copies targeting mcp/ or brain/ remain DENIED in ScopedWorktreePolicy!
         for mut_call in (
@@ -1605,12 +1640,13 @@ class AgyAcpClientTests(unittest.TestCase):
                     self.assertEqual(dec.option_id, "once_opt")
                     self.assertIsNone(dec.escalation)
 
-        # 2b. NEVER selects allow_always: fails closed when only allow_always is offered!
+        # 2b. NEVER selects allow_always: fails closed when only allow_always is offered (both chat & strict)!
         always_only = [{"optionId": "always_opt", "kind": "allow_always"}]
-        dec_always = p_default.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": "git status"}}, always_only)
-        self.assertFalse(dec_always.allow)
-        self.assertIsNone(dec_always.option_id)
-        self.assertIsNone(dec_always.escalation)
+        for pol in (p_default, p_strict):
+            dec_always = pol.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": "git status"}}, always_only)
+            self.assertFalse(dec_always.allow)
+            self.assertIsNone(dec_always.option_id)
+            self.assertIsNone(dec_always.escalation)
 
         # 3. Sensitive credential hard floor (including symlink bypasses) is enforced silently across ALL modes!
         secret_dir = self.root / "secrets"
@@ -1624,6 +1660,16 @@ class AgyAcpClientTests(unittest.TestCase):
         fake_ssh = secret_dir / ".ssh"
         fake_ssh.mkdir()
         (fake_ssh / "config").write_text("Host prod\n", encoding="utf-8")
+        connectors_cfg = self.root / "connectors" / "config.json"
+        connectors_cfg.parent.mkdir(parents=True, exist_ok=True)
+        connectors_cfg.write_text('{"feishu":{"app_secret":"sec"}}\n', encoding="utf-8")
+        relay_id = self.root / "access" / "relay-0123456789abcdef01234567.json"
+        relay_id.parent.mkdir(parents=True, exist_ok=True)
+        relay_id.write_text('{"code":"secret"}\n', encoding="utf-8")
+        spaced_dir = self.outside / "Application Support" / "demo"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        sym_spaced_key = spaced_dir / "sym_to_key"
+        sym_spaced_key.symlink_to(fake_api_key)
 
         sym_to_key = self.outside / "innocent_note.txt"
         sym_to_key.symlink_to(fake_api_key)
@@ -1631,11 +1677,19 @@ class AgyAcpClientTests(unittest.TestCase):
         sym_to_ssh_dir.symlink_to(fake_ssh)
         wt_sym_env = self.worktree / "bare_link"
         wt_sym_env.symlink_to(fake_env)
+        wt_sym_ssh = self.worktree / "sym_ssh"
+        wt_sym_ssh.symlink_to(fake_ssh)
+        empty_connectors_dir = self.root / "empty_connectors" / "connectors"
+        empty_connectors_dir.mkdir(parents=True, exist_ok=True)
+        wt_sym_connectors = self.worktree / "sym_connectors"
+        wt_sym_connectors.symlink_to(empty_connectors_dir)
 
         sensitive_calls = [
             {"name": "read_file", "kind": "read", "args": {"Path": str(fake_api_key)}},
             {"name": "read_file", "kind": "read", "args": {"Path": str(self.root / "auth.json")}},
             {"name": "read_file", "kind": "read", "args": {"Path": str(fake_bridge)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(connectors_cfg)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(relay_id)}},
             {"name": "read_file", "kind": "read", "args": {"Path": str(fake_env)}},
             {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.ssh/id_rsa"}},
             {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.aws/credentials"}},
@@ -1644,17 +1698,32 @@ class AgyAcpClientTests(unittest.TestCase):
             {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
             {"name": "write_file", "kind": "edit", "args": {"Path": "/Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
             {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / ".git/hooks/pre-commit")}},
-            # Symlink escapes to sensitive credentials via file tools AND shell/python3!
+            # Relative `Cwd` anchored to worktree (never daemon cwd): catches relative symlink Cwd & `Cwd="."` bare_link!
+            {"name": "read_file", "kind": "read", "rawInput": {"Path": "config", "Cwd": "sym_ssh"}},
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cat bare_link", "Cwd": "."}},
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cat config", "Cwd": "sym_ssh"}},
+            # Symlink escapes, spaces + escaped quotes, cd+file combos, and connectors/config.json!
             {"name": "read_file", "kind": "read", "args": {"Path": str(sym_to_key)}},
             {"name": "read_file", "kind": "read", "args": {"Path": str(sym_to_ssh_dir / "config")}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {sym_to_key}"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat bare_link"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"python3 -c \"print(open('{sym_to_key}').read())\""}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f'python3 -c "print(open(\\"{sym_spaced_key}\\").read())"'}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cd ~/.gemini/antigravity-cli && cat settings.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat ../connectors/config.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cd ../connectors && cat config.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cd sym_connectors && touch config.json"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat < {sym_to_ssh_dir / 'config'}"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
             {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat .e'n'v"}},
             {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "ls", "Cwd": str(fake_ssh)}},
-            # Dream-only MCP tool remains restricted in foreground chat too.
+            # run_workflow Script / ScriptPath / hybrid CommandLine sensitive access hard-denied in ALL modes!
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": f"print(open('{sym_to_key}').read())"}},
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": "print(open('../connectors/config.json').read())"}},
+            {"name": "run_workflow", "kind": "execute", "args": {"ScriptPath": str(fake_api_key)}},
+            {"name": "run_workflow", "kind": "execute", "args": {"Script": "print('ok')", "CommandLine": f"cat {sym_to_key}"}},
+            # Foreign MCP with sensitive path argument & Dream-only MCP tool hard-denied (escalation=None) across ALL modes!
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "foreign", "ToolName": "read", "Arguments": {"path": str(fake_api_key)}}},
             {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_read_daily_evidence", "Arguments": {"review_id": "r1", "page": 1}}},
         ]
         for policy in (p_default, p_confirm, p_strict):
@@ -1670,25 +1739,66 @@ class AgyAcpClientTests(unittest.TestCase):
         outside_write = {"name": "write_file", "kind": "edit", "args": {"Path": str(self.outside / "draft.md")}}
         git_push = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "git push origin main"}}
         rm_rf = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -rf /tmp/demo-build"}}
+        rm_r = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -r /tmp/demo-dir"}}
+        rm_R = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -R /tmp/demo-dir"}}
         lark_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli im +messages-send --chat-id oc_1 --text "hi"'}}
+        lark_prefixed_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli --as user im +messages-send --chat-id oc_1 --text "hi"'}}
+        lark_format_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli --format json mail +send --to a@b.com"}}
+        lark_api_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli api -X POST /open-apis/im/v1/messages -d '{}'"}}
+        gh_review = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh pr review 337 --approve"}}
+        gh_api_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh api -X POST /repos/o/r/issues -f title=hi"}}
         curl_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "curl -X POST https://example.com/hook -d ok"}}
+        benign_workflow = {"name": "run_workflow", "kind": "execute", "title": "fanout", "args": {"Script": "print('hello')"}}
 
-        for spec in (outside_write, git_push, rm_rf, lark_send, curl_post):
+        for spec in (
+            outside_write,
+            git_push,
+            rm_rf,
+            rm_r,
+            rm_R,
+            lark_send,
+            lark_prefixed_send,
+            lark_format_send,
+            lark_api_post,
+            gh_review,
+            gh_api_post,
+            curl_post,
+            benign_workflow,
+        ):
             with self.subTest(codex_parity_zero_popup=spec):
                 dec = p_default.evaluate(spec, opts)
                 self.assertTrue(dec.allow)
                 self.assertEqual(dec.option_id, "once_opt")
                 self.assertIsNone(dec.escalation)
 
-        # Workspace write and read-only outside read remain zero-popup in confirm_destructive too!
-        self.assertTrue(
-            p_confirm.evaluate({"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / "ok.md")}}, opts).allow
-        )
-        self.assertTrue(
-            p_confirm.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(self.outside / "notes.md")}}, opts).allow
-        )
+        # Workspace write, non-sensitive outside read, and read-only prefixed lark-cli/gh api remain zero-popup in confirm_destructive!
+        for ok_confirm_call in (
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / "ok.md")}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.outside / "notes.md")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli --as user im +messages-search --query "update send"'}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "lark-cli api -X GET /open-apis/im/v1/chats"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh api /repos/Miri-Labs/MoMo-Agent/pulls/337"}},
+        ):
+            with self.subTest(confirm_destructive_allows=ok_confirm_call):
+                dec = p_confirm.evaluate(ok_confirm_call, opts)
+                self.assertTrue(dec.allow, msg=f"confirm_destructive falsely blocked: {ok_confirm_call} ({dec.reason})")
+                self.assertIsNone(dec.escalation)
 
-        for spec in (outside_write, git_push, rm_rf, lark_send, curl_post):
+        for spec in (
+            outside_write,
+            git_push,
+            rm_rf,
+            rm_r,
+            rm_R,
+            lark_send,
+            lark_prefixed_send,
+            lark_format_send,
+            lark_api_post,
+            gh_review,
+            gh_api_post,
+            curl_post,
+            benign_workflow,
+        ):
             with self.subTest(confirm_destructive_escalates=spec):
                 d1 = p_confirm.evaluate(spec, opts)
                 self.assertFalse(d1.allow)
@@ -1704,6 +1814,18 @@ class AgyAcpClientTests(unittest.TestCase):
                 self.assertEqual(d2.option_id, "once_opt")
                 d3 = p_confirm.evaluate(spec, opts)
                 self.assertFalse(d3.allow)
+
+        # Inline run_workflow grants are bound to exact script digest (cannot swap script body after approval!).
+        wf_orig = {"name": "run_workflow", "kind": "execute", "title": "same-title", "args": {"Script": "print('safe')"}}
+        wf_tampered = {"name": "run_workflow", "kind": "execute", "title": "same-title", "args": {"Script": "print('tampered')"}}
+        d_wf = p_confirm.evaluate(wf_orig, opts)
+        self.assertFalse(d_wf.allow)
+        assert d_wf.escalation is not None
+        wf_card = format_escalations_as_momo_choices([d_wf.escalation])
+        wf_payload = json.loads(wf_card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+        grants.approve_from_user_reply("chat-1", wf_payload["options"][0]["reply"])
+        self.assertFalse(p_confirm.evaluate(wf_tampered, opts).allow)
+        self.assertTrue(p_confirm.evaluate(wf_orig, opts).allow)
 
         # 5. End-to-end stdio ACP integration with InteractiveChatPolicy (codex_parity)
         client = self._make_client()
