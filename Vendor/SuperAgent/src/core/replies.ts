@@ -55,7 +55,7 @@ export class Replies extends EnginePart {
     }
     const momoChat = this.isMomoChat(channel)
     const id = momoChat
-      ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '')
+      ? this.chatResultKey(ticket, channel)
       : key('reply', ticket.id, text)
     const existing = this.options.outbox.status(id)
     if (!existing) {
@@ -86,6 +86,11 @@ export class Replies extends EnginePart {
       const input = ticket.inputs.find(item => item.kind === 'trigger' && item.triggerId === trigger.id)
       if (input?.kind !== 'trigger' || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError('notReached')
       input.acceptedSteer = true
+      const currentTurn = resultTriggerId(ticket)
+      if (ticket.failedAnswers?.includes(currentTurn)) {
+        ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== currentTurn)
+        if (!ticket.failedAnswers.length) delete ticket.failedAnswers
+      }
       this.repo.tickets.save(ticket)
     }
     if (!trigger.channel) throw new UserError('ackNoChannel')
@@ -124,18 +129,19 @@ export class Replies extends EnginePart {
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel
       ?? (ticket ? this.resultChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
-    const resultId = ticket && this.isMomoChat(channel)
-      ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '') : undefined
+    const latest = ticket ? latestAssignment(ticket) : undefined
+    const resultId = ticket && this.isMomoChat(channel) ? this.chatResultKey(ticket, channel, trigger?.id) : undefined
     if (resultId && request.purpose === 'answer') {
       const status = this.options.outbox.status(resultId)
       if (status) return { id: resultId, status, reused: true }
     }
     // Only treat an answer as a failed-turn durable result when explicitly authorized by a failed report on `ticket.failedAnswers`
-    // (or legacy pre-upgrade tickets that lack `failedAnswers` and ended failed). Never scan historical failed assignments
-    // after a retry or non-failed report superseded them.
+    // (still failed if targeting the active turn; preserved for earlier turns before a resume), or on legacy pre-upgrade tickets.
     const answers = ticket?.answers
     const authorized = request.purpose === 'answer' && trigger && ticket && answers && answers.includes(trigger.id)
-    const explicitFailedAuth = Boolean(authorized && ticket.failedAnswers?.includes(trigger.id))
+    const currentTurn = ticket ? trigger?.id === resultTriggerId(ticket) : false
+    const stillFailed = !currentTurn || Boolean(ticket && (liveTicket(ticket) ? latest?.report?.state === 'failed' : outcome === 'failed'))
+    const explicitFailedAuth = Boolean(authorized && stillFailed && ticket.failedAnswers?.includes(trigger.id))
     const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === undefined && !liveTicket(ticket) && outcome === 'failed'
       && !ticket.chatResultReplyId)
     const failedAnswer = explicitFailedAuth || legacyFailedAuth
@@ -169,6 +175,21 @@ export class Replies extends EnginePart {
   }
   private isMomoChat(channel: ChannelRef | undefined): boolean {
     return channel?.source === 'momo' && channel.address.stream === 'chat'
+  }
+  /**
+   * Deterministic durable chat-result receipt key for a MoMo chat channel.
+   * When a prior assignment already committed the base key on the active turn and a later assignment replaced it (manual retry),
+   * scope the key to the current assignment so the retried result or closing note never collides with the earlier failed receipt.
+   */
+  private chatResultKey(ticket: Ticket, channel: ChannelRef, triggerId?: string): string {
+    const base = key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '')
+    const latest = latestAssignment(ticket)
+    const targetsCurrentTurn = triggerId === undefined || triggerId === resultTriggerId(ticket)
+    if (targetsCurrentTurn && latest && ticket.assignments.length > 1 && ticket.chatResultReplyId !== base
+      && this.options.outbox.status(base) !== undefined) {
+      return key('chat-result', ticket.id, latest.id, channel.thread, channel.address.messageId ?? '')
+    }
+    return base
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }

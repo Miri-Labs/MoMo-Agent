@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import { latestAssignment, liveTicket, resultTriggerId, runningAssignment } from './model.ts'
 import type { ReportState, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -160,9 +160,17 @@ export class Assignments extends EnginePart {
       if (!ticket.failedAnswers?.includes(failedAnswerTrigger)) {
         ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger]
       }
+    } else if (report.state !== 'failed') {
+      // Any non-failed report on the active turn supersedes prior failed-answer authorization for that turn
+      // (while preserving failed-answer authorizations for earlier turns before a resume).
+      const cleared = new Set([resultTriggerId(ticket), ...(report.answers ? [report.answers] : [])])
+      if (ticket.failedAnswers?.some(item => cleared.has(item))) {
+        ticket.failedAnswers = ticket.failedAnswers.filter(item => !cleared.has(item))
+        if (!ticket.failedAnswers.length) delete ticket.failedAnswers
+      }
     } else if (report.answers && ticket.failedAnswers?.includes(report.answers)) {
-      // A non-failed report re-authorizing the trigger supersedes any prior failed-answer classification.
       ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== report.answers)
+      if (!ticket.failedAnswers.length) delete ticket.failedAnswers
     }
     if (report.answers) this.takeUp(ticketId, report.answers)
     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
@@ -174,15 +182,6 @@ export class Assignments extends EnginePart {
       : report.state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
-  }
-  /** True when any linked owner message across the ticket's history (including prior assignments after restart) remains unaccepted, unanswered, and not handed back. */
-  private hasUnresolvedLinkedInput(ticket: Ticket, excludeTriggerId?: string): boolean {
-    return ticket.inputs.some(input => {
-      if (input.kind !== 'trigger' || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false
-      const disposition = this.repo.triggers.disposition(input.triggerId)
-      return !disposition?.acked?.includes(ticket.id)
-        && !disposition?.handbacks?.some(item => item.ticketId === ticket.id)
-    })
   }
   /** The ticket, while it is open and `assignmentId` runs it. */
   private running(ticketId: string, assignmentId: string): Ticket | undefined {

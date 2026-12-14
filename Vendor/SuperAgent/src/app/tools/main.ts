@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
+import { UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { isCreatorRequest } from '../../executor/dsh.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
@@ -22,7 +22,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly sessionManager: Pick<SessionManager, 'inspect' | 'maintain'>
@@ -108,12 +108,21 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
     case 'accept': {
       return host.store.atomic(() => {
         const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+        const trigger = host.store.triggers.get(item.trigger_id)
+        const existingDecisionIds = new Set<string>([
+          ...(before ? [before] : []),
+          ...(trigger?.threads[0]
+            ? host.store.decisions.byThread(threadKey(trigger.threads[0]))
+              .filter(d => d.kind === 'accept' && d.triggerIds.includes(trigger.id))
+              .map(d => d.id)
+            : []),
+        ])
         const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
           acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
-        // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with
-        // and MUST NOT replay supersession side effects (which could close an older ticket that later legitimately reopened).
+        // A Decision that created no ticket is the item's refusal; one that existed before (even if the trigger was later re-evaluated)
+        // keeps what it was accepted with and MUST NOT replay supersession side effects.
         if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
-        if (decision.id === before) {
+        if (existingDecisionIds.has(decision.id)) {
           return { decision: 'accept' as const, reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
             ticketId: decision.ticketId }
         }

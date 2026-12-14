@@ -1262,9 +1262,9 @@ class SuperAgentGateway:
             )
         )
 
-    async def _expire_stale_waiting_ticket(self, ticket: dict, now: float) -> bool:
+    def _is_stale_waiting_ticket(self, ticket: dict, now: float) -> bool:
         ttl = self._stale_attention_ttl_seconds
-        if ttl <= 0:
+        if ttl <= 0 or ticket.get("ended") or ticket.get("state") not in (None, "open"):
             return False
         # Never auto-expire tickets actively tracking open PRs/followed threads.
         if int(ticket.get("openFollowsCount") or 0) > 0:
@@ -1274,9 +1274,15 @@ class SuperAgentGateway:
         stale_idle = ticket.get("stage") == "idle" and int(ticket.get("undelivered") or 0) == 0
         if not has_attention and not untouched_blocked and not stale_idle:
             return False
+        updated_ts = self._iso_to_epoch(ticket.get("updatedAt"))
+        return updated_ts is not None and (now - updated_ts) >= ttl
+
+    async def _expire_stale_waiting_ticket(self, ticket: dict, now: float) -> bool:
+        if not self._is_stale_waiting_ticket(ticket, now):
+            return False
         updated_at = ticket.get("updatedAt")
         updated_ts = self._iso_to_epoch(updated_at)
-        if updated_ts is None or (now - updated_ts) < ttl:
+        if updated_ts is None:
             return False
         tid = str(ticket.get("id") or "").strip()
         if not tid or not updated_at:
@@ -2411,6 +2417,8 @@ class SuperAgentGateway:
     def _deliver_pending_attention(self, ticket: dict) -> None:
         attention = active_attention(ticket)
         if ticket_strength(ticket) != "explicit" or not attention or not attention.get("question"):
+            return
+        if self._is_stale_waiting_ticket(ticket, time.time()):
             return
         trigger_id = attention.get("triggerId") or ticket.get("chatOriginTriggerId") or ((ticket.get("mandate") or {}).get("basis") or {}).get("triggerId")
         if trigger_id:

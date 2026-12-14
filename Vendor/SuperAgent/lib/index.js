@@ -187,6 +187,14 @@ var EnginePart = class {
 	reaches(ticket, trigger, context = true) {
 		return reached(ticket, trigger, (k) => this.repo.threads.get(k), context);
 	}
+	/** True when any linked owner correction across the ticket's history remains unaccepted, unanswered, and not handed back. */
+	hasUnresolvedLinkedInput(ticket, excludeTriggerId) {
+		return ticket.inputs.some((input) => {
+			if (input.kind !== "trigger" || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false;
+			const disposition = this.repo.triggers.disposition(input.triggerId);
+			return !disposition?.acked?.includes(ticket.id) && !disposition?.handbacks?.some((item) => item.ticketId === ticket.id);
+		});
+	}
 };
 //#endregion
 //#region src/core/stage.ts
@@ -790,6 +798,7 @@ var Tickets = class extends EnginePart {
 	* change asks for no work.
 	*/
 	unfinished(ticket, at) {
+		if (this.hasUnresolvedLinkedInput(ticket)) return true;
 		const until = readUntil(ticket, false);
 		const taken = this.triggersOf(ticket, ticket.inputs.flatMap((input) => input.kind === "trigger" && !readBefore(input, until) ? [input.id] : [])).some((trigger) => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger));
 		const latest = latestAssignment(ticket);
@@ -1014,7 +1023,16 @@ var Assignments = class extends EnginePart {
 		if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers];
 		if (failedAnswerTrigger) {
 			if (!ticket.failedAnswers?.includes(failedAnswerTrigger)) ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger];
-		} else if (report.answers && ticket.failedAnswers?.includes(report.answers)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.answers);
+		} else if (report.state !== "failed") {
+			const cleared = /* @__PURE__ */ new Set([resultTriggerId(ticket), ...report.answers ? [report.answers] : []]);
+			if (ticket.failedAnswers?.some((item) => cleared.has(item))) {
+				ticket.failedAnswers = ticket.failedAnswers.filter((item) => !cleared.has(item));
+				if (!ticket.failedAnswers.length) delete ticket.failedAnswers;
+			}
+		} else if (report.answers && ticket.failedAnswers?.includes(report.answers)) {
+			ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.answers);
+			if (!ticket.failedAnswers.length) delete ticket.failedAnswers;
+		}
 		if (report.answers) this.takeUp(ticketId, report.answers);
 		if (report.state === "blocked" || report.state === "failed") ticket.undelivered = ticket.undelivered.filter((id) => !automatic(ticket.inputs.find((input) => input.id === id)));
 		this.repo.tickets.save(ticket);
@@ -1022,14 +1040,6 @@ var Assignments = class extends EnginePart {
 		const outcome = finalFailure ? "failed" : report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
 		if (outcome) this.tickets.end(ticketId, "executor", outcome, at);
 		return this.require(ticketId);
-	}
-	/** True when any linked owner message across the ticket's history (including prior assignments after restart) remains unaccepted, unanswered, and not handed back. */
-	hasUnresolvedLinkedInput(ticket, excludeTriggerId) {
-		return ticket.inputs.some((input) => {
-			if (input.kind !== "trigger" || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false;
-			const disposition = this.repo.triggers.disposition(input.triggerId);
-			return !disposition?.acked?.includes(ticket.id) && !disposition?.handbacks?.some((item) => item.ticketId === ticket.id);
-		});
 	}
 	/** The ticket, while it is open and `assignmentId` runs it. */
 	running(ticketId, assignmentId) {
@@ -1710,7 +1720,7 @@ var Replies = class extends EnginePart {
 			};
 		}
 		const momoChat = this.isMomoChat(channel);
-		const id = momoChat ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : key("reply", ticket.id, text);
+		const id = momoChat ? this.chatResultKey(ticket, channel) : key("reply", ticket.id, text);
 		const existing = this.options.outbox.status(id);
 		if (!existing) {
 			this.options.outbox.send({
@@ -1743,6 +1753,11 @@ var Replies = class extends EnginePart {
 			const input = ticket.inputs.find((item) => item.kind === "trigger" && item.triggerId === trigger.id);
 			if (input?.kind !== "trigger" || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError("notReached");
 			input.acceptedSteer = true;
+			const currentTurn = resultTriggerId(ticket);
+			if (ticket.failedAnswers?.includes(currentTurn)) {
+				ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
+				if (!ticket.failedAnswers.length) delete ticket.failedAnswers;
+			}
 			this.repo.tickets.save(ticket);
 		}
 		if (!trigger.channel) throw new UserError("ackNoChannel");
@@ -1788,7 +1803,8 @@ var Replies = class extends EnginePart {
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
 		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
-		const resultId = ticket && this.isMomoChat(channel) ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : void 0;
+		const latest = ticket ? latestAssignment(ticket) : void 0;
+		const resultId = ticket && this.isMomoChat(channel) ? this.chatResultKey(ticket, channel, trigger?.id) : void 0;
 		if (resultId && request.purpose === "answer") {
 			const status = this.options.outbox.status(resultId);
 			if (status) return {
@@ -1799,7 +1815,8 @@ var Replies = class extends EnginePart {
 		}
 		const answers = ticket?.answers;
 		const authorized = request.purpose === "answer" && trigger && ticket && answers && answers.includes(trigger.id);
-		const explicitFailedAuth = Boolean(authorized && ticket.failedAnswers?.includes(trigger.id));
+		const stillFailed = !(ticket ? trigger?.id === resultTriggerId(ticket) : false) || Boolean(ticket && (liveTicket(ticket) ? latest?.report?.state === "failed" : outcome === "failed"));
+		const explicitFailedAuth = Boolean(authorized && stillFailed && ticket.failedAnswers?.includes(trigger.id));
 		const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === void 0 && !liveTicket(ticket) && outcome === "failed" && !ticket.chatResultReplyId);
 		const failedAnswer = explicitFailedAuth || legacyFailedAuth;
 		const failedAssignment = failedAnswer ? ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id) : void 0;
@@ -1838,6 +1855,17 @@ var Replies = class extends EnginePart {
 	}
 	isMomoChat(channel) {
 		return channel?.source === "momo" && channel.address.stream === "chat";
+	}
+	/**
+	* Deterministic durable chat-result receipt key for a MoMo chat channel.
+	* When a prior assignment already committed the base key on the active turn and a later assignment replaced it (manual retry),
+	* scope the key to the current assignment so the retried result or closing note never collides with the earlier failed receipt.
+	*/
+	chatResultKey(ticket, channel, triggerId) {
+		const base = key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "");
+		const latest = latestAssignment(ticket);
+		if ((triggerId === void 0 || triggerId === resultTriggerId(ticket)) && latest && ticket.assignments.length > 1 && ticket.chatResultReplyId !== base && this.options.outbox.status(base) !== void 0) return key("chat-result", ticket.id, latest.id, channel.thread, channel.address.messageId ?? "");
+		return base;
 	}
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {
@@ -12198,6 +12226,8 @@ function route(host, item, decided) {
 	switch (item.kind) {
 		case "accept": return host.store.atomic(() => {
 			const before = host.store.triggers.disposition(item.trigger_id)?.decisionId;
+			const trigger = host.store.triggers.get(item.trigger_id);
+			const existingDecisionIds = /* @__PURE__ */ new Set([...before ? [before] : [], ...trigger?.threads[0] ? host.store.decisions.byThread(threadKey(trigger.threads[0])).filter((d) => d.kind === "accept" && d.triggerIds.includes(trigger.id)).map((d) => d.id) : []]);
 			const decision = host.engine.decide(item.trigger_id, {
 				kind: "accept",
 				title: item.title,
@@ -12208,7 +12238,7 @@ function route(host, item, decided) {
 				...note
 			});
 			if (decision.kind !== "accept" || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` };
-			if (decision.id === before) return {
+			if (existingDecisionIds.has(decision.id)) return {
 				decision: "accept",
 				reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
 				ticketId: decision.ticketId

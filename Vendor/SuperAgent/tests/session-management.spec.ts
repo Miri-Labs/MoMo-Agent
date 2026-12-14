@@ -475,3 +475,224 @@ it('keeps orchestrator_ticket_manage(op=status) observational on a failed pendin
   expect(h.runtime.store.tickets.get(ticket.id)?.assignments).toHaveLength(1)
   expect(h.runtime.store.tickets.get(ticket.id)?.inputs).toHaveLength(0)
 })
+
+it('clears active-turn failedAnswers on linked steer acceptance and ordinary progress so delayed answers cannot clobber final ready chat-result', async () => {
+  const chat = ownerChat()
+  const origin = chat('steer-after-fail', '帮我修这个 bug 并交付')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+
+  // Executor failure authorizes a failure answer on origin while keeping the ticket open.
+  h.runtime.engine.report(ticket.id, {
+    state: 'failed',
+    summary: 'LlmError: WebSocket closed 1006',
+    executorFailure: true,
+    answers: origin.id,
+  })
+  expect(h.runtime.store.tickets.get(ticket.id)?.failedAnswers).toContain(origin.id)
+
+  // Owner sends a linked correction; worker reads it, acks it, and reports ordinary progress (without reply_to_trigger_id).
+  const steer = momoTrigger({
+    cursor: 'steer-1',
+    id: 'steer-1',
+    stream: 'chat',
+    thread_id: origin.channel!.thread,
+    parent_id: origin.channel!.address.messageId!,
+    actor_id: 'owner',
+    human: true,
+    addressed: 'direct',
+    at: '2026-12-14T00:01:00Z',
+    text: '顺便把单测也跑完',
+    reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  h.runtime.receive(steer)
+  await h.runtime.idle()
+  h.step(sessionId)
+  await Promise.resolve()
+  await h.runTool(sessionId, 'orchestrator_ack', { trigger_id: steer.id, text: '收到，连同单测一起处理。' })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: '继续修复并跑单测中' })
+  expect(h.runtime.store.tickets.get(ticket.id)?.failedAnswers).toBeUndefined()
+
+  // A delayed main answer to origin must emit an intermediate progress reply, NEVER consume chat-result.
+  const baseResultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '刚才遇到瞬断，正在按你的补充继续处理。',
+  })
+  expect(h.runtime.store.receipts.get(baseResultId)).toBeUndefined()
+  expect(h.runtime.store.receipts.get(key('reply', origin.id, '刚才遇到瞬断，正在按你的补充继续处理。'))).toMatchObject({
+    intermediate: true,
+  })
+
+  // Final ready report commits the verified completed chat-result cleanly.
+  await h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready',
+    summary: '已修完并全部通过单测',
+    result_text: '已经修完并跑通全部单测。',
+  })
+  expect(h.runtime.store.receipts.get(baseResultId)).toMatchObject({
+    resultOutcome: 'completed',
+    text: '已经修完并跑通全部单测。',
+  })
+})
+
+it('scopes retried assignment chat-result key after an earlier failed answer so manual retry delivers its verified ready result', async () => {
+  const chat = ownerChat()
+  const origin = chat('manual-retry-result', '帮我跑一下发布检查')
+  const { ticket } = await h.acceptedTicket(origin)
+
+  // Assignment 1 fails and main commits a durable failed chat-result under the base key.
+  h.runtime.engine.report(ticket.id, {
+    state: 'failed',
+    summary: 'PrepareFailed: temporary tool error',
+    executorFailure: true,
+    answers: origin.id,
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '这次准备环境失败了，需要重试。',
+  })
+  const baseResultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  expect(h.runtime.store.receipts.get(baseResultId)).toMatchObject({
+    resultOutcome: 'failed',
+    text: '这次准备环境失败了，需要重试。',
+  })
+
+  // Manual retry starts Assignment 2 (clearing chatResultReplyId).
+  await h.api('POST', `tickets/${ticket.id}/retry`)
+  await h.runtime.idle()
+  const retried = h.runtime.store.tickets.get(ticket.id)!
+  expect(retried.assignments).toHaveLength(2)
+  expect(retried.chatResultReplyId).toBeUndefined()
+  const secondAssignment = latestAssignment(retried)!
+  const secondSession = [...h.agents.keys()].find(id => id.includes(secondAssignment.id)) ?? [...h.agents.keys()].at(-1)!
+
+  // Intermediate progress answer on Assignment 2 must NOT be swallowed by Assignment 1's failed receipt.
+  await h.runTool(secondSession, 'orchestrator_report', {
+    state: 'progress',
+    summary: '重试中',
+    reply_to_trigger_id: origin.id,
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: origin.id,
+    text: '已经在重新跑检查了。',
+  })
+  expect(h.runtime.store.receipts.get(key('reply', origin.id, '已经在重新跑检查了。'))).toMatchObject({
+    intermediate: true,
+  })
+
+  // Assignment 2 finishes ready -> commits a new assignment-scoped durable chat-result with outcome completed.
+  await h.runTool(secondSession, 'orchestrator_report', {
+    state: 'ready',
+    summary: '检查全部通过',
+    result_text: '重试成功，发布检查全部通过。',
+  })
+  const finalTicket = h.runtime.store.tickets.get(ticket.id)!
+  const scopedResultId = key('chat-result', ticket.id, secondAssignment.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  expect(finalTicket.chatResultReplyId).toBe(scopedResultId)
+  expect(h.runtime.store.receipts.get(scopedResultId)).toMatchObject({
+    resultOutcome: 'completed',
+    text: '重试成功，发布检查全部通过。',
+  })
+  // Duplicate result call reuses Assignment 2's completed receipt rather than Assignment 1's failed base receipt.
+  const dup = await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'result',
+    ticket_id: ticket.id,
+    text: '重复结果',
+  }) as { status: string }
+  expect(dup.status).toBe('pending')
+  expect(h.runtime.store.receipts.get(scopedResultId)?.text).toBe('重试成功，发布检查全部通过。')
+})
+
+it('prevents threadClosed(merged) from ending a ticket while a linked owner correction remains unresolved', async () => {
+  const chat = ownerChat()
+  const origin = chat('pr-linked-steer', '跟进 PR #42 直到合并')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const pr = { source: 'github', id: '42' }
+  h.runtime.engine.bindThread(ticket.id, pr, true)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'PR #42 已提交，等待合并' })
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+
+  // Owner sends a linked correction before PR merges; worker has not acked/answered/handed back yet.
+  const steer = momoTrigger({
+    cursor: 'pr-steer',
+    id: 'pr-steer',
+    stream: 'chat',
+    thread_id: origin.channel!.thread,
+    parent_id: origin.channel!.address.messageId!,
+    actor_id: 'owner',
+    human: true,
+    addressed: 'direct',
+    at: '2026-12-14T00:05:00Z',
+    text: '合并后顺便打个 tag 并核对日志',
+    reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  h.runtime.receive(steer)
+  await h.runtime.idle()
+  h.step(sessionId)
+  await Promise.resolve()
+
+  // PR merges while linked correction is still unresolved -> ticket MUST stay open.
+  h.runtime.engine.threadClosed(pr, 'merged', '2026-12-14T00:06:00Z')
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+
+  // Once worker accepts the linked correction and reports ready, ticket closes cleanly as merged.
+  await h.runTool(sessionId, 'orchestrator_ack', { trigger_id: steer.id, text: '收到，继续核对日志。' })
+  await h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready',
+    summary: '已合并并核对日志',
+    result_text: 'PR #42 已合并，日志也已核对完成。',
+  })
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('merged')
+})
+
+it('does not replay supersedes_ticket_ids even after reevaluate and ignore overwrite disposition.decisionId', async () => {
+  const chat = ownerChat()
+  const oldMsg = chat('old-supersede', '旧任务')
+  const { ticket: oldTicket } = await h.acceptedTicket(oldMsg)
+  const replacement = chat('new-supersede', '新替代任务')
+  h.runtime.receive(replacement)
+  await h.runtime.pump()
+  await h.runtime.idle()
+
+  // First accept supersedes oldTicket.
+  const first = await h.runTool(h.runtime.masterId, 'orchestrator_route', {
+    decisions: [{
+      kind: 'accept',
+      trigger_id: replacement.id,
+      title: '新替代任务',
+      worktree_name: 'new-supersede',
+      acknowledgement: '收到，接手处理。',
+      supersedes_ticket_ids: [oldTicket.id],
+    }],
+  }) as { results: { ticket?: { ticket_id: string }; superseded?: string[] }[] }
+  expect(first.results[0]!.superseded).toEqual([oldTicket.id])
+  expect(h.runtime.store.tickets.get(oldTicket.id)?.ended?.outcome).toBe('dropped')
+
+  // Later oldTicket legitimately reopens, and replacement's origin trigger is reevaluated + ignored (overwriting disposition.decisionId).
+  h.runtime.receive(chat('old-reopen', '旧任务还有补充', oldMsg.channel!.thread))
+  await h.runtime.pump()
+  expect(h.runtime.store.tickets.get(oldTicket.id)?.ended).toBeUndefined()
+  expect(h.runtime.engine.reevaluate(replacement.id)).toBe(true)
+  await h.runtime.pump()
+  await h.runtime.idle()
+  // disposition.decisionId is now the 'startedTicket' ignore decision, not the original accept decision.
+  const disp = h.runtime.store.triggers.disposition(replacement.id)
+  expect(h.runtime.store.decisions.get(disp?.decisionId ?? '')?.kind).toBe('ignore')
+
+  // Replaying accept with supersedes_ticket_ids MUST detect the prior accept decision and leave oldTicket open.
+  const replay = await h.runTool(h.runtime.masterId, 'orchestrator_route', {
+    decisions: [{
+      kind: 'accept',
+      trigger_id: replacement.id,
+      title: '新替代任务',
+      worktree_name: 'new-supersede',
+      acknowledgement: '收到，接手处理。',
+      supersedes_ticket_ids: [oldTicket.id],
+    }],
+  }) as { results: { reason: string }[] }
+  expect(replay.results[0]!.reason).toContain('Already accepted')
+  expect(h.runtime.store.tickets.get(oldTicket.id)?.ended).toBeUndefined()
+})

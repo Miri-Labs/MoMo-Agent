@@ -768,6 +768,34 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled_tickets, {"parent-ticket"})
         self.assertIn(("POST", "/orchestrator/api/tickets/parent-ticket/stop"), stop_calls)
 
+        # Direct projection paths (/works, /proactive) must never deliver a >24h stale attention question.
+        stale_turn = await self.submit()
+        fresh_turn = await self.submit()
+        self.gateway._apply_dsh_projections({}, [
+            {
+                "id": "stale-direct-attention", "state": "open", "strength": "explicit",
+                "chatOriginTriggerId": stale_turn["id"], "updatedAt": stale_iso,
+                "attention": {"id": "att-stale-direct", "question": "两天前的陈旧确认，绝不能再推送"},
+            },
+            {
+                "id": "fresh-direct-attention", "state": "open", "strength": "explicit",
+                "chatOriginTriggerId": fresh_turn["id"], "updatedAt": fresh_iso,
+                "attention": {"id": "att-fresh-direct", "question": "刚刚发起的新确认，应正常推送"},
+            },
+        ], [
+            {"kind": "accept", "triggerIds": [stale_turn["id"]], "ticketId": "stale-direct-attention"},
+            {"kind": "accept", "triggerIds": [fresh_turn["id"]], "ticketId": "fresh-direct-attention"},
+        ])
+        stale_msgs = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant'", (stale_turn["run_id"],),
+        ).fetchall()
+        fresh_msgs = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant'", (fresh_turn["run_id"],),
+        ).fetchall()
+        self.assertEqual(stale_msgs, [])
+        self.assertEqual(len(fresh_msgs), 1)
+        self.assertIn("刚刚发起的新确认", fresh_msgs[0]["content"])
+
     async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
         ticket = {"id": "check", "state": "ended", "strength": "explicit",
                   "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
