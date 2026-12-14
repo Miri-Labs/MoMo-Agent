@@ -5571,7 +5571,19 @@ class SuperAgentGateway:
                     else ("blocked" if t_action == "blocked" else "pending")
                 )
             ),
-            "wait_reason": None if is_ended else ("clarify" if ticket.get("attention") or t_action == "answer" else None),
+            "wait_reason": (
+                None
+                if is_ended
+                else (
+                    "clarify"
+                    if ticket.get("attention") or t_action == "answer"
+                    else (
+                        "external"
+                        if t_stage == "idle" and t_action not in ("delivery", "blocked", "failed")
+                        else None
+                    )
+                )
+            ),
             "blocking_work_id": None,
             "report_retry_available": False,
             "cancellable": cancellable,
@@ -7389,7 +7401,7 @@ class SuperAgentGateway:
         if existing:
             # Older receipts could precede push enqueue. Repair that gap idempotently on replay.
             message = self.store.db.execute("SELECT * FROM messages WHERE id=?", (existing["message_id"],)).fetchone()
-            if message and not is_ack and not intermediate:
+            if message and not is_ack:
                 self.push.emit("terminal:" + message["source_key"], "final", run_id=message["run_id"],
                                message=self.store._format_message(message), historical=False)
             with self.bridge.db:
@@ -7488,8 +7500,10 @@ class SuperAgentGateway:
             with self.bridge.db:
                 self.bridge.db.execute("INSERT OR IGNORE INTO confirmation_messages VALUES(?,?,?)",
                                        (msg_id, episode_ticket_id, generation))
-        if not is_ack and not intermediate:
+        if not is_ack:
             # Enqueue before acknowledging delivery; append and push both dedupe after a partial failure.
+            # Intermediate milestone answers (e.g., PR created / review bot passed while ticket stays open)
+            # still notify the owner on mobile while keeping chat_runs open until final settlement.
             self.push.emit(f"terminal:superagent:{out_id}", "final", run_id=run_id,
                            message=self.store._format_message(msg_row), historical=False)
         with self.bridge.db:

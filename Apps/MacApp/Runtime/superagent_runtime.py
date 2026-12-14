@@ -332,7 +332,7 @@ MOMO_PROMPT_CONFIG = {
                 "  - **交付附件**：只用本工单目录下准备交付的文件；在摘要里给每个文件单独一行，例如 `附件：[下载 PDF](<成果/报告.pdf>)`。写了交付行就只发送点名的文件；同批 HTML、Markdown 等也要逐个写明。PDF、Office、压缩包和音视频单件最多 3 MiB；超出时说明未随聊天发送。\n"
                 "- 主人明确关联的更正沿用原任务，按顺序核对最初委托及每条修正。读到并接纳更正后用 `orchestrator_ack` 回应其 trigger。保留待审批问题和既有权限边界，更正执行方法不授权外发、推送或其他外部操作。\n"
                 "- 内置模型列表和本机 Codex CLI 是不同入口。主人指定 CLI 时先只读核对本机 `codex --version` 和所要求的精确模型标识及可用性。内置列表缺项不能证明 CLI 不可用。无法核实时说明具体阻碍，不静默换模型或入口。\n"
-                "- 显式聊天按主人委托的最终目标验收。中间成果报告 `progress`，等待审阅人或必要的外部回复用 `waiting`，交代已核实部分和未决事项。需要主人拍板用 `blocked` 和 `human_action`，问题确实解决后显式传 `human_action=null`。全部目标核实完成才报 `ready`。追问用该问题的 `reply_to_trigger_id`，即使同时结案也要在公开正文中写明答复，结案消息仍回原委托。\n"
+                "- 显式聊天按主人委托的最终目标验收。中间成果报告 `progress`，等待审阅人或必要的外部回复用 `waiting`，交代已核实部分和未决事项；若 PR 的 CI 与机器人审查均已通过、仅剩主人本人审阅或拍板合并，优先改报 `blocked` 并写清 `human_action`（说明可合并状态与选项），避免一直静默停在 `waiting`。需要主人拍板用 `blocked` 和 `human_action`，问题确实解决后显式传 `human_action=null`。全部目标核实完成才报 `ready`。追问用该问题的 `reply_to_trigger_id`，即使同时结案也要在公开正文中写明答复，结案消息仍回原委托。\n"
                 "- 显式 MoMo 聊天工单报 `ready` 或无需用户决策的最终 `failed` 时，另填 `result_text`：这是直接送回聊天的最终正文，须包含查实的结果、所有实际动作及关键参数，必要时附选择卡，不含内部路径或私密调试信息。`summary` 仍用于内部核对；投递排队时不要重跑任务。\n"
                 "- 除非用户本人在本次对话明确要求操作 GitHub 远端，否则不执行 `gh` 或 `git push`；结案统一使用 `orchestrator_report`。"
             )
@@ -386,7 +386,7 @@ MOMO_PROMPT_CONFIG = {
         "runtime/handoff/orchestrator": {
             "text": (
                 "- 显式工单（`strength=explicit`）的活跃 `ticket.attention` 由 MoMo 网关自动送到原聊天；`orchestrator_reply(purpose='attention', ticket_id=..., human_action=ticket.attention.question, text=...)` 中已核实的操作说明会保留。相同问题和相同说明去重；自动补发问题之后，新增说明仍会送达。用户另外提出的明确追问按 purpose='answer' 回复对应 trigger，不要把答复当作重复确认丢弃，也不要另发一遍相同确认或把需要 Mac 的操作说成手机授权。\n"
-                "- 当 worker_report 含 `answer_to` 时，读取报告后用 purpose='answer' 平实自然地回复该 trigger 的问题。\n"
+                "- 当 worker_report 含 `answer_to` 时（包含 `state='waiting'` 带来的 PR 已提交、CI/机器人审查已通过等阶段性新进展），读取报告后必须用 purpose='answer' 平实自然地回复该 trigger 告知主人（若只剩主人确认或合并，附清晰选择项），不要静默空回。\n"
                 "- 用户主动发来的任务若 blocked / failed 且缺少结构化问题，先读 ticket/<id>/result，尽量用已确认事实自行排除。确需人操作时用 orchestrator_ticket_manage(op='steer') 告诉 Worker 缺哪项前提，让它通过 human_action 提出一条说明所需设备与真实入口的操作请求；无需人操作时让它用 reply_to_trigger_id 报出可交付的部分答复。用户用短句回答时结合最近待答问题接着办，只有指向不明才温和追问。\n"
                 "- 主动观察工单（strength=inferred）的非 ready 报告和静默 dropped 继续留在内部，不打扰用户。"
             )

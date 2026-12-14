@@ -12875,13 +12875,15 @@ function executorTools(host, ticket) {
 					if (explicitChat && args.state === "ready" && active.attention && args.human_action !== null) throw new Error("Approval is still pending. Resolve the question explicitly before reporting ready.");
 					if (explicitChat && args.state === "failed" && !waiting && !chatResult && answer !== resultTriggerId(active)) throw new Error("Use result_text for the original task failure and reply_to_trigger_id for the follow-up.");
 					if (followup && (!active.inputs.some((input) => input.kind === "trigger" && input.triggerId === answer && input.human && !input.context && input.readAt) || host.store.triggers.disposition(answer)?.handbacks?.some((item) => item.ticketId === ticketId))) throw new Error("reply_to_trigger_id must identify a follow-up read by this worker");
+					const autoWaitingAnswer = explicitChat && args.state === "waiting" && !waiting && !answer ? resultTriggerId(active) : void 0;
+					const effectiveAnswer = answer ?? autoWaitingAnswer;
 					const report = {
 						state: args.state,
 						summary: args.summary,
 						...args.human_action !== void 0 ? { question: args.human_action } : {},
 						...chatResult && args.state === "failed" ? { finalFailure: true } : {},
 						...args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {},
-						...answer && (!chatResult || separate) ? { answers: answer } : {}
+						...effectiveAnswer && (!chatResult || separate) ? { answers: effectiveAnswer } : {}
 					};
 					const updated = host.engine.report(ticketId, report);
 					if (args.result_text) {

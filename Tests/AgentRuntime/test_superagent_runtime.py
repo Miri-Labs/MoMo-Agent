@@ -619,6 +619,36 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
             (parent["run_id"], "这次任务已停止，但没有可确认的结果。"), (query["run_id"], "尚未审阅。"),
         ])
 
+    async def test_intermediate_answer_emits_push_and_idle_ticket_projects_external_wait(self):
+        parent = await self.submit(content="看看可不可以让 codex 提个 PR")
+        self.send(parent, id="pr-339-answer", intermediate=True, text="Codex 已提交 PR #339，两项检查通过，待审查。")
+        # Intermediate milestone reply keeps the chat run active while still notifying the phone via APNs push.
+        self.assertEqual(self.status(parent), "started")
+        push_row = self.gateway.store.db.execute(
+            "SELECT event_key, kind, preview FROM push_events WHERE event_key=?",
+            ("terminal:superagent:pr-339-answer",),
+        ).fetchone()
+        self.assertIsNotNone(push_row)
+        self.assertEqual(push_row["kind"], "final")
+        self.assertIn("PR #339", push_row["preview"])
+
+        # An open ticket whose worker is parked in `stage='idle'` (waiting on external PR review)
+        # must project `wait_reason='external'` instead of looking like an actively running task.
+        idle_ticket = {
+            "id": "check",
+            "title": "核查「今日」反馈学习，若有缺口用 Codex 修复并提 PR",
+            "chatOriginTriggerId": parent["id"],
+            "state": "open",
+            "stage": "idle",
+            "strength": "explicit",
+            "createdAt": "2026-12-14T11:19:15.762Z",
+            "updatedAt": "2026-12-14T11:35:16.630Z",
+        }
+        work = self.gateway._project_ticket_work(idle_ticket, allow_ended=False)
+        self.assertIsNotNone(work)
+        self.assertEqual(work["native_state"], "idle")
+        self.assertEqual(work["wait_reason"], "external")
+
     def test_owner_correction_and_cli_guidance_is_versioned(self):
         from superagent_runtime import MOMO_PROMPT_CONFIG
         parts = MOMO_PROMPT_CONFIG["overrides"]

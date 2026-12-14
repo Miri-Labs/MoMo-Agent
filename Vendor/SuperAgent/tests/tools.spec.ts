@@ -432,6 +432,39 @@ it('does not close a MoMo chat for a partial result or pending review', async ()
   expect((await h.api('GET', `tickets/${ticket.id}`)).body).toMatchObject({ state: 'open', stage: 'idle' })
 })
 
+it('authorizes orchestrator answers on explicit MoMo chat waiting milestones without reply_to_trigger_id', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(ownerChat()('pr-req', '看看可不可以让 codex 提个 PR'))
+  h.runtime.engine.bindThread(ticket.id, { source: 'github', id: '339' }, true)
+
+  // First waiting report after opening the PR (omitting reply_to_trigger_id): must still authorize answering the owner.
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'waiting', summary: 'Codex 已提交 PR #339，等待检查与审查。' })
+  expect(h.runtime.store.tickets.get(ticket.id)?.answers).toContain(ticket.origin.triggerId)
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: ticket.origin.triggerId,
+    text: 'Codex 已提交 PR #339，等待检查和审查。',
+  })
+  expect(h.runtime.store.receipts.get(key('reply', ticket.origin.triggerId, 'Codex 已提交 PR #339，等待检查和审查。'))).toMatchObject({
+    intermediate: true,
+  })
+
+  // Second waiting report after review bot passes: orchestrator must again be authorized to relay the milestone update.
+  await h.runTool(sessionId, 'orchestrator_report', {
+    state: 'waiting',
+    summary: 'PR #339 机器人审查结论为可合并，两项 CI 均通过，仍需人工正式审查。',
+  })
+  expect(h.runtime.store.tickets.get(ticket.id)?.answers).toContain(ticket.origin.triggerId)
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    purpose: 'answer',
+    trigger_id: ticket.origin.triggerId,
+    text: 'PR #339 两项 CI 和机器人审查都通过了，等你确认或合并。',
+  })
+  expect(h.runtime.store.receipts.get(key('reply', ticket.origin.triggerId, 'PR #339 两项 CI 和机器人审查都通过了，等你确认或合并。'))).toMatchObject({
+    intermediate: true,
+  })
+  expect((await h.api('GET', `tickets/${ticket.id}`)).body).toMatchObject({ state: 'open', stage: 'idle' })
+})
+
 it.each(['ready', 'failed'])('routes a %s result to its origin and authorizes only the named follow-up answer', async state => {
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
