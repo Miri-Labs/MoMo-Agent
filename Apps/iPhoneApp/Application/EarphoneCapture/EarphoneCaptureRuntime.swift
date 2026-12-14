@@ -41,6 +41,7 @@ final class EarphoneCaptureRuntime {
     var isActive: Bool { sessionID != nil }
     @ObservationIgnored var onWillClaimAudioSession: (@MainActor () async -> Void)?
     @ObservationIgnored var onDelivered: (@MainActor ([UUID]) async -> Void)?
+    @ObservationIgnored var onYieldShutdownForTesting: (@MainActor () async -> Void)?
 
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let delivery: EarphoneLocalDelivery
@@ -180,10 +181,11 @@ final class EarphoneCaptureRuntime {
 
     // MARK: In-app audio
 
-    /// Acquires a unique audio-session yield lease. Any concurrent caller awaits the in-flight
-    /// capture pause/engine shutdown before returning so playback never races a stopping HFP engine.
-    func acquireAudioSessionLease() async -> UUID {
-        let leaseID = UUID()
+    /// Acquires a unique audio-session yield lease (or caller-pinned `id` for idempotent re-entry).
+    /// Any concurrent caller awaits the in-flight capture pause/engine shutdown before returning so
+    /// playback never races a stopping HFP engine.
+    @discardableResult
+    func acquireAudioSessionLease(id leaseID: UUID = UUID()) async -> UUID {
         let wasYielded = !audioSessionLeases.isEmpty
         audioSessionLeases.insert(leaseID)
         await awaitYieldShutdown(wasAlreadyYielded: wasYielded)
@@ -221,8 +223,13 @@ final class EarphoneCaptureRuntime {
             await activeYieldOperation.value
             return
         }
-        guard !wasAlreadyYielded, sessionID != nil else { return }
+        guard !wasAlreadyYielded, sessionID != nil || onYieldShutdownForTesting != nil else { return }
+        let testHook = onYieldShutdownForTesting
         let shutdown = Task { @MainActor [self] in
+            if let testHook {
+                await testHook()
+                return
+            }
             await perform(waiting: { [self] in
                 await finishEpoch(reason: .paused)
                 stopEngine()

@@ -45,7 +45,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var fileProtectionRepaired = false
     @ObservationIgnored private var isForeground = false
     @ObservationIgnored private var pendingForegroundBatchFlush = false
-    @ObservationIgnored private var playbackEarphoneLease: UUID?
+    @ObservationIgnored private let playbackEarphoneLeaseBridge = PlaybackEarphoneLeaseBridge()
     @ObservationIgnored private var lastAudioMaintenance: Date?
     @ObservationIgnored private var audioMaintenance: Task<Void, Never>?
     @ObservationIgnored private var audioMaintenanceFollowUp: Task<Void, Never>?
@@ -166,26 +166,7 @@ final class PhoneRuntime {
         receiver.onAudioReceived = { [weak self] chunkID in self?.audioReceived(chunkID) }
 
         if let earphone {
-            earphone.onWillClaimAudioSession = { [weak playback] in
-                await playback?.stop(deactivateImmediately: true)
-            }
-            playback.sessionWillActivate = { [weak self, weak earphone] in
-                guard let self, let earphone else { return }
-                if self.playbackEarphoneLease == nil {
-                    self.playbackEarphoneLease = await earphone.acquireAudioSessionLease()
-                } else {
-                    await earphone.awaitPendingAudioSessionYield()
-                }
-            }
-            playback.sessionDidDeactivate = { [weak self, weak playback, weak earphone] in
-                if earphone?.isActive == true {
-                    playback?.deactivateHardwareSessionImmediately()
-                }
-                if let lease = self?.playbackEarphoneLease {
-                    self?.playbackEarphoneLease = nil
-                    earphone?.releaseAudioSessionLease(lease)
-                }
-            }
+            playbackEarphoneLeaseBridge.bind(playback: playback, earphone: earphone)
         }
         // Earphone audio is archived in-process and then follows the same Mac upload path as Watch audio.
         earphone?.onDelivered = { [weak self] chunkIDs in
@@ -795,5 +776,36 @@ final class PhoneRuntime {
 
     private func invalidatePendingContexts() async throws {
         remoteAgent.sourcesChanged()
+    }
+}
+
+/// Bridges `AudioPlaybackController` and `EarphoneCaptureRuntime` with a fixed, idempotent lease ID
+/// and synchronous ownership flag so `stop()`, `pause()`, or rapid `play(A) -> play(B)` during
+/// `acquireAudioSessionLease`'s `awaitYieldShutdown` suspension window can never leak an orphan lease.
+@MainActor
+final class PlaybackEarphoneLeaseBridge {
+    private let playbackEarphoneLeaseID = UUID()
+    private var isPlaybackHoldingEarphoneLease = false
+
+    func bind(playback: AudioPlaybackController, earphone: EarphoneCaptureRuntime) {
+        earphone.onWillClaimAudioSession = { [weak playback] in
+            await playback?.stop(deactivateImmediately: true)
+        }
+        playback.sessionWillActivate = { [weak self, weak earphone] in
+            guard let self, let earphone else { return }
+            self.isPlaybackHoldingEarphoneLease = true
+            await earphone.acquireAudioSessionLease(id: self.playbackEarphoneLeaseID)
+            if !self.isPlaybackHoldingEarphoneLease {
+                earphone.releaseAudioSessionLease(self.playbackEarphoneLeaseID)
+            }
+        }
+        playback.sessionDidDeactivate = { [weak self, weak playback, weak earphone] in
+            if earphone?.isActive == true {
+                playback?.deactivateHardwareSessionImmediately()
+            }
+            guard let self else { return }
+            self.isPlaybackHoldingEarphoneLease = false
+            earphone?.releaseAudioSessionLease(self.playbackEarphoneLeaseID)
+        }
     }
 }

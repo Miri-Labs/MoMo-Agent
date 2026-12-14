@@ -501,6 +501,125 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
         XCTAssertFalse(runtime.isAudioSessionYielded)
     }
 
+    func testPlaybackLeaseBridgeSuspensionWindowStopAndRapidSwitchLeaveNoOrphanLease() async throws {
+        let fixture = try await makeRecording()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoPlaybackLeaseBridge-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root.appendingPathComponent("Recording", isDirectory: true))
+        let suiteName = "com.momoagent.tests.leasebridge.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let earphone = EarphoneCaptureRuntime(
+            store: store,
+            archive: fixture.archive,
+            deviceID: UUID(),
+            sourceBuild: "lease-bridge-test",
+            directory: root.appendingPathComponent("Earphone", isDirectory: true),
+            settings: CaptureDeviceSettings(defaults: defaults)
+        )
+
+        let probe = PlaybackSessionProbe()
+        let playback = AudioPlaybackController(archive: fixture.archive, audioSession: probe.owner())
+        let bridge = PlaybackEarphoneLeaseBridge()
+        bridge.bind(playback: playback, earphone: earphone)
+        addTeardownBlock { await playback.stop(deactivateImmediately: true) }
+
+        // 1. play -> stop while suspended inside EarphoneCaptureRuntime.awaitYieldShutdown
+        var shutdownEntered1 = expectation(description: "Yield shutdown #1 entered")
+        var releaseShutdown1: CheckedContinuation<Void, Never>?
+        earphone.onYieldShutdownForTesting = {
+            shutdownEntered1.fulfill()
+            await withCheckedContinuation { cont in
+                releaseShutdown1 = cont
+            }
+        }
+
+        let play1 = Task { try await playback.play(.transcript(fixture.source)) }
+        await fulfillment(of: [shutdownEntered1], timeout: 5)
+        XCTAssertTrue(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        // Stop while acquireAudioSessionLease is still suspended inside awaitYieldShutdown
+        await playback.stop()
+        releaseShutdown1?.resume()
+        do {
+            try await play1.value
+            XCTFail("Stopped play during yield shutdown must throw CancellationError")
+        } catch is CancellationError {}
+        XCTAssertFalse(earphone.isAudioSessionYielded, "play -> stop during yield shutdown must not leak an orphan lease")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+
+        // 2. Rapid play(A) -> play(B) while suspended inside EarphoneCaptureRuntime.awaitYieldShutdown
+        shutdownEntered1 = expectation(description: "Yield shutdown #2 entered")
+        var releaseShutdown2: CheckedContinuation<Void, Never>?
+        earphone.onYieldShutdownForTesting = {
+            shutdownEntered1.fulfill()
+            await withCheckedContinuation { cont in
+                releaseShutdown2 = cont
+            }
+        }
+
+        let playA = Task { try await playback.play(.transcript(fixture.source)) }
+        await fulfillment(of: [shutdownEntered1], timeout: 5)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        // Trigger a replacement play(B) while play(A) is still awaiting yield shutdown
+        let playB = Task {
+            try await playback.play(.recording(fixture.source.sessionID, fixture.source.generation))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1, "Fixed bridge lease ID must deduplicate rapid play(A) -> play(B)")
+
+        releaseShutdown2?.resume()
+        do {
+            try await playA.value
+            XCTFail("Replaced play(A) must throw CancellationError")
+        } catch is CancellationError {}
+        try await playB.value
+        XCTAssertEqual(playback.snapshot?.state, .playing)
+        XCTAssertTrue(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        await playback.stop()
+        XCTAssertFalse(earphone.isAudioSessionYielded, "Stopping after rapid play(A) -> play(B) must release the lease cleanly")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+
+        // 3. VoiceprintSamplePlaybackCoordinator cancelled while suspended inside awaitYieldShutdown also releases cleanly
+        let vpShutdownEntered = expectation(description: "Voiceprint yield shutdown entered")
+        var releaseVPShutdown: CheckedContinuation<Void, Never>?
+        earphone.onYieldShutdownForTesting = {
+            vpShutdownEntered.fulfill()
+            await withCheckedContinuation { cont in
+                releaseVPShutdown = cont
+            }
+        }
+        let wavData = Self.makeTinyTestWAVData(durationSec: 1.0)
+        let vpCoordinator = VoiceprintSamplePlaybackCoordinator(
+            acquireLease: { await earphone.acquireAudioSessionLease() },
+            releaseLease: { earphone.releaseAudioSessionLease($0) },
+            activateSession: {},
+            deactivateSession: {},
+            makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
+            startPlayer: { _ in true }
+        )
+        vpCoordinator.toggle(id: "vp-suspend", fetchAudio: { wavData }, onFailure: { XCTFail($0) })
+        await fulfillment(of: [vpShutdownEntered], timeout: 5)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+        // Cancel while still suspended inside acquireAudioSessionLease
+        vpCoordinator.toggle(id: "vp-suspend", fetchAudio: { wavData }, onFailure: { XCTFail($0) })
+        releaseVPShutdown?.resume()
+        let vpDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while earphone.isAudioSessionYielded && ContinuousClock.now < vpDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(vpCoordinator.playingID)
+        XCTAssertFalse(earphone.isAudioSessionYielded, "Cancelled voiceprint acquire during yield shutdown must release lease")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+    }
+
     func testVoiceprintCoordinatorLifecycleRacesBackgroundAndInterruptionsReleaseLease() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("MoMoVoiceprintCoord-\(UUID())", isDirectory: true)
