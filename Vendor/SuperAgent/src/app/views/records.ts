@@ -1,6 +1,6 @@
 /** Shared view projections for triggers, tickets, threads, decisions, and channel links. */
 import { z } from 'zod'
-import { canRetry, followupOwners, latestReport, liveTicket, settled, threadKey, ticketStage, type ActorRef, type ChannelRef, type Decision,
+import { canRetry, followupOwners, latestReport, liveTicket, resultTriggerId, settled, threadKey, ticketStage, type ActorRef, type ChannelRef, type Decision,
   type DecisionKind, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
@@ -140,7 +140,11 @@ export function threadFacts(store: Store, thread: Thread) {
 export type ThreadFactsView = ReturnType<typeof threadFacts>
 export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
   ...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
-  ...ticket.ended?.outcome === 'failed' && ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
+  ...ticket.channels.some(channel => channel.source === 'momo' && channel.address.stream === 'chat') ? {
+    chatOriginTriggerId: resultTriggerId(ticket),
+    acceptedSteerTriggerIds: ticket.inputs.flatMap(input => input.kind === 'trigger' && input.acceptedSteer ? [input.triggerId] : []),
+  } : {},
+  ...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
   threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)

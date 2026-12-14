@@ -496,6 +496,136 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
     def status(self, trigger):
         return self.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (trigger["run_id"],)).fetchone()[0]
 
+    async def test_linked_corrections_keep_evidence_and_wait_for_worker_acceptance(self):
+        from aiohttp import web
+        parent = await self.submit(content="优化一下")
+        self.send(parent, kind="acknowledgement")
+        ticket = {"id": "check", "chatOriginTriggerId": parent["id"], "state": "open", "strength": "explicit",
+                  "attention": {"id": "approval", "triggerId": parent["id"], "question": "是否允许发送？"}}
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(self.status(parent), "waiting_for_input")
+        args = dict(content="用 6.3", target_run_id=parent["run_id"], execution_generation=1)
+        for invalid in ({"work_id": "other"}, {"execution_generation": 2}):
+            with self.assertRaises(web.HTTPConflict):
+                await self.submit(**{**args, **invalid})
+        model = await self.submit(**args)
+        for wrong_ticket in ("other", None):
+            response = self.gateway._deliver_outbound({
+                "id": "wrong", "kind": "acknowledgement", "ticket_id": wrong_ticket, "text": "已接收",
+                "channel": {"thread": model["thread_id"], "address": {"messageId": model["message_id"]}},
+            })
+            self.assertEqual(response.status, 410)
+        operation = str(uuid.uuid4())
+        correction = dict(operation_id=operation, content="用 Codex CLI 跑 6.3", target_run_id=model["run_id"])
+        cli = await self.submit(**correction)
+        await self.submit(**correction)
+        events, _, _ = self.gateway.bridge.list_triggers(0)
+        self.assertEqual([event["text"] for event in events], ["优化一下", "用 6.3", "用 Codex CLI 跑 6.3"])
+        self.assertEqual([event.get("parent_id") for event in events], [None, parent["message_id"], model["message_id"]])
+        self.assertEqual({event["thread_id"] for event in events}, {parent["thread_id"]})
+        self.assertEqual(set(self.gateway.store.message_states().values()), {"pending"})
+        ticket["acceptedSteerTriggerIds"] = [model["id"], cli["id"]]
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(set(self.gateway.store.message_states().values()), {"applied"})
+        self.assertEqual([tuple(row) for row in self.db.execute(
+            "SELECT ticket_id,status FROM chat_runs ORDER BY seq")], [("check", "waiting_for_input")] * 3)
+        self.send(parent, id="result", result_outcome="completed")
+        closed = {**ticket, "state": "ended", "attention": None, "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
+        self.gateway._apply_dsh_projections({}, [closed], [])
+        await self.submit(**correction)
+        self.assertEqual([self.status(t) for t in (parent, model, cli)], ["completed"] * 3)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 3)
+        self.assertEqual(set(self.gateway.store.message_states().values()), {"applied"})
+
+    async def test_unaccepted_turns_get_one_receipt_without_replaying_a_correction(self):
+        parent = await self.submit()
+        child = await self.submit(target_run_id=parent["run_id"])
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        decisions = [{"kind": "ignore", "triggerIds": [t["id"]]} for t in (parent, child)]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            for _ in range(2):
+                self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], decisions)
+        self.assertEqual(self.gateway.store.message_states(), {child["message_id"]: "not_applied"})
+        self.assertEqual([self.status(t) for t in (parent, child)], ["failed", "failed"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 2)
+        self.assertEqual([tuple(r) for r in self.gateway.store.db.execute(
+            "SELECT run_id,content FROM messages WHERE role='assistant' ORDER BY seq")], [
+            (parent["run_id"], "这条请求未能确认受理，请重新发送。"),
+            (child["run_id"], "这条补充消息未被原任务接收。"),
+        ])
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+
+    async def test_unpolled_request_expires_only_when_idle_and_cannot_dispatch_after_receipt(self):
+        request = await self.submit()
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [], [])
+            self.assertEqual(self.status(request), "queued")
+            self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], [])
+        self.assertEqual(self.status(request), "failed")
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (request["run_id"],)
+        ).fetchone()[0], "这条请求未能确认受理，请重新发送。")
+
+    async def test_pending_answer_timeout_cannot_be_masked_by_an_ack_and_sent_parent_result(self):
+        parent = await self.submit()
+        query = await self.submit(target_run_id=parent["run_id"], content="审阅了吗？")
+        self.send(query, id="ack", kind="acknowledgement")
+        self.send(parent, result_outcome="completed")
+        ticket = {"id": "check", "state": "ended", "ended": {"outcome": "completed"}, "resultDelivery": "sent",
+                  "chatOriginTriggerId": parent["id"], "acceptedSteerTriggerIds": [query["id"]],
+                  "pendingAnswerTriggerIds": [query["id"]]}
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual([self.status(t) for t in (parent, query)], ["completed", "failed"])
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq DESC", (query["run_id"],)
+        ).fetchone()[0], "这条补充消息没有收到单独答复。")
+
+    async def test_progress_and_later_question_do_not_close_or_redirect_the_task(self):
+        parent = await self.submit()
+        self.send(parent, id="progress", intermediate=True, text="已完成初稿，等待审阅。")
+        self.assertEqual(self.status(parent), "started")
+        query = await self.submit(target_run_id=parent["run_id"], content="审阅了吗？")
+        self.send(query, id="query-ack", kind="acknowledgement")
+        ticket = {"id": "check", "chatOriginTriggerId": parent["id"], "state": "open", "strength": "explicit"}
+        blocked = {**ticket, "stage": "person", "action": "blocked", "actions": {"retry": True}}
+        self.gateway.dsh_ready = True
+        with patch("superagent_gateway.dsh_api_request") as dispatch:
+            await self.gateway._recover_interrupted_tickets({}, [blocked])
+            dispatch.assert_not_called()
+        self.gateway.dsh_ready = False
+        self.gateway._apply_dsh_projections({}, [blocked], [])
+        self.assertEqual(self.status(parent), "waiting_for_input")
+        work = self.gateway._project_ticket_work(blocked, allow_ended=False)
+        self.assertEqual((work["origin_run_id"], work["report_state"]), (parent["run_id"], "blocked"))
+        for stage in ("idle", "person"):
+            self.gateway._apply_dsh_projections({}, [{**ticket, "stage": stage, "action": "review"}], [])
+            self.assertEqual(self.status(parent), "started")
+        for channel, tid in (({"thread": parent["thread_id"]}, "check"),
+                             ({"thread": query["thread_id"], "address": {"messageId": query["message_id"]}}, "other")):
+            self.assertEqual(self.gateway._deliver_outbound({"id": "wrong", "ticket_id": tid,
+                "channel": channel, "text": "错误投递"}).status, 410)
+        ended = {**ticket, "state": "ended", "ended": {"outcome": "failed", "reason": "workerResultMissing"},
+                 "pendingAnswerTriggerIds": [query["id"]]}
+        for _ in range(2):
+            self.gateway._apply_dsh_projections({}, [ended], [])
+        self.assertEqual([self.status(t) for t in (parent, query)], ["failed", "started"])
+        self.send(query, id="answer", text="尚未审阅。")
+        self.send(query, id="answer", text="尚未审阅。")
+        self.assertEqual([tuple(row) for row in self.gateway.store.db.execute(
+            "SELECT run_id,content FROM messages WHERE role='assistant' ORDER BY seq")][-2:], [
+            (parent["run_id"], "这次任务已停止，但没有可确认的结果。"), (query["run_id"], "尚未审阅。"),
+        ])
+
+    def test_owner_correction_and_cli_guidance_is_versioned(self):
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+        parts = MOMO_PROMPT_CONFIG["overrides"]
+        for phrase in ("读到并接纳更正后", "不授权外发", "codex --version", "精确模型标识", "不静默换模型", "等待审阅人"):
+            self.assertIn(phrase, parts["runtime/worker"]["text"])
+        self.assertIn("等待审批或受阻", parts["runtime/dispatch"]["text"])
+
     async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
         ticket = {"id": "check", "state": "ended", "strength": "explicit",
                   "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
@@ -1190,7 +1320,10 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "target_run_id": turn["run_id"], "execution_generation": 1, "work_id": turn["work_id"],
                 })
                 self.assertEqual(reply.status, 200, await reply.text())
-                await deliver({**out, "id": "result", "attention_id": None, "text": "已复查。"})
+                result = {**out, "id": "result", "attention_id": None, "text": "已复查。"}
+                # The thread now contains both the request and the approval. Require the original address.
+                self.assertEqual(gateway._deliver_outbound(result).status, 410)
+                await deliver({**result, "channel": {**out["channel"], "address": {"messageId": turn["message_id"]}}})
                 self.assertEqual(state(), "completed")
                 gateway._apply_dsh_projections({}, pending, [])
                 self.assertEqual(state(), "completed")
@@ -1325,7 +1458,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([tuple(r) for r in gateway.bridge.db.execute(
                     "SELECT status, execution_generation FROM chat_runs")], [("failed", 1), ("failed", 1)])
                 self.assertEqual([r[0] for r in gateway.store.db.execute(
-                    "SELECT run_id FROM messages WHERE role='assistant'")], [child["run_id"]])
+                    "SELECT run_id FROM messages WHERE role='assistant'")], [parent["run_id"]])
 
     async def test_result_delivery_dropped_or_missing_settles_once_despite_retired_ticket(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2989,7 +3122,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run_row(run5)["status"], "failed")
                 self.assertIn("400 Bad Request", run_row(run5)["error"])
 
-                # 7. Active SSE stream receives run.failed immediately on terminal orchestrator error.
+                # 7. Active SSE stream gets the durable unaccepted-request receipt, then run.failed.
                 sse_op = str(uuid.uuid4())
                 sse_resp = await client.post(
                     "/momo/v1/conversation/messages",
@@ -3023,6 +3156,10 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     [],
                     [],
                 )
+                receipt_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
+                receipt_ev = json.loads(receipt_frame.split(b"\ndata: ", 1)[1])
+                self.assertEqual((receipt_ev["event"], receipt_ev["run_id"]), ("message.committed", run6))
+                self.assertEqual(receipt_ev["message"]["content"], "这条请求未能确认受理，请重新发送。")
                 fail_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
                 fail_ev = json.loads(fail_frame.split(b"\ndata: ", 1)[1])
                 sse_resp.close()

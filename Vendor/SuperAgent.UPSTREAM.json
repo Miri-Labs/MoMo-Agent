@@ -117,6 +117,11 @@
       "file": "src/core/{assignments,model,replies}.ts, tests/tools.spec.ts, lib/",
       "reason": "Record the failed answer trigger on the reporting assignment. Enqueue a delayed authorized answer with its original failure outcome without replacing a newer assignment's result receipt.",
       "validation": "Offline tsc --noEmit and tsdown passed. Vitest passed 371 tests across core-engine, tools, momo-source, outbox, runtime-concurrency, runtime, stage, store and views, excluding the loopback bridge test."
+    },
+    {
+      "file": "src/core/{assignments,evals,intake,model,ports,replies,tickets}.ts, src/app/{tools/executor,views/records}.ts, src/executor/dsh.ts, src/sources/momo.ts, tests/{runtime-concurrency,tools}.spec.ts, lib/",
+      "reason": "Route linked MoMo owner messages only to the active parent ticket. Preserve original and follow-up evidence, require worker acceptance, retain pending approvals and reviews, and address terminal outcomes and later answers separately.",
+      "validation": "Offline tsc --noEmit and tsdown passed. Vitest passed 282 tests across core-engine, followups, momo-source, outbox, passes, runtime-concurrency, stage, tools and views, excluding the loopback bridge test."
     }
   ]
 }

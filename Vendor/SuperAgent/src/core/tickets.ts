@@ -108,10 +108,32 @@ export class Tickets extends EnginePart {
     if (!trigger) throw new UserError('unknownTrigger')
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
+    if (trigger.parentTriggerId) throw new UserError('notReached')
     const current = this.require(ticketId)
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
+  }
+  /** A targeted turn belongs only to the worker holding its parent, even on a shared thread. */
+  routeLinked(trigger: Trigger): boolean {
+    const parent = trigger.parentTriggerId && this.repo.triggers.get(trigger.parentTriggerId)
+    if (!parent || !parent.human || !trigger.human || trigger.addressed !== 'direct' || parent.addressed !== 'direct'
+      || trigger.actor.id !== 'owner' || parent.actor.source !== trigger.actor.source || parent.actor.id !== trigger.actor.id
+      || parent.channel?.address.stream !== 'chat' || trigger.channel?.address.stream !== 'chat'
+      || (parent.meta.chatMode ?? 'standard') !== (trigger.meta.chatMode ?? 'standard')
+      || trigger.threads.length !== 1 || threadKey(parent.threads[0]!) !== threadKey(trigger.threads[0]!)) return false
+    const thread = this.thread(trigger.threads[0]!)
+    const tickets = this.ticketsOnThread(thread)
+    const gate = this.policy().gate(trigger, thread, tickets)
+    if (!gate.admissible || gate.strength !== 'explicit') return false
+    const owners = this.owners(parent)
+    const matches = tickets.filter(ticket => liveTicket(ticket) && !thread.context?.includes(ticket.id)
+      && ticket.mandate.strength === 'explicit' && ticket.mandate.actor.id === trigger.actor.id
+      && ticket.mandate.actor.source === trigger.actor.source
+      && (ticket.origin.triggerIds.includes(parent.id) || owners.includes(ticket.id)))
+    if (matches.length !== 1) return false
+    this.attach(matches[0]!.id, trigger)
+    return true
   }
   /**
    * Subscribe a ticket to an attached Trigger's Threads and add the Trigger as an Input, with its note. The ticket's worker
@@ -131,6 +153,7 @@ export class Tickets extends EnginePart {
     const existing = ticket.inputs.find(input => input.id === id)
     const at = this.now()
     const input = (inputId: string): TicketInput => ({ id: inputId, kind: 'trigger', triggerId: trigger.id, at, ...(note ? { note } : {}),
+      ...trigger.parentTriggerId ? { parentTriggerId: trigger.parentTriggerId } : {},
       ...trigger.human ? { human: true } : {} })
     if (existing?.kind !== 'trigger') this.addInput(ticket, input(id))
     else if (note && ticket.undelivered.includes(id)) { existing.note = note; ticket.updatedAt = at; this.repo.tickets.save(ticket) }

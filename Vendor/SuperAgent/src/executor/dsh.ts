@@ -142,6 +142,7 @@ export function triggerMessage(
   limit = TRIGGER_CHARS,
 ) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
+    ...trigger.parentTriggerId ? { parent_trigger_id: trigger.parentTriggerId } : {},
     ...capped(trigger.text, limit, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
@@ -638,7 +639,7 @@ export class DshExecutor implements Executor {
     const handedOff = (stored: Ticket) => {
       const assignment = runningAssignment(stored), report = assignment?.report
       const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
-      return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
+      return ((report?.state === 'ready' || report?.state === 'waiting' || !!stored.attention) && !since) || waitsForPerson(stored)
     }
     const before = live()
     if (!before || this.host.closing()) return
@@ -698,15 +699,18 @@ export class DshExecutor implements Executor {
       // If a MoMo chat request or attached follow-up reached this worker and has not received a real reply yet,
       // authorize the main Session to answer it so the user is never stranded after an acknowledgement.
       let pendingChatTriggerId: string | undefined
-      if (!current.attention && summary.trim()) {
+      if (!current.attention && text.trim()) {
         const latestDelivered = [...current.inputs].reverse().find(input => {
-          if (input.kind !== 'trigger' || input.deliveredTo !== idle.id) return false
+          if (input.kind !== 'trigger' || input.deliveredTo !== idle.id || input.context) return false
           const trig = this.host.store.triggers.get(input.triggerId)
           return !!trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && !!trig.channel
         })
-        const candidateId = latestDelivered?.kind === 'trigger' ? latestDelivered.triggerId : current.origin.triggerId
-        const trig = this.host.store.triggers.get(candidateId)
-        if (trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && trig.channel
+        // An idle turn's text cannot answer an unread message or implicitly accept a correction.
+        const trig = latestDelivered?.kind === 'trigger'
+          ? latestDelivered.readAt && !this.host.store.triggers.disposition(latestDelivered.triggerId)?.handbacks?.some(item => item.ticketId === ticket.id)
+            ? this.host.store.triggers.get(latestDelivered.triggerId) : undefined
+          : this.host.store.triggers.get(current.origin.triggerId)
+        if (trig?.human && !trig.parentTriggerId && trig.source === 'momo' && trig.meta.stream === 'chat' && trig.channel
           && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) {
           pendingChatTriggerId = trig.id
         }

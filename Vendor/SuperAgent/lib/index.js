@@ -1,7 +1,7 @@
-import { _ as settled, b as waitsForPerson, c as wordCount, d as latestAssignment, f as latestReport, g as runningAssignment, h as readUntil, i as checkedImText, l as followupOwners, m as reached, n as health, p as liveTicket, s as sameName, t as KV, u as isoTime, v as threadKey, y as ticketOutcome } from "./kv-BKzBGVb4.js";
-import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as runAsWorker, b as withoutDirectory, d as resolveDeployment, f as resolveFeishuBot, g as applyEnvironment, h as agentVariables, l as SETUP_FIELDS, m as WORKER_COMMANDS, o as Config, p as workerProbe, u as machineOf, v as verifyDirectory, w as Commands, x as workerBin, y as verifyEnvironment } from "./poll-C_VP4DGT.js";
-import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-C3KAqERt.js";
-import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-DZfozmN4.js";
+import { _ as runningAssignment, b as ticketOutcome, c as wordCount, d as latestAssignment, f as latestReport, g as resultTriggerId, h as readUntil, i as checkedImText, l as followupOwners, m as reached, n as health, p as liveTicket, s as sameName, t as KV, u as isoTime, v as settled, x as waitsForPerson, y as threadKey } from "./kv-Ev4jp_Jj.js";
+import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as runAsWorker, b as withoutDirectory, d as resolveDeployment, f as resolveFeishuBot, g as applyEnvironment, h as agentVariables, l as SETUP_FIELDS, m as WORKER_COMMANDS, o as Config, p as workerProbe, u as machineOf, v as verifyDirectory, w as Commands, x as workerBin, y as verifyEnvironment } from "./poll-CgLsfOdc.js";
+import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-DLr2ZDw8.js";
+import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-Cad9HDdU.js";
 import { Service } from "@deepseek-ai/cordis";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -346,10 +346,25 @@ var Tickets = class extends EnginePart {
 		const trigger = this.repo.triggers.get(triggerId);
 		if (!trigger) throw new UserError("unknownTrigger");
 		this.leftToWorkers(trigger);
+		if (trigger.parentTriggerId) throw new UserError("notReached");
 		const current = this.require(ticketId);
 		if (current.ended?.by === "human") throw new UserError("ticketStopped");
 		if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError("mandateRevoked");
 		return trigger;
+	}
+	/** A targeted turn belongs only to the worker holding its parent, even on a shared thread. */
+	routeLinked(trigger) {
+		const parent = trigger.parentTriggerId && this.repo.triggers.get(trigger.parentTriggerId);
+		if (!parent || !parent.human || !trigger.human || trigger.addressed !== "direct" || parent.addressed !== "direct" || trigger.actor.id !== "owner" || parent.actor.source !== trigger.actor.source || parent.actor.id !== trigger.actor.id || parent.channel?.address.stream !== "chat" || trigger.channel?.address.stream !== "chat" || (parent.meta.chatMode ?? "standard") !== (trigger.meta.chatMode ?? "standard") || trigger.threads.length !== 1 || threadKey(parent.threads[0]) !== threadKey(trigger.threads[0])) return false;
+		const thread = this.thread(trigger.threads[0]);
+		const tickets = this.ticketsOnThread(thread);
+		const gate = this.policy().gate(trigger, thread, tickets);
+		if (!gate.admissible || gate.strength !== "explicit") return false;
+		const owners = this.owners(parent);
+		const matches = tickets.filter((ticket) => liveTicket(ticket) && !thread.context?.includes(ticket.id) && ticket.mandate.strength === "explicit" && ticket.mandate.actor.id === trigger.actor.id && ticket.mandate.actor.source === trigger.actor.source && (ticket.origin.triggerIds.includes(parent.id) || owners.includes(ticket.id)));
+		if (matches.length !== 1) return false;
+		this.attach(matches[0].id, trigger);
+		return true;
 	}
 	/**
 	* Subscribe a ticket to an attached Trigger's Threads and add the Trigger as an Input, with its note. The ticket's worker
@@ -379,6 +394,7 @@ var Tickets = class extends EnginePart {
 			triggerId: trigger.id,
 			at,
 			...note ? { note } : {},
+			...trigger.parentTriggerId ? { parentTriggerId: trigger.parentTriggerId } : {},
 			...trigger.human ? { human: true } : {}
 		});
 		if (existing?.kind !== "trigger") this.addInput(ticket, input(id));
@@ -887,7 +903,7 @@ var Assignments = class extends EnginePart {
 			state: report.state,
 			summary: report.summary,
 			at,
-			...finalFailure && report.answers ? { failedAnswerTriggerId: report.answers } : {}
+			...finalFailure && !report.finalFailure && report.answers ? { failedAnswerTriggerId: report.answers } : {}
 		};
 		ticket.updatedAt = at;
 		if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers];
@@ -1016,6 +1032,16 @@ var Evals = class extends EnginePart {
 	start(threadKeyValue, policy) {
 		const thread = this.repo.threads.get(threadKeyValue);
 		const at = this.now();
+		const deferred = [];
+		for (const id of [...thread.pending]) {
+			const trigger = this.repo.triggers.get(id);
+			if (!trigger?.parentTriggerId) continue;
+			const parent = this.repo.triggers.get(trigger.parentTriggerId);
+			if (parent && !this.owners(parent).length && (thread.pending.includes(parent.id) || deferred.includes(parent.id))) {
+				thread.pending = thread.pending.filter((item) => item !== id);
+				deferred.push(id);
+			} else if (!this.owners(trigger).length && (this.repo.triggers.disposition(id)?.handbacks?.length || !this.tickets.routeLinked(trigger))) this.ignore(thread, [id], [{ code: "noAdmissible" }], policy, at);
+		}
 		const delivered = (id) => {
 			const trigger = this.repo.triggers.get(id);
 			return !!trigger && this.owners(trigger).length > 0;
@@ -1025,7 +1051,7 @@ var Evals = class extends EnginePart {
 			thread.pending = thread.pending.filter((id) => !followups.includes(id));
 			this.repo.threads.save(thread);
 			for (const triggerId of followups) this.emit("trigger.followup", { triggerId });
-			if (!thread.pending.length) return;
+			if (!thread.pending.length && !deferred.length) return;
 		}
 		const accepted = this.accepted(thread.key);
 		const started = thread.pending.filter((id) => accepted.has(id));
@@ -1060,6 +1086,7 @@ var Evals = class extends EnginePart {
 		}
 		if (!strongest) {
 			if (thread.pending.length) this.ignore(thread, [...thread.pending], reasons.length ? reasons : [{ code: "noAdmissible" }], policy, at);
+			thread.pending = deferred;
 			this.repo.threads.save(thread);
 			return;
 		}
@@ -1078,7 +1105,7 @@ var Evals = class extends EnginePart {
 			startedAt: at,
 			deadline
 		};
-		thread.pending = [];
+		thread.pending = deferred;
 		this.repo.threads.save(thread);
 		for (const trigger of triggers) this.repo.triggers.saveDisposition(trigger.id, {
 			...this.repo.triggers.disposition(trigger.id) ?? {
@@ -1129,6 +1156,7 @@ var Evals = class extends EnginePart {
 			return earlier;
 		}
 		if (outcome.kind !== "stop") this.leftToWorkers(trigger);
+		if (trigger.parentTriggerId && (outcome.kind === "accept" || outcome.kind === "stop" && !this.owners(trigger).includes(outcome.ticketId))) throw new UserError("notReached");
 		const thread = held ?? this.thread(trigger.threads[0]);
 		const evaluation = held?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === "stop" ? outcome.ticketId : void 0);
 		if (outcome.kind === "accept" && evaluation.strength !== "explicit" && !this.policy().admitsInferred(outcome.rules ?? [])) throw new UserError("notExplicit");
@@ -1468,7 +1496,7 @@ var Intake = class extends EnginePart {
 			const thread = this.thread(ref);
 			if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at;
 			thread.correlated = [.../* @__PURE__ */ new Set([...thread.correlated, ...keys.filter((other) => other !== thread.key)])];
-			for (const ticketId of thread.subscriptions) {
+			for (const ticketId of trigger.parentTriggerId ? [] : thread.subscriptions) {
 				const ticket = this.repo.tickets.get(ticketId);
 				const followed = !!thread.context?.includes(ticketId);
 				const resumes = trigger.human && ticket?.ended?.by !== "human" && !followed;
@@ -1495,6 +1523,7 @@ var Intake = class extends EnginePart {
 			at
 		};
 		this.repo.triggers.saveDisposition(trigger.id, disposition);
+		if (trigger.parentTriggerId) this.tickets.routeLinked(trigger);
 		if (!this.owners(trigger).length) this.queueForEval(trigger);
 		for (const ticketId of fanout) this.tickets.wake(ticketId);
 		this.emit("trigger.received", {
@@ -1549,6 +1578,12 @@ var Replies = class extends EnginePart {
 		const trigger = this.repo.triggers.get(request.triggerId);
 		if (!trigger) throw new UserError("unknownTrigger");
 		if (!this.reaches(ticket, trigger, false)) throw new UserError("notReached");
+		if (trigger.parentTriggerId) {
+			const input = ticket.inputs.find((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			if (input?.kind !== "trigger" || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError("notReached");
+			input.acceptedSteer = true;
+			this.repo.tickets.save(ticket);
+		}
 		if (!trigger.channel) throw new UserError("ackNoChannel");
 		const id = key("ack", trigger.id);
 		const existing = this.options.outbox.status(id);
@@ -1570,7 +1605,8 @@ var Replies = class extends EnginePart {
 	answer(request) {
 		const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : void 0;
 		if (request.triggerId && !trigger) throw new UserError("unknownTrigger");
-		const ticket = request.ticketId ? this.require(request.ticketId) : trigger ? this.repo.tickets.list().find((item) => this.reaches(item, trigger)) : void 0;
+		const tickets = !request.ticketId && trigger ? this.repo.tickets.list() : [];
+		const ticket = request.ticketId ? this.require(request.ticketId) : trigger ? tickets.find((item) => item.answers?.includes(trigger.id)) ?? tickets.find((item) => this.reaches(item, trigger)) : void 0;
 		const outcome = ticket && ticketOutcome(ticket);
 		if (request.purpose === "result") {
 			const reported = !!ticket && (liveTicket(ticket) || request.durableChatResult && outcome === "closed") && latestAssignment(ticket)?.report?.state === "ready";
@@ -1587,8 +1623,9 @@ var Replies = class extends EnginePart {
 		const attention = request.purpose === "attention" ? ticket?.attention : void 0;
 		if (request.purpose === "attention" && (!attention || attention.question !== request.question)) throw new UserError("notAttention");
 		if (request.purpose === "answer" && !trigger?.human) throw new UserError("notQuestion");
+		if (request.purpose === "answer" && trigger?.parentTriggerId && !ticket) throw new UserError("notReached");
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
-		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket, request.durableChatResult) : void 0);
+		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
 		const resultId = ticket && channel.source === "momo" && channel.address.stream === "chat" ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : void 0;
 		if (resultId && request.purpose === "answer") {
@@ -1615,6 +1652,8 @@ var Replies = class extends EnginePart {
 			kind: "reply",
 			...ticket ? { ticketId: ticket.id } : {},
 			...durable ? { resultOutcome: failedAnswer || outcome === "failed" ? "failed" : "completed" } : {},
+			...authorized && resultId && !durable && liveTicket(ticket) && trigger.id === resultTriggerId(ticket) ? { intermediate: true } : {},
+			...authorized && resultId && !durable && trigger.id !== resultTriggerId(ticket) ? { resultOutcome: "completed" } : {},
 			...attention ? { attentionId: attention.id } : {}
 		});
 		if (authorized) {
@@ -1632,18 +1671,11 @@ var Replies = class extends EnginePart {
 	sourceChannel(ticket) {
 		return this.source(ticket)?.channel ?? ticket.channels[0];
 	}
-	/**
-	* Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
-	* cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
-	*/
-	resultChannel(ticket, latestTurn = false) {
+	resultChannel(ticket) {
 		const origin = this.sourceChannel(ticket);
-		if (origin?.source === "momo" && origin.address.stream === "chat") for (let i = ticket.inputs.length - 1; i >= 0; i--) {
-			const input = ticket.inputs[i];
-			if (input.kind !== "trigger" || input.context) continue;
-			if (latestTurn && (!input.readAt && !input.deliveredAt || this.repo.triggers.disposition(input.triggerId)?.handbacks?.some((item) => item.ticketId === ticket.id))) continue;
-			const latest = this.repo.triggers.get(input.triggerId);
-			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && (latestTurn || latest.channel.thread !== origin.thread)) return latest.channel;
+		if (origin?.source === "momo" && origin.address.stream === "chat") {
+			const turn = this.repo.triggers.get(resultTriggerId(ticket));
+			if (turn?.human && turn.channel?.source === "momo" && turn.channel.address.stream === "chat" && !this.repo.triggers.disposition(turn.id)?.handbacks?.some((item) => item.ticketId === ticket.id)) return turn.channel;
 		}
 		return origin;
 	}
@@ -3486,7 +3518,11 @@ function threadFacts(store, thread) {
 const ticketLine = (view, ticket) => ({
 	...ticketSummary(ticket),
 	...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
-	...ticket.ended?.outcome === "failed" && ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
+	...ticket.channels.some((channel) => channel.source === "momo" && channel.address.stream === "chat") ? {
+		chatOriginTriggerId: resultTriggerId(ticket),
+		acceptedSteerTriggerIds: ticket.inputs.flatMap((input) => input.kind === "trigger" && input.acceptedSteer ? [input.triggerId] : [])
+	} : {},
+	...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
 	threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
 });
 function threadTitle(store, thread) {
@@ -5434,6 +5470,7 @@ function triggerMessage(trigger, link, note, repliesTo, limit = TRIGGER_CHARS) {
 		from: trigger.actor.id,
 		thread: threadKey(trigger.threads[0]),
 		at: trigger.at,
+		...trigger.parentTriggerId ? { parent_trigger_id: trigger.parentTriggerId } : {},
 		...capped(trigger.text, limit, `trigger/${trigger.id}`),
 		...link,
 		...note ? { routing_note: note } : {},
@@ -5995,7 +6032,7 @@ var DshExecutor = class {
 		const handedOff = (stored) => {
 			const assignment = runningAssignment(stored), report = assignment?.report;
 			const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at;
-			return (report?.state === "ready" || !!stored.attention) && !since || waitsForPerson(stored);
+			return (report?.state === "ready" || report?.state === "waiting" || !!stored.attention) && !since || waitsForPerson(stored);
 		};
 		const before = live();
 		if (!before || this.host.closing()) return;
@@ -6052,15 +6089,14 @@ var DshExecutor = class {
 			const before = latestReport(current)?.summary ?? "";
 			const summary = said || before;
 			let pendingChatTriggerId;
-			if (!current.attention && summary.trim()) {
+			if (!current.attention && text.trim()) {
 				const latestDelivered = [...current.inputs].reverse().find((input) => {
-					if (input.kind !== "trigger" || input.deliveredTo !== idle.id) return false;
+					if (input.kind !== "trigger" || input.deliveredTo !== idle.id || input.context) return false;
 					const trig = this.host.store.triggers.get(input.triggerId);
 					return !!trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && !!trig.channel;
 				});
-				const candidateId = latestDelivered?.kind === "trigger" ? latestDelivered.triggerId : current.origin.triggerId;
-				const trig = this.host.store.triggers.get(candidateId);
-				if (trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
+				const trig = latestDelivered?.kind === "trigger" ? latestDelivered.readAt && !this.host.store.triggers.disposition(latestDelivered.triggerId)?.handbacks?.some((item) => item.ticketId === ticket.id) ? this.host.store.triggers.get(latestDelivered.triggerId) : void 0 : this.host.store.triggers.get(current.origin.triggerId);
+				if (trig?.human && !trig.parentTriggerId && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
 			}
 			const updated = this.host.engine.report(ticket.id, {
 				state: "waiting",
@@ -11557,7 +11593,7 @@ function executorTools(host, ticket) {
 		readTool("Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.", true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
 		tool({
 			name: "orchestrator_ack",
-			description: "Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.",
+			description: "Acknowledge an original request or a linked owner correction you have read and accepted. For a question use reply_to_trigger_id in your report. This posts to the named message.",
 			schema: z.object({
 				trigger_id: z.string(),
 				text: AcknowledgementSchema.describe(`At most 100 words; Markdown is supported.`)
@@ -11627,15 +11663,16 @@ function executorTools(host, ticket) {
 		}),
 		tool({
 			name: "orchestrator_report",
-			description: "Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.",
+			description: "Report progress, waiting, ready, blocked, failed or dropped, as the work and handoff sections say.",
 			schema: z.object({
 				state: z.enum([
 					"progress",
+					"waiting",
 					"ready",
 					"blocked",
 					"failed",
 					"dropped"
-				]),
+				]).describe("Use waiting on explicit MoMo chat when the requested outcome depends on a pending external review."),
 				summary: z.string().min(1),
 				result_text: z.string().trim().min(1).max(8e3).optional().describe("For explicit MoMo chat: required for ready, optional for a final failed report without an open question. This is the final message the owner sees; include verified actions, limitations, and any choice card, but no internal paths, diagnostics, or secrets."),
 				human_action: z.string().trim().min(1).max(1e3).nullish().describe("One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it."),
@@ -11647,6 +11684,7 @@ function executorTools(host, ticket) {
 				const current = host.store.tickets.get(ticketId);
 				if (!current || !liveTicket(current)) throw new Error("Ticket ended (PR was closed or work finished); do not resume it");
 				const explicitChat = explicitMomoChat(current, host.store.triggers.get(current.origin.triggerId));
+				if (args.state === "waiting" && !explicitChat) throw new Error("waiting requires an explicit MoMo chat ticket");
 				const waiting = args.human_action || current.attention && args.human_action === void 0;
 				const chatResult = explicitChat && (args.state === "ready" || args.state === "failed" && !waiting && !!args.result_text);
 				if (chatResult && !args.result_text) throw new Error("The task is not closed yet. Report ready again with result_text for the owner; do not repeat the work.");
@@ -11656,16 +11694,29 @@ function executorTools(host, ticket) {
 				return host.store.atomic(() => {
 					const refused = pull && claimPull(host.github, ticketId, pull);
 					if (refused) throw new Error(refused);
+					const active = host.store.tickets.get(ticketId);
+					const answer = args.reply_to_trigger_id;
+					const followup = explicitChat && answer && answer !== resultTriggerId(active);
+					const separate = chatResult && followup;
+					if (explicitChat && args.state === "ready" && active.attention && args.human_action !== null) throw new Error("Approval is still pending. Resolve the question explicitly before reporting ready.");
+					if (explicitChat && args.state === "failed" && !waiting && !chatResult && answer !== resultTriggerId(active)) throw new Error("Use result_text for the original task failure and reply_to_trigger_id for the follow-up.");
+					if (followup && (!active.inputs.some((input) => input.kind === "trigger" && input.triggerId === answer && input.human && !input.context && input.readAt) || host.store.triggers.disposition(answer)?.handbacks?.some((item) => item.ticketId === ticketId))) throw new Error("reply_to_trigger_id must identify a follow-up read by this worker");
+					if (explicitChat && (chatResult || args.state === "failed" && !waiting) && active.inputs.some((input) => {
+						if (input.kind !== "trigger" || !input.parentTriggerId || input.triggerId === answer || input.acceptedSteer) return false;
+						const disposition = host.store.triggers.disposition(input.triggerId);
+						return !disposition?.acked?.includes(ticketId) && !disposition?.handbacks?.some((item) => item.ticketId === ticketId);
+					})) throw new Error("Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id.");
 					const report = {
 						state: args.state,
 						summary: args.summary,
 						...args.human_action !== void 0 ? { question: args.human_action } : {},
 						...chatResult && args.state === "failed" ? { finalFailure: true } : {},
 						...args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {},
-						...args.reply_to_trigger_id && !chatResult ? { answers: args.reply_to_trigger_id } : {}
+						...answer && (!chatResult || separate) ? { answers: answer } : {}
 					};
 					const updated = host.engine.report(ticketId, report);
 					if (args.result_text) {
+						if (!updated.ended) throw new Error("Review is still pending. Report progress until the task is finished.");
 						const reply = host.engine.reply({
 							purpose: "result",
 							ticketId,
@@ -11676,6 +11727,13 @@ function executorTools(host, ticket) {
 							...updated,
 							chatResultReplyId: reply.id
 						});
+						if (separate) {
+							const relay = reportRelay(updated, {
+								...report,
+								summary: args.result_text
+							});
+							if (relay) host.sessions.relay(relay.id, relay.text);
+						}
 						return {
 							reported: true,
 							notification: "chat_outbox",
@@ -12174,4 +12232,4 @@ async function apply(ctx, config) {
 	ctx.logger.info(runtime.configured() ? "dsh-superagent ready; the Superagent sidebar entry opens the management panel" : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ""}`);
 }
 //#endregion
-export { Config, Engine, MemoryRepositories, REASONS, USER_ERRORS, UserError, apply, canRetry, explicitMomoChat, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };
+export { Config, Engine, MemoryRepositories, REASONS, USER_ERRORS, UserError, apply, canRetry, explicitMomoChat, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, resultTriggerId, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };

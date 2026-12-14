@@ -1,7 +1,7 @@
 /** The Engine's messages to Channels, each by the rule that allows it. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, ticketOutcome } from './model.ts'
+import { latestAssignment, liveTicket, resultTriggerId, ticketOutcome } from './model.ts'
 import type { ChannelRef, Ticket, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
 import { EnginePart } from './part.ts'
@@ -52,6 +52,12 @@ export class Replies extends EnginePart {
     if (!trigger) throw new UserError('unknownTrigger')
     // Context-only threads are read-only and cannot receive acknowledgements.
     if (!this.reaches(ticket, trigger, false)) throw new UserError('notReached')
+    if (trigger.parentTriggerId) {
+      const input = ticket.inputs.find(item => item.kind === 'trigger' && item.triggerId === trigger.id)
+      if (input?.kind !== 'trigger' || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError('notReached')
+      input.acceptedSteer = true
+      this.repo.tickets.save(ticket)
+    }
     if (!trigger.channel) throw new UserError('ackNoChannel')
     const id = key('ack', trigger.id)
     const existing = this.options.outbox.status(id)
@@ -64,8 +70,9 @@ export class Replies extends EnginePart {
   private answer(request: Exclude<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : undefined
     if (request.triggerId && !trigger) throw new UserError('unknownTrigger')
+    const tickets = !request.ticketId && trigger ? this.repo.tickets.list() : []
     const ticket = request.ticketId ? this.require(request.ticketId)
-      : trigger ? this.repo.tickets.list().find(item => this.reaches(item, trigger)) : undefined
+      : trigger ? tickets.find(item => item.answers?.includes(trigger.id)) ?? tickets.find(item => this.reaches(item, trigger)) : undefined
     const outcome = ticket && ticketOutcome(ticket)
     if (request.purpose === 'result') {
       // A deferred PR close takes effect in the same transaction as the worker's ready report.
@@ -82,9 +89,10 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
+    if (request.purpose === 'answer' && trigger?.parentTriggerId && !ticket) throw new UserError('notReached')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel
-      ?? (ticket ? this.resultChannel(ticket, request.durableChatResult) : undefined)
+      ?? (ticket ? this.resultChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
     const resultId = ticket && channel.source === 'momo' && channel.address.stream === 'chat'
       ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '') : undefined
@@ -107,6 +115,10 @@ export class Replies extends EnginePart {
       && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text
     this.options.outbox.send({ id, channel, text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {},
       ...durable ? { resultOutcome: failedAnswer || outcome === 'failed' ? 'failed' : 'completed' } : {},
+      ...authorized && resultId && !durable && liveTicket(ticket) && trigger.id === resultTriggerId(ticket)
+        ? { intermediate: true } : {},
+      ...authorized && resultId && !durable && trigger.id !== resultTriggerId(ticket)
+        ? { resultOutcome: 'completed' } : {},
       ...attention ? { attentionId: attention.id } : {} })
     if (authorized) {
       ticket.answers = answers.filter(item => item !== trigger.id)
@@ -117,25 +129,12 @@ export class Replies extends EnginePart {
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }
-  /**
-   * Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
-   * cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
-   */
-  private resultChannel(ticket: Ticket, latestTurn = false): ChannelRef | undefined {
+  private resultChannel(ticket: Ticket): ChannelRef | undefined {
     const origin = this.sourceChannel(ticket)
     if (origin?.source === 'momo' && origin.address.stream === 'chat') {
-      for (let i = ticket.inputs.length - 1; i >= 0; i--) {
-        const input = ticket.inputs[i]!
-        if (input.kind !== 'trigger' || input.context) continue
-        // A later message can arrive while the worker is finalizing its previous turn.
-        if (latestTurn && (!input.readAt && !input.deliveredAt
-          || this.repo.triggers.disposition(input.triggerId)?.handbacks?.some(item => item.ticketId === ticket.id))) continue
-        const latest = this.repo.triggers.get(input.triggerId)
-        if (latest?.human && latest.channel?.source === 'momo' && latest.channel.address.stream === 'chat'
-          && (latestTurn || latest.channel.thread !== origin.thread)) {
-          return latest.channel
-        }
-      }
+      const turn = this.repo.triggers.get(resultTriggerId(ticket))
+      if (turn?.human && turn.channel?.source === 'momo' && turn.channel.address.stream === 'chat'
+        && !this.repo.triggers.disposition(turn.id)?.handbacks?.some(item => item.ticketId === ticket.id)) return turn.channel
     }
     return origin
   }

@@ -372,6 +372,8 @@ class BridgeStore:
             self.db.execute("ALTER TABLE source_watermarks ADD COLUMN last_recorded_at REAL NOT NULL DEFAULT 0")
         with suppress(sqlite3.OperationalError):
             self.db.execute("ALTER TABLE triggers ADD COLUMN chat_mode TEXT")
+        if "parent_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(triggers)")}:
+            self.db.execute("ALTER TABLE triggers ADD COLUMN parent_id TEXT")
         if "span_ids" not in {row[1] for row in self.db.execute("PRAGMA table_info(source_watermarks)")}:
             self.db.execute("ALTER TABLE source_watermarks ADD COLUMN span_ids TEXT")
         if "provider_issue" not in {row[1] for row in self.db.execute("PRAGMA table_info(api_runs)")}:
@@ -412,13 +414,14 @@ class BridgeStore:
         run_id: str | None = None,
         at_iso: str | None = None,
         chat_mode: str | None = None,
+        parent_id: str | None = None,
     ) -> dict:
         timestamp = at_iso or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.db.execute(
             """INSERT OR IGNORE INTO triggers(
                    id, kind, thread_id, message_id, source_id, title, actor_id, actor_name,
-                   addressed, human, observed, text, at_iso, run_id, chat_mode
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   addressed, human, observed, text, at_iso, run_id, chat_mode, parent_id
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 trigger_id,
                 kind,
@@ -435,6 +438,7 @@ class BridgeStore:
                 timestamp,
                 run_id,
                 chat_mode,
+                parent_id,
             ),
         )
         row = self.db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone()
@@ -443,6 +447,7 @@ class BridgeStore:
     def list_triggers(self, after: int, limit: int = 50) -> tuple[list[dict], str, list[str]]:
         rows = self.db.execute(
             """SELECT t.*, (r.run_id IS NULL OR (r.cancel_requested=0 AND r.status!='cancelled'
+                   AND NOT (r.status='failed' AND r.ticket_id IS NULL)
                    AND r.trigger_id=t.id)) AS deliverable
                FROM triggers t LEFT JOIN chat_runs r ON r.run_id=t.run_id
                WHERE t.seq > ? ORDER BY t.seq ASC LIMIT ?""",
@@ -476,6 +481,8 @@ class BridgeStore:
                 }
                 if row["chat_mode"]:
                     event["chat_mode"] = row["chat_mode"]
+                if row["parent_id"]:
+                    event["parent_id"] = row["parent_id"]
                 if row["actor_name"]:
                     event["actor_name"] = row["actor_name"]
                 if row["addressed"]:
@@ -1278,6 +1285,9 @@ class SuperAgentGateway:
                 continue
             if ticket.get("action") not in ("failed", "blocked") or not (ticket.get("actions") or {}).get("retry"):
                 continue
+            if ticket.get("action") == "blocked" and ticket.get("chatOriginTriggerId"):
+                # A verified partial answer may leave the original request open to correction.
+                continue
             try:
                 result = await asyncio.to_thread(dsh_api_request, self.dsh_port, "POST",
                     f"/orchestrator/api/tickets/{quote(tid, safe='')}/settle-failure",
@@ -1752,6 +1762,7 @@ class SuperAgentGateway:
                 title=trig_row["title"],
                 run_id=row["run_id"],
                 chat_mode=trig_row["chat_mode"],
+                parent_id=trig_row["parent_id"],
             )
         self._trigger_wakeup.set()
         log.info("Auto-retrying interrupted chat run %s with %s", row["run_id"], retry_trig_id)
@@ -1901,13 +1912,20 @@ class SuperAgentGateway:
         active_rows = self.bridge.db.execute(
             "SELECT * FROM chat_runs WHERE status IN ('queued', 'started', 'waiting_for_input') ORDER BY seq"
         ).fetchall()
-        # A steer and its parent can both be active. Only the latest linked turn needs a failure message.
+        # Worker acceptance is specific to a correction. A subscription or a poll alone proves nothing.
+        for ticket in tickets_by_id.values():
+            if origin := ticket.get("chatOriginTriggerId"):
+                decisions_by_trigger.setdefault(origin, {"kind": "accept", "ticketId": ticket["id"]})
+            for trigger in ticket.get("acceptedSteerTriggerIds", ()):
+                decisions_by_trigger.setdefault(trigger, {"kind": "followup", "ticketId": ticket["id"]})
+        # A later question must never take over the original task's failure receipt.
         failure_targets = {}
         for row in active_rows:
             decision = decisions_by_trigger.get(row["trigger_id"], {})
             tid = row["ticket_id"] or decision.get("ticketId")
-            if tid and not row["cancel_requested"]:
-                failure_targets[tid] = row["run_id"]
+            origin = tickets_by_id.get(tid, {}).get("chatOriginTriggerId")
+            if tid and not row["cancel_requested"] and (not origin or origin == row["trigger_id"]):
+                failure_targets.setdefault(tid, row["run_id"])
         terminal_runs = []
         for row in active_rows:
             trig_id = row["trigger_id"]
@@ -1921,6 +1939,7 @@ class SuperAgentGateway:
             err = row["error"]
             legacy_failure = row["legacy_failure_ticket_id"]
             failure_reply = None
+            followup_timeout = False
             if not ticket_id and dec and dec.get("kind") == "fanout":
                 # A subsequent snapshot can lose the route. Keep waiting for a handback or an exact receipt.
                 wait_reason = "fanout"
@@ -1937,7 +1956,11 @@ class SuperAgentGateway:
                         if trig_id and orch_error
                         else None
                     )
-                    if orch_error and self._orchestrator_error_matches_run(orch_error, row, trig_row, orch_idle=orch_idle):
+                    if not ticket_id and row["intent"] == "steer":
+                        new_status = "failed"
+                        wait_reason = None
+                        err = "原任务未接收这条补充消息。"
+                    elif orch_error and self._orchestrator_error_matches_run(orch_error, row, trig_row, orch_idle=orch_idle):
                         notice = _ensure_orch_notice(orch_error)
                         new_status = "failed"
                         wait_reason = None
@@ -1955,24 +1978,38 @@ class SuperAgentGateway:
                 )
                 t_state = str(ticket.get("state") or ticket.get("outcome") or "")
                 delivery = ticket.get("resultDelivery")
+                accepted_steer = trig_id in ticket.get("acceptedSteerTriggerIds", ())
+                if accepted_steer:
+                    self._settle_steer(row, "applied")
+                origin = ticket.get("chatOriginTriggerId")
                 legacy_report = self._legacy_chat_failure(ticket)
                 if legacy_report:
                     # A queued pre-upgrade answer has no outcome. Remember the failure before a resume clears it.
                     legacy_failure = ticket_id
                 ended_at = self._iso_to_epoch(ended_info.get("at")) if isinstance(ended_info, dict) else None
                 relay_expired = row["status"] == "started" and now - max(row["updated_at"], ended_at or 0) >= 120
-                if active_attention(ticket) and ticket_strength(ticket) != "inferred":
+                if ended_outcome in ("stopped", "canceled", "cancelled") or t_state in ("stopped", "canceled", "cancelled"):
+                    new_status = "cancelled"
+                    wait_reason = None
+                elif trig_id in ticket.get("pendingAnswerTriggerIds", ()) and not relay_expired:
+                    new_status = "started"
+                    wait_reason = err = None
+                elif (active_attention(ticket) or (origin and not ended_info and ticket.get("action") == "blocked")) and ticket_strength(ticket) != "inferred":
                     new_status = "waiting_for_input"
                     wait_reason = "clarify"
                     err = None
-                elif ended_outcome in ("stopped", "canceled", "cancelled") or t_state in ("stopped", "canceled", "cancelled"):
-                    new_status = "cancelled"
-                    wait_reason = None
                 elif delivery == "pending" and (ended_info or t_state in ("ended", "completed", "merged", "failed")):
                     new_status = "started"
                     wait_reason = err = None
-                elif (ended_outcome == "failed" and delivery is None and not relay_expired
-                      and (trig_id in ticket.get("pendingAnswerTriggerIds", ()) or legacy_report)):
+                elif origin and trig_id != origin and ended_info and (
+                        not accepted_steer or trig_id in ticket.get("pendingAnswerTriggerIds", ())):
+                    # Even a sent result only proves delivery to the task origin.
+                    new_status = "failed" if relay_expired else "started"
+                    wait_reason = None
+                    if relay_expired:
+                        followup_timeout = True
+                        failure_reply = err = "这条补充消息没有收到单独答复。"
+                elif ended_outcome == "failed" and not relay_expired and legacy_report:
                     # A legacy worker authorized a separate answer. Allow its relay to enqueue the verified text.
                     new_status = "started"
                     wait_reason = err = None
@@ -1989,7 +2026,7 @@ class SuperAgentGateway:
                         notice = self._record_provider_issue(reason)
                         err = notice["short_error"] if notice else "无法完成。"
                         if (ticket_strength(ticket) != "inferred" and not row["cancel_requested"]
-                                and (delivery != "sent" or not self._has_settled_non_ack_reply_for_work(row, ticket_id))):
+                                and (delivery != "sent" or not self._has_settled_non_ack_reply_for_work(row, ticket_id, origin))):
                             failure_reply = "这次交办的任务没能完成。"
                             if notice and notice["kind"] == "rate_limit":
                                 failure_reply += "当时服务繁忙。"
@@ -2000,16 +2037,17 @@ class SuperAgentGateway:
                     new_status = "failed" if delivery == "dropped" else "completed"
                     wait_reason = None
                     err = "任务已完成，但结果未送达。" if delivery == "dropped" else None
-                    if ticket_strength(ticket) == "explicit" and not row["cancel_requested"]:
+                    if ticket_strength(ticket) == "explicit" and not row["cancel_requested"] and not (
+                            accepted_steer and delivery == "sent"):
                         if delivery == "dropped":
                             failure_reply = err
-                        elif delivery in (None, "sent") and not self._has_settled_non_ack_reply_for_work(row, ticket_id):
+                        elif delivery in (None, "sent") and not self._has_settled_non_ack_reply_for_work(row, ticket_id, origin):
                             # A ticket-wide receipt may belong to an earlier turn. Wait only for delivery.
                             new_status = "started"
                             if relay_expired:
                                 new_status = "failed"
                                 failure_reply = err = "任务已结束，但没有收到可确认的结果。"
-                elif (ticket.get("stage") or t_state) == "idle" and self._has_settled_non_ack_reply_for_work(row, ticket_id):
+                elif not origin and (ticket.get("stage") or t_state) == "idle" and self._has_settled_non_ack_reply_for_work(row, ticket_id):
                     # Ticket finished its current turn without ending (e.g. waiting for external reply) and
                     # already delivered a real non-acknowledgement answer after the user's latest message.
                     new_status = "completed"
@@ -2046,7 +2084,7 @@ class SuperAgentGateway:
                 elif matched_orch_error is not None and trig_row is not None:
                     notice = _ensure_orch_notice(matched_orch_error)
                     gen = int(row["execution_generation"] or 1)
-                    if not self._is_non_retryable_orchestrator_error(matched_orch_error, notice) and gen < 2:
+                    if row["intent"] != "steer" and not self._is_non_retryable_orchestrator_error(matched_orch_error, notice) and gen < 2:
                         self._requeue_chat_run_retry(row, trig_row, now)
                         self._retried_orch_error_keys[(row["run_id"], matched_orch_error["key"])] = None
                         while len(self._retried_orch_error_keys) > 400:
@@ -2055,12 +2093,18 @@ class SuperAgentGateway:
                     new_status = "failed"
                     wait_reason = None
                     err = self._format_orchestrator_turn_error(matched_orch_error, notice)
+                elif (trig_row is not None and polled_at is None and orch_idle and not dec
+                      and now - float(row["updated_at"]) >= 120.0):
+                    # The idle runtime never claimed it. Retire the trigger before inviting a resend.
+                    new_status = "failed"
+                    wait_reason = None
+                    err = "这条消息未被领取。"
                 elif trig_row is not None and polled_at is not None and orch_idle and (
                     (is_unavailable and (now - polled_at) >= 45.0)
                     or ((now - polled_at) >= 120.0 and (now - float(row["updated_at"])) >= 120.0)
                 ):
                     gen = int(row["execution_generation"] or 1)
-                    if gen < 2:
+                    if gen < 2 and row["intent"] != "steer":
                         self._requeue_chat_run_retry(row, trig_row, now)
                         continue
                     new_status = "failed"
@@ -2070,6 +2114,8 @@ class SuperAgentGateway:
                         err = recent_notice["short_error"]
                     else:
                         err = "等待回复超时，请重新发送。"
+            if new_status == "failed" and not ticket_id and not row["cancel_requested"]:
+                failure_reply = "这条补充消息未被原任务接收。" if row["intent"] == "steer" else "这条请求未能确认受理，请重新发送。"
             if (new_status, ticket_id, wait_reason, err, legacy_failure) != (
                     row["status"], row["ticket_id"], row["wait_reason"], row["error"], row["legacy_failure_ticket_id"]):
                 with self.bridge.db:
@@ -2089,7 +2135,7 @@ class SuperAgentGateway:
                             row["run_id"],
                         ),
                     )
-                    if failure_reply and failure_targets.get(ticket_id) == row["run_id"]:
+                    if failure_reply and (not ticket_id or followup_timeout or failure_targets.get(ticket_id) == row["run_id"]):
                         # Commit the receipt intent with the terminal status, before touching conversation storage.
                         self.bridge.db.execute(
                             """INSERT OR IGNORE INTO pending_chat_failure_replies(run_id, text)
@@ -2098,6 +2144,7 @@ class SuperAgentGateway:
                             (failure_reply, trig_id, row["run_id"], f"chat:{row['work_id']}"),
                         )
                 if new_status in ("completed", "failed", "cancelled"):
+                    self._settle_steer(row, "not_applied")
                     terminal_runs.append((row["run_id"], new_status))
 
         self._deliver_pending_chat_failure_replies()
@@ -2112,6 +2159,18 @@ class SuperAgentGateway:
             except Exception:
                 # The durable ticket remains pending; retry next reconciliation without restarting DSH.
                 log.exception("Confirmation delivery failed for ticket %s", ticket["id"])
+
+    def _settle_steer(self, row: sqlite3.Row, state: str) -> None:
+        if row["intent"] != "steer" or row["delivery_state"] != "pending":
+            return
+        with self.bridge.db:
+            changed = self.bridge.db.execute(
+                "UPDATE chat_runs SET delivery_state=? WHERE run_id=? AND delivery_state='pending'",
+                (state, row["run_id"]),
+            ).rowcount
+        if changed:
+            with self.store.db:
+                self.store.db.execute("UPDATE inputs SET delivery_state=? WHERE run_id=?", (state, row["run_id"]))
 
     def _deliver_pending_chat_failure_replies(self) -> None:
         pending = self.bridge.db.execute(
@@ -2145,13 +2204,15 @@ class SuperAgentGateway:
         ack_ids = {
             r[0]
             for r in self.bridge.db.execute(
-                f"SELECT message_id FROM outbound_receipts WHERE kind='acknowledgement' AND message_id IN ({placeholders})",
+                f"SELECT message_id FROM outbound_receipts WHERE kind IN ('acknowledgement','progress') AND message_id IN ({placeholders})",
                 msg_ids,
             ).fetchall()
         }
         return any(mid not in ack_ids for mid in msg_ids)
 
-    def _has_settled_non_ack_reply_for_work(self, row: sqlite3.Row, ticket_id: str) -> bool:
+    def _has_settled_non_ack_reply_for_work(self, row: sqlite3.Row, ticket_id: str, origin: str | None = None) -> bool:
+        if origin:
+            return self._has_non_ack_reply(row["run_id"], exclude_questions=True)
         # The current route may not be persisted yet. Only a later turn on this ticket can settle it.
         run_ids = [r[0] for r in self.bridge.db.execute(
             """SELECT run_id FROM chat_runs WHERE work_id=? AND (seq=? OR (seq>? AND ticket_id=?))""",
@@ -2175,7 +2236,7 @@ class SuperAgentGateway:
         ack_ids = {
             r[0]
             for r in self.bridge.db.execute(
-                f"SELECT message_id FROM outbound_receipts WHERE kind='acknowledgement' AND message_id IN ({ack_placeholders})",
+                f"SELECT message_id FROM outbound_receipts WHERE kind IN ('acknowledgement','progress') AND message_id IN ({ack_placeholders})",
                 msg_ids,
             ).fetchall()
         }
@@ -2246,7 +2307,7 @@ class SuperAgentGateway:
         attention = active_attention(ticket)
         if ticket_strength(ticket) != "explicit" or not attention or not attention.get("question"):
             return
-        trigger_id = attention.get("triggerId") or ((ticket.get("mandate") or {}).get("basis") or {}).get("triggerId")
+        trigger_id = attention.get("triggerId") or ticket.get("chatOriginTriggerId") or ((ticket.get("mandate") or {}).get("basis") or {}).get("triggerId")
         if trigger_id:
             trigger = self.bridge.db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone()
         else:
@@ -5320,9 +5381,10 @@ class SuperAgentGateway:
         if not is_ended and allow_ended:
             return None
 
+        origin = ticket.get("chatOriginTriggerId")
         linked = self.bridge.db.execute(
-            "SELECT run_id, work_id, trigger_id FROM chat_runs WHERE ticket_id=? ORDER BY seq DESC LIMIT 1",
-            (tid,),
+            """SELECT run_id, work_id, trigger_id FROM chat_runs WHERE ticket_id=?
+               AND (? IS NULL OR trigger_id=?) ORDER BY seq LIMIT 1""", (tid, origin, origin),
         ).fetchone()
         strength = str(ticket.get("strength") or "")
         is_proactive = strength == "inferred" or (not linked and strength != "explicit")
@@ -5358,7 +5420,7 @@ class SuperAgentGateway:
                 mapped_state = "queued"
                 native_state = "proactive:queued" if is_proactive else "queued"
             elif t_stage == "person" and t_action in ("blocked", "failed", "delivery"):
-                mapped_state = "running" if t_action == "delivery" else "failed"
+                mapped_state = "running" if t_action == "delivery" or (origin and t_action == "blocked") else "failed"
                 native_state = f"person:{t_action}"
             elif t_stage == "person" and t_action == "review":
                 mapped_state = "finalizing"
@@ -6179,13 +6241,26 @@ class SuperAgentGateway:
 
         work_id = value.get("work_id")
         mode = self.bridge.chat_mode()
-        if target:
+        parent_id = None
+        if target and not (previous and self.bridge.db.execute(
+                "SELECT 1 FROM chat_runs WHERE run_id=?", (previous["run_id"],)).fetchone()):
             target_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (target,)).fetchone()
-            if not target_row or target_row["status"] not in ("queued", "started", "waiting_for_input"):
+            if (not target_row or target_row["cancel_requested"]
+                    or target_row["status"] not in ("queued", "started", "waiting_for_input")
+                    or (work_id is not None and work_id != target_row["work_id"])):
                 _conflict("stale_target")
+            if generation is not None and (type(generation) is not int or generation != target_row["execution_generation"]):
+                _conflict("stale_execution_generation")
             work_id = target_row["work_id"]
-            origin = self.bridge.db.execute("SELECT chat_mode FROM triggers WHERE id=?", (target_row["trigger_id"],)).fetchone()
-            mode = origin["chat_mode"] if origin and origin["chat_mode"] else "standard"
+            origin = self.bridge.db.execute(
+                """SELECT chat_mode, message_id FROM triggers WHERE id=? AND run_id=? AND thread_id=?
+                   AND kind='chat' AND human=1 AND actor_id='owner'""",
+                (target_row["trigger_id"], target, f"chat:{work_id}"),
+            ).fetchone()
+            if not origin:
+                _conflict("stale_target")
+            mode = origin["chat_mode"] or "standard"
+            parent_id = origin["message_id"]
 
         scope = hashlib.sha256(("superagent\0" + self.api_key).encode()).hexdigest()
         row = self.store.accept(
@@ -6200,7 +6275,7 @@ class SuperAgentGateway:
         )
         run_id = row["run_id"]
         existing_run = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-        speaker_decision = self._speaker_decision(content, operation) if not attachments else None
+        speaker_decision = self._speaker_decision(content, operation) if not attachments and not target else None
         if existing_run is None:
             prompt_text = content if content.strip() else "请查看我发送的附件。"
             if speaker_decision is not None:
@@ -6240,7 +6315,7 @@ class SuperAgentGateway:
                         "completed" if speaker_decision is not None else "queued",
                         None if speaker_decision is not None else trigger_id,
                         intent,
-                        "applied" if intent == "steer" else None,
+                        "pending" if intent == "steer" else None,
                         1,
                         now,
                         now,
@@ -6262,6 +6337,7 @@ class SuperAgentGateway:
                         text=prompt_text,
                         run_id=run_id,
                         chat_mode=mode,
+                        parent_id=parent_id,
                     )
             if speaker_decision is None:
                 self._trigger_wakeup.set()
@@ -6269,9 +6345,7 @@ class SuperAgentGateway:
         # after the bridge transaction committed without inserting a second trigger.
         with self.store.db:
             self.store.db.execute(
-                """UPDATE inputs SET state='admitted',
-                   delivery_state=CASE WHEN ?='steer' THEN 'applied' ELSE delivery_state END
-                   WHERE operation_id=? AND state='pending'""", (intent, operation),
+                "UPDATE inputs SET state='admitted' WHERE operation_id=? AND state='pending'", (operation,),
             )
         if speaker_decision is not None:
             self.store.append_assistant("speaker-decision:" + operation, speaker_decision["message"], time.time(), run_id=run_id)
@@ -6367,6 +6441,7 @@ class SuperAgentGateway:
                 (time.time(), row["run_id"], row["execution_generation"]),
             ).rowcount
         if changed:
+            self._settle_steer(row, "not_applied")
             self._finish_run_stream(row["run_id"], "cancelled")
         return bool(changed)
 
@@ -7092,9 +7167,16 @@ class SuperAgentGateway:
             if address_msg_id:
                 trig_lookup = address_msg_id if address_msg_id.startswith("momo:") else f"momo:{address_msg_id}"
                 linked_run = self.bridge.db.execute(
-                    """SELECT r.* FROM triggers t JOIN chat_runs r ON r.run_id=t.run_id
+                    """SELECT r.*, t.parent_id, parent.ticket_id AS parent_ticket_id
+                       FROM triggers t JOIN chat_runs r ON r.run_id=t.run_id
+                       LEFT JOIN triggers p ON p.id='momo:' || t.parent_id AND p.thread_id=t.thread_id
+                       LEFT JOIN chat_runs parent ON parent.run_id=p.run_id
                        WHERE t.id=? AND t.thread_id=?""", (trig_lookup, channel_id),
                 ).fetchone()
+                # A reply can arrive before the first projection binds this steer to its worker.
+                if (linked_run and linked_run["parent_id"] and not direct_run_id
+                        and (not ticket_id or linked_run["parent_ticket_id"] not in (None, ticket_id))):
+                    return web.json_response({"status": "gone"}, status=410)
             elif direct_run_id:
                 # Several turns can share a work ID. AGY already knows which one replied.
                 linked_run = self.bridge.db.execute(
@@ -7102,9 +7184,10 @@ class SuperAgentGateway:
                     (direct_run_id, channel_id.removeprefix("chat:")),
                 ).fetchone()
             else:
-                linked_run = self.bridge.db.execute(
-                    "SELECT * FROM chat_runs WHERE work_id=? ORDER BY seq LIMIT 1", (channel_id.removeprefix("chat:"),),
-                ).fetchone()
+                matches = self.bridge.db.execute(
+                    "SELECT * FROM chat_runs WHERE work_id=? LIMIT 2", (channel_id.removeprefix("chat:"),),
+                ).fetchall()
+                linked_run = matches[0] if len(matches) == 1 else None
             if linked_run is None:
                 return web.json_response({"status": "gone"}, status=410)
             if direct_run_id and (linked_run["run_id"] != direct_run_id or linked_run["ticket_id"] != ticket_id):
@@ -7116,6 +7199,7 @@ class SuperAgentGateway:
 
         if linked_run and (
             linked_run["cancel_requested"] or linked_run["status"] == "cancelled"
+            or (chat_channel and ticket_id and linked_run["ticket_id"] and linked_run["ticket_id"] != ticket_id)
             or (chat_channel and address_msg_id and trig_lookup != linked_run["trigger_id"])
         ):
             # Do not publish (or repair an old push) for a cancelled or superseded trigger.
@@ -7123,6 +7207,7 @@ class SuperAgentGateway:
 
         is_ack = kind == "acknowledgement"
         is_question = kind == "reply" and bool(body.get("attention_id"))
+        intermediate = kind == "reply" and body.get("intermediate") is True and not is_question and chat_channel
         confirmation = None
         original_id = out_id
         explanation_id = None
@@ -7183,7 +7268,7 @@ class SuperAgentGateway:
         if existing:
             # Older receipts could precede push enqueue. Repair that gap idempotently on replay.
             message = self.store.db.execute("SELECT * FROM messages WHERE id=?", (existing["message_id"],)).fetchone()
-            if message and not is_ack:
+            if message and not is_ack and not intermediate:
                 self.push.emit("terminal:" + message["source_key"], "final", run_id=message["run_id"],
                                message=self.store._format_message(message), historical=False)
             with self.bridge.db:
@@ -7278,15 +7363,21 @@ class SuperAgentGateway:
             with self.bridge.db:
                 self.bridge.db.execute("INSERT OR IGNORE INTO confirmation_messages VALUES(?,?,?)",
                                        (msg_id, episode_ticket_id, generation))
-        if not is_ack:
+        if not is_ack and not intermediate:
             # Enqueue before acknowledging delivery; append and push both dedupe after a partial failure.
             self.push.emit(f"terminal:superagent:{out_id}", "final", run_id=run_id,
                            message=self.store._format_message(msg_row), historical=False)
         with self.bridge.db:
             for alias in receipt_ids:
                 self.bridge.db.execute("INSERT OR IGNORE INTO outbound_receipts VALUES(?,?,?,?,?,?)",
-                                       (alias, kind, channel_id, ticket_id, msg_id, now))
-            if is_ack:
+                                       (alias, "progress" if intermediate else kind, channel_id, ticket_id, msg_id, now))
+            if intermediate:
+                self.bridge.db.execute(
+                    """UPDATE chat_runs SET ticket_id=coalesce(ticket_id, ?), updated_at=?,
+                       status=CASE WHEN status='queued' THEN 'started' ELSE status END WHERE run_id=?""",
+                    (ticket_id, now, run_id),
+                )
+            elif is_ack:
                 self.bridge.db.execute(
                     """UPDATE chat_runs SET status='started', ticket_id=coalesce(?, ticket_id), updated_at=?,
                        wait_reason=CASE WHEN wait_reason='fanout' AND ? IS NOT NULL THEN NULL ELSE wait_reason END
@@ -7308,10 +7399,11 @@ class SuperAgentGateway:
                     (terminal_status, ticket_id, now, run_id),
                 )
         event = self._committed_chat_event(msg_row)
+        if linked_run and ticket_id and address_msg_id:
+            self._settle_steer(linked_run, "applied")
         self._emit_run_stream(run_id, event)
-        if not is_ack:
-            if not is_question:
-                self._finish_run_stream(run_id, terminal_status)
+        if not is_ack and not is_question and not intermediate:
+            self._finish_run_stream(run_id, terminal_status)
         self.publish_live_state()
         return web.json_response({"status": "sent", "message_id": msg_id})
 

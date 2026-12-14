@@ -144,7 +144,7 @@ export class Assignments extends EnginePart {
     const finalFailure = report.state === 'failed' && (report.finalFailure || report.answers) && !attention
       && explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))
     assignment.report = { state: report.state, summary: report.summary, at,
-      ...finalFailure && report.answers ? { failedAnswerTriggerId: report.answers } : {} }
+      ...finalFailure && !report.finalFailure && report.answers ? { failedAnswerTriggerId: report.answers } : {} }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
