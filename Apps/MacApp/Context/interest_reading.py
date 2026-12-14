@@ -127,7 +127,6 @@ VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
 VALID_TODO_STATUSES: frozenset[str] = frozenset({"confirmed", "suggested"})
 VALID_TODO_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"confirmed", "completed", "dismissed", "manual_added", "delegated", "renewed"})
 TODO_FEEDBACK_DAYS = 21
-TODO_ROLLOVER_AGING_DAYS = 3
 TODO_PRIOR_AUTO_CANDIDATE_DAYS = 2
 _EPHEMERAL_DUE_RE = re.compile(r"^(?:今天|今日|今晚)(?:[\s·,，:：\-]*.*)?$")
 
@@ -793,6 +792,9 @@ class InterestReadingStore:
         active_today = logical_today_day(self.data_dir, now=ts)
         calendar_today = _dt.datetime.fromtimestamp(ts).date().isoformat()
         with closing(self._connect()) as conn:
+            if day is None or day >= active_today:
+                rollover_day = day if (day and day > active_today) else active_today
+                self.rollover_pending_todos(rollover_day, conn=conn)
             briefings = self._collect_briefing_archive(conn=conn)
             feedback_sets = self._load_feedback_sets_conn(conn, ts)
             editions = self.list_today_editions(
@@ -813,8 +815,6 @@ class InterestReadingStore:
                 conn=conn,
                 feedback_sets=feedback_sets,
             )
-            if target_day >= active_today:
-                self.rollover_pending_todos(target_day, conn=conn)
             todos = self.load_todos(target_day, conn=conn)
             todos_updated_at = self.get_todos_generated_at(target_day, conn=conn)
 
@@ -915,34 +915,80 @@ class InterestReadingStore:
         return item
 
     def rollover_pending_todos(self, target_day: str, *, conn: sqlite3.Connection | None = None) -> int:
-        """Idempotently move prior incomplete manual/confirmed todos in-place to target_day.
+        """Idempotently move all prior incomplete todos in-place to target_day.
 
         - Single-entity movement: preserves `id` and `origin_day`, advances `day = target_day`,
           never duplicates rows across days, and stays compatible with offline mutation outboxes.
-        - `auto + suggested` todos are NEVER mechanically rolled over here; they stay on their
-          original day and are fed into `generate_today_todos` for AI re-evaluation.
+        - Every incomplete, non-dismissed todo (manual, MoMo-created, confirmed, or auto-extracted)
+          continues rolling over indefinitely until completed or dismissed.
+        - Older `auto + suggested` duplicates whose normalized title already exists on `target_day`
+          or was completed/dismissed on or after their day are softly retired (without recording
+          negative feedback) so they never resurrect closed items or rescan on future loads.
         - Completed & dismissed todos stay archived on their original day forever.
         """
         clean_day = str(target_day or "").strip()
         if self._parse_iso_day(clean_day) is None:
             return 0
         moved = 0
+        retired = 0
         cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
         with cm as active_conn:
             rows = active_conn.execute(
-                """SELECT id, day, due, origin_day
+                """SELECT id, day, title, due, origin, status, origin_day, carried_reset_day
                    FROM today_todos
-                   WHERE day < ?
-                     AND completed = 0
+                   WHERE completed = 0
                      AND dismissed = 0
-                     AND (origin = 'manual' OR status = 'confirmed')""",
+                     AND day < ?
+                   ORDER BY CASE WHEN origin = 'manual' OR status = 'confirmed' THEN 0 ELSE 1 END ASC,
+                            day DESC,
+                            sort_order ASC,
+                            created_at ASC""",
                 (clean_day,),
             ).fetchall()
             if not rows:
                 return 0
+
+            has_auto_candidate = any(
+                str(r["origin"] or "auto") != "manual" and str(r["status"] or "suggested") != "confirmed"
+                for r in rows
+            )
+            seen_target_keys: set[str] = set()
+            latest_closed_day: dict[str, str] = {}
+            if has_auto_candidate:
+                for existing in active_conn.execute(
+                    "SELECT title FROM today_todos WHERE day = ?",
+                    (clean_day,),
+                ).fetchall():
+                    k = self._normalize_todo_key(str(existing["title"] or ""))
+                    if k:
+                        seen_target_keys.add(k)
+                for closed in active_conn.execute(
+                    """SELECT day, title
+                       FROM today_todos
+                       WHERE day <= ?
+                         AND (completed = 1 OR dismissed = 1)""",
+                    (clean_day,),
+                ).fetchall():
+                    k = self._normalize_todo_key(str(closed["title"] or ""))
+                    cday = str(closed["day"] or "")
+                    if k and cday > latest_closed_day.get(k, ""):
+                        latest_closed_day[k] = cday
+
             for r in rows:
                 old_day = str(r["day"])
                 origin_day = str(r["origin_day"] or "").strip() or old_day
+                is_committed = str(r["origin"] or "auto") == "manual" or str(r["status"] or "suggested") == "confirmed"
+                key = self._normalize_todo_key(str(r["title"] or ""))
+                if not is_committed:
+                    if key and (key in seen_target_keys or latest_closed_day.get(key, "") >= old_day):
+                        active_conn.execute(
+                            "UPDATE today_todos SET dismissed = 1, completion_hint = '' WHERE id = ?",
+                            (str(r["id"]),),
+                        )
+                        retired += 1
+                        continue
+                if key:
+                    seen_target_keys.add(key)
                 raw_due = str(r["due"] or "").strip()
                 next_due = "" if (raw_due and _EPHEMERAL_DUE_RE.match(raw_due)) else raw_due
                 active_conn.execute(
@@ -956,7 +1002,8 @@ class InterestReadingStore:
                     (clean_day, origin_day, old_day, next_due, str(r["id"])),
                 )
                 moved += 1
-            active_conn.commit()
+            if moved > 0 or retired > 0:
+                active_conn.commit()
         return moved
 
     def load_prior_auto_candidates(
@@ -972,10 +1019,16 @@ class InterestReadingStore:
             return []
         cutoff = (parsed - _dt.timedelta(days=int(lookback_days))).isoformat()
         with closing(self._connect()) as conn:
+            target_keys = {
+                self._normalize_todo_key(str(r["title"] or ""))
+                for r in conn.execute("SELECT title FROM today_todos WHERE day = ?", (target_day,)).fetchall()
+            }
+            target_keys.discard("")
             rows = conn.execute(
                 """SELECT id, day, category, title, detail, due, source
                    FROM today_todos
-                   WHERE day >= ? AND day < ?
+                   WHERE COALESCE(NULLIF(origin_day, ''), day) >= ?
+                     AND day < ?
                      AND origin = 'auto'
                      AND status = 'suggested'
                      AND completed = 0
@@ -985,7 +1038,7 @@ class InterestReadingStore:
                 (cutoff, target_day, max(1, int(limit) * 2)),
             ).fetchall()
         out: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        seen: set[str] = set(target_keys)
         for r in rows:
             title = str(r["title"] or "").strip()
             key = self._normalize_todo_key(title)
@@ -1018,6 +1071,14 @@ class InterestReadingStore:
             return []
         cutoff = (parsed - _dt.timedelta(days=max(0, int(lookback_days)))).isoformat()
         with closing(self._connect()) as conn:
+            open_target_keys = {
+                self._normalize_todo_key(str(r["title"] or ""))
+                for r in conn.execute(
+                    "SELECT title FROM today_todos WHERE day = ? AND completed = 0 AND dismissed = 0",
+                    (target_day,),
+                ).fetchall()
+            }
+            open_target_keys.discard("")
             rows = conn.execute(
                 """SELECT title
                    FROM today_todos
@@ -1028,7 +1089,7 @@ class InterestReadingStore:
                 (cutoff, target_day, max(1, int(limit) * 2)),
             ).fetchall()
         out: list[str] = []
-        seen: set[str] = set()
+        seen: set[str] = set(open_target_keys)
         for r in rows:
             title = str(r["title"] or "").strip()
             key = self._normalize_todo_key(title)
@@ -1041,7 +1102,7 @@ class InterestReadingStore:
         return out
 
     def apply_completion_hints(self, day: str, hints: dict[str, str]) -> int:
-        """Attach gentle AI possible-completion hints onto open manual/confirmed todos without mutating completion."""
+        """Attach gentle AI possible-completion hints onto open confirmed or carried-over todos without mutating completion."""
         clean_day = str(day or "").strip()
         if not clean_day:
             return 0
@@ -1059,8 +1120,13 @@ class InterestReadingStore:
                    WHERE day = ?
                      AND completed = 0
                      AND dismissed = 0
-                     AND (origin = 'manual' OR status = 'confirmed')""",
-                (clean_day,),
+                     AND (
+                         origin = 'manual'
+                         OR status = 'confirmed'
+                         OR carried_from_day != ''
+                         OR (origin_day != '' AND origin_day < ?)
+                     )""",
+                (clean_day, clean_day),
             ).fetchall()
             for r in rows:
                 tid = str(r["id"])
@@ -1176,21 +1242,40 @@ class InterestReadingStore:
         clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
         with closing(self._connect()) as conn:
             existing_rows = conn.execute(
-                "SELECT id, category, title, status, completed, dismissed, origin FROM today_todos WHERE day=?",
+                """SELECT id, category, title, status, completed, dismissed, origin, origin_day, carried_from_day
+                   FROM today_todos
+                   WHERE day=?""",
                 (clean_day,),
             ).fetchall()
 
             preserved_keys: set[str] = set()
             for r in existing_rows:
-                if r["origin"] == "manual" or r["status"] == "confirmed" or r["completed"] or r["dismissed"]:
+                origin_day = str(r["origin_day"] or "").strip()
+                carried_from = str(r["carried_from_day"] or "").strip()
+                is_carried_over = bool(carried_from) or (bool(origin_day) and origin_day < clean_day)
+                if (
+                    r["origin"] == "manual"
+                    or r["status"] == "confirmed"
+                    or r["completed"]
+                    or r["dismissed"]
+                    or is_carried_over
+                ):
                     k = self._normalize_todo_key(r["title"])
                     if k:
                         preserved_keys.add(k)
 
-            # Replace only unconfirmed, uncompleted, non-dismissed auto suggestions
+            # Replace only same-day unconfirmed, uncompleted, non-dismissed auto suggestions.
+            # Carried-over auto todos from prior days stay intact across daytime refreshes.
             conn.execute(
-                "DELETE FROM today_todos WHERE day=? AND origin='auto' AND status='suggested' AND completed=0 AND dismissed=0",
-                (clean_day,),
+                """DELETE FROM today_todos
+                   WHERE day=?
+                     AND origin='auto'
+                     AND status='suggested'
+                     AND completed=0
+                     AND dismissed=0
+                     AND carried_from_day=''
+                     AND (origin_day='' OR origin_day>=?)""",
+                (clean_day, clean_day),
             )
 
             seen_new: set[str] = set()
@@ -1474,10 +1559,7 @@ class InterestReadingStore:
     @staticmethod
     def _annotate_todo_for_agent(item: dict[str, Any]) -> dict[str, Any]:
         annotated = dict(item)
-        annotated["is_aging_backlog"] = bool(
-            not annotated.get("completed")
-            and int(annotated.get("carried_days") or 0) > TODO_ROLLOVER_AGING_DAYS
-        )
+        annotated["is_aging_backlog"] = False
         return annotated
 
     def list_today_todos(
@@ -3389,7 +3471,7 @@ def build_today_todos_prompt(
             lines.append(f"- [id={tid}] [{cat_cn} · {age_tag}] {title}{detail_part}")
         if lines:
             active_block = (
-                "\n=== 用户清单中已在推进的待办（含从之前顺延的手动/已确认事项）===\n"
+                "\n=== 用户清单中已在推进的待办（含从之前顺延的未完成事项）===\n"
                 "处理规则（极重要）：\n"
                 "1. **严格语义消重**：上述事项已经在用户今日待办里，严禁在 `work`/`life` 中重复或换个说法再生成同义待办！\n"
                 "2. **温和完成核对（可选 `completion_hints`）**：如果下方最新录音、日志、飞书/邮件或聊天里有**明确、具体的完成证据**（例如明确提到“已经发了/办完了/对齐完了”），"
@@ -3488,7 +3570,7 @@ def generate_today_todos(
     target_day = day or logical_today_day(base, now=now_ts)
     store = InterestReadingStore(base)
 
-    # Tier 1: Roll over prior incomplete manual/confirmed todos in-place before extraction.
+    # Roll over eligible prior incomplete todos in-place before extraction.
     store.rollover_pending_todos(target_day)
 
     opened_chat_db: sqlite3.Connection | None = None
@@ -3529,7 +3611,11 @@ def generate_today_todos(
         it for it in existing_all
         if not it.get("completed")
         and not it.get("dismissed")
-        and (it.get("origin") == "manual" or it.get("status") == "confirmed")
+        and (
+            it.get("origin") == "manual"
+            or it.get("status") == "confirmed"
+            or int(it.get("carried_days") or 0) > 0
+        )
     ]
     active_carried_ids = {str(it["id"]) for it in active_carried}
     closed_titles = store.load_recent_closed_titles(target_day, lookback_days=2)

@@ -1970,6 +1970,34 @@ def main() -> int:
     ):
         FAILURES.append(f"Android WebView contract: {violation}")
 
+    # 38. Today todo rollover parity: unbounded rollover across interest_reading.py &
+    #     situational_context.py (all incomplete todos roll over without collapsing),
+    #     morning rollover before list_today_editions, and refresh preservation
+    sit_ctx_py = read("Apps/MacApp/Context/situational_context.py")
+    ir_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingModels.swift")
+    m_load_today_ed = re.search(r"def load_today_edition\([\s\S]{0,6000}?\n    # ── Daily Work & Life Todos", ir_py)
+    m_rollover_fn = re.search(r"def rollover_pending_todos\([\s\S]{0,10000}?\n    def load_prior_auto_candidates\(", ir_py)
+    m_save_auto = re.search(r"def save_auto_todos\([\s\S]{0,8000}?\n    def add_manual_todo\(", ir_py)
+    m_sit_todos = re.search(r"def _load_open_today_todos\([\s\S]{0,12000}?\ndef read_situational_context\(", sit_ctx_py)
+    check(
+        bool(m_rollover_fn)
+        and "WHERE completed = 0" in m_rollover_fn.group(0)
+        and "AND (origin = 'manual' OR status = 'confirmed')" not in m_rollover_fn.group(0)
+        and bool(m_sit_todos)
+        and "AND day <= ?" in m_sit_todos.group(0)
+        and '"is_aging_backlog": False' in m_sit_todos.group(0)
+        and bool(m_load_today_ed)
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(") != -1
+        and m_load_today_ed.group(0).find("self.list_today_editions(") != -1
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(")
+        < m_load_today_ed.group(0).find("self.list_today_editions(")
+        and bool(m_save_auto)
+        and "carried_from_day=''" in m_save_auto.group(0).replace(" ", "")
+        and "AgingBacklogView" not in today_ui
+        and "carriedDays > Self.agingCollapseThresholdDays" not in ir_models_swift,
+        "interest_reading.py / situational_context.py / TodayMagazineView.swift: all incomplete todos must roll over without day caps or aging collapse, morning rollover must run before list_today_editions, and save_auto_todos must preserve carried-over auto todos",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
