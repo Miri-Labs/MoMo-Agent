@@ -37,6 +37,8 @@ export interface SessionsHost {
   readonly stateDir?: string
   readonly lifetime: AbortSignal
   closing(): boolean
+  /** Optional dynamic active-sessions board rendered at the tail of the main Session context. */
+  sessionBoard?: () => string
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
@@ -422,6 +424,9 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   return undefined
 }
 
+/** Internal signal thrown when main-Session rotation completes before an async delivery mutates the old inbox. */
+class MasterRotatedError extends Error {}
+
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -433,14 +438,18 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
+  private pendingMasterId?: string
+  private masterDeliveries = 0
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', ({ text }, requestId) => this.promptMaster(requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
+  /** True while an async delivery to the main Session is in flight (blocks rotation until drained). */
+  hasInFlightMasterDelivery(): boolean { return this.masterDeliveries > 0 }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
@@ -505,20 +514,25 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
-    let result = await ctx.sessionController.resolveAgent(id as SessionId)
-    if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET })
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+    if (role === 'orchestrator') this.pendingMasterId = id
+    try {
+      let result = await ctx.sessionController.resolveAgent(id as SessionId)
+      if ('error' in result && result.error.code === 'session/not-found') {
+        const workspace = await ctx.workspaceRegistry.create(cwd)
+        // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
+        await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+          agentPreset: role === 'worker' ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET })
+        result = await ctx.sessionController.resolveAgent(id as SessionId)
+      }
+      if ('error' in result) throw result.error
+      await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role))
+      await this.decorate(result.agent)
+      ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+      return result.agent
+    } finally {
+      if (this.pendingMasterId === id) this.pendingMasterId = undefined
     }
-    if ('error' in result) throw result.error
-    await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role))
-    await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-    return result.agent
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -537,6 +551,30 @@ export class Sessions {
     }
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
+  /**
+   * Deliver a message to the current main Orchestrator session, synchronized against live session rotation:
+   * if `masterId` changes while agent resolution or history loading awaits, retries automatically against the new master.
+   */
+  async promptMaster(requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }): Promise<void> {
+    this.masterDeliveries++
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetId = this.host.masterId
+        try {
+          await this.prompt(targetId, requestId, text, mode, () => {
+            if (targetId !== this.host.masterId) throw new MasterRotatedError('Main session rotated before delivery')
+          })
+          return
+        } catch (error) {
+          if (error instanceof MasterRotatedError && !this.host.closing()) continue
+          throw error
+        }
+      }
+      throw new Error('Main session delivery exceeded rotation retry attempts')
+    } finally {
+      this.masterDeliveries--
+    }
+  }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
@@ -548,13 +586,32 @@ export class Sessions {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
-  /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+  /** Injects a notice into the current main Session without waking it; retries on concurrent rotation; no-op if absent. */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
-    const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
-    if ('error' in resolved) return
-    // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
-    const text = JSON.stringify(value)
-    await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
+    this.masterDeliveries++
+    try {
+      const text = JSON.stringify(value)
+      const requestId = `notice:${name}:${key(text)}`
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetId = this.host.masterId
+        const resolved = await this.ctx.sessionController.resolveAgent(targetId as SessionId)
+        if ('error' in resolved) {
+          if (targetId !== this.host.masterId && !this.host.closing()) continue
+          return
+        }
+        try {
+          await this.agentDelivery.send(resolved.agent, requestId, text, { inject: summary }, this.host.lifetime, () => {
+            if (targetId !== this.host.masterId) throw new MasterRotatedError('Main session rotated before notice injection')
+          })
+          return
+        } catch (error) {
+          if (error instanceof MasterRotatedError && !this.host.closing()) continue
+          throw error
+        }
+      }
+    } finally {
+      this.masterDeliveries--
+    }
   }
   /** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
   status() {
@@ -640,7 +697,7 @@ export class Sessions {
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
-    const master = agent.id === host.masterId
+    const master = agent.id === host.masterId || agent.id === this.pendingMasterId
     const memory = !master && isMemorySession(agent.id)
     const ticket = master || memory ? undefined : this.ticketOf(agent)
     if (!master && !memory && !ticket) { this.limitSubagent(agent); return }
@@ -699,6 +756,15 @@ export class Sessions {
         required: true,
         text: () => momoMemoryPromptBlock({ includeBriefing: !master }),
       }))
+      if (master && host.sessionBoard) {
+        binding.disposers.push(agent.ctx.systemPrompt.context({
+          name: 'superagent-session-board',
+          order: 310,
+          interpolate: false,
+          required: false,
+          text: () => host.sessionBoard!(),
+        }))
+      }
     } else if (process.env.MOMO_DATA_DIR?.trim()) {
       this.ctx.logger.warn(
         'dsh-superagent cannot inject momo-memory for %s: host systemPrompt.context() is unavailable on this DSH version',
@@ -722,7 +788,10 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      const parent = scopeParentOf(agent)
+      const masterAllowed = ['skill', 'bash', 'read', 'read_image', 'glob', 'grep', 'job_output', 'job_list', 'job_kill']
+        .filter(name => agent.ctx.tools.get(name, parent))
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))),
         this.installOrchestratorContextCap(agent))
     } else {
@@ -775,10 +844,9 @@ export class Sessions {
     const provider = modelSelection?.provider ?? header?.config?.provider
     const model = modelSelection?.model ?? header?.config?.model
     if (!provider || !model) return
-    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
-    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
-    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
-    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return
+    const services = this.compactionServices(agent)
+    if (!services) return
+    const { meter, compaction } = services
     const requestContext = (
       agent.session as { requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined }
     ).requestContext?.()
@@ -915,6 +983,39 @@ export class Sessions {
     const bound = [...revisions.filter(revision => revision !== version.revision), version.revision]
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
+  }
+  /** Resolves the token meter and compaction service for `agent`, or undefined when unavailable. */
+  private compactionServices(agent: Agent): { meter: TokenMeterLike; compaction: CompactionLike } | undefined {
+    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
+    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
+    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return undefined
+    return { meter, compaction }
+  }
+  /** Releases prompt/tool/skill registrations for one specific agent (used when rotating the main Session). */
+  releaseAgent(agent: Agent): void { this.release(agent) }
+  /** Runs one immediate balanced compaction pass on the main Orchestrator session when compaction services are available. */
+  async compactMain(signal?: AbortSignal): Promise<{ compacted: boolean; before_tokens?: number; after_tokens?: number; detail: string }> {
+    const agent = this.ctx.agents.get(this.host.masterId as SessionId)
+    if (!agent) return { compacted: false, detail: 'Main orchestrator session is not loaded' }
+    const header = agent.session.requestHeader()
+    const services = this.compactionServices(agent)
+    if (!services) return { compacted: false, detail: 'Compaction service is unavailable on this host' }
+    const { meter, compaction } = services
+    const before = meter.measure(agent.session, header)
+    const sessionView = agent.session as Parameters<typeof selectBalancedCompactionRange>[0]
+    const densityScale = calibrateCompactionDensityScale(sessionView, before, estimateHeaderToolsTokens(header))
+    const retain = Math.max(ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS, Math.floor(ORCHESTRATOR_RETAIN_TOKENS / densityScale))
+    const range = selectBalancedCompactionRange(sessionView, before.nodes, retain)
+    if (!range) return { compacted: false, before_tokens: before.totalTokens, after_tokens: before.totalTokens, detail: 'Nothing compactable outside retained tail' }
+    const result = await compaction.compactRegion(range.start, range.end, agent, signal)
+    const after = meter.measure(agent.session, header)
+    return {
+      compacted: result != null,
+      before_tokens: before.totalTokens,
+      after_tokens: after.totalTokens,
+      detail: result != null ? 'Compacted main orchestrator session' : 'Compaction returned no change',
+    }
   }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {

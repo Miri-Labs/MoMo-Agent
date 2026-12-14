@@ -325,7 +325,114 @@ it('answers a MoMo follow-up in its own chat and preserves the worker’s exact 
   })
 })
 
-it('routes a MoMo chat ticket closing result to the latest attached cross-thread MoMo chat follow-up', async () => {
+function ownerChat() {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    momo: { allowed: [{ id: 'owner' }], admission: {} },
+  } } })
+  return (id: string, text: string, parent_id?: string, thread_id = 'chat:optimize') =>
+    momoTrigger({ cursor: id, id, stream: 'chat', thread_id, parent_id,
+      actor_id: 'owner', human: true, addressed: 'direct', at: '2026-12-14T00:00:00Z', text, reply_allowed: true,
+    }, 'http://127.0.0.1:18787')
+}
+
+it.each([false, true])('keeps linked owner corrections on one task, blocked=%s', async blocked => {
+  const chat = ownerChat()
+  const origin = chat('start', '优化一下')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const other = await h.acceptedTicket(chat('other', '另一件事', undefined, 'chat:other'))
+  h.runtime.engine.bindThread(other.ticket.id, origin.threads[0]!, false)
+  const read = () => h.runtime.store.tickets.get(ticket.id)!
+  if (blocked) await h.runTool(sessionId, 'orchestrator_report', {
+    state: 'blocked', summary: '等待批准', human_action: '是否允许对外发送？', question_for_trigger_id: origin.id,
+  })
+  const attention = read().attention
+  const model = chat('model', '用 6.3', 'start')
+  const cli = chat('cli', '用 Codex CLI 跑 6.3', 'model')
+  for (const trigger of [model, cli]) {
+    expect(h.runtime.receive(trigger)).toBe('stored')
+    expect(h.runtime.receive(trigger)).toBe('duplicate')
+    await h.runtime.idle()
+    const ack = { trigger_id: trigger.id, text: '已收到这条更正。' }
+    await expect(h.runTool(sessionId, 'orchestrator_ack', ack)).rejects.toThrow('does not belong')
+    expect(h.runtime.store.receipts.get(key('ack', trigger.id))).toBeUndefined()
+    await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '旧结果', result_text: '完成了' }))
+      .rejects.toThrow(blocked ? 'Approval is still pending' : 'linked owner message')
+    h.step(sessionId)
+    await Promise.resolve()
+    await h.runTool(sessionId, 'orchestrator_ack', ack)
+    expect(h.runtime.store.receipts.get(key('ack', trigger.id))).toMatchObject({ ticketId: ticket.id, channel: trigger.channel })
+    expect(h.runtime.store.triggers.disposition(trigger.id)?.fanout).toEqual([ticket.id])
+  }
+  const view = (await h.api('GET', `tickets/${ticket.id}`)).body
+  expect(view).toMatchObject({ acceptedSteerTriggerIds: [model.id, cli.id], chatOriginTriggerId: origin.id })
+  expect(read().origin).toEqual(ticket.origin)
+  expect(read().mandate).toEqual(ticket.mandate)
+  expect(read().attention).toEqual(attention)
+  expect(read().inputs.map(input => input.kind === 'trigger' && input.triggerId)).toEqual([model.id, cli.id])
+  for (const trigger of [origin, model, cli]) expect(h.runtime.store.triggers.get(trigger.id)?.text).toBe(trigger.text)
+  expect(h.runtime.store.tickets.get(other.ticket.id)?.inputs).toEqual([])
+  const wrong = chat('wrong', '改成 CLI', 'start', 'chat:other')
+  const guest = { ...chat('guest', '同意发送', 'start'), actor: { source: 'momo', id: 'guest' } }
+  const mode = chat('mode', '改成 CLI', 'start')
+  mode.meta.chatMode = 'creator'
+  for (const trigger of [wrong, guest, mode]) {
+    h.runtime.receive(trigger)
+    await h.runtime.pump()
+    expect(h.runtime.store.triggers.disposition(trigger.id)?.fanout).toEqual([])
+  }
+  await h.runtime.idle()
+  expect(h.candidates()).not.toContain(cli.id)
+  expect(read().inputs).toHaveLength(2)
+  expect(h.runtime.store.tickets.get(other.ticket.id)?.inputs).toEqual([])
+  expect(h.runtime.store.tickets.list()).toHaveLength(2)
+  h.runtime.engine.stopTicket(ticket.id)
+  const stale = chat('stale', '继续', 'cli')
+  h.runtime.receive(stale)
+  await h.runtime.idle()
+  expect(h.runtime.store.triggers.disposition(stale.id)?.fanout).toEqual([])
+  expect(read().ended?.outcome).toBe('stopped')
+  await expect(h.route({ kind: 'accept', trigger_id: stale.id, title: '继续', worktree_name: 'restart', acknowledgement: '已更新' }))
+    .rejects.toThrow()
+  expect(h.runtime.store.receipts.get(key('ack', stale.id))).toBeUndefined()
+})
+
+it('keeps the initial request primary when a linked correction arrives before dispatch', async () => {
+  const chat = ownerChat()
+  const origin = chat('start', '优化一下')
+  const correction = chat('model', '用 6.3', 'start')
+  const cli = chat('cli', '用 Codex CLI 跑 6.3', 'model')
+  h.runtime.receive(origin)
+  h.runtime.receive(correction)
+  h.runtime.receive(cli)
+  await h.runtime.pump()
+  await h.runtime.idle()
+  expect(h.candidates()).toEqual([origin.id])
+  await h.route({ kind: 'accept', trigger_id: origin.id, title: '优化', worktree_name: 'optimize', acknowledgement: '开始优化。' })
+  await h.runtime.pump()
+  await h.runtime.idle()
+  expect(h.runtime.store.tickets.list()).toMatchObject([{ origin: { triggerId: origin.id },
+    inputs: [{ triggerId: correction.id }, { triggerId: cli.id }] }])
+  expect(h.candidates()).toEqual([origin.id])
+})
+
+it('does not close a MoMo chat for a partial result or pending review', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(ownerChat()('start', '优化一下'))
+  h.runtime.engine.bindThread(ticket.id, { source: 'github', id: '7' }, true)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: '等待复核', reply_to_trigger_id: ticket.origin.triggerId })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: ticket.origin.triggerId, text: '等待复核。' })
+  expect(h.runtime.store.receipts.get(key('reply', ticket.origin.triggerId, '等待复核。'))).toMatchObject({ intermediate: true })
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '等待复核', result_text: '全部完成' }))
+    .rejects.toThrow('Review is still pending')
+  const current = h.runtime.store.tickets.get(ticket.id)!
+  expect(current.ended).toBeUndefined()
+  expect(current.chatResultReplyId).toBeUndefined()
+  expect(current.assignments.at(-1)?.report?.state).toBe('progress')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'waiting', summary: '等待审阅人确认' })
+  expect((await h.api('GET', `tickets/${ticket.id}`)).body).toMatchObject({ state: 'open', stage: 'idle' })
+})
+
+it.each(['ready', 'failed'])('routes a %s result to its origin and authorizes only the named follow-up answer', async state => {
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
     momo: { allowed: [{ id: 'owner' }], admission: {} },
@@ -346,29 +453,42 @@ it('routes a MoMo chat ticket closing result to the latest attached cross-thread
   await h.runtime.idle()
   h.step(sessionId)
   await Promise.resolve()
-  const report = { state: 'ready', summary: 'Internal evidence: /private/fixture.log' }
-  const resultText = 'Alex 确认了周一 1–2 点，我已把设计评审改到这个时间。'
+  const later = ownerChat()('later', '还有多久？', undefined, 'chat:later')
+  h.runtime.store.triggers.save(later)
+  await h.route({ kind: 'attach', trigger_id: later.id, ticket_id: ticket.id, acknowledgement: '我会核对进度。' })
+  await h.runtime.idle()
+  const report = { state, summary: 'Internal evidence: /private/fixture.log', reply_to_trigger_id: followup.id }
+  const resultText = state === 'ready' ? 'Alex 确认了周一 1–2 点，我已把设计评审改到这个时间。' : 'Alex 已确认，改期失败。'
   const send = (args: Record<string, unknown>) => h.runTool(sessionId, 'orchestrator_report', args)
-  await expect(send(report)).rejects.toThrow('result_text')
+  if (state === 'ready') await expect(send(report)).rejects.toThrow('result_text')
+  await expect(send({ ...report, reply_to_trigger_id: later.id, result_text: resultText })).rejects.toThrow('read by this worker')
   const reply = vi.spyOn(h.runtime.engine, 'reply').mockImplementationOnce(() => { throw new Error('outbox fault') })
   try { await expect(send({ ...report, result_text: resultText })).rejects.toThrow('outbox fault') }
   finally { reply.mockRestore() }
   expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
   expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(false)
   await expect(send({ ...report, result_text: resultText })).resolves.toMatchObject({ reported: true, notification: 'chat_outbox' })
-  expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed')
-  expect(h.relays(h.runtime.masterId).some(relay => relay.kind === 'worker_report' && relay.state === 'ready')).toBe(false)
-  const resultId = key('chat-result', ticket.id, followup.channel!.thread, followup.channel!.address.messageId ?? '')
+  const outcome = state === 'ready' ? 'completed' : 'failed'
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe(outcome)
+  await h.runtime.idle()
+  expect(h.relays(h.runtime.masterId)).toContainEqual(expect.objectContaining({ kind: 'worker_report', answer_to: followup.id, summary: resultText }))
+  expect((await h.api('GET', `tickets/${ticket.id}`)).body.pendingAnswerTriggerIds).toEqual([followup.id])
+  const resultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
   expect(h.runtime.store.tickets.get(ticket.id)?.chatResultReplyId).toBe(resultId)
   expect(h.runtime.store.receipts.get(resultId)).toMatchObject({
-    kind: 'reply', channel: followup.channel, ticketId: ticket.id, text: resultText,
+    kind: 'reply', channel: origin.channel, ticketId: ticket.id, text: resultText, resultOutcome: outcome,
   })
   const duplicate = '另一个措辞，不应重复发送。'
-  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: ticket.id, text: duplicate })
+  if (state === 'ready') await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: ticket.id, text: duplicate })
   expect(h.runtime.store.receipts.get(key('reply', ticket.id, duplicate))).toBeUndefined()
-  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: followup.id, text: duplicate })
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: followup.id, text: 'Alex 已确认。' })
+  expect(h.runtime.store.receipts.get(key('reply', followup.id, 'Alex 已确认。')))
+    .toMatchObject({ channel: followup.channel, resultOutcome: 'completed' })
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: followup.id, text: duplicate })).rejects.toThrow()
   expect(h.runtime.store.receipts.get(key('reply', followup.id, duplicate))).toBeUndefined()
   expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(true)
+  expect(h.runtime.store.receipts.replied(later.channel!)).toBe(false)
+  expect(h.runtime.store.tickets.get(ticket.id)?.chatResultReplyId).toBe(resultId)
 })
 
 it('keeps a failed answer authorized across resume without replacing the new assignment’s result', async () => {

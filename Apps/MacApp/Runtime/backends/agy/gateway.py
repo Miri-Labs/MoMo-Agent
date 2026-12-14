@@ -740,6 +740,7 @@ class AgyGateway(SuperAgentGateway):
                     "UPDATE chat_runs SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=? WHERE run_id=?",
                     (time.time(), run_row["run_id"]),
                 )
+            self._settle_steer(run_row, "not_applied")
             self._finish_run_stream(run_row["run_id"], "cancelled")
         self.publish_live_state()
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
@@ -896,6 +897,9 @@ class AgyGateway(SuperAgentGateway):
                 "UPDATE chat_runs SET status='cancelled', cancellable=0, updated_at=? WHERE run_id=? AND status IN ('queued', 'started')",
                 (time.time(), run_id),
             )
+        cancelled_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+        if cancelled_row:
+            self._settle_steer(cancelled_row, "not_applied")
         self._finish_run_stream(run_id, "cancelled")
         self.publish_live_state()
 
@@ -955,10 +959,12 @@ class AgyGateway(SuperAgentGateway):
                 self._upsert_ticket(ticket_doc)
 
                 with self.bridge.db:
-                    self.bridge.db.execute(
+                    claimed = self.bridge.db.execute(
                         "UPDATE chat_runs SET status='started', ticket_id=?, updated_at=? WHERE run_id=? AND status='queued'",
                         (ticket_id, now, run_id),
-                    )
+                    ).rowcount
+                if claimed:
+                    self._settle_steer(latest_row, "applied")
                 refreshed = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
                 if refreshed is not None:
                     self.store.events.changed("run:" + run_id, "run.updated", {"run": self._project_chat_run(refreshed)})
