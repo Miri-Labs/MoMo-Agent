@@ -103,6 +103,24 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 1)
         self.assertEqual(self.triage.status()["tokens"], 432)
 
+    async def test_incremental_updates_do_not_repeat_upgrade_while_full_scan_is_deferred(self):
+        payload = make_source_payload("录音", [])
+        start = time.time() - 1800
+        with self.gateway.bridge.db:
+            self.gateway.bridge.db.execute("DELETE FROM meta WHERE key='recording_observations_v2'")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)) as model:
+            for i in range(15):
+                now = start + 60 * i
+                payload["spans"].append(dict(id=str(uuid.uuid4()), recorded_at=now - 1200, text=f"段落 {i}。"))
+                payload.update(version=i + 1, text_sha256=digest("\n".join(s["text"] for s in payload["spans"])))
+                sid = self.store.sync_source(payload)["source_id"]
+                self.gateway.ingest_context_sources(sid, now=now)
+                self.gateway.flush_pending_transcripts(now=now + 60)
+                await self.triage.step()
+        self.assertEqual(model.call_count, 3)
+        self.assertIn("段落 14。", model.call_args.args[1])
+        self.assertNotIn("段落 0。", model.call_args.args[1])
+
     async def test_long_recording_restart_preserves_tail_and_permissions(self):
         from recording_triage import RecordingTriage
         self.ingest("闲聊" * 2600 + "明早给客户方案")
@@ -145,23 +163,26 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await self.triage.step())
             model.assert_not_called()
 
-    async def test_handoff_limit_is_rolling_and_does_not_discard_pending_work(self):
-        from recording_triage import MAX_HANDOFFS
-        self.ingest("新的改期安排")
-        with self.triage.db:
-            self.triage.db.executemany("INSERT INTO recording_usage VALUES(?,10,0,'handoff')",
-                                       [(time.time(),)] * MAX_HANDOFFS)
-        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage={"total_tokens": 50})) as model:
-            self.assertEqual(await self.triage.step(), 60)
-            self.assertEqual(self.triage.status()["pending"], 1)
-            model.assert_not_called()
-            with self.triage.db:
-                self.triage.db.execute("UPDATE recording_usage SET at=at-86401 WHERE rowid=1")
-            await self.triage.step()
-            model.assert_called_once()
+    async def test_default_keeps_delivering_after_many_handoffs_and_high_usage(self):
+        from life_pulse import write_pulse_config
+        self.assertIsNone(self.triage.status()["limit"])
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage={"total_tokens": 20000})) as model:
+            for i in range(20):
+                self.ingest(f"新的改期安排 {i}")
+                self.assertEqual(await self.triage.step(), 0)
+        self.assertEqual(model.call_count, 20)
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 20)
+        self.assertEqual(self.triage.status()["tokens"], 400000)
+        self.assertEqual(self.triage.status()["handoffs"], 20)
+        self.assertFalse(self.triage.status()["paused"])
+        write_pulse_config(self.data, {"recording_token_limit": 123456})
+        self.assertEqual(self.triage.status()["limit"], 123456)
         self.assertTrue(self.triage.status()["paused"])
-        self.assertEqual(self.triage.status()["pending"], 0)
-        self.assertEqual(self.triage.status()["handoffs"], MAX_HANDOFFS)
+        write_pulse_config(self.data, {"recording_token_limit": None})
+        self.assertFalse(self.triage.status()["paused"])
+        for invalid in (-1, True, "500", 1.1):
+            with self.assertRaises(ValueError):
+                write_pulse_config(self.data, {"recording_token_limit": invalid})
 
     def test_provider_usage_counts_cache_once(self):
         from types import SimpleNamespace
@@ -172,18 +193,29 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
                          cache_read_input_tokens=20, cache_creation_input_tokens=30))), {"total_tokens": 65})
         self.assertIsNone(_usage(SimpleNamespace(usage=None)))
 
-    async def test_failure_is_bounded_and_unknown_answer_is_not_discarded(self):
-        self.ingest("坏片段")
+    async def test_failure_retries_without_blocking_other_recordings_or_losing_the_original(self):
+        self.ingest("先到的承诺")
         self.ingest("改期")
-        with patch("recording_triage._screen", side_effect=TimeoutError):
-            for _ in range(3):
-                self.assertEqual(await self.triage.step(), 300)
-        self.assertEqual(self.triage.status()["failures"], 3)
-        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
-        with patch("recording_triage._screen", return_value=Mock(text="?", usage=None)):
-            await self.triage.step()
+        with patch("recording_triage._screen", side_effect=[TimeoutError, Mock(text="?", usage=None)]):
+            self.assertEqual(await self.triage.step(), 0)
+            self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+            self.assertEqual(await self.triage.step(), 0)
         event, = self.gateway.bridge.list_triggers(0)[0]
         self.assertIn("改期", event["text"])
+        now = time.time()
+        with patch("recording_triage._screen", side_effect=TimeoutError) as model:
+            self.assertGreater(await self.triage.step(), 0)
+            model.assert_not_called()
+            for seconds in (61, 362):
+                with patch("recording_triage.time.time", return_value=now + seconds):
+                    await self.triage.step()
+        self.assertEqual(self.triage.status()["failures"], 3)
+        self.assertEqual(self.triage.status()["pending"], 1)
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage=None)), \
+             patch("recording_triage.time.time", return_value=now + 1863):
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["pending"], 0)
+        self.assertIn("先到的承诺", self.gateway.bridge.list_triggers(0)[0][-1]["text"])
 
 
 class RuntimeEngineConfigTests(unittest.TestCase):
@@ -2883,7 +2915,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
-    async def test_source_upload_drives_ingest_and_retries_a_lost_receipt(self):
+    # The independent daily reading worker can outlive this test's temporary store.
+    @patch.object(SuperAgentGateway, "_morning_briefings", new_callable=AsyncMock)
+    async def test_source_upload_drives_ingest_and_retries_a_lost_receipt(self, _briefings):
         from context_server import ContextService
         import threading
         from aiohttp import ClientSession

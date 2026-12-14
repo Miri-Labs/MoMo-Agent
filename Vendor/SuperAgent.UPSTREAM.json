@@ -21,7 +21,7 @@
     },
     {
       "file": "src/app/sessions.ts",
-      "reason": "Stop repeated identical connector status polls and bound MoMo inferred worker turns.",
+      "reason": "Stop consecutive identical connector status polls and repeated read-only observations in MoMo inferred tasks while allowing progress.",
       "validation": "tests/runtime.spec.ts"
     },
     {

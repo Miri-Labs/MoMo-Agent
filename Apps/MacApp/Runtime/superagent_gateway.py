@@ -3768,7 +3768,11 @@ class SuperAgentGateway:
             window_cfg = self._transcript_window_config()
             day_start_hour = read_day_start_hour(self.data)
             today_day = logical_local_date(now, day_start_hour)
-            upgrading = not self.bridge.db.execute("SELECT 1 FROM meta WHERE key='recording_observations_v2'").fetchone()
+            # Only a full scan can finish the one-time upgrade. Per-source commits must
+            # stay incremental even if the startup scan was deferred.
+            upgrading = source_id is None and not self.bridge.db.execute(
+                "SELECT 1 FROM meta WHERE key='recording_observations_v2'"
+            ).fetchone()
             for src in sources:
                 sid = src["id"]
                 rev = src["revision"]
@@ -4027,7 +4031,7 @@ class SuperAgentGateway:
                 self._checkpoint_transcript(sid, rev, span_ids, now, max(prev_last_ts, max_span_ts))
                 self._pending_transcript_sources.pop(sid, None)
 
-            if upgrading and source_id is None:
+            if upgrading:
                 with self.bridge.db:
                     self.bridge.db.execute("INSERT OR REPLACE INTO meta VALUES('recording_observations_v2', '1')")
         finally:

@@ -287,6 +287,38 @@ class ConnectorsTests(unittest.TestCase):
             self.assertEqual(st["account_label"], "owner@outlook.com")
             sync_spy.assert_called_with("email")
 
+    def test_feishu_authorization_during_periodic_sync_gets_one_followup(self):
+        import threading
+        import secrets
+        (self.data / "api-key").write_text(secrets.token_hex(32))
+        service = ContextService(self.data, {"data_url": "http://127.0.0.1:0", "workspace_id": "test"})
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        def sync(data, store, connector):
+            calls.append(connector)
+            if connector == "all":
+                entered.set()
+                release.wait(5)
+            else:
+                done.set()
+
+        with patch("context_server.sync_connectors", side_effect=sync):
+            try:
+                worker = next(t for t in service.threads if t.name == "momo-connector-sync")
+                worker.start()
+                service.trigger_connector_sync("all")
+                self.assertTrue(entered.wait(3))
+                service.trigger_connector_sync("feishu")
+                service.trigger_connector_sync("feishu")
+                release.set()
+                self.assertTrue(done.wait(3))
+            finally:
+                release.set()
+                service.close()
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(calls, ["all", "feishu"])
+
     def test_feishu_repeated_start_pending_cli_and_callback_sync_once(self):
         import argparse
         import threading
@@ -413,11 +445,17 @@ class ConnectorsTests(unittest.TestCase):
             },
         )
 
+        stamp = int(time.time())
+        doc_body = "核心里程碑：飞书个人只读同步上线。" + "正文" * 9000
+        msg_body = "下周二发布 MoMo Connectors 首期"
+
         def fake_http(url, *, method="GET", headers=None, body=None, timeout=20.0):
             if url.endswith("/open-apis/authen/v2/oauth/token"):
                 self.assertEqual(body["grant_type"], "refresh_token")
                 return {"code": 0, "access_token": "fresh_tok_2", "refresh_token": "ref_tok_2", "expires_in": 7200}
             self.assertEqual(headers["Authorization"], "Bearer fresh_tok_2")
+            if "/members?" in url:
+                return {"code": 0, "data": {"items": [{"member_id": "ou_pm", "name": "小王"}]}}
             if "/open-apis/im/v1/chats" in url:
                 return {"code": 0, "data": {"items": [{"chat_id": "oc_1", "name": "产品核心群"}]}}
             if "/open-apis/search/v2/message" in url:
@@ -433,7 +471,7 @@ class ConnectorsTests(unittest.TestCase):
                                 {
                                     "message_id": "om_p2p_1",
                                     "msg_type": "text",
-                                    "create_time": str(int(time.time() * 1000)),
+                                    "create_time": str(stamp * 1000),
                                     "sender": {"id": "ou_boss"},
                                     "body": {"content": json.dumps({"text": "私聊同步验证：明天下午三点单聊对齐"})},
                                 }
@@ -447,9 +485,9 @@ class ConnectorsTests(unittest.TestCase):
                             {
                                 "message_id": "om_100",
                                 "msg_type": "text",
-                                "create_time": str(int(time.time() * 1000)),
+                                "create_time": str(stamp * 1000),
                                 "sender": {"id": "ou_pm"},
-                                "body": {"content": json.dumps({"text": "下周二发布 MoMo Connectors 首期"})},
+                                "body": {"content": json.dumps({"text": msg_body})},
                             }
                         ]
                     },
@@ -465,7 +503,7 @@ class ConnectorsTests(unittest.TestCase):
                                     "type": "docx",
                                     "name": "子目录需求文档",
                                     "url": "https://feishu.cn/docx/doxcn_sub",
-                                    "modified_time": str(int(time.time())),
+                                    "modified_time": str(stamp),
                                 }
                             ]
                         },
@@ -479,7 +517,7 @@ class ConnectorsTests(unittest.TestCase):
                                 "type": "docx",
                                 "name": "Q4 Roadmap",
                                 "url": "https://feishu.cn/docx/doxcn_abc",
-                                "modified_time": str(int(time.time())),
+                                "modified_time": str(stamp),
                             },
                             {
                                 "token": "fld_sub",
@@ -490,7 +528,7 @@ class ConnectorsTests(unittest.TestCase):
                     },
                 }
             if "/open-apis/docx/v1/documents/doxcn_abc/raw_content" in url:
-                return {"code": 0, "data": {"content": "核心里程碑：飞书个人只读同步上线。"}}
+                return {"code": 0, "data": {"content": doc_body}}
             if "/open-apis/docx/v1/documents/doxcn_sub/raw_content" in url:
                 return {"code": 0, "data": {"content": "子目录文档正文：支持私聊与子目录。"}}
             raise AssertionError(f"Unexpected URL: {url}")
@@ -498,6 +536,16 @@ class ConnectorsTests(unittest.TestCase):
         res = connectors.sync_feishu_connector(self.data, self.store, http_fn=fake_http)
         self.assertEqual(res["synced"], 4)
         self.assertEqual(res["changed"], 4)
+
+        def changed():
+            return connectors.sync_feishu_connector(self.data, self.store, http_fn=fake_http)["changed"]
+
+        self.assertEqual(changed(), 0)
+        doc_body += "尾部修订"
+        self.assertEqual(changed(), 1)
+        msg_body += "，调整到周三"
+        self.assertEqual(changed(), 1)
+        self.assertEqual(changed(), 0)
 
         # Verify secrets are redacted from status
         st = connectors.connectors_status(self.data, self.store)

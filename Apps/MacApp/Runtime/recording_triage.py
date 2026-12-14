@@ -16,7 +16,6 @@ from runtime_engine import read_engine_config
 
 log = logging.getLogger(__name__)
 DAY = 86400
-MAX_HANDOFFS = 12
 PART_CHARS = 4800
 OUTPUT_TOKENS = 512
 
@@ -46,13 +45,18 @@ class RecordingTriage:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS recording_inbox (
                 id TEXT PRIMARY KEY, payload TEXT NOT NULL, queued REAL NOT NULL, offset INTEGER NOT NULL DEFAULT 0,
-                failures INTEGER NOT NULL DEFAULT 0
+                failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS recording_usage (
                 at REAL NOT NULL, tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, outcome TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS recording_usage_time ON recording_usage(at);
         """)
+        # Existing gateways may already have pending recordings. Keep their offsets.
+        if "retry_at" not in {r[1] for r in self.db.execute("PRAGMA table_info(recording_inbox)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE recording_inbox ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+        self._consecutive_failures = 0
         self.ready.set()
 
     def enqueue(self, event: dict) -> None:
@@ -71,13 +75,13 @@ class RecordingTriage:
         """, (time.time() - DAY,)).fetchone()
         limit = read_pulse_config(self.data)["recording_token_limit"]
         return dict(tokens=row[0], calls=row[1], estimated_calls=row[2], handoffs=row[3],
-                    failures=row[4], limit=limit, max_handoffs=MAX_HANDOFFS,
+                    failures=row[4], limit=limit,
                     pending=self.db.execute("SELECT count(*) FROM recording_inbox").fetchone()[0],
-                    paused=row[0] + max(1, self._required) > limit or row[3] >= MAX_HANDOFFS)
+                    paused=limit is not None and row[0] + max(1, self._required) > limit)
 
     def _enabled(self) -> bool:
         return (read_engine_config(self.data)["proactive_mode"] != "off"
-                and read_pulse_config(self.data)["recording_token_limit"] > 0)
+                and read_pulse_config(self.data)["recording_token_limit"] != 0)
 
     def _source_exists(self, event: dict) -> bool:
         if event.get("actor_id") != "recorder" or not event.get("source_id"):
@@ -97,9 +101,12 @@ class RecordingTriage:
             if not self._enabled():
                 self.db.execute("DELETE FROM recording_inbox")
                 return None
-        row = self.db.execute("SELECT * FROM recording_inbox ORDER BY rowid LIMIT 1").fetchone()
+        now = time.time()
+        row = self.db.execute("SELECT * FROM recording_inbox WHERE retry_at<=? ORDER BY rowid LIMIT 1",
+                              (now,)).fetchone()
         if not row:
-            return None
+            retry = self.db.execute("SELECT min(retry_at) FROM recording_inbox").fetchone()[0]
+            return min(30, retry - now) if retry is not None else None
         event = json.loads(row["payload"])
         if not self._source_exists(event):
             with self.db:
@@ -116,7 +123,7 @@ class RecordingTriage:
                              "recording": text[max(0, offset-160):end]}, ensure_ascii=False)
         # Reserve before I/O. An interrupted attempt is charged once, never retried for free.
         reserve = len((INSTRUCTIONS + prompt).encode()) + OUTPUT_TOKENS + 64
-        if usage["tokens"] + reserve > usage["limit"]:
+        if usage["limit"] is not None and usage["tokens"] + reserve > usage["limit"]:
             self._required = reserve
             return 60
         with self.db:
@@ -132,12 +139,14 @@ class RecordingTriage:
             log.warning("Recording screening failed (%s)", type(exc).__name__)
             with self.db:
                 self.db.execute("UPDATE recording_usage SET outcome='failed' WHERE rowid=?", (charge,))
-                if row["failures"] >= 2:
-                    # Leave the original searchable, but don't let one bad part block all later recordings.
-                    self.db.execute("DELETE FROM recording_inbox WHERE id=?", (row["id"],))
-                else:
-                    self.db.execute("UPDATE recording_inbox SET failures=failures+1 WHERE id=?", (row["id"],))
-            return 300
+                # Back off this part separately so a single bad recording cannot block the queue.
+                backoff = min(7200, 60 * 5 ** min(row["failures"], 3))
+                self.db.execute("UPDATE recording_inbox SET failures=failures+1, retry_at=? WHERE id=?",
+                                (time.time() + backoff, row["id"]))
+            self._consecutive_failures += 1
+            # Multiple failures across the queue indicate a possible provider outage.
+            return 0 if self._consecutive_failures == 1 else min(300, 30 * (self._consecutive_failures - 1))
+        self._consecutive_failures = 0
         with self.db:
             if isinstance(total, int) and total > 0:
                 self.db.execute("UPDATE recording_usage SET tokens=?,estimated=0 WHERE rowid=?", (total, charge))
@@ -150,7 +159,7 @@ class RecordingTriage:
             else:
                 outcome = "pass"
             if outcome == "pass" and end < len(text):
-                self.db.execute("UPDATE recording_inbox SET failures=0, offset=? WHERE id=?", (end, row["id"]))
+                self.db.execute("UPDATE recording_inbox SET failures=0, retry_at=0, offset=? WHERE id=?", (end, row["id"]))
             else:
                 self.db.execute("DELETE FROM recording_inbox WHERE id=?", (row["id"],))
             self.db.execute("UPDATE recording_usage SET outcome=? WHERE rowid=?", (outcome, charge))

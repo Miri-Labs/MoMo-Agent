@@ -10663,40 +10663,50 @@ var RetryHealth = class {
 };
 //#endregion
 //#region src/app/sessions.ts
-/** Bound unattended work and identical connector status polls within one model turn. */
+/** Only count consecutive, completed observations within the same turn. */
 function momoWorkLimit(events, inferred) {
-	let tokens = 0, steps = 0, polls = 0;
 	let previous;
 	let result;
+	let repeats = 0;
 	for (let i = events.length - 1; i >= 0; i--) {
 		const event = events[i];
 		if (event.type === "turn/start") break;
 		if (event.type === "user/message" && !["runtime-context", "skill-catalog"].includes(event.data.source.kind)) break;
-		if (event.type === "assistant/message") {
-			const usage = event.data.usage;
-			tokens += usage ? usage.totalTokens ?? usage.inputTokens + usage.outputTokens : 0;
-			steps++;
+		if (event.type === "tool/result") {
+			if (result) break;
+			result = event.data.message;
 		}
-		if (event.type === "tool/result" && polls >= 0) result = event.data.message;
-		if (event.type !== "tool/call" || polls < 0) continue;
+		if (event.type !== "tool/call") continue;
 		const call = event.data;
-		if (call.name !== "bash" || !result || result.toolCallId !== call.callId || !call.arguments.includes("MOMO_CLI")) polls = -1;
-		else {
-			const content = JSON.stringify(result.content);
+		if (!result || result.toolCallId !== call.callId) break;
+		const connector = call.name === "bash";
+		if (connector) {
 			let command;
 			try {
 				command = JSON.parse(call.arguments)?.command;
 			} catch {
-				polls = -1;
+				break;
 			}
-			if (typeof command !== "string" || !/\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors\s*$/.test(command) || previous !== void 0 && content !== previous) polls = -1;
-			else if (++polls >= 3) return "连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。";
-			previous = content;
-			result = void 0;
-		}
-		if (!inferred && polls < 0) break;
+			if (typeof command !== "string" || !/^\s*"?\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors(?:\s+--action(?:=|\s+)status)?(?:\s+2>&1)?\s*$/.test(command)) break;
+		} else if (!inferred || ![
+			"read",
+			"glob",
+			"grep",
+			"search_memory",
+			"read_recording",
+			"search_recordings",
+			"read_memory_evidence"
+		].includes(call.name)) break;
+		const key = JSON.stringify([
+			call.name,
+			call.arguments,
+			result.content
+		]);
+		if (previous !== void 0 && previous !== key) break;
+		if (++repeats >= 3) return connector ? "连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。" : "主动任务连续三次读取相同内容，已停止重复查询。";
+		previous = key;
+		result = void 0;
 	}
-	if (inferred && (steps >= 12 || tokens >= 3e5)) return "本轮主动任务已达到用量上限，已停止自动执行。";
 }
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 const WORKER_PRESET = "dsh-superagent-worker";

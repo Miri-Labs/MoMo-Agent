@@ -24,7 +24,7 @@ PULSE_STATE_KEY = "life_pulse_state"
 PULSE_INTERVAL_SECONDS = 5400  # Default 1.5 hours (90 minutes) between emitted pulses
 DEFAULT_PULSE_CONFIG = {
     "interval_minutes": 90,
-    "recording_token_limit": 300_000,
+    "recording_token_limit": None,  # No daily cutoff unless the owner explicitly sets one.
     "quiet_enabled": True,
     "quiet_start": "00:00",
     "quiet_end": "06:30",
@@ -388,7 +388,7 @@ def read_pulse_config(data_dir) -> dict:
         return cfg
     if not isinstance(raw, dict):
         return cfg
-    if type(raw.get("recording_token_limit")) is int and raw["recording_token_limit"] in (0, 100_000, 300_000, 600_000):
+    if type(raw.get("recording_token_limit")) is int and raw["recording_token_limit"] >= 0:
         cfg["recording_token_limit"] = raw["recording_token_limit"]
     if "interval_minutes" in raw:
         try:
@@ -409,7 +409,7 @@ def write_pulse_config(data_dir, updates: dict) -> dict:
     cfg = read_pulse_config(data_dir)
     if "recording_token_limit" in updates:
         limit = updates["recording_token_limit"]
-        if type(limit) is not int or limit not in (0, 100_000, 300_000, 600_000):
+        if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError("无效的录音筛选额度")
         cfg["recording_token_limit"] = limit
     if "interval_minutes" in updates and updates["interval_minutes"] is not None:

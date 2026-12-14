@@ -152,6 +152,10 @@ def _config_path(data_dir: Path) -> Path:
     return Path(data_dir) / "connectors" / "config.json"
 
 
+def has_connector_config(data_dir: Path) -> bool:
+    return _config_path(data_dir).is_file()
+
+
 @contextmanager
 def _connector_lock(data_dir: Path, name: str):
     # The Mac service and the offline CLI both write this directory.
@@ -215,6 +219,11 @@ def _upsert_connector_item(
 ) -> bool:
     ensure_connector_tables(store.db)
     now = time.time()
+    # Compare the same bounded representation we persist, even for long documents.
+    title, sender, channel = title[:500], sender[:240], channel[:240]
+    if len(content) > MAX_ITEM_CONTENT_CHARS:
+        metadata = {**(metadata or {}), "content_sha256": hashlib.sha256(content.encode()).hexdigest()}
+        content = content[:MAX_ITEM_CONTENT_CHARS]
     meta_json = json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True)
     existing = store.db.execute(
         "SELECT title, sender, channel, content, occurred_at, metadata FROM connector_items WHERE id=?",
@@ -251,10 +260,10 @@ def _upsert_connector_item(
                 connector,
                 item_type,
                 thread_id,
-                title[:500],
-                sender[:240],
-                channel[:240],
-                content[:MAX_ITEM_CONTENT_CHARS],
+                title,
+                sender,
+                channel,
+                content,
                 float(occurred_at),
                 now,
                 meta_json,
@@ -1272,6 +1281,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                         "msg_type": mtype,
                         "sender_type": sender_type,
                         "sender_id": sender_id,
+                        **({"sender_name": peer_name} if peer_name else {}),
                         "is_self": is_self,
                         "policy_action": p_action,
                         "policy_rule": p_rule or "",
