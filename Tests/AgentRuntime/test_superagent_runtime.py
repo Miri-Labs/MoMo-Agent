@@ -625,6 +625,69 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         for phrase in ("读到并接纳更正后", "不授权外发", "codex --version", "精确模型标识", "不静默换模型", "等待审阅人"):
             self.assertIn(phrase, parts["runtime/worker"]["text"])
         self.assertIn("等待审批或受阻", parts["runtime/dispatch"]["text"])
+        for phrase in ("Active Sessions & Tickets Board", "orchestrator_session", "orchestrator_ticket_manage",
+                       "rotate_main", "supersedes_ticket_ids"):
+            self.assertIn(phrase, parts["runtime/orchestrator"]["text"])
+
+    async def test_transient_recovery_grace_window_and_stale_attention_expiry(self):
+        from provider_notice import classify_provider_issue
+        overloaded = "LlmError: Codex error: Our servers are currently overloaded. Please try again later."
+        self.assertEqual((classify_provider_issue(overloaded) or {}).get("kind"), "rate_limit")
+        for recoverable in (
+            overloaded,
+            "LlmError: WebSocket closed 1006",
+            "LlmError: WebSocket closed before response.completed (code=1006, reason=none)",
+            "LlmError: pi-ai stream idle timeout after 300000ms",
+        ):
+            self.assertTrue(self.gateway._can_recover_ticket({"action": "failed", "summary": recoverable}), recoverable)
+        for non_recoverable in (
+            "Provided authentication token is expired. Please try signing in again.",
+            "You have no credits remaining. Add credits to continue.",
+        ):
+            self.assertFalse(self.gateway._can_recover_ticket({"action": "failed", "summary": non_recoverable}), non_recoverable)
+
+        # Failed ticket with pendingAnswerTriggerIds passes graceMs to settle-failure.
+        self.gateway.dsh_ready = True
+        calls = []
+        def fake_api(port, method, path, body=None, timeout=4.0):
+            calls.append((method, path, body))
+            return {"outcome": "unchanged"} if path.endswith("/settle-failure") else {"closed": True}
+
+        fresh_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        stale_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 90_000))
+        tickets = [
+            {
+                "id": "failed-with-answer", "state": "open", "action": "failed", "actions": {"retry": True},
+                "updatedAt": fresh_iso, "assignments": 1, "pendingAnswerTriggerIds": ["momo:u1"],
+                "summary": "Provided authentication token is expired.",
+            },
+            {
+                "id": "fresh-attention", "state": "open", "updatedAt": fresh_iso,
+                "attention": {"id": "a1", "question": "确认吗？"},
+            },
+            {
+                "id": "stale-attention", "state": "open", "updatedAt": stale_iso,
+                "attention": {"id": "a2", "question": "两天前的老确认"},
+            },
+            {
+                "id": "stale-blocked", "state": "open", "action": "blocked", "chatOriginTriggerId": "momo:u2",
+                "updatedAt": stale_iso, "actions": {"retry": True},
+            },
+        ]
+        with patch("superagent_gateway.dsh_api_request", side_effect=fake_api):
+            await self.gateway._recover_interrupted_tickets({}, tickets)
+        self.gateway.dsh_ready = False
+
+        self.assertIn(("POST", "/orchestrator/api/tickets/failed-with-answer/settle-failure", {
+            "updatedAt": fresh_iso, "assignments": 1, "recover": False, "graceMs": 45_000,
+        }), calls)
+        self.assertIn(("POST", "/orchestrator/api/tickets/stale-attention/close", {
+            "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
+        }), calls)
+        self.assertIn(("POST", "/orchestrator/api/tickets/stale-blocked/close", {
+            "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
+        }), calls)
+        self.assertFalse(any("fresh-attention" in path for _, path, _ in calls))
 
     async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
         ticket = {"id": "check", "state": "ended", "strength": "explicit",

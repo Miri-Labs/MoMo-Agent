@@ -80,8 +80,11 @@ export class Engine {
     for (const ticket of this.repo.tickets.active()) {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
-    for (const thread of this.repo.threads.active()) {
-      if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
+    const pendingThreads = this.repo.threads.active()
+      .filter(thread => thread.pending.length && !thread.evaluating)
+      .sort((a, b) => Number(a.key.startsWith('momo:transcript:')) - Number(b.key.startsWith('momo:transcript:')))
+    for (const thread of pendingThreads) {
+      this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }
   }
 
@@ -159,6 +162,31 @@ export class Engine {
    */
   unsubscribe(thread: string): boolean { return this.repo.atomic(() => this.tickets.dropSubscriptions(thread, 'person')) }
   /**
+   * Actively wake, steer, request status from, or resume an open ticket's worker session, optionally clearing stale attention.
+   * @throws UserError when the ticket is unknown or ended.
+   */
+  nudgeTicket(
+    ticketId: string,
+    options: { mode: 'status' | 'resume' | 'steer'; instruction?: string; clearAttention?: boolean },
+  ) {
+    return this.repo.atomic(() => this.tickets.nudge(ticketId, options))
+  }
+  /**
+   * Actively close an open ticket (e.g. superseded, obsolete, duplicate, or stale-attention session).
+   */
+  closeTicket(
+    ticketId: string,
+    options: {
+      outcome: 'completed' | 'stopped' | 'dropped'
+      reason: string
+      supersededBy?: string
+      expectedUpdatedAt?: string
+      notifyText?: string
+    },
+  ) {
+    return this.repo.atomic(() => this.tickets.close(ticketId, options))
+  }
+  /**
    * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
    * @throws UserError when the ticket is unknown.
    */
@@ -170,8 +198,8 @@ export class Engine {
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
 
-  settleFailure(id: string, updatedAt: string, count: number, recover: boolean) {
-    return this.repo.atomic(() => this.tickets.settleFailure(id, updatedAt, count, recover))
+  settleFailure(id: string, updatedAt: string, count: number, recover: boolean, graceMs = 0) {
+    return this.repo.atomic(() => this.tickets.settleFailure(id, updatedAt, count, recover, graceMs))
   }
 
   // The Executor
@@ -269,9 +297,9 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'closeTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

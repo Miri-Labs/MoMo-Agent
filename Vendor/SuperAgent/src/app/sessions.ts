@@ -37,6 +37,8 @@ export interface SessionsHost {
   readonly stateDir?: string
   readonly lifetime: AbortSignal
   closing(): boolean
+  /** Optional dynamic active-sessions board rendered at the tail of the main Session context. */
+  sessionBoard?: () => string
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
@@ -438,7 +440,7 @@ export class Sessions {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', ({ text }, requestId) => this.prompt(this.host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
@@ -699,6 +701,15 @@ export class Sessions {
         required: true,
         text: () => momoMemoryPromptBlock({ includeBriefing: !master }),
       }))
+      if (master && host.sessionBoard) {
+        binding.disposers.push(agent.ctx.systemPrompt.context({
+          name: 'superagent-session-board',
+          order: 310,
+          interpolate: false,
+          required: false,
+          text: () => host.sessionBoard!(),
+        }))
+      }
     } else if (process.env.MOMO_DATA_DIR?.trim()) {
       this.ctx.logger.warn(
         'dsh-superagent cannot inject momo-memory for %s: host systemPrompt.context() is unavailable on this DSH version',
@@ -722,7 +733,10 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      const parent = scopeParentOf(agent)
+      const masterAllowed = ['skill', 'bash', 'read', 'read_image', 'glob', 'grep', 'job_output', 'job_list', 'job_kill']
+        .filter(name => agent.ctx.tools.get(name, parent))
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))),
         this.installOrchestratorContextCap(agent))
     } else {
@@ -915,6 +929,34 @@ export class Sessions {
     const bound = [...revisions.filter(revision => revision !== version.revision), version.revision]
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
+  }
+  /** Releases prompt/tool/skill registrations for one specific agent (used when rotating or unloading sessions). */
+  releaseAgent(agent: Agent): void { this.release(agent) }
+  /** Runs one immediate balanced compaction pass on the main Orchestrator session when compaction services are available. */
+  async compactMain(signal?: AbortSignal): Promise<{ compacted: boolean; before_tokens?: number; after_tokens?: number; detail: string }> {
+    const agent = this.ctx.agents.get(this.host.masterId as SessionId)
+    if (!agent) return { compacted: false, detail: 'Main orchestrator session is not loaded' }
+    const header = agent.session.requestHeader()
+    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
+    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
+    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') {
+      return { compacted: false, detail: 'Compaction service is unavailable on this host' }
+    }
+    const before = meter.measure(agent.session, header)
+    const sessionView = agent.session as Parameters<typeof selectBalancedCompactionRange>[0]
+    const densityScale = calibrateCompactionDensityScale(sessionView, before, estimateHeaderToolsTokens(header))
+    const retain = Math.max(ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS, Math.floor(ORCHESTRATOR_RETAIN_TOKENS / densityScale))
+    const range = selectBalancedCompactionRange(sessionView, before.nodes, retain)
+    if (!range) return { compacted: false, before_tokens: before.totalTokens, after_tokens: before.totalTokens, detail: 'Nothing compactable outside retained tail' }
+    const result = await compaction.compactRegion(range.start, range.end, agent, signal)
+    const after = meter.measure(agent.session, header)
+    return {
+      compacted: result != null,
+      before_tokens: before.totalTokens,
+      after_tokens: after.totalTokens,
+      detail: result != null ? 'Compacted main orchestrator session' : 'Compaction returned no change',
+    }
   }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {

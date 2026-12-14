@@ -141,6 +141,7 @@ _RATE_LIMIT_PATTERNS = (
     r"\btoo\s+many\s+requests\b",
     r"\boverloaded[_\s-]*error\b",
     r"\bmodel[_\s-]*overloaded\b",
+    r"\b(?:currently\s+)?overloaded\b",
     r"\btemporarily\s+rate-limited\b",
     r"\bresource[_\s-]*exhausted\b",
     r"请求过于频繁",

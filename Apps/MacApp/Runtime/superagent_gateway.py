@@ -598,6 +598,9 @@ class SuperAgentGateway:
         r")"
     )
 
+    _failure_answer_grace_ms: int = 45_000
+    _stale_attention_ttl_seconds: float = 86_400.0
+
     def __init__(
         self,
         data: Path,
@@ -611,6 +614,12 @@ class SuperAgentGateway:
         self.connection = connection
         self.python_executable = Path(python_executable)
         self.base_env = node_environment(base_env)
+        raw_ttl = str(self.base_env.get("MOMO_STALE_ATTENTION_TTL_SECONDS") or "").strip()
+        if raw_ttl:
+            with suppress(ValueError):
+                parsed_ttl = float(raw_ttl)
+                if parsed_ttl >= 0:
+                    self._stale_attention_ttl_seconds = parsed_ttl
         self.manage_dsh = manage_dsh
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
@@ -1207,11 +1216,13 @@ class SuperAgentGateway:
             return issue["kind"] == "rate_limit"
         if ticket.get("action") == "blocked":
             return True
-        # Some providers return only this generic rejection. Let a new assignment resume once.
+        # Some providers return only this generic rejection or drop the WebSocket/stream mid-turn. Let a new assignment resume once.
         return bool(re.search(
-            r"connection error|fetch failed|socket hang up|econnrefused|econnreset|etimedout|"
-            r"cannot write to closing transport|ticket is not running|"
-            r"\b(?:timeout|timed out|temporarily unavailable|HTTP (?:408|5\d\d))\b|"
+            r"connection error|connect timeout|fetch failed|socket hang up|econnrefused|econnreset|etimedout|"
+            r"cannot write to closing transport|ticket is not running|stream idle timeout|"
+            r"websocket[^\n]*(?:closed|error|disconnect|reset|timeout)|closed before|code[=:]\s*10(?:01|06|11|12|13)|"
+            r"\b(?:currently\s+)?overloaded\b|"
+            r"\b(?:timeout|timed out|temporarily unavailable|bad gateway|service unavailable|gateway timeout|HTTP (?:408|5\d\d))\b|"
             r'^LlmError:\s*(?:Bad Request|\{\s*"detail"\s*:\s*"Bad Request"\s*\})\s*$',
             text.strip(), re.IGNORECASE | re.MULTILINE,
         ))
@@ -1233,14 +1244,55 @@ class SuperAgentGateway:
             )
         )
 
+    async def _expire_stale_waiting_ticket(self, ticket: dict, now: float) -> bool:
+        ttl = self._stale_attention_ttl_seconds
+        if ttl <= 0:
+            return False
+        has_attention = bool(ticket.get("attention"))
+        untouched_blocked = ticket.get("action") == "blocked" and bool(ticket.get("chatOriginTriggerId"))
+        if not has_attention and not untouched_blocked:
+            return False
+        updated_at = ticket.get("updatedAt")
+        updated_ts = self._iso_to_epoch(updated_at)
+        if updated_ts is None or (now - updated_ts) < ttl:
+            return False
+        tid = str(ticket.get("id") or "").strip()
+        if not tid or not updated_at:
+            return False
+        try:
+            result = await asyncio.to_thread(
+                dsh_api_request,
+                self.dsh_port,
+                "POST",
+                f"/orchestrator/api/tickets/{quote(tid, safe='')}/close",
+                {
+                    "outcome": "dropped",
+                    "reason": "staleAttentionExpired",
+                    "expectedUpdatedAt": str(updated_at),
+                },
+                timeout=4.0,
+            )
+        except (OSError, RuntimeError) as error:
+            log.warning("Could not expire stale waiting ticket %s: %s", tid, error)
+            return False
+        if result.get("closed"):
+            log.info("Expired stale waiting ticket %s after %.0fs without activity", tid, now - updated_ts)
+            return True
+        return False
+
     async def _recover_interrupted_tickets(self, state: dict, tickets: list[dict]) -> None:
         if not self.dsh_ready or state.get("paused") or self._background_hold():
             return
+        now = time.time()
         for ticket in tickets:
-            if ticket.get("state") != "open" or ticket.get("ended") or ticket.get("attention"):
+            if ticket.get("state") != "open" or ticket.get("ended"):
                 continue
             tid = str(ticket.get("id") or "").strip()
             if not tid:
+                continue
+            if await self._expire_stale_waiting_ticket(ticket, now):
+                continue
+            if ticket.get("attention"):
                 continue
             if ticket.get("stage") == "idle" and ticket.get("action") is None and self._is_swallowed_agy_error_summary(ticket.get("summary")):
                 nudge_key = f"swallowed:{tid}:{ticket.get('updatedAt')}"
@@ -1289,10 +1341,16 @@ class SuperAgentGateway:
                 # A verified partial answer may leave the original request open to correction.
                 continue
             try:
+                payload: dict[str, object] = {
+                    "updatedAt": ticket["updatedAt"],
+                    "assignments": ticket["assignments"],
+                    "recover": self._can_recover_ticket(ticket),
+                }
+                if ticket.get("pendingAnswerTriggerIds") and self._failure_answer_grace_ms > 0:
+                    payload["graceMs"] = self._failure_answer_grace_ms
                 result = await asyncio.to_thread(dsh_api_request, self.dsh_port, "POST",
                     f"/orchestrator/api/tickets/{quote(tid, safe='')}/settle-failure",
-                    {"updatedAt": ticket["updatedAt"], "assignments": ticket["assignments"],
-                     "recover": self._can_recover_ticket(ticket)}, timeout=4.0)
+                    payload, timeout=4.0)
             except (OSError, RuntimeError) as error:
                 log.warning("Could not reconcile stalled ticket %s: %s", tid, error)
                 continue

@@ -45,6 +45,35 @@ export class Replies extends EnginePart {
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
+  /** Queue a concise closing message for an orchestrator-closed ticket on its originating channel if no final chat result went out yet. */
+  deliverClosingNote(ticket: Ticket, text: string, outcome: 'completed' | 'stopped' | 'dropped'): Reply | undefined {
+    const channel = this.resultChannel(ticket)
+    if (!channel) return undefined
+    if (ticket.chatResultReplyId) {
+      const status = this.options.outbox.status(ticket.chatResultReplyId)
+      if (status) return { id: ticket.chatResultReplyId, status, reused: true }
+    }
+    const momoChat = channel.source === 'momo' && channel.address.stream === 'chat'
+    const id = momoChat
+      ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '')
+      : key('reply', ticket.id, text)
+    const existing = this.options.outbox.status(id)
+    if (!existing) {
+      this.options.outbox.send({
+        id,
+        channel,
+        text,
+        kind: 'reply',
+        ticketId: ticket.id,
+        ...(momoChat ? { resultOutcome: outcome === 'stopped' ? 'failed' : 'completed' } : {}),
+      })
+      if (momoChat) {
+        ticket.chatResultReplyId = id
+        this.repo.tickets.save(ticket)
+      }
+    }
+    return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
+  }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const ticket = this.require(request.ticketId)
     if (!liveTicket(ticket)) throw new UserError('ackEnded')

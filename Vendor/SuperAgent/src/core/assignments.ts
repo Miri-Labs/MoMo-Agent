@@ -24,6 +24,8 @@ export interface WorkerReport {
   answers?: string
   /** The worker supplied a final failure message for the chat outbox. */
   finalFailure?: boolean
+  /** Executor-originated failure: authorize an owner-facing answer while keeping the ticket open for recovery or grace settlement. */
+  executorFailure?: true
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
@@ -141,10 +143,13 @@ export class Assignments extends EnginePart {
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
     // The relay may enqueue the authorized answer after a later assignment clears ticket.ended.
-    const finalFailure = report.state === 'failed' && (report.finalFailure || report.answers) && !attention
-      && explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))
+    const explicitChat = explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))
+    const finalFailure = report.state === 'failed' && !report.executorFailure && (report.finalFailure || report.answers) && !attention
+      && explicitChat
+    const failedAnswerTrigger = report.state === 'failed' && !report.finalFailure && report.answers && !attention && explicitChat
+      ? report.answers : undefined
     assignment.report = { state: report.state, summary: report.summary, at,
-      ...finalFailure && !report.finalFailure && report.answers ? { failedAnswerTriggerId: report.answers } : {} }
+      ...failedAnswerTrigger ? { failedAnswerTriggerId: failedAnswerTrigger } : {} }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)

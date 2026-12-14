@@ -56,6 +56,8 @@ interface WorkerReport {
   answers?: string;
   /** The worker supplied a final failure message for the chat outbox. */
   finalFailure?: boolean;
+  /** Executor-originated failure: authorize an owner-facing answer while keeping the ticket open for recovery or grace settlement. */
+  executorFailure?: true;
 }
 //#endregion
 //#region src/core/evals.d.ts
@@ -158,6 +160,34 @@ declare class Engine {
    */
   unsubscribe(thread: string): boolean;
   /**
+   * Actively wake, steer, request status from, or resume an open ticket's worker session, optionally clearing stale attention.
+   * @throws UserError when the ticket is unknown or ended.
+   */
+  nudgeTicket(ticketId: string, options: {
+    mode: 'status' | 'resume' | 'steer';
+    instruction?: string;
+    clearAttention?: boolean;
+  }): {
+    action: "retried" | "delivered";
+    clearedAttention: boolean;
+    ticket: Ticket;
+  };
+  /**
+   * Actively close an open ticket (e.g. superseded, obsolete, duplicate, or stale-attention session).
+   */
+  closeTicket(ticketId: string, options: {
+    outcome: 'completed' | 'stopped' | 'dropped';
+    reason: string;
+    supersededBy?: string;
+    expectedUpdatedAt?: string;
+    notifyText?: string;
+  }): {
+    closed: boolean;
+    alreadyEnded?: true;
+    unchanged?: true;
+    ticket: Ticket;
+  };
+  /**
    * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
    * @throws UserError when the ticket is unknown.
    */
@@ -168,7 +198,7 @@ declare class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket;
-  settleFailure(id: string, updatedAt: string, count: number, recover: boolean): "failed" | "retried" | "unchanged";
+  settleFailure(id: string, updatedAt: string, count: number, recover: boolean, graceMs?: number): "failed" | "retried" | "unchanged";
   /**
    * The Executor's fact that an Assignment runs; the Inputs that wait for it go out.
    * @throws UserError when the ticket is unknown.
@@ -238,9 +268,9 @@ declare class Engine {
 /** What Sources ask and tell the Engine. */
 type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>;
 /** What the main Session asks of the Engine. */
-type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>;
+type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'>;
 /** What people ask of the Engine, through the panel or the main Session. */
-type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>;
+type EngineForPeople = Pick<Engine, 'stopTicket' | 'closeTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>;
 /** What Settings tells the Engine. */
 type EngineForSettings = Pick<Engine, 'policyChanged'>;
 /** What the Executor tells the Engine, and what its workers ask of it. */

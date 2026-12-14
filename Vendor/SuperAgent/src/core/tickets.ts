@@ -177,6 +177,76 @@ export class Tickets extends EnginePart {
     return true
   }
   /**
+   * Actively wake, steer, request status from, or resume any open ticket's worker session, optionally clearing stale attention.
+   * @throws UserError when the ticket is unknown, ended, or `steer` lacks an instruction.
+   */
+  nudge(
+    ticketId: string,
+    options: { mode: 'status' | 'resume' | 'steer'; instruction?: string; clearAttention?: boolean },
+  ): { action: 'retried' | 'delivered'; clearedAttention: boolean; ticket: Ticket } {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    const instruction = options.instruction?.trim()
+    if (options.mode === 'steer' && !instruction) throw new Error('Steer mode requires a non-empty instruction')
+    let clearedAttention = false
+    if (options.clearAttention && ticket.attention) {
+      this.replies.withdrawAttention(ticket.attention.id)
+      delete ticket.attention
+      ticket.updatedAt = this.now()
+      this.repo.tickets.save(ticket)
+      clearedAttention = true
+    }
+    const at = this.now()
+    if (options.mode === 'resume' && canRetry(this.require(ticketId))) {
+      this.retry(ticketId, 'retried')
+      if (instruction) {
+        const refreshed = this.require(ticketId)
+        this.addInput(refreshed, { id: key('input', ticketId, 'nudge', 'resume', at, instruction), kind: 'text',
+          text: `[Orchestrator resume] ${instruction}`, at })
+      }
+      return { action: 'retried', clearedAttention, ticket: this.require(ticketId) }
+    }
+    const text = options.mode === 'status'
+      ? (instruction ? `${STATUS_REQUEST}\nAdditional context: ${instruction}` : STATUS_REQUEST)
+      : options.mode === 'resume'
+        ? (instruction
+          ? `[Orchestrator resume] ${instruction}\nContinue the assignment and report verified status with orchestrator_report.`
+          : 'Continue the unfinished assignment and report its verified status with orchestrator_report.')
+        : `[Orchestrator steer] ${instruction}`
+    const refreshed = this.require(ticketId)
+    this.addInput(refreshed, { id: key('input', ticketId, 'nudge', options.mode, at, text), kind: 'text', text, at })
+    return { action: 'delivered', clearedAttention, ticket: this.require(ticketId) }
+  }
+  /**
+   * Actively close an open ticket (such as a superseded, obsolete, duplicate, or stale-attention session).
+   * Idempotent when already ended; respects `expectedUpdatedAt` when supplied for race-free background expiry.
+   */
+  close(
+    ticketId: string,
+    options: {
+      outcome: 'completed' | 'stopped' | 'dropped'
+      reason: string
+      supersededBy?: string
+      expectedUpdatedAt?: string
+      notifyText?: string
+    },
+  ): { closed: boolean; alreadyEnded?: true; unchanged?: true; ticket: Ticket } {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) return { closed: false, alreadyEnded: true, ticket }
+    if (options.expectedUpdatedAt && ticket.updatedAt !== options.expectedUpdatedAt) {
+      return { closed: false, unchanged: true, ticket }
+    }
+    const at = this.now()
+    if (ticket.attention) this.replies.withdrawAttention(ticket.attention.id)
+    const by: TicketEndBy = options.outcome === 'stopped' ? 'human' : 'executor'
+    const fullReason = options.supersededBy ? `${options.reason} (superseded by ${options.supersededBy})` : options.reason
+    this.end(ticketId, by, options.outcome, at, fullReason)
+    const ended = this.require(ticketId)
+    const notify = options.notifyText?.trim()
+    if (notify) this.replies.deliverClosingNote(ended, notify, options.outcome)
+    return { closed: true, ticket: this.require(ticketId) }
+  }
+  /**
    * Stops a ticket on behalf of a human, ending any active assignments.
    * @throws UserError when the ticket is unknown.
    */
@@ -185,7 +255,7 @@ export class Tickets extends EnginePart {
     return this.require(ticketId)
   }
   /** Reconcile only the failure the caller observed. A new assignment, follow-up or question takes precedence. */
-  settleFailure(id: string, updatedAt: string, count: number, recover: boolean): 'retried' | 'failed' | 'unchanged' {
+  settleFailure(id: string, updatedAt: string, count: number, recover: boolean, graceMs = 0): 'retried' | 'failed' | 'unchanged' {
     const ticket = this.require(id)
     const report = latestAssignment(ticket)?.report
     if (this.policy().paused || !liveTicket(ticket) || ticket.attention || ticket.delivery || !report
@@ -195,6 +265,16 @@ export class Tickets extends EnginePart {
     if (recover && previous !== 'retried' && previous !== 'autoRetried') {
       this.retry(id, 'autoRetried')
       return 'retried'
+    }
+    // Give the main Session a bounded grace window to inspect the worker transcript and send an authorized failure explanation.
+    if (graceMs > 0 && ticket.answers?.length) {
+      const updatedMs = Date.parse(ticket.updatedAt)
+      const nowMs = Date.parse(this.now())
+      if (Number.isFinite(updatedMs) && Number.isFinite(nowMs) && (nowMs - updatedMs) < graceMs) return 'unchanged'
+      if (report.failedAnswerTriggerId) {
+        ticket.answers = ticket.answers.filter(item => item !== report.failedAnswerTriggerId)
+        this.repo.tickets.save(ticket)
+      }
     }
     this.end(id, 'executor', 'failed', this.now(), report.summary)
     return 'failed'
@@ -207,6 +287,9 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    if (latest.report?.failedAnswerTriggerId && ticket.answers?.length) {
+      ticket.answers = ticket.answers.filter(item => item !== latest.report!.failedAnswerTriggerId)
+    }
     this.endAssignment(ticket, latest, reason)
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)

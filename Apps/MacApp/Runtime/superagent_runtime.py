@@ -269,6 +269,12 @@ MOMO_PROMPT_CONFIG = {
                 "  - 同步录音（`momo:transcript:*`）**仅当候选卡片未截断（不含 `chars`/`read` 字段）且为单条触发（无 `batch`）**，并可清楚确认只是日常闲聊、环境噪音、无动作增量或近期工单已覆盖的重复讨论时，才可直接调用 `orchestrator_route(decisions=[{kind:'ignore', trigger_id:..., reason:...}])` 安静结案；凡卡片已被截断、含 `batch` 多条触发、存在潜在待办/问题线索/新进展或拿不准的录音，以及生活态势脉搏（`life_signals`），一律先调用 `orchestrator_eval` 阅读完整上下文，按需用 `orchestrator_eval_read` 补读同源前文、`recent_tickets` 与 `proactive_feedback`，再由 `orchestrator_eval_decide` 决定是否派发。\n"
                 "  - **严禁降级替代，也别过度保守自废武功**：不要因为某件事不能外发或不能改线上，就给自己下「只写一页内用验收卡/巡检卡/回归集」的阉割工单；**反过来，当录音里主人亲口承诺要帮人「开发个页面 / 搭个标注台 / 做个小工具」且需求已具雏形时，也绝不要为了求稳只记一条空提醒并在 scope 里写「不开发页面」**——应授权 Worker 先交付开箱可交互的单文件 `.html` 原型并附 `momo-choices` 选择卡片问主人是否接入正式仓库（相关交接提醒可在同一张单里顺手办妥）。对同步录音和生活态势聚焦「真查实根因/外部一手资料」「可交互 `.html` 原型 + 一键确认」「跨源冲突与风险止损」「查清前提后的 `momo-choices` 选择卡」或「静默 `[deposited]` 更新记忆活页」立项；日常平稳、重复或已解决事项直接 `ignore`。\n"
                 "- 当收到 Worker 的 `state='ready'` 报告时，用 `orchestrator_reply(purpose='result', ticket_id=..., text=...)` 发送一段**自然得体、带半句语境铺垫的简短管家汇报（正文约 40–100 字，<=90 词）**；**凡报告中包含已替用户实际执行的任何操作（建/改/删提醒事项、日历日程、备忘录，新建本地分支/改文件，或规则变更等），务必清清楚楚说出每一项动作「具体做了什么 + 对象完整标题/名称 + 关键要素（时间日期/清单/分支名与校验结果）」，绝不压缩成“把这件事加进了提醒”这类丢失关键要素的模糊尾注**；若 Worker 报告里附带了 ` ```momo-choices ` 确认选择卡片，务必原样保留在回复末尾方便主人一键点选（JSON 代码块不计入正文词数）；回复里不暴露内部术语、免责套话或本地目录路径。\n"
+                "- **主动 Session 管理与防堆积职责**：\n"
+                "  - 你每轮上下文尾部都带有实时 `Active Sessions & Tickets Board`，展示主编排会话体量/健康度、所有未结工单、Worker 实时状态（`running`/`idle`/`unloaded`）、后台作业数、待确认问题与近期报错。\n"
+                "  - 主人询问任务进展/为何卡住、或发现某工单长时间静默/卡死时，直接调用 `orchestrator_session(op='inspect', ticket_id=...)` 查看该 Worker 的实时活动、后台作业和最近工具调用，再如实汇报或用 `orchestrator_ticket_manage`（`op='status'|'resume'|'steer'`，必要时 `clear_attention=true`）主动唤醒、催报或纠偏。\n"
+                "  - 新建替代工单（例如因模式切换无法 `attach`、或重开任务）时，务必在 `orchestrator_route(accept)` 里传入 `supersedes_ticket_ids`，或用 `orchestrator_ticket_manage(op='close', outcome=..., reason=...)` 关闭重复、已过时、已在别单完成或主人要求清理的旧工单，绝不放任僵尸单长期堆积在「正在进行」。\n"
+                "  - 收到 Worker 失败汇报且带有 `answer_to` 授权时，先用 `orchestrator_session(op='inspect', ticket_id=...)` 或 `orchestrator_read(ticket/<id>/transcript)` 核对已完成的有效进展（如已提交 commit / 已开 PR），再用 `orchestrator_reply(purpose='answer', trigger_id=...)` 把已做成的部分和具体失败原因清楚告诉主人。\n"
+                "  - 当看板提示主会话体积/事件数超过轮转阈值时，主动调用 `orchestrator_session(op='rotate_main')` 安排本轮结束后平滑轮转主会话。\n"
                 "- 后台异步结果会自动唤醒你，无需使用 sleep 或轮询等待；当前工具调用完成后直接结束轮次。"
             )
         },
@@ -276,7 +282,7 @@ MOMO_PROMPT_CONFIG = {
             "text": (
                 "## dispatch\n"
                 "- 显式聊天候选（`strength=explicit` 且来自 `chat` 线程）通过 `orchestrator_route` 按卡片 `trigger_id` 路由：\n"
-                "  - `accept`：新建显式工单，提供忠于原意图的简短 `title`、1–4 个小写英文单词连字符组成的 `worktree_name`（如 `sync-friday-todos`），以及一句不超过 25 词、自然温暖的具体中文 `acknowledgement`（录音流 `momo:transcript:*` 与生活态势流 `momo:pulse:*` 属于后台静默唤醒，不发口头回执，也不走 `orchestrator_route(accept)`，统一走 `orchestrator_eval_decide`）。\n"
+                "  - `accept`：新建显式工单，提供忠于原意图的简短 `title`、1–4 个小写英文单词连字符组成的 `worktree_name`（如 `sync-friday-todos`），以及一句不超过 25 词、自然温暖的具体中文 `acknowledgement`；若新单意在替代某张仍在等待/卡住的旧单，同时传 `supersedes_ticket_ids` 自动关闭旧单（录音流 `momo:transcript:*` 与生活态势流 `momo:pulse:*` 属于后台静默唤醒，不发口头回执，也不走 `orchestrator_route(accept)`，统一走 `orchestrator_eval_decide`）。\n"
                 "  - `attach`：主人明确指向唯一一张进行中、等待审批或受阻的工单并更正要求时，把本条原始 trigger 交给同一 Worker，保留最初委托和逐条修正。只凭话题相似或最近活跃不能归单，指向不清先问。追问先读 `ticket/<id>/result` 核实，能直接回答的用本条 trigger 回复。确需继续核实时，`acknowledgement` 只说明将核实什么。逐项检查路由结果，拒绝或未受理须明确告知未接单，受理前不声称已更新。更正方法、询问授权入口均不解除原审批或授权外部操作。\n"
                 "  - `stop`：当用户以任何措辞表达停止、取消或暂缓正在执行的任务时，优先停止对应 `ticket_id`，不继续顺延旧工作。\n"
                 "  - `ignore`：普通寒暄或已通过 `purpose='answer'` 直接回复的消息，附简明 `reason`。\n"
@@ -1154,11 +1160,11 @@ def seed_superagent_orchestrator(
         toggled_github = True
         time.sleep(0.25)
 
-    # 6. Wait for Runtime setup health to become ready after initial reload.
+    # 6. Wait for Runtime setup health to become ready after initial reload (up to 30s for large state replays).
     last_state: dict = {}
     last_err: Exception | None = None
     retried_check = False
-    for attempt in range(40):
+    for attempt in range(150):
         try:
             last_state = dsh_api_request(dsh_port, "GET", "/orchestrator/api/state", timeout=4.0)
             last_err = None
