@@ -200,7 +200,7 @@ final class PhoneUpdater {
                     }
                 }
 
-                let parsed = try PhoneUpdateManifestParser.parse(data)
+                let parsed = try PhoneUpdateManifestParser.parse(data, for: self.distribution)
                 let checkedAt = self.now()
                 self.lastCheckedAt = checkedAt
                 self.defaults.set(checkedAt.timeIntervalSince1970, forKey: DefaultsKey.lastCheckedAt)
@@ -256,7 +256,7 @@ final class PhoneUpdater {
 
     private func restoreCachedAvailability() {
         guard let cached = defaults.data(forKey: DefaultsKey.cachedPayload) else { return }
-        guard let parsed = try? PhoneUpdateManifestParser.parse(cached) else {
+        guard let parsed = try? PhoneUpdateManifestParser.parse(cached, for: distribution) else {
             defaults.removeObject(forKey: DefaultsKey.cachedPayload)
             defaults.removeObject(forKey: DefaultsKey.cachedETag)
             return

@@ -38,6 +38,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>MoMoWatchAppGroup</key>
 	<string>$(MOMO_WATCH_APP_GROUP)</string>
 	<key>MoMoWatchURLScheme</key>

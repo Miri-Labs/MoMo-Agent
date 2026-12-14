@@ -53,6 +53,7 @@ class ReleaseVerifierTests(unittest.TestCase):
         self.write_plist(self.app / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios", CFBundleExecutable="MoMoAgent",
             MoMoGmailAuthentication="userProvided",
+            ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             UIBackgroundModes=["audio", "processing", "fetch", "remote-notification"], BGTaskSchedulerPermittedIdentifiers=[
                 "com.momoagent.ios.context.delivery", "com.momoagent.ios.chat.refresh"]))
@@ -66,8 +67,11 @@ class ReleaseVerifierTests(unittest.TestCase):
             CFBundleIdentifier="com.momoagent.ios.watchkitapp.widget", CFBundleExecutable="MoMoAgentWatchWidget",
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             NSExtension=dict(NSExtensionPointIdentifier="com.apple.widgetkit-extension")))
-        self.write_plist(self.app / "PrivacyInfo.xcprivacy", self.privacy(DiskSpace="85F4.1"))
-        self.write_plist(self.watch / "PrivacyInfo.xcprivacy", self.privacy(DiskSpace="E174.1", SystemBootTime="35F9.1"))
+        self.write_plist(self.app / "PrivacyInfo.xcprivacy", self.privacy(
+            DiskSpace=["85F4.1", "E174.1"], UserDefaults="CA92.1", FileTimestamp="C617.1", SystemBootTime="35F9.1"))
+        self.write_plist(self.watch / "PrivacyInfo.xcprivacy", self.privacy(
+            DiskSpace="E174.1", SystemBootTime="35F9.1", FileTimestamp="C617.1", UserDefaults="CA92.1"))
+        self.write_plist(self.widget / "PrivacyInfo.xcprivacy", self.privacy(UserDefaults="CA92.1"))
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -78,9 +82,14 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     @staticmethod
     def privacy(**entries):
-        return dict(NSPrivacyAccessedAPITypes=[dict(
-            NSPrivacyAccessedAPIType="NSPrivacyAccessedAPICategory" + category,
-            NSPrivacyAccessedAPITypeReasons=[reason]) for category, reason in entries.items()])
+        return dict(
+            NSPrivacyTracking=False,
+            NSPrivacyTrackingDomains=[],
+            NSPrivacyCollectedDataTypes=[],
+            NSPrivacyAccessedAPITypes=[dict(
+                NSPrivacyAccessedAPIType="NSPrivacyAccessedAPICategory" + category,
+                NSPrivacyAccessedAPITypeReasons=reason if isinstance(reason, list) else [reason])
+                for category, reason in entries.items()])
 
     def change_info(self, bundle, **changes):
         path = bundle / "Info.plist"
@@ -326,7 +335,15 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     def test_each_privacy_reason_is_checked_and_malformed_plists_fail_closed(self):
         for bundle, check in [(self.app, "phone_disk_display_reason"),
-                              (self.watch, "watch_disk_write_reason"), (self.watch, "watch_elapsed_time_reason")]:
+                              (self.app, "phone_disk_write_reason"),
+                              (self.app, "phone_user_defaults_reason"),
+                              (self.app, "phone_file_timestamp_reason"),
+                              (self.app, "phone_boot_time_reason"),
+                              (self.watch, "watch_disk_write_reason"),
+                              (self.watch, "watch_elapsed_time_reason"),
+                              (self.watch, "watch_file_timestamp_reason"),
+                              (self.watch, "watch_user_defaults_reason"),
+                              (self.widget, "widget_user_defaults_reason")]:
             path = bundle / "PrivacyInfo.xcprivacy"
             original = path.read_bytes()
             for value in (self.privacy(), [], dict(NSPrivacyAccessedAPITypes=42),
@@ -337,6 +354,10 @@ class ReleaseVerifierTests(unittest.TestCase):
             path.write_bytes(b"not a plist")
             self.assert_rejected(check, "input_or_tool_unavailable")
             path.write_bytes(original)
+        self.change_info(self.app, ITSAppUsesNonExemptEncryption=True)
+        self.assert_rejected("phone_export_compliance_declared")
+        self.change_info(self.app, ITSAppUsesNonExemptEncryption=False)
+        self.assertEqual(self.audit()["status"], "passed")
 
     def test_architecture_tool_error_timeout_or_invalid_output_never_passes(self):
         for outcome in (subprocess.CompletedProcess([], 1, b"", b"synthetic error"),

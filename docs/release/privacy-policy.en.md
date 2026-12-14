@@ -1,58 +1,52 @@
 # MoMo Agent Privacy Policy
 
-Status: pre-release draft. Complete the release tasks in the adjacent `README.md` before publication.
+- Effective Date: December 14, 2026
+- Platforms: iPhone, Apple Watch & macOS
+- Maintainer: Miri Labs (Open-source repository: `https://github.com/Miri-Labs/MoMo-Agent`)
+- Privacy & Support Email: `2995571554@qq.com`
+- Published URL: `https://momoagent.im/en/privacy/`
 
-Effective date: TODO (actual publication date)
-Developer / personal information controller: TODO (legal name or actual operating entity)
-Privacy contact: TODO (working email address)
+MoMo Agent is an open-source, local-first personal agent. Your recordings, transcripts, Markdown memories, and personal context stay on your own devices—with no developer-hosted cloud storage, no ads, and no cross-app tracking.
 
-## Scope
+- **Zero developer cloud**: We do not operate central servers that collect or retain your audio, chats, or memories.
+- **Opt-in permissions only**: Health, Calendar, Reminders, Location, Motion, and external connectors are off by default until you enable them.
+- **Full local ownership**: Your data stays in standard local files on your devices and can be exported or deleted anytime.
 
-This policy covers the MoMo Agent iPhone and Apple Watch apps: recording on Watch, transfer to the paired phone, on-device transcription and record management, and assistant conversations using a model service you configure. Local recording and transcription do not require a MoMo Agent account or a model API key.
+## 1. Data We Do Not Collect
 
-## Information processed locally
+MoMo Agent requires no developer account to open or use. We do not collect, sell, rent, or broker your recordings, messages, contacts, health metrics, or location data, and we include no third-party advertising SDKs, analytics trackers, or IDFA tracking.
 
-- **Audio and recording information:** After you start recording, Apple Watch captures sound and stores audio segments, recording times, markers and transfer status. It transfers recordings to the paired iPhone through WatchConnectivity. Transfer may be delayed.
-- **Transcripts and records:** iPhone processes audio locally with the bundled SenseVoiceSmall and Silero VAD models and stores transcripts, timestamps, source references, processing status and related records. This transcription path does not use a cloud transcription service.
-- **Conversations and assistant settings:** Conversations, generated content, assistant personality, your profile and long-term memory are stored on the phone. Local assistant tools can update profile and memory in response to your requests; you can also edit or clear these settings.
-- **Connection and configuration information:** Device/library identifiers and synchronization state coordinate receipt, retries and deletion across paired devices. These are operational identifiers, not advertising identifiers. Names, model endpoints, model IDs and protocol settings for saved AI service connections are stored on the phone. Each connection uses a separate reference to its API key in the device's system Keychain.
+## 2. Device Permissions & Local Data Processing
 
-The current app code does not integrate advertising, advertising tracking, a developer-operated account system, or remote analytics/crash reporting. The developer does not receive your recordings or transcripts through those features. Third-party model processing is described below.
+All Apple platform permissions are optional and processed locally across your own paired devices only when you grant access:
 
-## Third-party model services and outgoing information
+- **Microphone & Audio Recordings**: Captured only when you start recording on Apple Watch, Bluetooth earphones, or iPhone, or use voice input / voiceprint enrollment. Audio is synced solely to your own paired iPhone and Mac for local transcription and playback.
+- **Camera & Photo Library**: Accessed only when you scan your Mac pairing QR code, capture a photo, or select images to attach to a chat message.
+- **Apple Health (HealthKit, Optional)**: When enabled by you, reads recent sleep, workouts, Activity rings, steps, heart rate, HRV, blood oxygen, respiratory rate, and environmental audio levels, and maintains a watchOS health session during continuous Watch recording to prevent interruptions (discarded when stopped; no workout or health samples are written to Apple Health). Health data syncs only to your paired Mac and is never used for advertising, marketing, or data brokering, nor shared with third-party data brokers.
+- **Calendar, Reminders & Alarms (Optional)**: When authorized, reads calendar events and incomplete reminders (read-only on iPhone) and syncs them to your paired Mac, or manages alarms/schedule items at your request.
+- **Location & Motion Activity (Optional)**: When enabled, records low-power visit locations and motion states (walking, running, cycling, automotive) and syncs them only to your paired Mac. You can disable or clear these records at any time.
+- **Local Network, Private Sync & Push Notifications**: Your iPhone and Mac communicate directly over LAN, embedded Tailscale, or end-to-end encrypted relay between your own devices. Apple Push Notification service (APNs) tokens are used solely to deliver replies and reminders to your device.
+- **Privacy-Safe Technical Diagnostics**: The app may store lightweight technical timing diagnostics (containing zero message text or audio content) locally and sync them only to your own paired Mac to diagnose UI/keyboard latency. Optional Apple crash reports are controlled by your iOS system settings.
 
-You configure the assistant's model service and provide your own API key under Settings → AI services. An unconfigured app has no preselected provider or model. You can save multiple connections and choose the active connection. Presets fill only an address and API protocol; they do not select a model or establish a connection. For a custom service, you enter the address and explicitly choose the protocol. After connecting and reading the model catalog, you choose a model or enter its ID, then verify and save it for use. Requests go directly from your phone to the configured endpoint, without a MoMo Agent developer-operated model relay. The provider may charge your account.
+## 3. User-Selected AI Model Providers & Connectors
 
-Reading the model catalog sends an authenticated request to the service you configure. Model verification sends a small synthetic prompt, a random check value and a tool definition to the selected model to check structured tool calling. These two operations do not read or send your recordings, transcripts or chat history. The returned verification tool call is checked but not executed. Verification may incur a small API charge.
+When you chat with your agent or run AI summaries, only the context required for your request is sent directly from your own Mac to the AI model provider you configured (such as OpenAI / Codex, Anthropic / Claude, DeepSeek, or a custom endpoint) under your own account or API key and governed by that provider's privacy policy. MoMo Agent developers never see or store your requests.
 
-Assistant requests may send:
+Optional third-party connectors (such as email or Feishu access using your own credentials/OAuth) are disabled by default and can be disconnected and purged locally at any time.
 
-- Your messages, relevant conversation history, model replies and subsequent tool interactions;
-- Assistant personality, profile and long-term memory content;
-- Transcript excerpts from a selected recording and automatically selected recent excerpts;
-- Recording times, source identifiers, citations, processing status, timezone, request time and related context;
-- Text and metadata returned by local recording-list, transcript-search and transcript-reading tools. These tools can access records older than the automatic recent window, including records you did not manually select.
+## 4. Storage, Retention & Deletion
 
-The current initial automatic transcript window covers the preceding two hours; the initial context also includes up to eight recording summaries. These limits do not cap the information available throughout a conversation: history and subsequent tool results can include additional content. Recording and local transcription alone do not automatically initiate model requests. Assistant requests and local playback tools do not automatically upload original audio to the model service.
+All recordings, transcripts, voiceprints, and Markdown memories live on your own Apple Watch, iPhone, and Mac (by default under `~/Library/Application Support/MoMoAgent` on macOS).
 
-Your key is sent to the configured service for authentication. The service and its network infrastructure also receive connection information such as your source IP address. Use only trusted endpoints and consult the provider's policies on retention, training, processing locations, deletion and security. Processing locations depend on the service you select and may be outside your country or region. Choosing a preset does not guarantee where its provider processes data. MoMo Agent cannot guarantee identical practices across providers.
+You can disable any data source, delete individual records, or erase all data at any time by uninstalling the apps and deleting that local directory. Local deletion does not retract data already transmitted to your chosen third-party AI provider.
 
-## Permissions, exports and device files
+## 5. Children's Privacy & Policy Updates
 
-The Watch app uses microphone permission for recording. You can revoke this permission in system settings, which prevents further recording. The app provides recording, pause/resume and end controls. Obtain appropriate permission before recording others.
+MoMo Agent is not directed to children under 13 (or the applicable age of digital consent in your region), and we do not knowingly collect personal data from children. If our data practices change, we will update this page and revise the effective date above.
 
-On iPhone, recording details let you export transcripts (Markdown and JSON), audio segments, or both through the system file/share interface. iPhone file sharing and opening documents in place are enabled. People, computers or apps with access to these files may read or copy them. Copies exported to cloud storage or another app are governed by that service's practices.
+## 6. Contact
 
-## Retention, deletion and security
+If you have questions about this Privacy Policy, app permissions, or data deletion, please reach out:
 
-Original audio has a default seven-day retention setting, adjustable from one to 365 days. Eligible audio that has been acknowledged as received and completed processing is removed when the app runs its expiration cleanup. Recordings marked to keep audio are excluded. Expiring audio does not automatically delete transcripts.
-
-You can delete a recording and transcript from recording details. The app cleans related assistant context and sends deletion control information to Watch. Watch-side deletion may be delayed by disconnection or processing failures. Editing or clearing personality/profile/memory does not erase existing conversations or recovering requests. The app does not promise a single control that erases all conversations and keys.
-
-Local deletion cannot retract information already sent to a model provider or remove exported/shared copies. Contact the recipient to request deletion. Avoiding new assistant conversations prevents new user-initiated conversations, but already sent requests, ongoing tool rounds and recoverable requests need separate cancellation and verification. Revoke a key at its provider to invalidate it; uninstalling the app does not guarantee removal of Keychain credentials.
-
-The app uses system sandboxing, HTTPS model endpoint validation and system Keychain storage. iPhone archive files have file-protection and backup-exclusion settings. This does not establish that every assistant file, export or device backup is excluded. We do not promise end-to-end encryption or absolute security. Protect your devices and exported files.
-
-## Contact and updates
-
-Contact the privacy email above about access, correction, deletion, information processing or this policy. Do not include a complete API key or unnecessary recordings in your initial message. We will update this policy when practices change and provide notice and obtain additional consent where required.
+- Privacy & support email: `2995571554@qq.com`
+- Open-source repository: `https://github.com/Miri-Labs/MoMo-Agent`

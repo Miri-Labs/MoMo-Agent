@@ -15,6 +15,18 @@ struct SettingsView: View {
     @State private var versionTapCount = 0
     @State private var previewingWelcome = false
 
+    private var prefersChineseWeb: Bool {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true
+    }
+
+    private var privacyPolicyURL: URL {
+        URL(string: prefersChineseWeb ? "https://momoagent.im/privacy/" : "https://momoagent.im/en/privacy/")!
+    }
+
+    private var supportURL: URL {
+        URL(string: prefersChineseWeb ? "https://momoagent.im/download/" : "https://momoagent.im/en/download/")!
+    }
+
     private var macSpeechRowValue: String {
         if remoteAgent.backendDataClient == nil { return String(localized: "未连接") }
         if uploader?.macStatus?.settings.paused == true { return String(localized: "已暂停") }
@@ -95,26 +107,30 @@ struct SettingsView: View {
                     PhoneSettingsUpdateRow(updater: updater)
                 }
             } footer: {
-                VStack(spacing: 4) {
-                    if let failure = updater?.manualFailureMessage {
-                        Text(failure)
-                            .font(.footnote)
-                            .foregroundStyle(MoMoPalette.failure)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.bottom, 4)
-                            .accessibilityIdentifier("settings.updates.failure")
-                    }
-                    Button {
-                        versionTapCount += 1
-                        if versionTapCount == 7 { versionTapCount = 0; previewingWelcome = true }
-                    } label: {
-                        Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings.version")
+                if let failure = updater?.manualFailureMessage {
+                    Text(failure)
+                        .font(.footnote)
+                        .foregroundStyle(MoMoPalette.failure)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("settings.updates.failure")
                 }
+            }
+            Section {
+                externalSettingsLink("隐私政策", symbol: "hand.raised", url: privacyPolicyURL, id: "settings.privacyPolicy")
+                externalSettingsLink("帮助与支持", symbol: "questionmark.circle", url: supportURL, id: "settings.helpSupport")
+            } header: {
+                Text("关于与隐私")
+            } footer: {
+                Button {
+                    versionTapCount += 1
+                    if versionTapCount == 7 { versionTapCount = 0; previewingWelcome = true }
+                } label: {
+                    Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.version")
             }
         }
         .listStyle(.insetGrouped)
@@ -145,6 +161,25 @@ struct SettingsView: View {
         }
         .navigationTitle("通用")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func externalSettingsLink(_ title: String, symbol: String, url: URL, id: String) -> some View {
+        Link(destination: url) {
+            HStack {
+                Label {
+                    Text(LocalizedStringKey(title))
+                        .foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityIdentifier(id)
     }
 
     private func settingsLink<Destination: View>(

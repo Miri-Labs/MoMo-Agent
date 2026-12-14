@@ -1,46 +1,26 @@
-# MoMo Agent 上架隐私与审核材料
+# MoMo Agent App Store 上架与审核材料
 
-准备日期：2026-10-15。范围：基于生产代码的文档准备，不修改 App、不提交 App Store 审核，不代替主管部门备案确认。
+更新日期：2026-12-14。适用范围：iPhone + Apple Watch（App Store ID `6845394740`，Bundle ID `com.xiyee.momoagent.ios`）及配对的 Apple Silicon Mac 后端。
 
-2026-10-27 仅同步产品名为 MoMo Agent。这组草稿仍描述准备时的手机本地 Agent 架构，发布前须按当前 Mac Hermes、资料来源与通知实现重新核对。
+> 历史注记：2026-10-15 的初版文档针对旧的“手机本地 SenseVoiceSmall + Pi Agent”架构，现已按当前 **Apple Watch + iPhone + Mac 本地优先架构** 全面重写，并与线上官网 `https://momoagent.im/privacy/` 保持一致。
 
-## 文件
+## 文件索引
 
-- [中文隐私政策草案](privacy-policy.zh-CN.md)
-- [English privacy policy draft](privacy-policy.en.md)
-- [中英文审核说明及发布条件](app-review-notes.md)
+- [中文隐私政策](privacy-policy.zh-CN.md)（对应线上 `https://momoagent.im/privacy/`）
+- [English Privacy Policy](privacy-policy.en.md)（对应线上 `https://momoagent.im/en/privacy/`）
+- [App Review 审核说明与风险预案](app-review-notes.md)（中英文审核备注、权限说明与 2.5.4 / 4.2 风险排查）
+- [App Store 上架全流程执行手册](app-store-launch-kit.md)（四语商店元数据、App Privacy 问卷逐项答案、年龄分级、出口合规、中国大陆 ICP 备案策略、审核演示视频脚本与发版命令）
+- [App Store 商店截图渲染脚本](render-app-store-screenshots.py)（基于官方 Apple 设备边框与最新原生界面生成 `zh-Hans`/`en-US`/`ja`/`ko` 四语 iPhone 6.9" `1320×2868` 与 Apple Watch `416×496` 截图）
 
-政策尚缺实际运营主体、隐私联系邮箱及生效日期。审核说明尚缺联系人、公开 URL、最终版本、审核专用配置及设备演示。补齐这些字段并解决审核说明中的发布阻塞项后，才可作为正式提交材料。政策是根据当前实现起草的实用草案，不构成法律意见。
+## 代码与构建合规摘要
 
-## 代码证据与表述边界
+以下合规项已随源码与静态检查脚本 (`Tests/Support/verify-release-bundle.py`) 固化：
 
-以下路径均相对仓库根目录；不以历史截图或旧测试结果证明本次状态。
-
-| 事实 | 代码证据 |
+| 合规领域 | 当前实现与代码证据 |
 | --- | --- |
-| “AI 服务”支持保存多个连接；未配置时不预选服务商或模型；预设只填地址与协议，读取模型后由用户选择／填写模型并验证使用 | `Apps/iPhoneApp/Features/Settings/ProviderSettingsView.swift`；`Apps/iPhoneApp/Features/Settings/ProviderSettingsModel.swift`；`Packages/MoMoAgentKit/Sources/MoMoAgent/Providers/ProviderConnections.swift` |
-| 各连接凭据使用独立钥匙串引用，手机模型运行时直连配置的 endpoint；已有旧配置迁移后保留原地址与模型 | `Packages/MoMoAgentKit/Sources/MoMoAgent/Providers/ProviderConnectionStore.swift`；`Packages/MoMoAgentKit/Sources/MoMoAgent/Providers/ProviderAccess.swift`；`Vendor/PiDurableKit/Sources/PiDurableKit/Auth/Credentials.swift`（AfterFirstUnlockThisDeviceOnly） |
-| 读取模型目录会鉴权请求服务；模型验证发送小型合成提示、随机校验值与工具定义，不读取录音／转录／聊天，不执行返回的工具调用 | `Packages/MoMoAgentKit/Sources/MoMoAgent/Providers/ProviderVerification.swift` |
-| 仅允许 HTTPS 模型地址 | `Packages/MoMoAgentKit/Sources/MoMoAgent/API/AgentModels.swift` |
-| 初始两小时自动正文、最多八条概况，选中录音另行取段 | `Packages/MoMoAgentKit/Sources/MoMoAgent/Context/ContextBuilder.swift` |
-| 额外搜索／读取转录工具；播放在本机，不回传音频 | `Packages/MoMoAgentKit/Sources/MoMoAgent/Tools/ArchiveTools.swift` |
-| 个性、关于你、记忆；修改不清除已有聊天／恢复请求 | `Apps/iPhoneApp/Features/Settings/AssistantContextSettingsView.swift`；`Packages/MoMoAgentKit/Sources/MoMoAgent/Tools/MemoryTools.swift` |
-| 本机模型随包加载，缺文件时报失败 | `Apps/iPhoneApp/Bootstrap/PhoneComposition.swift`；`project.yml` |
-| Watch 用户启动／暂停／标记／结束；麦克风及后台音频 | `Apps/WatchApp/Features/Capture/CaptureView.swift`；`Apps/WatchApp/Resources/Info.plist` |
-| WatchConnectivity 双端传输和删除控制 | `Apps/iPhoneApp/Application/Receiving/PhoneReceiveCoordinator.swift`；`Apps/WatchApp/Application/WatchRuntime.swift`；`Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift` |
-| 原音默认七天、1–365 天设置，符合条件才到期清理，文字保留 | `Apps/iPhoneApp/Features/Settings/SettingsView.swift`；`Packages/MoMoAgentKit/Sources/MoMoArchive/Retention.swift` |
-| 手动保留、删除、文件／分享导出 | `Apps/iPhoneApp/Features/RecordingDetail/RecordingRetentionView.swift`、`RecordingDetailView.swift`、`RecordingExportView.swift` |
-| 文件共享和文档原位访问已启用 | `Apps/iPhoneApp/Resources/Info.plist` |
-| 资料库文件保护／备份排除，不推广成所有数据的保证 | `Packages/MoMoAgentKit/Sources/MoMoArchive/FilePolicy.swift` |
-
-生产目录中未发现账号、StoreKit、广告、远程统计或崩溃上报集成；此项是当前代码审查结果，新增依赖后必须复核。测试专用网络配置不作为生产默认服务写入政策。
-
-## App Privacy 填写前的判断
-
-本机音频及本机转写不因本机处理就构成 Apple 所定义的设备外收集。但助理会发出转录／消息及个人资料；需要核对实际提供方是否保存数据超过实时处理所需时间、用途及与账号／Key 的关联，再判断 `Other User Content` 等适用类型、是否 linked to user 及用途。不能提前保证“Data Not Collected”、完全匿名或服务商不用于训练。无广告追踪集成也不等于可以省略其他数据披露。
-
-`PrivacyInfo.xcprivacy` 当前声明的是所用 required-reason API；它不是公开隐私政策，也不能替代 App Store Connect 的 App Privacy 问卷。
-
-## 验证
-
-本次为文档改动：核对生产代码路径、双语内容覆盖、链接、TODO 和 `git diff --check`。不运行构建／设备 E2E，不声称同意流程、删除／密钥清除、远端留存或最终包行为已经通过验证。下一次对外发布前，必须对照实际提交的 Release 包复核。
+| 隐私清单（Required Reason APIs） | iPhone（`Apps/iPhoneApp/Resources/PrivacyInfo.xcprivacy`）、Watch（`Apps/WatchApp/Resources/PrivacyInfo.xcprivacy`）与 Watch Widget（`Apps/WatchWidget/Resources/PrivacyInfo.xcprivacy`）均声明 `NSPrivacyTracking = false` 及全部已用 API 原因（DiskSpace `85F4.1`/`E174.1`、FileTimestamp `C617.1`、SystemBootTime `35F9.1`、UserDefaults `CA92.1`）。 |
+| 出口合规（Encryption） | `project.yml` 及三端 `Info.plist` 均声明 `ITSAppUsesNonExemptEncryption = false`（使用系统 HTTPS/TLS 及公开开源仓库代码）。 |
+| 应用内隐私政策与支持入口（Guideline 5.1.1） | `Apps/iPhoneApp/Features/Settings/SettingsView.swift` 在「关于与隐私」区块提供「隐私政策」与「帮助与支持」外链，按系统语言自动跳转 `momoagent.im/privacy/` 或 `momoagent.im/en/privacy/`。 |
+| 权限提示文案与多语言一致 | `Apps/iPhoneApp/Resources/InfoPlist.xcstrings` 与 `Apps/WatchApp/Resources/InfoPlist.xcstrings` 已对齐真实读写行为（日历与提醒事项为只读同步、相机含扫码与聊天拍照、麦克风含蓝牙耳机/声纹/语音输入）并覆盖 `zh-Hans` / `en` / `ja` / `ko`。 |
+| 更新检查频道隔离（Guideline 2.2 / 2.5.2） | `Apps/iPhoneApp/Features/Updates/PhoneUpdaterCore.swift` 支持 `MoMoDistributionChannel = appstore` 覆盖沙盒检测、支持 `versions.json` 独立 `iosAppStore` 字段，并强制 App Store 频道仅允许 `apps.apple.com` 域名。 |
+| 无广告 / 无追踪 / 无自有账号 | 生产代码中未接入广告 SDK、IDFA、第三方行为统计或开发者云端账号系统；Gmail 等外部连接器采用 `MoMoGmailAuthentication = userProvided`（用户自带凭据）。 |

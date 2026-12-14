@@ -172,6 +172,7 @@ targets:
         CFBundleName: "$(MOMO_APP_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: "扫描 Mac 上的配对二维码，或拍摄照片添加到聊天。"
         NSLocalNetworkUsageDescription: "允许通过加密连接直接与附近的 Mac 通信，减少连接延迟。"
         NSAppTransportSecurity:
@@ -247,6 +248,7 @@ targets:
         CFBundleName: "$(MOMO_APP_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         WKApplication: true
         WKCompanionAppBundleIdentifier: "$(MOMO_PHONE_BUNDLE_ID)"
         WKRunsIndependentlyOfCompanionApp: true
@@ -301,6 +303,7 @@ targets:
         CFBundleName: "$(MOMO_APP_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

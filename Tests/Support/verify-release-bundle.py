@@ -47,9 +47,14 @@ CHECKS = (
     "release_app_exists", "bundle_has_only_regular_files", "phone_bundle_identity", "watch_app_embedded",
     "watch_bundle_identity", "phone_executable_checked", "watch_executable_checked", "binary_architectures_read",
     "test_fixtures_absent", "debug_entry_strings_absent", "mac_speech_models_absent",
-    "gmail_user_oauth_mode", "gmail_shared_client_absent",
-    "background_processing_declared", "background_identifiers_declared", "phone_disk_display_reason",
-    "watch_disk_write_reason", "watch_elapsed_time_reason", "watch_audio_background_declared",
+    "gmail_user_oauth_mode", "gmail_shared_client_absent", "phone_export_compliance_declared",
+    "background_processing_declared", "background_identifiers_declared",
+    "phone_privacy_tracking_disabled", "phone_disk_display_reason", "phone_disk_write_reason",
+    "phone_user_defaults_reason", "phone_file_timestamp_reason", "phone_boot_time_reason",
+    "watch_privacy_tracking_disabled", "watch_disk_write_reason", "watch_elapsed_time_reason",
+    "watch_file_timestamp_reason", "watch_user_defaults_reason",
+    "widget_privacy_tracking_disabled", "widget_user_defaults_reason",
+    "watch_audio_background_declared",
     "watch_microphone_usage_declared", "watch_companion_declared",
     "version_configuration_valid", "phone_version_matches_configuration", "watch_version_matches_configuration",
     "widget_extension_embedded", "widget_bundle_identity", "widget_extension_declared",
@@ -202,6 +207,7 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                     checks[role + "_executable_checked"] = False
                 if role == "phone":
                     checks.update(gmail_oauth_checks(info))
+                    checks["phone_export_compliance_declared"] = info.get("ITSAppUsesNonExemptEncryption") is False
                     modes = info.get("UIBackgroundModes")
                     checks["background_processing_declared"] = (
                         isinstance(modes, list) and all(isinstance(mode, str) for mode in modes)
@@ -223,12 +229,31 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                     extension = info.get("NSExtension")
                     checks["widget_extension_declared"] = isinstance(extension, dict) and extension.get(
                         "NSExtensionPointIdentifier") == "com.apple.widgetkit-extension"
-            if role == "widget":
-                continue
             privacy = attempt(role + "_privacy", lambda: plist(bundle / "PrivacyInfo.xcprivacy"))
-            requirements = [("phone_disk_display_reason", "DiskSpace", "85F4.1")] if role == "phone" else [
-                ("watch_disk_write_reason", "DiskSpace", "E174.1"), ("watch_elapsed_time_reason", "SystemBootTime", "35F9.1")]
+            requirements = {
+                "phone": [
+                    ("phone_disk_display_reason", "DiskSpace", "85F4.1"),
+                    ("phone_disk_write_reason", "DiskSpace", "E174.1"),
+                    ("phone_user_defaults_reason", "UserDefaults", "CA92.1"),
+                    ("phone_file_timestamp_reason", "FileTimestamp", "C617.1"),
+                    ("phone_boot_time_reason", "SystemBootTime", "35F9.1"),
+                ],
+                "watch": [
+                    ("watch_disk_write_reason", "DiskSpace", "E174.1"),
+                    ("watch_elapsed_time_reason", "SystemBootTime", "35F9.1"),
+                    ("watch_file_timestamp_reason", "FileTimestamp", "C617.1"),
+                    ("watch_user_defaults_reason", "UserDefaults", "CA92.1"),
+                ],
+                "widget": [
+                    ("widget_user_defaults_reason", "UserDefaults", "CA92.1"),
+                ],
+            }[role]
             if privacy is not None:
+                checks[role + "_privacy_tracking_disabled"] = (
+                    privacy.get("NSPrivacyTracking") is False
+                    and isinstance(privacy.get("NSPrivacyTrackingDomains"), list)
+                    and isinstance(privacy.get("NSPrivacyCollectedDataTypes"), list)
+                )
                 for key, category, reason in requirements:
                     checks[key] = attempt(key, lambda: reason in reasons(privacy, "NSPrivacyAccessedAPICategory" + category))
 
