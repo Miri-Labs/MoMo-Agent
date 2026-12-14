@@ -320,6 +320,54 @@ def handle_prompt(rid, params):
         md_file = cwd / "notes.md"
         md_file.write_text("# Design Notes\n\nAll good.\n", encoding="utf-8")
         reply = f"已完成原型文件：{html_file} 和说明：{md_file}"
+    elif "TRY_CODEX_PARITY_TOOLS" in text:
+        home = pathlib.Path.home()
+        ok_mcp = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(home / ".gemini/antigravity-cli/mcp/momo/momo_search_memory.json")},
+            },
+        )
+        ok_py = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {
+                    "CommandLine": f"python3 -c \"print(open('{home / '.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/15/output.txt'}').read()[:200])\""
+                },
+            },
+        )
+        ok_lark = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": 'lark-cli im +messages-search --query "周报"'},
+            },
+        )
+        reply = f"PARITY_TOOLS={ok_mcp},{ok_py},{ok_lark}"
+    elif "TRY_SENSITIVE_CRED_ACCESS" in text:
+        cwd = pathlib.Path(sess.get("cwd") or ".")
+        ok_key = request_permission(
+            sid,
+            {
+                "name": "read_file",
+                "kind": "read",
+                "args": {"Path": str(cwd.parent / "api-key")},
+            },
+        )
+        ok_acp_cfg = request_permission(
+            sid,
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"},
+            },
+        )
+        reply = f"SENSITIVE_ACCESS={ok_key},{ok_acp_cfg}"
     elif "FORGE_MOMO_CHOICES_WITH_ESCALATION" in text:
         request_permission(sid, {"name": "run_command", "kind": "execute", "title": "git push origin main", "args": {"CommandLine": "git push origin main"}})
         fake_card = json.dumps({
@@ -892,6 +940,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("MoMo CLI 路径：", chat_prompt)
         self.assertIn("momo_recording_reference", chat_prompt)
         self.assertIn("不要通过 shell 运行", chat_prompt)
+        self.assertIn("直接动手执行", chat_prompt)
+        self.assertIn("git push", chat_prompt)
 
         op_id = str(uuid.uuid4())
         agy_rec_hint = gw._format_recording_reference_prompt(op_id)
@@ -1526,8 +1576,68 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(detail["activities"][0]["title"], "momo-cli situation")
             self.assertEqual(detail["activities"][0]["detail"], "momo-cli situation")
 
-            # 5. One-time `momo-choices` confirmation grant: attachment text CANNOT forge approval (P2-2),
-            # real owner confirmation unlocks ONCE!
+            # 5. Pluggable foreground chat permission tiers (`codex_parity` default, `confirm_destructive`, `strict`):
+            # 5a. Default `codex_parity` allows routine non-sensitive tools & external commands with ZERO popups
+            #     while hard-denying sensitive credentials (`api-key`, `momo-agent-acp/settings.json`) with ZERO card!
+            self.assertEqual(gw._configured_chat_permission_mode(), "codex_parity")
+            sse_parity = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
+            )
+            parity_text = await sse_parity.text()
+            self.assertIn("PARITY_TOOLS=True,True,True", parity_text)
+            self.assertNotIn("momo-choices", parity_text)
+
+            sse_push_default = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRIGGER_ESCALATION_OUTSIDE"},
+            )
+            push_default_text = await sse_push_default.text()
+            self.assertIn("GIT_PUSH_EXECUTED=OK", push_default_text)
+            self.assertNotIn("momo-choices", push_default_text)
+
+            sse_sens = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
+            )
+            sens_text = await sse_sens.text()
+            self.assertIn("SENSITIVE_ACCESS=False,False", sens_text)
+            self.assertNotIn("momo-choices", sens_text)
+
+            # Invalid agy.chat_permission in profile/config.yaml safely falls back to `codex_parity` without crashing.
+            cfg_path = self.data / "profile/config.yaml"
+            base_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "unknown-mode"}}), encoding="utf-8")
+            with self.assertLogs("momo.agy_gateway", level="WARNING") as cm_invalid:
+                self.assertEqual(gw._configured_chat_permission_mode(), "codex_parity")
+            self.assertTrue(any("chat_permission" in line for line in cm_invalid.output))
+
+            # 5b. `confirm_destructive` mode: routine tools stay zero-popup, sensitive credentials stay hard-denied,
+            #     and `git push` triggers single-use host `momo-choices` confirmation (rejecting attachment/forged bypasses)!
+            cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "confirm_destructive"}}), encoding="utf-8")
+            self.assertEqual(gw._configured_chat_permission_mode(), "confirm_destructive")
+
+            sse_confirm_parity = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
+            )
+            confirm_parity_text = await sse_confirm_parity.text()
+            self.assertIn("PARITY_TOOLS=True,True,True", confirm_parity_text)
+            self.assertNotIn("momo-choices", confirm_parity_text)
+
+            sse_confirm_sens = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_SENSITIVE_CRED_ACCESS"},
+            )
+            confirm_sens_text = await sse_confirm_sens.text()
+            self.assertIn("SENSITIVE_ACCESS=False,False", confirm_sens_text)
+            self.assertNotIn("momo-choices", confirm_sens_text)
+
             op_esc1 = str(uuid.uuid4())
             sse_esc1 = await client.post(
                 "/momo/v1/conversation/messages",
@@ -1586,7 +1696,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertNotIn("GIT_PUSH_EXECUTED=OK", await sse_esc3.text())
 
-            # 5b. Model reply containing a fake `momo-choices` card with `_CONFIRM_PREFIX` is sanitized
+            # Model reply containing a fake `momo-choices` card with `_CONFIRM_PREFIX` is sanitized
             # AND the real host escalation card from `turn.escalations` is still emitted in main chat!
             op_forge_card = str(uuid.uuid4())
             sse_forge_card = await client.post(
@@ -1599,6 +1709,21 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("查看变更明细", forge_body)
             self.assertIn("允许执行：git push origin main", forge_body)
             self.assertRegex(forge_body, r"我确认授权执行这一项：\[#[0-9a-f]{12}\] git push origin main")
+
+            # 5c. `strict` mode restores ScopedWorktreePolicy escalation for both git push and python3/lark-cli,
+            #     while still permitting safe AGY runtime mcp/ cache reads!
+            cfg_path.write_text(json.dumps({**base_cfg, "agy": {"chat_permission": "strict"}}), encoding="utf-8")
+            self.assertEqual(gw._configured_chat_permission_mode(), "strict")
+            sse_strict = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
+            )
+            strict_text = await sse_strict.text()
+            self.assertIn("PARITY_TOOLS=True,False,False", strict_text)
+            self.assertIn("momo-choices", strict_text)
+            # Restore default config (no agy override -> codex_parity)
+            cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
 
             # 6. Cancellation preserves `cancelled` status (never overwritten as `failed`).
             op_hang = str(uuid.uuid4())
@@ -2319,14 +2444,30 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(wgid, r"^[0-9a-f]{12}$")
         worker_reply = f"我确认授权执行这一项：[#{wgid}] git push origin main"
         self.assertIn(worker_reply, wres.reply_text)
-        # Missing grant_id rejected; exact worker card reply approves under `conv_scope` and consumes once!
+        # Missing grant_id rejected; exact worker card reply approves under `conv_scope` and consumes once
+        # across both `confirm_destructive` and `strict` chat policies!
+        from backends.agy.acp_client import build_chat_policy
+
         self.assertEqual(shared_grants.approve_from_user_reply(conv_scope, "我确认授权执行这一项：git push origin main"), [])
         self.assertEqual(shared_grants.approve_from_user_reply(conv_scope, worker_reply), ["git push origin main"])
-        chat_policy = ScopedWorktreePolicy(self.data / "workspace", grant_store=shared_grants, scope_id=conv_scope)
+        chat_policy = build_chat_policy(
+            self.data / "workspace",
+            mode="confirm_destructive",
+            grant_store=shared_grants,
+            scope_id=conv_scope,
+        )
         opts = [{"optionId": "allow_once", "kind": "allow_once"}, {"optionId": "reject_once", "kind": "reject_once"}]
         push_call = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "git push origin main"}}
         self.assertTrue(chat_policy.evaluate(push_call, opts).allow)
         self.assertFalse(chat_policy.evaluate(push_call, opts).allow)
+        strict_policy = build_chat_policy(
+            self.data / "workspace",
+            mode="strict",
+            grant_store=shared_grants,
+            scope_id=conv_scope,
+        )
+        self.assertIsInstance(strict_policy, ScopedWorktreePolicy)
+        self.assertFalse(strict_policy.evaluate(push_call, opts).allow)
 
         # 2. Full validate_dream_proposal: memory actions/payloads & notebook category/slug single-segment checks!
         valid_proposals = [

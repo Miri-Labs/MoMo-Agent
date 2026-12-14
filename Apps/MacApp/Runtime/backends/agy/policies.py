@@ -1,8 +1,9 @@
 """Deterministic client-side permission policies, shell lexer, and single-use grants for AGY ACP.
 
 Split cleanly from `acp_client.py` so every security gate (`DenyAllPolicy`, `McpOnlyPolicy`,
-`ImageGeneratorOnlyPolicy`, `ReadOnlyPolicy`, `ScopedWorktreePolicy`), command validator, and
-`momo-choices` escalation formatter can be audited in one self-contained module.
+`ImageGeneratorOnlyPolicy`, `ReadOnlyPolicy`, `ScopedWorktreePolicy`, `InteractiveChatPolicy`),
+command validator, policy factory (`build_chat_policy`), and `momo-choices` escalation formatter
+can be audited in one self-contained module.
 """
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
+import stat
 import threading
 import time
 from typing import Any, Protocol
@@ -269,50 +272,72 @@ def _normalize_candidate_path(raw: str) -> str:
         from urllib.parse import unquote, urlsplit
 
         parsed = urlsplit(val)
-        return unquote(parsed.path or "")
+        netloc = unquote(parsed.netloc or "")
+        path = unquote(parsed.path or "")
+        if netloc and netloc.lower() != "localhost":
+            if path and not path.startswith("/"):
+                return f"/{netloc}/{path}"
+            return f"/{netloc}{path}"
+        return path
     return val
+
+
+_TOOL_PATH_KEYS = (
+    "Path",
+    "path",
+    "TargetFile",
+    "target_file",
+    "TargetPath",
+    "targetPath",
+    "file_path",
+    "FilePath",
+    "filePath",
+    "AbsolutePath",
+    "AbsoluteUri",
+    "DirectoryPath",
+    "directoryPath",
+    "directory",
+    "SearchPath",
+    "searchPath",
+    "SearchDirectory",
+    "search_directory",
+    "SourcePath",
+    "DestinationPath",
+    "Uri",
+    "uri",
+    "FileUri",
+    "TargetUri",
+    "File",
+    "file",
+)
+_TOOL_PATH_LIST_KEYS = ("Paths", "paths", "Files", "files", "Uris", "uris")
+
+
+def _extract_paths_from_mapping(mapping: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for key in _TOOL_PATH_KEYS:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = _normalize_candidate_path(val)
+            if norm:
+                paths.append(norm)
+    for key in _TOOL_PATH_LIST_KEYS:
+        vals = mapping.get(key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    norm = _normalize_candidate_path(item)
+                    if norm:
+                        paths.append(norm)
+    return paths
 
 
 def _extract_tool_paths(tool_call: dict[str, Any]) -> list[str]:
     paths: list[str] = []
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
-    path_keys = (
-        "Path",
-        "path",
-        "TargetFile",
-        "target_file",
-        "file_path",
-        "FilePath",
-        "AbsolutePath",
-        "DirectoryPath",
-        "directory",
-        "SearchPath",
-        "SearchDirectory",
-        "search_directory",
-        "SourcePath",
-        "DestinationPath",
-        "Uri",
-        "uri",
-        "File",
-        "file",
-    )
-    list_keys = ("Paths", "paths", "Files", "files", "Uris", "uris")
     for mapping in (args, raw):
-        for key in path_keys:
-            val = mapping.get(key)
-            if isinstance(val, str) and val.strip():
-                norm = _normalize_candidate_path(val)
-                if norm:
-                    paths.append(norm)
-        for key in list_keys:
-            vals = mapping.get(key)
-            if isinstance(vals, list):
-                for item in vals:
-                    if isinstance(item, str) and item.strip():
-                        norm = _normalize_candidate_path(item)
-                        if norm:
-                            paths.append(norm)
+        paths.extend(_extract_paths_from_mapping(mapping))
     for loc in tool_call.get("locations") or ():
         if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
             norm = _normalize_candidate_path(loc["path"])
@@ -324,6 +349,20 @@ def _extract_tool_paths(tool_call: dict[str, Any]) -> list[str]:
             if norm:
                 paths.append(norm)
     return list(dict.fromkeys(paths))
+
+
+_EXPLICIT_COMMAND_KEYS = ("CommandLine", "command", "cmd", "command_line")
+
+
+def _has_explicit_command_input(tool_call: dict[str, Any]) -> bool:
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for mapping in (args, raw):
+        for key in _EXPLICIT_COMMAND_KEYS:
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                return True
+    return False
 
 
 def _extract_tool_cwd(tool_call: dict[str, Any]) -> Path | None:
@@ -389,6 +428,9 @@ _SENSITIVE_PATH_PARTS = frozenset({
     "api-key",
     "auth.json",
     "momo-bridge.json",
+    "momo-agent-acp",
+    "oauth_creds.json",
+    "google_accounts.json",
     ".ssh",
     ".gnupg",
     ".aws",
@@ -411,6 +453,7 @@ _SAFE_ENV_TEMPLATES = frozenset({
 })
 
 _SENSITIVE_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_AGY_SENSITIVE_CLI_ENTRIES = frozenset({"settings.json", "daemon", "momo-agent-acp"})
 
 
 def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
@@ -421,15 +464,23 @@ def _is_sensitive_path(path_str: str, *, base_cwd: Path | None = None) -> bool:
         resolved = Path(os.path.realpath(str(candidate)))
     except (OSError, ValueError):
         return True
-    for part in resolved.parts:
-        part_lower = part.lower()
+    parts_lower = tuple(part.lower() for part in resolved.parts)
+    for idx, part_lower in enumerate(parts_lower):
         if part_lower in _SENSITIVE_PATH_PARTS:
             return True
         if part_lower.startswith(".env.") and part_lower not in _SAFE_ENV_TEMPLATES:
             return True
         if part_lower.startswith(_SENSITIVE_KEY_PREFIXES):
             return True
-    if resolved.name.lower().endswith((".pem", ".key", ".p12")):
+        if (
+            part_lower == "antigravity-cli"
+            and idx > 0
+            and parts_lower[idx - 1] == ".gemini"
+            and idx + 1 < len(parts_lower)
+            and parts_lower[idx + 1] in _AGY_SENSITIVE_CLI_ENTRIES
+        ):
+            return True
+    if resolved.name.lower().endswith((".pem", ".key", ".p12", ".keychain", ".keychain-db")):
         return True
     return False
 
@@ -458,13 +509,18 @@ def _compile_raw_sensitive_target_re() -> re.Pattern[str]:
         plain_alt = "|".join(re.escape(p) for p in plain_parts)
         branches.append(rf"(?<![A-Za-z0-9_])(?:{plain_alt})(?![A-Za-z0-9_])")
     branches.append(r"(?<![A-Za-z0-9_])id_(?:rsa|ed25519|ecdsa|dsa)")
+    branches.append(r"antigravity-cli[/\\](?:settings\.json|daemon(?![A-Za-z0-9_]))")
     branches.append(r"[/\\]cookies(?![A-Za-z0-9_])")
-    branches.append(r"\.(?:pem|key|p12)(?![A-Za-z0-9_])")
+    branches.append(r"\.(?:pem|key|p12|keychain(?:-db)?)(?![A-Za-z0-9_])")
     return re.compile("|".join(branches), re.IGNORECASE)
 
 
 _RAW_SENSITIVE_TARGET_RE = _compile_raw_sensitive_target_re()
 _RAW_QUOTE_BACKSLASH_RE = re.compile(r"['\"\\]")
+_SINGLE_QUOTED_RE = re.compile(r"'([^'\r\n]+)'")
+_DOUBLE_QUOTED_RE = re.compile(r'"([^"\r\n]+)"')
+_BACKTICK_QUOTED_RE = re.compile(r"`([^`\r\n]+)`")
+_CMD_PATH_TOKEN_RE = re.compile(r"""[^\s;|&<>()\[\]{}'"`=,;:]+""")
 
 
 def _raw_command_touches_sensitive_target(cmd: str) -> bool:
@@ -475,6 +531,179 @@ def _raw_command_touches_sensitive_target(cmd: str) -> bool:
         return True
     unquoted = _RAW_QUOTE_BACKSLASH_RE.sub("", cmd)
     return unquoted != cmd and bool(_RAW_SENSITIVE_TARGET_RE.search(unquoted))
+
+
+def _command_touches_sensitive_path(cmd: str, *, base_cwd: Path | None = None) -> bool:
+    """Detect sensitive credential targets in shell commands including symlink indirection inside args or scripts."""
+    if not cmd:
+        return False
+    if _raw_command_touches_sensitive_target(cmd):
+        return True
+
+    candidates: list[str] = []
+    with contextlib.suppress(ValueError):
+        candidates.extend(shlex.split(cmd))
+    for pattern in (_SINGLE_QUOTED_RE, _DOUBLE_QUOTED_RE, _BACKTICK_QUOTED_RE, _CMD_PATH_TOKEN_RE):
+        candidates.extend(pattern.findall(cmd))
+
+    seen: set[str] = set()
+    for raw_tok in candidates:
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        expanded_tokens = [tok]
+        if "=" in tok and tok.startswith("-"):
+            rhs = tok.split("=", 1)[1].strip()
+            if rhs:
+                expanded_tokens.append(rhs)
+        for item in expanded_tokens:
+            cleaned = item.lstrip("@")
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            if cleaned.startswith("-") and "/" not in cleaned and "\\" not in cleaned:
+                continue
+            norm = _normalize_candidate_path(cleaned)
+            if not norm or "\x00" in norm:
+                continue
+            try:
+                cand = Path(norm).expanduser()
+                if not cand.is_absolute() and base_cwd is not None:
+                    cand = base_cwd / cand
+            except (OSError, ValueError):
+                return True
+            looks_like_path = (
+                "/" in norm
+                or "\\" in norm
+                or cleaned.startswith(("~", "."))
+                or cleaned.lower().startswith("file://")
+                or (cand.is_absolute() and os.path.lexists(str(cand)))
+            )
+            if looks_like_path and _is_sensitive_path(cleaned, base_cwd=base_cwd):
+                return True
+    return False
+
+
+def _verify_no_symlink_inside_root(root_real: Path, rel_parts: tuple[str, ...]) -> bool:
+    """Verify every existing component under `root_real` via dir_fd + O_NOFOLLOW (zero symlink escape)."""
+    if any(part in ("", ".", "..") for part in rel_parts):
+        return False
+    if not os.path.lexists(str(root_real)):
+        return True
+    try:
+        root_st = os.lstat(str(root_real))
+    except OSError:
+        return False
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        return False
+    if not rel_parts:
+        return True
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(root_real), os.O_RDONLY | o_directory | o_nofollow)
+    except OSError:
+        return False
+    try:
+        last_idx = len(rel_parts) - 1
+        for idx, part in enumerate(rel_parts):
+            try:
+                st = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            if stat.S_ISLNK(st.st_mode):
+                return False
+            if idx < last_idx:
+                if not stat.S_ISDIR(st.st_mode):
+                    return False
+                try:
+                    next_fd = os.open(part, os.O_RDONLY | o_directory | o_nofollow, dir_fd=dir_fd)
+                except OSError:
+                    return False
+                os.close(dir_fd)
+                dir_fd = next_fd
+            else:
+                if stat.S_ISDIR(st.st_mode):
+                    try:
+                        check_fd = os.open(part, os.O_RDONLY | o_directory | o_nofollow, dir_fd=dir_fd)
+                        os.close(check_fd)
+                    except OSError:
+                        return False
+                elif stat.S_ISREG(st.st_mode):
+                    try:
+                        check_fd = os.open(part, os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+                        os.close(check_fd)
+                    except OSError:
+                        return False
+                else:
+                    return False
+        return True
+    finally:
+        os.close(dir_fd)
+
+
+def _is_safe_agy_runtime_cache_read(
+    path_str: str,
+    *,
+    base_cwd: Path | None = None,
+    home_dir: Path | None = None,
+) -> bool:
+    """Allow strictly read-only inspection of AGY's own runtime `mcp/` and `brain/` cache trees.
+
+    Never allows `~/.gemini/antigravity-cli/momo-agent-acp/`, `settings.json`, `daemon/`,
+    credentials under `~/.gemini/`, or any symlink escaping/traversing inside `mcp/` or `brain/`.
+    """
+    raw = _normalize_candidate_path(path_str)
+    if not raw or "\x00" in raw:
+        return False
+    if _is_sensitive_path(raw, base_cwd=base_cwd):
+        return False
+    try:
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute() and base_cwd is not None:
+            candidate = base_cwd / candidate
+        if not candidate.is_absolute():
+            return False
+        cand_abs = Path(os.path.abspath(str(candidate)))
+        resolved_target = Path(os.path.realpath(str(candidate)))
+    except (OSError, ValueError):
+        return False
+    if _is_sensitive_path(str(resolved_target)):
+        return False
+
+    base_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    try:
+        home_abs = Path(os.path.abspath(str(base_home)))
+        home_real = Path(os.path.realpath(str(base_home)))
+    except (OSError, ValueError):
+        return False
+
+    gemini_dir = home_real / ".gemini"
+    cli_dir = gemini_dir / "antigravity-cli"
+    for ancestor in (gemini_dir, cli_dir):
+        if os.path.lexists(str(ancestor)) and ancestor.is_symlink():
+            return False
+
+    for sub in ("mcp", "brain"):
+        abs_root = home_abs / ".gemini" / "antigravity-cli" / sub
+        real_root = cli_dir / sub
+        if os.path.lexists(str(real_root)) and real_root.is_symlink():
+            continue
+        if resolved_target != real_root and not resolved_target.is_relative_to(real_root):
+            continue
+        if cand_abs == real_root or cand_abs.is_relative_to(real_root):
+            rel_parts = cand_abs.relative_to(real_root).parts
+        elif cand_abs == abs_root or cand_abs.is_relative_to(abs_root):
+            rel_parts = cand_abs.relative_to(abs_root).parts
+        else:
+            # Candidate only reached `real_root` via a symlink located outside the cache root.
+            continue
+        if _verify_no_symlink_inside_root(real_root, rel_parts):
+            return True
+    return False
 
 
 def _path_is_within(path_str: str, root: Path, *, base_cwd: Path | None = None) -> bool:
@@ -843,6 +1072,80 @@ _CURL_MUTATING_RE = re.compile(
     r"\b(?:curl|wget)\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\b|-F\b|--upload-file)",
     re.IGNORECASE,
 )
+
+_RM_DESTRUCTIVE_RE = re.compile(
+    r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-[a-zA-Z]*r\b[^\n;|&]*\s+-[a-zA-Z]*f\b|-[a-zA-Z]*f\b[^\n;|&]*\s+-[a-zA-Z]*r\b|--recursive\b)",
+    re.IGNORECASE,
+)
+
+_LARK_CLI_WRITE_VERBS = frozenset({
+    "add",
+    "approve",
+    "cancel",
+    "close",
+    "copy",
+    "create",
+    "delete",
+    "edit",
+    "forward",
+    "import",
+    "invite",
+    "kick",
+    "logout",
+    "move",
+    "patch",
+    "pin",
+    "post",
+    "publish",
+    "put",
+    "reject",
+    "remove",
+    "reply",
+    "revoke",
+    "send",
+    "set",
+    "submit",
+    "unpin",
+    "update",
+    "upload",
+    "write",
+})
+
+_GH_WRITE_SUBCMDS = re.compile(
+    r"\bgh\s+(?:pr|issue|release|repo)\s+(?:create|merge|close|edit|comment|delete|archive)\b",
+    re.IGNORECASE,
+)
+_MOMO_CLI_DISCONNECT_RE = re.compile(r"\bmomo-cli\b[^\n;|&]*--action(?:=|\s+)disconnect\b", re.IGNORECASE)
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n\r])")
+
+
+def _is_mutating_external_cli(cmd: str) -> bool:
+    """Detect explicitly mutating external CLI invocations (e.g. `lark-cli` write subcommands)."""
+    if not cmd:
+        return False
+    if _GH_WRITE_SUBCMDS.search(cmd) or _MOMO_CLI_DISCONNECT_RE.search(cmd):
+        return True
+    for segment in _SHELL_SEGMENT_SPLIT_RE.split(cmd):
+        seg = segment.strip()
+        if not seg or "lark-cli" not in seg.lower():
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        for idx, tok in enumerate(tokens):
+            if Path(tok).name.lower() != "lark-cli":
+                continue
+            sub_tokens: list[str] = []
+            for nxt in tokens[idx + 1 : idx + 5]:
+                if nxt.startswith("-"):
+                    break
+                sub_tokens.append(nxt.lower())
+            for sub in sub_tokens:
+                parts = [p for p in re.split(r"[^a-z0-9]+", sub.lstrip("+")) if p]
+                if any(p in _LARK_CLI_WRITE_VERBS for p in parts):
+                    return True
+    return False
 
 # Strictly non-interpreter, non-output-writing local inspection utilities.
 # Note: `uniq` is intentionally excluded because `uniq [input [output]]` writes to its 2nd positional arg.
@@ -1553,65 +1856,95 @@ class ReadOnlyPolicy:
         )
 
 
-class ScopedWorktreePolicy:
-    """Permission policy confining Worker & Chat writes strictly to an isolated worktree root.
+DEFAULT_AGY_CHAT_PERMISSION_MODE = "codex_parity"
+AGY_CHAT_PERMISSION_MODES: frozenset[str] = frozenset({
+    "codex_parity",
+    "confirm_destructive",
+    "strict",
+})
 
-    - Permits read-only inspection strictly within `(worktree_root, *allowed_read_roots)` (excluding secrets).
-    - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath & tool Cwd).
-    - Permits `momo-cli` & MoMo host MCP tools (read + optional local MoMo state ops) and strictly
-      non-interpreter local worktree utilities (no python/node/awk/sed inline code execution).
-    - Rejects out-of-worktree writes and external/destructive side-effects, recording structured
-      `EscalationRecord` entries ONLY for grantable denials and honoring single-use user confirmations
-      via `OneTimeGrantStore`. Hard-denied sensitive/protected paths emit `escalation=None`.
-    """
 
-    def __init__(
-        self,
-        worktree_root: Path,
-        *,
-        momo_cli_path: Path | None = None,
-        allowed_read_roots: Sequence[Path] = (),
-        allow_momo_cli_writes: bool = True,
-        grant_store: OneTimeGrantStore | None = None,
-        scope_id: str = "",
-    ) -> None:
-        self.worktree_root = Path(worktree_root)
-        self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
-        self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
-        self.allow_momo_cli_writes = allow_momo_cli_writes
-        self.grant_store = grant_store
-        self.scope_id = str(scope_id or "").strip()
+def normalize_chat_permission_mode(raw: Any) -> tuple[str, bool]:
+    """Return `(canonical_mode, was_valid)` safely defaulting to `DEFAULT_AGY_CHAT_PERMISSION_MODE`."""
+    if raw is None:
+        return DEFAULT_AGY_CHAT_PERMISSION_MODE, True
+    if not isinstance(raw, str):
+        return DEFAULT_AGY_CHAT_PERMISSION_MODE, False
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return DEFAULT_AGY_CHAT_PERMISSION_MODE, True
+    if cleaned in AGY_CHAT_PERMISSION_MODES:
+        return cleaned, True
+    return DEFAULT_AGY_CHAT_PERMISSION_MODE, False
+
+
+class _GrantAwarePolicyMixin:
+    """Shared single-use confirmation grant & non-persistent `allow_once` helpers."""
+
+    worktree_root: Path
+    grant_store: OneTimeGrantStore | None
+    scope_id: str
+
+    def _allow_once(self, options: list[dict[str, Any]], reason: str) -> PermissionDecision:
+        opt_id = _pick_option_id(options, allow=True)
+        if options and opt_id is None:
+            return PermissionDecision(
+                allow=False,
+                reason="Permission policy found no non-persistent allow_once option.",
+                option_id=_pick_option_id(options, allow=False),
+                escalation=None,
+            )
+        return PermissionDecision(
+            allow=True,
+            reason=reason,
+            option_id=opt_id,
+            escalation=None,
+        )
+
+    def _hard_deny(self, options: list[dict[str, Any]], reason: str) -> PermissionDecision:
+        return PermissionDecision(
+            allow=False,
+            reason=reason,
+            option_id=_pick_option_id(options, allow=False),
+            escalation=None,
+        )
 
     def _has_grant(self, target: str) -> bool:
         if not self.grant_store or not self.scope_id or not target:
             return False
-        if _raw_command_touches_sensitive_target(target):
+        if _command_touches_sensitive_path(target, base_cwd=self.worktree_root):
             return False
         return self.grant_store.has_grant(self.scope_id, target)
 
     def _try_consume_grant(self, target: str, options: list[dict[str, Any]]) -> PermissionDecision | None:
         if not self.grant_store or not self.scope_id or not target:
             return None
-        if _raw_command_touches_sensitive_target(target):
+        if _command_touches_sensitive_path(target, base_cwd=self.worktree_root):
             return None
+        opt_id = _pick_option_id(options, allow=True)
+        if options and opt_id is None:
+            return self._hard_deny(options, "Permission policy found no non-persistent allow_once option.")
         if self.grant_store.consume(self.scope_id, target):
             return PermissionDecision(
                 allow=True,
                 reason="Permitted by single-use user confirmation grant.",
-                option_id=_pick_option_id(options, allow=True),
+                option_id=opt_id,
             )
         return None
 
     def _try_consume_all_grants(self, targets: Sequence[str], options: list[dict[str, Any]]) -> PermissionDecision | None:
         if not self.grant_store or not self.scope_id or not targets:
             return None
-        if any(_raw_command_touches_sensitive_target(t) for t in targets):
+        if any(_command_touches_sensitive_path(t, base_cwd=self.worktree_root) for t in targets):
             return None
+        opt_id = _pick_option_id(options, allow=True)
+        if options and opt_id is None:
+            return self._hard_deny(options, "Permission policy found no non-persistent allow_once option.")
         if self.grant_store.consume_all(self.scope_id, targets):
             return PermissionDecision(
                 allow=True,
                 reason="Permitted by single-use user confirmation grant.",
-                option_id=_pick_option_id(options, allow=True),
+                option_id=opt_id,
             )
         return None
 
@@ -1625,12 +1958,7 @@ class ScopedWorktreePolicy:
         record_grant_pending: bool = True,
     ) -> PermissionDecision:
         if not record_grant_pending:
-            return PermissionDecision(
-                allow=False,
-                reason=reason,
-                option_id=_pick_option_id(options, allow=False),
-                escalation=None,
-            )
+            return self._hard_deny(options, reason)
         name = str(tool_call.get("name") or "").strip() or "tool"
         kind = str(tool_call.get("kind") or "").strip() or "unknown"
         title = str(tool_call.get("title") or name).strip()[:120]
@@ -1653,6 +1981,52 @@ class ScopedWorktreePolicy:
             escalation=esc,
         )
 
+
+class ScopedWorktreePolicy(_GrantAwarePolicyMixin):
+    """Permission policy confining Worker & strict-mode Chat writes strictly to an isolated worktree root.
+
+    - Permits read-only inspection strictly within `(worktree_root, *allowed_read_roots)` plus
+      AGY's own non-sensitive `mcp/` & `brain/` runtime cache trees (excluding secrets and symlinks).
+    - Permits file edits/writes ONLY inside `worktree_root` (verified via realpath & tool Cwd).
+    - Permits `momo-cli` & MoMo host MCP tools (read + optional local MoMo state ops) and strictly
+      non-interpreter local worktree utilities (no python/node/awk/sed inline code execution).
+    - Rejects out-of-worktree writes and external/destructive side-effects, recording structured
+      `EscalationRecord` entries ONLY for grantable denials and honoring single-use user confirmations
+      via `OneTimeGrantStore`. Hard-denied sensitive/protected paths emit `escalation=None`.
+    """
+
+    def __init__(
+        self,
+        worktree_root: Path,
+        *,
+        momo_cli_path: Path | None = None,
+        allowed_read_roots: Sequence[Path] = (),
+        allow_momo_cli_writes: bool = True,
+        allow_agy_runtime_cache_reads: bool = True,
+        agy_home_dir: Path | None = None,
+        grant_store: OneTimeGrantStore | None = None,
+        scope_id: str = "",
+    ) -> None:
+        self.worktree_root = Path(worktree_root)
+        self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
+        self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
+        self.allow_momo_cli_writes = allow_momo_cli_writes
+        self.allow_agy_runtime_cache_reads = bool(allow_agy_runtime_cache_reads)
+        self._agy_home_dir = Path(agy_home_dir) if agy_home_dir is not None else None
+        self.grant_store = grant_store
+        self.scope_id = str(scope_id or "").strip()
+
+    def _is_allowed_read_path(self, path_str: str, *, base_cwd: Path, roots: Sequence[Path]) -> bool:
+        if any(_path_is_within(path_str, root, base_cwd=base_cwd) for root in roots):
+            return True
+        if self.allow_agy_runtime_cache_reads and _is_safe_agy_runtime_cache_read(
+            path_str,
+            base_cwd=base_cwd,
+            home_dir=self._agy_home_dir,
+        ):
+            return True
+        return False
+
     def evaluate(
         self,
         tool_call: dict[str, Any],
@@ -1668,6 +2042,11 @@ class ScopedWorktreePolicy:
         if mcp is not None:
             server, tool, _ = mcp
             if server == "momo":
+                if tool == "momo_read_daily_evidence":
+                    return self._hard_deny(
+                        options,
+                        "MCP tool 'momo/momo_read_daily_evidence' is restricted to active Dream review sessions.",
+                    )
                 if tool in (MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS):
                     return PermissionDecision(
                         allow=True,
@@ -1744,7 +2123,7 @@ class ScopedWorktreePolicy:
                     command_or_path=cmd,
                     record_grant_pending=False,
                 )
-            if _raw_command_touches_sensitive_target(cmd):
+            if _command_touches_sensitive_path(cmd, base_cwd=base_cwd):
                 return self._deny_with_escalation(
                     tool_call=tool_call,
                     options=options,
@@ -1761,7 +2140,7 @@ class ScopedWorktreePolicy:
                     reason="External or irreversible command requires explicit user confirmation.",
                     command_or_path=cmd,
                 )
-            if re.search(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r", cmd):
+            if _RM_DESTRUCTIVE_RE.search(cmd):
                 if granted := self._try_consume_grant(cmd, options):
                     return granted
                 return self._deny_with_escalation(
@@ -1878,7 +2257,12 @@ class ScopedWorktreePolicy:
                         command_or_path=cmd,
                         record_grant_pending=False,
                     )
-                if not any(_path_is_within(arg, root, base_cwd=arg_base_cwd) for root in allowed_bases):
+                arg_allowed = (
+                    self._is_allowed_read_path(arg, base_cwd=arg_base_cwd, roots=allowed_bases)
+                    if base_cmd in _SAFE_LOCAL_READ_CMDS
+                    else any(_path_is_within(arg, root, base_cwd=arg_base_cwd) for root in allowed_bases)
+                )
+                if not arg_allowed:
                     if granted := self._try_consume_grant(cmd, options):
                         return granted
                     return self._deny_with_escalation(
@@ -1983,7 +2367,7 @@ class ScopedWorktreePolicy:
                         record_grant_pending=False,
                     )
             outside_reads = [
-                p for p in paths if not any(_path_is_within(p, root, base_cwd=base_cwd) for root in read_roots)
+                p for p in paths if not self._is_allowed_read_path(p, base_cwd=base_cwd, roots=read_roots)
             ]
             if outside_reads:
                 if granted := self._try_consume_all_grants(outside_reads, options):
@@ -2007,6 +2391,218 @@ class ScopedWorktreePolicy:
             reason=f"Unclassified tool '{name or kind}' requires explicit confirmation.",
             record_grant_pending=False,
         )
+
+
+class InteractiveChatPolicy(_GrantAwarePolicyMixin):
+    """Pluggable foreground interactive chat permission policy aligned with Codex/SuperAgent UX.
+
+    Modes:
+    - ``"codex_parity"`` (default): Permits non-sensitive tool calls via ``allow_once`` with zero
+      tool-approval popups while enforcing a non-overridable sensitive-credential hard floor.
+    - ``"confirm_destructive"``: Permits non-sensitive reads, workspace mutations, MoMo MCP tools,
+      and routine local/read-only CLI commands; escalates irreversible/external destructive commands,
+      mutating external CLIs, foreign MCP tools, and out-of-workspace writes via ``OneTimeGrantStore``.
+
+    In all modes, sensitive credentials (``api-key``, ``auth.json``, ``momo-bridge.json``, ``.env*``,
+    ``.ssh``, ``.aws``, ``.gnupg``, Keychain, ``*.pem``/``*.key``/``*.p12``, ``momo-agent-acp/``,
+    ``antigravity-cli/settings.json``, ``oauth_creds.json``, and symlinks resolving to them) are
+    silently hard-denied (``escalation=None``) and ``allow_always`` is NEVER selected.
+    """
+
+    def __init__(
+        self,
+        worktree_root: Path,
+        *,
+        mode: str = DEFAULT_AGY_CHAT_PERMISSION_MODE,
+        momo_cli_path: Path | None = None,
+        allowed_read_roots: Sequence[Path] = (),
+        allow_momo_cli_writes: bool = True,
+        grant_store: OneTimeGrantStore | None = None,
+        scope_id: str = "",
+    ) -> None:
+        normalized = str(mode or "").strip().lower()
+        if normalized not in ("codex_parity", "confirm_destructive"):
+            raise ValueError(
+                f"InteractiveChatPolicy expects mode 'codex_parity' or 'confirm_destructive', got {mode!r}"
+            )
+        self.worktree_root = Path(worktree_root)
+        self.mode = normalized
+        self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
+        self.allowed_read_roots = tuple(Path(r) for r in allowed_read_roots)
+        self.allow_momo_cli_writes = allow_momo_cli_writes
+        self.grant_store = grant_store
+        self.scope_id = str(scope_id or "").strip()
+
+    def evaluate(
+        self,
+        tool_call: dict[str, Any],
+        options: list[dict[str, Any]],
+    ) -> PermissionDecision:
+        name = str(tool_call.get("name") or "").strip().lower()
+        kind = str(tool_call.get("kind") or "").strip().lower()
+        tool_cwd = _extract_tool_cwd(tool_call)
+        base_cwd = tool_cwd or self.worktree_root
+        mcp = _extract_mcp_call(tool_call)
+        is_file_mutation = mcp is None and (
+            kind in {"edit", "write", "delete"}
+            or name in (_MUTATING_TOOL_NAMES - {"run_command", "bash", "shell", "terminal"})
+        )
+        is_shell = mcp is None and (
+            kind == "execute"
+            or name in {"run_command", "bash", "shell", "terminal"}
+            or _has_explicit_command_input(tool_call)
+        )
+
+        # ── Universal sensitive-credential hard floor (all modes, escalation=None) ──
+        if tool_cwd is not None and _is_sensitive_path(str(tool_cwd)):
+            return self._hard_deny(options, f"Blocked tool running in sensitive directory: {tool_cwd.name}")
+
+        paths = _extract_tool_paths(tool_call)
+        for p in paths:
+            if _is_sensitive_path(p, base_cwd=base_cwd):
+                return self._hard_deny(options, f"Blocked access to sensitive path: {Path(p).name}")
+            if is_file_mutation and _is_write_protected_path(p, base_cwd=base_cwd):
+                return self._hard_deny(options, f"Blocked write to protected/sensitive file: {Path(p).name}")
+
+        if mcp is not None:
+            server, tool, call_args = mcp
+            if server == "momo" and tool == "momo_read_daily_evidence":
+                return self._hard_deny(
+                    options,
+                    "MCP tool 'momo/momo_read_daily_evidence' is restricted to active Dream review sessions.",
+                )
+            if server == "momo":
+                for nb_key in ("path", "from_path", "to_path"):
+                    nb_val = call_args.get(nb_key)
+                    if isinstance(nb_val, str) and nb_val.strip() and _is_sensitive_path(nb_val, base_cwd=base_cwd):
+                        return self._hard_deny(options, f"Blocked sensitive notebook path: {Path(nb_val).name}")
+            else:
+                for p in _extract_paths_from_mapping(call_args):
+                    if _is_sensitive_path(p, base_cwd=base_cwd):
+                        return self._hard_deny(options, f"Blocked MCP access to sensitive path: {Path(p).name}")
+
+        cmd = ""
+        if is_shell:
+            cmd = _extract_command_line(tool_call)
+            if not cmd:
+                return self._hard_deny(options, "Empty shell command denied.")
+            if _command_touches_sensitive_path(cmd, base_cwd=base_cwd):
+                return self._hard_deny(
+                    options,
+                    "Blocked command referencing protected/sensitive path or git internals.",
+                )
+
+        # ── Mode 1: codex_parity (default foreground interactive chat tier) ─────────
+        if self.mode == "codex_parity":
+            return self._allow_once(
+                options,
+                f"Interactive chat (codex_parity) permitted non-sensitive tool '{name or kind or 'tool'}' once.",
+            )
+
+        # ── Mode 2: confirm_destructive (smooth routine ops, escalate irreversible) ─
+        if mcp is not None:
+            server, tool, _ = mcp
+            if server == "momo":
+                if tool in (MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS):
+                    return self._allow_once(options, f"MoMo host MCP tool '{tool}' permitted.")
+                if self.allow_momo_cli_writes and tool in MOMO_MCP_WRITE_TOOLS:
+                    return self._allow_once(options, f"MoMo host MCP write tool '{tool}' permitted.")
+            mcp_target = f"mcp:{server}/{tool}"
+            if granted := self._try_consume_grant(mcp_target, options):
+                return granted
+            return self._deny_with_escalation(
+                tool_call=tool_call,
+                options=options,
+                reason=f"MCP tool '{server}/{tool}' is outside MoMo allowlist and requires confirmation.",
+                command_or_path=mcp_target,
+            )
+
+        if is_file_mutation:
+            if not paths:
+                return self._hard_deny(options, "Mutation tool omitted target path; denied for safety.")
+            outside_paths = [p for p in paths if not _path_is_within(p, self.worktree_root, base_cwd=base_cwd)]
+            if outside_paths:
+                if granted := self._try_consume_all_grants(outside_paths, options):
+                    return granted
+                missing = next((p for p in outside_paths if not self._has_grant(p)), outside_paths[0])
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason=f"Write outside workspace requires confirmation: {missing}",
+                    command_or_path=missing,
+                )
+            return self._allow_once(options, "File mutation within workspace permitted.")
+
+        if is_shell:
+            if _EXTERNAL_OR_DESTRUCTIVE_RE.search(cmd) or _CURL_MUTATING_RE.search(cmd):
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason="External or irreversible command requires explicit user confirmation.",
+                    command_or_path=cmd,
+                )
+            if _RM_DESTRUCTIVE_RE.search(cmd):
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason="Destructive recursive delete requires explicit user confirmation.",
+                    command_or_path=cmd,
+                )
+            if _is_mutating_external_cli(cmd):
+                if granted := self._try_consume_grant(cmd, options):
+                    return granted
+                return self._deny_with_escalation(
+                    tool_call=tool_call,
+                    options=options,
+                    reason="External write CLI command requires explicit user confirmation.",
+                    command_or_path=cmd,
+                )
+            return self._allow_once(options, "Interactive chat (confirm_destructive) permitted local command once.")
+
+        return self._allow_once(
+            options,
+            f"Interactive chat (confirm_destructive) permitted non-destructive tool '{name or kind or 'tool'}' once.",
+        )
+
+
+def build_chat_policy(
+    worktree_root: Path,
+    *,
+    mode: str | None = None,
+    momo_cli_path: Path | None = None,
+    allowed_read_roots: Sequence[Path] = (),
+    allow_momo_cli_writes: bool = True,
+    allow_agy_runtime_cache_reads: bool = True,
+    agy_home_dir: Path | None = None,
+    grant_store: OneTimeGrantStore | None = None,
+    scope_id: str = "",
+) -> PermissionPolicy:
+    """Construct the configured foreground chat `PermissionPolicy` (`codex_parity` | `confirm_destructive` | `strict`)."""
+    resolved_mode, _ = normalize_chat_permission_mode(mode)
+    if resolved_mode == "strict":
+        return ScopedWorktreePolicy(
+            worktree_root,
+            momo_cli_path=momo_cli_path,
+            allowed_read_roots=allowed_read_roots,
+            allow_momo_cli_writes=allow_momo_cli_writes,
+            allow_agy_runtime_cache_reads=allow_agy_runtime_cache_reads,
+            agy_home_dir=agy_home_dir,
+            grant_store=grant_store,
+            scope_id=scope_id,
+        )
+    return InteractiveChatPolicy(
+        worktree_root,
+        mode=resolved_mode,
+        momo_cli_path=momo_cli_path,
+        allowed_read_roots=allowed_read_roots,
+        allow_momo_cli_writes=allow_momo_cli_writes,
+        grant_store=grant_store,
+        scope_id=scope_id,
+    )
 
 
 _MD_CONTAINER_MARKERS_RE = re.compile(r"^(?:[ ]{0,3}(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*")

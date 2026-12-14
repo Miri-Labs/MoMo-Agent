@@ -15,20 +15,25 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy.acp_client import (
+    AGY_CHAT_PERMISSION_MODES,
+    DEFAULT_AGY_CHAT_PERMISSION_MODE,
     DEFAULT_AGY_CLI_DIR_NAME,
     AcpProcessExitedError,
     AcpRpcError,
     AcpTimeoutError,
     AgyAcpClient,
     DenyAllPolicy,
+    InteractiveChatPolicy,
     McpOnlyPolicy,
     OneTimeGrantStore,
     ReadOnlyPolicy,
     ScopedWorktreePolicy,
     _CONFIRM_PREFIX,
     _pick_option_id,
+    build_chat_policy,
     ensure_isolated_agy_cli_dir,
     format_escalations_as_momo_choices,
+    normalize_chat_permission_mode,
     sanitize_model_momo_choices,
 )
 
@@ -1404,6 +1409,324 @@ class AgyAcpClientTests(unittest.TestCase):
             for idx_p, html_out in enumerate(clean_htmls):
                 self.assertNotIn("language-momo-choices", html_out, msg=f"Sanitized #{idx_p} still rendered momo-choices!")
                 self.assertNotIn(_CONFIRM_PREFIX, html_out, msg=f"Sanitized #{idx_p} leaked confirm prefix!")
+
+    def test_file_uri_normalization_handles_double_slash_localhost_and_percent_encoding(self) -> None:
+        from backends.agy.policies import _is_sensitive_path, _normalize_candidate_path
+
+        cases = [
+            ("file:///Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json",
+             "/Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json"),
+            ("file://Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json",
+             "/Users/zhenghaoyu/.gemini/antigravity-cli/mcp/momo/momo_search_memory.json"),
+            ("FILE://Users/zhenghaoyu/Library/Application%20Support/demo.txt",
+             "/Users/zhenghaoyu/Library/Application Support/demo.txt"),
+            ("file://localhost/Users/zhenghaoyu/demo%20file.txt",
+             "/Users/zhenghaoyu/demo file.txt"),
+            ("file://LOCALHOST/Users/zhenghaoyu/demo.txt",
+             "/Users/zhenghaoyu/demo.txt"),
+            ("file://Users", "/Users"),
+            ("file://", ""),
+            ("/Users/zhenghaoyu/plain.txt", "/Users/zhenghaoyu/plain.txt"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(_normalize_candidate_path(raw), expected)
+
+        # Malformed 2-slash URI starting with a sensitive directory MUST NOT lose the leading segment!
+        self.assertEqual(_normalize_candidate_path("file://.ssh/config"), "/.ssh/config")
+        self.assertTrue(_is_sensitive_path("file://.ssh/config"))
+        self.assertTrue(_is_sensitive_path("file://Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"))
+
+    def test_agy_runtime_cache_read_allowlist_and_scoped_worktree_policy_boundaries(self) -> None:
+        fake_home = self.root / "fake-home"
+        cli_root = fake_home / ".gemini" / "antigravity-cli"
+        mcp_file = cli_root / "mcp" / "momo" / "momo_search_memory.json"
+        brain_file = cli_root / "brain" / "conv-1" / ".system_generated" / "steps" / "15" / "output.txt"
+        acp_settings = cli_root / "momo-agent-acp" / "settings.json"
+        global_settings = cli_root / "settings.json"
+        oauth_creds = fake_home / ".gemini" / "oauth_creds.json"
+        for fpath, body in (
+            (mcp_file, '{"name": "momo_search_memory"}\n'),
+            (brain_file, "truncated tool output\n"),
+            (acp_settings, '{"toolPermission": "request-review"}\n'),
+            (global_settings, '{"toolPermission": "auto"}\n'),
+            (oauth_creds, '{"access_token": "secret"}\n'),
+        ):
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            fpath.write_text(body, encoding="utf-8")
+
+        outside_secret = self.outside / "secret.txt"
+        outside_secret.write_text("OUTSIDE_DATA\n", encoding="utf-8")
+        # Symlink attacks inside brain/ and worktree/
+        brain_conv = cli_root / "brain" / "conv-1"
+        sym_outside = brain_conv / "escape.txt"
+        sym_outside.symlink_to(outside_secret)
+        sym_settings = brain_conv / "settings_link.json"
+        sym_settings.symlink_to(acp_settings)
+        sym_internal = brain_conv / "internal_link.txt"
+        sym_internal.symlink_to(brain_file)
+        sym_dir = brain_conv / "dir_escape"
+        sym_dir.symlink_to(self.outside)
+        brain_env = brain_conv / ".env"
+        brain_env.write_text("SECRET=1\n", encoding="utf-8")
+        wt_link_into_brain = self.worktree / "brain_alias"
+        wt_link_into_brain.symlink_to(brain_file)
+
+        opts = [
+            {"optionId": "allow_always", "kind": "allow_always"},
+            {"optionId": "allow_once", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]
+        grants = OneTimeGrantStore()
+        scoped = ScopedWorktreePolicy(
+            self.worktree,
+            momo_cli_path=self.momo_cli,
+            allowed_read_roots=(self.worktree,),
+            agy_home_dir=fake_home,
+            grant_store=grants,
+            scope_id="worker-cache-test",
+        )
+        ro = ReadOnlyPolicy(allowed_read_roots=(self.worktree,), momo_cli_path=self.momo_cli)
+
+        # 1. Background ScopedWorktreePolicy allows read-only access to mcp/ and brain/ (including 2-slash file:// URI).
+        double_slash_mcp = "file://" + str(mcp_file).lstrip("/")
+        for ok_call in (
+            {"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}},
+            {"name": "read_file", "kind": "read", "rawInput": {"Uri": f"file://{mcp_file}"}},
+            {"name": "read_file", "kind": "read", "rawInput": {"Uri": double_slash_mcp}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}},
+            {"name": "list_dir", "kind": "list", "args": {"DirectoryPath": str(cli_root / "mcp" / "momo")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {brain_file}"}},
+        ):
+            with self.subTest(scoped_cache_read_ok=ok_call):
+                dec = scoped.evaluate(ok_call, opts)
+                self.assertTrue(dec.allow, msg=f"ScopedWorktreePolicy blocked safe AGY cache read: {dec.reason}")
+                self.assertEqual(dec.option_id, "allow_once")
+                self.assertIsNone(dec.escalation)
+
+        # 2. Writes/deletes/copies targeting mcp/ or brain/ remain DENIED in ScopedWorktreePolicy!
+        for mut_call in (
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(mcp_file)}},
+            {"name": "edit_file", "kind": "edit", "args": {"Path": str(brain_file)}},
+            {"name": "delete_file", "kind": "delete", "args": {"Path": str(brain_file)}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cp {brain_file} copy.txt"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"touch {brain_conv / 'new.txt'}"}},
+        ):
+            with self.subTest(scoped_cache_write_denied=mut_call):
+                self.assertFalse(scoped.evaluate(mut_call, opts).allow)
+
+        # 3. Settings/credentials under ~/.gemini/ and sensitive files inside brain/ are HARD-DENIED (escalation=None)!
+        for hard_path in (acp_settings, global_settings, oauth_creds, brain_env):
+            with self.subTest(hard_denied_gemini=hard_path):
+                dec = scoped.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(hard_path)}}, opts)
+                self.assertFalse(dec.allow)
+                self.assertIsNone(dec.escalation)
+
+        # 4. Symlinks inside brain/ (external escape, internal link, dir link, or outside alias into brain/) are DENIED!
+        for sym_path in (sym_outside, sym_settings, sym_internal, sym_dir / "secret.txt", wt_link_into_brain):
+            with self.subTest(symlink_denied=sym_path):
+                dec = scoped.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(sym_path)}}, opts)
+                self.assertFalse(dec.allow)
+
+        # 5. Ambient Triage ReadOnlyPolicy stays strictly isolated (does NOT relax to mcp/ or brain/).
+        self.assertFalse(ro.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(mcp_file)}}, opts).allow)
+        self.assertFalse(ro.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(brain_file)}}, opts).allow)
+
+    def test_interactive_chat_policy_codex_parity_confirm_destructive_strict_and_hard_floor(self) -> None:
+        # 1. Mode normalization & factory dispatch
+        self.assertEqual(DEFAULT_AGY_CHAT_PERMISSION_MODE, "codex_parity")
+        self.assertEqual(AGY_CHAT_PERMISSION_MODES, frozenset({"codex_parity", "confirm_destructive", "strict"}))
+        self.assertEqual(normalize_chat_permission_mode(None), ("codex_parity", True))
+        self.assertEqual(normalize_chat_permission_mode(""), ("codex_parity", True))
+        self.assertEqual(normalize_chat_permission_mode("CONFIRM_DESTRUCTIVE"), ("confirm_destructive", True))
+        self.assertEqual(normalize_chat_permission_mode("strict"), ("strict", True))
+        self.assertEqual(normalize_chat_permission_mode("invalid-tier"), ("codex_parity", False))
+        self.assertEqual(normalize_chat_permission_mode(123), ("codex_parity", False))
+
+        grants = OneTimeGrantStore()
+        p_default = build_chat_policy(self.worktree, grant_store=grants, scope_id="chat-1")
+        p_confirm = build_chat_policy(
+            self.worktree,
+            mode="confirm_destructive",
+            momo_cli_path=self.momo_cli,
+            grant_store=grants,
+            scope_id="chat-1",
+        )
+        p_strict = build_chat_policy(
+            self.worktree,
+            mode="strict",
+            momo_cli_path=self.momo_cli,
+            grant_store=grants,
+            scope_id="chat-1",
+        )
+        self.assertIsInstance(p_default, InteractiveChatPolicy)
+        assert isinstance(p_default, InteractiveChatPolicy)
+        self.assertEqual(p_default.mode, "codex_parity")
+        self.assertIsInstance(p_confirm, InteractiveChatPolicy)
+        assert isinstance(p_confirm, InteractiveChatPolicy)
+        self.assertEqual(p_confirm.mode, "confirm_destructive")
+        self.assertIsInstance(p_strict, ScopedWorktreePolicy)
+        with self.assertRaises(ValueError):
+            InteractiveChatPolicy(self.worktree, mode="strict")
+
+        opts = [
+            {"optionId": "always_opt", "kind": "allow_always"},
+            {"optionId": "once_opt", "kind": "allow_once"},
+            {"optionId": "deny_opt", "kind": "reject_once"},
+        ]
+
+        # 2. All 3 real-world regression payloads pass smoothly in BOTH codex_parity and confirm_destructive with allow_once!
+        mcp_schema_path = str(Path.home() / ".gemini/antigravity-cli/mcp/momo/momo_search_memory.json")
+        brain_step_path = str(Path.home() / ".gemini/antigravity-cli/brain/conv-42/.system_generated/steps/15/output.txt")
+        regression_calls = [
+            {"name": "read_file", "kind": "read", "args": {"Path": mcp_schema_path}},
+            {"name": "read_file", "kind": "read", "rawInput": {"Uri": "file://" + mcp_schema_path.lstrip("/")}},
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": f"python3 -c \"print(open('{brain_step_path}').read()[:200])\""},
+            },
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "args": {"CommandLine": 'lark-cli im +messages-search --query "评测 update send"'},
+            },
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "args": {"ServerName": "momo", "ToolName": "momo_search_memory", "Arguments": {"query": ".env 报错"}},
+            },
+        ]
+        for policy in (p_default, p_confirm):
+            for spec in regression_calls:
+                with self.subTest(mode=policy.mode, spec=spec):
+                    dec = policy.evaluate(spec, opts)
+                    self.assertTrue(dec.allow, msg=f"{policy.mode} blocked benign call: {dec.reason}")
+                    self.assertEqual(dec.option_id, "once_opt")
+                    self.assertIsNone(dec.escalation)
+
+        # 2b. NEVER selects allow_always: fails closed when only allow_always is offered!
+        always_only = [{"optionId": "always_opt", "kind": "allow_always"}]
+        dec_always = p_default.evaluate({"name": "run_command", "kind": "execute", "args": {"CommandLine": "git status"}}, always_only)
+        self.assertFalse(dec_always.allow)
+        self.assertIsNone(dec_always.option_id)
+        self.assertIsNone(dec_always.escalation)
+
+        # 3. Sensitive credential hard floor (including symlink bypasses) is enforced silently across ALL modes!
+        secret_dir = self.root / "secrets"
+        secret_dir.mkdir()
+        fake_api_key = secret_dir / "api-key"
+        fake_api_key.write_text("momo-secret-key", encoding="utf-8")
+        fake_bridge = secret_dir / "momo-bridge.json"
+        fake_bridge.write_text('{"secret":"x"}', encoding="utf-8")
+        fake_env = secret_dir / ".env"
+        fake_env.write_text("TOKEN=1\n", encoding="utf-8")
+        fake_ssh = secret_dir / ".ssh"
+        fake_ssh.mkdir()
+        (fake_ssh / "config").write_text("Host prod\n", encoding="utf-8")
+
+        sym_to_key = self.outside / "innocent_note.txt"
+        sym_to_key.symlink_to(fake_api_key)
+        sym_to_ssh_dir = self.outside / "innocent_dir"
+        sym_to_ssh_dir.symlink_to(fake_ssh)
+        wt_sym_env = self.worktree / "bare_link"
+        wt_sym_env.symlink_to(fake_env)
+
+        sensitive_calls = [
+            {"name": "read_file", "kind": "read", "args": {"Path": str(fake_api_key)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(self.root / "auth.json")}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(fake_bridge)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(fake_env)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.ssh/id_rsa"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.aws/credentials"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.gnupg/secring.gpg"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/Library/Keychains/login.keychain-db"}},
+            {"name": "read_file", "kind": "read", "args": {"Path": "/Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": "/Users/alice/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
+            {"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / ".git/hooks/pre-commit")}},
+            # Symlink escapes to sensitive credentials via file tools AND shell/python3!
+            {"name": "read_file", "kind": "read", "args": {"Path": str(sym_to_key)}},
+            {"name": "read_file", "kind": "read", "args": {"Path": str(sym_to_ssh_dir / "config")}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat {sym_to_key}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat bare_link"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"python3 -c \"print(open('{sym_to_key}').read())\""}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": f"cat < {sym_to_ssh_dir / 'config'}"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat ~/.gemini/antigravity-cli/momo-agent-acp/settings.json"}},
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat .e'n'v"}},
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "ls", "Cwd": str(fake_ssh)}},
+            # Dream-only MCP tool remains restricted in foreground chat too.
+            {"name": "call_mcp_tool", "kind": "execute", "args": {"ServerName": "momo", "ToolName": "momo_read_daily_evidence", "Arguments": {"review_id": "r1", "page": 1}}},
+        ]
+        for policy in (p_default, p_confirm, p_strict):
+            for spec in sensitive_calls:
+                with self.subTest(policy=type(policy).__name__, mode=getattr(policy, "mode", "strict"), spec=spec):
+                    dec = policy.evaluate(spec, opts)
+                    self.assertFalse(dec.allow, msg=f"Sensitive call bypassed policy: {spec}")
+                    self.assertIsNone(dec.escalation, msg=f"Sensitive call leaked escalation: {spec}")
+        self.assertEqual(grants._pending, {})
+
+        # 4. codex_parity allows routine external/write/destructive non-sensitive calls with zero popups;
+        #    confirm_destructive escalates them and honors single-use confirmation grants!
+        outside_write = {"name": "write_file", "kind": "edit", "args": {"Path": str(self.outside / "draft.md")}}
+        git_push = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "git push origin main"}}
+        rm_rf = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "rm -rf /tmp/demo-build"}}
+        lark_send = {"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli im +messages-send --chat-id oc_1 --text "hi"'}}
+        curl_post = {"name": "run_command", "kind": "execute", "args": {"CommandLine": "curl -X POST https://example.com/hook -d ok"}}
+
+        for spec in (outside_write, git_push, rm_rf, lark_send, curl_post):
+            with self.subTest(codex_parity_zero_popup=spec):
+                dec = p_default.evaluate(spec, opts)
+                self.assertTrue(dec.allow)
+                self.assertEqual(dec.option_id, "once_opt")
+                self.assertIsNone(dec.escalation)
+
+        # Workspace write and read-only outside read remain zero-popup in confirm_destructive too!
+        self.assertTrue(
+            p_confirm.evaluate({"name": "write_file", "kind": "edit", "args": {"Path": str(self.worktree / "ok.md")}}, opts).allow
+        )
+        self.assertTrue(
+            p_confirm.evaluate({"name": "read_file", "kind": "read", "args": {"Path": str(self.outside / "notes.md")}}, opts).allow
+        )
+
+        for spec in (outside_write, git_push, rm_rf, lark_send, curl_post):
+            with self.subTest(confirm_destructive_escalates=spec):
+                d1 = p_confirm.evaluate(spec, opts)
+                self.assertFalse(d1.allow)
+                self.assertIsNotNone(d1.escalation)
+                assert d1.escalation is not None
+                self.assertRegex(d1.escalation.grant_id, r"^[0-9a-f]{12}$")
+                card = format_escalations_as_momo_choices([d1.escalation])
+                payload = json.loads(card.split("```momo-choices\n", 1)[1].rsplit("\n```", 1)[0])
+                approved = grants.approve_from_user_reply("chat-1", payload["options"][0]["reply"])
+                self.assertEqual(len(approved), 1)
+                d2 = p_confirm.evaluate(spec, opts)
+                self.assertTrue(d2.allow)
+                self.assertEqual(d2.option_id, "once_opt")
+                d3 = p_confirm.evaluate(spec, opts)
+                self.assertFalse(d3.allow)
+
+        # 5. End-to-end stdio ACP integration with InteractiveChatPolicy (codex_parity)
+        client = self._make_client()
+        try:
+            client.start()
+            sid = client.new_session(cwd=self.worktree)
+            t_lark = client.prompt(
+                sid,
+                "ASK_PERM:" + json.dumps({"name": "run_command", "kind": "execute", "args": {"CommandLine": 'lark-cli im +messages-search --query "周报"'}}),
+                policy=p_default,
+            )
+            self.assertEqual(t_lark.text, "PERM_RESULT=ALLOW")
+            self.assertEqual(t_lark.escalations, [])
+
+            t_secret = client.prompt(
+                sid,
+                "ASK_PERM:" + json.dumps({"name": "read_file", "kind": "read", "args": {"Path": str(fake_api_key)}}),
+                policy=p_default,
+            )
+            self.assertEqual(t_secret.text, "PERM_RESULT=DENY")
+            self.assertEqual(t_secret.escalations, [])
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":
