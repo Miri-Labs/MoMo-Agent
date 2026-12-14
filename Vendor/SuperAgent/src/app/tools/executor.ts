@@ -124,10 +124,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             || host.store.triggers.disposition(answer)?.handbacks?.some(item => item.ticketId === ticketId))) {
             throw new Error('reply_to_trigger_id must identify a follow-up read by this worker')
           }
+          const autoWaitingAnswer = explicitChat && args.state === 'waiting' && !waiting && !answer
+            ? resultTriggerId(active) : undefined
+          const effectiveAnswer = answer ?? autoWaitingAnswer
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(chatResult && args.state === 'failed' ? { finalFailure: true } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(answer && (!chatResult || separate) ? { answers: answer } : {}) }
+            ...(effectiveAnswer && (!chatResult || separate) ? { answers: effectiveAnswer } : {}) }
           const updated = host.engine.report(ticketId, report)
           // Commit the final reply with the report. Engine.reply() persists chatResultReplyId and updatedAt inside this transaction.
           if (args.result_text) {
