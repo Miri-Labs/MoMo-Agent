@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from backends.protocols import ModelSetupError
-from backends.registry import read_configured_model, read_configured_provider
+from backends.registry import read_configured_provider
 from provider_notice import (
     background_provider_hold,
     background_provider_request,
@@ -60,7 +60,7 @@ SCENE_MEMORY_MCP_TOOLS: frozenset[str] = frozenset({
 })
 
 DEFAULT_SCENE_TIMEOUT = 90.0
-DEFAULT_IMAGE_TIMEOUT = 180.0
+DEFAULT_IMAGE_TIMEOUT = 300.0
 DEFAULT_MAX_SCENE_MEMORY_CALLS = 6
 DEFAULT_AVAILABILITY_CACHE_TTL = 45.0
 _NEGATIVE_AVAILABILITY_CACHE_TTL = 10.0
@@ -472,6 +472,19 @@ def _extract_candidate_paths_from_turn(turn: AcpTurnResult, *, slug: str = "") -
     return candidates
 
 
+def _sort_brain_paths_newest_first(paths: Sequence[Path]) -> list[Path]:
+    """Order candidate brain artifacts newest mtime first (lexical tie-breaker so `_v2` beats `_v1`)."""
+
+    def _sort_key(p: Path) -> tuple[int, str]:
+        try:
+            mtime_ns = p.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        return (mtime_ns, p.name)
+
+    return sorted(paths, key=_sort_key, reverse=True)
+
+
 def _scan_new_brain_images(
     snapshot: _BrainSnapshot,
     *,
@@ -543,20 +556,18 @@ def _scan_new_brain_images(
     if not owned_candidates:
         return []
 
-    # Prefer unique per-turn slug match first.
+    # Prefer per-turn slug matches first, ordered newest mtime first so final redraws (`v2`) beat earlier drafts (`v1`).
     if clean_slug:
         slug_matches = [p for p in owned_candidates if clean_slug in p.name]
-        if len(slug_matches) == 1:
-            return slug_matches
-        if len(slug_matches) > 1:
-            return []
+        if slug_matches:
+            return _sort_brain_paths_newest_first(slug_matches)
 
-    # Otherwise accept only a single newly created file strictly inside an owned session/subagent dir.
+    # Otherwise accept newly created files strictly inside an owned session/subagent dir (newest first).
     owned_dir_matches = [
         p for p in owned_candidates if p.relative_to(snapshot.root).parts[0] in effective_owned
     ]
-    if len(owned_dir_matches) == 1:
-        return owned_dir_matches
+    if owned_dir_matches:
+        return _sort_brain_paths_newest_first(owned_dir_matches)
 
     return []
 
@@ -728,6 +739,98 @@ def _open_verified_brain_image(
     return raw_bytes
 
 
+def _unlink_verified_brain_draft(
+    draft_path: Path,
+    snapshot: _BrainSnapshot,
+    *,
+    slug: str,
+    owned_dirs: Collection[str] = (),
+) -> bool:
+    """TOCTOU-safe dir_fd + O_NOFOLLOW + (dev, ino)-verified unlink of one turn-owned slug draft."""
+    clean_slug = str(slug or "").strip()
+    if (
+        not clean_slug
+        or "/" in clean_slug
+        or "\\" in clean_slug
+        or "\x00" in clean_slug
+        or ".." in clean_slug
+        or clean_slug not in draft_path.name
+    ):
+        return False
+    if not draft_path.is_relative_to(snapshot.root):
+        return False
+    if not _is_turn_owned_brain_path(draft_path, snapshot.root, slug=clean_slug, owned_dirs=owned_dirs):
+        return False
+    if draft_path in snapshot.existing_paths:
+        return False
+
+    rel = draft_path.relative_to(snapshot.root)
+    if len(rel.parts) < 2 or any(part.startswith(".") for part in rel.parts):
+        return False
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    parent_fd = -1
+    file_fd = -1
+    leaf_name = rel.parts[-1]
+    try:
+        parent_fd = os.open(str(snapshot.root), dir_flags)
+        for part in rel.parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+            old_fd = parent_fd
+            parent_fd = next_fd
+            with contextlib.suppress(OSError):
+                os.close(old_fd)
+
+        file_fd = os.open(leaf_name, file_flags, dir_fd=parent_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if (st.st_dev, st.st_ino) in snapshot.existing_inodes:
+            return False
+        if st.st_mtime < snapshot.started_at - _MTIME_SKEW_SECONDS:
+            return False
+        verified_dev_ino = (st.st_dev, st.st_ino)
+        os.close(file_fd)
+        file_fd = -1
+
+        st_now = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISREG(st_now.st_mode) and (st_now.st_dev, st_now.st_ino) == verified_dev_ino:
+            os.unlink(leaf_name, dir_fd=parent_fd)
+            return True
+        return False
+    except OSError:
+        return False
+    finally:
+        if file_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(file_fd)
+        if parent_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
+
+
+def _cleanup_turn_owned_slug_drafts(
+    snapshot: _BrainSnapshot,
+    *,
+    slug: str,
+    owned_dirs: Collection[str] = (),
+) -> int:
+    """Best-effort safely unlink any leftover newly-created turn-owned draft files matching `slug`."""
+    clean_slug = str(slug or "").strip()
+    if not clean_slug or "/" in clean_slug or "\\" in clean_slug or "\x00" in clean_slug or ".." in clean_slug:
+        return 0
+    removed = 0
+    with contextlib.suppress(Exception):
+        candidates = _scan_new_brain_images(snapshot, owned_dirs=owned_dirs, slug=clean_slug)
+        for cand in candidates:
+            if clean_slug not in cand.name:
+                continue
+            if _unlink_verified_brain_draft(cand, snapshot, slug=clean_slug, owned_dirs=owned_dirs):
+                removed += 1
+    return removed
+
+
 def _read_decode_and_cleanup_brain_image(
     verified_path: Path,
     snapshot: _BrainSnapshot,
@@ -864,10 +967,11 @@ class AgyIllustrationGenerator:
         self._local_cache: tuple[float, dict[str, Any]] | None = None
 
     def _resolve_model(self) -> str:
+        # Default outer orchestration to the fast/light Gemini model so we don't spend ~30s in high thinking
+        # just to dispatch `image-generator` or extract a scene brief, while preserving explicit overrides.
         if self._explicit_model:
             return self._explicit_model
-        _, cfg_model = read_configured_model(self.data)
-        return cfg_model or DEFAULT_ONESHOT_MODEL
+        return DEFAULT_ONESHOT_MODEL
 
     def _has_local_memory_index(self) -> bool:
         try:
@@ -1202,52 +1306,95 @@ class AgyIllustrationGenerator:
                 if remember_response is not None:
                     remember_response(f"agy:{sid}")
                 snapshot = _snapshot_brain_images(self._brain_root)
-                turn = client.prompt(
-                    sid,
-                    prompt_blocks,
-                    policy=policy,
-                    timeout=self._image_timeout,
-                    stop=stop,
-                )
+                live_updates: list[dict[str, Any]] = []
+                live_tool_calls: list[dict[str, Any]] = []
+                live_lock = threading.Lock()
 
-                owned_dirs = _extract_owned_brain_dirs(sid, turn)
-                raw_candidates = _extract_candidate_paths_from_turn(turn, slug=slug)
-                fallback_candidates = _scan_new_brain_images(
-                    snapshot,
-                    owned_dirs=owned_dirs,
-                    slug=slug,
-                )
-                ordered: list[str | Path] = list(raw_candidates)
-                seen_norm = {_normalize_path_str(str(p)) for p in ordered}
-                for fb in fallback_candidates:
-                    fb_str = str(fb)
-                    if fb_str not in seen_norm:
-                        seen_norm.add(fb_str)
-                        ordered.append(fb)
+                def _on_update(su: dict[str, Any]) -> None:
+                    if not isinstance(su, dict):
+                        return
+                    utype = str(su.get("sessionUpdate") or "").strip().lower()
+                    with live_lock:
+                        live_updates.append(su)
+                        if utype in {"tool_call", "tool_call_update"}:
+                            live_tool_calls.append(su)
 
-                last_error = "image-generator did not produce a valid image path"
-                for cand in ordered:
+                owned_dirs: set[str] = set(_normalize_owned_dirs((), session_id=sid))
+                timed_out_exc: AcpTimeoutError | None = None
+                try:
                     try:
-                        verified = _validate_brain_image_path(
-                            cand,
+                        turn = client.prompt(
+                            sid,
+                            prompt_blocks,
+                            policy=policy,
+                            timeout=self._image_timeout,
+                            stop=stop,
+                            on_update=_on_update,
+                        )
+                    except AcpTimeoutError as exc:
+                        with live_lock:
+                            partial_turn = AcpTurnResult(
+                                text="",
+                                stop_reason="timeout",
+                                tool_calls=list(live_tool_calls),
+                                updates=list(live_updates),
+                            )
+                        owned_dirs = _extract_owned_brain_dirs(sid, partial_turn)
+                        if stop is not None and stop.is_set():
+                            raise
+                        timed_out_exc = exc
+                        turn = partial_turn
+
+                    owned_dirs = _extract_owned_brain_dirs(sid, turn)
+                    raw_candidates = _extract_candidate_paths_from_turn(turn, slug=slug)
+                    fallback_candidates = _scan_new_brain_images(
+                        snapshot,
+                        owned_dirs=owned_dirs,
+                        slug=slug,
+                    )
+                    ordered: list[str | Path] = list(raw_candidates)
+                    seen_norm = {_normalize_path_str(str(p)) for p in ordered}
+                    for fb in fallback_candidates:
+                        fb_str = str(fb)
+                        if fb_str not in seen_norm:
+                            seen_norm.add(fb_str)
+                            ordered.append(fb)
+
+                    last_error = "image-generator did not produce a valid image path"
+                    for cand in ordered:
+                        try:
+                            verified = _validate_brain_image_path(
+                                cand,
+                                snapshot,
+                                slug=slug,
+                                owned_dirs=owned_dirs,
+                            )
+                        except ValueError as exc:
+                            last_error = str(exc)
+                            continue
+                        try:
+                            return _read_decode_and_cleanup_brain_image(
+                                verified,
+                                snapshot,
+                                slug=slug,
+                                owned_dirs=owned_dirs,
+                            )
+                        except Exception as exc:
+                            last_error = f"Generated image failed decode verification: {exc}"
+                            continue
+
+                    if timed_out_exc is not None:
+                        raise ImageRejected(
+                            f"AGY image generation timed out after {self._image_timeout:.0f}s with no valid image"
+                        ) from timed_out_exc
+                    raise ImageRejected(f"AGY image generation returned no valid image ({last_error})")
+                finally:
+                    if slug:
+                        _cleanup_turn_owned_slug_drafts(
                             snapshot,
                             slug=slug,
                             owned_dirs=owned_dirs,
                         )
-                    except ValueError as exc:
-                        last_error = str(exc)
-                        continue
-                    try:
-                        return _read_decode_and_cleanup_brain_image(
-                            verified,
-                            snapshot,
-                            slug=slug,
-                            owned_dirs=owned_dirs,
-                        )
-                    except Exception as exc:
-                        raise ImageRejected(f"Generated image failed decode verification: {exc}") from exc
-
-                raise ImageRejected(f"AGY image generation returned no valid image ({last_error})")
 
             return self._run_ephemeral_acp(
                 _exec,
@@ -1289,6 +1436,7 @@ class AgyIllustrationGenerator:
                     "- 1:1 square (1024x1024), pure flat solid #FFFFFF outer background, zero text/labels/borders.\n"
                     "- Match the attached MoMo character reference silhouette and editorial spot-sticker style board.\n"
                     f"- Include filename hint `{slug}` in your image-generator brief.\n"
+                    "- Instruct `image-generator` to deliver one clean final image directly without excessive redraw loops (at most one quick revision if clearly defective).\n"
                     "Do NOT run any shell commands (no sips/cp/mv/ls), do NOT write/edit files, and do NOT invoke any other tools. "
                     "Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
                     "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
@@ -1346,6 +1494,7 @@ class AgyIllustrationGenerator:
             "- 3:2 landscape (1536x1024), full-bleed edge-to-edge opaque editorial magazine cover.\n"
             "- STRICT TEXT BAN: zero letters, words, Chinese characters, numbers, dates, captions, watermarks, or borders.\n"
             f"- Include filename hint `{slug}` in your image-generator brief.\n"
+            "- Instruct `image-generator` to deliver one clean final image directly without excessive redraw loops (at most one quick revision if clearly defective).\n"
             "Do NOT run any shell commands (no sips/cp/mv/ls), do NOT write/edit files, and do NOT invoke any other tools. "
             "Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
             "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."

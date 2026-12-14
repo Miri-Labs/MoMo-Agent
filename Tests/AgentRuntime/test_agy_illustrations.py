@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends import AutoBackend, IllustrationGenerator
 from backends.agy import (
+    DEFAULT_IMAGE_TIMEOUT,
     SCENE_MEMORY_MCP_TOOLS,
     AgyAcpClient,
     AgyAuthProvider,
@@ -29,9 +30,10 @@ from backends.agy import (
     ImageGeneratorOnlyPolicy,
     clear_availability_cache,
 )
-from backends.agy.acp_client import AcpTurnResult, ImageGeneratorOnlyPolicy as AcpReExportedImagePolicy
+from backends.agy.acp_client import AcpTimeoutError, AcpTurnResult, ImageGeneratorOnlyPolicy as AcpReExportedImagePolicy
 from backends.agy.illustrations import (
     _BrainSnapshot,
+    _cleanup_turn_owned_slug_drafts,
     _extract_candidate_paths_from_turn,
     _extract_owned_brain_dirs,
     _finalize_life_illustration_png,
@@ -41,8 +43,10 @@ from backends.agy.illustrations import (
     _read_decode_and_cleanup_brain_image,
     _scan_new_brain_images,
     _snapshot_brain_images,
+    _unlink_verified_brain_draft,
     _validate_brain_image_path,
 )
+from backends.agy.oneshot import DEFAULT_ONESHOT_MODEL
 from backends.protocols import AuthStatus, ModelSetupError, QuotaBucket, QuotaSnapshot
 from context_server import ContextService
 from context_store import ContextStore, digest
@@ -148,7 +152,7 @@ def mcp_call(sess, tool_name, arguments):
     with urllib.request.urlopen(req, timeout=10.0) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
-def save_test_image(path, size, *, cover=False, solid_white=False, solid_color=False):
+def save_test_image(path, size, *, cover=False, solid_white=False, solid_color=False, accent=(184, 201, 195)):
     path.parent.mkdir(parents=True, exist_ok=True)
     if solid_white:
         img = Image.new("RGB", size, (255, 255, 255))
@@ -164,7 +168,7 @@ def save_test_image(path, size, *, cover=False, solid_white=False, solid_color=F
         img = Image.new("RGB", size, (255, 255, 255))
         d = ImageDraw.Draw(img)
         w, h = size
-        d.ellipse((int(w * 0.24), int(h * 0.24), int(w * 0.76), int(h * 0.76)), fill=(184, 201, 195))
+        d.ellipse((int(w * 0.24), int(h * 0.24), int(w * 0.76), int(h * 0.76)), fill=accent)
         d.ellipse((int(w * 0.36), int(h * 0.36), int(w * 0.64), int(h * 0.64)), fill=(250, 249, 245))
         d.ellipse((int(w * 0.45), int(h * 0.46), int(w * 0.48), int(h * 0.52)), fill=(22, 21, 20))
         d.ellipse((int(w * 0.52), int(h * 0.46), int(w * 0.55), int(h * 0.52)), fill=(22, 21, 20))
@@ -316,6 +320,78 @@ def handle_prompt(rid, params):
             out_path = BRAIN_ROOT / sid / f"{slug}_rect.jpg"
             save_test_image(out_path, (1200, 800))
             reply = json.dumps({"image_path": str(out_path)})
+        elif "TEST_V1_AND_V2_SUCCESS" in text:
+            v1_path = BRAIN_ROOT / sid / f"{slug}_v1.jpg"
+            v2_path = BRAIN_ROOT / sid / f"{slug}_v2.jpg"
+            save_test_image(v1_path, (1024, 1024), accent=(80, 180, 90))
+            save_test_image(v2_path, (1024, 1024), accent=(210, 90, 70))
+            now_t = time.time()
+            os.utime(v1_path, (now_t - 0.5, now_t - 0.5))
+            os.utime(v2_path, (now_t, now_t))
+            reply = json.dumps({"image_path": str(v2_path)})
+        elif "TEST_TIMEOUT_RECOVER_V2" in text:
+            foreign = BRAIN_ROOT / "user-own-session2" / "portrait.png"
+            save_test_image(foreign, (1024, 1024), accent=(40, 40, 220))
+            v1_path = BRAIN_ROOT / sid / f"{slug}_v1.jpg"
+            v2_path = BRAIN_ROOT / sid / f"{slug}_v2.jpg"
+            v3_corrupt = BRAIN_ROOT / sid / f"{slug}_v3.jpg"
+            save_test_image(v1_path, (1024, 1024), accent=(80, 180, 90))
+            save_test_image(v2_path, (1024, 1024), accent=(210, 90, 70))
+            v3_corrupt.write_bytes(b"TRUNCATED_PARTIAL_JPEG_" * 100)
+            now_t = time.time()
+            os.utime(v1_path, (now_t - 1.0, now_t - 1.0))
+            os.utime(v2_path, (now_t - 0.5, now_t - 0.5))
+            os.utime(v3_corrupt, (now_t, now_t))
+            # Hang until client hits wall-clock timeout!
+            time.sleep(30.0)
+            return
+        elif "TEST_TIMEOUT_SUBAGENT_DIR" in text:
+            foreign = BRAIN_ROOT / "user-own-session2" / "portrait.png"
+            save_test_image(foreign, (1024, 1024), accent=(40, 40, 220))
+            sub_dir = "subagent-timeout-77"
+            sub_img = BRAIN_ROOT / sub_dir / "render_final.jpg"
+            save_test_image(sub_img, (1024, 1024), accent=(210, 90, 70))
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-sub-timeout",
+                        "name": "invoke_subagent",
+                        "rawInput": {"TypeName": "image-generator", "Prompt": slug},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-sub-timeout",
+                        "status": "in_progress",
+                        "rawOutput": {"conversationId": sub_dir},
+                    },
+                },
+            })
+            time.sleep(30.0)
+            return
+        elif "TEST_TIMEOUT_NO_VALID_IMAGE" in text:
+            foreign = BRAIN_ROOT / "user-own-session2" / "portrait.png"
+            save_test_image(foreign, (1024, 1024), accent=(40, 40, 220))
+            partial = BRAIN_ROOT / sid / f"{slug}_partial.jpg"
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_bytes(b"incomplete" * 40)
+            time.sleep(30.0)
+            return
+        elif "TEST_TIMEOUT_EXPLICIT_STOP" in text:
+            v1_path = BRAIN_ROOT / sid / f"{slug}_cancelled_v1.jpg"
+            save_test_image(v1_path, (1024, 1024), accent=(80, 180, 90))
+            time.sleep(30.0)
+            return
         elif "TEST_FALLBACK_SCAN" in text:
             # Also drop an uploaded media file inside hidden .user_uploaded to prove it's ignored!
             save_test_image(BRAIN_ROOT / sid / ".user_uploaded" / "uploaded_media_1.jpg", (768, 768))
@@ -1187,6 +1263,176 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
             service.server.shutdown()
             service.server.server_close()
             thread.join()
+
+    def test_fast_default_model_timeout_budget_recovery_safe_retry_and_draft_cleanup(self) -> None:
+        # 1. Default outer model resolves to DEFAULT_ONESHOT_MODEL even when config.yaml selects gemini-4-neon-high;
+        #    explicit model=... still overrides, and DEFAULT_IMAGE_TIMEOUT == 300.0.
+        self._set_provider("agy", "gemini-4-neon-high")
+        self.assertEqual(DEFAULT_IMAGE_TIMEOUT, 300.0)
+        gen_default = self._make_generator()
+        self.assertEqual(gen_default._resolve_model(), DEFAULT_ONESHOT_MODEL)
+        self.assertEqual(gen_default._image_timeout, 300.0)
+        gen_explicit = self._make_generator(model="gemini-4-neon-medium")
+        self.assertEqual(gen_explicit._resolve_model(), "gemini-4-neon-medium")
+
+        # 1b. Single-pass redraw guidance is included in both generate() and generate_reading_cover() prompts.
+        captured_prompts: list[str] = []
+
+        def _capture_turn(self_gen, *, system_prompt_append, prompt_blocks, slug, remember_response=None, stop=None):
+            if isinstance(prompt_blocks, str):
+                captured_prompts.append(prompt_blocks)
+            else:
+                captured_prompts.append(
+                    "\n".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict) and b.get("type") == "text")
+                )
+            with Image.open(io.BytesIO(_make_sticker_image_bytes())) as im:
+                return im.convert("RGBA")
+
+        with patch.object(AgyIllustrationGenerator, "_run_image_subagent_turn", autospec=True, side_effect=_capture_turn):
+            gen_default.generate("Test brief", "req-prompt", lambda _: None)
+            gen_default.generate_reading_cover(title="Test cover")
+        self.assertEqual(len(captured_prompts), 2)
+        for ptext in captured_prompts:
+            self.assertIn("without excessive redraw loops", ptext)
+
+        # Plant keeper file & concurrent foreign session image that MUST NEVER be deleted!
+        keeper = self.brain / "keeper-session" / "keep.png"
+        keeper.parent.mkdir(parents=True, exist_ok=True)
+        keeper.write_bytes(_make_sticker_image_bytes())
+        foreign_victim = self.brain / "user-own-session2" / "portrait.png"
+
+        # 2. Successful v2 render ALSO cleans up sibling v1 draft matching slug!
+        gen_ok = self._make_generator()
+        v2_png = gen_ok.generate("TEST_V1_AND_V2_SUCCESS", "req-v2", lambda _: None)
+        with Image.open(io.BytesIO(v2_png)) as img:
+            self.assertEqual(img.size, (1024, 1024))
+            # Accent ring at (300, 512) has v2 terracotta red (R > G), NOT v1 green!
+            r, g, b, a = img.getpixel((300, 512))
+            self.assertGreater(a, 200)
+            self.assertGreater(r, g + 40)
+        self.assertEqual([p for p in self.brain.rglob("momo_life_*") if p.is_file()], [])
+        self.assertTrue(keeper.is_file())
+
+        # 3. Simulated AcpTimeoutError WITH valid v2 (+ older v1 draft + corrupt partial v3 + foreign image):
+        #    recovers newest valid v2, cleans up v1/v2/v3 safely via dir_fd, and NEVER touches foreign image or keeper!
+        gen_fast_timeout = self._make_generator(image_timeout=0.6)
+        recovered_png = gen_fast_timeout.generate("TEST_TIMEOUT_RECOVER_V2", "req-to-v2", lambda _: None)
+        with Image.open(io.BytesIO(recovered_png)) as img:
+            self.assertEqual(img.size, (1024, 1024))
+            self.assertEqual(img.getpixel((0, 0))[3], 0)
+            r, g, b, a = img.getpixel((300, 512))
+            self.assertGreater(a, 200)
+            self.assertGreater(r, g + 40, "Recovery must select newer valid v2 over older v1 and skip corrupt v3")
+        self.assertEqual([p for p in self.brain.rglob("momo_life_*") if p.is_file()], [])
+        self.assertTrue(foreign_victim.is_file(), "Concurrent foreign session image MUST remain untouched!")
+        self.assertTrue(keeper.is_file())
+        foreign_victim.unlink()
+
+        # 3b. Simulated AcpTimeoutError WITH subagent conversationId emitted via live on_update (no slug in filename):
+        #     recovers subagent-owned image while leaving foreign session image untouched!
+        sub_recovered_png = gen_fast_timeout.generate("TEST_TIMEOUT_SUBAGENT_DIR", "req-to-sub", lambda _: None)
+        with Image.open(io.BytesIO(sub_recovered_png)) as img:
+            self.assertEqual(img.size, (1024, 1024))
+            self.assertEqual(img.getpixel((0, 0))[3], 0)
+        self.assertFalse((self.brain / "subagent-timeout-77" / "render_final.jpg").exists())
+        self.assertTrue(foreign_victim.is_file())
+        foreign_victim.unlink()
+
+        # 4. Simulated AcpTimeoutError WITHOUT valid turn-owned image:
+        #    cleans up leftover partial slug draft, preserves foreign image, raises ImageRejected(safe_to_retry=True),
+        #    and LifeIllustrations.advance() re-queues as 'pending' (NEVER permanently parked in 'needs_review')!
+        with self.assertRaises(ImageRejected) as to_ctx:
+            gen_fast_timeout.generate("TEST_TIMEOUT_NO_VALID_IMAGE", "req-to-empty", lambda _: None)
+        self.assertTrue(getattr(to_ctx.exception, "safe_to_retry", False))
+        self.assertIn("timed out", str(to_ctx.exception))
+        self.assertEqual([p for p in self.brain.rglob("momo_life_*") if p.is_file()], [])
+        self.assertTrue(foreign_victim.is_file())
+        foreign_victim.unlink()
+
+        # 4b. Explicit stop.set() during hung turn re-raises AcpTimeoutError immediately (no recovery/retry)
+        #     while still cleaning up turn-owned slug draft!
+        stop_ev = threading.Event()
+
+        def _trigger_stop() -> None:
+            time.sleep(0.25)
+            stop_ev.set()
+
+        stopper = threading.Thread(target=_trigger_stop, daemon=True)
+        stopper.start()
+        gen_stop = self._make_generator(image_timeout=1.5)
+        with self.assertRaises(AcpTimeoutError):
+            gen_stop.generate("TEST_TIMEOUT_EXPLICIT_STOP", "req-stop", lambda _: None, stop=stop_ev)
+        stopper.join(timeout=2.0)
+        self.assertEqual([p for p in self.brain.rglob("momo_life_*") if p.is_file()], [])
+        self.assertTrue(keeper.is_file())
+
+        # 5. TOCTOU protection on _unlink_verified_brain_draft: symlinked dir component & unowned files refused!
+        snapshot = _snapshot_brain_images(self.brain)
+        slug = "momo_life_deadbeef9999"
+        outside_target = self.root / "outside_victim"
+        outside_target.mkdir(parents=True, exist_ok=True)
+        victim_file = outside_target / f"{slug}_v1.jpg"
+        victim_file.write_bytes(_make_sticker_image_bytes())
+        sym_dir = self.brain / "sym-session"
+        sym_dir.symlink_to(outside_target)
+        self.assertFalse(_unlink_verified_brain_draft(sym_dir / f"{slug}_v1.jpg", snapshot, slug=slug, owned_dirs={"sym-session"}))
+        self.assertTrue(victim_file.is_file())
+        sym_dir.unlink()
+        self.assertFalse(_unlink_verified_brain_draft(keeper.resolve(), snapshot, slug=slug, owned_dirs={"keeper-session"}))
+        self.assertTrue(keeper.is_file())
+
+        # 6. End-to-end LifeIllustrations.advance(): timeout with no image -> state='pending' (retryable), NOT needs_review!
+        ctx = ContextStore(self.data / "context")
+        self.addCleanup(ctx.close)
+        queue = LifeIllustrations(self.data)
+        self.addCleanup(queue.close)
+        agy_ready = {"provider": "agy", "supported": True, "service_status": "ready"}
+        queue.update_settings({"enabled": True}, agy_ready, now=1700010000.0)
+        start = 1700011000.0
+        span_t1 = "今晚在窗边整理笔记本和温热陶瓷茶杯，复盘了一整天的产品设计细节，准备把插画超时恢复流程彻底打通。"
+        span_t2 = "我们确认好把 Antigravity 的超时重试策略改为安全退避队列，避免把临时超时的插画槽位永久卡在人工审核状态。"
+        ctx.sync_source(
+            {
+                "library_id": str(uuid.uuid4()),
+                "session_id": str(uuid.uuid4()),
+                "device_id": str(uuid.uuid4()),
+                "generation": 0,
+                "version": 1,
+                "deleted": False,
+                "recorded_at": start,
+                "spans": [
+                    {
+                        "id": str(uuid.uuid4()),
+                        "recorded_at": start,
+                        "end_at": start + 15,
+                        "timezone_offset": 28800,
+                        "text": span_t1,
+                    },
+                    {
+                        "id": str(uuid.uuid4()),
+                        "recorded_at": start + 20,
+                        "end_at": start + 45,
+                        "timezone_offset": 28800,
+                        "text": span_t2,
+                    },
+                ],
+                "text_sha256": digest(span_t1 + "\n" + span_t2),
+            }
+        )
+        queue.scan(ctx, now=start + 1200)
+        self.assertIsNotNone(queue.db.execute("SELECT id FROM slots").fetchone())
+        with patch.object(gen_fast_timeout, "availability", return_value=agy_ready), patch.object(
+            gen_fast_timeout,
+            "prepare",
+            return_value="SUMMARY: 窗边整理笔记。\nBRIEF: TEST_TIMEOUT_NO_VALID_IMAGE 窗边书桌旁 MoMo 整理笔记。",
+        ):
+            advanced = queue.advance(gen_fast_timeout, ctx, now=start + 1300)
+        self.assertFalse(advanced)
+        slot_row = queue.db.execute("SELECT state, error, attempt FROM slots").fetchone()
+        self.assertIsNotNone(slot_row)
+        self.assertEqual(slot_row["state"], "pending", "Timed-out AGY slot must retry as pending, never park in needs_review!")
+        self.assertEqual(slot_row["error"], "service_unavailable")
+        self.assertEqual(slot_row["attempt"], 1)
 
 
 if __name__ == "__main__":

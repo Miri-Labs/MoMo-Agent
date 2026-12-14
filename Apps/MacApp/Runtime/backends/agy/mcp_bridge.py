@@ -271,17 +271,38 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "momo_update_core_memory",
-        "description": "Add, replace, or remove entries in USER.md or MEMORY.md via atomic host commit.",
+        "description": (
+            "Add, patch, or remove entries in USER.md or MEMORY.md via atomic host commit. "
+            "Use 'action' (add/patch/remove) for a single change or 'operations' for an atomic batch."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "replace", "remove"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "patch", "remove"],
+                    "description": "Single-op action ('add', 'patch', or 'remove'). Omit when using 'operations'.",
+                },
                 "target": {"type": "string", "enum": ["memory", "user"]},
-                "content": {"type": "string"},
-                "old_text": {"type": "string"},
-                "new_text": {"type": "string"},
+                "content": {"type": "string", "description": "Required for 'add' and 'patch' (alias: 'new_text')."},
+                "old_text": {"type": "string", "description": "Required for 'patch' and 'remove': unique substring from the target entry."},
+                "new_text": {"type": "string", "description": "Alias for 'content'."},
+                "operations": {
+                    "type": "array",
+                    "description": "Atomic batch of {action, content?, new_text?, old_text?} items.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                            "content": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "old_text": {"type": "string"},
+                        },
+                        "required": ["action"],
+                    },
+                },
             },
-            "required": ["action", "target"],
+            "required": ["target"],
         },
     },
     {

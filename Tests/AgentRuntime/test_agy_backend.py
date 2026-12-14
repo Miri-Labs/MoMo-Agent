@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy import (
     CURATOR_MCP_TOOLS,
+    DEFAULT_CURATOR_TIMEOUT,
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
     AgyAcpClient,
@@ -46,11 +47,12 @@ from backends.agy import (
     parse_agy_usage_json,
     record_quota_notice_if_exhausted,
     run_agy_curator_loop,
+    shared_curator_pool,
     validate_dream_proposal,
 )
-from backends.agy.dream import DREAM_READ_OPS
+from backends.agy.dream import DREAM_READ_OPS, _build_dream_system_prompt
 from backends.agy.gateway import _materialize_momo_cli
-from backends.agy.oneshot import close_shared_oneshot_pool, shared_oneshot_pool
+from backends.agy.oneshot import DEFAULT_ONESHOT_MODEL, close_shared_oneshot_pool, shared_oneshot_pool
 from backends.agy.triage import _build_triage_system_prompt
 from backends.protocols import ModelSetupError, OneshotRequest
 from context_store import ContextStore
@@ -2332,8 +2334,18 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         valid_proposals = [
             {"op": "memory", "args": {"action": "add", "target": "memory", "content": "Likes dark roast coffee"}},
             {"op": "update_core_memory", "args": {"action": "patch", "target": "user", "old_text": "old", "content": "new"}},
-            {"op": "memory", "args": {"action": "replace", "target": "memory", "old_text": "old", "new_text": "new"}},
+            {"op": "memory", "args": {"action": "patch", "target": "memory", "old_text": "old", "new_text": "new"}},
             {"op": "memory", "args": {"action": "remove", "target": "memory", "old_text": "stale"}},
+            {
+                "op": "memory",
+                "args": {
+                    "target": "memory",
+                    "operations": [
+                        {"action": "patch", "old_text": "old", "content": "new"},
+                        {"action": "remove", "old_text": "stale"},
+                    ],
+                },
+            },
             {"op": "notebook", "args": {"action": "write", "category": "people", "slug": "alice", "content": "# Alice"}},
         ]
         for valid_p in valid_proposals:
@@ -2345,8 +2357,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         invalid_proposals = [
             {"op": "memory", "args": {"target": "memory", "content": "missing action"}},
             {"op": "memory", "args": {"action": "drop", "target": "memory", "content": "bad action"}},
+            {"op": "memory", "args": {"action": "replace", "target": "memory", "old_text": "old", "new_text": "new"}},
+            {"op": "memory", "args": {"target": "memory", "operations": [{"action": "replace", "old_text": "old", "content": "new"}]}},
             {"op": "memory", "args": {"action": "add", "target": "memory", "content": "   "}},
-            {"op": "memory", "args": {"action": "replace", "target": "memory", "content": "missing old_text"}},
+            {"op": "memory", "args": {"action": "patch", "target": "memory", "content": "missing old_text"}},
+            {"op": "memory", "args": {"action": "patch", "target": "memory", "old_text": "missing content"}},
             {"op": "memory", "args": {"action": "remove", "target": "memory", "old_text": ""}},
             {"op": "notebook", "args": {"action": "write", "category": "../etc", "slug": "alice", "content": "x"}},
             {"op": "notebook", "args": {"action": "write", "category": "people", "slug": "a/b", "content": "x"}},
@@ -2700,6 +2715,212 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         (profile / ".env").write_text("OPENAI_BASE_URL=https://legacy.example/v1\n", encoding="utf-8")
         self.assertEqual(pn.provider_scope(self.data, "agy"), "agy")
         self.assertEqual(pn.provider_scope(self.data), "agy")
+
+    async def test_dream_memory_patch_roundtrip_mcp_schema_and_curator_pool_isolation(self) -> None:
+        from backends.agy.mcp_bridge import MOMO_MCP_TOOL_SPECS, handle_mcp_jsonrpc
+        from superagent_gateway import SuperAgentGateway
+
+        # 1. Dream prompt advertises add|patch|remove (never unknown 'replace').
+        dream_prompt = _build_dream_system_prompt("")
+        self.assertIn("add|patch|remove", dream_prompt)
+        self.assertNotIn("add|replace|remove", dream_prompt)
+
+        # 2. Real round-trip through validate_dream_proposal -> SuperAgentGateway._run_memory_tool_op for add/patch/remove!
+        host_ns = SimpleNamespace(data=self.data)
+        mem = MoMoMemory(self.data)
+        sid = "momo-review-patch-rt"
+
+        op_add, args_add = validate_dream_proposal(
+            {"op": "memory", "args": {"action": "add", "target": "memory", "content": "Project Apollo launches in Q3."}}
+        )
+        res_add = SuperAgentGateway._run_memory_tool_op(host_ns, op_add, args_add, session_id=sid)
+        self.assertTrue(res_add["success"], msg=res_add)
+
+        op_patch, args_patch = validate_dream_proposal(
+            {
+                "op": "memory",
+                "args": {
+                    "action": "patch",
+                    "target": "memory",
+                    "old_text": "launches in Q3",
+                    "content": "launches in Q4 with beta in Q3",
+                },
+            }
+        )
+        res_patch = SuperAgentGateway._run_memory_tool_op(host_ns, op_patch, args_patch, session_id=sid)
+        self.assertTrue(res_patch["success"], msg=res_patch)
+        mem_body = (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8")
+        self.assertIn("launches in Q4 with beta in Q3", mem_body)
+        self.assertNotIn("launches in Q3.", mem_body)
+
+        op_rm, args_rm = validate_dream_proposal(
+            {"op": "memory", "args": {"action": "remove", "target": "memory", "old_text": "Project Apollo"}}
+        )
+        res_rm = SuperAgentGateway._run_memory_tool_op(host_ns, op_rm, args_rm, session_id=sid)
+        self.assertTrue(res_rm["success"], msg=res_rm)
+        self.assertNotIn("Project Apollo", (mem.memories_dir / "MEMORY.md").read_text(encoding="utf-8"))
+
+        # Confirm host itself rejects 'replace' so validate_dream_proposal parity with host is exact!
+        res_bad = SuperAgentGateway._run_memory_tool_op(
+            host_ns,
+            "memory",
+            {"action": "replace", "target": "memory", "old_text": "x", "content": "y"},
+            session_id=sid,
+        )
+        self.assertFalse(res_bad["success"])
+        self.assertIn("patch", res_bad["error"])
+
+        # 3. mcp_bridge.py `momo_update_core_memory` schema uses add/patch/remove + operations, and round-trips via handle_mcp_jsonrpc!
+        core_spec = next(s for s in MOMO_MCP_TOOL_SPECS if s["name"] == "momo_update_core_memory")
+        core_props = core_spec["inputSchema"]["properties"]
+        self.assertEqual(core_props["action"]["enum"], ["add", "patch", "remove"])
+        self.assertEqual(core_props["operations"]["items"]["properties"]["action"]["enum"], ["add", "patch", "remove"])
+        self.assertNotIn("replace", core_spec["description"].lower())
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+
+        for step_args in (
+            {"action": "add", "target": "user", "content": "Prefers green tea in the morning."},
+            {"action": "patch", "target": "user", "old_text": "green tea", "content": "oolong tea"},
+            {"action": "remove", "target": "user", "old_text": "oolong tea"},
+        ):
+            reply = await handle_mcp_jsonrpc(
+                gw,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "momo_update_core_memory", "arguments": step_args},
+                },
+                read_only=False,
+            )
+            assert reply is not None
+            payload = json.loads(reply["result"]["content"][0]["text"])
+            self.assertTrue(payload["success"], msg=payload)
+
+        # 4. run_agy_curator_loop defaults to DEFAULT_ONESHOT_MODEL (even when config.yaml uses gemini-4-neon-high),
+        #    uses DEFAULT_CURATOR_TIMEOUT == 240.0, and runs on its own isolated shared_curator_pool so a slow
+        #    curator loop NEVER blocks concurrent AgyOneshotRunner.complete() calls on shared_oneshot_pool!
+        self.assertEqual(DEFAULT_CURATOR_TIMEOUT, 240.0)
+        close_shared_oneshot_pool(self.data)
+        self.addCleanup(lambda: close_shared_oneshot_pool(self.data))
+
+        oneshot_pool = shared_oneshot_pool(self.data)
+        curator_pool = shared_curator_pool(self.data)
+        self.assertIsNot(curator_pool, oneshot_pool)
+        self.assertEqual(curator_pool._max_clients, 1)
+        self.assertEqual(oneshot_pool._max_clients, 1)
+
+        # Wire fake ACP client factories into both isolated shared pools so we can verify real concurrency & model!
+        recorded_models: list[str] = []
+        recorded_timeouts: list[float] = []
+
+        def _recording_factory(cwd: Path) -> AgyAcpClient:
+            cli = self._client_factory(cwd)
+            orig_new = cli.new_session
+            orig_prompt = cli.prompt
+
+            def _wrapped_new(*args, **kwargs):
+                recorded_models.append(str(kwargs.get("model") or ""))
+                return orig_new(*args, **kwargs)
+
+            def _wrapped_prompt(*args, **kwargs):
+                recorded_timeouts.append(float(kwargs.get("timeout") or 0.0))
+                return orig_prompt(*args, **kwargs)
+
+            cli.new_session = _wrapped_new  # type: ignore[method-assign]
+            cli.prompt = _wrapped_prompt  # type: ignore[method-assign]
+            return cli
+
+        oneshot_pool._client_factory = self._client_factory
+        curator_pool._client_factory = _recording_factory
+
+        curator_entered = threading.Event()
+        release_curator = threading.Event()
+        curator_result: list[str] = []
+        curator_errors: list[BaseException] = []
+
+        def _blocking_search(q: str, lim: int) -> dict:
+            curator_entered.set()
+            release_curator.wait(timeout=10.0)
+            return {
+                "data": {
+                    "web": [
+                        {
+                            "title": "Verified Search Article",
+                            "url": "https://verified.example.com/post-1",
+                            "description": "desc",
+                        }
+                    ]
+                }
+            }
+
+        def _run_curator() -> None:
+            try:
+                discovered: set[str] = set()
+                curator_result.append(
+                    run_agy_curator_loop(
+                        self.data,
+                        "Curate reading",
+                        "CURATOR_FLOW",
+                        search_fn=_blocking_search,
+                        extract_fn=lambda urls, lim: {
+                            "results": [{"url": urls[0], "title": "Verified Extract", "content": "body"}]
+                        },
+                        discovered_urls=discovered,
+                        url_validator=interest_reading.is_valid_direct_url,
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001
+                curator_errors.append(exc)
+
+        t_cur = threading.Thread(target=_run_curator, daemon=True)
+        t_cur.start()
+        self.assertTrue(curator_entered.wait(timeout=10.0), "Curator loop did not reach MCP search")
+
+        try:
+            # While curator is actively occupying shared_curator_pool's only slot,
+            # AgyOneshotRunner.complete() on shared_oneshot_pool MUST finish immediately with zero starvation!
+            oneshot_resp = AgyOneshotRunner(self.data).complete(
+                OneshotRequest(prompt="MOMO_RECORDING_SUMMARY", timeout_seconds=5.0)
+            )
+            self.assertIn("项目进度复盘", oneshot_resp.text)
+            self.assertTrue(t_cur.is_alive(), "Curator should still be blocked while oneshot completed independently")
+        finally:
+            release_curator.set()
+            t_cur.join(timeout=10.0)
+
+        self.assertEqual(curator_errors, [])
+        self.assertEqual(len(curator_result), 1)
+        self.assertEqual(recorded_models, [DEFAULT_ONESHOT_MODEL])
+        self.assertIn(DEFAULT_CURATOR_TIMEOUT, recorded_timeouts)
+
+        # Explicit model override on run_agy_curator_loop still works!
+        recorded_models.clear()
+        run_agy_curator_loop(
+            self.data,
+            "Curate reading",
+            "CURATOR_SKIP_SEARCH",
+            search_fn=lambda q, lim: {"data": {"web": []}},
+            extract_fn=lambda urls, lim: {"results": []},
+            discovered_urls=set(),
+            url_validator=interest_reading.is_valid_direct_url,
+            model="gemini-4-neon-medium",
+        )
+        self.assertEqual(recorded_models, ["gemini-4-neon-medium"])
+
+        # close_shared_oneshot_pool tears down BOTH shared_oneshot_pool and shared_curator_pool cleanly!
+        close_shared_oneshot_pool(self.data)
+        self.assertTrue(oneshot_pool._closed)
+        self.assertTrue(curator_pool._closed)
 
 
 if __name__ == "__main__":
