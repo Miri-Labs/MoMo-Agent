@@ -395,6 +395,7 @@ type TicketInput =
   kind: 'text';
   text: string;
   at: string;
+  wakes?: true;
 } |
 /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
 {

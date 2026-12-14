@@ -435,6 +435,7 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
+  private pendingMasterId?: string
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
@@ -507,20 +508,25 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
-    let result = await ctx.sessionController.resolveAgent(id as SessionId)
-    if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET })
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+    if (role === 'orchestrator') this.pendingMasterId = id
+    try {
+      let result = await ctx.sessionController.resolveAgent(id as SessionId)
+      if ('error' in result && result.error.code === 'session/not-found') {
+        const workspace = await ctx.workspaceRegistry.create(cwd)
+        // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
+        await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+          agentPreset: role === 'worker' ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET })
+        result = await ctx.sessionController.resolveAgent(id as SessionId)
+      }
+      if ('error' in result) throw result.error
+      await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role))
+      await this.decorate(result.agent)
+      ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+      return result.agent
+    } finally {
+      if (this.pendingMasterId === id) this.pendingMasterId = undefined
     }
-    if ('error' in result) throw result.error
-    await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role))
-    await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-    return result.agent
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -642,7 +648,7 @@ export class Sessions {
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
-    const master = agent.id === host.masterId
+    const master = agent.id === host.masterId || agent.id === this.pendingMasterId
     const memory = !master && isMemorySession(agent.id)
     const ticket = master || memory ? undefined : this.ticketOf(agent)
     if (!master && !memory && !ticket) { this.limitSubagent(agent); return }
@@ -789,10 +795,9 @@ export class Sessions {
     const provider = modelSelection?.provider ?? header?.config?.provider
     const model = modelSelection?.model ?? header?.config?.model
     if (!provider || !model) return
-    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
-    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
-    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
-    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return
+    const services = this.compactionServices(agent)
+    if (!services) return
+    const { meter, compaction } = services
     const requestContext = (
       agent.session as { requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined }
     ).requestContext?.()
@@ -930,19 +935,24 @@ export class Sessions {
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
   }
-  /** Releases prompt/tool/skill registrations for one specific agent (used when rotating or unloading sessions). */
+  /** Resolves the token meter and compaction service for `agent`, or undefined when unavailable. */
+  private compactionServices(agent: Agent): { meter: TokenMeterLike; compaction: CompactionLike } | undefined {
+    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
+    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
+    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return undefined
+    return { meter, compaction }
+  }
+  /** Releases prompt/tool/skill registrations for one specific agent (used when rotating the main Session). */
   releaseAgent(agent: Agent): void { this.release(agent) }
   /** Runs one immediate balanced compaction pass on the main Orchestrator session when compaction services are available. */
   async compactMain(signal?: AbortSignal): Promise<{ compacted: boolean; before_tokens?: number; after_tokens?: number; detail: string }> {
     const agent = this.ctx.agents.get(this.host.masterId as SessionId)
     if (!agent) return { compacted: false, detail: 'Main orchestrator session is not loaded' }
     const header = agent.session.requestHeader()
-    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
-    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
-    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
-    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') {
-      return { compacted: false, detail: 'Compaction service is unavailable on this host' }
-    }
+    const services = this.compactionServices(agent)
+    if (!services) return { compacted: false, detail: 'Compaction service is unavailable on this host' }
+    const { meter, compaction } = services
     const before = meter.measure(agent.session, header)
     const sessionView = agent.session as Parameters<typeof selectBalancedCompactionRange>[0]
     const densityScale = calibrateCompactionDensityScale(sessionView, before, estimateHeaderToolsTokens(header))

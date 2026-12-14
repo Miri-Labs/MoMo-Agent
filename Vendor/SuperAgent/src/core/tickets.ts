@@ -187,7 +187,7 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
     const instruction = options.instruction?.trim()
-    if (options.mode === 'steer' && !instruction) throw new Error('Steer mode requires a non-empty instruction')
+    if (options.mode === 'steer' && !instruction) throw new UserError('steerNeedsInstruction')
     let clearedAttention = false
     if (options.clearAttention && ticket.attention) {
       this.replies.withdrawAttention(ticket.attention.id)
@@ -197,12 +197,15 @@ export class Tickets extends EnginePart {
       clearedAttention = true
     }
     const at = this.now()
-    if (options.mode === 'resume' && canRetry(this.require(ticketId))) {
+    const current = this.require(ticketId)
+    const shouldRetry = (options.mode === 'resume'
+      || (options.mode === 'steer' && latestAssignment(current)?.report?.state === 'failed')) && canRetry(current)
+    if (shouldRetry) {
       this.retry(ticketId, 'retried')
       if (instruction) {
         const refreshed = this.require(ticketId)
-        this.addInput(refreshed, { id: key('input', ticketId, 'nudge', 'resume', at, instruction), kind: 'text',
-          text: `[Orchestrator resume] ${instruction}`, at })
+        this.addInput(refreshed, { id: key('input', ticketId, 'nudge', options.mode, at, instruction), kind: 'text',
+          text: `[Orchestrator ${options.mode}] ${instruction}`, at, wakes: true })
       }
       return { action: 'retried', clearedAttention, ticket: this.require(ticketId) }
     }
@@ -214,7 +217,7 @@ export class Tickets extends EnginePart {
           : 'Continue the unfinished assignment and report its verified status with orchestrator_report.')
         : `[Orchestrator steer] ${instruction}`
     const refreshed = this.require(ticketId)
-    this.addInput(refreshed, { id: key('input', ticketId, 'nudge', options.mode, at, text), kind: 'text', text, at })
+    this.addInput(refreshed, { id: key('input', ticketId, 'nudge', options.mode, at, text), kind: 'text', text, at, wakes: true })
     return { action: 'delivered', clearedAttention, ticket: this.require(ticketId) }
   }
   /**
@@ -261,8 +264,9 @@ export class Tickets extends EnginePart {
     if (this.policy().paused || !liveTicket(ticket) || ticket.attention || ticket.delivery || !report
       || !waitsForPerson(ticket) || ticket.updatedAt !== updatedAt || ticket.assignments.length !== count) return 'unchanged'
     // The preceding assignment records the retry across restarts, including tickets from older builds.
+    // Never auto-retry if a terminal chat result was already queued for this failure (avoids receipt key collision).
     const previous = ticket.assignments.at(-2)?.endedReason
-    if (recover && previous !== 'retried' && previous !== 'autoRetried') {
+    if (recover && !ticket.chatResultReplyId && previous !== 'retried' && previous !== 'autoRetried') {
       this.retry(id, 'autoRetried')
       return 'retried'
     }

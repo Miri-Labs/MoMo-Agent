@@ -59,13 +59,18 @@ const PASSING = new RegExp([
  * connection/WebSocket/stream failure or provider overload, excluding auth and quota exhaustion failures.
  */
 export function transient(error: unknown): boolean {
-  const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
-  const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
+  const errObj = error as { status?: unknown; name?: unknown; message?: unknown; code?: unknown } | undefined
+  const text = error instanceof Error
+    ? `${error.name} ${error.message} ${String(errObj?.code ?? '')}`
+    : errObj && typeof errObj === 'object'
+      ? `${String(errObj.name ?? '')} ${String(errObj.message ?? '')} ${String(errObj.code ?? '')}`.trim() || String(error)
+      : String(error)
   if (NON_TRANSIENT.test(text)) return false
+  const status = errObj?.status
+  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
   return PASSING.test(text)
 }
-const MISSING_REPORT_NUDGE = 'Your turn ended without calling orchestrator_report. Report the verified outcome now with orchestrator_report (use state="ready" with result_text if finished, state="waiting" if awaiting external review, or state="blocked" with human_action if owner input is needed). Do not redo already completed work.'
+const MISSING_REPORT_NUDGE = 'Your turn ended without calling orchestrator_report. If you received a follow-up correction, acknowledge it with orchestrator_ack first; then report the verified outcome now with orchestrator_report (use state="ready" with result_text if finished, state="waiting" if awaiting external review, or state="blocked" with human_action if owner input is needed). Do not redo already completed work.'
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
@@ -74,7 +79,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted' | 'reply'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'receipts' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -743,17 +748,33 @@ export class DshExecutor implements Executor {
     const said = [text, stopped].filter(Boolean).join('\n\n')
     if (quiet) {
       // Keep the existing answer relay for a substantive follow-up. An empty turn has nothing to relay.
-      const followup = !!text && current.inputs.some(input => input.kind === 'trigger' && input.human
+      const deliveredFollowups = current.inputs.filter(input => input.kind === 'trigger' && input.human
         && !input.context && input.deliveredTo === idle.id)
+      const hasUnacceptedLinkedSteer = deliveredFollowups.some(input => input.kind === 'trigger'
+        && Boolean(input.parentTriggerId) && !input.acceptedSteer)
+      const followup = !!text && deliveredFollowups.some(input => input.kind === 'trigger' && !input.parentTriggerId)
       const origin = this.host.store.triggers.get(current.origin.triggerId)
-      const directChatText = !!text && !followup && !this.personal.has(ticket.id)
-        && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length
+      const directChatText = !!text && !followup && !hasUnacceptedLinkedSteer && !this.personal.has(ticket.id)
+        && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length
         && (!runningAssignment(current)?.report || runningAssignment(current)?.report?.state === 'progress')
-      if (directChatText && !this.reportNudged.has(idle.id)) {
+      const needsReportNudge = (directChatText || (!!text && hasUnacceptedLinkedSteer && !current.undelivered.length && !this.personal.has(ticket.id)))
+      if (needsReportNudge && !this.reportNudged.has(idle.id)) {
         this.nudgeMissingReport(ticket.id, idle.id)
         return
       }
-      if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !directChatText && !this.personal.has(ticket.id))) return
+      if (directChatText && this.reportNudged.has(idle.id)) {
+        // Worker still emitted substantive text on its 2nd idle without calling orchestrator_report:
+        // promote atomically to ready with durable chat-result instead of dropping or stranding as intermediate progress.
+        this.host.store.atomic(() => {
+          const updated = this.host.engine.report(ticket.id, { state: 'ready', summary: said })
+          if (updated.ended) {
+            this.host.engine.reply({ purpose: 'result', ticketId: ticket.id, text, durableChatResult: true })
+          }
+          this.relay(resultRelay(this.host.store.tickets.get(ticket.id) ?? updated, 'ready', said))
+        })
+        return
+      }
+      if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !hasUnacceptedLinkedSteer && !directChatText && !this.personal.has(ticket.id))) return
     }
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''

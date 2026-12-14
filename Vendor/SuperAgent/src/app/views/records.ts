@@ -138,14 +138,18 @@ export function threadFacts(store: Store, thread: Thread) {
   return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
-export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
-  ...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
-  ...ticket.channels.some(channel => channel.source === 'momo' && channel.address.stream === 'chat') ? {
-    chatOriginTriggerId: resultTriggerId(ticket),
-    acceptedSteerTriggerIds: ticket.inputs.flatMap(input => input.kind === 'trigger' && input.acceptedSteer ? [input.triggerId] : []),
-  } : {},
-  ...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
-  threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
+export const ticketLine = (view: Snapshot, ticket: Ticket) => {
+  const openFollows = (ticket.follows ?? []).filter(follow => !follow.closed).length
+  return { ...ticketSummary(ticket),
+    ...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
+    ...ticket.channels.some(channel => channel.source === 'momo' && channel.address.stream === 'chat') ? {
+      chatOriginTriggerId: resultTriggerId(ticket),
+      acceptedSteerTriggerIds: ticket.inputs.flatMap(input => input.kind === 'trigger' && input.acceptedSteer ? [input.triggerId] : []),
+    } : {},
+    ...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
+    ...openFollows ? { openFollowsCount: openFollows } : {},
+    threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) }
+}
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)
   if (label) return label

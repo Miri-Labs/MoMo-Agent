@@ -74,7 +74,7 @@ function readUntil(ticket, progress = true) {
 function waitsForPerson(ticket) {
 	const report = latestAssignment(ticket)?.report;
 	if (report?.state !== "blocked" && report?.state !== "failed") return false;
-	return !ticket.inputs.some((input) => input.kind === "trigger" && input.human && !input.context && input.at > report.at);
+	return !ticket.inputs.some((input) => (input.kind === "trigger" && input.human && !input.context || input.kind === "text" && input.wakes) && input.at > report.at);
 }
 //#endregion
 //#region src/infra/text.ts

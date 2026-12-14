@@ -68,6 +68,8 @@ it('classifies WebSocket 1006, stream idle timeout, connection error, and overlo
   expect(transient(new Error('Codex error: The usage limit has been reached'))).toBe(false)
   expect(transient(new Error('401 Unauthorized: WebSocket closed 1006'))).toBe(false)
   expect(transient({ status: 401, message: 'Unauthorized' })).toBe(false)
+  expect(transient({ status: 429, message: 'You exceeded your current quota (insufficient_quota)' })).toBe(false)
+  expect(transient({ status: 429, message: 'Too many requests, rate limit' })).toBe(true)
 })
 
 it('authorizes main-session failure explanation on executor error and respects settle-failure grace window', async () => {
@@ -110,15 +112,25 @@ it('authorizes main-session failure explanation on executor error and respects s
     text: '本地提交 11740cf2 已完成，但模型登录失效导致后续未推送。',
   })
 
-  // Now that the main session answered, settle-failure ends the ticket immediately without waiting for graceMs.
+  // Stale settle-failure using pre-answer updatedAt sees unchanged (answer bumped updatedAt);
+  // even with the fresh updatedAt and recover=true, settle-failure must NOT auto-retry after chat-result is already queued.
+  const staleRecover = await h.api('POST', `tickets/${ticket.id}/settle-failure`, {
+    updatedAt: failedTicket.updatedAt,
+    assignments: failedTicket.assignments.length,
+    recover: true,
+    graceMs: 45_000,
+  })
+  expect(staleRecover.body).toEqual({ outcome: 'unchanged' })
+
   const settled = await h.api('POST', `tickets/${ticket.id}/settle-failure`, {
     updatedAt: afterReply.updatedAt,
     assignments: afterReply.assignments.length,
-    recover: false,
+    recover: true,
     graceMs: 45_000,
   })
   expect(settled.body).toEqual({ outcome: 'failed' })
   expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('failed')
+  expect(h.runtime.store.tickets.get(ticket.id)?.assignments).toHaveLength(1)
 })
 
 it('clears stale failedAnswerTriggerId when settle-failure retries a failed assignment', async () => {
@@ -155,13 +167,18 @@ it('nudges a Turn-1 explicit MoMo chat worker once when it ends with text but no
   await vi.waitFor(() => expect(deliveredTexts(sessionId).some(text => text.includes('orchestrator_report'))).toBe(true))
   expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
 
-  // Even if the worker goes idle a second time without calling orchestrator_report, the substantive text is preserved & authorized.
+  // Even if the worker goes idle a second time without calling orchestrator_report, the substantive text is promoted
+  // atomically to ready with a durable chat-result receipt (never stranded as intermediate progress or dropped).
   emitIdle(sessionId)
-  await vi.waitFor(() => expect(h.runtime.store.tickets.get(ticket.id)?.answers).toContain(origin.id))
+  await vi.waitFor(() => expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed'))
   const updated = h.runtime.store.tickets.get(ticket.id)!
-  expect(updated.ended).toBeUndefined()
-  expect(latestAssignment(updated)?.report?.state).toBe('waiting')
-  expect(latestAssignment(updated)?.report?.summary).toContain('已经拿到 agy 的方案')
+  expect(latestAssignment(updated)?.report?.state).toBe('ready')
+  const resultId = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId ?? '')
+  expect(h.runtime.store.receipts.get(resultId)).toMatchObject({
+    channel: origin.channel,
+    resultOutcome: 'completed',
+    text: '已经拿到 agy 的方案。建议优先做轻量的主动回忆层。',
+  })
 })
 
 it('provides active session board context, deep inspection, nudge with attention clearing, close, and supersedes_ticket_ids', async () => {
@@ -176,11 +193,12 @@ it('provides active session board context, deep inspection, nudge with attention
   })
   expect(h.runtime.store.tickets.get(oldTicket.id)?.attention).toBeDefined()
 
-  // Live board context reflects the open attention ticket and main session info.
+  // Live board context reflects the open attention ticket and stays byte-stable across repeated reads in the same turn.
   const boardText = h.runtime.sessionManager.sessionBoardPrompt()
   expect(boardText).toContain('Active Sessions & Tickets Board')
   expect(boardText).toContain(oldTicket.id)
   expect(boardText).toContain('请补 workflow 权限')
+  expect(h.runtime.sessionManager.sessionBoardPrompt()).toBe(boardText)
 
   // Inspect overview and single ticket session via tool and resource.
   const overview = await h.runTool(h.runtime.masterId, 'orchestrator_session', { op: 'inspect' }) as {
@@ -201,7 +219,7 @@ it('provides active session board context, deep inspection, nudge with attention
   }
   expect(resourceView.ticket.ticket_id).toBe(oldTicket.id)
 
-  // Nudge with clear_attention + steer clears stale attention and wakes the worker.
+  // Nudge with clear_attention + steer clears stale attention, lifts waitsForPerson, and wakes the worker.
   const nudged = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
     op: 'steer',
     ticket_id: oldTicket.id,
@@ -209,7 +227,15 @@ it('provides active session board context, deep inspection, nudge with attention
     clear_attention: true,
   }) as { nudged: boolean; cleared_attention: boolean }
   expect(nudged).toMatchObject({ nudged: true, cleared_attention: true })
-  expect(h.runtime.store.tickets.get(oldTicket.id)?.attention).toBeUndefined()
+  const afterNudge = h.runtime.store.tickets.get(oldTicket.id)!
+  expect(afterNudge.attention).toBeUndefined()
+  // settle-failure must NOT kill a steered ticket because wakes=true lifts waitsForPerson.
+  const afterSteerSettle = await h.api('POST', `tickets/${oldTicket.id}/settle-failure`, {
+    updatedAt: afterNudge.updatedAt,
+    assignments: afterNudge.assignments.length,
+    recover: false,
+  })
+  expect(afterSteerSettle.body).toEqual({ outcome: 'unchanged' })
   await h.runtime.idle()
   expect(deliveredTexts(oldSession).some(text => text.includes('已改用 Codex CLI'))).toBe(true)
 
@@ -225,10 +251,12 @@ it('provides active session board context, deep inspection, nudge with attention
       title: '继续合并并发布',
       worktree_name: 'continue-release',
       acknowledgement: '我来接手继续合并发版。',
-      supersedes_ticket_ids: [oldTicket.id],
+      supersedes_ticket_ids: [oldTicket.id, 'nonexistent-ticket'],
     }],
-  }) as { results: { ticket?: { ticket_id: string } }[] }
+  }) as { results: { ticket?: { ticket_id: string }; superseded?: string[]; skipped_supersedes?: string[] }[] }
   const newTicketId = routed.results[0]!.ticket!.ticket_id
+  expect(routed.results[0]!.superseded).toEqual([oldTicket.id])
+  expect(routed.results[0]!.skipped_supersedes).toEqual(['nonexistent-ticket'])
   expect(h.runtime.store.tickets.get(oldTicket.id)?.ended).toMatchObject({
     outcome: 'dropped',
     reason: expect.stringContaining(newTicketId),
@@ -263,7 +291,26 @@ it('schedules and executes clean main-session rotation with active-ticket handof
   expect(scheduled.status).toBe('scheduled')
   expect(h.runtime.masterId).toBe(originalMaster)
 
-  // When main agent finishes its turn and goes idle, rotation runs automatically.
+  // If inbox still has a queued message, rotation must defer without dropping it.
+  const inbox = (masterAgent as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }).inbox
+  inbox.nextStep.length = 0
+  inbox.nextTurn.push({ id: 'queued-1', content: [{ type: 'text', text: 'pending' }] })
+  const deferred = await h.runtime.sessionManager.rotateMainNow('inbox busy')
+  expect(deferred.rotated).toBe(false)
+  expect(h.runtime.masterId).toBe(originalMaster)
+  inbox.nextTurn.length = 0
+
+  // If creating the replacement session fails, masterId and KV must remain intact (no broken switch).
+  const spy = vi.spyOn(h.runtime.sessions, 'ensure').mockRejectedValueOnce(new Error('disk full'))
+  masterAgent.status = 'idle'
+  await expect(h.runtime.sessionManager.rotateMainNow('simulate ensure failure')).rejects.toThrow('disk full')
+  expect(h.runtime.masterId).toBe(originalMaster)
+  expect(h.runtime.store.get(KV.runtime.masterId)).toBe(originalMaster)
+  spy.mockRestore()
+
+  // When main agent finishes its turn and goes idle with empty inbox, rotation runs automatically.
+  masterAgent.status = 'running'
+  await h.runTool(originalMaster, 'orchestrator_session', { op: 'rotate_main', reason: 'ready now' })
   masterAgent.status = 'idle'
   h.ctx.emit('agent/status', { agent: masterAgent, status: 'idle' } as never)
   await vi.waitFor(() => expect(h.runtime.masterId).not.toBe(originalMaster))
@@ -272,6 +319,8 @@ it('schedules and executes clean main-session rotation with active-ticket handof
   expect(h.runtime.store.get(KV.runtime.masterId)).toBe(rotatedMaster)
   const newAgent = h.agents.get(rotatedMaster)!
   expect(newAgent).toBeDefined()
+  // Confirm the rotated orchestrator session was decorated with orchestrator tools BEFORE masterId switched.
+  expect(h.tools.get(rotatedMaster)?.has('orchestrator_session')).toBe(true)
   const injectedTexts = newAgent.inject.mock.calls.map(([msg]) =>
     msg.content.map(block => (block.type === 'text' ? block.text : '')).join(''))
   expect(injectedTexts.some(text => text.includes('orchestrator_session_handoff') && text.includes(ticket.id))).toBe(true)

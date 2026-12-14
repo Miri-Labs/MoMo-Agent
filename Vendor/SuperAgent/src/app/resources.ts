@@ -74,7 +74,7 @@ export interface ResourceHost {
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
-  readonly sessionManager?: Pick<SessionManager, 'inspect'>
+  readonly sessionManager: Pick<SessionManager, 'inspect'>
   readonly settings: Pick<Settings, 'view' | 'block'>
 }
 interface Read {
@@ -143,14 +143,9 @@ async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSi
 }
 
 const ROUTES: readonly Route[] = [
-  ['sessions', async read => {
-    const host = main(read)
-    if (!host.sessionManager) throw new Error('Session inspection is unavailable')
-    return host.sessionManager.inspect()
-  }],
+  ['sessions', async read => main(read).sessionManager.inspect()],
   ['session/', async read => {
     const host = main(read)
-    if (!host.sessionManager) throw new Error('Session inspection is unavailable')
     if (!read.rest || read.rest.includes('/')) throw new Error('Unknown context resource')
     return host.sessionManager.inspect(read.rest)
   }],

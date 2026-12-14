@@ -643,6 +643,8 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         for non_recoverable in (
             "Provided authentication token is expired. Please try signing in again.",
             "You have no credits remaining. Add credits to continue.",
+            "401 Unauthorized: WebSocket closed 1006",
+            "HTTP 403 Forbidden: socket hang up",
         ):
             self.assertFalse(self.gateway._can_recover_ticket({"action": "failed", "summary": non_recoverable}), non_recoverable)
 
@@ -673,6 +675,14 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
                 "id": "stale-blocked", "state": "open", "action": "blocked", "chatOriginTriggerId": "momo:u2",
                 "updatedAt": stale_iso, "actions": {"retry": True},
             },
+            {
+                "id": "stale-idle", "state": "open", "stage": "idle", "undelivered": 0,
+                "updatedAt": stale_iso,
+            },
+            {
+                "id": "stale-pr-backed", "state": "open", "stage": "idle", "undelivered": 0,
+                "openFollowsCount": 1, "updatedAt": stale_iso,
+            },
         ]
         with patch("superagent_gateway.dsh_api_request", side_effect=fake_api):
             await self.gateway._recover_interrupted_tickets({}, tickets)
@@ -687,7 +697,28 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("POST", "/orchestrator/api/tickets/stale-blocked/close", {
             "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
         }), calls)
+        self.assertIn(("POST", "/orchestrator/api/tickets/stale-idle/close", {
+            "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
+        }), calls)
         self.assertFalse(any("fresh-attention" in path for _, path, _ in calls))
+        self.assertFalse(any("stale-pr-backed" in path for _, path, _ in calls))
+
+        # Stopped close with pending closing note stays started until delivery instead of racing to cancelled -> 410.
+        stopped_run = await self.submit()
+        route = {"kind": "accept", "triggerIds": [stopped_run["id"]], "ticketId": "closed-with-note"}
+        self.gateway._apply_dsh_projections({}, [{
+            "id": "closed-with-note", "state": "ended", "strength": "explicit",
+            "ended": {"outcome": "stopped", "reason": "User cancelled"}, "resultDelivery": "pending",
+        }], [route])
+        self.assertEqual(self.status(stopped_run), "started")
+
+        # Stale-expired / superseded dropped tickets transition explicit chat_run to cancelled rather than falsely completed.
+        expired_run = await self.submit()
+        self.gateway._apply_dsh_projections({}, [{
+            "id": "expired-ticket", "state": "ended", "strength": "explicit",
+            "ended": {"outcome": "dropped", "reason": "staleAttentionExpired"},
+        }], [{"kind": "accept", "triggerIds": [expired_run["id"]], "ticketId": "expired-ticket"}])
+        self.assertEqual(self.status(expired_run), "cancelled")
 
     async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
         ticket = {"id": "check", "state": "ended", "strength": "explicit",

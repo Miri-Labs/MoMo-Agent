@@ -129,9 +129,11 @@ export class Runtime extends Service implements SourceHost {
         context: ctx,
         store,
         stateDir: machine.stateDir,
-        lifetime: this.lifetime,
         masterId: () => runtime.masterId,
-        setMasterId: nextId => { runtime._masterId = nextId },
+        setMasterId: nextId => {
+          store.set(KV.runtime.masterId, nextId)
+          runtime._masterId = nextId
+        },
         closing: () => runtime.closing(),
         paused: () => runtime.paused(),
         activeWorkerCount: () => runtime.executor.activeCount(),

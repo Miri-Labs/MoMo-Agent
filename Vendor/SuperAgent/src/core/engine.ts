@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, Thread, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -80,9 +80,14 @@ export class Engine {
     for (const ticket of this.repo.tickets.active()) {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
+    const hasDirectHuman = (thread: Thread): boolean =>
+      thread.pending.some(id => {
+        const trigger = this.repo.triggers.get(id)
+        return Boolean(trigger?.human && trigger.addressed === 'direct')
+      })
     const pendingThreads = this.repo.threads.active()
       .filter(thread => thread.pending.length && !thread.evaluating)
-      .sort((a, b) => Number(a.key.startsWith('momo:transcript:')) - Number(b.key.startsWith('momo:transcript:')))
+      .sort((a, b) => Number(hasDirectHuman(b)) - Number(hasDirectHuman(a)))
     for (const thread of pendingThreads) {
       this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }

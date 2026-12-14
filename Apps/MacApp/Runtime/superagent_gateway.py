@@ -1216,6 +1216,14 @@ class SuperAgentGateway:
             return issue["kind"] == "rate_limit"
         if ticket.get("action") == "blocked":
             return True
+        if re.search(
+            r"\b(?:401|403)\b|unauthorized|unauthenticated|invalid[\s_-]*api[\s_-]*key|"
+            r"token.*expired|please try signing in|no credits? remaining|"
+            r"insufficient[\s_-]*(?:quota|credits?|balance)|usage limit has been reached|"
+            r"quota[\s_-]*exceeded|billing[\s_-]*hard[\s_-]*limit",
+            text, re.IGNORECASE,
+        ):
+            return False
         # Some providers return only this generic rejection or drop the WebSocket/stream mid-turn. Let a new assignment resume once.
         return bool(re.search(
             r"connection error|connect timeout|fetch failed|socket hang up|econnrefused|econnreset|etimedout|"
@@ -1248,9 +1256,13 @@ class SuperAgentGateway:
         ttl = self._stale_attention_ttl_seconds
         if ttl <= 0:
             return False
+        # Never auto-expire tickets actively tracking open PRs/followed threads.
+        if int(ticket.get("openFollowsCount") or 0) > 0:
+            return False
         has_attention = bool(ticket.get("attention"))
         untouched_blocked = ticket.get("action") == "blocked" and bool(ticket.get("chatOriginTriggerId"))
-        if not has_attention and not untouched_blocked:
+        stale_idle = ticket.get("stage") == "idle" and int(ticket.get("undelivered") or 0) == 0
+        if not has_attention and not untouched_blocked and not stale_idle:
             return False
         updated_at = ticket.get("updatedAt")
         updated_ts = self._iso_to_epoch(updated_at)
@@ -2046,7 +2058,11 @@ class SuperAgentGateway:
                     legacy_failure = ticket_id
                 ended_at = self._iso_to_epoch(ended_info.get("at")) if isinstance(ended_info, dict) else None
                 relay_expired = row["status"] == "started" and now - max(row["updated_at"], ended_at or 0) >= 120
-                if ended_outcome in ("stopped", "canceled", "cancelled") or t_state in ("stopped", "canceled", "cancelled"):
+                if delivery == "pending" and not row["cancel_requested"] and (
+                        ended_info or t_state in ("ended", "completed", "merged", "failed", "stopped", "dropped")):
+                    new_status = "started"
+                    wait_reason = err = None
+                elif ended_outcome in ("stopped", "canceled", "cancelled") or t_state in ("stopped", "canceled", "cancelled"):
                     new_status = "cancelled"
                     wait_reason = None
                 elif trig_id in ticket.get("pendingAnswerTriggerIds", ()) and not relay_expired:
@@ -2056,9 +2072,6 @@ class SuperAgentGateway:
                     new_status = "waiting_for_input"
                     wait_reason = "clarify"
                     err = None
-                elif delivery == "pending" and (ended_info or t_state in ("ended", "completed", "merged", "failed")):
-                    new_status = "started"
-                    wait_reason = err = None
                 elif origin and trig_id != origin and ended_info and (
                         not accepted_steer or trig_id in ticket.get("pendingAnswerTriggerIds", ())):
                     # Even a sent result only proves delivery to the task origin.
@@ -2089,8 +2102,18 @@ class SuperAgentGateway:
                             if notice and notice["kind"] == "rate_limit":
                                 failure_reply += "当时服务繁忙。"
                 elif ended_outcome in ("dropped",) or t_state in ("dropped",):
-                    new_status = "completed"
-                    wait_reason = None
+                    ended_reason = str(ended_info.get("reason") or "") if isinstance(ended_info, dict) else ""
+                    if ended_reason == "staleAttentionExpired":
+                        new_status = "cancelled"
+                        wait_reason = None
+                        err = "等待确认超时，已自动关闭。"
+                    elif "superseded by " in ended_reason.lower():
+                        new_status = "cancelled"
+                        wait_reason = None
+                        err = None
+                    else:
+                        new_status = "completed"
+                        wait_reason = None
                 elif bool(ended_info) or ended_outcome in ("completed", "merged") or t_state in ("ended", "completed", "merged"):
                     new_status = "failed" if delivery == "dropped" else "completed"
                     wait_reason = None

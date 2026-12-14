@@ -1,11 +1,11 @@
 /** Active session board, live worker inspection, and safe main-Session rotation for dsh-superagent. */
+import { statSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, ticketStage, UserError, type Ticket } from '../core/index.ts'
+import { key, latestAssignment, latestReport, runningAssignment, ticketStage, UserError, type Ticket } from '../core/index.ts'
 import { runningJobs } from '../executor/background.ts'
 import { workerSessionId } from '../executor/dsh.ts'
-import { KV } from '../kv.ts'
 import { ticketCard, preview } from './cards.ts'
 import type { TurnErrorStatus } from './retry-health.ts'
 import type { Store } from './store.ts'
@@ -25,9 +25,8 @@ export interface SessionPersistenceStat {
 
 export interface SessionManagerHost {
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'threads' | 'triggers' | 'settings' | 'get' | 'set'>
+  readonly store: Pick<Store, 'tickets' | 'settings'>
   readonly stateDir: string
-  readonly lifetime: AbortSignal
   masterId(): string
   setMasterId(nextId: string): void
   closing(): boolean
@@ -65,6 +64,14 @@ function formatAge(iso: string | undefined, nowMs: number): string {
   return `${(secs / 86_400).toFixed(1)}d`
 }
 
+/** Compact UTC timestamp (`MM-DD HH:MMZ`) that stays byte-stable across steps until the ticket actually mutates. */
+function formatStamp(iso: string | undefined): string {
+  if (!iso) return '?'
+  const parsed = Date.parse(iso)
+  if (!Number.isFinite(parsed)) return '?'
+  return `${new Date(parsed).toISOString().slice(5, 16).replace('T', ' ')}Z`
+}
+
 function boardPriority(ticket: Ticket): number {
   const stage = ticketStage(ticket)
   if (ticket.attention) return 0
@@ -72,6 +79,20 @@ function boardPriority(ticket: Ticket): number {
   if (stage.stage === 'idle') return 2
   if (stage.stage === 'working') return 3
   return 4
+}
+
+function isAgentBusy(agent: Agent | undefined): boolean {
+  if (!agent) return false
+  if (agent.status === 'running') return true
+  const inbox = (agent as unknown as { inbox?: { nextTurn?: readonly unknown[]; nextStep?: readonly unknown[] } }).inbox
+  return Boolean((inbox?.nextTurn?.length ?? 0) > 0 || (inbox?.nextStep?.length ?? 0) > 0)
+}
+
+function isOversized(stat: SessionPersistenceStat, thresholds: { maxBytes: number; maxEvents: number }): boolean {
+  return Boolean(
+    (stat.sizeBytes !== undefined && stat.sizeBytes >= thresholds.maxBytes)
+    || (stat.eventCount !== undefined && stat.eventCount >= thresholds.maxEvents),
+  )
 }
 
 function summarizeEvent(event: SessionEvent): { at?: string; type: string; summary: string } | undefined {
@@ -133,10 +154,12 @@ export class SessionManager {
     for (const dispose of this.disposers.splice(0)) dispose()
   }
 
-  /** Cold-checks main session size/events via persistence metadata without replaying the full event log. */
+  /** Cold-checks session size/events via persistence metadata (falling back to local artifact stat when `sizeBytes` is absent). */
   async statSession(sessionId: string): Promise<SessionPersistenceStat> {
     const persistence = (this.host.context as unknown as {
-      sessionPersistence?: { stat?: (id: SessionId) => Promise<{ sizeBytes?: number; eventCount?: number } | undefined> }
+      sessionPersistence?: {
+        stat?: (id: SessionId) => Promise<{ sizeBytes?: number; eventCount?: number; location?: { path?: string } } | undefined>
+      }
     }).sessionPersistence
     let sizeBytes: number | undefined
     let eventCount: number | undefined
@@ -145,10 +168,15 @@ export class SessionManager {
         const snap = await persistence.stat(sessionId as SessionId)
         if (snap) {
           if (typeof snap.sizeBytes === 'number' && Number.isFinite(snap.sizeBytes)) sizeBytes = snap.sizeBytes
+          else if (typeof snap.location?.path === 'string' && snap.location.path) {
+            try { sizeBytes = statSync(snap.location.path).size } catch (err) {
+              this.host.context.logger.debug('dsh-superagent could not stat session artifact %s: %s', snap.location.path, String(err))
+            }
+          }
           if (typeof snap.eventCount === 'number' && Number.isFinite(snap.eventCount)) eventCount = snap.eventCount
         }
-      } catch {
-        // Session may not be materialized on disk yet or backend may not expose stat().
+      } catch (error) {
+        this.host.context.logger.debug('dsh-superagent sessionPersistence.stat(%s) unavailable: %s', sessionId, String(error))
       }
     }
     const loaded = this.host.context.agents.get(sessionId as SessionId)
@@ -167,22 +195,21 @@ export class SessionManager {
     const currentId = this.host.masterId()
     const stat = await this.statSession(currentId)
     this.lastMainStat = stat
-    const { maxBytes, maxEvents } = rotationThresholds()
-    const oversizedBytes = stat.sizeBytes !== undefined && stat.sizeBytes >= maxBytes
-    const oversizedEvents = stat.eventCount !== undefined && stat.eventCount >= maxEvents
-    if (!oversizedBytes && !oversizedEvents) return false
-    const detail = oversizedBytes
-      ? `startup size ${(stat.sizeBytes! / (1024 * 1024)).toFixed(1)} MiB >= ${(maxBytes / (1024 * 1024)).toFixed(1)} MiB`
-      : `startup events ${stat.eventCount} >= ${maxEvents}`
-    await this.rotateMainNow(`automatic startup rotation (${detail})`)
-    return true
+    const thresholds = rotationThresholds()
+    if (!isOversized(stat, thresholds)) return false
+    const detail = stat.sizeBytes !== undefined && stat.sizeBytes >= thresholds.maxBytes
+      ? `startup size ${(stat.sizeBytes / (1024 * 1024)).toFixed(1)} MiB >= ${(thresholds.maxBytes / (1024 * 1024)).toFixed(1)} MiB`
+      : `startup events ${stat.eventCount} >= ${thresholds.maxEvents}`
+    const result = await this.rotateMainNow(`automatic startup rotation (${detail})`)
+    return result.rotated
   }
 
   private async onMainIdle(agent: Agent): Promise<void> {
     const currentId = this.host.masterId()
-    if (agent.id !== currentId || this.host.closing()) return
+    if (agent.id !== currentId || this.host.closing() || isAgentBusy(agent)) return
     const stat = await this.statSession(currentId)
     this.lastMainStat = stat
+    if (isAgentBusy(agent) || this.host.closing() || agent.id !== this.host.masterId()) return
     if (this.pendingRotation) {
       const requested = this.pendingRotation
       this.pendingRotation = undefined
@@ -191,10 +218,9 @@ export class SessionManager {
       })
       return
     }
-    const { maxBytes, maxEvents } = rotationThresholds()
-    if ((stat.sizeBytes !== undefined && stat.sizeBytes >= maxBytes)
-      || (stat.eventCount !== undefined && stat.eventCount >= maxEvents)) {
-      const reason = stat.sizeBytes !== undefined && stat.sizeBytes >= maxBytes
+    const thresholds = rotationThresholds()
+    if (isOversized(stat, thresholds)) {
+      const reason = stat.sizeBytes !== undefined && stat.sizeBytes >= thresholds.maxBytes
         ? `automatic idle rotation (${(stat.sizeBytes / (1024 * 1024)).toFixed(1)} MiB)`
         : `automatic idle rotation (${stat.eventCount} events)`
       await this.rotateMainNow(reason).catch(error => {
@@ -203,30 +229,38 @@ export class SessionManager {
     }
   }
 
-  /** Renders a compact, cache-safe live session board for tail `systemPrompt.context(...)` injection on the main Session. */
-  sessionBoardPrompt(): string {
-    const nowMs = Date.now()
-    const masterId = this.host.masterId()
-    const masterAgent = this.host.context.agents.get(masterId as SessionId)
-    const liveEvents = masterAgent ? masterAgent.session.snapshotEvents().length : this.lastMainStat.eventCount
-    const { maxBytes, maxEvents } = rotationThresholds()
-    const sizeMb = this.lastMainStat.sizeBytes !== undefined ? (this.lastMainStat.sizeBytes / (1024 * 1024)).toFixed(1) : undefined
-    const maxMb = (maxBytes / (1024 * 1024)).toFixed(0)
-    const needsRotation = Boolean(
-      this.pendingRotation
-      || (this.lastMainStat.sizeBytes !== undefined && this.lastMainStat.sizeBytes >= maxBytes)
-      || (liveEvents !== undefined && liveEvents >= maxEvents),
-    )
-
-    const settings = this.host.store.settings()
-    const openTickets = [...this.host.store.tickets.open()].sort((a, b) => {
+  private sortedOpenTickets(): Ticket[] {
+    return [...this.host.store.tickets.open()].sort((a, b) => {
       const prio = boardPriority(a) - boardPriority(b)
       return prio !== 0 ? prio : a.updatedAt.localeCompare(b.updatedAt)
     })
+  }
+
+  private recentEndedTickets(limit: number, withinMs?: number): Ticket[] {
+    const nowMs = Date.now()
+    return this.host.store.tickets.list()
+      .filter(ticket => ticket.ended && (withinMs === undefined || (nowMs - Date.parse(ticket.ended.at)) <= withinMs))
+      .sort((a, b) => b.ended!.at.localeCompare(a.ended!.at))
+      .slice(0, limit)
+  }
+
+  /**
+   * Renders a compact, turn-stable live session board for tail `systemPrompt.context(...)` injection on the main Session.
+   * Uses immutable ticket timestamps and coarse file size so repeated steps inside one turn do not churn context snapshots.
+   */
+  sessionBoardPrompt(): string {
+    const masterId = this.host.masterId()
+    const thresholds = rotationThresholds()
+    const sizeMb = this.lastMainStat.sizeBytes !== undefined ? Math.round(this.lastMainStat.sizeBytes / (1024 * 1024)) : undefined
+    const maxMb = Math.round(thresholds.maxBytes / (1024 * 1024))
+    const needsRotation = Boolean(this.pendingRotation || isOversized(this.lastMainStat, thresholds))
+
+    const settings = this.host.store.settings()
+    const openTickets = this.sortedOpenTickets()
 
     const lines: string[] = [
       '## Active Sessions & Tickets Board (Live Runtime Ground Truth)',
-      `- Main session: \`${masterId}\` | events=${liveEvents ?? '?'}${sizeMb ? ` | file=${sizeMb}MiB (rotate>=${maxMb}MiB)` : ''}${needsRotation ? ' | WARNING: rotation recommended (`orchestrator_session` op=rotate_main)' : ''}`,
+      `- Main session: \`${masterId}\` | health=${needsRotation ? 'oversized' : 'ok'}${sizeMb !== undefined ? ` | file=~${sizeMb}MiB (rotate>=${maxMb}MiB)` : ''}${needsRotation ? ' | WARNING: rotation recommended (`orchestrator_session` op=rotate_main)' : ''}`,
       `- Worker slots: ${this.host.activeWorkerCount()}/${settings.executor.maxWorkers}${this.host.paused() ? ' (PAUSED)' : ''} | open_tickets=${openTickets.length}`,
     ]
 
@@ -239,14 +273,14 @@ export class SessionManager {
         const workerStatus = worker ? worker.status : 'unloaded'
         const jobs = worker ? runningJobs(this.host.context, sessionId).length : 0
         const latest = latestAssignment(ticket)
-        const idleStr = latest?.idleAt ? ` idle=${formatAge(latest.idleAt, nowMs)}` : ''
+        const idleStr = latest?.idleAt ? ` idle_since=${formatStamp(latest.idleAt)}` : ''
         const follows = ticket.follows?.filter(f => !f.closed).map(f => f.thread) ?? []
         const followsStr = follows.length ? ` follows=[${follows.join(',')}]` : ''
         const attStr = ticket.attention ? ` attention="${preview(ticket.attention.question).slice(0, 80)}"` : ''
         const err = this.host.turnError(sessionId)
         const errStr = err ? ` last_error="${preview(err.message).slice(0, 70)}"` : ''
         lines.push(
-          `- \`${ticket.id}\` [${card.state}] worker=${workerStatus}${jobs ? ` jobs=${jobs}` : ''} age=${formatAge(ticket.createdAt, nowMs)} upd=${formatAge(ticket.updatedAt, nowMs)}${idleStr}${followsStr} | ${preview(ticket.title).slice(0, 70)}${attStr}${errStr}`,
+          `- \`${ticket.id}\` [${card.state}] worker=${workerStatus}${jobs ? ` jobs=${jobs}` : ''} created=${formatStamp(ticket.createdAt)} upd=${formatStamp(ticket.updatedAt)}${idleStr}${followsStr} | ${preview(ticket.title).slice(0, 70)}${attStr}${errStr}`,
         )
       }
       if (openTickets.length > BOARD_MAX_OPEN) {
@@ -254,15 +288,12 @@ export class SessionManager {
       }
     }
 
-    const recentEnded = this.host.store.tickets.list()
-      .filter(ticket => ticket.ended && (nowMs - Date.parse(ticket.ended.at)) <= RECENT_ENDED_WINDOW_MS)
-      .sort((a, b) => b.ended!.at.localeCompare(a.ended!.at))
-      .slice(0, BOARD_MAX_RECENT_ENDED)
+    const recentEnded = this.recentEndedTickets(BOARD_MAX_RECENT_ENDED, RECENT_ENDED_WINDOW_MS)
     if (recentEnded.length) {
       lines.push('### Recently Ended (Last 24h)')
       for (const ticket of recentEnded) {
         lines.push(
-          `- \`${ticket.id}\` [ended:${ticket.ended!.outcome}] ${formatAge(ticket.ended!.at, nowMs)} ago | ${preview(ticket.title).slice(0, 70)}${ticket.ended!.reason ? ` (${preview(ticket.ended!.reason).slice(0, 60)})` : ''}`,
+          `- \`${ticket.id}\` [ended:${ticket.ended!.outcome}] at=${formatStamp(ticket.ended!.at)} | ${preview(ticket.title).slice(0, 70)}${ticket.ended!.reason ? ` (${preview(ticket.ended!.reason).slice(0, 60)})` : ''}`,
         )
       }
     }
@@ -275,7 +306,7 @@ export class SessionManager {
     const masterId = this.host.masterId()
     const mainStat = await this.statSession(masterId)
     this.lastMainStat = mainStat
-    const { maxBytes, maxEvents } = rotationThresholds()
+    const thresholds = rotationThresholds()
 
     if (ticketId) {
       const ticket = this.host.store.tickets.get(ticketId)
@@ -329,11 +360,7 @@ export class SessionManager {
 
     const settings = this.host.store.settings()
     const masterAgent = this.host.context.agents.get(masterId as SessionId)
-    const openTickets = [...this.host.store.tickets.open()]
-      .sort((a, b) => {
-        const prio = boardPriority(a) - boardPriority(b)
-        return prio !== 0 ? prio : a.updatedAt.localeCompare(b.updatedAt)
-      })
+    const openTickets = this.sortedOpenTickets()
       .slice(0, 50)
       .map(ticket => {
         const sessionId = workerSessionId(ticket.id)
@@ -365,17 +392,13 @@ export class SessionManager {
         }
       })
 
-    const recentEnded = this.host.store.tickets.list()
-      .filter(ticket => ticket.ended)
-      .sort((a, b) => b.ended!.at.localeCompare(a.ended!.at))
-      .slice(0, 8)
-      .map(ticket => ({
-        ticket_id: ticket.id,
-        title: ticket.title,
-        outcome: ticket.ended!.outcome,
-        ended_at: ticket.ended!.at,
-        reason: ticket.ended!.reason ?? null,
-      }))
+    const recentEnded = this.recentEndedTickets(8).map(ticket => ({
+      ticket_id: ticket.id,
+      title: ticket.title,
+      outcome: ticket.ended!.outcome,
+      ended_at: ticket.ended!.at,
+      reason: ticket.ended!.reason ?? null,
+    }))
 
     return {
       main_session: {
@@ -384,12 +407,9 @@ export class SessionManager {
         file_bytes: mainStat.sizeBytes ?? null,
         file_mb: mainStat.sizeBytes !== undefined ? Number((mainStat.sizeBytes / (1024 * 1024)).toFixed(2)) : null,
         event_count: mainStat.eventCount ?? null,
-        rotate_threshold_mb: Number((maxBytes / (1024 * 1024)).toFixed(1)),
-        rotate_threshold_events: maxEvents,
-        rotation_recommended: Boolean(
-          (mainStat.sizeBytes !== undefined && mainStat.sizeBytes >= maxBytes)
-          || (mainStat.eventCount !== undefined && mainStat.eventCount >= maxEvents),
-        ),
+        rotate_threshold_mb: Number((thresholds.maxBytes / (1024 * 1024)).toFixed(1)),
+        rotate_threshold_events: thresholds.maxEvents,
+        rotation_recommended: isOversized(mainStat, thresholds),
         rotation_pending: this.pendingRotation ?? null,
         ...this.host.modelRetry(masterId),
         ...(this.host.turnError(masterId) ? { turn_error: this.host.turnError(masterId) } : {}),
@@ -404,60 +424,61 @@ export class SessionManager {
     }
   }
 
-  /** Performs session maintenance requested by the main Orchestrator (`compact_main`, `rotate_main`, `unload_worker`). */
+  /** Performs session maintenance requested by the main Orchestrator (`compact_main` or `rotate_main`). */
   async maintain(
-    options: { action: 'compact_main' | 'rotate_main' | 'unload_worker'; ticketId?: string; reason?: string },
+    options: { action: 'compact_main' | 'rotate_main'; reason?: string },
     signal?: AbortSignal,
   ) {
     if (options.action === 'compact_main') {
       const result = await this.host.compactMain(signal)
       return { action: 'compact_main' as const, ...result }
     }
-    if (options.action === 'rotate_main') {
-      const reason = options.reason?.trim() || 'requested by orchestrator'
-      const masterId = this.host.masterId()
-      const masterAgent = this.host.context.agents.get(masterId as SessionId)
-      if (masterAgent && masterAgent.status === 'running') {
-        this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
-        return {
-          action: 'rotate_main' as const,
-          status: 'scheduled' as const,
-          current_session_id: masterId,
-          reason,
-          detail: 'Main session rotation scheduled; it will execute cleanly as soon as this turn finishes.',
-        }
+    const reason = options.reason?.trim() || 'requested by orchestrator'
+    const masterId = this.host.masterId()
+    const masterAgent = this.host.context.agents.get(masterId as SessionId)
+    if (isAgentBusy(masterAgent)) {
+      this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
+      return {
+        action: 'rotate_main' as const,
+        status: 'scheduled' as const,
+        current_session_id: masterId,
+        reason,
+        detail: 'Main session rotation scheduled; it will execute cleanly once the current turn and inbox drain.',
       }
-      const rotated = await this.rotateMainNow(reason)
-      return { action: 'rotate_main' as const, status: 'rotated' as const, ...rotated }
     }
-    if (!options.ticketId) throw new Error('unload_worker requires ticket_id')
-    const ticket = this.host.store.tickets.get(options.ticketId)
-    if (!ticket) throw new UserError('unknownTicket')
-    if (liveTicket(ticket)) throw new Error('Cannot unload an open ticket worker; close the ticket first with orchestrator_ticket_manage(op="close")')
-    const sessionId = workerSessionId(ticket.id)
-    const worker = this.host.context.agents.get(sessionId as SessionId)
-    if (!worker) return { action: 'unload_worker' as const, ticket_id: ticket.id, session_id: sessionId, unloaded: false, detail: 'Worker session is not loaded' }
-    if (worker.status === 'running') throw new Error('Worker session is still running; wait until idle')
-    this.host.releaseAgent(worker)
-    return { action: 'unload_worker' as const, ticket_id: ticket.id, session_id: sessionId, unloaded: true, detail: 'Released in-memory worker session bindings (persisted transcript kept on disk)' }
+    const rotated = await this.rotateMainNow(reason)
+    return {
+      action: 'rotate_main' as const,
+      status: rotated.rotated ? 'rotated' as const : 'scheduled' as const,
+      ...rotated,
+    }
   }
 
-  /** Creates a fresh main Orchestrator session, seeds it with active ticket state from SQLite, and switches `KV.runtime.masterId`. */
+  /**
+   * Creates and seeds a fresh main Orchestrator session BEFORE atomically switching `masterId` via `Runtime.setMasterId`,
+   * preserving any concurrent in-flight turn or queued inbox messages on the old session.
+   */
   async rotateMainNow(reason: string): Promise<{ rotated: boolean; previous_session_id: string; session_id: string; reason: string }> {
     if (this.rotating) return this.rotating
     const run = async () => {
       const previousId = this.host.masterId()
+      const oldAgent = this.host.context.agents.get(previousId as SessionId)
+      if (isAgentBusy(oldAgent)) {
+        this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
+        return { rotated: false, previous_session_id: previousId, session_id: previousId, reason }
+      }
       const nextId = `orchestrator-${key(this.host.stateDir, String(Date.now()), String(++this.rotationCounter))}`
       const handoff = this.buildHandoffSummary(previousId, reason)
-      const oldAgent = this.host.context.agents.get(previousId as SessionId)
-      this.host.store.set(KV.runtime.masterId, nextId)
-      this.host.setMasterId(nextId)
-      await this.host.ensureOrchestrator(nextId)
+      const nextAgent = await this.host.ensureOrchestrator(nextId)
       await this.host.injectOrchestrator(nextId, `handoff:${nextId}`, handoff, 'Orchestrator session rotated')
-      if (oldAgent) {
-        oldAgent.cancel({ kind: 'user' }, { keepInbox: false })
-        this.host.releaseAgent(oldAgent)
+      // Re-verify the old session stayed idle with an empty inbox while the new session initialized.
+      if (isAgentBusy(oldAgent) || this.host.masterId() !== previousId || this.host.closing()) {
+        this.host.releaseAgent(nextAgent)
+        this.pendingRotation = { reason, requestedAt: new Date().toISOString() }
+        return { rotated: false, previous_session_id: previousId, session_id: previousId, reason }
       }
+      this.host.setMasterId(nextId)
+      if (oldAgent) this.host.releaseAgent(oldAgent)
       this.lastMainStat = await this.statSession(nextId)
       this.pendingRotation = undefined
       return { rotated: true, previous_session_id: previousId, session_id: nextId, reason }
@@ -467,7 +488,7 @@ export class SessionManager {
   }
 
   private buildHandoffSummary(previousId: string, reason: string): string {
-    const open = this.host.store.tickets.open().map(ticket => {
+    const open = this.sortedOpenTickets().map(ticket => {
       const report = latestReport(ticket)
       return {
         ticket_id: ticket.id,
@@ -479,17 +500,13 @@ export class SessionManager {
         last_report: report ? { state: report.state, at: report.at, preview: preview(report.summary).slice(0, 200) } : undefined,
       }
     })
-    const recentEnded = this.host.store.tickets.list()
-      .filter(ticket => ticket.ended)
-      .sort((a, b) => b.ended!.at.localeCompare(a.ended!.at))
-      .slice(0, 8)
-      .map(ticket => ({
-        ticket_id: ticket.id,
-        title: ticket.title,
-        outcome: ticket.ended!.outcome,
-        ended_at: ticket.ended!.at,
-        reason: ticket.ended!.reason,
-      }))
+    const recentEnded = this.recentEndedTickets(8).map(ticket => ({
+      ticket_id: ticket.id,
+      title: ticket.title,
+      outcome: ticket.ended!.outcome,
+      ended_at: ticket.ended!.at,
+      reason: ticket.ended!.reason,
+    }))
     return JSON.stringify({
       kind: 'orchestrator_session_handoff',
       previous_session_id: previousId,

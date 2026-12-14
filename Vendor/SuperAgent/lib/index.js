@@ -1,7 +1,7 @@
-import { _ as runningAssignment, b as ticketOutcome, c as wordCount, d as latestAssignment, f as latestReport, g as resultTriggerId, h as readUntil, i as checkedImText, l as followupOwners, m as reached, n as health, p as liveTicket, s as sameName, t as KV, u as isoTime, v as settled, x as waitsForPerson, y as threadKey } from "./kv-Ev4jp_Jj.js";
-import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as runAsWorker, b as withoutDirectory, d as resolveDeployment, f as resolveFeishuBot, g as applyEnvironment, h as agentVariables, l as SETUP_FIELDS, m as WORKER_COMMANDS, o as Config, p as workerProbe, u as machineOf, v as verifyDirectory, w as Commands, x as workerBin, y as verifyEnvironment } from "./poll-CgLsfOdc.js";
-import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-DLr2ZDw8.js";
-import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-Cad9HDdU.js";
+import { _ as runningAssignment, b as ticketOutcome, c as wordCount, d as latestAssignment, f as latestReport, g as resultTriggerId, h as readUntil, i as checkedImText, l as followupOwners, m as reached, n as health, p as liveTicket, s as sameName, t as KV, u as isoTime, v as settled, x as waitsForPerson, y as threadKey } from "./kv-jWqn_Bo7.js";
+import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as runAsWorker, b as withoutDirectory, d as resolveDeployment, f as resolveFeishuBot, g as applyEnvironment, h as agentVariables, l as SETUP_FIELDS, m as WORKER_COMMANDS, o as Config, p as workerProbe, u as machineOf, v as verifyDirectory, w as Commands, x as workerBin, y as verifyEnvironment } from "./poll-CXlXB_AP.js";
+import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-NGNOo6_K.js";
+import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-DiZbRxWw.js";
 import { Service } from "@deepseek-ai/cordis";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -24,6 +24,7 @@ const USER_ERRORS = {
 	unknownPromptRevision: ["missing", "Unknown prompt revision {revision}"],
 	unknownPromptPart: ["refused", "Unknown built-in prompt part {part}"],
 	ticketEnded: ["refused", "Ticket has ended"],
+	steerNeedsInstruction: ["refused", "Steer requires a non-empty instruction"],
 	assignmentEnded: ["refused", "Assignment has ended; a newer assignment owns this ticket"],
 	evalFinished: ["refused", "Eval {eval} has finished or a later eval replaced it; decide the trigger's current eval"],
 	notAdmissible: ["refused", "Trigger is not admissible: {reason}"],
@@ -429,7 +430,7 @@ var Tickets = class extends EnginePart {
 		const ticket = this.require(ticketId);
 		if (!liveTicket(ticket)) throw new UserError("ticketEnded");
 		const instruction = options.instruction?.trim();
-		if (options.mode === "steer" && !instruction) throw new Error("Steer mode requires a non-empty instruction");
+		if (options.mode === "steer" && !instruction) throw new UserError("steerNeedsInstruction");
 		let clearedAttention = false;
 		if (options.clearAttention && ticket.attention) {
 			this.replies.withdrawAttention(ticket.attention.id);
@@ -439,15 +440,17 @@ var Tickets = class extends EnginePart {
 			clearedAttention = true;
 		}
 		const at = this.now();
-		if (options.mode === "resume" && canRetry(this.require(ticketId))) {
+		const current = this.require(ticketId);
+		if ((options.mode === "resume" || options.mode === "steer" && latestAssignment(current)?.report?.state === "failed") && canRetry(current)) {
 			this.retry(ticketId, "retried");
 			if (instruction) {
 				const refreshed = this.require(ticketId);
 				this.addInput(refreshed, {
-					id: key("input", ticketId, "nudge", "resume", at, instruction),
+					id: key("input", ticketId, "nudge", options.mode, at, instruction),
 					kind: "text",
-					text: `[Orchestrator resume] ${instruction}`,
-					at
+					text: `[Orchestrator ${options.mode}] ${instruction}`,
+					at,
+					wakes: true
 				});
 			}
 			return {
@@ -462,7 +465,8 @@ var Tickets = class extends EnginePart {
 			id: key("input", ticketId, "nudge", options.mode, at, text),
 			kind: "text",
 			text,
-			at
+			at,
+			wakes: true
 		});
 		return {
 			action: "delivered",
@@ -513,7 +517,7 @@ var Tickets = class extends EnginePart {
 		const report = latestAssignment(ticket)?.report;
 		if (this.policy().paused || !liveTicket(ticket) || ticket.attention || ticket.delivery || !report || !waitsForPerson(ticket) || ticket.updatedAt !== updatedAt || ticket.assignments.length !== count) return "unchanged";
 		const previous = ticket.assignments.at(-2)?.endedReason;
-		if (recover && previous !== "retried" && previous !== "autoRetried") {
+		if (recover && !ticket.chatResultReplyId && previous !== "retried" && previous !== "autoRetried") {
 			this.retry(id, "autoRetried");
 			return "retried";
 		}
@@ -1674,7 +1678,7 @@ var Replies = class extends EnginePart {
 				reused: true
 			};
 		}
-		const momoChat = channel.source === "momo" && channel.address.stream === "chat";
+		const momoChat = this.isMomoChat(channel);
 		const id = momoChat ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : key("reply", ticket.id, text);
 		const existing = this.options.outbox.status(id);
 		if (!existing) {
@@ -1688,6 +1692,7 @@ var Replies = class extends EnginePart {
 			});
 			if (momoChat) {
 				ticket.chatResultReplyId = id;
+				ticket.updatedAt = this.now();
 				this.repo.tickets.save(ticket);
 			}
 		}
@@ -1752,7 +1757,7 @@ var Replies = class extends EnginePart {
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
 		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
-		const resultId = ticket && channel.source === "momo" && channel.address.stream === "chat" ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : void 0;
+		const resultId = ticket && this.isMomoChat(channel) ? key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "") : void 0;
 		if (resultId && request.purpose === "answer") {
 			const status = this.options.outbox.status(resultId);
 			if (status) return {
@@ -1769,7 +1774,7 @@ var Replies = class extends EnginePart {
 		const id = attention ? key("attention-reply", attention.id) : durable || key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
 		const existing = this.options.outbox.status(id);
 		if (request.purpose === "answer" && ticket && !authorized && !existing) throw new UserError("noAnswer");
-		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
+		const text = attention && this.isMomoChat(channel) && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
 			id,
 			channel,
@@ -1784,6 +1789,11 @@ var Replies = class extends EnginePart {
 		if (authorized) {
 			ticket.answers = answers.filter((item) => item !== trigger.id);
 			if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id;
+			ticket.updatedAt = this.now();
+			this.repo.tickets.save(ticket);
+		} else if (durable && ticket && request.purpose === "result" && ticket.chatResultReplyId !== id) {
+			ticket.chatResultReplyId = id;
+			ticket.updatedAt = this.now();
 			this.repo.tickets.save(ticket);
 		}
 		return {
@@ -1792,15 +1802,18 @@ var Replies = class extends EnginePart {
 			reused: existing !== void 0
 		};
 	}
+	isMomoChat(channel) {
+		return channel?.source === "momo" && channel.address.stream === "chat";
+	}
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {
 		return this.source(ticket)?.channel ?? ticket.channels[0];
 	}
 	resultChannel(ticket) {
 		const origin = this.sourceChannel(ticket);
-		if (origin?.source === "momo" && origin.address.stream === "chat") {
+		if (this.isMomoChat(origin)) {
 			const turn = this.repo.triggers.get(resultTriggerId(ticket));
-			if (turn?.human && turn.channel?.source === "momo" && turn.channel.address.stream === "chat" && !this.repo.triggers.disposition(turn.id)?.handbacks?.some((item) => item.ticketId === ticket.id)) return turn.channel;
+			if (turn?.human && this.isMomoChat(turn.channel) && !this.repo.triggers.disposition(turn.id)?.handbacks?.some((item) => item.ticketId === ticket.id)) return turn.channel;
 		}
 		return origin;
 	}
@@ -1872,7 +1885,11 @@ var Engine = class {
 		for (const ticket of this.repo.tickets.active()) if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => {
 			this.tickets.wake(ticket.id);
 		});
-		const pendingThreads = this.repo.threads.active().filter((thread) => thread.pending.length && !thread.evaluating).sort((a, b) => Number(a.key.startsWith("momo:transcript:")) - Number(b.key.startsWith("momo:transcript:")));
+		const hasDirectHuman = (thread) => thread.pending.some((id) => {
+			const trigger = this.repo.triggers.get(id);
+			return Boolean(trigger?.human && trigger.addressed === "direct");
+		});
+		const pendingThreads = this.repo.threads.active().filter((thread) => thread.pending.length && !thread.evaluating).sort((a, b) => Number(hasDirectHuman(b)) - Number(hasDirectHuman(a)));
 		for (const thread of pendingThreads) this.repo.atomic(() => {
 			this.evals.start(thread.key, policy);
 		});
@@ -3654,16 +3671,20 @@ function threadFacts(store, thread) {
 		facts: thread.meta.facts ?? {}
 	};
 }
-const ticketLine = (view, ticket) => ({
-	...ticketSummary(ticket),
-	...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
-	...ticket.channels.some((channel) => channel.source === "momo" && channel.address.stream === "chat") ? {
-		chatOriginTriggerId: resultTriggerId(ticket),
-		acceptedSteerTriggerIds: ticket.inputs.flatMap((input) => input.kind === "trigger" && input.acceptedSteer ? [input.triggerId] : [])
-	} : {},
-	...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
-	threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
-});
+const ticketLine = (view, ticket) => {
+	const openFollows = (ticket.follows ?? []).filter((follow) => !follow.closed).length;
+	return {
+		...ticketSummary(ticket),
+		...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
+		...ticket.channels.some((channel) => channel.source === "momo" && channel.address.stream === "chat") ? {
+			chatOriginTriggerId: resultTriggerId(ticket),
+			acceptedSteerTriggerIds: ticket.inputs.flatMap((input) => input.kind === "trigger" && input.acceptedSteer ? [input.triggerId] : [])
+		} : {},
+		...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
+		...openFollows ? { openFollowsCount: openFollows } : {},
+		threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
+	};
+};
 function threadTitle(store, thread) {
 	const label = attribute(thread.meta.label);
 	if (label) return label;
@@ -4656,14 +4677,9 @@ async function transcript(host, ticketId, signal) {
 	return events;
 }
 const ROUTES = [
-	["sessions", async (read) => {
-		const host = main(read);
-		if (!host.sessionManager) throw new Error("Session inspection is unavailable");
-		return host.sessionManager.inspect();
-	}],
+	["sessions", async (read) => main(read).sessionManager.inspect()],
 	["session/", async (read) => {
 		const host = main(read);
-		if (!host.sessionManager) throw new Error("Session inspection is unavailable");
 		if (!read.rest || read.rest.includes("/")) throw new Error("Unknown context resource");
 		return host.sessionManager.inspect(read.rest);
 	}],
@@ -5594,13 +5610,14 @@ const PASSING = new RegExp([
 * connection/WebSocket/stream failure or provider overload, excluding auth and quota exhaustion failures.
 */
 function transient(error) {
-	const status = error?.status;
-	if (typeof status === "number") return status === 408 || status === 429 || status >= 500;
-	const text = error instanceof Error ? `${error.name} ${error.message} ${String(error.code ?? "")}` : String(error);
+	const errObj = error;
+	const text = error instanceof Error ? `${error.name} ${error.message} ${String(errObj?.code ?? "")}` : errObj && typeof errObj === "object" ? `${String(errObj.name ?? "")} ${String(errObj.message ?? "")} ${String(errObj.code ?? "")}`.trim() || String(error) : String(error);
 	if (NON_TRANSIENT.test(text)) return false;
+	const status = errObj?.status;
+	if (typeof status === "number") return status === 408 || status === 429 || status >= 500;
 	return PASSING.test(text);
 }
-const MISSING_REPORT_NUDGE = "Your turn ended without calling orchestrator_report. Report the verified outcome now with orchestrator_report (use state=\"ready\" with result_text if finished, state=\"waiting\" if awaiting external review, or state=\"blocked\" with human_action if owner input is needed). Do not redo already completed work.";
+const MISSING_REPORT_NUDGE = "Your turn ended without calling orchestrator_report. If you received a follow-up correction, acknowledge it with orchestrator_ack first; then report the verified outcome now with orchestrator_report (use state=\"ready\" with result_text if finished, state=\"waiting\" if awaiting external review, or state=\"blocked\" with human_action if owner input is needed). Do not redo already completed work.";
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name, id) => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`;
 /** Looks up a ticket's origin trigger in Store. */
@@ -6320,14 +6337,32 @@ var DshExecutor = class {
 		const text = last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "";
 		const said = [text, stopped].filter(Boolean).join("\n\n");
 		if (quiet) {
-			const followup = !!text && current.inputs.some((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === idle.id);
+			const deliveredFollowups = current.inputs.filter((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === idle.id);
+			const hasUnacceptedLinkedSteer = deliveredFollowups.some((input) => input.kind === "trigger" && Boolean(input.parentTriggerId) && !input.acceptedSteer);
+			const followup = !!text && deliveredFollowups.some((input) => input.kind === "trigger" && !input.parentTriggerId);
 			const origin = this.host.store.triggers.get(current.origin.triggerId);
-			const directChatText = !!text && !followup && !this.personal.has(ticket.id) && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length && (!runningAssignment(current)?.report || runningAssignment(current)?.report?.state === "progress");
-			if (directChatText && !this.reportNudged.has(idle.id)) {
+			const directChatText = !!text && !followup && !hasUnacceptedLinkedSteer && !this.personal.has(ticket.id) && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length && (!runningAssignment(current)?.report || runningAssignment(current)?.report?.state === "progress");
+			if ((directChatText || !!text && hasUnacceptedLinkedSteer && !current.undelivered.length && !this.personal.has(ticket.id)) && !this.reportNudged.has(idle.id)) {
 				this.nudgeMissingReport(ticket.id, idle.id);
 				return;
 			}
-			if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !directChatText && !this.personal.has(ticket.id))) return;
+			if (directChatText && this.reportNudged.has(idle.id)) {
+				this.host.store.atomic(() => {
+					const updated = this.host.engine.report(ticket.id, {
+						state: "ready",
+						summary: said
+					});
+					if (updated.ended) this.host.engine.reply({
+						purpose: "result",
+						ticketId: ticket.id,
+						text,
+						durableChatResult: true
+					});
+					this.relay(resultRelay(this.host.store.tickets.get(ticket.id) ?? updated, "ready", said));
+				});
+				return;
+			}
+			if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !hasUnacceptedLinkedSteer && !directChatText && !this.personal.has(ticket.id))) return;
 		}
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
@@ -7460,7 +7495,8 @@ var Store = class {
 		}
 		if (!columns("effect").has("generation")) this.db.exec("ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
 		if (!columns("effect").has("priority")) this.db.exec("ALTER TABLE effect ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
-		this.db.exec("CREATE INDEX IF NOT EXISTS effect_due_priority ON effect(kind, due, priority DESC, seq)");
+		this.db.exec("DROP INDEX IF EXISTS effect_due_priority");
+		this.db.exec("CREATE INDEX IF NOT EXISTS effect_kind_priority_seq ON effect(kind, priority DESC, seq, due)");
 	}
 	/** Closes the underlying SQLite database connection. */
 	close() {
@@ -10774,6 +10810,7 @@ var Sessions = class {
 	bindings = /* @__PURE__ */ new Map();
 	retryHealth = new RetryHealth();
 	ctx;
+	pendingMasterId;
 	/** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
 	constructor(host) {
 		this.host = host;
@@ -10847,25 +10884,30 @@ var Sessions = class {
 	/** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
 	async ensure(id, cwd, title, role) {
 		const ctx = this.ctx;
-		let result = await ctx.sessionController.resolveAgent(id);
-		if ("error" in result && result.error.code === "session/not-found") {
-			const workspace = await ctx.workspaceRegistry.create(cwd);
-			await ctx.sessionController.create({
+		if (role === "orchestrator") this.pendingMasterId = id;
+		try {
+			let result = await ctx.sessionController.resolveAgent(id);
+			if ("error" in result && result.error.code === "session/not-found") {
+				const workspace = await ctx.workspaceRegistry.create(cwd);
+				await ctx.sessionController.create({
+					sessionId: id,
+					workspaceId: workspace.id,
+					agentPreset: role === "worker" ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET
+				});
+				result = await ctx.sessionController.resolveAgent(id);
+			}
+			if ("error" in result) throw result.error;
+			await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role));
+			await this.decorate(result.agent);
+			ctx.permissionPresets.set(result.agent.session, "danger-full-access");
+			await ctx.sessionController.rename({
 				sessionId: id,
-				workspaceId: workspace.id,
-				agentPreset: role === "worker" ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET
+				title
 			});
-			result = await ctx.sessionController.resolveAgent(id);
+			return result.agent;
+		} finally {
+			if (this.pendingMasterId === id) this.pendingMasterId = void 0;
 		}
-		if ("error" in result) throw result.error;
-		await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role));
-		await this.decorate(result.agent);
-		ctx.permissionPresets.set(result.agent.session, "danger-full-access");
-		await ctx.sessionController.rename({
-			sessionId: id,
-			title
-		});
-		return result.agent;
 	}
 	/** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
 	async holds(sessionId, requestId) {
@@ -11020,7 +11062,7 @@ var Sessions = class {
 	async decorate(agent) {
 		if (this.bindings.has(agent)) return;
 		const host = this.host;
-		const master = agent.id === host.masterId;
+		const master = agent.id === host.masterId || agent.id === this.pendingMasterId;
 		const memory = !master && isMemorySession(agent.id);
 		const ticket = master || memory ? void 0 : this.ticketOf(agent);
 		if (!master && !memory && !ticket) {
@@ -11165,9 +11207,9 @@ var Sessions = class {
 		const provider = modelSelection?.provider ?? header?.config?.provider;
 		const model = modelSelection?.model ?? header?.config?.model;
 		if (!provider || !model) return;
-		const meter = this.ctx.get("tokenMeter");
-		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
-		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return;
+		const services = this.compactionServices(agent);
+		if (!services) return;
+		const { meter, compaction } = services;
 		const requestContext = agent.session.requestContext?.();
 		let contextWindow = requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
 		if (contextWindow === void 0) contextWindow = (await this.ctx.get("llm")?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow;
@@ -11307,7 +11349,17 @@ var Sessions = class {
 		if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound);
 		return version;
 	}
-	/** Releases prompt/tool/skill registrations for one specific agent (used when rotating or unloading sessions). */
+	/** Resolves the token meter and compaction service for `agent`, or undefined when unavailable. */
+	compactionServices(agent) {
+		const meter = this.ctx.get("tokenMeter");
+		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
+		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return void 0;
+		return {
+			meter,
+			compaction
+		};
+	}
+	/** Releases prompt/tool/skill registrations for one specific agent (used when rotating the main Session). */
 	releaseAgent(agent) {
 		this.release(agent);
 	}
@@ -11319,12 +11371,12 @@ var Sessions = class {
 			detail: "Main orchestrator session is not loaded"
 		};
 		const header = agent.session.requestHeader();
-		const meter = this.ctx.get("tokenMeter");
-		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
-		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return {
+		const services = this.compactionServices(agent);
+		if (!services) return {
 			compacted: false,
 			detail: "Compaction service is unavailable on this host"
 		};
+		const { meter, compaction } = services;
 		const before = meter.measure(agent.session, header);
 		const sessionView = agent.session;
 		const densityScale = calibrateCompactionDensityScale(sessionView, before, estimateHeaderToolsTokens(header));
@@ -11364,6 +11416,7 @@ var Sessions = class {
 };
 //#endregion
 //#region src/app/session-management.ts
+/** Active session board, live worker inspection, and safe main-Session rotation for dsh-superagent. */
 const DEFAULT_ROTATE_BYTES = 25165824;
 const DEFAULT_ROTATE_EVENTS = 2e4;
 const MIN_ROTATE_BYTES = 2097152;
@@ -11393,6 +11446,13 @@ function formatAge(iso, nowMs) {
 	if (secs < 86400) return `${(secs / 3600).toFixed(1)}h`;
 	return `${(secs / 86400).toFixed(1)}d`;
 }
+/** Compact UTC timestamp (`MM-DD HH:MMZ`) that stays byte-stable across steps until the ticket actually mutates. */
+function formatStamp(iso) {
+	if (!iso) return "?";
+	const parsed = Date.parse(iso);
+	if (!Number.isFinite(parsed)) return "?";
+	return `${new Date(parsed).toISOString().slice(5, 16).replace("T", " ")}Z`;
+}
 function boardPriority(ticket) {
 	const stage = ticketStage(ticket);
 	if (ticket.attention) return 0;
@@ -11400,6 +11460,15 @@ function boardPriority(ticket) {
 	if (stage.stage === "idle") return 2;
 	if (stage.stage === "working") return 3;
 	return 4;
+}
+function isAgentBusy(agent) {
+	if (!agent) return false;
+	if (agent.status === "running") return true;
+	const inbox = agent.inbox;
+	return Boolean((inbox?.nextTurn?.length ?? 0) > 0 || (inbox?.nextStep?.length ?? 0) > 0);
+}
+function isOversized(stat, thresholds) {
+	return Boolean(stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes || stat.eventCount !== void 0 && stat.eventCount >= thresholds.maxEvents);
 }
 function summarizeEvent(event) {
 	const raw = event;
@@ -11468,7 +11537,7 @@ var SessionManager = class {
 	dispose() {
 		for (const dispose of this.disposers.splice(0)) dispose();
 	}
-	/** Cold-checks main session size/events via persistence metadata without replaying the full event log. */
+	/** Cold-checks session size/events via persistence metadata (falling back to local artifact stat when `sizeBytes` is absent). */
 	async statSession(sessionId) {
 		const persistence = this.host.context.sessionPersistence;
 		let sizeBytes;
@@ -11477,9 +11546,16 @@ var SessionManager = class {
 			const snap = await persistence.stat(sessionId);
 			if (snap) {
 				if (typeof snap.sizeBytes === "number" && Number.isFinite(snap.sizeBytes)) sizeBytes = snap.sizeBytes;
+				else if (typeof snap.location?.path === "string" && snap.location.path) try {
+					sizeBytes = statSync(snap.location.path).size;
+				} catch (err) {
+					this.host.context.logger.debug("dsh-superagent could not stat session artifact %s: %s", snap.location.path, String(err));
+				}
 				if (typeof snap.eventCount === "number" && Number.isFinite(snap.eventCount)) eventCount = snap.eventCount;
 			}
-		} catch {}
+		} catch (error) {
+			this.host.context.logger.debug("dsh-superagent sessionPersistence.stat(%s) unavailable: %s", sessionId, String(error));
+		}
 		const loaded = this.host.context.agents.get(sessionId);
 		if (loaded) {
 			const liveCount = loaded.session.snapshotEvents().length;
@@ -11498,19 +11574,17 @@ var SessionManager = class {
 		const currentId = this.host.masterId();
 		const stat = await this.statSession(currentId);
 		this.lastMainStat = stat;
-		const { maxBytes, maxEvents } = rotationThresholds();
-		const oversizedBytes = stat.sizeBytes !== void 0 && stat.sizeBytes >= maxBytes;
-		const oversizedEvents = stat.eventCount !== void 0 && stat.eventCount >= maxEvents;
-		if (!oversizedBytes && !oversizedEvents) return false;
-		const detail = oversizedBytes ? `startup size ${(stat.sizeBytes / 1048576).toFixed(1)} MiB >= ${(maxBytes / 1048576).toFixed(1)} MiB` : `startup events ${stat.eventCount} >= ${maxEvents}`;
-		await this.rotateMainNow(`automatic startup rotation (${detail})`);
-		return true;
+		const thresholds = rotationThresholds();
+		if (!isOversized(stat, thresholds)) return false;
+		const detail = stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes ? `startup size ${(stat.sizeBytes / 1048576).toFixed(1)} MiB >= ${(thresholds.maxBytes / 1048576).toFixed(1)} MiB` : `startup events ${stat.eventCount} >= ${thresholds.maxEvents}`;
+		return (await this.rotateMainNow(`automatic startup rotation (${detail})`)).rotated;
 	}
 	async onMainIdle(agent) {
 		const currentId = this.host.masterId();
-		if (agent.id !== currentId || this.host.closing()) return;
+		if (agent.id !== currentId || this.host.closing() || isAgentBusy(agent)) return;
 		const stat = await this.statSession(currentId);
 		this.lastMainStat = stat;
+		if (isAgentBusy(agent) || this.host.closing() || agent.id !== this.host.masterId()) return;
 		if (this.pendingRotation) {
 			const requested = this.pendingRotation;
 			this.pendingRotation = void 0;
@@ -11519,32 +11593,39 @@ var SessionManager = class {
 			});
 			return;
 		}
-		const { maxBytes, maxEvents } = rotationThresholds();
-		if (stat.sizeBytes !== void 0 && stat.sizeBytes >= maxBytes || stat.eventCount !== void 0 && stat.eventCount >= maxEvents) {
-			const reason = stat.sizeBytes !== void 0 && stat.sizeBytes >= maxBytes ? `automatic idle rotation (${(stat.sizeBytes / 1048576).toFixed(1)} MiB)` : `automatic idle rotation (${stat.eventCount} events)`;
+		const thresholds = rotationThresholds();
+		if (isOversized(stat, thresholds)) {
+			const reason = stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes ? `automatic idle rotation (${(stat.sizeBytes / 1048576).toFixed(1)} MiB)` : `automatic idle rotation (${stat.eventCount} events)`;
 			await this.rotateMainNow(reason).catch((error) => {
 				this.host.context.logger.warn("dsh-superagent automatic main session rotation failed: %s", String(error));
 			});
 		}
 	}
-	/** Renders a compact, cache-safe live session board for tail `systemPrompt.context(...)` injection on the main Session. */
-	sessionBoardPrompt() {
-		const nowMs = Date.now();
-		const masterId = this.host.masterId();
-		const masterAgent = this.host.context.agents.get(masterId);
-		const liveEvents = masterAgent ? masterAgent.session.snapshotEvents().length : this.lastMainStat.eventCount;
-		const { maxBytes, maxEvents } = rotationThresholds();
-		const sizeMb = this.lastMainStat.sizeBytes !== void 0 ? (this.lastMainStat.sizeBytes / 1048576).toFixed(1) : void 0;
-		const maxMb = (maxBytes / 1048576).toFixed(0);
-		const needsRotation = Boolean(this.pendingRotation || this.lastMainStat.sizeBytes !== void 0 && this.lastMainStat.sizeBytes >= maxBytes || liveEvents !== void 0 && liveEvents >= maxEvents);
-		const settings = this.host.store.settings();
-		const openTickets = [...this.host.store.tickets.open()].sort((a, b) => {
+	sortedOpenTickets() {
+		return [...this.host.store.tickets.open()].sort((a, b) => {
 			const prio = boardPriority(a) - boardPriority(b);
 			return prio !== 0 ? prio : a.updatedAt.localeCompare(b.updatedAt);
 		});
+	}
+	recentEndedTickets(limit, withinMs) {
+		const nowMs = Date.now();
+		return this.host.store.tickets.list().filter((ticket) => ticket.ended && (withinMs === void 0 || nowMs - Date.parse(ticket.ended.at) <= withinMs)).sort((a, b) => b.ended.at.localeCompare(a.ended.at)).slice(0, limit);
+	}
+	/**
+	* Renders a compact, turn-stable live session board for tail `systemPrompt.context(...)` injection on the main Session.
+	* Uses immutable ticket timestamps and coarse file size so repeated steps inside one turn do not churn context snapshots.
+	*/
+	sessionBoardPrompt() {
+		const masterId = this.host.masterId();
+		const thresholds = rotationThresholds();
+		const sizeMb = this.lastMainStat.sizeBytes !== void 0 ? Math.round(this.lastMainStat.sizeBytes / 1048576) : void 0;
+		const maxMb = Math.round(thresholds.maxBytes / 1048576);
+		const needsRotation = Boolean(this.pendingRotation || isOversized(this.lastMainStat, thresholds));
+		const settings = this.host.store.settings();
+		const openTickets = this.sortedOpenTickets();
 		const lines = [
 			"## Active Sessions & Tickets Board (Live Runtime Ground Truth)",
-			`- Main session: \`${masterId}\` | events=${liveEvents ?? "?"}${sizeMb ? ` | file=${sizeMb}MiB (rotate>=${maxMb}MiB)` : ""}${needsRotation ? " | WARNING: rotation recommended (`orchestrator_session` op=rotate_main)" : ""}`,
+			`- Main session: \`${masterId}\` | health=${needsRotation ? "oversized" : "ok"}${sizeMb !== void 0 ? ` | file=~${sizeMb}MiB (rotate>=${maxMb}MiB)` : ""}${needsRotation ? " | WARNING: rotation recommended (`orchestrator_session` op=rotate_main)" : ""}`,
 			`- Worker slots: ${this.host.activeWorkerCount()}/${settings.executor.maxWorkers}${this.host.paused() ? " (PAUSED)" : ""} | open_tickets=${openTickets.length}`
 		];
 		if (openTickets.length) {
@@ -11556,20 +11637,20 @@ var SessionManager = class {
 				const workerStatus = worker ? worker.status : "unloaded";
 				const jobs = worker ? runningJobs(this.host.context, sessionId).length : 0;
 				const latest = latestAssignment(ticket);
-				const idleStr = latest?.idleAt ? ` idle=${formatAge(latest.idleAt, nowMs)}` : "";
+				const idleStr = latest?.idleAt ? ` idle_since=${formatStamp(latest.idleAt)}` : "";
 				const follows = ticket.follows?.filter((f) => !f.closed).map((f) => f.thread) ?? [];
 				const followsStr = follows.length ? ` follows=[${follows.join(",")}]` : "";
 				const attStr = ticket.attention ? ` attention="${preview$1(ticket.attention.question).slice(0, 80)}"` : "";
 				const err = this.host.turnError(sessionId);
 				const errStr = err ? ` last_error="${preview$1(err.message).slice(0, 70)}"` : "";
-				lines.push(`- \`${ticket.id}\` [${card.state}] worker=${workerStatus}${jobs ? ` jobs=${jobs}` : ""} age=${formatAge(ticket.createdAt, nowMs)} upd=${formatAge(ticket.updatedAt, nowMs)}${idleStr}${followsStr} | ${preview$1(ticket.title).slice(0, 70)}${attStr}${errStr}`);
+				lines.push(`- \`${ticket.id}\` [${card.state}] worker=${workerStatus}${jobs ? ` jobs=${jobs}` : ""} created=${formatStamp(ticket.createdAt)} upd=${formatStamp(ticket.updatedAt)}${idleStr}${followsStr} | ${preview$1(ticket.title).slice(0, 70)}${attStr}${errStr}`);
 			}
 			if (openTickets.length > BOARD_MAX_OPEN) lines.push(`- ... and ${openTickets.length - BOARD_MAX_OPEN} more open ticket(s); call \`orchestrator_session(op="inspect")\` for full view.`);
 		}
-		const recentEnded = this.host.store.tickets.list().filter((ticket) => ticket.ended && nowMs - Date.parse(ticket.ended.at) <= RECENT_ENDED_WINDOW_MS).sort((a, b) => b.ended.at.localeCompare(a.ended.at)).slice(0, BOARD_MAX_RECENT_ENDED);
+		const recentEnded = this.recentEndedTickets(BOARD_MAX_RECENT_ENDED, RECENT_ENDED_WINDOW_MS);
 		if (recentEnded.length) {
 			lines.push("### Recently Ended (Last 24h)");
-			for (const ticket of recentEnded) lines.push(`- \`${ticket.id}\` [ended:${ticket.ended.outcome}] ${formatAge(ticket.ended.at, nowMs)} ago | ${preview$1(ticket.title).slice(0, 70)}${ticket.ended.reason ? ` (${preview$1(ticket.ended.reason).slice(0, 60)})` : ""}`);
+			for (const ticket of recentEnded) lines.push(`- \`${ticket.id}\` [ended:${ticket.ended.outcome}] at=${formatStamp(ticket.ended.at)} | ${preview$1(ticket.title).slice(0, 70)}${ticket.ended.reason ? ` (${preview$1(ticket.ended.reason).slice(0, 60)})` : ""}`);
 		}
 		return lines.join("\n");
 	}
@@ -11579,7 +11660,7 @@ var SessionManager = class {
 		const masterId = this.host.masterId();
 		const mainStat = await this.statSession(masterId);
 		this.lastMainStat = mainStat;
-		const { maxBytes, maxEvents } = rotationThresholds();
+		const thresholds = rotationThresholds();
 		if (ticketId) {
 			const ticket = this.host.store.tickets.get(ticketId);
 			if (!ticket) throw new UserError("unknownTicket");
@@ -11632,10 +11713,7 @@ var SessionManager = class {
 		}
 		const settings = this.host.store.settings();
 		const masterAgent = this.host.context.agents.get(masterId);
-		const openTickets = [...this.host.store.tickets.open()].sort((a, b) => {
-			const prio = boardPriority(a) - boardPriority(b);
-			return prio !== 0 ? prio : a.updatedAt.localeCompare(b.updatedAt);
-		}).slice(0, 50).map((ticket) => {
+		const openTickets = this.sortedOpenTickets().slice(0, 50).map((ticket) => {
 			const sessionId = workerSessionId(ticket.id);
 			const worker = this.host.context.agents.get(sessionId);
 			const latest = latestAssignment(ticket);
@@ -11671,7 +11749,7 @@ var SessionManager = class {
 				...this.host.turnError(sessionId) ? { turn_error: this.host.turnError(sessionId) } : {}
 			};
 		});
-		const recentEnded = this.host.store.tickets.list().filter((ticket) => ticket.ended).sort((a, b) => b.ended.at.localeCompare(a.ended.at)).slice(0, 8).map((ticket) => ({
+		const recentEnded = this.recentEndedTickets(8).map((ticket) => ({
 			ticket_id: ticket.id,
 			title: ticket.title,
 			outcome: ticket.ended.outcome,
@@ -11685,9 +11763,9 @@ var SessionManager = class {
 				file_bytes: mainStat.sizeBytes ?? null,
 				file_mb: mainStat.sizeBytes !== void 0 ? Number((mainStat.sizeBytes / 1048576).toFixed(2)) : null,
 				event_count: mainStat.eventCount ?? null,
-				rotate_threshold_mb: Number((maxBytes / 1048576).toFixed(1)),
-				rotate_threshold_events: maxEvents,
-				rotation_recommended: Boolean(mainStat.sizeBytes !== void 0 && mainStat.sizeBytes >= maxBytes || mainStat.eventCount !== void 0 && mainStat.eventCount >= maxEvents),
+				rotate_threshold_mb: Number((thresholds.maxBytes / 1048576).toFixed(1)),
+				rotate_threshold_events: thresholds.maxEvents,
+				rotation_recommended: isOversized(mainStat, thresholds),
 				rotation_pending: this.pendingRotation ?? null,
 				...this.host.modelRetry(masterId),
 				...this.host.turnError(masterId) ? { turn_error: this.host.turnError(masterId) } : {}
@@ -11701,74 +11779,74 @@ var SessionManager = class {
 			recent_ended: recentEnded
 		};
 	}
-	/** Performs session maintenance requested by the main Orchestrator (`compact_main`, `rotate_main`, `unload_worker`). */
+	/** Performs session maintenance requested by the main Orchestrator (`compact_main` or `rotate_main`). */
 	async maintain(options, signal) {
 		if (options.action === "compact_main") return {
 			action: "compact_main",
 			...await this.host.compactMain(signal)
 		};
-		if (options.action === "rotate_main") {
-			const reason = options.reason?.trim() || "requested by orchestrator";
-			const masterId = this.host.masterId();
-			const masterAgent = this.host.context.agents.get(masterId);
-			if (masterAgent && masterAgent.status === "running") {
+		const reason = options.reason?.trim() || "requested by orchestrator";
+		const masterId = this.host.masterId();
+		if (isAgentBusy(this.host.context.agents.get(masterId))) {
+			this.pendingRotation = {
+				reason,
+				requestedAt: (/* @__PURE__ */ new Date()).toISOString()
+			};
+			return {
+				action: "rotate_main",
+				status: "scheduled",
+				current_session_id: masterId,
+				reason,
+				detail: "Main session rotation scheduled; it will execute cleanly once the current turn and inbox drain."
+			};
+		}
+		const rotated = await this.rotateMainNow(reason);
+		return {
+			action: "rotate_main",
+			status: rotated.rotated ? "rotated" : "scheduled",
+			...rotated
+		};
+	}
+	/**
+	* Creates and seeds a fresh main Orchestrator session BEFORE atomically switching `masterId` via `Runtime.setMasterId`,
+	* preserving any concurrent in-flight turn or queued inbox messages on the old session.
+	*/
+	async rotateMainNow(reason) {
+		if (this.rotating) return this.rotating;
+		const run = async () => {
+			const previousId = this.host.masterId();
+			const oldAgent = this.host.context.agents.get(previousId);
+			if (isAgentBusy(oldAgent)) {
 				this.pendingRotation = {
 					reason,
 					requestedAt: (/* @__PURE__ */ new Date()).toISOString()
 				};
 				return {
-					action: "rotate_main",
-					status: "scheduled",
-					current_session_id: masterId,
-					reason,
-					detail: "Main session rotation scheduled; it will execute cleanly as soon as this turn finishes."
+					rotated: false,
+					previous_session_id: previousId,
+					session_id: previousId,
+					reason
 				};
 			}
-			return {
-				action: "rotate_main",
-				status: "rotated",
-				...await this.rotateMainNow(reason)
-			};
-		}
-		if (!options.ticketId) throw new Error("unload_worker requires ticket_id");
-		const ticket = this.host.store.tickets.get(options.ticketId);
-		if (!ticket) throw new UserError("unknownTicket");
-		if (liveTicket(ticket)) throw new Error("Cannot unload an open ticket worker; close the ticket first with orchestrator_ticket_manage(op=\"close\")");
-		const sessionId = workerSessionId(ticket.id);
-		const worker = this.host.context.agents.get(sessionId);
-		if (!worker) return {
-			action: "unload_worker",
-			ticket_id: ticket.id,
-			session_id: sessionId,
-			unloaded: false,
-			detail: "Worker session is not loaded"
-		};
-		if (worker.status === "running") throw new Error("Worker session is still running; wait until idle");
-		this.host.releaseAgent(worker);
-		return {
-			action: "unload_worker",
-			ticket_id: ticket.id,
-			session_id: sessionId,
-			unloaded: true,
-			detail: "Released in-memory worker session bindings (persisted transcript kept on disk)"
-		};
-	}
-	/** Creates a fresh main Orchestrator session, seeds it with active ticket state from SQLite, and switches `KV.runtime.masterId`. */
-	async rotateMainNow(reason) {
-		if (this.rotating) return this.rotating;
-		const run = async () => {
-			const previousId = this.host.masterId();
 			const nextId = `orchestrator-${key(this.host.stateDir, String(Date.now()), String(++this.rotationCounter))}`;
 			const handoff = this.buildHandoffSummary(previousId, reason);
-			const oldAgent = this.host.context.agents.get(previousId);
-			this.host.store.set(KV.runtime.masterId, nextId);
-			this.host.setMasterId(nextId);
-			await this.host.ensureOrchestrator(nextId);
+			const nextAgent = await this.host.ensureOrchestrator(nextId);
 			await this.host.injectOrchestrator(nextId, `handoff:${nextId}`, handoff, "Orchestrator session rotated");
-			if (oldAgent) {
-				oldAgent.cancel({ kind: "user" }, { keepInbox: false });
-				this.host.releaseAgent(oldAgent);
+			if (isAgentBusy(oldAgent) || this.host.masterId() !== previousId || this.host.closing()) {
+				this.host.releaseAgent(nextAgent);
+				this.pendingRotation = {
+					reason,
+					requestedAt: (/* @__PURE__ */ new Date()).toISOString()
+				};
+				return {
+					rotated: false,
+					previous_session_id: previousId,
+					session_id: previousId,
+					reason
+				};
 			}
+			this.host.setMasterId(nextId);
+			if (oldAgent) this.host.releaseAgent(oldAgent);
 			this.lastMainStat = await this.statSession(nextId);
 			this.pendingRotation = void 0;
 			return {
@@ -11784,7 +11862,7 @@ var SessionManager = class {
 		return this.rotating;
 	}
 	buildHandoffSummary(previousId, reason) {
-		const open = this.host.store.tickets.open().map((ticket) => {
+		const open = this.sortedOpenTickets().map((ticket) => {
 			const report = latestReport(ticket);
 			return {
 				ticket_id: ticket.id,
@@ -11800,7 +11878,7 @@ var SessionManager = class {
 				} : void 0
 			};
 		});
-		const recentEnded = this.host.store.tickets.list().filter((ticket) => ticket.ended).sort((a, b) => b.ended.at.localeCompare(a.ended.at)).slice(0, 8).map((ticket) => ({
+		const recentEnded = this.recentEndedTickets(8).map((ticket) => ({
 			ticket_id: ticket.id,
 			title: ticket.title,
 			outcome: ticket.ended.outcome,
@@ -11979,7 +12057,7 @@ function route(host, item, decided) {
 	const earlier = decided.get(item.trigger_id);
 	if (earlier && item.kind === "ignore") return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` };
 	switch (item.kind) {
-		case "accept": {
+		case "accept": return host.store.atomic(() => {
 			const before = host.store.triggers.disposition(item.trigger_id)?.decisionId;
 			const decision = host.engine.decide(item.trigger_id, {
 				kind: "accept",
@@ -11991,24 +12069,36 @@ function route(host, item, decided) {
 				...note
 			});
 			if (decision.kind !== "accept" || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` };
-			if (decision.id === before) return {
-				decision: "accept",
-				reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
-				ticketId: decision.ticketId
-			};
+			const superseded = [];
+			const skippedSupersedes = [];
 			if (item.supersedes_ticket_ids?.length) for (const oldId of item.supersedes_ticket_ids) {
-				if (oldId === decision.ticketId || !host.store.tickets.get(oldId)) continue;
-				host.quietly(() => host.engine.closeTicket(oldId, {
+				if (oldId === decision.ticketId) continue;
+				if (!host.store.tickets.get(oldId)) {
+					skippedSupersedes.push(oldId);
+					continue;
+				}
+				if (host.quietly(() => host.engine.closeTicket(oldId, {
 					outcome: "dropped",
 					reason: "Superseded by replacement ticket",
 					supersededBy: decision.ticketId
-				}));
+				})).closed) superseded.push(oldId);
 			}
+			const extra = {
+				...superseded.length ? { superseded } : {},
+				...skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}
+			};
+			if (decision.id === before) return {
+				decision: "accept",
+				reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+				ticketId: decision.ticketId,
+				...extra
+			};
 			return {
 				...fromDecision(decision),
-				triggerIds: decision.triggerIds
+				triggerIds: decision.triggerIds,
+				...extra
 			};
-		}
+		});
 		case "attach": {
 			const destination = host.store.tickets.get(item.ticket_id);
 			const incoming = host.store.triggers.get(item.trigger_id);
@@ -12076,6 +12166,8 @@ function routeTool(host) {
 						...head,
 						...result.decision ? { decision: result.decision } : {},
 						reason: result.reason,
+						...result.superseded ? { superseded: result.superseded } : {},
+						...result.skipped_supersedes ? { skipped_supersedes: result.skipped_supersedes } : {},
 						...ticket ? { ticket: ticketCard(ticket) } : {}
 					};
 				} catch (error) {
@@ -12108,22 +12200,20 @@ function mainTools(host, agent) {
 		routeTool(host),
 		tool({
 			name: "orchestrator_session",
-			description: "Inspect or maintain DSH sessions: inspect overview or one ticket, compact or rotate the main session, or unload an ended worker.",
+			description: "Inspect or maintain DSH sessions: inspect overview or one ticket, or compact/rotate the main session.",
 			schema: z.object({
 				op: z.enum([
 					"inspect",
 					"compact_main",
-					"rotate_main",
-					"unload_worker"
+					"rotate_main"
 				]),
-				ticket_id: z.string().min(1).optional().describe("Optional for inspect; required for unload_worker."),
+				ticket_id: z.string().min(1).optional().describe("Optional for inspect."),
 				reason: z.string().trim().min(1).max(300).optional()
-			}).strict().refine((args) => args.op !== "unload_worker" || Boolean(args.ticket_id), "unload_worker requires ticket_id"),
+			}).strict(),
 			execute: async (args, signal) => {
 				if (args.op === "inspect") return host.sessionManager.inspect(args.ticket_id);
 				return host.sessionManager.maintain({
 					action: args.op,
-					...args.ticket_id ? { ticketId: args.ticket_id } : {},
 					...args.reason ? { reason: args.reason } : {}
 				}, signal);
 			}
@@ -12773,9 +12863,9 @@ var Runtime = class extends Service {
 				context: ctx,
 				store,
 				stateDir: machine.stateDir,
-				lifetime: this.lifetime,
 				masterId: () => runtime.masterId,
 				setMasterId: (nextId) => {
+					store.set(KV.runtime.masterId, nextId);
 					runtime._masterId = nextId;
 				},
 				closing: () => runtime.closing(),

@@ -53,7 +53,7 @@ export class Replies extends EnginePart {
       const status = this.options.outbox.status(ticket.chatResultReplyId)
       if (status) return { id: ticket.chatResultReplyId, status, reused: true }
     }
-    const momoChat = channel.source === 'momo' && channel.address.stream === 'chat'
+    const momoChat = this.isMomoChat(channel)
     const id = momoChat
       ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '')
       : key('reply', ticket.id, text)
@@ -69,6 +69,7 @@ export class Replies extends EnginePart {
       })
       if (momoChat) {
         ticket.chatResultReplyId = id
+        ticket.updatedAt = this.now()
         this.repo.tickets.save(ticket)
       }
     }
@@ -123,7 +124,7 @@ export class Replies extends EnginePart {
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel
       ?? (ticket ? this.resultChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
-    const resultId = ticket && channel.source === 'momo' && channel.address.stream === 'chat'
+    const resultId = ticket && this.isMomoChat(channel)
       ? key('chat-result', ticket.id, channel.thread, channel.address.messageId ?? '') : undefined
     if (resultId && request.purpose === 'answer') {
       const status = this.options.outbox.status(resultId)
@@ -140,7 +141,7 @@ export class Replies extends EnginePart {
     const existing = this.options.outbox.status(id)
     if (request.purpose === 'answer' && ticket && !authorized && !existing) throw new UserError('noAnswer')
     // The worker's question can contain the only usable approval link or identity choices.
-    const text = attention && channel.source === 'momo' && channel.address.stream === 'chat'
+    const text = attention && this.isMomoChat(channel)
       && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text
     this.options.outbox.send({ id, channel, text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {},
       ...durable ? { resultOutcome: failedAnswer || outcome === 'failed' ? 'failed' : 'completed' } : {},
@@ -152,17 +153,25 @@ export class Replies extends EnginePart {
     if (authorized) {
       ticket.answers = answers.filter(item => item !== trigger.id)
       if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id
+      ticket.updatedAt = this.now()
+      this.repo.tickets.save(ticket)
+    } else if (durable && ticket && request.purpose === 'result' && ticket.chatResultReplyId !== id) {
+      ticket.chatResultReplyId = id
+      ticket.updatedAt = this.now()
       this.repo.tickets.save(ticket)
     }
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
+  }
+  private isMomoChat(channel: ChannelRef | undefined): boolean {
+    return channel?.source === 'momo' && channel.address.stream === 'chat'
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }
   private resultChannel(ticket: Ticket): ChannelRef | undefined {
     const origin = this.sourceChannel(ticket)
-    if (origin?.source === 'momo' && origin.address.stream === 'chat') {
+    if (this.isMomoChat(origin)) {
       const turn = this.repo.triggers.get(resultTriggerId(ticket))
-      if (turn?.human && turn.channel?.source === 'momo' && turn.channel.address.stream === 'chat'
+      if (turn?.human && this.isMomoChat(turn.channel)
         && !this.repo.triggers.disposition(turn.id)?.handbacks?.some(item => item.ticketId === ticket.id)) return turn.channel
     }
     return origin

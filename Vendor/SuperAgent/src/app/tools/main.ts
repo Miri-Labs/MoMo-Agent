@@ -86,7 +86,14 @@ function invalid(item: RouteItem): string | undefined {
   }
   return undefined
 }
-type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
+type Routed = {
+  decision?: DecisionKind
+  reason: string
+  ticketId?: string | undefined
+  triggerIds?: readonly string[]
+  superseded?: string[]
+  skipped_supersedes?: string[]
+}
 /**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
@@ -99,25 +106,39 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
     case 'accept': {
-      const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
-      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
-      // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
-      if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
-      if (decision.id === before) {
-        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
-      }
-      if (item.supersedes_ticket_ids?.length) {
-        for (const oldId of item.supersedes_ticket_ids) {
-          if (oldId === decision.ticketId || !host.store.tickets.get(oldId)) continue
-          host.quietly(() => host.engine.closeTicket(oldId, {
-            outcome: 'dropped',
-            reason: 'Superseded by replacement ticket',
-            supersededBy: decision.ticketId,
-          }))
+      return host.store.atomic(() => {
+        const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+        const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+          acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
+        if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
+        const superseded: string[] = []
+        const skippedSupersedes: string[] = []
+        if (item.supersedes_ticket_ids?.length) {
+          for (const oldId of item.supersedes_ticket_ids) {
+            if (oldId === decision.ticketId) continue
+            if (!host.store.tickets.get(oldId)) {
+              skippedSupersedes.push(oldId)
+              continue
+            }
+            const closed = host.quietly(() => host.engine.closeTicket(oldId, {
+              outcome: 'dropped',
+              reason: 'Superseded by replacement ticket',
+              supersededBy: decision.ticketId,
+            }))
+            if (closed.closed) superseded.push(oldId)
+          }
         }
-      }
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+        const extra = {
+          ...(superseded.length ? { superseded } : {}),
+          ...(skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}),
+        }
+        if (decision.id === before) {
+          return { decision: 'accept' as const, reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+            ticketId: decision.ticketId, ...extra }
+        }
+        return { ...fromDecision(decision), triggerIds: decision.triggerIds, ...extra }
+      })
     }
     case 'attach': {
       const destination = host.store.tickets.get(item.ticket_id!)
@@ -165,6 +186,8 @@ function routeTool(host: MainToolsHost): Tool {
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
           return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
+            ...(result.superseded ? { superseded: result.superseded } : {}),
+            ...(result.skipped_supersedes ? { skipped_supersedes: result.skipped_supersedes } : {}),
             ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
         } catch (error) {
           if (error instanceof UserError) return { ...head, refused: error.message }
@@ -186,17 +209,16 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     routeTool(host),
     tool({
       name: 'orchestrator_session',
-      description: 'Inspect or maintain DSH sessions: inspect overview or one ticket, compact or rotate the main session, or unload an ended worker.',
+      description: 'Inspect or maintain DSH sessions: inspect overview or one ticket, or compact/rotate the main session.',
       schema: z.object({
-        op: z.enum(['inspect', 'compact_main', 'rotate_main', 'unload_worker']),
-        ticket_id: z.string().min(1).optional().describe('Optional for inspect; required for unload_worker.'),
+        op: z.enum(['inspect', 'compact_main', 'rotate_main']),
+        ticket_id: z.string().min(1).optional().describe('Optional for inspect.'),
         reason: z.string().trim().min(1).max(300).optional(),
-      }).strict().refine(args => args.op !== 'unload_worker' || Boolean(args.ticket_id), 'unload_worker requires ticket_id'),
+      }).strict(),
       execute: async (args, signal) => {
         if (args.op === 'inspect') return host.sessionManager.inspect(args.ticket_id)
         return host.sessionManager.maintain({
           action: args.op,
-          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}),
           ...(args.reason ? { reason: args.reason } : {}),
         }, signal)
       },

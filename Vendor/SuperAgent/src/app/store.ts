@@ -118,7 +118,8 @@ export class Store implements Repositories {
     }
     if (!columns('effect').has('generation')) this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
     if (!columns('effect').has('priority')) this.db.exec('ALTER TABLE effect ADD COLUMN priority INTEGER NOT NULL DEFAULT 0')
-    this.db.exec('CREATE INDEX IF NOT EXISTS effect_due_priority ON effect(kind, due, priority DESC, seq)')
+    this.db.exec('DROP INDEX IF EXISTS effect_due_priority')
+    this.db.exec('CREATE INDEX IF NOT EXISTS effect_kind_priority_seq ON effect(kind, priority DESC, seq, due)')
   }
   /** Closes the underlying SQLite database connection. */
   close(): void { this.db.close() }
