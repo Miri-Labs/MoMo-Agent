@@ -1970,6 +1970,24 @@ def main() -> int:
     ):
         FAILURES.append(f"Android WebView contract: {violation}")
 
+    # 38. Today todo rollover parity: bounded auto-todo rollover shared across interest_reading.py &
+    #     situational_context.py, morning rollover before list_today_editions, and refresh preservation
+    sit_ctx_py = read("Apps/MacApp/Context/situational_context.py")
+    m_load_today_ed = re.search(r"def load_today_edition\([\s\S]{0,3000}?\n    # ── Daily Work & Life Todos", ir_py)
+    m_save_auto = re.search(r"def save_auto_todos\([\s\S]{0,4000}?\n    def add_manual_todo\(", ir_py)
+    check(
+        "TODO_AUTO_ROLLOVER_DAYS" in ir_py
+        and "TODO_AUTO_ROLLOVER_DAYS" in sit_ctx_py
+        and bool(m_load_today_ed)
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(") != -1
+        and m_load_today_ed.group(0).find("self.list_today_editions(") != -1
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(")
+        < m_load_today_ed.group(0).find("self.list_today_editions(")
+        and bool(m_save_auto)
+        and "carried_from_day=''" in m_save_auto.group(0).replace(" ", ""),
+        "interest_reading.py & situational_context.py: must share TODO_AUTO_ROLLOVER_DAYS across read-write/read-only rollover, run rollover_pending_todos before list_today_editions in load_today_edition, and preserve carried-over auto todos in save_auto_todos",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
