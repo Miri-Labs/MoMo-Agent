@@ -796,6 +796,20 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fresh_msgs), 1)
         self.assertIn("刚刚发起的新确认", fresh_msgs[0]["content"])
 
+        # Direct outbound replay of a >24h stale attention message must also return 410 without publishing or pushing.
+        stale_outbound_resp = self.gateway._deliver_outbound({
+            "id": "outbox-stale-attention-replay",
+            "kind": "reply",
+            "ticket_id": "stale-direct-attention",
+            "attention_id": "att-stale-direct",
+            "text": "两天前的陈旧确认，绝不能再推送",
+            "channel": {"thread": stale_turn["thread_id"], "address": {"messageId": stale_turn["message_id"]}},
+        })
+        self.assertEqual(stale_outbound_resp.status, 410)
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant'", (stale_turn["run_id"],),
+        ).fetchall(), [])
+
         # A late/reordered failed receipt from a superseded retry attempt must never overwrite an already completed turn.
         completed_turn = await self.submit()
         self.send(completed_turn, id="retry-verified-result", ticket_id="retry-ticket",

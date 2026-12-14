@@ -7343,7 +7343,7 @@ class SuperAgentGateway:
             question_text = text
             if ticket:
                 attention = active_attention(ticket)
-                if not attention or attention["id"] != body["attention_id"]:
+                if not attention or attention["id"] != body["attention_id"] or self._is_stale_waiting_ticket(ticket, now):
                     return web.json_response({"status": "gone"}, status=410)
                 question_text = attention.get("question") or text
             question_text = question_text.strip()
