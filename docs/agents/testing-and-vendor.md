@@ -54,6 +54,12 @@ node Tests/Support/brand-motion.test.cjs
   ln -s <primary-checkout>/Vendor/SherpaOnnx/Binaries Vendor/SherpaOnnx/Binaries
   swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests
   ```
+- **Standalone macOS Desktop checks (`Tests/MacDesktop/`)** compile and run inside a self-cleaning temp scratch directory (reusing SwiftPM cache, leaving zero `.build` artifacts):
+  ```sh
+  python3 -B Tests/Support/run-mac-desktop-checks.py
+  python3 -B Tests/Support/run-mac-desktop-checks.py DesktopAudioTimelineChecks
+  ```
+  (`DesktopTranscriptSelectionChecks.swift` uses `@testable import MoMo_Agent` and requires a full Xcode `MoMoAgentMac` build.)
 - **Xcode iOS / macOS / watchOS builds** also require gitignored `Vendor/TailscaleKit/Build` (plus `libtailscale*.a` and `libtailscale_ios.h`, or rebuilding via `Vendor/TailscaleKit/Makefile`) and `Models` when bundling ASR weights. Symlink `Vendor/TailscaleKit/Build` and `Models` from the primary checkout as needed (`Vendor/SherpaOnnx/.gitignore`, `Vendor/TailscaleKit/.gitignore`, and root `.gitignore` ignore both directories and symlinks).
 - **Clean up before finishing**: remove temporary symlinks and SPM `.build` / `DerivedData` directories inside temporary worktrees once verification completes.
 

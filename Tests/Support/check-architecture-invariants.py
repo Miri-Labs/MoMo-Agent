@@ -208,6 +208,242 @@ def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: s
     return violations
 
 
+def _extract_python_function(
+    source: str,
+    func_name: str,
+    *,
+    class_name: str | None = None,
+) -> str | None:
+    """Return exact source text of a Python `def`/`async def` using AST line bounds.
+
+    Prefer this over `re.search(r"def foo\\([\\s\\S]{0,N}?\\ndef bar\\(")` adjacency regexes so
+    invariants stay immune to function reordering, helper insertion, or fixed char windows.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    lines = source.splitlines()
+    target: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if class_name is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name:
+                        target = child
+                        break
+                if target is not None:
+                    break
+    else:
+        for child in tree.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name:
+                target = child
+                break
+        if target is None:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+                    target = node
+                    break
+    if target is None or target.end_lineno is None:
+        return None
+    return "\n".join(lines[target.lineno - 1 : target.end_lineno])
+
+
+def _strip_swift_comments_and_strings(source: str) -> str:
+    """Replace Swift comments and string literals with spaces while preserving line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append("   ")
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(" " + ("\n" if source[i + 1] == "\n" else " "))
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append("   ")
+                    i += 3
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_swift_call_site(source: str, symbol: str) -> bool:
+    """Return True only when `symbol(` is actually invoked (never satisfied by `func symbol(`)."""
+    cleaned = _strip_swift_comments_and_strings(source)
+    pattern = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?:\s*<[^>\n]+>)?\s*\(")
+    for match in pattern.finditer(cleaned):
+        prefix = cleaned[: match.start()]
+        if re.search(r"\bfunc\s+$", prefix):
+            continue
+        return True
+    return False
+
+
+_SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
+_FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
+_MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
+
+
+def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and "schema_ready" in sub.id.lower():
+            return True
+        if isinstance(sub, ast.Attribute) and "schema_ready" in sub.attr.lower():
+            return True
+    return False
+
+
+def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return None, func.id
+    if isinstance(func, ast.Attribute):
+        owner = func.value.id if isinstance(func.value, ast.Name) else None
+        return owner, func.attr
+    return None, None
+
+
+def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[str]:
+    """Flag non-`__init__` Python helpers that open `sqlite3.connect` and run DDL without a schema cache."""
+    py_files: list[Path] = []
+    for sub in ("Context", "Runtime", "Access"):
+        sub_dir = macapp_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for path in sorted(sub_dir.rglob("*.py")):
+            if "__pycache__" in path.parts or path.name.startswith("test_"):
+                continue
+            py_files.append(path)
+
+    parsed: list[tuple[Path, ast.AST]] = []
+    cached_schema_helpers: set[str] = set()
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        parsed.append((path, tree))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _SCHEMA_HELPER_NAME_RE.match(node.name)
+                and _ast_has_schema_ready_cache(node)
+            ):
+                cached_schema_helpers.add(node.name)
+
+    violations: list[str] = []
+    for path, tree in parsed:
+        rel = str(path.relative_to(macapp_root))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name == "__init__":
+                continue
+            opens_sqlite = False
+            uncached_ddl_calls: list[str] = []
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                owner, name = _ast_call_name(sub)
+                if owner == "sqlite3" and name == "connect":
+                    opens_sqlite = True
+                elif name == "executescript":
+                    uncached_ddl_calls.append("executescript()")
+                elif name and _SCHEMA_HELPER_NAME_RE.match(name) and name not in cached_schema_helpers:
+                    uncached_ddl_calls.append(f"{name}()")
+            if opens_sqlite and uncached_ddl_calls and not _ast_has_schema_ready_cache(node):
+                joined = ", ".join(sorted(set(uncached_ddl_calls)))
+                violations.append(
+                    f"{rel}:{node.lineno}: {node.name}() opens sqlite3.connect() and invokes {joined} "
+                    "without an in-process *_SCHEMA_READY* cache (CODING_STANDARDS.md §2)"
+                )
+    return violations
+
+
+def _find_runtime_momo_choices_flat_regex_violations(runtime_root: Path) -> list[str]:
+    """Forbid flat regex parsing of `momo-choices` fenced blocks inside `Apps/MacApp/Runtime/`."""
+    if not runtime_root.is_dir():
+        return []
+    re_methods = frozenset({"compile", "search", "finditer", "findall", "sub", "match"})
+    violations: list[str] = []
+    for path in sorted(runtime_root.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name.startswith("test_"):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        rel = str(path.relative_to(runtime_root))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            owner, name = _ast_call_name(node)
+            if owner != "re" or name not in re_methods or not node.args:
+                continue
+            first_arg = node.args[0]
+            if not (isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str)):
+                continue
+            pattern = first_arg.value
+            if (
+                "momo-choices" in pattern.lower()
+                and _FENCE_TOKEN_IN_REGEX_RE.search(pattern)
+                and _MULTILINE_BODY_IN_REGEX_RE.search(pattern)
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno}: flat regex matches fenced momo-choices blocks; "
+                    "use a CommonMark line-level block scanner verified against marked.js (CODING_STANDARDS.md §6)"
+                )
+    return violations
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
@@ -2211,6 +2447,12 @@ def main() -> int:
         and bool(m_begin_grant and "cancelForegroundMaintenance()" in m_begin_grant.group(0)),
         "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
+
+    # 40. Repo-wide per-request SQLite DDL caching (§2) & runtime momo-choices parser-differential guard (§6)
+    for violation in _find_uncached_per_request_sqlite_ddl_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"SQLite DDL cache hygiene: {violation}")
+    for violation in _find_runtime_momo_choices_flat_regex_violations(ROOT / "Apps/MacApp/Runtime"):
+        FAILURES.append(f"Runtime momo-choices parser hygiene: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
