@@ -3535,6 +3535,11 @@ function transcriptEntry(event) {
 	};
 }
 //#endregion
+//#region src/skill-name.ts
+/** Use the exact same invocation name in DSH, prompt discovery and the editor. */
+const SKILL_PREFIX = "dsh-superagent-";
+const skillName = (key, prefix = SKILL_PREFIX) => key === "connectors" ? key : prefix + key;
+//#endregion
 //#region src/app/views/text.ts
 /** Text sanitization and formatting helpers for plain-text previews and HTML-free Markdown in views. */
 const ENTITIES = {
@@ -3955,7 +3960,16 @@ async function candidateCard(host, candidate) {
 	})));
 	const others = candidate.triggers.filter((trigger) => trigger.id !== primary.id);
 	const isSingleMomoTranscript = others.length === 0 && primary.source === "momo" && primary.meta.stream === "transcripts";
-	const message = triggerMessage(primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
+	let previousDate = "";
+	const compact = isSingleMomoTranscript && primary.text.startsWith("[MoMo 同步录音转写 |") ? primary.text.replace(/^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\] /gm, (stamp, date, clock) => {
+		if (previousDate === date) return `[${clock}] `;
+		previousDate = date;
+		return stamp;
+	}) : primary.text;
+	const message = triggerMessage(compact.length <= 2400 ? {
+		...primary,
+		text: compact
+	} : primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
 	const cardComplete = !("chars" in message || "read" in message) && others.length === 0;
 	return {
 		...message,
@@ -4224,8 +4238,6 @@ const TEAM_HEADINGS = {
 	delivery: "Delivery requirements"
 };
 const SKILL_NAME = /^[a-z][a-z0-9-]*$/;
-/** Prefix prepended to skill names when registering them in DSH Sessions. */
-const SKILL_PREFIX = "dsh-superagent-";
 const SkillNameSchema = z.string().regex(SKILL_NAME).refine((name) => !Object.keys(sourceSkills).includes(name), "This name belongs to a built-in skill");
 /** A team's text for a built-in part, and `base`, the key of the built-in text it was edited from. */
 const OverrideSchema = z.object({
@@ -4584,6 +4596,7 @@ async function savePrompts(host, config, baseRevision, origin) {
 }
 //#endregion
 //#region src/app/resources.ts
+/** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 const RESOURCES = [
 	{
@@ -4853,8 +4866,8 @@ const ROUTES = [
 				revision: session.revision
 			})),
 			skills: {
-				built_in: skills.filter((name) => !(name in current.config.skills)).map((name) => `dsh-superagent-${name}`),
-				team: Object.keys(current.config.skills).map((name) => `dsh-superagent-${name}`)
+				built_in: skills.filter((name) => !(name in current.config.skills)).map((name) => skillName(name)),
+				team: Object.keys(current.config.skills).map((name) => skillName(name))
 			},
 			items: history.revisions.map(({ previousRevision, savedAt, ...version }) => ({
 				...version,
@@ -10650,6 +10663,51 @@ var RetryHealth = class {
 };
 //#endregion
 //#region src/app/sessions.ts
+/** Only count consecutive, completed observations within the same turn. */
+function momoWorkLimit(events, inferred) {
+	let previous;
+	let result;
+	let repeats = 0;
+	for (let i = events.length - 1; i >= 0; i--) {
+		const event = events[i];
+		if (event.type === "turn/start") break;
+		if (event.type === "user/message" && !["runtime-context", "skill-catalog"].includes(event.data.source.kind)) break;
+		if (event.type === "tool/result") {
+			if (result) break;
+			result = event.data.message;
+		}
+		if (event.type !== "tool/call") continue;
+		const call = event.data;
+		if (!result || result.toolCallId !== call.callId) break;
+		const connector = call.name === "bash";
+		if (connector) {
+			let command;
+			try {
+				command = JSON.parse(call.arguments)?.command;
+			} catch {
+				break;
+			}
+			if (typeof command !== "string" || !/^\s*"?\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors(?:\s+--action(?:=|\s+)status)?(?:\s+2>&1)?\s*$/.test(command)) break;
+		} else if (!inferred || ![
+			"read",
+			"glob",
+			"grep",
+			"search_memory",
+			"read_recording",
+			"search_recordings",
+			"read_memory_evidence"
+		].includes(call.name)) break;
+		const key = JSON.stringify([
+			call.name,
+			call.arguments,
+			result.content
+		]);
+		if (previous !== void 0 && previous !== key) break;
+		if (++repeats >= 3) return connector ? "连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。" : "主动任务连续三次读取相同内容，已停止重复查询。";
+		previous = key;
+		result = void 0;
+	}
+}
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 const WORKER_PRESET = "dsh-superagent-worker";
 const ROUTER_PRESET = "dsh-superagent-router";
@@ -11372,7 +11430,17 @@ var Sessions = class {
 				"job_kill"
 			].filter((name) => agent.ctx.tools.get(name, parent));
 			binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installOrchestratorContextCap(agent));
-		} else binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+		} else {
+			binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+			if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === "momo") binding.disposers.push(agent.ctx.on("agent/pre-step", async ({ step, messages }, next) => {
+				if (step > 1 && !messages.length) {
+					const current = host.store.tickets.get(ticket.id);
+					const reason = momoWorkLimit(agent.session.snapshotEvents(), current?.mandate.strength === "inferred");
+					if (reason) throw new Error(reason);
+				}
+				return next();
+			}));
+		}
 	}
 	/**
 	* Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
@@ -11523,7 +11591,7 @@ var Sessions = class {
 			const body = version.config.skills[name] ?? "";
 			const description = bundled?.description ?? (body.replace(/\s+/g, " ").slice(0, 120) || "Custom dsh-superagent operational skill.");
 			disposers.push(scope.skills.register({
-				name: `${SKILL_PREFIX}${name}`,
+				name: skillName(name),
 				description,
 				content,
 				source: "runtime",

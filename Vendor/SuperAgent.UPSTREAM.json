@@ -15,6 +15,26 @@
   "upstream_lock_sha256": "ba6b997c448984a04b28eeb5b620c14c7cfeff5eb170e1abd6e0734007405c39",
   "local_patches": [
     {
+      "file": "src/skill-name.ts, src/app/sessions.ts, src/app/prompts.ts, src/app/resources.ts, src/client/prompt-config.ts",
+      "reason": "Use the short connectors skill name consistently for registration, discovery and editing.",
+      "validation": "tests/runtime.spec.ts"
+    },
+    {
+      "file": "src/app/sessions.ts",
+      "reason": "Stop consecutive identical connector status polls and repeated read-only observations in MoMo inferred tasks while allowing progress.",
+      "validation": "tests/runtime.spec.ts"
+    },
+    {
+      "file": "src/app/links.ts",
+      "reason": "Remove repeated dates only on complete recording cards, preserving all speech and day boundaries.",
+      "validation": "tests/momo-source.spec.ts"
+    },
+    {
+      "file": "cordis.patch.yml",
+      "reason": "Bound pressure compaction headroom and retention so the calibrated router cap runs first on medium windows and repeated summaries do not consume the budget.",
+      "validation": "tests/bundle-patch.spec.ts and local 128K transcript replay"
+    },
+    {
       "file": "src/app/setup.ts, src/infra/environment.ts, src/app/runtime.ts, src/app/assessment.ts",
       "reason": "Allow Personal Agent deployments where sources.github.enabled is false to complete setup without a target GitHub repository or gh CLI, installing a clear disabled gh shim and skipping GitHub pull-notice polling and repository file reads.",
       "validation": "tests/momo-source.spec.ts verifies setup.run() succeeds without git/gh when sources.github.enabled is false; upstream deployment, tools, and environment test suites remain green."

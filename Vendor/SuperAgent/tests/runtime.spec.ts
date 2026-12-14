@@ -12,6 +12,7 @@ import {
   calibrateCompactionDensityScale,
   estimateSurfaceDensityScale,
   momoMemoryGuidanceBlock,
+  momoWorkLimit,
   momoMemoryPromptBlock,
   orchestratorContextCap,
   selectBalancedCompactionRange,
@@ -2639,4 +2640,47 @@ it('calibrates compaction retention via usage density and cold-start UTF-8 densi
   })
   await firePreStep(9, 2)
   expect(compactRegion).toHaveBeenCalledTimes(10)
+})
+
+it('registers connectors by its short name on the main Session and worker', async () => {
+  const { config, revision } = runtime.prompts.current()
+  runtime.prompts.save({ ...config, skills: { connectors: 'Read connector status.' } }, revision, 'panel')
+  const { sessionId } = await acceptedTicket()
+  for (const id of [runtime.masterId, sessionId]) {
+    sections.get(id)!.text({ signal: new AbortController().signal })
+    expect(skillNames.get(id)!.has('connectors')).toBe(true)
+    expect(skillNames.get(id)!.has('dsh-superagent-connectors')).toBe(false)
+  }
+  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: 'prompts' }))
+    .toMatchObject({ skills: { team: ['connectors'] } })
+})
+
+it('allows long MoMo work but stops repeated identical reads without new input', () => {
+  let id = 0
+  const observe = (name: string, args: object, text: string) => {
+    const callId = String(++id)
+    return [
+      { type: 'tool/call', data: { callId, name, arguments: JSON.stringify(args) } },
+      { type: 'tool/result', data: { message: { toolCallId: callId, content: [{ type: 'text', text }] } } },
+    ]
+  }
+  const poll = (text: string) => observe('bash', { command: '"$DSH_SUPERAGENT_MOMO_CLI" connectors' }, text)
+  const repeated = [...poll('pending'), ...poll('pending'), ...poll('pending')]
+  const explicit = () => observe('bash', { command: '"$DSH_SUPERAGENT_MOMO_CLI" connectors --action status 2>&1' }, 'pending')
+  expect(momoWorkLimit([...explicit(), ...explicit(), ...explicit()] as never, false)).toContain('连接器')
+  const [firstCall, firstResult] = poll('pending')
+  const [secondCall, secondResult] = poll('pending')
+  expect(momoWorkLimit([...repeated, firstCall, secondCall, firstResult, secondResult] as never, true)).toBeUndefined()
+  expect(momoWorkLimit(repeated as never, false)).toContain('连接器')
+  expect(momoWorkLimit([...repeated, ...poll('connected')] as never, false)).toBeUndefined()
+  expect(momoWorkLimit([...repeated, { type: 'user/message', data: { source: { kind: 'user' } } }] as never, false)).toBeUndefined()
+  const read = (path: string) => observe('read', { path }, 'unchanged')
+  const loop = [...read('a'), ...read('a'), ...read('a')]
+  expect(momoWorkLimit(loop as never, true)).toContain('主动任务')
+  expect(momoWorkLimit(loop as never, false)).toBeUndefined()
+  expect(momoWorkLimit([...loop, ...read('b')] as never, true)).toBeUndefined()
+  expect(momoWorkLimit([...loop, ...observe('write', {}, 'ok')] as never, true)).toBeUndefined()
+  const response = { type: 'assistant/message', data: { usage: { inputTokens: 149000, outputTokens: 1000 } } }
+  const progress = Array.from({ length: 25 }, (_, i) => [response, ...read(String(i))]).flat()
+  expect(momoWorkLimit(progress as never, true)).toBeUndefined()
 })

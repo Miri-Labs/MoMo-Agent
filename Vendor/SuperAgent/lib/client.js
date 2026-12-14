@@ -4578,7 +4578,13 @@ window.__ModuleLoader__.load({
 			}) : null;
 		}
 		//#endregion
+		//#region src/skill-name.ts
+		/** Use the exact same invocation name in DSH, prompt discovery and the editor. */
+		const SKILL_PREFIX = "dsh-superagent-";
+		const skillName = (key, prefix = SKILL_PREFIX) => key === "connectors" ? key : prefix + key;
+		//#endregion
 		//#region src/client/prompt-config.ts
+		/** Pure helpers for editing prompt sections/skills and computing folded line diffs. */
 		const isSkill = (name) => name.startsWith("skill/");
 		/** A built-in part, which the editor names `part/<key>`, apart from the team skills (`skill/<name>`). */
 		const isPart = (name) => name.startsWith("part/");
@@ -4640,7 +4646,7 @@ window.__ModuleLoader__.load({
 		}
 		/** The sections, skills and overrides of a draft that differ from the saved version; an override re-based counts too. */
 		const changedSections = (config, saved) => [.../* @__PURE__ */ new Set([...sections(config), ...sections(saved)])].filter((name) => isPart(name) ? JSON.stringify(config.overrides?.[partKey(name)]) !== JSON.stringify(saved.overrides?.[partKey(name)]) : sectionText(config, name) !== sectionText(saved, name));
-		const sectionLabel = (t, view, name) => isPart(name) ? valueLabel(t, "promptPart", partKey(name)) : isSkill(name) ? `${view.skillPrefix}${name.slice(6)}` : valueLabel(t, "promptPart", name);
+		const sectionLabel = (t, view, name) => isPart(name) ? valueLabel(t, "promptPart", partKey(name)) : isSkill(name) ? skillName(name.slice(6), view.skillPrefix) : valueLabel(t, "promptPart", name);
 		const skillNameFree = (name, config, view) => new RegExp(view.skillName).test(name) && !Object.hasOwn(config.skills, name) && !view.builtin.includes(name);
 		/** Formats a team prompt part with its heading (omitted for skills, which have no heading). */
 		const partWith = (part, base) => part.heading === void 0 ? base : `${part.heading}\n${base}`;

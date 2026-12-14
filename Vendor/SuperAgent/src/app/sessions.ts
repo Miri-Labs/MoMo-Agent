@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -19,10 +19,45 @@ import { RetryHealth, type TurnErrorStatus } from './retry-health.ts'
 import { initializeRoleModel, syncRoleModel } from './role-models.ts'
 import type { RoleModel } from '../policy.ts'
 import { bundledSkills, creatorSkill } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import type { PromptVersion, Prompts } from './prompts.ts'
+import { skillName } from '../skill-name.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+
+/** Only count consecutive, completed observations within the same turn. */
+export function momoWorkLimit(events: readonly SessionEvent[], inferred: boolean): string | undefined {
+  let previous: string | undefined
+  let result: SessionEvent<'tool/result'>['data']['message'] | undefined
+  let repeats = 0
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'turn/start') break
+    if (event.type === 'user/message' && !['runtime-context', 'skill-catalog'].includes(event.data.source.kind)) break
+    if (event.type === 'tool/result') {
+      if (result) break // A parallel batch is not a sequence of retries.
+      result = event.data.message
+    }
+    if (event.type !== 'tool/call') continue
+    const call = event.data
+    if (!result || result.toolCallId !== call.callId) break
+    const connector = call.name === 'bash'
+    if (connector) {
+      let command: unknown
+      try { command = JSON.parse(call.arguments)?.command } catch { break }
+      if (typeof command !== 'string' || !/^\s*"?\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors(?:\s+--action(?:=|\s+)status)?(?:\s+2>&1)?\s*$/.test(command)) break
+    } else if (!inferred || !['read', 'glob', 'grep', 'search_memory', 'read_recording', 'search_recordings', 'read_memory_evidence'].includes(call.name)) {
+      break
+    }
+    const key = JSON.stringify([call.name, call.arguments, result.content])
+    if (previous !== undefined && previous !== key) break
+    if (++repeats >= 3) return connector
+      ? '连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。'
+      : '主动任务连续三次读取相同内容，已停止重复查询。'
+    previous = key
+    result = undefined
+  }
+}
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -797,6 +832,16 @@ export class Sessions {
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id, creator))
+      if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === 'momo') {
+        binding.disposers.push(agent.ctx.on('agent/pre-step', async ({ step, messages }, next) => {
+          if (step > 1 && !messages.length) {
+            const current = host.store.tickets.get(ticket.id)
+            const reason = momoWorkLimit(agent.session.snapshotEvents(), current?.mandate.strength === 'inferred')
+            if (reason) throw new Error(reason)
+          }
+          return next()
+        }))
+      }
     }
   }
   /**
@@ -967,7 +1012,7 @@ export class Sessions {
       const bundled = name === 'feishu' || name === 'github' ? bundledSkills[name] : undefined
       const body = version.config.skills[name] ?? ''
       const description = bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-superagent operational skill.')
-      disposers.push(scope.skills.register({ name: `${SKILL_PREFIX}${name}`, description, content, source: 'runtime',
+      disposers.push(scope.skills.register({ name: skillName(name), description, content, source: 'runtime',
         ...(bundled ? { resourceBase: { kind: 'directory' as const, path: dirname(bundled.path) } } : {}) }))
     }
     binding.skills = { revision: version.revision, dispose: () => { disposers.forEach(dispose => dispose()) } }

@@ -63,6 +63,10 @@ from provider_notice import (
 )
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
+from recording_triage import (
+    READ_HISTORY, REFERENCE_MARKER, TRANSCRIPT_CARD_CHARS, TRANSCRIPT_SESSION_GAP_SECONDS,
+    RecordingTriage, transcript_session_start,
+)
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from superagent_runtime import (
     classify_transcript_span,
@@ -124,7 +128,6 @@ class _TranscriptWindowConfig:
     min_silence_chars: int
     max_window_seconds: float
     max_buffer_chars: int
-    catchup_lag_seconds: float
     tick_seconds: float
 
     def should_flush(self, *, silence_elapsed: float, window_elapsed: float, total_chars: int) -> bool:
@@ -510,7 +513,7 @@ class BridgeStore:
                 items.append(event)
         return items, str(int(rows[-1]["seq"])), polled_runs
 
-    def coalesce_unpolled_transcripts(self, *, max_chars: int = 2400, min_group_size: int = 2) -> int:
+    def coalesce_unpolled_transcripts(self, *, max_chars: int = TRANSCRIPT_CARD_CHARS, min_group_size: int = 2) -> int:
         """Merge backlogged micro-chunk transcript triggers for the same (source_id, thread_id) while preserving monotonic seq."""
         rows = self.db.execute(
             """SELECT seq, thread_id, source_id, actor_id, title, text
@@ -534,6 +537,16 @@ class BridgeStore:
             _, _, _, first_prior = _split_transcript_trigger_text(str(bucket_rows[0]["text"] or ""))
             hdr_block = keep_hdr or f"[MoMo 同步录音转写 | source_id={sid} | 标题={title}]"
             merged_body = "\n".join(bucket_lines)
+            body_set = set(merged_body.splitlines())
+            # Later windows can point to decisions older than this entire batch.
+            for item in bucket_rows[1:]:
+                _, marker, refs = str(item["text"]).partition(f"\n{REFERENCE_MARKER}\n")
+                if marker:
+                    missing = [line for line in refs.splitlines() if line not in first_prior and line not in body_set]
+                    if missing:
+                        if REFERENCE_MARKER not in first_prior:
+                            first_prior.append(REFERENCE_MARKER)
+                        first_prior.extend(missing)
             body_block = f"[本次新增转写]\n{merged_body}" if first_prior else merged_body
             trailing = list(keep_meta)
             if first_prior:
@@ -584,12 +597,10 @@ class BridgeStore:
 class SuperAgentGateway:
     """Serves MoMo's local HTTP/SSE protocol while supervising DeepSeek SuperAgent (dsh)."""
 
-    TRANSCRIPT_SESSION_GAP_SECONDS = 900.0
     TRANSCRIPT_SILENCE_FLUSH_SECONDS = 90.0
     TRANSCRIPT_MIN_SILENCE_CHARS = 120
     TRANSCRIPT_MAX_WINDOW_SECONDS = 300.0
     TRANSCRIPT_MAX_BUFFER_CHARS = 2000
-    TRANSCRIPT_CATCHUP_LAG_SECONDS = 600.0
     TRANSCRIPT_BUFFER_TICK_SECONDS = 15.0
     # Wake-word fast-path: skips live coalescing only when the speaker directly addresses MoMo
     # (including common Chinese ASR spellings 默默/陌陌/摸摸 paired with a wake greeting or direct command,
@@ -671,6 +682,8 @@ class SuperAgentGateway:
         self._dsh_consecutive_failures = 0
         self.dsh_work_dir = self.data / "superagent/work"
         self._trigger_wakeup = asyncio.Event()
+        # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
+        self.recording_triage = RecordingTriage(self.data, self.bridge, self._trigger_wakeup) if manage_dsh else None
         self._run_streams: dict[str, list[asyncio.Queue]] = {}
         self._tasks: list[asyncio.Task] = []
         self._cached_tickets: list[dict] = []
@@ -802,6 +815,7 @@ class SuperAgentGateway:
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
         self._deliver_pending_chat_failure_replies()
         if self.manage_dsh:
+            self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
 
@@ -3660,9 +3674,6 @@ class SuperAgentGateway:
             max_buffer_chars=self._read_env_int(
                 "MOMO_TRANSCRIPT_MAX_BUFFER_CHARS", self.TRANSCRIPT_MAX_BUFFER_CHARS, minimum=1
             ),
-            catchup_lag_seconds=self._read_env_float(
-                "MOMO_TRANSCRIPT_CATCHUP_LAG_SECONDS", self.TRANSCRIPT_CATCHUP_LAG_SECONDS, minimum=0.0
-            ),
             tick_seconds=self._read_env_float(
                 "MOMO_TRANSCRIPT_BUFFER_TICK_SECONDS", self.TRANSCRIPT_BUFFER_TICK_SECONDS, minimum=0.05
             ),
@@ -3720,6 +3731,19 @@ class SuperAgentGateway:
             except Exception as exc:
                 log.warning("Pending transcript buffer flush failed: %s", exc)
 
+    def _queue_recording(self, *, wake: bool, first_span_id: str = "", **event) -> None:
+        # Explicit addresses and updates to ongoing work retain their original delivery
+        # semantics and permissions. An ambient classifier cannot authorize a task.
+        thread = "momo:" + event["thread_id"]
+        followed = any(
+            not t.get("ended") and t.get("state") != "ended" and thread in self._thread_keys(t.get("threads"))
+            for t in self._cached_tickets if isinstance(t, dict)
+        )
+        if self.recording_triage is not None and not wake and not followed:
+            self.recording_triage.enqueue(event, first_span_id=first_span_id)
+        else:
+            self.bridge.enqueue_trigger(**event)
+
     def ingest_context_sources(
         self,
         source_id: str | None = None,
@@ -3756,7 +3780,11 @@ class SuperAgentGateway:
             window_cfg = self._transcript_window_config()
             day_start_hour = read_day_start_hour(self.data)
             today_day = logical_local_date(now, day_start_hour)
-            upgrading = not self.bridge.db.execute("SELECT 1 FROM meta WHERE key='recording_observations_v2'").fetchone()
+            # Only a full scan can finish the one-time upgrade. Per-source commits must
+            # stay incremental even if the startup scan was deferred.
+            upgrading = source_id is None and not self.bridge.db.execute(
+                "SELECT 1 FROM meta WHERE key='recording_observations_v2'"
+            ).fetchone()
             for src in sources:
                 sid = src["id"]
                 rev = src["revision"]
@@ -3816,7 +3844,7 @@ class SuperAgentGateway:
                 prev_seg_ts = 0.0
                 for span_item in spans:
                     st_ts = float(span_item.get("recorded_at") or 0.0) if isinstance(span_item, dict) else 0.0
-                    if prev_seg_ts > 0.0 and st_ts > 0.0 and (st_ts - prev_seg_ts) > self.TRANSCRIPT_SESSION_GAP_SECONDS:
+                    if prev_seg_ts > 0.0 and st_ts > 0.0 and (st_ts - prev_seg_ts) > TRANSCRIPT_SESSION_GAP_SECONDS:
                         cur_seg += 1
                     seg_by_idx.append(cur_seg)
                     if st_ts > 0.0:
@@ -3830,7 +3858,8 @@ class SuperAgentGateway:
                     else:
                         segment_groups.append((s_id, idx, [span_item]))
 
-                # Coalesce live continuous-recording chunks before creating orchestrator triggers:
+                # Network lag is not a recording boundary. Backfill uses the same bounded
+                # time/size windows as live audio, even if a poll follows each commit:
                 # hold active ambient speech until silence >= 90s (with >= 120 chars), window >= 300s,
                 # buffer >= 2000 chars, explicit wake-word address, recording end, or segment split.
                 raw_spoken_texts = [
@@ -3843,7 +3872,6 @@ class SuperAgentGateway:
                     (float(span_item.get("recorded_at") or 0.0) for _, span_item in indexed_new if isinstance(span_item, dict)),
                     default=now,
                 )
-                source_lag_seconds = max(0.0, now - latest_new_ts)
                 source_ended = bool(
                     payload.get("ended_at") is not None and not payload.get("pending_transcription_ranges")
                 )
@@ -3852,7 +3880,6 @@ class SuperAgentGateway:
                     total_new_chars > 0
                     and not force_flush
                     and not catch_up
-                    and source_lag_seconds < window_cfg.catchup_lag_seconds
                     and not source_ended
                     and len(segment_groups) == 1
                     and not wake_matched
@@ -3937,20 +3964,25 @@ class SuperAgentGateway:
                         candidate_thread = f"{base_thread}:r{suffix_idx}"
 
                     prior_context_note = ""
-                    if seg_first_idx > 0:
-                        prior_lines = []
-                        for pidx in range(max(0, seg_first_idx - 4), seg_first_idx):
-                            if seg_by_idx[pidx] != seg_idx:
-                                continue
-                            pspan = spans[pidx]
-                            pts = float(pspan.get("recorded_at") or now)
-                            pdt_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pts))
-                            pline = format_transcript_span_line(pdt_str, pspan)
-                            if pline:
-                                prior_lines.append(pline)
-                        if prior_lines:
-                            prior_joined = "\n".join(prior_lines)[-300:]
-                            prior_context_note = f"[近期前文参考]\n{prior_joined}"
+                    # Keep the adjacent reply and its counterpart. A short "嗯"
+                    # from the owner must not hide the question it answered.
+                    prior_lines = []
+                    reply_speaker = None
+                    for idx in range(seg_first_idx - 1, -1, -1):
+                        if seg_by_idx[idx] != seg_idx:
+                            break
+                        prev = spans[idx]
+                        speaker = classify_transcript_span(prev)[:2]
+                        if speaker == reply_speaker:
+                            continue
+                        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(prev["recorded_at"]))
+                        if line := format_transcript_span_line(stamp, prev):
+                            prior_lines.append(line)
+                            if reply_speaker is not None or not speaker[0]:
+                                break
+                            reply_speaker = speaker
+                    if prior_lines:
+                        prior_context_note = "[近期前文参考]\n" + "\n".join(reversed(prior_lines))
 
                     earliest_new_ts = min((float(s.get("recorded_at") or now) for s in seg_spans), default=now)
                     latest_span_ts = max((float(s.get("recorded_at") or now) for s in seg_spans), default=now)
@@ -3996,7 +4028,9 @@ class SuperAgentGateway:
                         f"[MoMo 同步录音转写 | source_id={sid} | 标题={title} | 录音时间={rec_time_label} | 当前时间={now_str} | 同步状态={sync_status}]\n"
                         f"{body_section}{trailing_block}"
                     )
-                    self.bridge.enqueue_trigger(
+                    self._queue_recording(
+                        first_span_id=seg_spans[0]["id"],
+                        wake=any(self._has_explicit_momo_wake(classify_transcript_span(span)[2]) for span in seg_spans),
                         trigger_id=trigger_id,
                         kind="transcripts",
                         thread_id=candidate_thread,
@@ -4015,7 +4049,7 @@ class SuperAgentGateway:
                 self._checkpoint_transcript(sid, rev, span_ids, now, max(prev_last_ts, max_span_ts))
                 self._pending_transcript_sources.pop(sid, None)
 
-            if upgrading and source_id is None:
+            if upgrading:
                 with self.bridge.db:
                     self.bridge.db.execute("INSERT OR REPLACE INTO meta VALUES('recording_observations_v2', '1')")
         finally:
@@ -5177,6 +5211,7 @@ class SuperAgentGateway:
                 "rules": rules,
                 "tickets": self._cached_tickets[:20],
                 "decisions": self._cached_decisions[:20],
+                "recording_usage": self.recording_triage.status() if self.recording_triage else None,
             }
         )
 
@@ -5263,7 +5298,13 @@ class SuperAgentGateway:
             while f"momo:{thread_id}" in ended_threads:
                 suffix_idx += 1
                 thread_id = f"{base_thread}:r{suffix_idx}"
-            self.bridge.enqueue_trigger(
+            if read_engine_config(self.data)["proactive_mode"] == "off":
+                return web.json_response({"ingested": [], "count": 0})
+            enqueue = self.bridge.enqueue_trigger
+            if kind == "transcripts":
+                from functools import partial
+                enqueue = partial(self._queue_recording, wake=self._has_explicit_momo_wake(str(payload["text"])))
+            enqueue(
                 trigger_id=sig_id,
                 kind=kind,
                 thread_id=thread_id,
@@ -7140,6 +7181,24 @@ class SuperAgentGateway:
             if not spans:
                 return [], None
 
+            probe = ""
+            if message_id:
+                trig_row = self.bridge.db.execute(
+                    "SELECT text FROM triggers WHERE source_id=? AND (message_id=? OR id=?) ORDER BY seq DESC LIMIT 1",
+                    (source_id, message_id, f"momo:{message_id}"),
+                ).fetchone()
+                if trig_row and trig_row["text"]:
+                    _, body, _, prior = _split_transcript_trigger_text(trig_row["text"])
+                    probe = next((line for line in reversed(body) if not line.startswith("[")
+                                  or re.match(r"^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\]", line)), "")
+                    if READ_HISTORY in prior and probe:
+                        # Keep paging in the same conversation even after a later sync.
+                        for i in range(len(spans) - 1, -1, -1):
+                            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(spans[i]["recorded_at"]))
+                            if format_transcript_span_line(stamp, spans[i]) == probe:
+                                spans = spans[transcript_session_start(spans, i):i + 1]
+                                break
+
             # Group spans into ~1000-char chronological passages across the entire recording (never truncating at 120 spans).
             passages: list[dict] = []
             buf_lines: list[str] = []
@@ -7199,37 +7258,19 @@ class SuperAgentGateway:
 
             target_idx = len(passages) - 1
             if message_id:
-                trig_row = self.bridge.db.execute(
-                    "SELECT text, at_iso FROM triggers WHERE message_id=? OR id=? ORDER BY seq DESC LIMIT 1",
-                    (message_id, f"momo:{message_id}"),
-                ).fetchone()
-                if trig_row and trig_row["text"]:
-                    _, body_lines, _, _ = _split_transcript_trigger_text(str(trig_row["text"]))
-                    trig_lines = [
-                        s
-                        for s in body_lines
-                        if not s.startswith("[")
-                        or bool(re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", s))
-                        or bool(re.match(r"^\[\d{2}:\d{2}:\d{2}\]", s))
-                    ]
-                    probe = trig_lines[-1] if trig_lines else ""
-                    if probe:
-                        matched = False
-                        for p_idx in range(len(passages) - 1, -1, -1):
-                            if probe in passages[p_idx]["text"]:
-                                target_idx = p_idx
-                                matched = True
-                                break
-                        if not matched:
-                            stripped_probe = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", probe).strip()
-                            if len(stripped_probe) >= 8:
-                                for p_idx in range(len(passages) - 1, -1, -1):
-                                    if stripped_probe in passages[p_idx]["text"]:
-                                        target_idx = p_idx
-                                        break
-                    passages[target_idx]["id"] = message_id
-                else:
-                    passages[target_idx]["id"] = message_id
+                if probe:
+                    for p_idx in range(len(passages) - 1, -1, -1):
+                        if probe in passages[p_idx]["text"]:
+                            target_idx = p_idx
+                            break
+                    else:
+                        stripped_probe = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", probe).strip()
+                        if len(stripped_probe) >= 8:
+                            for p_idx in range(len(passages) - 1, -1, -1):
+                                if stripped_probe in passages[p_idx]["text"]:
+                                    target_idx = p_idx
+                                    break
+                passages[target_idx]["id"] = message_id
 
             if cursor.startswith("before:"):
                 try:
