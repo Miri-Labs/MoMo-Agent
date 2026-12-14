@@ -1208,8 +1208,12 @@ def _upsert_rule_in_markdown(
     rule_text: str,
     source_tag: str,
     archived: bool = False,
-) -> bool:
-    """Atomically upsert a managed preference rule under `.notebooks.lock` via `read_modify_write_notebook`."""
+) -> tuple[bool, list[str]]:
+    """Atomically upsert a managed preference rule under `.notebooks.lock` via `read_modify_write_notebook`.
+
+    Returns `(success, demoted_rule_ids)` where `demoted_rule_ids` lists older active rule IDs evicted
+    from the hot section by `_enforce_hot_section_budget` so callers can sync their DB status to `archived`.
+    """
     if target_file not in ALLOWED_TARGET_FILES:
         raise ValueError(f"Unsupported target_file: {target_file}")
     from momo_memory import MoMoMemory
@@ -1219,7 +1223,7 @@ def _upsert_rule_in_markdown(
 
     if target_file == "USER.md":
         if archived:
-            return _remove_rule_from_markdown(data_dir, target_file="USER.md", rule_id=rule_id, rule_text=rule_text)
+            return _remove_rule_from_markdown(data_dir, target_file="USER.md", rule_id=rule_id, rule_text=rule_text), []
         entry_text = f"{rule_text.strip()} {marker}"
         with mem.store() as store:
             existing_match = next((e for e in store.user_entries if marker in e), None)
@@ -1227,11 +1231,13 @@ def _upsert_rule_in_markdown(
                 res = store.patch("user", existing_match, entry_text)
             else:
                 res = store.add("user", entry_text)
-            return bool(res.get("success"))
+            return bool(res.get("success")), []
 
     bullet = _format_managed_bullet(rule_id, rule_text, source_tag)
+    demoted_ids: list[str] = []
 
     def _transform(existing: str | None) -> str:
+        demoted_ids.clear()
         if existing is not None and existing.strip():
             base_text = existing
         elif target_file == "PROACTIVE_PREFERENCES.md":
@@ -1264,35 +1270,69 @@ def _upsert_rule_in_markdown(
 
         new_body = "\n".join(lines).strip()
         if not archived and target_file == "LEARNINGS.md":
-            new_body = _enforce_hot_section_budget(new_body, max_chars=LEARNINGS_HOT_MAX_CHARS, allow_archive=True)
+            new_body, demoted = _enforce_hot_section_budget(
+                new_body,
+                max_chars=LEARNINGS_HOT_MAX_CHARS,
+                allow_archive=True,
+                keep_rule_id=rule_id,
+            )
+            demoted_ids.extend(demoted)
         elif not archived and target_file == "PROACTIVE_PREFERENCES.md":
-            new_body = _enforce_hot_section_budget(new_body, max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS, allow_archive=False)
+            new_body, demoted = _enforce_hot_section_budget(
+                new_body,
+                max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
+                allow_archive=False,
+                keep_rule_id=rule_id,
+            )
+            demoted_ids.extend(demoted)
         return new_body
 
     res = mem.read_modify_write_notebook(target_file, _transform)
-    return bool(res.get("success"))
+    ok = bool(res.get("success"))
+    return ok, (list(demoted_ids) if ok else [])
 
 
-def _enforce_hot_section_budget(markdown: str, *, max_chars: int, allow_archive: bool) -> str:
-    """Keep the hot prefix under `max_chars`, demoting oldest managed bullets while keeping block bounds intact."""
+def _enforce_hot_section_budget(
+    markdown: str,
+    *,
+    max_chars: int,
+    allow_archive: bool,
+    keep_rule_id: str | None = None,
+) -> tuple[str, list[str]]:
+    """Keep the hot prefix under `max_chars`, demoting oldest managed bullets while keeping block bounds intact.
+
+    When `keep_rule_id` is set, that newly-upserted rule is not immediately evicted by its own write even if
+    non-managed prose alone already exceeds `max_chars`. Returns `(updated_markdown, demoted_rule_ids)`.
+    """
     lines = markdown.splitlines()
     archive_idx = next((i for i, ln in enumerate(lines) if ln.strip() == _COLD_ARCHIVE_HEADING), None)
     hot_lines = lines[:archive_idx] if archive_idx is not None else list(lines)
     cold_lines = lines[archive_idx:] if archive_idx is not None else []
     demoted: list[str] = []
+    demoted_ids: list[str] = []
+    keep_id = str(keep_rule_id or "").strip()
     while len("\n".join(hot_lines).strip()) > max_chars:
-        managed_idx = next(
-            (
-                i
-                for i, ln in enumerate(hot_lines)
-                if _ANY_RULE_MARKER_RE.search(ln)
-                and ln.strip() not in (MANAGED_BLOCK_START, MANAGED_BLOCK_END)
-            ),
-            None,
-        )
+        managed_idx: int | None = None
+        managed_rule_id = ""
+        for i, ln in enumerate(hot_lines):
+            stripped = ln.strip()
+            if stripped in (MANAGED_BLOCK_START, MANAGED_BLOCK_END, ARCHIVE_BLOCK_START, ARCHIVE_BLOCK_END):
+                continue
+            m = _ANY_RULE_MARKER_RE.search(ln)
+            if not m:
+                continue
+            rid = m.group(1)
+            if rid in ("start", "end"):
+                continue
+            if keep_id and rid == keep_id:
+                continue
+            managed_idx = i
+            managed_rule_id = rid
+            break
         if managed_idx is None:
             break
         demoted.append(hot_lines.pop(managed_idx))
+        demoted_ids.append(managed_rule_id)
     if demoted and allow_archive:
         cold_lines, _as, a_end = _ensure_managed_block(
             cold_lines,
@@ -1306,7 +1346,22 @@ def _enforce_hot_section_budget(markdown: str, *, max_chars: int, allow_archive:
     merged = "\n".join(hot_lines).rstrip()
     if cold_lines:
         merged = merged + "\n\n" + "\n".join(cold_lines).lstrip()
-    return merged.strip()
+    return merged.strip(), demoted_ids
+
+
+def _archive_demoted_rules(conn: sqlite3.Connection, demoted_ids: list[str], *, now_ts: float) -> int:
+    """Sync hot-budget evicted rules to status='archived' in DB without revoking or writing tombstones."""
+    clean_ids = [rid for rid in dict.fromkeys(str(x).strip() for x in demoted_ids) if rid]
+    if not clean_ids:
+        return 0
+    placeholders = ",".join("?" for _ in clean_ids)
+    with conn:
+        cur = conn.execute(
+            f"UPDATE feedback_learned_rules SET status='archived', updated_at=? "
+            f"WHERE status='active' AND id IN ({placeholders})",
+            (now_ts, *clean_ids),
+        )
+        return int(cur.rowcount or 0)
 
 
 def _remove_rule_from_markdown(
@@ -1387,16 +1442,19 @@ def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None)
     ts = float(time.time() if now_ts is None else now_ts)
     conn = _open_conversation_db(Path(data_dir), readonly=False)
     if conn is None:
-        return {"revoked": 0, "edited": 0}
+        return {"revoked": 0, "edited": 0, "archived": 0}
     revoked_count = 0
     edited_count = 0
+    archived_count = 0
     with closing(conn):
         active_rows = conn.execute(
             "SELECT * FROM feedback_learned_rules WHERE status='active'"
         ).fetchall()
         if not active_rows:
-            return {"revoked": 0, "edited": 0}
+            return {"revoked": 0, "edited": 0, "archived": 0}
+        active_user_ids = {row["id"] for row in active_rows if row["target_file"] == "USER.md"}
         cache: dict[str, str | None] = {}
+        user_markers_cache: set[str] | None = None
         for row in active_rows:
             tfile = row["target_file"]
             if tfile not in cache:
@@ -1431,6 +1489,19 @@ def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None)
                                 )
                             edited_count += 1
                     continue
+                # m-2: USER.md has no managed block delimiters. Only tombstone when other managed momo-fb
+                # markers remain present AND only this active rule's marker disappeared (prevents Dream
+                # update_core_memory rewrites from falsely tombstoning managed USER.md rules).
+                if user_markers_cache is None:
+                    user_markers_cache = {
+                        m.group(1)
+                        for m in _ANY_RULE_MARKER_RE.finditer(content)
+                        if m.group(1) not in ("start", "end")
+                    }
+                other_markers_present = bool(user_markers_cache - {rule_id})
+                missing_active_user_ids = active_user_ids - user_markers_cache
+                if not other_markers_present or missing_active_user_ids != {rule_id}:
+                    continue
                 expected_fp = _rule_text_fingerprint(row["rule_text"])
                 still_present = bool(
                     expected_fp
@@ -1453,30 +1524,51 @@ def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None)
 
             lines = content.splitlines()
             start_idx, end_idx = _find_managed_block_bounds(lines, MANAGED_BLOCK_START, MANAGED_BLOCK_END)
-            # Only inspect deletions/edits when managed block boundaries are intact (never bulk-revoke if block missing).
-            if start_idx is None or end_idx is None:
-                continue
-            managed_lines = lines[start_idx + 1 : end_idx]
+            arch_start, arch_end = _find_managed_block_bounds(lines, ARCHIVE_BLOCK_START, ARCHIVE_BLOCK_END)
+            if arch_start is not None and arch_end is not None:
+                archive_lines = lines[arch_start + 1 : arch_end]
+            else:
+                cold_idx = next((i for i, ln in enumerate(lines) if ln.strip() == _COLD_ARCHIVE_HEADING), None)
+                archive_lines = lines[cold_idx + 1 :] if cold_idx is not None else []
 
-            matched_line = next((ln for ln in managed_lines if marker in ln), None)
-            if matched_line is not None:
-                live_text = _strip_managed_bullet_text(matched_line)
-                if live_text and _rule_text_fingerprint(live_text) != _rule_text_fingerprint(row["rule_text"]):
-                    new_sig = rule_signature(tfile, live_text)
-                    conflict = conn.execute(
-                        "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
-                        (new_sig, rule_id),
-                    ).fetchone()
-                    if conflict is None:
-                        with conn:
-                            conn.execute(
-                                """UPDATE feedback_learned_rules
-                                   SET rule_text=?, signature=?, user_edited=1, source_priority=?,
-                                       source_tag='已编辑', updated_at=?
-                                   WHERE id=?""",
-                                (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], ts, rule_id),
-                            )
-                        edited_count += 1
+            if start_idx is not None and end_idx is not None:
+                managed_lines = lines[start_idx + 1 : end_idx]
+                matched_line = next((ln for ln in managed_lines if marker in ln), None)
+                if matched_line is not None:
+                    live_text = _strip_managed_bullet_text(matched_line)
+                    if live_text and _rule_text_fingerprint(live_text) != _rule_text_fingerprint(row["rule_text"]):
+                        new_sig = rule_signature(tfile, live_text)
+                        conflict = conn.execute(
+                            "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
+                            (new_sig, rule_id),
+                        ).fetchone()
+                        if conflict is None:
+                            with conn:
+                                conn.execute(
+                                    """UPDATE feedback_learned_rules
+                                       SET rule_text=?, signature=?, user_edited=1, source_priority=?,
+                                           source_tag='已编辑', updated_at=?
+                                       WHERE id=?""",
+                                    (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], ts, rule_id),
+                                )
+                            edited_count += 1
+                    continue
+            else:
+                managed_lines = []
+
+            # R2-P1-2: If the marker moved into the cold archive block (e.g. hot-budget demotion),
+            # sync DB status to 'archived' — NEVER revoke and NEVER write a tombstone.
+            if any(marker in ln for ln in archive_lines):
+                with conn:
+                    conn.execute(
+                        "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=?",
+                        (ts, rule_id),
+                    )
+                archived_count += 1
+                continue
+
+            # Only inspect deletions when managed block boundaries are intact (never bulk-revoke if block missing).
+            if start_idx is None or end_idx is None:
                 continue
 
             # Rule marker disappeared from an intact managed block: check whether plain text still exists in block.
@@ -1498,7 +1590,7 @@ def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None)
                         (row["signature"], row["rule_text"], tfile, ts),
                     )
                 revoked_count += 1
-    return {"revoked": revoked_count, "edited": edited_count}
+    return {"revoked": revoked_count, "edited": edited_count, "archived": archived_count}
 
 
 def run_idle_maintenance(data_dir: str | Path, *, now_ts: float | None = None) -> dict[str, int]:
@@ -1508,7 +1600,7 @@ def run_idle_maintenance(data_dir: str | Path, *, now_ts: float | None = None) -
         return {"revoked": 0, "edited": 0, "archived": 0}
     ts = float(time.time() if now_ts is None else now_ts)
     sync_res = sync_user_markdown_deletions(base, now_ts=ts)
-    archived = archive_stale_rules(base, now_ts=ts)
+    archived = sync_res["archived"] + archive_stale_rules(base, now_ts=ts)
     return {"revoked": sync_res["revoked"], "edited": sync_res["edited"], "archived": archived}
 
 
@@ -2275,13 +2367,14 @@ class FeedbackConsolidator:
                         ),
                     )
                 if row["status"] == "active":
-                    _upsert_rule_in_markdown(
+                    _, demoted_ids = _upsert_rule_in_markdown(
                         data_dir,
                         target_file=row["target_file"],
                         rule_id=rid,
                         rule_text=row["rule_text"],
                         source_tag=new_tag,
                     )
+                    _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts)
                     stats["rules_updated"] += 1
             if (
                 row["status"] == "observing"
@@ -2304,6 +2397,10 @@ class FeedbackConsolidator:
                     stats["proposals_added"] += 1
 
         elif op == "weaken_rule":
+            if not bucket.promotion_eligible or bucket.instance_decline:
+                # Guardrail 3 & m-1: single reasonless decline or non-promotable bucket must never archive active rules.
+                stats["skipped_guardrail"] += 1
+                return
             rid = str(item.get("rule_id") or "").strip()
             row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
             existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"]) if row is not None else 0
@@ -2403,13 +2500,14 @@ class FeedbackConsolidator:
                     ),
                 )
             if old_row["status"] == "active":
-                _upsert_rule_in_markdown(
+                _, demoted_ids = _upsert_rule_in_markdown(
                     data_dir,
                     target_file=target_file,
                     rule_id=old_rid,
                     rule_text=new_text,
                     source_tag=new_tag,
                 )
+                _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts)
             stats["rules_updated"] += 1
         else:
             stats["skipped_guardrail"] += 1
@@ -2636,13 +2734,14 @@ class FeedbackConsolidator:
                         now_ts,
                     ),
                 )
-        _upsert_rule_in_markdown(
+        _, demoted_ids = _upsert_rule_in_markdown(
             data_dir,
             target_file=target_file,
             rule_id=rid,
             rule_text=rule_text,
             source_tag=source_tag,
         )
+        _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts)
         return rid
 
 
@@ -2866,13 +2965,14 @@ def decide_preference_proposal(
                             ts,
                         ),
                     )
-            _upsert_rule_in_markdown(
+            _, demoted_ids = _upsert_rule_in_markdown(
                 base,
                 target_file=prop["target_file"],
                 rule_id=rid,
                 rule_text=prop["rule_text"],
                 source_tag=prop["source_tag"],
             )
+            _archive_demoted_rules(conn, demoted_ids, now_ts=ts)
             updated_prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
             updated_rule = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
             return {
@@ -2943,13 +3043,14 @@ def edit_learned_preference(
             )
             conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (new_sig,))
         if row["status"] == "active":
-            _upsert_rule_in_markdown(
+            _, demoted_ids = _upsert_rule_in_markdown(
                 base,
                 target_file=row["target_file"],
                 rule_id=rid,
                 rule_text=clean_text,
                 source_tag="已编辑",
             )
+            _archive_demoted_rules(conn, demoted_ids, now_ts=ts)
         updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
         return {"ok": True, "changed": True, "item": _format_rule_row(updated)}
 
@@ -3006,12 +3107,13 @@ def revoke_learned_preference(
                 (target_status, ts, rid),
             )
         if target_status == "active":
-            _upsert_rule_in_markdown(
+            _, demoted_ids = _upsert_rule_in_markdown(
                 base,
                 target_file=row["target_file"],
                 rule_id=rid,
                 rule_text=row["rule_text"],
                 source_tag=row["source_tag"],
             )
+            _archive_demoted_rules(conn, demoted_ids, now_ts=ts)
         updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
         return {"ok": True, "changed": True, "restored": True, "item": _format_rule_row(updated)}

@@ -645,6 +645,17 @@ class GatewayChatFeedbackIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("架构对比统一先用 3 行表格给结论", learnings_after_res)
 
     async def test_live_sse_domain_invalidation_and_agy_gateway_route_parity(self) -> None:
+        # R2-P1-1: SuperAgent /v1/capabilities must declare features.chat_feedback=True identically to AgyGateway
+        # and /momo/v1/conversation capabilities so Android/iOS both enable chat feedback on the default backend.
+        sa_caps_resp = await self.client.get("/v1/capabilities", headers=self.headers)
+        self.assertEqual(sa_caps_resp.status, 200)
+        sa_caps = await sa_caps_resp.json()
+        self.assertIs(sa_caps["features"].get("chat_feedback"), True)
+        sa_conv_resp = await self.client.get("/momo/v1/conversation", headers=self.headers)
+        self.assertEqual(sa_conv_resp.status, 200)
+        sa_conv = await sa_conv_resp.json()
+        self.assertIs(sa_conv["capabilities"].get("chat_feedback"), True)
+
         _, asst_id = _seed_messages(self.gw.store)
         async with self.client.get(
             "/momo/v1/conversation/subscribe?after=0&domains=1",
@@ -1056,7 +1067,7 @@ class AggregatorConsolidatorAndDreamTests(unittest.TestCase):
 
                 # Sync deletions after Dream replace -> ZERO false tombstones and ZERO false user_edited!
                 sync_res = chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 30)
-                self.assertEqual(sync_res, {"revoked": 0, "edited": 0})
+                self.assertEqual(sync_res, {"revoked": 0, "edited": 0, "archived": 0})
 
                 receipt = {"outcome": "updated", "reason": "ok", "native_writes": 1}
                 with cstore.write():
@@ -1637,9 +1648,15 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
 
             # P1-5: Missing managed block or missing file NEVER causes false bulk tombstones!
             (mem.memories_dir / "PROACTIVE_PREFERENCES.md").unlink()
-            self.assertEqual(chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 50), {"revoked": 0, "edited": 0})
+            self.assertEqual(
+                chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 50),
+                {"revoked": 0, "edited": 0, "archived": 0},
+            )
             (mem.memories_dir / "PROACTIVE_PREFERENCES.md").write_text("# 主动守护规则\n\n无托管标记\n", encoding="utf-8")
-            self.assertEqual(chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 55), {"revoked": 0, "edited": 0})
+            self.assertEqual(
+                chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 55),
+                {"revoked": 0, "edited": 0, "archived": 0},
+            )
 
     def test_p1_7_p2_13_agy_resumed_session_preserves_prefs_learnings_and_caches_notebook_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1709,6 +1726,393 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("PREF_SENTINEL_NEVER_TRUNCATE", refresh)
             self.assertIn("LEARNING_SENTINEL_NEVER_TRUNCATE", refresh)
             self.assertIn("NEW_LEARNED_RULE_V2", refresh)
+
+    def test_r2_p1_2_hot_budget_demotion_archives_without_tombstone_and_preserves_new_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19905)
+            mem = MoMoMemory(data)
+            mem.memories_dir.mkdir(parents=True, exist_ok=True)
+            now = 1_801_000_000.0
+
+            # 1. Seed LEARNINGS.md already exceeding the 1200-char hot budget with Dream prose + an active rule.
+            dream_lines = "\n".join(
+                f"- Dream 写入的纠偏条目第{i}条，内容较长用于占满热区预算。" for i in range(60)
+            )
+            old_rule_text = "旧的活跃偏好规则应该在超预算时平稳降级归档"
+            old_rule_id = "rule_old_hot_01"
+            (mem.memories_dir / "LEARNINGS.md").write_text(
+                f"# MoMo 学习日志\n\n## 显式纠偏\n{dream_lines}\n\n"
+                f"## 学到的偏好\n{chat_feedback.MANAGED_BLOCK_START}\n"
+                f"- {old_rule_text}（来自近期反馈） <!-- momo-fb:{old_rule_id} -->\n"
+                f"{chat_feedback.MANAGED_BLOCK_END}\n",
+                encoding="utf-8",
+            )
+            new_rule_text = "回复技术问题时优先给出可执行命令"
+            new_prop_sig = chat_feedback.rule_signature("LEARNINGS.md", new_rule_text)
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_learned_rules
+                       (id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                        hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        old_rule_id,
+                        chat_feedback.rule_signature("LEARNINGS.md", old_rule_text),
+                        old_rule_text,
+                        "LEARNINGS.md",
+                        "thumb",
+                        "active",
+                        "来自近期反馈",
+                        "",
+                        2,
+                        2,
+                        now - 100,
+                        0,
+                        40,
+                        now - 100,
+                        now - 100,
+                    ),
+                )
+                cdb.execute(
+                    """INSERT INTO feedback_preference_proposals
+                       (id, rule_text, target_file, category, source_tag, evidence_quote, signature, status, created_at)
+                       VALUES('prop_hot_new', ?, 'LEARNINGS.md', 'thumb', '来自赞成', '命令很实用', ?, 'pending', ?)""",
+                    (new_rule_text, new_prop_sig, now),
+                )
+
+            # Approve proposal -> triggers hot budget demotion of old_rule_id while keeping newly approved rule active!
+            approved = chat_feedback.decide_preference_proposal(data, "prop_hot_new", "approve", now_ts=now + 10)
+            self.assertTrue(approved["ok"])
+            new_rule_id = approved["item"]["id"]
+            self.assertEqual(approved["item"]["status"], "active")
+
+            md_after = (mem.memories_dir / "LEARNINGS.md").read_text(encoding="utf-8")
+            md_lines = md_after.splitlines()
+            ms, me = chat_feedback._find_managed_block_bounds(
+                md_lines, chat_feedback.MANAGED_BLOCK_START, chat_feedback.MANAGED_BLOCK_END
+            )
+            as_, ae = chat_feedback._find_managed_block_bounds(
+                md_lines, chat_feedback.ARCHIVE_BLOCK_START, chat_feedback.ARCHIVE_BLOCK_END
+            )
+            self.assertIsNotNone(ms)
+            self.assertIsNotNone(as_)
+            hot_block = "\n".join(md_lines[ms + 1 : me])
+            arch_block = "\n".join(md_lines[as_ + 1 : ae])
+            self.assertIn(f"<!-- momo-fb:{new_rule_id} -->", hot_block)
+            self.assertNotIn(f"<!-- momo-fb:{old_rule_id} -->", hot_block)
+            self.assertIn(f"<!-- momo-fb:{old_rule_id} -->", arch_block)
+
+            # Sync deletions -> ZERO tombstones, demoted rule stays archived, newly approved rule stays active!
+            sync_res = chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 60)
+            self.assertEqual(sync_res, {"revoked": 0, "edited": 0, "archived": 0})
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                tomb_cnt = cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0]
+                old_status = cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (old_rule_id,)).fetchone()[0]
+                new_status = cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (new_rule_id,)).fetchone()[0]
+            self.assertEqual(tomb_cnt, 0)
+            self.assertEqual(old_status, "archived")
+            self.assertEqual(new_status, "active")
+
+            # 2. Defense-in-depth: if an active rule's marker is already inside momo-fb-archive, sync migrates it to
+            #    status='archived' and NEVER writes a tombstone!
+            stale_arch_id = "rule_in_arch_active"
+            stale_arch_text = "历史归档块中已存在但 DB 仍为 active 的规则"
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_learned_rules
+                       (id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                        hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        stale_arch_id,
+                        chat_feedback.rule_signature("LEARNINGS.md", stale_arch_text),
+                        stale_arch_text,
+                        "LEARNINGS.md",
+                        "thumb",
+                        "active",
+                        "来自旧反馈",
+                        "",
+                        2,
+                        2,
+                        now - 50,
+                        0,
+                        40,
+                        now - 50,
+                        now - 50,
+                    ),
+                )
+            md_with_arch_active = md_after.replace(
+                chat_feedback.ARCHIVE_BLOCK_END,
+                f"- {stale_arch_text}（来自旧反馈） <!-- momo-fb:{stale_arch_id} -->\n{chat_feedback.ARCHIVE_BLOCK_END}",
+            )
+            (mem.memories_dir / "LEARNINGS.md").write_text(md_with_arch_active, encoding="utf-8")
+            sync_arch = chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 90)
+            self.assertEqual(sync_arch, {"revoked": 0, "edited": 0, "archived": 1})
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 0)
+                self.assertEqual(
+                    cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (stale_arch_id,)).fetchone()[0],
+                    "archived",
+                )
+
+            # 3. PROACTIVE_PREFERENCES.md over 1800 chars (allow_archive=False): evicted old rule syncs to archived, 0 tombstones!
+            pref_prose = "\n".join(
+                f"- 主动守护自定义长段落第{i}条，用于占满主动偏好文件的热区预算限制。" for i in range(70)
+            )
+            old_pref_id = "rule_old_pref_01"
+            old_pref_text = "旧的主动偏好规则在超 1800 字预算时应同步归档而非写墓碑"
+            (mem.memories_dir / "PROACTIVE_PREFERENCES.md").write_text(
+                f"# 主动守护规则\n\n## 重点关注\n{pref_prose}\n\n"
+                f"## 近期学到的互动偏好\n{chat_feedback.MANAGED_BLOCK_START}\n"
+                f"- {old_pref_text}（来自近期反馈） <!-- momo-fb:{old_pref_id} -->\n"
+                f"{chat_feedback.MANAGED_BLOCK_END}\n",
+                encoding="utf-8",
+            )
+            new_pref_text = "重要日程变更优先给出简洁决策卡"
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_learned_rules
+                       (id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                        hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        old_pref_id,
+                        chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", old_pref_text),
+                        old_pref_text,
+                        "PROACTIVE_PREFERENCES.md",
+                        "decision",
+                        "active",
+                        "来自近期反馈",
+                        "",
+                        2,
+                        2,
+                        now - 80,
+                        0,
+                        60,
+                        now - 80,
+                        now - 80,
+                    ),
+                )
+                cdb.execute(
+                    """INSERT INTO feedback_preference_proposals
+                       (id, rule_text, target_file, category, source_tag, evidence_quote, signature, status, created_at)
+                       VALUES('prop_pref_new', ?, 'PROACTIVE_PREFERENCES.md', 'decision', '来自确认', '很好', ?, 'pending', ?)""",
+                    (new_pref_text, chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", new_pref_text), now + 100),
+                )
+            pref_app = chat_feedback.decide_preference_proposal(data, "prop_pref_new", "approve", now_ts=now + 110)
+            new_pref_id = pref_app["item"]["id"]
+            self.assertEqual(pref_app["item"]["status"], "active")
+            sync_pref = chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 120)
+            self.assertEqual(sync_pref, {"revoked": 0, "edited": 0, "archived": 0})
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 0)
+                self.assertEqual(
+                    cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (old_pref_id,)).fetchone()[0],
+                    "archived",
+                )
+                self.assertEqual(
+                    cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (new_pref_id,)).fetchone()[0],
+                    "active",
+                )
+
+    def test_r2_m1_weaken_rule_blocks_instance_decline_and_allows_promotable_decline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn_cfg = momo_agent.initialize(data, 19906)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", conn_cfg)
+            now = 1_801_100_000.0
+            try:
+                # Single reasonless decline -> instance_decline=True, promotion_eligible=False, op_priority=60!
+                _, m_inst = _seed_messages(store, now=now - 900)
+                store.record_choice_decision(
+                    "op-m1-inst",
+                    m_inst,
+                    "card-0",
+                    disposition="decline",
+                    card_topic="one_off_summary",
+                    card_title="生成本次会议摘要",
+                    now=now - 850,
+                )
+            finally:
+                store.db.close()
+
+            # Pre-seed an active lower-priority (40) unedited rule so priority check ALONE would have allowed weaken!
+            rule_id = "rule_m1_target"
+            rule_text = "技术对比回答先给三行结论表"
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_learned_rules
+                       (id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                        hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        rule_id,
+                        chat_feedback.rule_signature("LEARNINGS.md", rule_text),
+                        rule_text,
+                        "LEARNINGS.md",
+                        "thumb",
+                        "active",
+                        "来自赞成",
+                        "",
+                        2,
+                        2,
+                        now - 3600,
+                        0,
+                        chat_feedback.RULE_PRIORITY["repeated_thumb"],
+                        now - 3600,
+                        now - 3600,
+                    ),
+                )
+            chat_feedback._upsert_rule_in_markdown(
+                data,
+                target_file="LEARNINGS.md",
+                rule_id=rule_id,
+                rule_text=rule_text,
+                source_tag="来自赞成",
+            )
+
+            sigs = chat_feedback.DEFAULT_SIGNAL_REGISTRY.collect_all(data, since_ts=now - 86400, now_ts=now)
+            rep = chat_feedback.FeedbackAggregator().aggregate(sigs, now_ts=now)
+            inst_bucket = next(b for b in rep.instance_declines if b.topic == "one_off_summary")
+            self.assertTrue(inst_bucket.instance_decline)
+            self.assertFalse(inst_bucket.promotion_eligible)
+
+            # Attempting weaken_rule from single reasonless instance_decline MUST be blocked by m-1 guardrail!
+            runner_block = _MockOneshotRunner(
+                {"operations": [{"op": "weaken_rule", "bucket_key": inst_bucket.key, "rule_id": rule_id}]}
+            )
+            res_block = chat_feedback.FeedbackConsolidator().consolidate(
+                data, now_ts=now, force=True, oneshot_runner=runner_block
+            )
+            self.assertEqual(res_block["skipped_guardrail"], 1)
+            self.assertEqual(res_block["rules_updated"], 0)
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(
+                    cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (rule_id,)).fetchone()[0],
+                    "active",
+                )
+            self.assertIn(rule_text, (MoMoMemory(data).memories_dir / "LEARNINGS.md").read_text(encoding="utf-8"))
+
+            # Now record an explicit-reason decline (promotion_eligible=True, instance_decline=False) -> weaken allowed!
+            store2 = ProductStore(data / "runtime" / "conversation.sqlite", conn_cfg)
+            try:
+                _, m_exp = _seed_messages(store2, now=now + 100)
+                store2.record_choice_decision(
+                    "op-m1-exp",
+                    m_exp,
+                    "card-0",
+                    disposition="decline",
+                    card_topic="style_table",
+                    card_title="先给三行结论表",
+                    reason="不要总是先贴结论表，直接按段落展开即可",
+                    now=now + 120,
+                )
+            finally:
+                store2.db.close()
+            sigs2 = chat_feedback.DEFAULT_SIGNAL_REGISTRY.collect_all(data, since_ts=now - 86400, now_ts=now + 1000)
+            rep2 = chat_feedback.FeedbackAggregator().aggregate(sigs2, now_ts=now + 1000)
+            exp_bucket = next(b for b in rep2.promotion_candidates if b.topic == "style_table")
+            runner_allow = _MockOneshotRunner(
+                {"operations": [{"op": "weaken_rule", "bucket_key": exp_bucket.key, "rule_id": rule_id}]}
+            )
+            res_allow = chat_feedback.FeedbackConsolidator().consolidate(
+                data, now_ts=now + 1000, force=True, oneshot_runner=runner_allow
+            )
+            self.assertEqual(res_allow["rules_updated"], 1)
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(
+                    cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (rule_id,)).fetchone()[0],
+                    "archived",
+                )
+            self.assertNotIn(rule_text, (MoMoMemory(data).memories_dir / "LEARNINGS.md").read_text(encoding="utf-8"))
+
+    def test_r2_m2_user_md_sync_prevents_false_tombstone_on_core_memory_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19907)
+            mem = MoMoMemory(data)
+            now = 1_801_200_000.0
+
+            rules = [
+                ("rule_u1", "工作日早上 8 点前不安排非紧急提醒"),
+                ("rule_u2", "技术文档汇报优先使用中文术语"),
+                ("rule_u3", "出差日程默认预留机场通勤缓冲"),
+            ]
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                for rid, text in rules:
+                    cdb.execute(
+                        """INSERT INTO feedback_learned_rules
+                           (id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                            hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            rid,
+                            chat_feedback.rule_signature("USER.md", text),
+                            text,
+                            "USER.md",
+                            "decision",
+                            "active",
+                            "来自反馈",
+                            "",
+                            2,
+                            2,
+                            now,
+                            0,
+                            80,
+                            now,
+                            now,
+                        ),
+                    )
+            for rid, text in rules:
+                chat_feedback._upsert_rule_in_markdown(
+                    data, target_file="USER.md", rule_id=rid, rule_text=text, source_tag="来自反馈"
+                )
+
+            user_md_path = mem.memories_dir / "USER.md"
+
+            # 1. Dream update_core_memory rewrites USER.md dropping all momo-fb markers -> ZERO false tombstones!
+            user_md_path.write_text("用户在上海工作，喜欢简洁回答\n§\n周末习惯晨跑", encoding="utf-8")
+            self.assertEqual(
+                chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 10),
+                {"revoked": 0, "edited": 0, "archived": 0},
+            )
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 0)
+                self.assertEqual(
+                    cdb.execute("SELECT COUNT(*) FROM feedback_learned_rules WHERE status='active'").fetchone()[0],
+                    3,
+                )
+
+            # 2. Bulk partial rewrite drops 2 of 3 markers at once (not a single-rule manual delete) -> ZERO tombstones!
+            user_md_path.write_text(
+                f"出差日程默认预留机场通勤缓冲 <!-- momo-fb:rule_u3 -->",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 20),
+                {"revoked": 0, "edited": 0, "archived": 0},
+            )
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 0)
+
+            # 3. User manually removes ONLY rule_u1 while rule_u2 and rule_u3 markers remain intact -> revokes ONLY rule_u1!
+            user_md_path.write_text(
+                "技术文档汇报优先使用中文术语 <!-- momo-fb:rule_u2 -->\n§\n"
+                "出差日程默认预留机场通勤缓冲 <!-- momo-fb:rule_u3 -->",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 30),
+                {"revoked": 1, "edited": 0, "archived": 0},
+            )
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 1)
+                statuses = {
+                    r["id"]: r["status"]
+                    for r in cdb.execute("SELECT id, status FROM feedback_learned_rules").fetchall()
+                }
+            self.assertEqual(statuses, {"rule_u1": "revoked", "rule_u2": "active", "rule_u3": "active"})
 
 
 if __name__ == "__main__":

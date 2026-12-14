@@ -3952,6 +3952,7 @@ class SuperAgentGateway:
             "run_stop": True,
             "run_steer": True,
             "proactive_agent": True,
+            "chat_feedback": True,
         }
         return web.json_response(
             {

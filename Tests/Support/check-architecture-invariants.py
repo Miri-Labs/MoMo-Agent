@@ -494,6 +494,56 @@ def _ast_references_ident(node: ast.AST, ident: str) -> bool:
     )
 
 
+def _ast_mapping_has_true_flag(node: ast.AST, key: str) -> bool:
+    """Return True if AST node is a dict literal or dict(...) call assigning key=True."""
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if (
+                isinstance(k, ast.Constant)
+                and k.value == key
+                and isinstance(v, ast.Constant)
+                and v.value is True
+            ):
+                return True
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        for kw in node.keywords:
+            if kw.arg == key and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return True
+    return False
+
+
+def _ast_module_var_has_true_flag(tree: ast.Module, var_name: str, key: str) -> bool:
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == var_name:
+                    if _ast_mapping_has_true_flag(node.value, key):
+                        return True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == var_name and node.value is not None:
+            if _ast_mapping_has_true_flag(node.value, key):
+                return True
+    return False
+
+
+def _ast_method_features_has_true_flag(tree: ast.Module, class_name: str, method_name: str, key: str) -> bool:
+    for node in tree.body:
+        if not (isinstance(node, ast.ClassDef) and node.name == class_name):
+            continue
+        for item in node.body:
+            if not (isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name):
+                continue
+            for sub in ast.walk(item):
+                if isinstance(sub, ast.Assign):
+                    if any(isinstance(t, ast.Name) and t.id == "features" for t in sub.targets):
+                        if _ast_mapping_has_true_flag(sub.value, key):
+                            return True
+                elif isinstance(sub, ast.Dict):
+                    for k, v in zip(sub.keys, sub.values):
+                        if isinstance(k, ast.Constant) and k.value == "features" and _ast_mapping_has_true_flag(v, key):
+                            return True
+    return False
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -2080,6 +2130,17 @@ def main() -> int:
             ios_asset == android_asset,
             f"WebView chat asset parity violated: Apps/AndroidApp/app/src/main/assets/chat/{asset_name} drifted from iOS Web/{asset_name}",
         )
+    try:
+        sa_gw_ast = ast.parse(gateway_py, filename="superagent_gateway.py")
+        agy_gw_ast = ast.parse(agy_gw_py, filename="backends/agy/gateway.py")
+        check(
+            _ast_module_var_has_true_flag(sa_gw_ast, "CAPABILITIES", "chat_feedback")
+            and _ast_method_features_has_true_flag(sa_gw_ast, "SuperAgentGateway", "handle_capabilities", "chat_feedback")
+            and _ast_method_features_has_true_flag(agy_gw_ast, "AgyGateway", "handle_capabilities", "chat_feedback"),
+            "superagent_gateway.py & backends/agy/gateway.py: CAPABILITIES, SuperAgentGateway.handle_capabilities, and AgyGateway.handle_capabilities must all declare chat_feedback=True",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"gateway capabilities AST invariant check failed with syntax error: {exc}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

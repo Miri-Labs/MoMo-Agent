@@ -1318,7 +1318,7 @@ class MoMoMemory:
                 first_h2 = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip().startswith("#")), "")
                 derived_title = re.sub(r"^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2}(?:[–—-]\d{1,2}:\d{2})?)?\s*[·•—–:：\-]?\s*", "", first_h2).strip() or Path(rel_posix).stem
             body = f"# {derived_title}\n\n{body}"
-        if len(body) > 32_000:
+        if mode != "append" and len(body) > 32_000:
             return {"success": False, "error": "Markdown note exceeds 32,000 characters; keep notes concise and focused."}
         changed = body != existing
         if changed:
