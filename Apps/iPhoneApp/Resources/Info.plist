@@ -59,6 +59,8 @@
 	<string>扫描 Mac 上的配对二维码，或拍摄照片添加到聊天。</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>按你的选择读取最近 7 天睡眠、运动、活动三环、步数、心率、心率变异性、血氧、呼吸频率与环境音量，同步到配对的 Mac，帮助 MoMo 理解你的作息与身体状态。</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>MoMo Agent 仅按你的选择只读同步「健康」数据以理解作息与身体状态，不会向「健康」写入或修改任何健康记录。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>允许通过加密连接直接与附近的 Mac 通信，减少连接延迟。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
