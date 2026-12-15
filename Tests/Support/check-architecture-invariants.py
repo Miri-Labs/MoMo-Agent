@@ -2557,6 +2557,23 @@ def main() -> int:
         "SuperAgent & superagent_gateway.py: direct MoMo chat ignore must require a queued reply or verified covered_by_trigger_id (coveredBy), and unlinked attached MoMo chat follow-ups must record acceptedSteer after worker read + acknowledgement",
     )
 
+    # 42. Mac release mirror fallback (ModelScope primary + GitHub fallback with full verification)
+    desktop_updater_core = read("Apps/MacApp/Desktop/DesktopUpdaterCore.swift")
+    desktop_updater = read("Apps/MacApp/Desktop/DesktopUpdater.swift")
+    release_workflow = read(".github/workflows/release.yml")
+    mirror_upload_script = read("Scripts/upload-release-mirror.py")
+    check(
+        "enum DesktopReleaseMirror" in desktop_updater_core
+        and "var orderedDownloadURLs: [URL]" in desktop_updater_core
+        and "static func parseMirrorManifest(" in desktop_updater_core
+        and "isAllowedMirrorURL(" in desktop_updater_core
+        and "release.orderedDownloadURLs" in desktop_updater
+        and "fetchLatestReleaseFromMirror()" in desktop_updater
+        and "Scripts/upload-release-mirror.py" in release_workflow
+        and "verify_anonymous_download(" in mirror_upload_script,
+        "DesktopUpdater & release.yml: Mac auto-updater must support ModelScope mirror-first download + latest.json fallback with host/SHA-256 verification and automatic GitHub fallback, wired to Scripts/upload-release-mirror.py",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

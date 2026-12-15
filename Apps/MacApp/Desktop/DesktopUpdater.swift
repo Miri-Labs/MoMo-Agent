@@ -473,44 +473,73 @@ final class DesktopUpdater {
             do {
                 let stageRoot = Self.updatesCacheDirectory.appendingPathComponent(release.version.description, isDirectory: true)
                 let fm = FileManager.default
-                try? fm.removeItem(at: stageRoot)
-                try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
                 let zipURL = stageRoot.appendingPathComponent(release.assetName)
+                let candidates = release.orderedDownloadURLs
+                var stagedAppURL: URL?
+                var lastError: Error?
 
-                let handle = DesktopDownloadHandle()
-                self.activeDownloadHandle = handle
-                try await handle.download(from: release.downloadURL, to: zipURL) { [weak self] written, expected in
-                    Task { @MainActor [weak self] in
-                        guard let self, case .downloading(let current, _, _, _) = self.status,
-                              current.version == release.version else { return }
-                        let total = expected > 0 ? expected : release.assetSizeBytes
-                        let fraction: Double
-                        if let total, total > 0 {
-                            fraction = min(max(Double(written) / Double(total), 0), 1)
-                        } else {
-                            fraction = 0
-                        }
+                for (index, candidateURL) in candidates.enumerated() {
+                    guard !Task.isCancelled else { return }
+                    if index > 0 {
                         self.status = .downloading(
                             release: release,
-                            fraction: fraction,
-                            receivedBytes: written,
-                            totalBytes: total
+                            fraction: 0,
+                            receivedBytes: 0,
+                            totalBytes: release.assetSizeBytes
                         )
+                    }
+                    try? fm.removeItem(at: stageRoot)
+                    try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+
+                    let handle = DesktopDownloadHandle()
+                    self.activeDownloadHandle = handle
+                    do {
+                        try await handle.download(from: candidateURL, to: zipURL) { [weak self] written, expected in
+                            Task { @MainActor [weak self] in
+                                guard let self, case .downloading(let current, _, _, _) = self.status,
+                                      current.version == release.version else { return }
+                                let total = expected > 0 ? expected : release.assetSizeBytes
+                                let fraction: Double
+                                if let total, total > 0 {
+                                    fraction = min(max(Double(written) / Double(total), 0), 1)
+                                } else {
+                                    fraction = 0
+                                }
+                                self.status = .downloading(
+                                    release: release,
+                                    fraction: fraction,
+                                    receivedBytes: written,
+                                    totalBytes: total
+                                )
+                            }
+                        }
+                        guard !Task.isCancelled else { return }
+
+                        self.status = .verifying(release: release)
+                        stagedAppURL = try await Task.detached(priority: .userInitiated) {
+                            try Self.verifyAndExtract(
+                                zipURL: zipURL,
+                                stageRoot: stageRoot,
+                                release: release,
+                                expectedBundleID: expectedBundleID,
+                                runningBundleURL: runningBundleURL
+                            )
+                        }.value
+                        break
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        lastError = error
+                        try? fm.removeItem(at: stageRoot)
+                        if index + 1 < candidates.count {
+                            continue
+                        }
                     }
                 }
                 guard !Task.isCancelled else { return }
-
-                self.status = .verifying(release: release)
-                let stagedAppURL = try await Task.detached(priority: .userInitiated) {
-                    try Self.verifyAndExtract(
-                        zipURL: zipURL,
-                        stageRoot: stageRoot,
-                        release: release,
-                        expectedBundleID: expectedBundleID,
-                        runningBundleURL: runningBundleURL
-                    )
-                }.value
-                guard !Task.isCancelled else { return }
+                guard let stagedAppURL else {
+                    throw lastError ?? DesktopError.message(String(localized: "下载安装包失败，请稍后重试。"))
+                }
 
                 self.lastStagedAppPath = stagedAppURL.path
                 let activeWork = self.hasActiveWorkProvider?() == true
@@ -534,6 +563,19 @@ final class DesktopUpdater {
     }
 
     private func fetchLatestRelease() async throws -> DesktopReleaseInfo {
+        do {
+            return try await fetchLatestReleaseFromGitHub()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let githubError {
+            if let mirrorRelease = try? await fetchLatestReleaseFromMirror() {
+                return mirrorRelease
+            }
+            throw githubError
+        }
+    }
+
+    private func fetchLatestReleaseFromGitHub() async throws -> DesktopReleaseInfo {
         var request = URLRequest(url: Self.latestReleaseAPIURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("MoMo-Agent/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
@@ -562,6 +604,17 @@ final class DesktopUpdater {
             UserDefaults.standard.set(data, forKey: DefaultsKey.cachedPayload)
         }
         return info
+    }
+
+    private func fetchLatestReleaseFromMirror() async throws -> DesktopReleaseInfo {
+        var request = URLRequest(url: DesktopReleaseMirror.latestManifestURL)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("MoMo-Agent/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await apiSession.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw DesktopError.message(String(localized: "镜像更新清单暂不可用。"))
+        }
+        return try DesktopReleaseParser.parseMirrorManifest(data)
     }
 
     private func rescheduleBackgroundChecks() {
