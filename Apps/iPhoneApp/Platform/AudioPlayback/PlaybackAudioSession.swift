@@ -27,6 +27,11 @@ final class PlaybackAudioSession: @unchecked Sendable {
         private var entries: [(key: EnhancedWAVCacheKey, data: Data)] = []
         private var totalBytes: Int = 0
 
+        init(maxEntries: Int, maxTotalBytes: Int) {
+            self.maxEntries = maxEntries
+            self.maxTotalBytes = maxTotalBytes
+        }
+
         var count: Int { entries.count }
 
         mutating func value(for key: EnhancedWAVCacheKey) -> Data? {
