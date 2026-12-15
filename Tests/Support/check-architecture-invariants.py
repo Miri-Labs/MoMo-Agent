@@ -2800,6 +2800,33 @@ def main() -> int:
         f"ChatRendererView.swift: plainTranscript must guard all .textSelection(.enabled) inside #if !os(macOS) to prevent macOS 26 LazyVStack SelectionOverlay RunLoop livelock and unbounded @autoreleasepool leak (found {unguarded_text_sel} unguarded)",
     )
 
+    # 40. TailscaleKit iOS WaitPool/watchdog SIGABRT fix, bounded cgo OS thread concurrency,
+    #     Go crash-output persistence, and iOS background suspension hygiene:
+    tailscale_go_mod = read("Vendor/TailscaleKit/go.mod")
+    ts_ver_match = re.search(r"^\s*tailscale\.com\s+v(\d+)\.(\d+)\.(\d+)", tailscale_go_mod, re.MULTILINE)
+    ts_ver = tuple(int(x) for x in ts_ver_match.groups()) if ts_ver_match else (0, 0, 0)
+    crash_log_go = read("Vendor/TailscaleKit/momo_crash_log.go")
+    suspend_body = embedded_tailnet.split("func suspendSessions() {", 1)[1].split("func prewarm(", 1)[0]
+    check(
+        ts_ver >= (1, 106, 6)
+        and "type momoCallbackQueue struct" in direct_go
+        and "momoAsyncCallbacks.enqueue(" in direct_go
+        and "clampAsyncReadBytes(" in direct_go
+        and "validDirectBodyLen(" in direct_go
+        and "appleCFProxySem" in proxy_go
+        and "directProbeDNSSem" in proxy_go
+        and "//export TsnetMoMoSetCrashLogPath" in crash_log_go
+        and "debug.SetCrashOutput(" in crash_log_go
+        and "configureCrashLog(path:" in tailscale_node_swift
+        and "harvestPreviousGoCrashLog(" in embedded_tailnet
+        and "static func summarizeGoCrashLog(" in diag
+        and "isSuspended = true" in suspend_body
+        and "statusRefreshTask?.cancel()" in suspend_body
+        and "readinessPollTask?.cancel()" in suspend_body
+        and "path.status == .satisfied && !self.isSuspended" in embedded_tailnet,
+        f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
