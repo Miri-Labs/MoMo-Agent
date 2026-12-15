@@ -8,6 +8,7 @@
   const activityMark = working.querySelector('.activity-mark');
   const brandMotion = MoMoCreateBrandMotion(activityMark);
   const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const coarsePointer = window.matchMedia('(pointer: coarse)');
   const pin = new core.PinState(), views = new Map();
   let latest = null, session = null, first = true, frame = null, previousBusy = false, previousStopped = false;
   let waitingKey = null, waitingSince = 0, waitingTimer = null;
@@ -331,12 +332,23 @@
       renderChoiceCard(card, spec, stateKey, state, false);
     }
   }
+  let declineFocusScrollTimer = null, declineInputPreFocusScale = null;
+  function activeDeclineReasonInput() {
+    const active = document.activeElement;
+    return (active instanceof HTMLInputElement && active.dataset.declineReason) ? active : null;
+  }
+  function blurDeclineReasonInput(input = activeDeclineReasonInput()) {
+    if (declineFocusScrollTimer !== null) { clearTimeout(declineFocusScrollTimer); declineFocusScrollTimer = null; }
+    if (input instanceof HTMLInputElement && document.activeElement === input) input.blur();
+  }
   function commitDeclineReason(stateKey, card) {
     const ctx = choiceCardContext.get(stateKey);
     if (!ctx) return;
     const state = getChoiceUiState(stateKey);
     const txt = state.reasonDraft.trim();
     if (!txt) return;
+    const focused = card?.querySelector('input[data-decline-reason]');
+    if (focused) blurDeclineReasonInput(focused);
     state.reasonSaved = txt;
     state.editingReason = false;
     state.justSaved = true;
@@ -1532,9 +1544,17 @@
     };
   }
   document.addEventListener('pointerdown', event => {
-    if (isAndroidPlatform()) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
+    const activeInput = activeDeclineReasonInput();
+    if (target instanceof HTMLInputElement && target.dataset.declineReason) {
+      if (activeInput !== target) {
+        declineInputPreFocusScale = window.visualViewport?.scale || 1;
+      }
+    } else if (activeInput && !target.closest('.pill-composer') && !target.closest('button, a, summary')) {
+      blurDeclineReasonInput(activeInput);
+    }
+    if (isAndroidPlatform()) return;
     const bubble = target.closest('.user-bubble[data-copy-text], .assistant .prose[data-copy-text]');
     if (!bubble) {
       post('pressedBubble', { hit: false, selectedText: (window.getSelection()?.toString() || '').trim() });
@@ -1562,10 +1582,16 @@
     });
   }, { passive: true });
   document.addEventListener('click',event => {
-    const anchor = event.target.closest('a');
+    const target = event.target;
+    const activeInput = activeDeclineReasonInput();
+    if (activeInput && (!(target instanceof Element) || !target.closest('.pill-composer'))) {
+      blurDeclineReasonInput(activeInput);
+    }
+    if (!(target instanceof Element)) return;
+    const anchor = target.closest('a');
     if (anchor) { event.preventDefault(); post('link',anchor.getAttribute('href')); return; }
-    const savedRow = event.target.closest('[data-open-reason-row]');
-    if (savedRow && !event.target.closest('button[data-action]')) {
+    const savedRow = target.closest('[data-open-reason-row]');
+    if (savedRow && !target.closest('button[data-action]')) {
       const sk = savedRow.dataset.openReasonRow;
       const ctx = choiceCardContext.get(sk), card = savedRow.closest('.momo-choice-card');
       if (ctx && card) {
@@ -1573,11 +1599,12 @@
         state.editingReason = true;
         state.reasonDraft = state.reasonSaved;
         renderChoiceCard(card, ctx.spec, sk, state, true);
+        declineInputPreFocusScale = window.visualViewport?.scale || 1;
         card.querySelector('input[data-decline-reason]')?.focus();
       }
       return;
     }
-    const action = event.target.closest('button[data-action]');
+    const action = target.closest('button[data-action]');
     if (!action) return;
     if (action.dataset.action === 'loadOlder') {
       requestOlderMessages();
@@ -1673,7 +1700,10 @@
       state.justSaved = false;
       state.optimisticEpoch = Number(latest?.feedbackSyncEpoch || 0);
       renderChoiceCard(card, ctx.spec, sk, state, true);
-      if (supportsFeedback) card.querySelector('input[data-decline-reason]')?.focus();
+      if (supportsFeedback && !coarsePointer.matches) {
+        declineInputPreFocusScale = window.visualViewport?.scale || 1;
+        card.querySelector('input[data-decline-reason]')?.focus();
+      }
       const payload = core.buildChoiceDecisionPayload(ctx.spec, {
         sessionID: session,
         messageID: ctx.messageID,
@@ -1694,6 +1724,7 @@
       state.editingReason = true;
       state.reasonDraft = state.reasonSaved;
       renderChoiceCard(card, ctx.spec, sk, state, true);
+      declineInputPreFocusScale = window.visualViewport?.scale || 1;
       card.querySelector('input[data-decline-reason]')?.focus();
       return;
     }
@@ -1725,10 +1756,49 @@
       event.preventDefault();
       const ctx = choiceCardContext.get(sk), card = target.closest('.momo-choice-card');
       if (!ctx || !card) return;
+      blurDeclineReasonInput(target);
       const state = getChoiceUiState(sk);
       state.editingReason = false;
       renderChoiceCard(card, ctx.spec, sk, state, true);
     }
+  });
+  document.addEventListener('focusin', event => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || !target.dataset.declineReason) return;
+    if (declineInputPreFocusScale === null) {
+      declineInputPreFocusScale = window.visualViewport?.scale || 1;
+    }
+    hasUserScrolled = true;
+    openingChat = false;
+    cancelScrollIntent();
+    pin.pinned = false;
+    const behavior = reduced || motionPreference.matches ? 'auto' : 'smooth';
+    const scrollCenter = () => {
+      if (document.activeElement === target && target.isConnected) {
+        target.scrollIntoView({ block: 'center', behavior });
+      }
+    };
+    requestAnimationFrame(scrollCenter);
+    if (declineFocusScrollTimer !== null) clearTimeout(declineFocusScrollTimer);
+    declineFocusScrollTimer = setTimeout(() => {
+      declineFocusScrollTimer = null;
+      scrollCenter();
+    }, 280);
+  });
+  document.addEventListener('focusout', event => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || !target.dataset.declineReason) return;
+    if (declineFocusScrollTimer !== null) { clearTimeout(declineFocusScrollTimer); declineFocusScrollTimer = null; }
+    const preScale = declineInputPreFocusScale;
+    declineInputPreFocusScale = null;
+    if (!isAndroidPlatform() && preScale !== null && preScale <= 1.02) {
+      setTimeout(() => {
+        if (activeDeclineReasonInput()) return;
+        const curScale = window.visualViewport?.scale || 1;
+        if (curScale > 1.02) post('resetUnintendedZoom', true);
+      }, 80);
+    }
+    syncBubbleRegions(160);
   });
   function scrollToBottom(animate = false) {
     openingChat = false;

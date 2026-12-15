@@ -562,6 +562,7 @@ extension ChatWebCoordinator: UIGestureRecognizerDelegate {
             // desyncs out-of-process keyboard extensions like WeType on iOS 26/27).
             if let onDismissKeyboard {
                 onDismissKeyboard()
+                blurInlineWebInput()
             } else {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
@@ -578,6 +579,13 @@ extension ChatWebCoordinator: UIGestureRecognizerDelegate {
         return velocity.y > 0 && velocity.y > abs(velocity.x)
     }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+    private func blurInlineWebInput() {
+        webView?.callAsyncJavaScript(
+            "if (document.activeElement instanceof HTMLInputElement && document.activeElement.dataset.declineReason) document.activeElement.blur();",
+            arguments: [:], in: nil, in: .page, completionHandler: nil
+        )
+    }
 }
 #endif
 
@@ -964,6 +972,17 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 cancelNativeEntryScroll(epoch: epoch)
             } else {
                 cancelNativeEntryScroll(epoch: entryScrollSyncEpoch + 1)
+            }
+            #endif
+        case "resetUnintendedZoom":
+            #if os(iOS)
+            if let scrollView = webView?.scrollView,
+               !scrollView.isZooming, !scrollView.isZoomBouncing,
+               scrollView.zoomScale > 1.01 {
+                scrollView.setZoomScale(1.0, animated: false)
+                if scrollView.contentOffset.x > 0 {
+                    scrollView.setContentOffset(CGPoint(x: 0, y: scrollView.contentOffset.y), animated: false)
+                }
             }
             #endif
         case "bubbleRegions":

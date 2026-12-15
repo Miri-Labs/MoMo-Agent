@@ -406,6 +406,13 @@ test('dual-form momo-choices supports binary decision cards, stable cardKey, and
     androidBridgeJS.includes("'bubbleRegions'") && androidBridgeJS.includes("'pressedBubble'") && androidBridgeJS.includes("'syncEntryScroll'"),
     'P2-9: android-bridge drops high-frequency iOS-only events'
   );
+  // iOS WKWebView inline decline-reason anti-zoom & touch keyboard hygiene:
+  const basePillInputIdx = chatCSS.indexOf('.pill-composer input {');
+  const coarseAntiZoomIdx = chatCSS.indexOf('font-size: 16px;', basePillInputIdx);
+  assert.ok(basePillInputIdx > 0 && coarseAntiZoomIdx > basePillInputIdx, 'iOS coarse-pointer .pill-composer input must override base font-size with 16px to prevent WKWebView auto-zoom');
+  assert.ok(chatJS.includes('!coarsePointer.matches'), 'choiceDismiss must not auto-focus decline input on coarse-pointer touch devices');
+  assert.ok(chatJS.includes("scrollIntoView({ block: 'center', behavior })"), 'focusing decline input must smoothly scroll into center view');
+  assert.ok(chatJS.includes('blurDeclineReasonInput('), 'outside tap/click must blur focused decline reason input');
 
   const multiChoice = core.parseChoiceSpec(JSON.stringify({
     topic: 'release',

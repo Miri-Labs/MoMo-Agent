@@ -565,7 +565,6 @@ input[type=checkbox] { accent-color: var(--ink); }
   .actions button { min-width: 44px; min-height: 44px; width: 44px; height: 44px; border-radius: 10px; }
   .process-disclosure > summary, .process > summary, .step > summary { min-height: 44px; }
   .actions { opacity: 1; }
-  .pill-composer { height: 34px; }
 }
 [data-context-hidden="true"] { opacity: 0 !important; }
 .end-status { font: .75rem/1.5 var(--ui); color: var(--muted); }
@@ -912,6 +911,24 @@ input[type=checkbox] { accent-color: var(--ink); }
 }
 .pill-send:not(:disabled):active { transform: scale(.9); }
 .pill-send svg { width: 12.5px; height: 12.5px; display: block; }
+@media (pointer: coarse) {
+  .assistant .prose:has(.pill-composer) { width: 100%; }
+  .pill-composer {
+    min-height: 36px;
+    height: auto;
+    border-radius: 999px;
+    padding: 4px 5px 4px 13px;
+  }
+  .pill-composer input {
+    font-size: 16px;
+    line-height: 1.3;
+    margin: 0;
+  }
+  .pill-send {
+    width: 26px;
+    height: 26px;
+  }
+}
 .saved-reason-inline {
   flex: 1 1 auto;
   min-width: 0;
