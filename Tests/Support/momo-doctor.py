@@ -16,8 +16,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import time
+from typing import Callable
 import urllib.error
 import urllib.request
 
@@ -459,6 +461,122 @@ def check_live_today_probe(data_dir: Path, daemon_alive: bool) -> CheckResult:
     )
 
 
+MAC_APP_RSS_WARN_MIB = 1536.0
+MAC_APP_RSS_FAIL_MIB = 3072.0
+MAC_APP_CPU_WARN_PCT = 85.0
+MAC_APP_CPU_FAIL_PCT = 95.0
+
+
+def _sample_mac_app_processes() -> list[dict]:
+    """Return live MoMoAgentMac GUI processes via `ps` (privacy-safe: PID/CPU/RSS only)."""
+    proc = subprocess.run(
+        ["ps", "-axo", "pid=,pcpu=,rss=,comm="],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    matches: list[dict] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid_s, cpu_s, rss_s, comm = parts
+        if not (comm.endswith("/Contents/MacOS/MoMoAgentMac") or comm.endswith("/MoMoAgentMac")):
+            continue
+        try:
+            pid = int(pid_s)
+            cpu_pct = float(cpu_s)
+            rss_mib = round(int(rss_s) / 1024.0, 1)
+        except ValueError:
+            continue
+        matches.append({"pid": pid, "cpu_pct": cpu_pct, "rss_mib": rss_mib})
+    return matches
+
+
+def check_mac_app_process_health(
+    *,
+    sample_fn: Callable[[], list[dict]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    sample_interval: float = 1.0,
+    platform_name: str | None = None,
+) -> CheckResult:
+    """Detect runaway macOS GUI memory leaks (e.g. SelectionOverlay @autoreleasepool leak)
+    and sustained main-thread CPU livelocks on the running `MoMoAgentMac` process.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    if plat != "darwin":
+        return CheckResult("mac_app_process", "SKIP", f"Not macOS ({plat})", {})
+
+    sampler = _sample_mac_app_processes if sample_fn is None else sample_fn
+    try:
+        first = sampler()
+    except Exception as exc:
+        return CheckResult(
+            "mac_app_process",
+            "WARN",
+            f"Unable to sample MoMoAgentMac process: {type(exc).__name__}",
+            {"error_type": type(exc).__name__},
+        )
+    if not first:
+        return CheckResult("mac_app_process", "SKIP", "MoMoAgentMac GUI app not running", {})
+
+    # Pick the highest-RSS GUI instance if multiple dev builds are open.
+    primary = max(first, key=lambda p: (p["rss_mib"], p["cpu_pct"]))
+    cpu_samples = [float(primary["cpu_pct"])]
+    rss_mib = float(primary["rss_mib"])
+    pid = int(primary["pid"])
+
+    # Only pay the confirmation sleep when sample 1 shows elevated CPU, keeping healthy runs <300ms.
+    if primary["cpu_pct"] >= MAC_APP_CPU_WARN_PCT:
+        if sample_interval > 0:
+            sleep_fn(sample_interval)
+        try:
+            second = sampler()
+        except Exception:
+            second = []
+        second_match = next((p for p in second if int(p["pid"]) == pid), None)
+        if second_match is not None:
+            cpu_samples.append(float(second_match["cpu_pct"]))
+            rss_mib = max(rss_mib, float(second_match["rss_mib"]))
+
+    sustained_cpu = min(cpu_samples) if len(cpu_samples) >= 2 else 0.0
+    peak_cpu = max(cpu_samples)
+    details = {
+        "pid": pid,
+        "rss_mib": round(rss_mib, 1),
+        "cpu_samples_pct": [round(c, 1) for c in cpu_samples],
+        "sustained_cpu_pct": round(sustained_cpu, 1),
+        "process_count": len(first),
+    }
+
+    if rss_mib >= MAC_APP_RSS_FAIL_MIB or sustained_cpu >= MAC_APP_CPU_FAIL_PCT:
+        return CheckResult(
+            "mac_app_process",
+            "FAIL",
+            f"MoMoAgentMac unhealthy (pid={pid}, rss={rss_mib:.1f} MiB, sustained_cpu={sustained_cpu:.1f}%)",
+            details,
+        )
+    if rss_mib >= MAC_APP_RSS_WARN_MIB or sustained_cpu >= MAC_APP_CPU_WARN_PCT:
+        return CheckResult(
+            "mac_app_process",
+            "WARN",
+            f"MoMoAgentMac elevated load (pid={pid}, rss={rss_mib:.1f} MiB, sustained_cpu={sustained_cpu:.1f}%)",
+            details,
+        )
+    return CheckResult(
+        "mac_app_process",
+        "PASS",
+        f"MoMoAgentMac healthy (pid={pid}, rss={rss_mib:.1f} MiB, cpu={peak_cpu:.1f}%)",
+        details,
+    )
+
+
 def run_doctor(data_dir: Path, window_minutes: int = 30, probe: bool = True) -> dict:
     pid, started_at, alive = _daemon_info(data_dir)
     results = [
@@ -468,6 +586,7 @@ def run_doctor(data_dir: Path, window_minutes: int = 30, probe: bool = True) -> 
         check_desktop_webrtc(data_dir, daemon_started_at=started_at if alive else None),
     ]
     if probe:
+        results.append(check_mac_app_process_health())
         results.append(check_live_today_probe(data_dir, daemon_alive=alive))
     return {
         "daemon_running": alive,

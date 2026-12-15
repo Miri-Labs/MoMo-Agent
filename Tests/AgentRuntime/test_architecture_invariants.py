@@ -317,6 +317,177 @@ def build(self, workspace):
         v4 = INV._find_playback_dsp_safety_violations(good_renderer, good_reader, bad_desktop)
         self.assertTrue(any("renderPreparedChunkOffMain must remove" in v for v in v4), v4)
 
+    def test_swift_private_stored_memberwise_init_guard_is_falsifiable(self) -> None:
+        # Exact pre-fix PR #354 / #355 shape: nested struct with plain `private var` + no explicit init.
+        buggy = """
+        final class PlaybackAudioSession {
+            private struct EnhancedWAVLRUCache {
+                let maxEntries: Int
+                let maxTotalBytes: Int
+                private var entries: [String] = []
+                private var totalBytes: Int = 0
+            }
+            private var cache = EnhancedWAVLRUCache(maxEntries: 2, maxTotalBytes: 1024)
+        }
+        """
+        v_buggy = INV._find_swift_private_stored_memberwise_init_violations(buggy, "PlaybackAudioSession.swift")
+        self.assertEqual(len(v_buggy), 1, v_buggy)
+        self.assertIn("EnhancedWAVLRUCache", v_buggy[0])
+        self.assertIn("entries", v_buggy[0])
+
+        # Fixed shape: explicit `init(...)` makes construction valid on Swift 6.2 (Xcode 26.6).
+        fixed = buggy.replace(
+            "private var totalBytes: Int = 0",
+            "private var totalBytes: Int = 0\n\n                init(maxEntries: Int, maxTotalBytes: Int) { self.maxEntries = maxEntries; self.maxTotalBytes = maxTotalBytes }",
+        )
+        self.assertEqual(
+            INV._find_swift_private_stored_memberwise_init_violations(fixed, "PlaybackAudioSession.swift"),
+            [],
+        )
+
+        # Property-wrapped `@State private var`, initialized `private let`, computed `private var`,
+        # and zero-arg default `init()` calls must NOT false-positive.
+        swiftui_view = """
+        struct SampleView: View {
+            private let headerOverlap: CGFloat = 12
+            let title: String
+            @State private var expanded = false
+            @Environment(\\.dismiss)
+            private var dismiss
+            private var computedLabel: String { title }
+            var body: some View { Text(computedLabel) }
+        }
+        struct DefaultScope {
+            private var activeID: String?
+            private var items: [String] = []
+        }
+        let v = SampleView(title: "ok")
+        let s = DefaultScope()
+        """
+        self.assertEqual(
+            INV._find_swift_private_stored_memberwise_init_violations(swiftui_view, "SampleView.swift"),
+            [],
+        )
+
+    def test_macos_lazy_text_selection_guard_is_falsifiable(self) -> None:
+        buggy = """
+        struct TranscriptView: View {
+            var body: some View {
+                ScrollView {
+                    LazyVStack(alignment: .leading) {
+                        Text("hello")
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        """
+        v_buggy = INV._find_unguarded_macos_lazy_text_selection_violations(buggy, "TranscriptView.swift")
+        self.assertEqual(len(v_buggy), 1, v_buggy)
+
+        # Guarded with `#if !os(macOS)` passes.
+        guarded_not_macos = """
+        struct TranscriptView: View {
+            var body: some View {
+                LazyVStack {
+                    Text("hello")
+                        #if !os(macOS)
+                        .textSelection(.enabled)
+                        #endif
+                }
+            }
+        }
+        """
+        self.assertEqual(
+            INV._find_unguarded_macos_lazy_text_selection_violations(guarded_not_macos, "TranscriptView.swift"),
+            [],
+        )
+
+        # Inside `#if os(macOS)` ... `#else` ... `#endif`: `#else` branch is iOS-only (passes),
+        # whereas putting `.textSelection(.enabled)` in the `#if os(macOS)` branch must FAIL.
+        else_guarded = """
+        struct TranscriptView: View {
+            var body: some View {
+                LazyVGrid(columns: []) {
+                    #if os(macOS)
+                    Text("mac")
+                    #else
+                    Text("ios").textSelection(.enabled)
+                    #endif
+                }
+            }
+        }
+        """
+        self.assertEqual(
+            INV._find_unguarded_macos_lazy_text_selection_violations(else_guarded, "TranscriptView.swift"),
+            [],
+        )
+
+        macos_branch_buggy = else_guarded.replace('Text("mac")', 'Text("mac").textSelection(.enabled)')
+        v_mac = INV._find_unguarded_macos_lazy_text_selection_violations(macos_branch_buggy, "TranscriptView.swift")
+        self.assertEqual(len(v_mac), 1, v_mac)
+
+        # Non-lazy VStack with `.textSelection(.enabled)` stays allowed.
+        non_lazy = """
+        struct StaticDetail: View {
+            var body: some View {
+                VStack {
+                    Text("copy me").textSelection(.enabled)
+                }
+            }
+        }
+        """
+        self.assertEqual(
+            INV._find_unguarded_macos_lazy_text_selection_violations(non_lazy, "StaticDetail.swift"),
+            [],
+        )
+
+    def test_workflow_xcodebuild_pipefail_guard_is_falsifiable(self) -> None:
+        buggy_wf = """
+        jobs:
+          build:
+            steps:
+              - name: Build Mac app
+                run: |
+                  xcodebuild \\
+                    -scheme MoMoAgentMac \\
+                    build | tail -n 30
+        """
+        v_buggy = INV._find_unprotected_workflow_xcodebuild_pipes(buggy_wf, ".github/workflows/release.yml")
+        self.assertEqual(len(v_buggy), 1, v_buggy)
+
+        safe_pipefail = """
+        jobs:
+          build:
+            steps:
+              - name: Build Mac app
+                run: |
+                  set -euo pipefail
+                  xcodebuild \\
+                    -scheme MoMoAgentMac \\
+                    build | tail -n 30
+        """
+        self.assertEqual(
+            INV._find_unprotected_workflow_xcodebuild_pipes(safe_pipefail, ".github/workflows/release.yml"),
+            [],
+        )
+
+        safe_log_redirect = """
+        jobs:
+          build:
+            steps:
+              - name: Build Mac app
+                run: |
+                  if ! xcodebuild -scheme MoMoAgentMac build > build.log 2>&1; then
+                    tail -n 30 build.log
+                    exit 1
+                  fi
+        """
+        self.assertEqual(
+            INV._find_unprotected_workflow_xcodebuild_pipes(safe_log_redirect, ".github/workflows/release.yml"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
