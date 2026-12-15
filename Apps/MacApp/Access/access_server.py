@@ -177,6 +177,14 @@ class AccessService:
                 result['connection'] = self.public_connection(row['endpoint'])
             return web.json_response(result)
         if not self.store.authorized(self.token(request)): raise web.HTTPUnauthorized()
+        if path == '/pair/revoke' and request.method == 'POST' and not request.query_string:
+            # Self-revocation only. Never accept a device identifier from the caller.
+            device_id = self.store.device_id(self.token(request))
+            if not device_id:
+                raise web.HTTPUnauthorized()
+            self.store.revoke(device_id)
+            await self.rtc.prune()
+            return web.json_response({'revoked': True})
         if path == '/transport/v1/config' and request.method == 'GET':
             return web.json_response(self.rtc.configuration())
         if path == '/transport/v1/offer' and request.method == 'POST':
