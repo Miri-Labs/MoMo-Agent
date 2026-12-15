@@ -1,10 +1,13 @@
 package com.momoagent.android.data
 
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -15,6 +18,11 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -46,7 +54,10 @@ class AgentApi(
     relay: RelayTransport? = null,
 ) {
     private val http: OkHttpClient = http.newBuilder()
-        .addInterceptor(StrictCleartextGuardInterceptor)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .addNetworkInterceptor(StrictCleartextGuardInterceptor)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
     private val relay: RelayTransport = relay ?: RelayTransport(this.http)
     private val json = Json {
@@ -66,8 +77,8 @@ class AgentApi(
 
     // ── Pairing & Route Identity ─────────────────────────────────────────────
 
-    fun pairIdentity(route: ConnectionRoute): PairIdentityResponse =
-        executeJson(
+    suspend fun pairIdentity(route: ConnectionRoute): PairIdentityResponse =
+        executeProbe(
             method = "GET",
             fullUrl = join(route.baseURL, "pair/identity"),
             headers = emptyMap(),
@@ -106,21 +117,24 @@ class AgentApi(
             tlsSHA256 = invitation.tlsSHA256,
         )
 
-    fun capabilities(
+    suspend fun capabilities(
         connection: AgentConnection,
         credential: String,
         timeoutMs: Long = 15_000L,
     ): AgentCapabilities =
-        executeJson(
+        executeProbe(
             method = "GET",
             fullUrl = join(connection.baseURL, "v1/capabilities"),
             headers = authHeaders(connection, credential),
-            connection = connection,
+            network = connection.network,
+            endpoint = connection.baseURL,
+            relayCode = connection.relayCode,
+            tlsSHA256 = connection.tlsSHA256,
             timeoutMs = timeoutMs,
         )
 
     fun revoke(connection: AgentConnection, credential: String) {
-        executeJson<RevokeResponse>(
+        val result = executeJson<RevokeResponse>(
             method = "POST",
             fullUrl = join(connection.baseURL, "pair/revoke"),
             headers = mapOf(
@@ -130,6 +144,7 @@ class AgentApi(
             body = "{}".toByteArray(Charsets.UTF_8),
             connection = connection,
         )
+        if (!result.revoked) throw java.io.IOException("Device revocation was not confirmed")
     }
 
     // ── Shared Conversation ──────────────────────────────────────────────────
@@ -495,6 +510,7 @@ class AgentApi(
         title: String,
         detail: String? = null,
         due: String? = null,
+        operationID: String = java.util.UUID.randomUUID().toString(),
     ): TodayTodoResponse {
         val body = jsonNoDefaults.encodeToString(
             TodayTodoAddBody(day = day, category = category, title = title, detail = detail, due = due),
@@ -502,7 +518,7 @@ class AgentApi(
         return executeJson(
             method = "POST",
             fullUrl = join(connection.baseURL, "momo/v1/briefing/todos/add"),
-            headers = authHeaders(connection, credential),
+            headers = authHeaders(connection, credential) + ("Idempotency-Key" to operationID),
             body = body,
             connection = connection,
         )
@@ -969,7 +985,7 @@ class AgentApi(
         idempotencyKey: String = "retranscribe-${java.util.UUID.randomUUID()}",
     ) {
         val body = json.encodeToString(RetranscribeRequest(sourceID, onlyFailed)).toByteArray(Charsets.UTF_8)
-        executeIgnoringBody(
+        val result = executeJson<RetranscribeResponse>(
             method = "POST",
             fullUrl = join(connection.dataURL, "v1/transcription/retranscribe"),
             headers = authHeaders(connection, credential) + ("Idempotency-Key" to idempotencyKey),
@@ -977,6 +993,7 @@ class AgentApi(
             connection = connection,
             timeoutMs = 30_000L,
         )
+        if (result.requeuedChunks <= 0) throw java.io.IOException("No chunks were queued")
     }
 
     fun requestRecordingSummary(
@@ -1304,7 +1321,8 @@ class AgentApi(
         credential: String,
         provider: String,
     ): String {
-        val body = json.encodeToString(mapOf("provider" to provider, "client" to "android"))
+        // Mac recognizes only "ios" as the mobile flow without a loopback callback.
+        val body = json.encodeToString(mapOf("provider" to provider, "client" to "ios"))
             .toByteArray(Charsets.UTF_8)
         return executeJson<EmailConnectorOAuthStartResponse>(
             method = "POST",
@@ -1673,34 +1691,70 @@ class AgentApi(
         tlsSHA256: String?,
         timeoutMs: Long = 30_000L,
     ): ByteArray {
-        if (network == "relay") {
-            val code = relayCode ?: throw IOException("Missing relay code")
-            val response = relay.execute(
-                endpoint = endpoint,
-                relayCode = code,
-                method = method,
-                path = relativePathAndQuery(fullUrl),
-                headers = headers,
-                body = body,
-                timeoutMs = timeoutMs,
-            )
-            if (response.status !in 200..299) {
-                throw AgentHttpException(
-                    response.status,
-                    response.body.toString(Charsets.UTF_8).take(512),
-                )
-            }
-            return response.body
+        // Only synchronous RPC callers need a bridge. Route probes and streams suspend directly.
+        if (network == "relay") return runBlocking {
+            relayBytes(method, fullUrl, headers, body, endpoint, relayCode, timeoutMs)
         }
         val request = buildOkHttpRequest(method, fullUrl, headers, body)
-        val client = clientFor(tlsSHA256, timeoutMs)
-        client.newCall(request).execute().use { response ->
-            val bytes = response.body?.bytes() ?: ByteArray(0)
-            if (!response.isSuccessful) {
-                throw AgentHttpException(response.code, bytes.toString(Charsets.UTF_8).take(512))
+        return clientFor(tlsSHA256, timeoutMs).newCall(request).execute().readBytesOrThrow()
+    }
+
+    private suspend inline fun <reified T> executeProbe(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        network: String?,
+        endpoint: String,
+        relayCode: String?,
+        tlsSHA256: String?,
+        timeoutMs: Long,
+    ): T {
+        val bytes = if (network == "relay") {
+            relayBytes(method, fullUrl, headers, null, endpoint, relayCode, timeoutMs)
+        } else {
+            val request = buildOkHttpRequest(method, fullUrl, headers, null)
+            val call = clientFor(tlsSHA256, timeoutMs).newCall(request)
+            suspendCancellableCoroutine<ByteArray> { continuation ->
+                continuation.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                    override fun onResponse(call: Call, response: Response) {
+                        continuation.resumeWith(runCatching { response.readBytesOrThrow() })
+                    }
+                })
             }
-            return bytes
         }
+        return json.decodeFromString(bytes.toString(Charsets.UTF_8))
+    }
+
+    private suspend fun relayBytes(
+        method: String,
+        fullUrl: String,
+        headers: Map<String, String>,
+        body: ByteArray?,
+        endpoint: String,
+        relayCode: String?,
+        timeoutMs: Long,
+    ): ByteArray {
+        val response = relay.execute(
+            endpoint = endpoint,
+            relayCode = relayCode ?: throw IOException("Missing relay code"),
+            method = method,
+            path = relativePathAndQuery(fullUrl),
+            headers = headers,
+            body = body,
+            timeoutMs = timeoutMs,
+        )
+        if (response.status !in 200..299) {
+            throw AgentHttpException(response.status, response.body.toString(Charsets.UTF_8).take(512))
+        }
+        return response.body
+    }
+
+    private fun Response.readBytesOrThrow(): ByteArray = use {
+        val bytes = body?.bytes() ?: ByteArray(0)
+        if (!isSuccessful) throw AgentHttpException(code, bytes.toString(Charsets.UTF_8).take(512))
+        bytes
     }
 
     private fun openSse(
@@ -1730,8 +1784,8 @@ class AgentApi(
                             throw AgentHttpException(opened.status, err.take(512))
                         }
                         val parser = SseLineParser { data -> trySend(data) }
-                        for (chunk in opened.chunks) {
-                            parser.feed(chunk)
+                        while (true) {
+                            parser.feed(opened.nextStreamChunk() ?: break)
                         }
                         parser.finish()
                         close()
@@ -1777,6 +1831,7 @@ class AgentApi(
         body: ByteArray?,
     ): Request {
         val builder = Request.Builder().url(fullUrl)
+            .header("X-MoMo-Connection-Attempt", UUID.randomUUID().toString())
         headers.forEach { (key, value) -> builder.header(key, value) }
         val mediaType = (headers["Content-Type"] ?: "application/json; charset=utf-8").toMediaType()
         when (method.uppercase()) {
@@ -1798,18 +1853,22 @@ class AgentApi(
         return if (timeoutMs == 30_000L) {
             base
         } else {
-            base.newBuilder().readTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
+            base.newBuilder()
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
         }
     }
 
     private fun streamClientFor(fingerprint: String?): OkHttpClient =
         clientFor(fingerprint).newBuilder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(STREAM_IDLE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .build()
 
     private suspend fun collectStreamText(stream: RelayStream): String {
         val sb = StringBuilder()
-        for (chunk in stream.chunks) {
+        while (true) {
+            val chunk = stream.nextStreamChunk() ?: break
             if (sb.length < 1_024) sb.append(chunk.toString(Charsets.UTF_8))
         }
         return sb.toString()
@@ -1833,6 +1892,15 @@ class AgentApi(
 
     private fun join(base: String, path: String): String =
         base.trimEnd('/') + "/" + path.trimStart('/')
+}
+
+private const val STREAM_IDLE_TIMEOUT_MS = 45_000L
+
+internal suspend fun RelayStream.nextStreamChunk(timeoutMs: Long = STREAM_IDLE_TIMEOUT_MS): ByteArray? {
+    val result = withTimeoutOrNull(timeoutMs) { chunks.receiveCatching() }
+        ?: throw SocketTimeoutException("Relay stream idle timeout")
+    result.exceptionOrNull()?.let { throw it }
+    return result.getOrNull()
 }
 
 internal class SseLineParser(private val onData: (String) -> Unit) {

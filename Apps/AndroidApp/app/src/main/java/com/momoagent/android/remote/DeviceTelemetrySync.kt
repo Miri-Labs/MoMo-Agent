@@ -9,14 +9,19 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
+import com.momoagent.android.R
 import com.momoagent.android.data.AgentApi
 import com.momoagent.android.data.AgentConnection
+import com.momoagent.android.data.AgentHttpException
 import com.momoagent.android.data.DeviceTelemetrySnapshot
+import java.io.IOException
 import java.util.TimeZone
-import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -47,8 +52,10 @@ class DeviceTelemetrySync(
 ) {
     private val _state = MutableStateFlow(DeviceTelemetryState(enabled = initialEnabled))
     val state: StateFlow<DeviceTelemetryState> = _state
-    private val revision = AtomicLong(System.currentTimeMillis() / 1_000L)
-    private var lastAutoSyncAtMs = 0L
+    private val publisher = TelemetryPublisher(deviceID, ::readPhoneTelemetry) {
+        api.syncDeviceTelemetry(connectionProvider(), credential, it)
+    }
+    private val syncLock = Mutex()
 
     fun setEnabled(enabled: Boolean) {
         onPersistEnabled(enabled)
@@ -58,46 +65,42 @@ class DeviceTelemetrySync(
 
     fun syncIfDue(minimumIntervalMs: Long = 180_000L) {
         val now = System.currentTimeMillis()
-        if (!_state.value.enabled) return
-        if (now - lastAutoSyncAtMs < minimumIntervalMs) return
-        syncNow(force = false)
+        val current = state.value
+        if (current.syncing || (!current.enabled && current.lastError == null)) return
+        if (current.lastError == null && now - current.lastSyncedAtMs < minimumIntervalMs) return
+        syncNow(force = !current.enabled)
     }
 
     fun syncNow(force: Boolean = true) {
-        if (!force && !_state.value.enabled) return
-        if (_state.value.syncing) return
-        _state.update { it.copy(syncing = true, lastError = null) }
         scope.launch {
-            try {
-                val enabled = _state.value.enabled
-                val rev = revision.incrementAndGet()
-                val snapshot = DeviceTelemetrySnapshot(
-                    deviceID = deviceID,
-                    revision = rev,
-                    state = if (enabled) "active" else "disabled",
-                    observedAt = System.currentTimeMillis() / 1_000.0,
-                    timezone = TimeZone.getDefault().id,
-                    phone = if (enabled) readPhoneTelemetry() else null,
-                )
-                withContext(Dispatchers.IO) {
-                    api.syncDeviceTelemetry(connectionProvider(), credential, snapshot)
+            syncLock.withLock {
+                if (!force && !state.value.enabled) return@withLock
+                _state.update { it.copy(syncing = true, lastError = null) }
+                try {
+                    withContext(Dispatchers.IO) { publisher.publish { state.value.enabled } }
+                    _state.update { it.copy(lastSyncedAtMs = System.currentTimeMillis()) }
+                } catch (_: AgentHttpException) {
+                    failed(R.string.task_hint_failed)
+                } catch (_: IOException) {
+                    failed(R.string.connect_unavailable)
+                } catch (_: IllegalArgumentException) {
+                    failed(R.string.task_hint_failed)
+                } catch (_: SecurityException) {
+                    failed(R.string.task_hint_failed)
+                } finally {
+                    _state.update { it.copy(syncing = false) }
                 }
-                val now = System.currentTimeMillis()
-                lastAutoSyncAtMs = now
-                _state.update { it.copy(syncing = false, lastSyncedAtMs = now, lastError = null) }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _state.update { it.copy(syncing = false, lastError = error.message) }
             }
         }
     }
 
+    private fun failed(message: Int) {
+        _state.update { it.copy(lastError = context.getString(message)) }
+    }
+
     private fun readPhoneTelemetry(): DeviceTelemetrySnapshot.PhoneTelemetry {
         val appCtx = context.applicationContext
-        val batteryIntent = runCatching {
-            appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        }.getOrNull()
+        val batteryIntent = appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
         val batteryLevel = if (level >= 0 && scale > 0) level.toDouble() / scale.toDouble() else null
@@ -127,7 +130,7 @@ class DeviceTelemetrySync(
             0
         }
 
-        val freeBytes = runCatching { StatFs(appCtx.filesDir.absolutePath).availableBytes }.getOrNull()
+        val freeBytes = StatFs(appCtx.filesDir.absolutePath).availableBytes
         val audioRoute = readActiveAudioRoute(appCtx)
         return DeviceTelemetrySnapshot.PhoneTelemetry(
             batteryLevel = batteryLevel,
@@ -164,6 +167,39 @@ class DeviceTelemetrySync(
             }
         }
         val name = preferred.productName?.toString()?.takeIf { it.isNotBlank() } ?: portType
-        return DeviceTelemetrySnapshot.AudioRoute(portType = portType, portName = name)
+        return DeviceTelemetrySnapshot.AudioRoute(portType = portType, portName = name.take(256))
+    }
+}
+
+/** Called serially by DeviceTelemetrySync. Mac returns no revision hint on conflict. */
+internal class TelemetryPublisher(
+    private val deviceID: String,
+    private val readPhone: () -> DeviceTelemetrySnapshot.PhoneTelemetry,
+    private val send: (DeviceTelemetrySnapshot) -> Unit,
+) {
+    private var revision = 0L
+
+    suspend fun publish(enabled: () -> Boolean) {
+        val phone = if (enabled()) readPhone() else null
+        for (attempt in 0..1) {
+            currentCoroutineContext().ensureActive()
+            val now = System.currentTimeMillis()
+            revision = maxOf(revision + 1, now)
+            val sharing = phone != null && enabled()
+            val snapshot = DeviceTelemetrySnapshot(
+                deviceID = deviceID,
+                revision = revision,
+                state = if (sharing) "enabled" else "disabled",
+                observedAt = now / 1_000.0,
+                timezone = TimeZone.getDefault().id,
+                phone = if (sharing) phone else null,
+            )
+            try {
+                send(snapshot)
+                return
+            } catch (error: AgentHttpException) {
+                if (error.status != 409 || attempt != 0) throw error
+            }
+        }
     }
 }

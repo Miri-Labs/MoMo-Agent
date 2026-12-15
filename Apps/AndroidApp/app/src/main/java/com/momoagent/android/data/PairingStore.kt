@@ -7,6 +7,19 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+// Import one snapshot, never merge an older Mac's credential or outbox into an
+// existing pairing. A failed commit must leave the encrypted source for a retry.
+internal fun importLegacyPairing(vault: VaultStorage, values: Map<String, String>): Boolean {
+    if (values.isEmpty()) return true
+    val existing = vault.keysWithPrefix("").toSet()
+    val identityKeys = setOf("credential", "connection", "pending")
+    if (existing.any { it in identityKeys } && identityKeys.any { vault.getString(it) != values[it] }) {
+        return false
+    }
+    val snapshot = values.mapValues { (key, value) -> vault.getString(key) ?: value }
+    return vault.commitStrings(snapshot) && snapshot.all { (key, value) -> vault.getString(key) == value }
+}
+
 data class StoredPairing(
     val connection: AgentConnection,
     val credential: String,
@@ -36,10 +49,10 @@ class PairingStore(private val vault: VaultStorage) {
         }.getOrNull()
     }
 
-    fun save(connection: AgentConnection, credential: String) {
-        vault.putString(KEY_CONNECTION, json.encodeToString(connection), commitSync = true)
-        vault.putString(KEY_CREDENTIAL, credential, commitSync = true)
-    }
+    @Synchronized
+    fun save(connection: AgentConnection, credential: String): Boolean = vault.commitStrings(
+        mapOf(KEY_CONNECTION to json.encodeToString(connection), KEY_CREDENTIAL to credential),
+    )
 
     private fun outboxPrefix(connection: AgentConnection) =
         "outbox.${connection.workspaceID}.${connection.assistantID}.${connection.instanceID}."
@@ -61,10 +74,7 @@ class PairingStore(private val vault: VaultStorage) {
 
     @Synchronized
     fun clear() {
-        vault.keysWithPrefix("outbox.").forEach { vault.remove(it, commitSync = true) }
-        vault.remove(KEY_CONNECTION, commitSync = true)
-        vault.remove(KEY_CREDENTIAL, commitSync = true)
-        vault.remove(KEY_PENDING, commitSync = true)
+        check(vault.clear()) { "Failed to clear pairing vault." }
     }
 
     fun loadPending(): StoredPending? {
@@ -72,12 +82,11 @@ class PairingStore(private val vault: VaultStorage) {
         return runCatching { json.decodeFromString<StoredPending>(raw) }.getOrNull()
     }
 
-    fun savePending(pending: StoredPending) {
-        vault.putString(KEY_PENDING, json.encodeToString(pending))
-    }
+    fun savePending(pending: StoredPending): Boolean =
+        vault.putString(KEY_PENDING, json.encodeToString(pending), commitSync = true)
 
     fun clearPending() {
-        vault.remove(KEY_PENDING)
+        vault.remove(KEY_PENDING, commitSync = true)
     }
 
     fun loadSetupStep(): String? = vault.getString(KEY_SETUP)
@@ -93,14 +102,14 @@ class PairingStore(private val vault: VaultStorage) {
         else vault.putString("reading.$sessionID", value)
     }
 
-    /** Stable per-installation UUID sent as `device_id` when uploading audio chunks to Mac. */
+    /** Stable per-pairing UUID sent as `device_id` when uploading audio chunks to Mac. */
     @Synchronized
     fun deviceID(): String =
         vault.getString(KEY_DEVICE_ID) ?: UUID.randomUUID().toString().lowercase().also {
             vault.putString(KEY_DEVICE_ID, it, commitSync = true)
         }
 
-    /** Stable per-installation library UUID grouping this Android phone's recordings on Mac. */
+    /** Stable per-pairing library UUID grouping this Android phone's recordings on Mac. */
     @Synchronized
     fun libraryID(): String =
         vault.getString(KEY_LIBRARY_ID) ?: UUID.randomUUID().toString().lowercase().also {

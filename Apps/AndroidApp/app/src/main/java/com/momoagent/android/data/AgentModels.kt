@@ -967,6 +967,9 @@ data class TranscriptionStatusResponse(
 )
 
 @Serializable
+internal data class RetranscribeResponse(@SerialName("requeued_chunks") val requeuedChunks: Int)
+
+@Serializable
 data class RetranscribeRequest(
     @SerialName("source_id") val sourceID: String,
     @SerialName("only_failed") val onlyFailed: Boolean = true,

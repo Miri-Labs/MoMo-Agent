@@ -13,6 +13,10 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,8 +54,12 @@ data class TodayState(
     val regenerating: Boolean = false,
     val refreshingTodos: Boolean = false,
     val refreshingReading: Boolean = false,
-    val error: String? = null,
+    val failed: Boolean = false,
 ) {
+    val pagerDays: List<String>
+        get() = (availableDays + todayDay + selectedDay).filter { it.isNotBlank() }
+            .distinct().sortedDescending().ifEmpty { listOf(LocalDate.now().toString()) }
+
     val isToday: Boolean
         get() = selectedDay.isEmpty() || todayDay.isEmpty() || selectedDay == todayDay
 
@@ -62,7 +70,7 @@ data class TodayState(
 @Serializable
 data class TodayOutboxOp(
     val id: String = UUID.randomUUID().toString().lowercase(),
-    val kind: String, // toggle | delegate | renew | dismiss | add | reading_opened | reading_dismissed
+    val kind: String = "", // Missing kinds in older or damaged cache entries are rejected during replay.
     val day: String? = null,
     val itemID: String? = null,
     val completed: Boolean? = null,
@@ -106,9 +114,11 @@ class TodayStore(
     private val outboxMutex = Mutex()
     private val persistMutex = Mutex()
     private val readingImages = ConcurrentHashMap<String, ByteArray>()
-    private val inFlightPrefetch = ConcurrentHashMap.newKeySet<String>()
+    private val inFlight = mutableMapOf<String?, Deferred<Result<TodayEdition>>>()
     private var loadJob: Job? = null
-    private var lastLoadedAtMs: Long = 0L
+    private var prefetchJob: Job? = null
+    private var lastDefaultLoadMs = 0L
+    private var lastDefaultDate: LocalDate? = null
     private val restoreJob: Job?
 
     init {
@@ -124,56 +134,49 @@ class TodayStore(
 
     fun refresh(day: String? = null, force: Boolean = false) {
         val targetDay = day?.takeIf { it.isNotBlank() }
-            ?: _state.value.selectedDay.takeIf { it.isNotBlank() }
-        val now = System.currentTimeMillis()
-        if (!force && targetDay == _state.value.selectedDay &&
-            _state.value.edition != null &&
-            now - lastLoadedAtMs < 30_000L
-        ) {
-            scope.launch { flushOutbox() }
-            return
-        }
         loadJob?.cancel()
+        prefetchJob?.cancel()
+        flushOutboxAsync()
         loadJob = scope.launch {
             restoreJob?.join()
-            val cached = targetDay?.let { synchronized(editionsMap) { editionsMap[it] } }
-            _state.update {
-                it.copy(
-                    selectedDay = targetDay ?: it.selectedDay,
-                    edition = cached ?: it.edition,
-                    loading = true,
-                    error = null,
-                )
-            }
-            flushOutbox()
-            try {
-                val loaded = withContext(Dispatchers.IO) {
-                    api.todayEdition(connectionProvider(), credential, day = targetDay)
+            // Only the Mac knows the logical day boundary. Never pin a default request to disk's day.
+            val key = targetDay ?: state.value.todayDay
+            val cached = editionFor(key)
+            val fresh = targetDay != null || (lastDefaultDate == LocalDate.now() &&
+                System.currentTimeMillis() - lastDefaultLoadMs in 0L until 30_000L)
+            if (!force && cached != null && fresh) {
+                _state.update {
+                    it.copy(selectedDay = key, edition = cached, loading = false, failed = false)
                 }
-                lastLoadedAtMs = System.currentTimeMillis()
+                prefetchAdjacentDays(key)
+                return@launch
+            }
+            _state.update {
+                it.copy(selectedDay = key, edition = cached, loading = cached == null, failed = false)
+            }
+            try {
+                val loaded = fetchEdition(targetDay, prefetch = false, force = force)
+                if (targetDay == null) {
+                    lastDefaultLoadMs = System.currentTimeMillis()
+                    lastDefaultDate = LocalDate.now()
+                }
                 applyEdition(loaded, isDefaultDay = targetDay == null)
-                prefetchAdjacentDays(loaded.day, loaded.availableDays)
+                prefetchAdjacentDays(loaded.day)
             } catch (error: CancellationException) {
                 throw error
-            } catch (error: Exception) {
-                _state.update {
-                    it.copy(
-                        loading = false,
-                        error = error.message ?: "Failed to load Today edition",
-                    )
-                }
+            } catch (_: Exception) {
+                _state.update { it.copy(loading = false, failed = true) }
             }
         }
     }
 
     fun selectDay(day: String) {
         if (day.isBlank()) return
-        refresh(day = day, force = true)
+        refresh(day = day)
     }
 
     fun returnToToday() {
-        val today = _state.value.todayDay.ifBlank { LocalDate.now().toString() }
-        refresh(day = today, force = true)
+        refresh(force = true)
     }
 
     fun flushOutboxAsync() {
@@ -185,57 +188,61 @@ class TodayStore(
         val conn = connectionProvider()
         while (true) {
             val op = synchronized(outboxQueue) { outboxQueue.firstOrNull() } ?: break
-            try {
-                val createdServerItem = withContext(Dispatchers.IO) { executeOutboxOp(conn, op) }
-                synchronized(outboxQueue) {
-                    outboxQueue.removeAll { it.id == op.id }
-                    if (op.kind == "add" && createdServerItem != null && !op.itemID.isNullOrBlank()) {
-                        val localID = op.itemID
-                        val serverID = createdServerItem.id
-                        for (i in outboxQueue.indices) {
-                            if (outboxQueue[i].itemID == localID) {
-                                outboxQueue[i] = outboxQueue[i].copy(itemID = serverID)
-                            }
-                        }
-                    }
-                }
-                if (op.kind == "add" && createdServerItem != null && !op.itemID.isNullOrBlank()) {
-                    reconcileAddedTodoID(op.day, op.itemID, createdServerItem)
-                }
-                syncOutboxCount()
-                persistCache()
+            if (!writeCache()) break
+            val created = try {
+                withContext(Dispatchers.IO) { executeOutboxOp(conn, op) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: AgentHttpException) {
-                if (error.status in setOf(400, 404)) {
-                    // Permanent client/not-found rejection: drop stale op so queue doesn't wedge.
-                    synchronized(outboxQueue) { outboxQueue.removeAll { it.id == op.id } }
-                    syncOutboxCount()
-                    persistCache()
-                } else {
-                    break
-                }
+                if (error.status !in 400..499 || error.status in setOf(401, 408, 425, 429)) break
+                _state.update { it.copy(failed = true) }
+                null
             } catch (_: Exception) {
                 break
             }
+            // Commit the acknowledgement and dependent IDs before sending the next operation.
+            val committed = withContext(kotlinx.coroutines.NonCancellable) {
+                synchronized(outboxQueue) {
+                    outboxQueue.removeAt(0)
+                    if (created != null && !op.itemID.isNullOrBlank()) {
+                        for (i in outboxQueue.indices) {
+                            if (outboxQueue[i].itemID == op.itemID) {
+                                outboxQueue[i] = outboxQueue[i].copy(itemID = created.id)
+                            }
+                        }
+                        reconcileAddedTodoID(op.day, op.itemID, created)
+                    }
+                }
+                writeCache().also { syncOutboxCount() }
+            }
+            if (!committed) break
         }
     }
 
     private fun executeOutboxOp(conn: AgentConnection, op: TodayOutboxOp): TodayTodoItem? {
+        val itemID = op.itemID.orEmpty()
+        if (op.kind.isBlank() || op.id.isBlank() || op.id.any { it !in '!'..'~' } ||
+            (op.kind != "add" && itemID.isBlank()) ||
+            (op.kind == "toggle" && op.completed == null) ||
+            (op.kind == "add" && op.title.isNullOrBlank())
+        ) {
+            _state.update { it.copy(failed = true) }
+            return null
+        }
         when (op.kind) {
-            "toggle" -> api.toggleTodayTodo(conn, credential, op.day, op.itemID!!, op.completed == true)
+            "toggle" -> api.toggleTodayTodo(conn, credential, op.day, itemID, op.completed == true)
             "delegate" -> try {
-                api.delegateTodayTodo(conn, credential, op.day, op.itemID!!)
+                api.delegateTodayTodo(conn, credential, op.day, itemID)
             } catch (http: AgentHttpException) {
-                if (http.status == 404) api.confirmTodayTodo(conn, credential, op.day, op.itemID!!) else throw http
+                if (http.status == 404) api.confirmTodayTodo(conn, credential, op.day, itemID) else throw http
             }
             "renew" -> try {
-                api.renewTodayTodo(conn, credential, op.day, op.itemID!!)
+                api.renewTodayTodo(conn, credential, op.day, itemID)
             } catch (http: AgentHttpException) {
-                if (http.status == 404) api.confirmTodayTodo(conn, credential, op.day, op.itemID!!) else throw http
+                if (http.status == 404) api.confirmTodayTodo(conn, credential, op.day, itemID) else throw http
             }
-            "dismiss" -> api.dismissTodayTodo(conn, credential, op.day, op.itemID!!)
-            "add" -> return api.addTodayTodo(conn, credential, op.day, op.category ?: "work", op.title.orEmpty(), op.detail).item
+            "dismiss" -> api.dismissTodayTodo(conn, credential, op.day, itemID)
+            "add" -> return api.addTodayTodo(conn, credential, op.day, op.category ?: "work", op.title.orEmpty(), op.detail, operationID = op.id).item
             "reading_opened", "reading_dismissed", "reading_saved" -> {
                 val action = when (op.kind) {
                     "reading_opened" -> "opened"
@@ -282,30 +289,57 @@ class TodayStore(
     }
 
     private fun syncOutboxCount() {
-        val count = synchronized(outboxQueue) { outboxQueue.size }
-        _state.update { it.copy(pendingOutboxCount = count) }
+        synchronized(outboxQueue) {
+            _state.update { it.copy(pendingOutboxCount = outboxQueue.size) }
+        }
     }
 
-    private fun prefetchAdjacentDays(activeDay: String, availableDays: List<String>) {
-        val idx = availableDays.indexOf(activeDay)
-        if (idx < 0) return
-        val neighbors = listOfNotNull(
-            availableDays.getOrNull(idx - 1),
-            availableDays.getOrNull(idx + 1),
-        )
-        for (neighbor in neighbors) {
-            if (synchronized(editionsMap) { editionsMap.containsKey(neighbor) }) continue
-            if (!inFlightPrefetch.add(neighbor)) continue
-            scope.launch(Dispatchers.IO) {
+    // The store owns each fetch: switching pages cancels a waiter, not the shared request.
+    private suspend fun fetchEdition(day: String?, prefetch: Boolean, force: Boolean = false): TodayEdition {
+        val request = synchronized(inFlight) {
+            // A prefetch may have finished between the initial cache lookup and joining its task.
+            if (!force && day != null) editionFor(day)?.let { return it }
+            inFlight[day] ?: scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 try {
-                    val loaded = api.todayEdition(connectionProvider(), credential, day = neighbor, prefetch = true)
-                    synchronized(editionsMap) { editionsMap[neighbor] = loaded }
-                    _state.update { it.copy(editionsByDay = synchronized(editionsMap) { HashMap(editionsMap) }) }
-                    persistCache()
-                } catch (_: Exception) {
-                    // Silent background prefetch.
-                } finally {
-                    inFlightPrefetch.remove(neighbor)
+                    val loaded = api.todayEdition(connectionProvider(), credential, day, prefetch = prefetch)
+                    if (prefetch) {
+                        val edition = applyPendingOutboxOverlay(loaded)
+                        synchronized(editionsMap) {
+                            editionsMap[edition.day] = edition
+                            _state.update { it.copy(editionsByDay = HashMap(editionsMap)) }
+                        }
+                        persistCache()
+                    }
+                    Result.success(loaded)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Result.failure(failure)
+                }
+            }.also { task ->
+                inFlight[day] = task
+                task.invokeOnCompletion { synchronized(inFlight) { inFlight.remove(day, task) } }
+            }
+        }
+        return request.await().getOrThrow()
+    }
+
+    private fun prefetchAdjacentDays(activeDay: String) {
+        prefetchJob = scope.launch {
+            delay(250)
+            val days = state.value.pagerDays
+            val idx = days.indexOf(activeDay)
+            if (idx < 0) return@launch
+            for (day in listOfNotNull(days.getOrNull(idx - 1), days.getOrNull(idx + 1))) {
+                if (editionFor(day) != null) continue
+                launch {
+                    try {
+                        fetchEdition(day, prefetch = true)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Optional neighbors are retried on explicit selection.
+                    }
                 }
             }
         }
@@ -314,16 +348,13 @@ class TodayStore(
     fun regenerateTodayBriefing() {
         if (_state.value.regenerating) return
         scope.launch {
-            _state.update { it.copy(regenerating = true, error = null) }
+            _state.update { it.copy(regenerating = true, failed = false) }
             try {
                 withContext(Dispatchers.IO) {
                     api.regenerateBriefing(connectionProvider(), credential, silent = true)
                 }
-                val loaded = withContext(Dispatchers.IO) {
-                    api.todayEdition(connectionProvider(), credential, day = _state.value.selectedDay.ifBlank { null })
-                }
-                lastLoadedAtMs = System.currentTimeMillis()
-                applyEdition(loaded, isDefaultDay = _state.value.isToday)
+                val current = state.value
+                refresh(day = current.selectedDay.takeUnless { current.isToday }, force = true)
                 _state.update { it.copy(regenerating = false) }
             } catch (error: CancellationException) {
                 throw error
@@ -331,7 +362,7 @@ class TodayStore(
                 _state.update {
                     it.copy(
                         regenerating = false,
-                        error = error.message ?: "Could not regenerate Today briefing",
+                        failed = true,
                     )
                 }
             }
@@ -342,7 +373,7 @@ class TodayStore(
         if (_state.value.refreshingTodos) return
         val day = _state.value.selectedDay.ifBlank { null }
         scope.launch {
-            _state.update { it.copy(refreshingTodos = true, error = null) }
+            _state.update { it.copy(refreshingTodos = true, failed = false) }
             try {
                 val response = withContext(Dispatchers.IO) {
                     api.refreshTodayTodos(connectionProvider(), credential, day = day, wait = false)
@@ -354,7 +385,7 @@ class TodayStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update { it.copy(refreshingTodos = false, error = error.message) }
+                _state.update { it.copy(refreshingTodos = false, failed = true) }
             }
         }
     }
@@ -363,7 +394,7 @@ class TodayStore(
         if (_state.value.refreshingReading) return
         val day = _state.value.selectedDay.ifBlank { null }
         scope.launch {
-            _state.update { it.copy(refreshingReading = true, error = null) }
+            _state.update { it.copy(refreshingReading = true, failed = false) }
             try {
                 val response = withContext(Dispatchers.IO) {
                     api.refreshInterestReading(connectionProvider(), credential, day = day, wait = false)
@@ -383,7 +414,7 @@ class TodayStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update { it.copy(refreshingReading = false, error = error.message) }
+                _state.update { it.copy(refreshingReading = false, failed = true) }
             }
         }
     }
@@ -577,7 +608,7 @@ class TodayStore(
                 availableDays = days,
                 summaries = overlaid.editionSummaries.ifEmpty { current.summaries },
                 loading = false,
-                error = null,
+                failed = false,
             )
         }
         persistCache()
@@ -668,45 +699,59 @@ class TodayStore(
     private fun restoreCache() {
         val file = cacheFile ?: return
         if (!file.exists()) return
-        runCatching {
+        try {
             val cached = json.decodeFromString<TodayDiskCache>(file.readText())
-            synchronized(editionsMap) { editionsMap.putAll(cached.editions) }
             synchronized(outboxQueue) {
-                outboxQueue.clear()
-                outboxQueue.addAll(cached.outbox)
-            }
-            val latest = cached.editions[cached.todayDay] ?: cached.editions.values.lastOrNull()
-            if (latest != null) {
+                // New edits can arrive while disk IO is pending. Older operations must replay first.
+                outboxQueue.addAll(0, cached.outbox)
+                val restored = cached.editions.mapValues { applyPendingOutboxOverlay(it.value) }
+                synchronized(editionsMap) { editionsMap.putAll(restored) }
+                val latest = restored[cached.todayDay] ?: restored.values.lastOrNull()
                 _state.value = TodayState(
-                    selectedDay = latest.day,
-                    todayDay = cached.todayDay.ifBlank { latest.day },
+                    selectedDay = latest?.day.orEmpty(),
+                    todayDay = cached.todayDay.ifBlank { latest?.day.orEmpty() },
                     edition = latest,
-                    editionsByDay = HashMap(cached.editions),
-                    availableDays = latest.availableDays.ifEmpty { listOf(latest.day) },
-                    summaries = latest.editionSummaries,
-                    pendingOutboxCount = cached.outbox.size,
+                    editionsByDay = restored,
+                    availableDays = latest?.availableDays.orEmpty(),
+                    summaries = latest?.editionSummaries.orEmpty(),
+                    pendingOutboxCount = outboxQueue.size,
                 )
             }
+        } catch (_: Exception) {
+            _state.update { it.copy(failed = true) }
         }
     }
 
     private fun persistCache() {
-        val file = cacheFile ?: return
+        if (cacheFile == null) return
         scope.launch(Dispatchers.IO) {
             restoreJob?.join()
+            writeCache()
+        }
+    }
+
+    private suspend fun writeCache(): Boolean {
+        val file = cacheFile ?: return true
+        return withContext(Dispatchers.IO) {
             persistMutex.withLock {
-                runCatching {
-                    val snapshot = synchronized(editionsMap) { HashMap(editionsMap) }
-                    val outboxSnapshot = synchronized(outboxQueue) { outboxQueue.toList() }
-                    val today = _state.value.todayDay
+                try {
+                    val snapshot = synchronized(outboxQueue) {
+                        TodayDiskCache(
+                            todayDay = _state.value.todayDay,
+                            editions = synchronized(editionsMap) { LinkedHashMap(editionsMap) },
+                            outbox = outboxQueue.toList(),
+                        )
+                    }
                     file.parentFile?.mkdirs()
                     val tmp = File(file.parentFile, file.name + ".tmp")
-                    tmp.writeText(
-                        json.encodeToString(
-                            TodayDiskCache(todayDay = today, editions = snapshot, outbox = outboxSnapshot),
-                        ),
-                    )
-                    tmp.renameTo(file)
+                    tmp.writeText(json.encodeToString(snapshot))
+                    check(tmp.renameTo(file))
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    _state.update { it.copy(failed = true) }
+                    false
                 }
             }
         }

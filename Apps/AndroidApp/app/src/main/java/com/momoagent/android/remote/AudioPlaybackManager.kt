@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
+import com.momoagent.android.R
 import com.momoagent.android.data.AgentApi
 import com.momoagent.android.data.AgentConnection
 import com.momoagent.android.data.AudioChunkInfo
@@ -23,6 +24,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal enum class AudioCacheKind {
+    CLIP, FALLBACK, CHUNK, SAMPLE;
+
+    fun file(dir: File, key: String): File = File(dir, "${name}_${java.util.UUID.nameUUIDFromBytes(key.toByteArray())}.m4a")
+}
 
 data class AudioPlaybackState(
     val loadingKey: String? = null,
@@ -104,14 +111,7 @@ class AudioPlaybackManager(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update {
-                    it.copy(
-                        loadingKey = null,
-                        playingKey = null,
-                        isPaused = false,
-                        error = error.message ?: "Audio unavailable",
-                    )
-                }
+                if (isActive) playbackFailed()
             }
         }
     }
@@ -144,8 +144,7 @@ class AudioPlaybackManager(
                 val file = withContext(Dispatchers.IO) {
                     val cacheDir = File(context.cacheDir, "audio-cache").apply { mkdirs() }
                     pruneOldCache(cacheDir)
-                    val safeName = key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".m4a"
-                    val cached = File(cacheDir, safeName)
+                    val cached = AudioCacheKind.SAMPLE.file(cacheDir, key)
                     if (!cached.exists() || cached.length() == 0L) {
                         cached.writeBytes(loader())
                     }
@@ -155,35 +154,36 @@ class AudioPlaybackManager(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update {
-                    it.copy(
-                        loadingKey = null,
-                        playingKey = null,
-                        isPaused = false,
-                        error = error.message ?: "Audio unavailable",
-                    )
-                }
+                if (isActive) playbackFailed()
             }
         }
     }
 
     fun pause() {
         val active = player ?: return
-        runCatching {
-            if (active.isPlaying) {
-                active.pause()
-                _state.update { it.copy(isPaused = true, positionMs = active.currentPosition) }
-            }
+        try {
+            if (_state.value.loadingKey != null) return stop()
+            active.pause()
+            tickerJob?.cancel()
+            _state.update { it.copy(isPaused = true, positionMs = active.currentPosition) }
+        } catch (_: RuntimeException) {
+            playbackFailed()
+        } finally {
+            abandonAudioFocus()
         }
     }
 
     fun resume() {
         val active = player ?: return
-        requestAudioFocus()
-        runCatching {
+        if (!_state.value.isPaused) return
+        try {
+            requestAudioFocus()
+            active.playbackParams = active.playbackParams.setSpeed(_state.value.speed)
             active.start()
             _state.update { it.copy(isPaused = false) }
             startTicker()
+        } catch (_: RuntimeException) {
+            playbackFailed()
         }
     }
 
@@ -205,10 +205,11 @@ class AudioPlaybackManager(
         }
         _state.update { it.copy(speed = nextSpeed) }
         val active = player ?: return
-        runCatching {
-            val wasPlaying = active.isPlaying
+        if (_state.value.isPaused || _state.value.loadingKey != null) return
+        try {
             active.playbackParams = active.playbackParams.setSpeed(nextSpeed)
-            if (!wasPlaying) active.pause()
+        } catch (_: RuntimeException) {
+            playbackFailed()
         }
     }
 
@@ -234,6 +235,14 @@ class AudioPlaybackManager(
         _state.update { it.copy(error = null) }
     }
 
+    private inline fun <T> optionalDownload(fetch: () -> T): T? = try {
+        fetch()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: java.io.IOException) {
+        null
+    }
+
     private fun resolveAudioFile(
         key: String,
         sourceID: String,
@@ -247,7 +256,7 @@ class AudioPlaybackManager(
         val needsRefresh = cachedChunks == null ||
             (recordedAt != null && cachedChunks.maxOfOrNull { it.endAt }?.let { recordedAt > it + 1.0 } == true)
         val chunks = if (needsRefresh) {
-            val fetched = runCatching { api.sourceAudioChunks(conn, credential, sourceID).chunks }.getOrNull()
+            val fetched = optionalDownload { api.sourceAudioChunks(conn, credential, sourceID).chunks }
             if (!fetched.isNullOrEmpty()) {
                 chunksCache[sourceID] = fetched
                 fetched
@@ -265,20 +274,20 @@ class AudioPlaybackManager(
             val startMs = (startUs / 1_000L).toInt().coerceAtLeast(0)
             // Short span (<= 8s): use crisp server clip endpoint; longer spans stream the full chunk and seek to startMs.
             if (spanDurationSec in 0.2..8.0) {
-                val clipFile = File(cacheDir, key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".m4a")
+                val clipFile = AudioCacheKind.CLIP.file(cacheDir, "${targetChunk.chunkID}:$startUs:$endAt")
                 if (clipFile.exists() && clipFile.length() > 0L) {
                     return ResolvedAudio(clipFile, initialSeekMs = 0)
                 }
                 val clipEndUs = maxOf(startUs + 1_000_000L, ((endAt!! - targetChunk.recordedAt) * 1_000_000.0).roundToLong())
-                val clipBytes = runCatching {
+                val clipBytes = optionalDownload {
                     api.downloadAudioClip(conn, credential, targetChunk.chunkID, startUs, clipEndUs)
-                }.getOrNull()
+                }
                 if (clipBytes != null && clipBytes.isNotEmpty()) {
                     clipFile.writeBytes(clipBytes)
                     return ResolvedAudio(clipFile, initialSeekMs = 0)
                 }
             }
-            val chunkFile = File(cacheDir, "chunk_${targetChunk.chunkID.replace(Regex("[^A-Za-z0-9._-]"), "_")}.m4a")
+            val chunkFile = AudioCacheKind.CHUNK.file(cacheDir, targetChunk.chunkID)
             if (!chunkFile.exists() || chunkFile.length() == 0L) {
                 val bytes = api.downloadAudioStream(conn, credential, chunkID = targetChunk.chunkID)
                 chunkFile.writeBytes(bytes)
@@ -286,7 +295,7 @@ class AudioPlaybackManager(
             return ResolvedAudio(chunkFile, initialSeekMs = startMs)
         }
 
-        val fallbackFile = File(cacheDir, key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".m4a")
+        val fallbackFile = AudioCacheKind.FALLBACK.file(cacheDir, "$sourceID:$recordedAt:$key")
         if (!fallbackFile.exists() || fallbackFile.length() == 0L) {
             val bytes = api.downloadAudioStream(conn, credential, sourceID = sourceID, at = recordedAt)
             fallbackFile.writeBytes(bytes)
@@ -302,11 +311,17 @@ class AudioPlaybackManager(
         } ?: chunks.lastOrNull { it.exists && it.recordedAt <= recordedAt } ?: chunks.firstOrNull { it.exists }
     }
 
+    private fun playbackFailed() {
+        stop()
+        _state.update { it.copy(error = context.getString(R.string.connect_unavailable)) }
+    }
+
     private fun startPlayerAsync(key: String, file: File, seekMs: Int, label: String?) {
         releasePlayer()
-        requestAudioFocus()
-        val speed = _state.value.speed
-        val next = MediaPlayer().apply {
+        val next = MediaPlayer()
+        // Publish ownership before configuration so the caller's failure path can release it.
+        player = next
+        next.apply {
             setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -316,47 +331,34 @@ class AudioPlaybackManager(
             setDataSource(file.absolutePath)
             setOnPreparedListener { mp ->
                 if (player !== mp) return@setOnPreparedListener
-                val dur = mp.duration.coerceAtLeast(0)
-                if (seekMs in 1 until dur) {
-                    runCatching { mp.seekTo(seekMs) }
-                }
-                if (speed != 1.0f) {
-                    runCatching { mp.playbackParams = mp.playbackParams.setSpeed(speed) }
-                }
-                mp.start()
-                _state.update {
-                    it.copy(
-                        loadingKey = null,
-                        playingKey = key,
-                        isPaused = false,
-                        positionMs = if (seekMs in 1 until dur) seekMs else 0,
-                        durationMs = dur,
-                        label = label,
-                        error = null,
-                    )
-                }
-                startTicker()
-            }
-            setOnCompletionListener {
-                tickerJob?.cancel()
-                releasePlayer()
-                abandonAudioFocus()
-                _state.update {
-                    it.copy(playingKey = null, loadingKey = null, isPaused = false, positionMs = 0)
+                try {
+                    requestAudioFocus()
+                    val dur = mp.duration.coerceAtLeast(0)
+                    val initial = seekMs.takeIf { it in 1 until dur } ?: 0
+                    if (initial > 0) mp.seekTo(initial)
+                    val speed = _state.value.speed
+                    if (speed != 1.0f) mp.playbackParams = mp.playbackParams.setSpeed(speed)
+                    mp.start()
+                    _state.update {
+                        it.copy(
+                            loadingKey = null, playingKey = key, isPaused = false,
+                            positionMs = initial, durationMs = dur, label = label, error = null,
+                        )
+                    }
+                    startTicker()
+                } catch (_: RuntimeException) {
+                    playbackFailed()
                 }
             }
-            setOnErrorListener { _, _, _ ->
-                tickerJob?.cancel()
-                releasePlayer()
-                abandonAudioFocus()
-                _state.update {
-                    it.copy(loadingKey = null, playingKey = null, isPaused = false, error = "Playback failed")
-                }
+            setOnCompletionListener { mp ->
+                if (player === mp) this@AudioPlaybackManager.stop()
+            }
+            setOnErrorListener { mp, _, _ ->
+                if (player === mp) playbackFailed()
                 true
             }
             prepareAsync()
         }
-        player = next
     }
 
     private fun startTicker() {
@@ -378,7 +380,11 @@ class AudioPlaybackManager(
     private fun requestAudioFocus() {
         val am = audioManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val owner = player ?: return
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setOnAudioFocusChangeListener { change ->
+                    if (change < 0 && owner === player && focusRequest != null) pause()
+                }
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -387,7 +393,7 @@ class AudioPlaybackManager(
                 )
                 .build()
             focusRequest = req
-            runCatching { am.requestAudioFocus(req) }
+            check(am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         }
     }
 

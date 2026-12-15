@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.momoagent.android.R
 import com.momoagent.android.data.LifeIllustrationItem
 import com.momoagent.android.data.LifeIllustrationRoutePoint
@@ -126,10 +127,7 @@ fun LifeIllustrationStrip(
                 selectedIndex = null
                 onJumpToSource(sourceID)
             },
-            onDelete = { target ->
-                store.deleteIllustration(target.id)
-                if (items.size <= 1) selectedIndex = null
-            },
+            onDelete = { target -> store.deleteIllustration(target.id) },
             onClose = { selectedIndex = null },
         )
     }
@@ -143,10 +141,8 @@ private fun StickerStampCard(
 ) {
     val palette = LocalMoMoPalette.current
     val sha = item.thumbnailSHA256.ifBlank { item.assetSHA256 }
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = sha) {
-        val bytes = store.loadIllustrationImage(sha)
-        value = bytes?.let { withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(it, 0, it.size) } }
-    }
+    var attempt by remember(sha) { mutableStateOf(0) }
+    val image = stickerImage(store, sha, 256, attempt)
     val timeLabel = remember(item.windowStart) {
         if (item.windowStart <= 0.0) ""
         else Instant.ofEpochMilli((item.windowStart * 1_000).toLong())
@@ -172,13 +168,15 @@ private fun StickerStampCard(
                 modifier = Modifier.size(68.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                if (bitmap != null) {
+                if (image.bitmap != null) {
                     Image(
-                        bitmap = bitmap!!.asImageBitmap(),
+                        bitmap = image.bitmap.asImageBitmap(),
                         contentDescription = item.summary ?: item.place,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                     )
+                } else if (image.failed) {
+                    TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.chat_retry)) }
                 } else {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = palette.muted)
                 }
@@ -206,16 +204,20 @@ private fun LifeIllustrationViewerDialog(
     val palette = LocalMoMoPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val state by store.state.collectAsStateWithLifecycle()
     val pagerState = rememberPagerState(initialPage = initialIndex) { items.size }
-    val active = items.getOrNull(pagerState.currentPage) ?: items.first()
+    val activeIndex = pagerState.currentPage.coerceIn(0, items.lastIndex)
+    val active = items[activeIndex]
+    androidx.compose.runtime.LaunchedEffect(items.size) {
+        if (pagerState.currentPage > items.lastIndex) pagerState.scrollToPage(items.lastIndex)
+    }
     var showTrail by remember(active.id) { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<LifeIllustrationItem?>(null) }
 
     val hasGeo = items.any { it.routePoints.isNotEmpty() || (it.latitude != null && it.longitude != null) }
     val sha = active.assetSHA256.ifBlank { active.thumbnailSHA256 }
-    val activeBytes by produceState<ByteArray?>(initialValue = null, key1 = sha) {
-        value = store.loadIllustrationImage(sha)
-    }
+    var sharing by remember { mutableStateOf(false) }
+    var shareFailed by remember(sha) { mutableStateOf(false) }
 
     val timeRange = remember(active.windowStart, active.windowEnd) {
         formatWindowRange(active.windowStart, active.windowEnd)
@@ -244,7 +246,7 @@ private fun LifeIllustrationViewerDialog(
                     )
                     if (items.size > 1) {
                         Text(
-                            text = "${pagerState.currentPage + 1} / ${items.size}",
+                            text = "${activeIndex + 1} / ${items.size}",
                             style = MoMoType.caption,
                             color = palette.muted,
                         )
@@ -276,9 +278,10 @@ private fun LifeIllustrationViewerDialog(
             } else {
                 HorizontalPager(
                     state = pagerState,
+                    key = { page -> items.getOrNull(page)?.id ?: page },
                     modifier = Modifier.fillMaxWidth().weight(1f),
                 ) { page ->
-                    val pageItem = items[page]
+                    val pageItem = items.getOrNull(page) ?: return@HorizontalPager
                     ZoomableStickerPage(store = store, item = pageItem)
                 }
             }
@@ -289,6 +292,9 @@ private fun LifeIllustrationViewerDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(timeRange, style = MoMoType.caption, color = palette.muted)
+                if (state.failedIllustrationDelete == active.id) {
+                    Text(stringResource(R.string.task_hint_failed), style = MoMoType.caption, color = palette.failure)
+                }
                 active.summary?.takeIf { it.isNotBlank() }?.let { summary ->
                     Text(summary, style = MoMoType.body, color = palette.ink)
                 }
@@ -301,16 +307,24 @@ private fun LifeIllustrationViewerDialog(
             ) {
                 TextButton(
                     onClick = {
-                        val bytes = activeBytes ?: return@TextButton
+                        sharing = true
                         scope.launch {
-                            shareImageBytes(context, bytes, "MoMo-Sticker-${active.logicalDay}.png", "image/png")
+                            try {
+                                val bytes = store.loadIllustrationImage(sha)
+                                shareFailed = bytes == null
+                                if (bytes != null) {
+                                    shareImageBytes(context, bytes, "MoMo-Sticker-${active.logicalDay}.png", "image/png")
+                                }
+                            } finally {
+                                sharing = false
+                            }
                         }
                     },
-                    enabled = activeBytes != null,
+                    enabled = !sharing,
                 ) {
                     Icon(Icons.Filled.Share, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.illustrations_share))
+                    Text(stringResource(if (shareFailed) R.string.chat_retry else R.string.illustrations_share))
                 }
                 active.sourceIDs.firstOrNull()?.let { sourceID ->
                     TextButton(onClick = { onJumpToSource(sourceID) }) {
@@ -349,12 +363,8 @@ private fun ZoomableStickerPage(
 ) {
     val palette = LocalMoMoPalette.current
     val sha = item.assetSHA256.ifBlank { item.thumbnailSHA256 }
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = sha) {
-        val bytes = store.loadIllustrationImage(sha)
-        value = bytes?.let {
-            withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(it, 0, it.size) }
-        }
-    }
+    var attempt by remember(sha) { mutableStateOf(0) }
+    val image = stickerImage(store, sha, 2048, attempt)
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
 
@@ -402,7 +412,7 @@ private fun ZoomableStickerPage(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val loadedBitmap = bitmap
+        val loadedBitmap = image.bitmap
         if (loadedBitmap != null) {
             Image(
                 bitmap = loadedBitmap.asImageBitmap(),
@@ -417,11 +427,34 @@ private fun ZoomableStickerPage(
                         translationY = offset.y,
                     ),
             )
+        } else if (image.failed) {
+            TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.chat_retry)) }
         } else {
             CircularProgressIndicator(color = palette.muted)
         }
     }
 }
+
+private data class StickerImage(val bitmap: Bitmap? = null, val failed: Boolean = false)
+
+@Composable
+private fun stickerImage(store: ContextStore, sha: String, maxEdge: Int, attempt: Int): StickerImage =
+    androidx.compose.runtime.key(store, sha, maxEdge, attempt) {
+        produceState(initialValue = StickerImage()) {
+            val bytes = store.loadIllustrationImage(sha)
+            val bitmap = if (bytes == null) null else withContext(Dispatchers.Default) {
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                options.inJustDecodeBounds = false
+                options.inSampleSize = 1
+                while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > maxEdge) {
+                    options.inSampleSize *= 2
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            }
+            value = StickerImage(bitmap, failed = bitmap == null)
+        }.value
+    }
 
 @Composable
 private fun RouteTrailPanel(
@@ -450,7 +483,7 @@ private fun RouteTrailPanel(
                 }
             }
         }
-        all.sortedBy { it.timestamp }
+        all.distinctBy { Triple(it.timestamp, it.latitude, it.longitude) }.sortedBy { it.timestamp }
     }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -30,7 +30,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -46,11 +51,36 @@ import com.momoagent.android.remote.TodayStore
 import com.momoagent.android.remote.toAttachment
 
 @Composable
-fun MainScreen(viewModel: AppViewModel) {
+fun MainScreen(
+    viewModel: AppViewModel,
+    pendingLink: String? = null,
+    onLinkConsumed: (String) -> Unit = {},
+) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var discussFailure by rememberSaveable { mutableStateOf<String?>(null) }
     var notebookTarget by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val focusManager = LocalFocusManager.current
+    val requiresMac = stringResource(R.string.link_requires_mac)
+    var linkUnavailable by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(tab) {
+        if (tab != 0) focusManager.clearFocus(force = true)
+    }
+    LaunchedEffect(pendingLink) {
+        if (pendingLink != null) {
+            settings = false
+            tab = 0
+            linkUnavailable = viewModel.conversationStore == null
+            if (linkUnavailable) onLinkConsumed(pendingLink)
+        }
+    }
+    if (linkUnavailable) {
+        GlassDialog(
+            onDismiss = { linkUnavailable = false },
+            title = stringResource(R.string.link_unavailable_title),
+        ) { Text(requiresMac) }
+    }
 
     if (settings) {
         androidx.activity.compose.BackHandler { settings = false }
@@ -117,13 +147,24 @@ fun MainScreen(viewModel: AppViewModel) {
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(if (tab == 0) 1f else 0f)
-                    .alpha(if (tab == 0) 1f else 0f),
+                    .then(
+                        if (tab == 0) Modifier else Modifier
+                            .focusProperties { canFocus = false }
+                            .clearAndSetSemantics { hideFromAccessibility() }
+                            // An unplaced subtree remains composed but cannot receive pointer hits.
+                            .layout { measurable, constraints ->
+                                val child = measurable.measure(constraints)
+                                layout(child.width, child.height) { }
+                            },
+                    ),
             ) {
                 if (conversation != null) {
                     ChatScreen(
                         store = conversation,
                         contextStore = context,
                         isTabActive = tab == 0,
+                        pendingLink = pendingLink,
+                        onLinkConsumed = onLinkConsumed,
                         captureState = captureState,
                         uploadState = uploadState,
                         onStartCapture = viewModel::startCapture,

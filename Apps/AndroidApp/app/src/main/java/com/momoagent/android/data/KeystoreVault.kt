@@ -1,10 +1,17 @@
+@file:Suppress("DEPRECATION") // Only the v0.6.1 migration reads EncryptedSharedPreferences.
+
 package com.momoagent.android.data
 
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -15,87 +22,124 @@ import javax.crypto.spec.GCMParameterSpec
 interface VaultStorage {
     fun getString(key: String): String?
     fun putString(key: String, value: String, commitSync: Boolean = false): Boolean
+    fun commitStrings(values: Map<String, String>): Boolean
+    fun clear(): Boolean
     fun remove(key: String, commitSync: Boolean = false): Boolean
     fun keysWithPrefix(prefix: String): List<String>
 }
 
-/**
- * Hardware-backed AndroidKeyStore AES-256-GCM vault replacing the deprecated
- * `androidx.security:security-crypto` `EncryptedSharedPreferences`.
- *
- * Each value is stored in private SharedPreferences (`MODE_PRIVATE`, excluded from
- * backup via `android:allowBackup="false"`) as `Base64(iv_12B || ciphertext || tag_16B)`
- * with the preference key bound as GCM AAD so ciphertexts cannot be swapped across keys.
- */
-class KeystoreVault(
-    context: Context,
-    private val alias: String = DEFAULT_ALIAS,
-    prefsName: String = DEFAULT_PREFS,
-) : VaultStorage {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+internal fun <T> retryInvalidatedKey(reset: () -> Unit, operation: () -> T): T = try {
+    operation()
+} catch (error: Exception) {
+    // KeyPermanentlyInvalidatedException is an InvalidKeyException. Never rotate on
+    // an authentication-tag failure, an unrelated provider error or an I/O error.
+    if (error !is InvalidKeyException && error !is UnrecoverableKeyException) throw error
+    reset()
+    operation()
+}
 
-    @Volatile
-    private var cachedKey: SecretKey? = null
+/** Each encrypted value binds its preference key as AAD. The activity and capture
+ * service share a lock and key so neither can keep writing with a rotated key. */
+class KeystoreVault(context: Context) : VaultStorage {
+    private val app = context.applicationContext
+    private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    @Synchronized
-    override fun getString(key: String): String? {
+    init {
+        synchronized(lock) {
+            try {
+                migrateLegacy()
+            } catch (error: Exception) {
+                // Keep the source intact for a retry, including on temporary Keystore failures.
+                Log.w("KeystoreVault", "Legacy pairing migration deferred: ${error.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun migrateLegacy() {
+        if (app.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE).all.isEmpty()) return
+        val masterKey = MasterKey.Builder(app).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+        val legacy = EncryptedSharedPreferences.create(
+            app, LEGACY_PREFS, masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+        val values = legacy.all.mapValues { (_, value) -> value as String }
+        if (importLegacyPairing(this, values)) check(app.deleteSharedPreferences(LEGACY_PREFS))
+    }
+
+    override fun getString(key: String): String? = synchronized(lock) {
         val encoded = prefs.getString(key, null) ?: return null
-        return runCatching {
+        try {
             val wire = Base64.getDecoder().decode(encoded)
             if (wire.size < MIN_WIRE_BYTES) return null
-            val iv = wire.copyOfRange(0, IV_BYTES)
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, wire, 0, IV_BYTES))
+            cipher.updateAAD(key.toByteArray())
             cipher.doFinal(wire, IV_BYTES, wire.size - IV_BYTES).toString(Charsets.UTF_8)
-        }.getOrNull()
+        } catch (error: Exception) {
+            Log.w("KeystoreVault", "Vault read failed: ${error.javaClass.simpleName}")
+            null
+        }
     }
 
-    @Synchronized
-    override fun putString(key: String, value: String, commitSync: Boolean): Boolean {
+    private fun seal(key: String, value: String): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+        cipher.updateAAD(key.toByteArray())
         val iv = cipher.iv
         require(iv.size == IV_BYTES) { "Unexpected GCM IV length: ${iv.size}" }
-        val sealed = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        val wire = ByteArray(IV_BYTES + sealed.size).apply {
-            System.arraycopy(iv, 0, this, 0, IV_BYTES)
-            System.arraycopy(sealed, 0, this, IV_BYTES, sealed.size)
-        }
-        val encoded = Base64.getEncoder().encodeToString(wire)
-        val editor = prefs.edit().putString(key, encoded)
-        return if (commitSync) editor.commit() else {
-            editor.apply()
-            true
+        return Base64.getEncoder().encodeToString(iv + cipher.doFinal(value.toByteArray()))
+    }
+
+    override fun putString(key: String, value: String, commitSync: Boolean) =
+        write(mapOf(key to value), commitSync)
+
+    override fun commitStrings(values: Map<String, String>) = write(values, true)
+
+    private fun write(values: Map<String, String>, commitSync: Boolean): Boolean = synchronized(lock) {
+        try {
+            retryInvalidatedKey(reset = {
+                cachedKey = null
+                keyStore().deleteEntry(ALIAS)
+                check(prefs.edit().clear().commit())
+            }) {
+                val editor = prefs.edit()
+                for ((key, value) in values) editor.putString(key, seal(key, value))
+                editor.finish(commitSync)
+            }
+        } catch (error: Exception) {
+            Log.w("KeystoreVault", "Vault write failed: ${error.javaClass.simpleName}")
+            false
         }
     }
 
-    @Synchronized
-    override fun remove(key: String, commitSync: Boolean): Boolean {
-        val editor = prefs.edit().remove(key)
-        return if (commitSync) editor.commit() else {
-            editor.apply()
-            true
-        }
+    override fun clear(): Boolean = synchronized(lock) {
+        app.deleteSharedPreferences(LEGACY_PREFS) && prefs.edit().clear().commit()
     }
 
-    @Synchronized
-    override fun keysWithPrefix(prefix: String): List<String> =
+    override fun remove(key: String, commitSync: Boolean): Boolean = synchronized(lock) {
+        prefs.edit().remove(key).finish(commitSync)
+    }
+
+    private fun SharedPreferences.Editor.finish(sync: Boolean): Boolean {
+        if (sync) return commit()
+        apply()
+        return true
+    }
+
+    override fun keysWithPrefix(prefix: String): List<String> = synchronized(lock) {
         prefs.all.keys.filter { it.startsWith(prefix) }
+    }
+
+    private fun keyStore() = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
     private fun getOrCreateKey(): SecretKey {
         cachedKey?.let { return it }
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(alias, null) as? SecretKey
-        if (existing != null) {
-            cachedKey = existing
-            return existing
-        }
+        val existing = keyStore().getKey(ALIAS, null) as? SecretKey
+        if (existing != null) return existing.also { cachedKey = it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-            alias,
+            ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -107,13 +151,16 @@ class KeystoreVault(
         return generator.generateKey().also { cachedKey = it }
     }
 
-    companion object {
-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val DEFAULT_ALIAS = "momo_agent_vault_aes256_v2"
-        private const val DEFAULT_PREFS = "momo_secure_v2"
-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val IV_BYTES = 12
-        private const val GCM_TAG_BITS = 128
-        private const val MIN_WIRE_BYTES = IV_BYTES + 16
+    private companion object {
+        val lock = Any()
+        var cachedKey: SecretKey? = null
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val ALIAS = "momo_agent_vault_aes256_v2"
+        const val PREFS = "momo_secure_v2"
+        const val LEGACY_PREFS = "momo_secure"
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val IV_BYTES = 12
+        const val GCM_TAG_BITS = 128
+        const val MIN_WIRE_BYTES = IV_BYTES + 16
     }
 }

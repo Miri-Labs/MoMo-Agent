@@ -6,7 +6,12 @@ import com.momoagent.android.data.AgentHttpException
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
@@ -156,6 +161,25 @@ object DesktopSdpSanitizer {
     private fun isLoopbackIPv4(ip: IntArray): Boolean = ip[0] == 127
 }
 
+// Compose may keep the previous frame's state after the peer has been disposed.
+// Only the peer owns a native sink; the view binds to this Java-only relay.
+class DesktopVideoFeed internal constructor() : VideoSink {
+    private val renderer = AtomicReference<VideoSink?>()
+
+    fun attach(view: VideoSink) = renderer.set(view)
+    fun detach(view: VideoSink) { renderer.compareAndSet(view, null) }
+
+    override fun onFrame(frame: VideoFrame) {
+        renderer.get()?.onFrame(frame)
+    }
+}
+
+internal fun desktopCodecPriority(mime: String, profile: String?): Int = when (mime.lowercase()) {
+    "video/h265", "video/hevc" -> 0
+    "video/h264" -> if (profile?.startsWith("64") == true) 1 else 2
+    else -> 3
+}
+
 /**
  * Native WebRTC desktop/v2 client matching Mac `DesktopVideoHost.swift` and iOS `DesktopRTC.swift`:
  * - Unified-Plan, MAXBUNDLE, required RTCP-mux, UDP-only ICE with fast domestic+global STUN servers.
@@ -165,9 +189,7 @@ object DesktopSdpSanitizer {
  */
 class DesktopRtcClient(
     context: Context,
-    private val onVideoTrack: (VideoTrack) -> Unit,
-    private val onVideoSize: (Int, Int) -> Unit,
-    private val onClosed: () -> Unit,
+    private val onClosed: (DesktopRtcClient) -> Unit,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val closed = AtomicBoolean(false)
@@ -189,11 +211,10 @@ class DesktopRtcClient(
 
     private val appContext = context.applicationContext
 
-    val isControlReady: Boolean
-        get() = !closed.get() && controlChannel?.state() == DataChannel.State.OPEN
-
-    val isFastInputReady: Boolean
-        get() = !closed.get() && fastChannel?.state() == DataChannel.State.OPEN
+    @Volatile private var controlOpen = false
+    @Volatile private var fastOpen = false
+    val isControlReady: Boolean get() = !closed.get() && controlOpen
+    val isFastInputReady: Boolean get() = !closed.get() && fastOpen
 
     val framesReceived: Int
         get() = frameCount.get()
@@ -201,19 +222,18 @@ class DesktopRtcClient(
     val lastFrameMillis: Long
         get() = lastFrameAtMs.get()
 
-    val videoTrack: VideoTrack?
-        get() = remoteTrack
+    val videoTrack = DesktopVideoFeed()
+    val videoWidth get() = widthPx.get()
+    val videoHeight get() = heightPx.get()
 
     private val frameObserverSink = VideoSink { frame: VideoFrame ->
         val w = frame.rotatedWidth
         val h = frame.rotatedHeight
-        frameCount.incrementAndGet()
+        widthPx.set(w)
+        heightPx.set(h)
         lastFrameAtMs.set(System.currentTimeMillis())
-        val prevW = widthPx.getAndSet(w)
-        val prevH = heightPx.getAndSet(h)
-        if (w > 0 && h > 0 && (prevW != w || prevH != h)) {
-            onVideoSize(w, h)
-        }
+        frameCount.incrementAndGet()
+        videoTrack.onFrame(frame)
     }
 
     init {
@@ -255,21 +275,16 @@ class DesktopRtcClient(
         runCatching {
             val caps = factory.getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
             val all = caps?.codecs.orEmpty()
-            val hevc = all.filter {
-                it.mimeType.equals("video/H265", ignoreCase = true) ||
-                    it.mimeType.equals("video/HEVC", ignoreCase = true)
-            }
-            val h264 = all.filter { it.mimeType.equals("video/H264", ignoreCase = true) }
-            val h264High = h264.filter { (it.parameters["profile-level-id"] ?: "").lowercase().startsWith("64") }
-            val h264Other = h264.filterNot { (it.parameters["profile-level-id"] ?: "").lowercase().startsWith("64") }
-            val preferred = hevc + h264High + h264Other
+            // Stable ordering retains RTX, RED, ULPFEC and every decoder fallback.
+            val preferred = all.sortedBy { desktopCodecPriority(it.mimeType, it.parameters["profile-level-id"]) }
             if (preferred.isNotEmpty()) {
                 transceiver.setCodecPreferences(preferred)
             }
         }
     }
 
-    suspend fun createSanitizedOffer(): String {
+    suspend fun createSanitizedOffer(): String = withContext(rtcDispatcher) {
+        check(!closed.get())
         val pc = peerConnection ?: throw IllegalStateException("PeerConnection closed")
         val created = CompletableDeferred<SessionDescription>()
         pc.createOffer(
@@ -286,6 +301,7 @@ class DesktopRtcClient(
         )
         val offer = withTimeout(5_000L) { created.await() }
 
+        check(!closed.get())
         val setLocal = CompletableDeferred<Unit>()
         pc.setLocalDescription(
             object : SimpleSdpObserver() {
@@ -311,17 +327,19 @@ class DesktopRtcClient(
                 if (hostSeenAtMs == 0L) hostSeenAtMs = now
                 val hasSrflx = currentSdp.contains(" typ srflx")
                 if (gatheringComplete || (hasSrflx && now - hostSeenAtMs >= 40L) || now - hostSeenAtMs >= 650L) {
-                    return DesktopSdpSanitizer.sanitize(currentSdp)
+                    return@withContext DesktopSdpSanitizer.sanitize(currentSdp)
                 }
             }
             delay(20L)
         }
+        check(!closed.get())
         val finalSdp = pc.localDescription?.description
             ?: throw IllegalStateException("Timed out gathering ICE candidates")
-        return DesktopSdpSanitizer.sanitize(finalSdp)
+        DesktopSdpSanitizer.sanitize(finalSdp)
     }
 
-    suspend fun applyRemoteAnswer(answerSdp: String) {
+    suspend fun applyRemoteAnswer(answerSdp: String) = withContext(rtcDispatcher) {
+        check(!closed.get())
         val pc = peerConnection ?: throw IllegalStateException("PeerConnection closed")
         val sanitized = DesktopSdpSanitizer.sanitize(answerSdp)
         val done = CompletableDeferred<Unit>()
@@ -350,7 +368,7 @@ class DesktopRtcClient(
         throw IllegalStateException("Timed out waiting for WebRTC control channel")
     }
 
-    suspend fun request(operation: String, bodyBytes: ByteArray = "{}".toByteArray(Charsets.UTF_8)): ByteArray {
+    suspend fun request(operation: String, bodyBytes: ByteArray = "{}".toByteArray(Charsets.UTF_8)): ByteArray = withContext(rtcDispatcher) {
         val channel = controlChannel
         if (!isControlReady || channel == null || channel.bufferedAmount() >= 65_536L || pending.size >= 32) {
             throw IllegalStateException("WebRTC control channel unavailable")
@@ -371,12 +389,13 @@ class DesktopRtcClient(
                 pending.remove(id)
                 throw IllegalStateException("WebRTC control send failed")
             }
-            return withTimeout(5_000L) { deferred.await() }
+            withTimeoutOrNull(5_000L) { deferred.await() } ?: error("WebRTC control timeout")
         } finally {
             pending.remove(id)
         }
     }
 
+    @Synchronized
     fun sendFastInput(rawJsonBytes: ByteArray): Boolean {
         if (closed.get() || rawJsonBytes.size > 4_096) return false
         val ch = fastChannel ?: return false
@@ -384,9 +403,9 @@ class DesktopRtcClient(
         return ch.send(DataChannel.Buffer(ByteBuffer.wrap(rawJsonBytes), false))
     }
 
-    suspend fun collectTelemetry(): DesktopTelemetry? {
-        val pc = peerConnection ?: return null
-        if (closed.get()) return null
+    suspend fun collectTelemetry(): DesktopTelemetry? = withContext(rtcDispatcher) {
+        val pc = peerConnection ?: return@withContext null
+        if (closed.get()) return@withContext null
         val deferred = CompletableDeferred<DesktopTelemetry>()
         pc.getStats { report ->
             var rttMs: Int? = null
@@ -449,23 +468,30 @@ class DesktopRtcClient(
             }
             deferred.complete(DesktopTelemetry(routeLabel, rttMs, fps, codec, res))
         }
-        return runCatching { withTimeout(1_500L) { deferred.await() } }.getOrNull()
+        withTimeoutOrNull(1_500L) { deferred.await() }
     }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val err = IllegalStateException("Desktop WebRTC closed")
-        pending.values.forEach { it.completeExceptionally(err) }
-        pending.clear()
-        runCatching { remoteTrack?.removeSink(frameObserverSink) }
-        remoteTrack = null
-        runCatching { fastChannel?.unregisterObserver(); fastChannel?.close() }
-        fastChannel = null
-        runCatching { controlChannel?.unregisterObserver(); controlChannel?.close() }
-        controlChannel = null
-        runCatching { peerConnection?.close(); peerConnection?.dispose() }
-        peerConnection = null
-        onClosed()
+        // Never dispose in a libwebrtc callback, or on the caller's cancellable scope.
+        rtcExecutor.execute {
+            onClosed(this)
+            val err = IllegalStateException("Desktop WebRTC closed")
+            pending.values.forEach { it.completeExceptionally(err) }
+            pending.clear()
+            runCatching { remoteTrack?.removeSink(frameObserverSink) }
+            remoteTrack = null
+            // Drain any synchronous fast send before releasing its native handle.
+            val fast = synchronized(this) { fastChannel.also { fastChannel = null } }
+            listOfNotNull(fast, controlChannel).forEach { channel ->
+                runCatching { channel.unregisterObserver() }
+                runCatching { channel.close() }
+                runCatching { channel.dispose() }
+            }
+            controlChannel = null
+            peerConnection?.dispose()
+            peerConnection = null
+        }
     }
 
     private fun handleControlMessage(bytes: ByteArray) {
@@ -498,13 +524,16 @@ class DesktopRtcClient(
         override fun onBufferedAmountChange(previousAmount: Long) = Unit
 
         override fun onStateChange() {
-            if (!isFast && channel.state() == DataChannel.State.CLOSED) {
-                close()
-            }
+            if (closed.get()) return
+            val state = channel.state()
+            if (isFast) fastOpen = state == DataChannel.State.OPEN
+            else controlOpen = state == DataChannel.State.OPEN
+            if (!isFast && state == DataChannel.State.CLOSED) close()
         }
 
         override fun onMessage(buffer: DataChannel.Buffer) {
-            if (isFast) return
+            if (isFast || closed.get()) return
+            if (buffer.data.remaining() > 32_768) return close()
             val data = ByteArray(buffer.data.remaining())
             buffer.data.get(data)
             handleControlMessage(data)
@@ -529,23 +558,36 @@ class DesktopRtcClient(
         override fun onAddStream(stream: MediaStream) = Unit
         override fun onRemoveStream(stream: MediaStream) = Unit
         override fun onDataChannel(channel: DataChannel) {
-            if (channel.label() == CONTROL_CHANNEL_LABEL && controlChannel == null) {
-                controlChannel = channel
-                channel.registerObserver(ChannelObserver(channel, isFast = false))
-            } else if (channel.label() == FAST_CHANNEL_LABEL && fastChannel == null) {
-                fastChannel = channel
-                channel.registerObserver(ChannelObserver(channel, isFast = true))
+            rtcExecutor.execute {
+                if (closed.get()) {
+                    channel.dispose()
+                    return@execute
+                }
+                val fast = channel.label() == FAST_CHANNEL_LABEL
+                when {
+                    fast && fastChannel == null -> fastChannel = channel
+                    channel.label() == CONTROL_CHANNEL_LABEL && controlChannel == null -> controlChannel = channel
+                    else -> {
+                        channel.dispose()
+                        return@execute
+                    }
+                }
+                val observer = ChannelObserver(channel, isFast = fast)
+                channel.registerObserver(observer)
+                observer.onStateChange()
             }
         }
         override fun onRenegotiationNeeded() = Unit
         override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) {
             val track = receiver.track() as? VideoTrack ?: return
             if (closed.get()) return
-            remoteTrack?.removeSink(frameObserverSink)
-            remoteTrack = track
-            track.setEnabled(true)
-            track.addSink(frameObserverSink)
-            onVideoTrack(track)
+            rtcExecutor.execute {
+                if (closed.get()) return@execute
+                remoteTrack?.removeSink(frameObserverSink)
+                remoteTrack = track
+                track.setEnabled(true)
+                track.addSink(frameObserverSink)
+            }
         }
     }
 
@@ -557,6 +599,8 @@ class DesktopRtcClient(
     }
 
     companion object {
+        private val rtcExecutor = Executors.newSingleThreadExecutor { Thread(it, "DesktopRTC") }
+        private val rtcDispatcher = rtcExecutor.asCoroutineDispatcher()
         const val CONTROL_CHANNEL_LABEL = "momo-desktop-v1"
         const val FAST_CHANNEL_LABEL = "momo-desktop-fast-v1"
         val DEFAULT_STUN_SERVERS = listOf(

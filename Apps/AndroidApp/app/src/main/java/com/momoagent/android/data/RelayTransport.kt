@@ -2,17 +2,20 @@ package com.momoagent.android.data
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -103,7 +106,7 @@ class RelayTransport(
         )
     }
 
-    fun execute(
+    suspend fun execute(
         endpoint: String,
         relayCode: String,
         method: String,
@@ -115,26 +118,19 @@ class RelayTransport(
             method.equals("HEAD", ignoreCase = true) ||
             headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) },
     ): RelayResponse {
-        var attempt = 0
-        var lastError: Exception? = null
-        val maxAttempts = if (idempotent) 2 else 1
-        while (attempt < maxAttempts) {
-            attempt += 1
-            val session = getOrCreateSession(endpoint, relayCode)
-            try {
-                return session.execute(method, path, headers, body, timeoutMs)
-            } catch (error: RelayPreHeaderException) {
-                evictSession(endpoint, relayCode, session)
-                lastError = error.cause as? Exception ?: IOException(error.message, error)
-                if (attempt >= maxAttempts) throw lastError
-            } catch (error: Exception) {
-                throw error
+        return openStream(endpoint, relayCode, method, path, headers, body, timeoutMs, idempotent).use { stream ->
+            val buffer = ByteArrayOutputStream()
+            while (true) {
+                val chunk = withTimeoutOrNull(BODY_IDLE_TIMEOUT_MS) { stream.chunks.receiveCatching() }
+                    ?: throw SocketTimeoutException("Relay response stalled")
+                chunk.exceptionOrNull()?.let { throw it }
+                buffer.write(chunk.getOrNull() ?: break)
             }
+            RelayResponse(stream.status, stream.headers, buffer.toByteArray())
         }
-        throw lastError ?: IOException("Relay request failed")
     }
 
-    fun openStream(
+    suspend fun openStream(
         endpoint: String,
         relayCode: String,
         method: String,
@@ -146,20 +142,19 @@ class RelayTransport(
             method.equals("HEAD", ignoreCase = true) ||
             headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) },
     ): RelayStream {
-        val session = getOrCreateSession(endpoint, relayCode)
-        return try {
-            session.openStream(method, path, headers, body, headerTimeoutMs)
-        } catch (error: RelayPreHeaderException) {
-            evictSession(endpoint, relayCode, session)
-            if (!idempotent) {
-                throw error.cause as? Exception ?: IOException(error.message, error)
-            }
-            val retrySession = getOrCreateSession(endpoint, relayCode)
+        var canRetry = idempotent
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val session = getOrCreateSession(endpoint, relayCode)
             try {
-                retrySession.openStream(method, path, headers, body, headerTimeoutMs)
-            } catch (second: RelayPreHeaderException) {
-                evictSession(endpoint, relayCode, retrySession)
-                throw second.cause as? Exception ?: IOException(second.message, second)
+                val attemptHeaders = headers + ("X-MoMo-Connection-Attempt" to UUID.randomUUID().toString())
+                return session.openStream(method, path, attemptHeaders, body, headerTimeoutMs)
+            } catch (error: RelayPreHeaderException) {
+                // Socket failures retire themselves. A request-local timeout must not close sibling streams.
+                val cause = error.cause ?: error
+                val largeTimeout = cause is SocketTimeoutException && (body?.size ?: 0) > 32 * 1024
+                if (!canRetry || largeTimeout) throw cause
+                canRetry = false
             }
         }
     }
@@ -200,12 +195,6 @@ class RelayTransport(
             }
             if (raced.isAlive() && raced.canAcceptCall()) return raced
         }
-    }
-
-    private fun evictSession(endpoint: String, relayCode: String, session: RelaySession) {
-        val key = SessionKey(normalizeOrigin(endpoint), relayCode)
-        sessions.remove(key, session)
-        session.close()
     }
 
     private data class SessionKey(val origin: String, val relayCode: String)
@@ -337,34 +326,7 @@ class RelayTransport(
             })
         }
 
-        fun execute(
-            method: String,
-            path: String,
-            headers: Map<String, String>,
-            body: ByteArray?,
-            timeoutMs: Long,
-        ): RelayResponse {
-            val stream = openStream(method, path, headers, body, timeoutMs)
-            return stream.use { active ->
-                val buffer = ByteArrayOutputStream()
-                runBlocking {
-                    while (true) {
-                        val chunk = withTimeout(BODY_IDLE_TIMEOUT_MS) {
-                            active.chunks.receiveCatching()
-                        }
-                        if (chunk.isClosed) {
-                            val cause = chunk.exceptionOrNull()
-                            if (cause != null) throw cause
-                            break
-                        }
-                        buffer.write(chunk.getOrThrow())
-                    }
-                }
-                RelayResponse(active.status, active.headers, buffer.toByteArray())
-            }
-        }
-
-        fun openStream(
+        suspend fun openStream(
             method: String,
             path: String,
             headers: Map<String, String>,
@@ -377,10 +339,20 @@ class RelayTransport(
             if (calls.size >= MAX_CONCURRENT_CALLS) {
                 throw RelayPreHeaderException(IOException("Relay room concurrency limit reached"))
             }
-            val handshakeBudget = headerTimeoutMs.coerceIn(3_000L, HANDSHAKE_TIMEOUT_MS)
+            val handshakeBudget = headerTimeoutMs.coerceIn(1L, HANDSHAKE_TIMEOUT_MS)
             try {
-                runBlocking { withTimeout(handshakeBudget) { handshakeReady.await() } }
+                if (withTimeoutOrNull(handshakeBudget) { handshakeReady.await() } == null) {
+                    val timeout = SocketTimeoutException("Relay handshake timed out")
+                    if (handshakeBudget == HANDSHAKE_TIMEOUT_MS && handshakeReady.completeExceptionally(timeout)) {
+                        failSession(timeout)
+                    }
+                    throw timeout
+                }
+            } catch (error: CancellationException) {
+                if (closeWhenEmpty) close()
+                throw error
             } catch (error: Exception) {
+                if (closeWhenEmpty) close()
                 throw RelayPreHeaderException(error)
             }
 
@@ -389,23 +361,17 @@ class RelayTransport(
             lastActivityAtMs = System.currentTimeMillis()
             calls[id] = call
 
-            try {
-                sendRequestFrames(id, method, path, headers, body)
-            } catch (error: Exception) {
-                calls.remove(id)
-                call.fail(error)
-                if (closeWhenEmpty && calls.isEmpty()) close()
-                throw RelayPreHeaderException(error)
-            }
-
             val head = try {
-                val boundedTimeout = headerTimeoutMs.coerceIn(3_000L, 120_000L)
-                runBlocking { withTimeout(boundedTimeout) { call.head.await() } }
+                sendRequestFrames(id, method, path, headers, body)
+                val boundedTimeout = headerTimeoutMs.coerceIn(1L, 120_000L)
+                withTimeoutOrNull(boundedTimeout) { call.head.await() }
+                    ?: throw SocketTimeoutException("Relay response headers timed out")
             } catch (error: Exception) {
                 calls.remove(id)
                 call.fail(error)
                 sendCancel(id)
                 if (closeWhenEmpty && calls.isEmpty()) close()
+                if (error is CancellationException) throw error
                 if (!call.receivedServerError) {
                     throw RelayPreHeaderException(error)
                 }
@@ -426,7 +392,7 @@ class RelayTransport(
             )
         }
 
-        private fun sendRequestFrames(
+        private suspend fun sendRequestFrames(
             id: String,
             method: String,
             path: String,
@@ -458,6 +424,7 @@ class RelayTransport(
             )
             var offset = 0
             while (offset < body.size) {
+                currentCoroutineContext().ensureActive()
                 val end = minOf(body.size, offset + CHUNKED_REQUEST_SIZE)
                 val slice = body.copyOfRange(offset, end)
                 sendEncrypted(

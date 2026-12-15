@@ -12,6 +12,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -176,6 +178,65 @@ class RelayCipherAndTransportTest {
         val req = server.takeRequest()
         assertEquals("/c/vzbvVADkpwvtGy9smuRm7g/__alma_e2e__", req.path)
         api.closeTransports()
+    }
+
+    @Test
+    fun timedOutLargeUploadAndCancelledProbeLeaveLiveStreamIntact() = runBlocking {
+        val responder = TestRelayResponder(testCode)
+        val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+        val requests = java.util.concurrent.LinkedBlockingQueue<RelayFrame>()
+        val probeSeen = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var streamID: String? = null
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                responder.handleHandshakeText(text)?.let { webSocket.send(it) }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val frame = json.decodeFromString(RelayFrame.serializer(), responder.openFromClient(bytes.toByteArray()).decodeToString())
+                requests.add(frame)
+                fun send(response: RelayFrame) {
+                    webSocket.send(responder.sealToClient(json.encodeToString(response).encodeToByteArray()).toByteString())
+                }
+                when {
+                    frame.path == "/events" -> {
+                        streamID = frame.id
+                        send(RelayFrame(t = "hres", id = streamID, status = 200))
+                    }
+                    frame.path == "/probe" -> probeSeen.complete(Unit)
+                    frame.t == "hcancel" && frame.id != streamID ->
+                        send(RelayFrame(t = "hchunk", id = streamID, b = "b2s="))
+                }
+            }
+        }))
+        val relay = RelayTransport()
+        val base = server.url("/").toString()
+        try {
+            relay.openStream(base, testCode, "GET", "/events", emptyMap()).use { stream ->
+                val error = runCatching {
+                    relay.execute(base, testCode, "POST", "/upload", mapOf("Idempotency-Key" to "test"),
+                        ByteArray(32 * 1024 + 1), timeoutMs = 250L)
+                }.exceptionOrNull()
+                assertTrue(error is java.net.SocketTimeoutException)
+                assertEquals("ok", stream.nextStreamChunk(2_000L)!!.decodeToString())
+                val probe = launch { relay.execute(base, testCode, "GET", "/probe", emptyMap()) }
+                kotlinx.coroutines.withTimeout(2_000L) {
+                    probeSeen.await()
+                    probe.cancelAndJoin()
+                }
+                assertEquals("ok", stream.nextStreamChunk(2_000L)!!.decodeToString())
+                val calls = requests.filter { it.t == "hreq" }
+                assertEquals(listOf("/events", "/upload", "/probe"), calls.map { it.path })
+                assertEquals(3, calls.map { java.util.UUID.fromString(it.headers!!["X-MoMo-Connection-Attempt"]) }.distinct().size)
+                assertEquals(1, server.requestCount)
+            }
+        } finally {
+            relay.closeAll()
+        }
     }
 
     private fun sendRelayResponse(

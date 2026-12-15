@@ -131,12 +131,12 @@ fun TodayScreen(
         todayStore.refresh(force = false)
     }
 
-    val daysNewestFirst = state.availableDays
-    val chronologicalDays = remember(daysNewestFirst, state.selectedDay) {
-        if (daysNewestFirst.isNotEmpty()) daysNewestFirst.reversed()
-        else listOf(state.selectedDay.ifBlank { LocalDate.now().toString() })
+    val daysNewestFirst = remember(state.availableDays, state.todayDay, state.selectedDay) {
+        state.pagerDays
     }
-    val selectedChronoIndex = chronologicalDays.indexOf(state.selectedDay).coerceAtLeast(0)
+    val chronologicalDays = daysNewestFirst.asReversed()
+    val selectedChronoIndex = chronologicalDays.indexOf(state.selectedDay).takeIf { it >= 0 }
+        ?: chronologicalDays.lastIndex
     val pagerState = rememberPagerState(initialPage = selectedChronoIndex) { chronologicalDays.size }
     var syncedDaysKey by remember { mutableStateOf<List<String>>(emptyList()) }
 
@@ -293,7 +293,7 @@ fun TodayScreen(
                         text = { Text(stringResource(R.string.today_action_sync)) },
                         onClick = {
                             showRefreshMenu = false
-                            todayStore.refresh(force = true)
+                            todayStore.refresh(day = state.selectedDay.takeUnless { state.isToday }, force = true)
                         },
                     )
                 }
@@ -308,11 +308,11 @@ fun TodayScreen(
                         Text(stringResource(R.string.today_loading), style = MoMoType.caption, color = palette.muted)
                     }
                 }
-                edition == null && state.error != null -> EmptyPanel(
+                edition == null && state.failed -> EmptyPanel(
                     title = stringResource(R.string.today_failed),
-                    body = state.error.orEmpty(),
+                    body = stringResource(R.string.connect_transient_failure),
                     action = stringResource(R.string.chat_retry),
-                    onAction = { todayStore.refresh(force = true) },
+                    onAction = { todayStore.refresh(day = state.selectedDay.takeUnless { state.isToday }, force = true) },
                 )
                 else -> HorizontalPager(
                     state = pagerState,
@@ -343,7 +343,7 @@ fun TodayScreen(
                         }
 
                         if (pageDay == state.selectedDay) {
-                            state.error?.takeIf { it.isNotBlank() }?.let { message ->
+                            if (state.failed) {
                                 item(key = "error") {
                                     Surface(
                                         color = palette.failure.copy(alpha = 0.08f),
@@ -351,7 +351,7 @@ fun TodayScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Text(
-                                            text = message,
+                                            text = stringResource(R.string.today_failed),
                                             style = MoMoType.caption,
                                             color = palette.failure,
                                             modifier = Modifier.padding(12.dp),

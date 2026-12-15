@@ -12,7 +12,9 @@ import com.momoagent.android.data.MacSpeechSettings
 import com.momoagent.android.data.ReportedDirectEndpoint
 import com.momoagent.android.data.StrictCleartextGuardInterceptor
 import com.momoagent.android.data.VoiceprintBindRequest
+import com.momoagent.android.ui.validAuthorizationUrl
 import java.io.IOException
+import java.util.UUID
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
@@ -74,15 +76,16 @@ class V0838ParityHardeningTest {
         assertFalse(StrictCleartextGuardInterceptor.isCleartextAllowed("http", "100.63.255.254", 8767))
         assertFalse(StrictCleartextGuardInterceptor.isCleartextAllowed("http", "100.128.0.1", 8767))
 
-        // Verify live OkHttp call blocks public cleartext immediately without touching network.
-        val badConn = AgentConnection(
-            workspaceID = "ws",
-            assistantID = "asst",
-            instanceID = "inst",
-            baseURL = "http://192.0.2.10:8767",
-            dataURL = "http://192.0.2.10:8767/context",
-        )
-        val result = runCatching { api.snapshot(badConn, "cred") }
+        // Network interceptors run after TCP connect. Resolve a forbidden hostname locally
+        // and verify no bearer-bearing request is written to the socket.
+        val localApi = AgentApi(okhttp3.OkHttpClient.Builder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = listOf(java.net.InetAddress.getByName("127.0.0.1"))
+        }).proxy(java.net.Proxy.NO_PROXY).build())
+        val base = "http://forbidden.invalid:${server.port}"
+        val badConn = connection().copy(baseURL = base, dataURL = "$base/context")
+        server.enqueue(MockResponse().setBody("{}"))
+        val result = runCatching { localApi.snapshot(badConn, "cred") }
+        assertEquals(0, server.requestCount)
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull() is IOException)
         assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Cleartext HTTP blocked"))
@@ -217,14 +220,15 @@ class V0838ParityHardeningTest {
         assertEquals("/context/v1/connectors", server.takeRequest(2, TimeUnit.SECONDS)!!.path)
 
         // 6. Device telemetry sync
-        server.enqueue(MockResponse().setBody("""{"device_id":"android-1","revision":5}"""))
+        val deviceID = UUID.randomUUID().toString()
+        server.enqueue(MockResponse().setBody("""{"device_id":"$deviceID","revision":5}"""))
         val receipt = api.syncDeviceTelemetry(
             conn,
             "cred",
             DeviceTelemetrySnapshot(
-                deviceID = "android-1",
+                deviceID = deviceID,
                 revision = 5L,
-                state = "active",
+                state = "enabled",
                 observedAt = 1730000000.0,
                 timezone = "Asia/Shanghai",
                 phone = DeviceTelemetrySnapshot.PhoneTelemetry(
@@ -236,11 +240,46 @@ class V0838ParityHardeningTest {
                 ),
             ),
         )
-        assertEquals("android-1", receipt.deviceID)
+        assertEquals(deviceID, receipt.deviceID)
         assertEquals(5L, receipt.revision)
         val telReq = server.takeRequest(2, TimeUnit.SECONDS)!!
         assertEquals("/context/v1/device-telemetry", telReq.path)
         assertTrue(telReq.body.readUtf8().contains("\"battery_state\":\"charging\""))
+    }
+
+    @Test
+    fun telemetryConflictUsesNewerRevisionAndRespectsDisableDuringSend() = runBlocking {
+        val deviceID = UUID.randomUUID().toString()
+        val conn = connection()
+        server.enqueue(MockResponse().setResponseCode(409))
+        server.enqueue(MockResponse().setBody("""{"device_id":"$deviceID","revision":2}"""))
+        var enabled = true
+        val publisher = TelemetryPublisher(deviceID, { DeviceTelemetrySnapshot.PhoneTelemetry() }) {
+            enabled = false
+            api.syncDeviceTelemetry(conn, "cred", it)
+        }
+        publisher.publish { enabled }
+        val first = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+        val retry = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+        assertTrue(first.contains("\"state\":\"enabled\""))
+        assertTrue(first.contains("\"phone\":"))
+        assertTrue(retry.contains("\"state\":\"disabled\""))
+        assertFalse(retry.contains("\"phone\":"))
+        val revision = Regex("\"revision\":([0-9]+)")
+        assertTrue(revision.find(retry)!!.groupValues[1].toLong() > revision.find(first)!!.groupValues[1].toLong())
+    }
+
+    @Test
+    fun mobileOAuthUsesNonLoopbackClientAndOnlyLaunchesHttps() {
+        val url = "https://auth.example.com/authorize?state=123"
+        server.enqueue(MockResponse().setBody("""{"authorize_url":"$url"}"""))
+        assertTrue(validAuthorizationUrl(api.startEmailConnectorOAuth(connection(), "cred", "gmail")))
+        val start = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("/context/v1/connectors/email/oauth/start", start.path)
+        assertTrue(start.body.readUtf8().contains("\"client\":\"ios\""))
+        for (unsafe in listOf("", "http://127.0.0.1/", "javascript:alert(1)", "intent://example.org", "https:///no-host", "https://a@b/")) {
+            assertFalse(validAuthorizationUrl(unsafe))
+        }
     }
 
     @Test

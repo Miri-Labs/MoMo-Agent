@@ -141,6 +141,8 @@ fun ChatScreen(
     store: ConversationStore,
     contextStore: ContextStore?,
     isTabActive: Boolean = true,
+    pendingLink: String? = null,
+    onLinkConsumed: (String) -> Unit = {},
     captureState: CaptureLiveState = CaptureLiveState(),
     uploadState: AudioUploadState = AudioUploadState(),
     onStartCapture: () -> Unit = {},
@@ -153,7 +155,7 @@ fun ChatScreen(
     val palette = LocalMoMoPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val state by store.state.collectAsStateWithLifecycle()
+    val state by store.screenState.collectAsStateWithLifecycle(initialValue = ConversationState())
     val density = LocalDensity.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val reduceMotion = remember(context) {
@@ -169,6 +171,8 @@ fun ChatScreen(
     val headerInset = if (headerHeightPx > 0) statusBarDp + 8.0 + measuredHeaderDp else statusBarDp + 108.0
     // Key strictly on transcript fields — never on state.draft or state.attachments — so typing triggers zero serialization.
     val frame = remember(
+        store,
+        context,
         state.messages,
         state.outgoing,
         state.runs,
@@ -184,7 +188,7 @@ fun ChatScreen(
         reduceMotion,
         headerInset,
     ) {
-        store.renderFrame(dark, density.fontScale.toDouble(), reduceMotion, headerInset)
+        store.renderFrame(dark, density.fontScale.toDouble(), reduceMotion, headerInset, state) { context.getString(it) }
     }
     var showingStatus by rememberSaveable { mutableStateOf(false) }
     var showingTasks by rememberSaveable { mutableStateOf(false) }
@@ -210,6 +214,13 @@ fun ChatScreen(
         onDispose { voiceRecorder.cancel() }
     }
 
+    LaunchedEffect(isTabActive, recordingVoice) {
+        if (!isTabActive && recordingVoice) {
+            voiceRecorder.cancel()
+            recordingVoice = false
+        }
+    }
+
     fun finishVoiceCapture() {
         val bytes = voiceRecorder.stopAndReadBytes()
         recordingVoice = false
@@ -218,8 +229,8 @@ fun ChatScreen(
             return
         }
         scope.launch {
-            store.dictateAudio(bytes).onFailure { err ->
-                voiceError = err.message ?: context.getString(R.string.chat_voice_failed)
+            store.dictateAudio(bytes).onFailure {
+                voiceError = context.getString(R.string.chat_voice_failed)
             }
         }
     }
@@ -233,9 +244,11 @@ fun ChatScreen(
                 }
             })
             recordingVoice = true
-        } catch (error: Exception) {
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
             recordingVoice = false
-            voiceError = error.message ?: context.getString(R.string.chat_voice_failed)
+            voiceError = context.getString(R.string.chat_voice_failed)
         }
     }
 
@@ -350,6 +363,16 @@ fun ChatScreen(
         }
     }
 
+    LaunchedEffect(isTabActive, pendingLink) {
+        if (isTabActive && pendingLink != null) {
+            linkRecording = null
+            linkMemory = null
+            linkFailure = null
+            openAgentLink(pendingLink)
+            onLinkConsumed(pendingLink)
+        }
+    }
+
     fun addImage(uri: Uri) {
         if (store.state.value.attachments.size >= 4) {
             attachmentFailure = context.getString(R.string.chat_attachment_limit)
@@ -385,15 +408,23 @@ fun ChatScreen(
         if (saved && uri != null) addImage(uri)
     }
     fun launchCamera() {
-        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
-        val photoFile = File(dir, "capture-${System.currentTimeMillis()}.jpg")
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
-        pendingCameraUri = uri
-        runCatching { cameraLauncher.launch(uri) }
-            .onFailure {
+        scope.launch {
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    val dir = File(context.cacheDir, "camera")
+                    check(dir.mkdirs() || dir.isDirectory)
+                    val photoFile = File(dir, "capture-${System.currentTimeMillis()}.jpg")
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+                }
+                pendingCameraUri = uri
+                cameraLauncher.launch(uri)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
                 pendingCameraUri = null
                 attachmentFailure = context.getString(R.string.chat_attachment_invalid)
             }
+        }
     }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -405,8 +436,9 @@ fun ChatScreen(
         uri?.let(::addDocument)
     }
 
-    val onEvent: (String, JSONObject) -> Unit = remember(state, context, contextStore) {
-        { type, value ->
+    val onEvent: (String, JSONObject) -> Unit = remember(isTabActive, store, context, contextStore, onOpenTranscripts) {
+        event@{ type, value ->
+            if (!isTabActive) return@event
             when (type) {
                 "readingPosition" -> {
                     store.saveReadingPosition(value.toString())
@@ -442,7 +474,7 @@ fun ChatScreen(
                 }
                 "attachment" -> {
                     val id = value.optString("attachmentID")
-                    findAttachment(state, id)?.let { preview = it }
+                    findAttachment(store.state.value, id)?.let { preview = it }
                 }
             }
         }
@@ -639,7 +671,7 @@ fun ChatScreen(
                 }
             }
             Composer(
-                draft = state.draft,
+                store = store,
                 attachments = state.attachments,
                 onDraftChange = store::setDraft,
                 onAdd = { showingAdd = true },
@@ -651,6 +683,9 @@ fun ChatScreen(
         }
 
     }
+
+    // Dialogs use separate windows and are not hidden by the tab layout.
+    if (!isTabActive) return
 
     if (showingStatus) {
         CaptureStatusDialog(
@@ -1690,7 +1725,7 @@ private fun ChatBanners(
     val failure = state.failure
     when {
         failure != null -> Banner(
-            text = failure.ifBlank { stringResource(R.string.chat_load_failed) },
+            text = stringResource(failure),
             color = palette.failure,
             action = stringResource(R.string.chat_retry),
             onAction = onRefresh,

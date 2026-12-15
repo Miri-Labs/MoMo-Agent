@@ -32,14 +32,48 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.webrtc.EglBase
-import org.webrtc.VideoTrack
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 enum class DesktopFailure { Revoked, Permissions, Busy, Ownership, Unavailable, Network }
+
+internal fun DesktopVideoSignal.validatedAnswerSdp(offer: DesktopVideoSignal): String {
+    require(version == 1 && nonce == offer.nonce) { "Unexpected desktop video answer" }
+    return sdp
+}
+
+internal fun desktopShortcut(value: String, modifiers: Set<String>): DesktopInputEvent? {
+    val char = value.singleOrNull() ?: return null
+    if (modifiers.isEmpty() || char !in ' '..'~') return null
+    val shifted = "~!@#\$%^&*()_+{}|:\"<>?".indexOf(char)
+    val key = when {
+        shifted >= 0 -> "`1234567890-=[]\\;',./"[shifted].toString()
+        char == ' ' -> "space"
+        else -> value.lowercase()
+    }
+    val flags = if (shifted >= 0) modifiers + "shift" else modifiers
+    return DesktopInputEvent(kind = "key", key = key, modifiers = flags.sorted())
+}
+
+private const val MAX_TEXT_UNITS = 1024
+
+internal fun desktopTextEvents(raw: String): Sequence<DesktopInputEvent> = sequence {
+    raw.lineSequence().forEachIndexed { index, line ->
+        if (index > 0) yield(DesktopInputEvent(kind = "key", key = "return"))
+        var start = 0
+        while (start < line.length) {
+            var end = minOf(start + MAX_TEXT_UNITS, line.length)
+            if (end < line.length && line[end - 1].isHighSurrogate() && line[end].isLowSurrogate()) end--
+            yield(DesktopInputEvent(kind = "text", text = line.substring(start, end)))
+            start = end
+        }
+    }
+}
 
 data class DesktopState(
     val status: DesktopStatus? = null,
     val picture: Bitmap? = null,
-    val videoTrack: VideoTrack? = null,
+    val videoTrack: DesktopVideoFeed? = null,
     val eglBaseContext: EglBase.Context? = null,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
@@ -176,6 +210,7 @@ class DesktopStore(
         if (inputJob?.isActive != true) inputJob = scope.launch { inputLoop() }
     }
 
+    @Synchronized
     fun retry() {
         if (sessionJob.isCancelled) {
             open()
@@ -190,6 +225,7 @@ class DesktopStore(
         streamJob = scope.launch { streamLoop() }
     }
 
+    @Synchronized
     fun close() {
         val status = _state.value.status
         val controlling = _state.value.controlling
@@ -199,17 +235,16 @@ class DesktopStore(
         pollJob?.cancel(); streamJob?.cancel(); heartbeatJob?.cancel(); inputJob?.cancel(); watchdogJob?.cancel()
         pollJob = null; streamJob = null; heartbeatJob = null; inputJob = null; watchdogJob = null
         sessionJob.cancel()
-        activeRtc = null
+        rtc?.let(::detachRtc)
         if (controlling && status?.session != null && currentConnection != null) {
             val session = status.session
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching {
                     val reset = DesktopInputEvent(kind = "reset", sequence = inputSequence.incrementAndGet())
-                    if (rtc != null && rtc.isControlReady) {
-                        sendInputOverRtc(rtc, session, reset)
-                        controlOverRtc(rtc, "release", session = session)
-                    } else {
+                    // The stream's finally block may already be closing the data channel.
+                    try {
                         api.desktopInput(currentConnection, credential, session, reset, UUID.randomUUID().toString())
+                    } finally {
                         api.desktopControl(currentConnection, credential, "release", session = session)
                     }
                 }
@@ -257,17 +292,7 @@ class DesktopStore(
     }
 
     fun sendText(rawText: String) {
-        if (rawText.isEmpty()) return
-        val normalized = rawText.replace("\r\n", "\n").replace('\r', '\n')
-        val lines = normalized.split('\n')
-        lines.forEachIndexed { index, segment ->
-            if (segment.isNotEmpty()) {
-                send(DesktopInputEvent(kind = "text", text = segment))
-            }
-            if (index < lines.lastIndex) {
-                send(DesktopInputEvent(kind = "key", key = "return"))
-            }
-        }
+        desktopTextEvents(rawText).forEach(::send)
     }
 
     fun send(event: DesktopInputEvent) {
@@ -333,11 +358,11 @@ class DesktopStore(
             val ctx = appContext
             if (tryWebRtcFirst && ctx != null) {
                 val outcome = runCatching { runWebRtcSession(ctx) }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
+                    .onFailure {
+                        currentCoroutineContext().ensureActive()
                     }
                     .getOrDefault(WebRtcAttemptOutcome.UnavailableFallback)
-                closeRtc()
+                currentCoroutineContext().ensureActive()
                 when (outcome) {
                     WebRtcAttemptOutcome.ActiveEnded -> {
                         backoff = 700L
@@ -402,7 +427,7 @@ class DesktopStore(
             throw error
         } catch (error: Exception) {
             fail(error)
-            return if (classify(error) in setOf(DesktopFailure.Revoked, DesktopFailure.Permissions, DesktopFailure.Busy)) {
+            return if (classifyDesktopFailure(error) in setOf(DesktopFailure.Revoked, DesktopFailure.Permissions, DesktopFailure.Busy)) {
                 WebRtcAttemptOutcome.NotPermittedOrBusy
             } else {
                 WebRtcAttemptOutcome.UnavailableFallback
@@ -414,24 +439,14 @@ class DesktopStore(
         }
 
         var deliveredAnyFrame = false
-        val peer = DesktopRtcClient(
-            context = context,
-            onVideoTrack = { track ->
-                _state.update { it.copy(videoTrack = track) }
-            },
-            onVideoSize = { w, h ->
-                _state.update { it.copy(videoWidth = w, videoHeight = h) }
-            },
-            onClosed = {
-                if (activeRtc != null) {
-                    activeRtc = null
-                }
-            },
-        )
-        activeRtc = peer
-        _state.update { it.copy(eglBaseContext = peer.eglBaseContext) }
-
+        val peer = DesktopRtcClient(context, onClosed = ::detachRtc)
         try {
+            val job = currentCoroutineContext()
+            synchronized(this) {
+                job.ensureActive()
+                activeRtc = peer
+                _state.update { it.copy(eglBaseContext = peer.eglBaseContext) }
+            }
             val offerSdp = peer.createSanitizedOffer()
             val signal = DesktopVideoSignal(
                 version = 1,
@@ -439,7 +454,9 @@ class DesktopStore(
                 sdp = offerSdp,
             )
             val answer = api.desktopVideoOffer(connection, credential, signal)
-            peer.applyRemoteAnswer(answer.sdp)
+            val answerSdp = answer.validatedAnswerSdp(signal)
+            _state.update { if (activeRtc === peer) it.copy(videoTrack = peer.videoTrack) else it }
+            peer.applyRemoteAnswer(answerSdp)
             peer.waitForControlReady(timeoutMs = 8_000L)
 
             val firstFrameDeadline = System.currentTimeMillis() + 10_000L
@@ -451,8 +468,11 @@ class DesktopStore(
                     deliveredAnyFrame = true
                     lastFrameAt = peer.lastFrameMillis.takeIf { it > 0L } ?: now
                     _state.update {
+                        if (activeRtc !== peer) return@update it
                         it.copy(
-                            videoTrack = peer.videoTrack ?: it.videoTrack,
+                            videoTrack = peer.videoTrack,
+                            videoWidth = peer.videoWidth,
+                            videoHeight = peer.videoHeight,
                             picture = null,
                             streaming = true,
                             loading = false,
@@ -463,7 +483,7 @@ class DesktopStore(
                     if (now - lastTelemetryAt >= 2_000L) {
                         lastTelemetryAt = now
                         peer.collectTelemetry()?.let { stats ->
-                            _state.update { it.copy(telemetry = stats) }
+                            _state.update { if (activeRtc === peer) it.copy(telemetry = stats) else it }
                         }
                     }
                 } else if (now > firstFrameDeadline) {
@@ -472,11 +492,8 @@ class DesktopStore(
                 delay(100L)
             }
         } finally {
-            if (activeRtc === peer) activeRtc = null
+            detachRtc(peer)
             peer.close()
-            if (deliveredAnyFrame) {
-                _state.update { it.copy(videoTrack = null, streaming = false, telemetry = null) }
-            }
         }
         return if (deliveredAnyFrame) {
             WebRtcAttemptOutcome.ActiveEnded
@@ -485,11 +502,17 @@ class DesktopStore(
         }
     }
 
-    private fun closeRtc() {
-        val rtc = activeRtc
+    @Synchronized
+    private fun detachRtc(peer: DesktopRtcClient) {
+        if (activeRtc !== peer) return
         activeRtc = null
-        rtc?.close()
-        _state.update { it.copy(videoTrack = null, telemetry = null) }
+        _state.update { it.copy(videoTrack = null, eglBaseContext = null, streaming = false, telemetry = null) }
+    }
+
+    private fun closeRtc() {
+        val peer = activeRtc ?: return
+        detachRtc(peer)
+        peer.close()
     }
 
     private suspend fun performControl(
@@ -628,7 +651,7 @@ class DesktopStore(
                 videoTrack = null,
                 streaming = false,
                 loading = true,
-                failure = error?.let(::classify) ?: DesktopFailure.Network,
+                failure = error?.let(::classifyDesktopFailure) ?: DesktopFailure.Network,
             )
         }
     }
@@ -650,22 +673,24 @@ class DesktopStore(
     }
 
     private fun fail(error: Throwable) {
-        _state.update { it.copy(loading = false, failure = classify(error)) }
+        _state.update { it.copy(loading = false, failure = classifyDesktopFailure(error)) }
     }
 
     fun pause() {
         close()
     }
 
-    private fun classify(error: Throwable): DesktopFailure {
-        if (error !is AgentHttpException) return DesktopFailure.Network
-        val body = error.message.orEmpty()
-        return when {
-            body.contains("device_revoked") || error.status == 401 || error.status == 403 -> DesktopFailure.Revoked
-            body.contains("desktop_permissions") -> DesktopFailure.Permissions
-            body.contains("capture_busy") -> DesktopFailure.Busy
-            body.contains("ownership_changed") -> DesktopFailure.Ownership
-            else -> DesktopFailure.Unavailable
-        }
+}
+
+internal fun classifyDesktopFailure(error: Throwable): DesktopFailure {
+    if (error !is AgentHttpException) return DesktopFailure.Network
+    val body = error.message.orEmpty()
+    return when {
+        body.contains("device_revoked") || error.status == 401 -> DesktopFailure.Revoked
+        body.contains("desktop_permissions") -> DesktopFailure.Permissions
+        body.contains("capture_busy") -> DesktopFailure.Busy
+        body.contains("ownership_changed") -> DesktopFailure.Ownership
+        error.status == 403 -> DesktopFailure.Permissions
+        else -> DesktopFailure.Unavailable
     }
 }

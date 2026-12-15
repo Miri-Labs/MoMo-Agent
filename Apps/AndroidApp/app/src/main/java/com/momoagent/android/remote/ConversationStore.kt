@@ -1,5 +1,6 @@
 package com.momoagent.android.remote
 
+import com.momoagent.android.R
 import com.momoagent.android.data.AgentApi
 import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentConnection
@@ -25,6 +26,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -65,18 +68,18 @@ data class ConversationState(
     val workOverviewLoading: Boolean = false,
     val workDetail: ConversationWorkDetail? = null,
     val workDetailLoading: Boolean = false,
-    val workDetailError: String? = null,
+    val workDetailError: Int? = null,
     val messageStates: Map<String, String> = emptyMap(),
     val providerNotice: ProviderServiceNotice? = null,
     val cursor: Int = 0,
     val hasOlderMessages: Boolean = false,
     val loadingOlderMessages: Boolean = false,
-    val olderMessagesError: String? = null,
+    val olderMessagesError: Int? = null,
     val chatMode: String = "standard",
     val chatModeSupported: Boolean = true,
     val dictating: Boolean = false,
     val loading: Boolean = true,
-    val failure: String? = null,
+    val failure: Int? = null,
     val connection: ConnectionState = ConnectionState.Connecting,
     val draft: String = "",
     val attachments: List<AgentAttachment> = emptyList(),
@@ -119,6 +122,8 @@ class ConversationStore(
     }
     private val _state = MutableStateFlow(ConversationState())
     val state: StateFlow<ConversationState> = _state
+    val screenState = state.map { it.copy(draft = "") }.distinctUntilChanged()
+    val draft = state.map { it.draft }.distinctUntilChanged()
 
     private var job: Job? = null
     private var readSyncJob: Job? = null
@@ -165,7 +170,7 @@ class ConversationStore(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    _state.update { it.copy(failure = error.message) }
+                    _state.update { it.copy(failure = friendlyError(error)) }
                     return@launch
                 }
             }
@@ -408,7 +413,7 @@ class ConversationStore(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    _state.update { it.copy(failure = error.message) }
+                    _state.update { it.copy(failure = friendlyError(error)) }
                 }
             }
         }
@@ -460,7 +465,7 @@ class ConversationStore(
                 _state.update {
                     it.copy(
                         loadingOlderMessages = false,
-                        olderMessagesError = error.message ?: "Failed to load older messages",
+                        olderMessagesError = friendlyError(error),
                     )
                 }
             }
@@ -518,7 +523,7 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update { it.copy(workDetailLoading = false, workDetailError = error.message) }
+                _state.update { it.copy(workDetailLoading = false, workDetailError = friendlyError(error)) }
             }
         }
     }
@@ -548,7 +553,7 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update { it.copy(failure = error.message) }
+                _state.update { it.copy(failure = friendlyError(error)) }
             }
         }
     }
@@ -568,11 +573,11 @@ class ConversationStore(
                     it.copy(
                         chatMode = previous,
                         chatModeSupported = error.status != 404,
-                        failure = if (error.status == 404) null else error.message,
+                        failure = if (error.status == 404) null else friendlyError(error),
                     )
                 }
             } catch (error: Exception) {
-                _state.update { it.copy(chatMode = previous, failure = error.message) }
+                _state.update { it.copy(chatMode = previous, failure = friendlyError(error)) }
             }
         }
     }
@@ -688,10 +693,10 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                val message = error.message ?: "send failed"
-                val referenceChanged = message.contains("recording_reference_changed")
+                val referenceChanged = error.message?.contains("recording_reference_changed") == true
+                val message = if (referenceChanged) "recording_reference_changed" else "send_failed"
                 val retryOnReconnect = error !is AgentHttpException || error.status in setOf(408, 429) || error.status >= 500
-                var checkpointFailure: String? = null
+                var checkpointFailure: Int? = null
                 if (!retryOnReconnect) {
                     try {
                         withContext(Dispatchers.IO) {
@@ -701,7 +706,7 @@ class ConversationStore(
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
-                        checkpointFailure = error.message ?: message
+                        checkpointFailure = friendlyError(error)
                     }
                 }
                 _state.update { current ->
@@ -713,7 +718,7 @@ class ConversationStore(
                                 it
                             }
                         },
-                        failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
+                        failure = checkpointFailure ?: if (referenceChanged) current.failure else R.string.chat_send_failed,
                         recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
                     )
                 }
@@ -721,6 +726,15 @@ class ConversationStore(
                 dispatching.remove(outgoing.operationID)
             }
         }
+    }
+
+    private suspend fun attemptFailover(failover: suspend () -> AgentConnection?): AgentConnection? = try {
+        failover()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        // The caller reports the original network failure and controls the retry cadence.
+        null
     }
 
     private suspend fun loadSnapshot() {
@@ -766,7 +780,7 @@ class ConversationStore(
             val auth = (error as? AgentHttpException)?.status == 401
             val failover = onFailoverRequested
             if (!auth && failover != null) {
-                val switched = runCatching { failover.invoke() }.getOrNull()
+                val switched = attemptFailover(failover)
                 if (switched != null) {
                     updateConnection(switched)
                     loadSnapshot()
@@ -829,7 +843,7 @@ class ConversationStore(
                 }
                 val failover = onFailoverRequested
                 if (backoff >= 2_000L && failover != null) {
-                    val switched = runCatching { failover.invoke() }.getOrNull()
+                    val switched = attemptFailover(failover)
                     if (switched != null) {
                         updateConnection(switched)
                         backoff = 250L
@@ -989,8 +1003,21 @@ class ConversationStore(
     fun renderPayload(dark: Boolean, scale: Double, reduceMotion: Boolean, headerInset: Double = 0.0): String =
         renderFrame(dark, scale, reduceMotion, headerInset).fullPayload
 
-    fun renderFrame(dark: Boolean, scale: Double, reduceMotion: Boolean, headerInset: Double = 0.0): RenderFrame {
-        val current = _state.value
+    fun renderFrame(
+        dark: Boolean,
+        scale: Double,
+        reduceMotion: Boolean,
+        headerInset: Double = 0.0,
+        current: ConversationState = _state.value,
+        localize: (Int) -> String = { id ->
+            when (id) {
+                R.string.task_hint_stopped -> "Stopped"
+                R.string.task_hint_failed -> "Did not finish"
+                R.string.link_open_transcripts -> "View transcripts"
+                else -> "Could not load the conversation."
+            }
+        },
+    ): RenderFrame {
         val remoteRows = mutableListOf<RenderMessage>()
         val remoteAnchors = mutableListOf<Pair<Int, Double?>>()
         val confirmedAssistantRuns = current.messages
@@ -1008,7 +1035,9 @@ class ConversationStore(
                 state = "complete",
                 blocks = blocks,
                 sentAtMs = sentAtMs,
-                delivery = if (message.role == "user") receipt(message) else null,
+                delivery = if (message.role == "user") {
+                    receipt(message.runID?.let(current.runs::get), current.messageStates[message.id] ?: message.deliveryState)
+                } else null,
             )
             remoteAnchors += message.seq to sentAtMs
         }
@@ -1023,7 +1052,7 @@ class ConversationStore(
                 }
             }
             val action = if (outgoing.failed && outgoing.failure?.contains("recording_reference_changed") == true) {
-                if (renderLocale() == "zh-Hans") "重新选择录音" else "Choose recording"
+                localize(R.string.link_open_transcripts)
             } else {
                 null
             }
@@ -1034,8 +1063,8 @@ class ConversationStore(
                 state = "complete",
                 blocks = blocks,
                 sentAtMs = outgoing.createdAt * 1_000,
-                delivery = if (outgoing.failed) "failed" else receipt(outgoing),
-                deliveryError = outgoing.failure,
+                delivery = if (outgoing.failed) "failed" else receipt(outgoing.runID?.let(current.runs::get), null),
+                // Let the renderer localize failures, including legacy persisted transport diagnostics.
                 deliveryAction = action,
             )
             if (outgoing.failed) {
@@ -1057,12 +1086,35 @@ class ConversationStore(
                 tailOutgoing += row
             }
         }
-        val rendered = mutableListOf<RenderMessage>()
-        for (index in remoteRows.indices) {
-            insertedFailedBuckets[index]?.let { rendered += it }
-            rendered += remoteRows[index]
+        val runByRow = buildMap {
+            current.messages.forEach { message -> message.runID?.let { put(message.id, it) } }
+            current.outgoing.forEach { outgoing -> outgoing.runID?.let { put("local-${outgoing.operationID}", it) } }
         }
-        rendered += tailOutgoing
+        val lastUserByRun = (remoteRows + tailOutgoing).filter { it.role == "user" }.associateBy { runByRow[it.id] }
+        val rendered = mutableListOf<RenderMessage>()
+        fun appendRow(row: RenderMessage) {
+            rendered += row
+            val runID = runByRow[row.id] ?: return
+            if (runID in confirmedAssistantRuns || lastUserByRun[runID] !== row) return
+            val status = current.runs[runID]?.status
+            val notice = when (status) {
+                "failed" -> R.string.task_hint_failed
+                "cancelled", "interrupted" -> R.string.task_hint_stopped
+                else -> return
+            }
+            rendered += RenderMessage(
+                id = "$runID:notice:$status",
+                turnID = runID,
+                role = "system",
+                state = "complete",
+                blocks = listOf(RenderBlock(id = "$runID:status", type = "text", text = localize(notice))),
+            )
+        }
+        for (index in remoteRows.indices) {
+            insertedFailedBuckets[index]?.forEach(::appendRow)
+            appendRow(remoteRows[index])
+        }
+        tailOutgoing.forEach(::appendRow)
         for (run in current.runs.values) {
             val text = current.streaming[run.runID].orEmpty()
             val tools = current.streamingTools[run.runID].orEmpty()
@@ -1086,7 +1138,8 @@ class ConversationStore(
         }
         // Per v0.8.38 ChatRenderSnapshot: show three-dot waiting bubble only once receipt is "read".
         val lastUser = rendered.indexOfLast { it.role == "user" }
-        val waiting = lastUser >= 0 &&
+        val lastRun = rendered.getOrNull(lastUser)?.let { runByRow[it.id] }?.let(current.runs::get)
+        val waiting = current.busy && lastRun != null && !lastRun.isTerminal &&
             rendered[lastUser].delivery == "read" &&
             rendered.drop(lastUser + 1).none { it.role == "assistant" }
         val payload = ChatRenderPayload(
@@ -1098,7 +1151,7 @@ class ConversationStore(
             chatEntryReady = !current.loading,
             hasOlderMessages = current.hasOlderMessages,
             loadingOlderMessages = current.loadingOlderMessages,
-            olderMessagesError = current.olderMessagesError,
+            olderMessagesError = current.olderMessagesError?.let(localize),
             readingPosition = readingPosition(),
             appearance = RenderAppearance(dark = dark, reduceMotion = reduceMotion, scale = scale, headerInset = headerInset),
         )
@@ -1171,33 +1224,17 @@ class ConversationStore(
         else -> "$bytes B"
     }
 
-    private fun receipt(message: ConversationMessage): String? {
-        val state = currentState(message.id) ?: message.deliveryState
-        if (state == "not_applied") return "failed"
-        if (state == "applied") return "read"
-        val run = message.runID?.let { _state.value.runs[it] }
-        if (run != null) return receipt(run, state)
-        return when (state) {
-            "read" -> "read"
-            "delivered" -> "delivered"
-            else -> null
-        }
-    }
-
-    private fun receipt(outgoing: OutgoingMessage): String? {
-        if (outgoing.failed) return "failed"
-        val run = outgoing.runID?.let { _state.value.runs[it] } ?: return null
-        return receipt(run, null)
-    }
-
-    private fun receipt(run: AgentRun, messageState: String?): String? {
-        if (run.deliveryState == "not_applied" || run.status == "not_applied" || messageState == "not_applied") {
+    private fun receipt(run: AgentRun?, messageState: String?): String? {
+        if (run?.deliveryState == "not_applied" || run?.status == "not_applied" || messageState == "not_applied") {
             return "failed"
         }
-        if (run.deliveryState == "applied") return "read"
+        // A stopped execution is not a failed send. Never offer a retry that could duplicate it.
+        if (run != null && run.isTerminal && run.status != "completed") return null
+        if (messageState == "applied" || run?.deliveryState == "applied") return "read"
+        if (run == null) return messageState?.takeIf { it == "read" || it == "delivered" }
         if (run.deliveryState in setOf("pending", "steering")) return "delivered"
         if (messageState in setOf("pending", "steering")) return "delivered"
-        if (run.executionGeneration != null ||
+        if (messageState == "read" || run.deliveryState == "read" ||
             run.status in setOf(
                 "running", "waiting_for_approval", "waiting_for_input",
                 "waiting_for_computer", "stopping", "completed",
@@ -1207,8 +1244,6 @@ class ConversationStore(
         }
         return "delivered"
     }
-
-    private fun currentState(messageID: String): String? = _state.value.messageStates[messageID]
 
     private fun readingPosition(): JsonObject? {
         if (!cachedReadingPositionLoaded) {
@@ -1229,19 +1264,10 @@ class ConversationStore(
         }
     }
 
-    private fun friendlyError(error: Exception): String {
-        if (error is AgentHttpException && error.status == 401) {
-            return "Authentication required"
-        }
-        val raw = error.message.orEmpty()
-        return when {
-            raw.contains("UnknownHostException", ignoreCase = true) ||
-                raw.contains("ConnectException", ignoreCase = true) ||
-                raw.contains("SocketTimeout", ignoreCase = true) ||
-                raw.contains("Relay", ignoreCase = true) ->
-                if (renderLocale() == "zh-Hans") "暂时无法连接 Mac，请检查网络或中继连接。" else "Unable to reach Mac right now."
-            else -> raw.ifBlank { "Connection unavailable" }
-        }
+    private fun friendlyError(error: Exception): Int = when {
+        error is AgentHttpException && error.status == 401 -> R.string.chat_status_auth
+        error is java.io.IOException -> R.string.connect_unavailable
+        else -> R.string.chat_load_failed
     }
 
     private fun renderLocale(): String = when (Locale.getDefault().language) {

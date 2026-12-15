@@ -167,7 +167,7 @@ fun MemoryScreen(
                 state.memoriesFailure != null && state.memories.isEmpty() -> {
                     EmptyPanel(
                         title = stringResource(R.string.memory_failed),
-                        body = state.memoriesFailure.orEmpty(),
+                        body = stringResource(R.string.connect_transient_failure),
                         action = stringResource(R.string.memory_refresh),
                         onAction = { contextStore.loadMemories() },
                     )
@@ -190,7 +190,16 @@ fun MemoryScreen(
                     }
                     val groups = remember(filtered) { groupMemoriesByFolder(filtered) }
 
+                    val actionFailed = stringResource(R.string.task_hint_failed)
                     Column(modifier = Modifier.fillMaxSize()) {
+                        state.memoriesFailure?.let { failure ->
+                            TextButton(onClick = { contextStore.loadMemories() }) {
+                                val reason = if (failure == com.momoagent.android.remote.ContextFailure.Mutation) {
+                                    actionFailed
+                                } else stringResource(R.string.memory_failed)
+                                Text("$reason · ${stringResource(R.string.memory_refresh)}", color = palette.failure)
+                            }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(end = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -205,7 +214,7 @@ fun MemoryScreen(
                                         val res = contextStore.triggerDream()
                                         res.fold(
                                             onSuccess = { dreamTriggered = true },
-                                            onFailure = { dreamError = it.message },
+                                            onFailure = { dreamError = actionFailed },
                                         )
                                     }
                                 },

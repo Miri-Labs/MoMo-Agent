@@ -25,7 +25,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import com.momoagent.android.remote.desktopShortcut
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -108,7 +113,7 @@ import org.webrtc.EglRenderer
 import org.webrtc.GlRectDrawer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
-import org.webrtc.VideoTrack
+import com.momoagent.android.remote.DesktopVideoFeed
 
 private enum class DesktopPointerMode { Direct, Trackpad, Scroll }
 
@@ -123,7 +128,7 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
     var activeModifiers by remember { mutableStateOf(setOf<String>()) }
     var lastPoint by remember { mutableStateOf(Offset(0.5f, 0.5f)) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var panOffset by remember(showKeyboard) { mutableStateOf(Offset.Zero) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session) {
@@ -157,13 +162,9 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
     fun sendKeyboardText() {
         val value = keyboardText
         if (value.isEmpty()) return
-        if (activeModifiers.isNotEmpty() && value.length == 1 && value[0].code < 128) {
-            val k = if (value == " ") "space" else value.lowercase()
-            emitKey(k)
-        } else {
-            session.sendText(value)
-            activeModifiers = emptySet()
-        }
+        val shortcut = desktopShortcut(value, activeModifiers)
+        if (shortcut != null) session.send(shortcut) else session.sendText(value)
+        activeModifiers = emptySet()
         keyboardText = ""
     }
 
@@ -172,7 +173,9 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         val palette = LocalMoMoPalette.current
-        Column(Modifier.fillMaxSize().background(palette.canvas).safeDrawingPadding().imePadding()) {
+        Box(Modifier.fillMaxSize().background(palette.canvas)
+            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+        Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -217,7 +220,7 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
                 val frameW = state.videoWidth.takeIf { it > 0 } ?: state.picture?.width ?: 16
                 val frameH = state.videoHeight.takeIf { it > 0 } ?: state.picture?.height ?: 9
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    val wide = maxWidth >= 560.dp && maxWidth > maxHeight && !showKeyboard
+                    val wide = maxWidth >= 560.dp && maxWidth > maxHeight
                     val preview: @Composable (Modifier) -> Unit = { modifier ->
                         DesktopViewer(
                             picture = state.picture,
@@ -227,6 +230,7 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
                             frameHeight = frameH,
                             controlling = state.controlling && state.permitted && issue == null,
                             pointerMode = pointerMode,
+                            keyboardOpen = showKeyboard,
                             cursorPoint = lastPoint,
                             zoomScale = zoomScale,
                             panOffset = panOffset,
@@ -283,14 +287,15 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             preview(Modifier.weight(1f, fill = false))
-                            if (!showKeyboard) {
-                                Spacer(Modifier.height(12.dp))
-                                tools()
-                            }
+                            Spacer(Modifier.height(12.dp))
+                            tools()
                         }
                     }
                 }
-                if (showKeyboard && state.controlling && issue == null) {
+            }
+        }
+        if (showKeyboard && state.controlling && state.permitted && state.hasLivePicture && state.failure == null) {
+            Box(Modifier.align(Alignment.BottomCenter).imePadding()) {
                     DockedDesktopKeyboardBar(
                         keyboardText = keyboardText,
                         onTextChange = { keyboardText = it },
@@ -554,12 +559,13 @@ private fun DesktopControls(
 @Composable
 private fun DesktopViewer(
     picture: Bitmap?,
-    videoTrack: VideoTrack?,
+    videoTrack: DesktopVideoFeed?,
     eglBaseContext: EglBase.Context?,
     frameWidth: Int,
     frameHeight: Int,
     controlling: Boolean,
     pointerMode: DesktopPointerMode,
+    keyboardOpen: Boolean,
     cursorPoint: Offset,
     zoomScale: Float,
     panOffset: Offset,
@@ -578,6 +584,7 @@ private fun DesktopViewer(
     }
 
     // Keep live state references so pointerInput(Unit) NEVER cancels mid-gesture on zoom/pan updates.
+    val latestKeyboardOpen by rememberUpdatedState(keyboardOpen)
     val latestControlling by rememberUpdatedState(controlling)
     val latestPointerMode by rememberUpdatedState(pointerMode)
     val latestCursorPoint by rememberUpdatedState(cursorPoint)
@@ -680,7 +687,7 @@ private fun DesktopViewer(
                                 if (!multiTouchUsed) {
                                     multiTouchStartMs = System.currentTimeMillis()
                                     if (dragging && mode == DesktopPointerMode.Direct && isControlling) {
-                                        mapToNormalized(last, curScale, curPan)?.let {
+                                        (mapToNormalized(last, curScale, curPan) ?: latestCursorPoint).let {
                                             latestOnInput(DesktopInputEvent(kind = "mouse_up", x = it.x.toDouble(), y = it.y.toDouble()))
                                         }
                                         dragging = false
@@ -797,7 +804,7 @@ private fun DesktopViewer(
                                     )
                                 } else if (dragging) {
                                     if (mode == DesktopPointerMode.Direct) {
-                                        mapToNormalized(last, curScale, curPan)?.let {
+                                        (mapToNormalized(last, curScale, curPan) ?: latestCursorPoint).let {
                                             latestOnInput(DesktopInputEvent(kind = "mouse_up", x = it.x.toDouble(), y = it.y.toDouble()))
                                         }
                                     }
@@ -857,9 +864,10 @@ private fun DesktopViewer(
                                 continue
                             }
 
+                            if (longPressRightClicked) continue
                             if (!dragging && !panningZoomed && !trackpadDragging && moved.getDistance() > viewConfiguration.touchSlop) {
                                 when {
-                                    mode == DesktopPointerMode.Direct && curScale > 1.02f -> {
+                                    mode == DesktopPointerMode.Direct && (curScale > 1.02f || latestKeyboardOpen) -> {
                                         panningZoomed = true
                                     }
                                     mode == DesktopPointerMode.Trackpad && heldMs >= 320L -> {
@@ -890,7 +898,10 @@ private fun DesktopViewer(
                                 val maxY = size.height * (curScale - 1f) / 2f
                                 curPan = Offset(
                                     (curPan.x + delta.x).coerceIn(-maxX, maxX),
-                                    (curPan.y + delta.y).coerceIn(-maxY, maxY),
+                                    (curPan.y + delta.y).coerceIn(
+                                        -maxY - if (latestKeyboardOpen) size.height * 0.9f else 0f,
+                                        maxY,
+                                    ),
                                 )
                                 latestOnTransformChange(curScale, curPan)
                             } else if (trackpadDragging || (dragging && mode == DesktopPointerMode.Trackpad)) {
@@ -948,8 +959,8 @@ private fun DesktopViewer(
 private class WebRtcTextureViewRenderer(context: Context) : TextureView(context),
     TextureView.SurfaceTextureListener, VideoSink {
     private val eglRenderer = EglRenderer("MoMoDesktopTexture")
-    private var initialized = false
-    private var released = false
+    @Volatile private var initialized = false
+    @Volatile private var released = false
 
     init {
         surfaceTextureListener = this
@@ -957,9 +968,9 @@ private class WebRtcTextureViewRenderer(context: Context) : TextureView(context)
 
     fun init(sharedContext: EglBase.Context) {
         if (initialized || released) return
-        initialized = true
         eglRenderer.init(sharedContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
         eglRenderer.setMirror(false)
+        initialized = true
         if (isAvailable && surfaceTexture != null) {
             eglRenderer.createEglSurface(surfaceTexture)
             if (width > 0 && height > 0) {
@@ -1012,42 +1023,23 @@ private class WebRtcTextureViewRenderer(context: Context) : TextureView(context)
 
 @Composable
 private fun WebRtcVideoSurface(
-    videoTrack: VideoTrack,
+    videoTrack: DesktopVideoFeed,
     eglBaseContext: EglBase.Context,
     modifier: Modifier = Modifier,
 ) {
-    var boundTrack by remember { mutableStateOf<VideoTrack?>(null) }
-    var rendererRef by remember { mutableStateOf<WebRtcTextureViewRenderer?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            rendererRef?.let { view ->
-                boundTrack?.removeSink(view)
-                runCatching { view.release() }
-            }
-            boundTrack = null
-            rendererRef = null
-        }
+    val context = LocalContext.current
+    val renderer = remember(context, eglBaseContext) { WebRtcTextureViewRenderer(context) }
+    DisposableEffect(renderer) {
+        renderer.init(eglBaseContext)
+        onDispose { renderer.release() }
     }
-
-    AndroidView(
-        factory = { ctx ->
-            WebRtcTextureViewRenderer(ctx).apply {
-                init(eglBaseContext)
-                videoTrack.addSink(this)
-                boundTrack = videoTrack
-                rendererRef = this
-            }
-        },
-        update = { view ->
-            if (boundTrack !== videoTrack) {
-                boundTrack?.removeSink(view)
-                videoTrack.addSink(view)
-                boundTrack = videoTrack
-            }
-        },
-        modifier = modifier,
-    )
+    DisposableEffect(videoTrack, renderer) {
+        videoTrack.attach(renderer)
+        onDispose { videoTrack.detach(renderer) }
+    }
+    androidx.compose.runtime.key(renderer) {
+        AndroidView(factory = { renderer }, modifier = modifier)
+    }
 }
 
 private fun fittedRect(width: Int, height: Int, container: IntSize): Rect {

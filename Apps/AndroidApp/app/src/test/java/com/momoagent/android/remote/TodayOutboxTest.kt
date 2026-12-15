@@ -5,6 +5,8 @@ import com.momoagent.android.data.AgentConnection
 import com.momoagent.android.data.TodayTodoItem
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -193,6 +195,81 @@ class TodayOutboxTest {
             val finalTodo = store.state.value.edition!!.todos.single()
             assertEquals("srv-99", finalTodo.id)
             assertTrue(finalTodo.completed)
+        } finally {
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun restoredYesterdayAdvancesAndEmptyTodaySharesNeighborFetchWithSelection() = runBlocking {
+        val cache = File(tempDir.root, "today.json")
+        cache.writeText("""{"todayDay":"2026-10-29","editions":{"2026-10-29":{"day":"2026-10-29"}}}""")
+        val server = MockWebServer()
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val day = request.requestUrl?.queryParameter("day")
+                if (day != null) release.await(3, TimeUnit.SECONDS)
+                return MockResponse().setBody(
+                    """{"day":"${day ?: "2026-10-31"}","available_days":["2026-10-30","2026-10-29"]}""",
+                )
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val conn = AgentConnection("ws", "asst", "inst", base, "$base/context")
+            val store = TodayStore(AgentApi(), scope, { conn }, "cred", cache)
+            waitUntil { store.state.value.selectedDay == "2026-10-29" }
+            store.refresh()
+            assertEquals("/momo/v1/briefing/edition", server.takeRequest(2, TimeUnit.SECONDS)?.path)
+            waitUntil { store.state.value.todayDay == "2026-10-31" }
+            assertEquals(listOf("2026-10-31", "2026-10-30", "2026-10-29"), store.state.value.pagerDays)
+            val neighbor = server.takeRequest(2, TimeUnit.SECONDS)
+            assertEquals("1", neighbor?.getHeader("X-MoMo-Prefetch"))
+            assertEquals("2026-10-30", neighbor?.requestUrl?.queryParameter("day"))
+            store.selectDay("2026-10-30")
+            waitUntil { store.state.value.selectedDay == "2026-10-30" }
+            release.countDown()
+            waitUntil { store.state.value.edition?.day == "2026-10-30" }
+            store.selectDay("2026-10-31")
+            waitUntil { store.state.value.edition?.day == "2026-10-31" }
+            assertEquals(2, server.requestCount)
+        } finally {
+            release.countDown()
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun earlyEditFollowsRestoredQueueAndPermanentFailuresDoNotBlockReplay() = runBlocking {
+        val cache = File(tempDir.root, "queue.json")
+        cache.writeText(
+            """{"outbox":[{"kind":"toggle"},{"kind":"dismiss","itemID":"gone"},
+                {"kind":"add","id":"stable-key","title":"Older"}]}""",
+        )
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(422))
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setBody("{}"))
+        server.enqueue(MockResponse().setBody("{}"))
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val conn = AgentConnection("ws", "asst", "inst", base, "$base/context")
+            val store = TodayStore(AgentApi(), scope, { conn }, "cred", cache)
+            store.addTodo("work", "Newer")
+            assertTrue(server.takeRequest(2, TimeUnit.SECONDS)?.path.orEmpty().endsWith("/dismiss"))
+            assertEquals("stable-key", server.takeRequest(2, TimeUnit.SECONDS)?.getHeader("Idempotency-Key"))
+            store.flushOutbox()
+            assertEquals("stable-key", server.takeRequest(2, TimeUnit.SECONDS)?.getHeader("Idempotency-Key"))
+            assertTrue(server.takeRequest(2, TimeUnit.SECONDS)?.body?.readUtf8().orEmpty().contains("Newer"))
+            assertEquals(0, store.state.value.pendingOutboxCount)
+            assertTrue(cache.readText().contains("\"outbox\":[]"))
         } finally {
             scope.cancel()
             server.shutdown()

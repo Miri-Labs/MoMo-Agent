@@ -56,11 +56,17 @@ data class ConnectionRoute(
             val scheme = uri.scheme?.lowercase() ?: return null
             val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
             val kind = classifyRoute(trimmedBase, network)
-            if (!keepsItsHost(scheme, host, kind, network, relayCode, tlsSHA256)) return null
+            if (!keepsItsHost(scheme, host, uri.port, kind, network, relayCode, tlsSHA256)) return null
             val portPart = if (uri.port != -1) ":${uri.port}" else ""
             val canonicalID = "${kind.name.lowercase()}:$scheme://$host$portPart"
             val resolvedData = dataURL?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
                 ?: "$trimmedBase/context"
+            if (kind == ConnectionRouteKind.Tailnet) {
+                val data = runCatching { URI(resolvedData) }.getOrNull() ?: return null
+                val dataScheme = data.scheme?.lowercase() ?: return null
+                val dataHost = data.host ?: return null
+                if (!keepsItsHost(dataScheme, dataHost, data.port, kind, network, relayCode, tlsSHA256)) return null
+            }
             return ConnectionRoute(
                 id = canonicalID,
                 baseURL = trimmedBase,
@@ -88,6 +94,7 @@ data class ConnectionRoute(
         private fun keepsItsHost(
             scheme: String,
             host: String,
+            port: Int,
             kind: ConnectionRouteKind,
             network: String?,
             relayCode: String?,
@@ -97,7 +104,8 @@ data class ConnectionRoute(
                 (scheme == "https" || (scheme == "http" && PairingCode.isLoopback(host))) &&
                     RelayCipher.isValidRelayCode(relayCode)
             ConnectionRouteKind.Tailnet ->
-                scheme == "https" || (scheme == "http" && network == "tailscale")
+                scheme == "https" || (scheme == "http" && network == "tailscale" &&
+                    PairingCode.isTailnetHost(host) && port == 8767)
             ConnectionRouteKind.Lan ->
                 scheme == "https" && (network != "lan" || tlsSHA256?.matches(Regex("[0-9a-f]{64}")) == true)
             ConnectionRouteKind.Loopback -> scheme == "http" || scheme == "https"

@@ -64,19 +64,14 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.momoagent.android.R
-import com.momoagent.android.data.ConnectorsStatusSnapshot
 import com.momoagent.android.data.MacSpeechSettings
 import com.momoagent.android.data.TranscriptionStatusResponse
 import com.momoagent.android.data.VoiceprintProfile
-import com.momoagent.android.remote.VoiceDictationRecorder
+import android.content.ActivityNotFoundException
+import androidx.lifecycle.viewmodel.compose.viewModel as settingsViewModel
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-
 @Composable
 internal fun SubSettingsTopBar(
     title: String,
@@ -108,8 +103,10 @@ fun MacSpeechSettingsScreen(
     BackHandler(onBack = onBack)
     val palette = LocalMoMoPalette.current
     val scope = rememberCoroutineScope()
+    val requests = remember(viewModel, scope) { SettingsRequests(viewModel, scope) }
     val saved = viewModel.storedPairing
     var loading by remember { mutableStateOf(true) }
+    val context = LocalContext.current
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<TranscriptionStatusResponse?>(null) }
@@ -117,48 +114,36 @@ fun MacSpeechSettingsScreen(
     var hotwordsText by remember { mutableStateOf("") }
 
     fun reload() {
-        val pair = saved ?: return
+        if (saving) return
         loading = true
         error = null
-        scope.launch {
-            try {
-                val (st, cfg) = withContext(Dispatchers.IO) {
-                    val s = runCatching { viewModel.api.transcriptionStatus(pair.connection, pair.credential) }.getOrNull()
-                    val c = viewModel.api.speechSettings(pair.connection, pair.credential)
-                    s to c
-                }
-                status = st
-                settings = cfg
-                hotwordsText = cfg.customHotwords.joinToString(", ")
-                loading = false
-            } catch (e: Exception) {
-                error = e.message
-                loading = false
-            }
+        requests.launch({ error = context.getString(it); loading = false }) {
+            val st = speech()
+            status = st
+            settings = st.settings
+            hotwordsText = st.settings.customHotwords.joinToString(", ")
+            loading = false
         }
     }
 
     fun applySettings(next: MacSpeechSettings) {
-        val pair = saved ?: return
+        if (saving || loading) return
         saving = true
         error = null
-        settings = next
-        scope.launch {
-            try {
-                val updated = withContext(Dispatchers.IO) {
-                    viewModel.api.updateSpeechSettings(pair.connection, pair.credential, next)
-                }
-                settings = updated
-                hotwordsText = updated.customHotwords.joinToString(", ")
-            } catch (e: Exception) {
-                error = e.message
-            } finally {
-                saving = false
-            }
+        requests.launch({
+            error = context.getString(it)
+            settings = status?.settings
+            saving = false
+        }) {
+            val updated = save(next)
+            status = status?.copy(settings = updated)
+            settings = updated
+            hotwordsText = updated.customHotwords.joinToString(", ")
+            saving = false
         }
     }
 
-    LaunchedEffect(saved) { reload() }
+    LaunchedEffect(saved?.credential) { reload() }
 
     Column(
         modifier = Modifier
@@ -169,7 +154,7 @@ fun MacSpeechSettingsScreen(
             title = stringResource(R.string.settings_mac_speech),
             onBack = onBack,
             trailing = {
-                IconButton(onClick = ::reload) {
+                IconButton(onClick = ::reload, enabled = !loading && !saving) {
                     Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.memory_refresh), tint = palette.ink)
                 }
             },
@@ -218,7 +203,7 @@ fun MacSpeechSettingsScreen(
                                 Text(stringResource(R.string.speech_auto_transcribe), style = MoMoType.menu, color = palette.ink, modifier = Modifier.weight(1f))
                                 Switch(
                                     checked = !cfg.paused,
-                                    enabled = !saving,
+                                    enabled = !saving && !loading,
                                     onCheckedChange = { applySettings(cfg.copy(paused = !it)) },
                                 )
                             }
@@ -227,6 +212,7 @@ fun MacSpeechSettingsScreen(
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 listOf("auto" to "Auto", "zh" to "中文", "en" to "English", "ja" to "日本語", "ko" to "한국어").forEach { (code, label) ->
                                     FilterChip(
+                                        enabled = !saving && !loading,
                                         selected = cfg.languageHint == code,
                                         onClick = { applySettings(cfg.copy(languageHint = code)) },
                                         label = { Text(label, style = MoMoType.caption) },
@@ -248,7 +234,7 @@ fun MacSpeechSettingsScreen(
                                         val words = hotwordsText.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
                                         applySettings(cfg.copy(customHotwords = words))
                                     },
-                                    enabled = !saving,
+                                    enabled = !saving && !loading,
                                 ) {
                                     Text(stringResource(R.string.manual_save))
                                 }
@@ -263,6 +249,7 @@ fun MacSpeechSettingsScreen(
                                         stringResource(R.string.speech_retention_days, days)
                                     }
                                     FilterChip(
+                                        enabled = !saving && !loading,
                                         selected = cfg.audioRetentionDays == days,
                                         onClick = { applySettings(cfg.copy(audioRetentionDays = days)) },
                                         label = { Text(label, style = MoMoType.caption) },
@@ -276,6 +263,7 @@ fun MacSpeechSettingsScreen(
                                 color = palette.muted,
                             )
                             Slider(
+                                enabled = !saving && !loading,
                                 value = cfg.vadThreshold.toFloat().coerceIn(0.15f, 0.85f),
                                 onValueChange = { settings = cfg.copy(vadThreshold = it.toDouble()) },
                                 onValueChangeFinished = { settings?.let(::applySettings) },
@@ -287,6 +275,7 @@ fun MacSpeechSettingsScreen(
                                 color = palette.muted,
                             )
                             Slider(
+                                enabled = !saving && !loading,
                                 value = cfg.speakerLockThreshold.toFloat().coerceIn(0.40f, 0.80f),
                                 onValueChange = { settings = cfg.copy(speakerLockThreshold = it.toDouble()) },
                                 onValueChangeFinished = { settings?.let(::applySettings) },
@@ -311,6 +300,7 @@ fun SpeakerProfilesScreen(
     val palette = LocalMoMoPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val requests = remember(viewModel, scope) { SettingsRequests(viewModel, scope) }
     val saved = viewModel.storedPairing
     val playback = viewModel.audioPlayback
     val playbackState = if (playback != null) {
@@ -329,55 +319,39 @@ fun SpeakerProfilesScreen(
     var busyMessage by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var recordingForProfileID by remember { mutableStateOf<String?>(null) }
-    val recorder = remember(context) { VoiceDictationRecorder(context) }
+    var starting by remember { mutableStateOf(false) }
 
-    DisposableEffect(recorder) {
+    DisposableEffect(requests) {
         onDispose {
-            recorder.cancel()
+            requests.cancelSample()
             playback?.stop()
         }
     }
 
     fun reload() {
-        val pair = saved ?: return
         loading = true
         error = null
-        scope.launch {
-            try {
-                val list = withContext(Dispatchers.IO) {
-                    viewModel.api.voiceprintProfiles(pair.connection, pair.credential, compact = false)
-                }
-                profiles = list
-                selected = selected?.let { cur -> list.firstOrNull { it.id == cur.id } }
-                loading = false
-            } catch (e: Exception) {
-                error = e.message
-                loading = false
-            }
+        requests.launch({ error = context.getString(it); loading = false }) {
+            val list = requests.profiles()
+            profiles = list
+            selected = selected?.let { cur -> list.firstOrNull { it.id == cur.id } }
+            loading = false
         }
     }
 
     fun finishSampleRecording(profileID: String) {
-        val pair = saved ?: return
-        val bytes = recorder.stopAndReadBytes()
         recordingForProfileID = null
-        if (bytes == null || bytes.isEmpty()) {
-            error = context.getString(R.string.chat_voice_too_short)
-            return
-        }
         busyMessage = context.getString(R.string.speakers_enrolling)
         error = null
-        scope.launch {
-            try {
-                val enrolled = withContext(Dispatchers.IO) {
-                    viewModel.api.enrollVoiceprintSample(pair.connection, pair.credential, profileID, bytes)
-                }
-                selected = enrolled.profile
+        requests.launch({ error = context.getString(it); busyMessage = null }) {
+            val enrolled = enroll(profileID)
+            if (enrolled == null) {
+                error = context.getString(R.string.chat_voice_too_short)
+                busyMessage = null
+            } else {
+                if (selected?.id == profileID) selected = enrolled
                 busyMessage = context.getString(R.string.speakers_enrolled_ok)
                 reload()
-            } catch (e: Exception) {
-                error = e.message
-                busyMessage = null
             }
         }
     }
@@ -386,14 +360,14 @@ fun SpeakerProfilesScreen(
         if (!granted) error = context.getString(R.string.chat_voice_permission_denied)
     }
 
-    LaunchedEffect(saved) { reload() }
+    LaunchedEffect(saved?.credential) { reload() }
 
     Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
         SubSettingsTopBar(
             title = selected?.name ?: stringResource(R.string.settings_speakers),
             onBack = {
                 if (selected != null) {
-                    recorder.cancel()
+                    requests.cancelSample()
                     recordingForProfileID = null
                     selected = null
                 } else {
@@ -433,6 +407,7 @@ fun SpeakerProfilesScreen(
                         )
                         val isRec = recordingForProfileID == active.id
                         Button(
+                            enabled = !starting,
                             onClick = {
                                 if (isRec) {
                                     finishSampleRecording(active.id)
@@ -442,14 +417,14 @@ fun SpeakerProfilesScreen(
                                     if (!granted) {
                                         micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     } else {
-                                        runCatching {
-                                            recorder.start(onMaxDurationReached = {
-                                                scope.launch {
-                                                    if (recordingForProfileID == active.id) finishSampleRecording(active.id)
-                                                }
-                                            })
-                                            recordingForProfileID = active.id
-                                        }.onFailure { error = it.message }
+                                        starting = true
+                                        requests.launch({ error = context.getString(R.string.chat_voice_failed); starting = false }) {
+                                            startSample {
+                                                if (recordingForProfileID == active.id) finishSampleRecording(active.id)
+                                            }
+                                            starting = false
+                                            if (selected?.id == active.id) recordingForProfileID = active.id else cancelSample()
+                                        }
                                     }
                                 }
                             },
@@ -490,12 +465,7 @@ fun SpeakerProfilesScreen(
                                     if (sample.hasClip && playback != null && saved != null) {
                                         IconButton(onClick = {
                                             playback.togglePlayBytes(key, active.name) {
-                                                viewModel.api.downloadVoiceprintSampleAudio(
-                                                    saved.connection,
-                                                    saved.credential,
-                                                    active.id,
-                                                    sample.id,
-                                                )
+                                                requests.sampleAudio(active.id, sample.id)
                                             }
                                         }) {
                                             Icon(
@@ -506,14 +476,9 @@ fun SpeakerProfilesScreen(
                                         }
                                     }
                                     IconButton(onClick = {
-                                        val pair = saved ?: return@IconButton
-                                        scope.launch {
-                                            runCatching {
-                                                withContext(Dispatchers.IO) {
-                                                    viewModel.api.deleteVoiceprintSample(pair.connection, pair.credential, active.id, sample.id)
-                                                }
-                                                reload()
-                                            }.onFailure { error = it.message }
+                                        requests.launch({ error = context.getString(it) }) {
+                                            deleteSample(active.id, sample.id)
+                                            reload()
                                         }
                                     }) {
                                         Icon(Icons.Filled.DeleteOutline, null, tint = palette.failure)
@@ -524,15 +489,12 @@ fun SpeakerProfilesScreen(
                         if (!active.isOwner) {
                             HorizontalDivider(color = palette.line)
                             TextButton(onClick = {
-                                val pair = saved ?: return@TextButton
-                                scope.launch {
-                                    runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            viewModel.api.deleteVoiceprintProfile(pair.connection, pair.credential, active.id)
-                                        }
-                                        selected = null
-                                        reload()
-                                    }.onFailure { error = it.message }
+                                requests.launch({ error = context.getString(it) }) {
+                                    deleteProfile(active.id)
+                                    cancelSample()
+                                    recordingForProfileID = null
+                                    selected = null
+                                    reload()
                                 }
                             }) {
                                 Text(stringResource(R.string.speakers_delete_profile), color = palette.failure)
@@ -547,20 +509,10 @@ fun SpeakerProfilesScreen(
             } else {
                 OutlinedButton(
                     onClick = {
-                        val pair = saved ?: return@OutlinedButton
                         busyMessage = context.getString(R.string.speakers_rematching)
                         error = null
-                        scope.launch {
-                            try {
-                                val summary = withContext(Dispatchers.IO) {
-                                    viewModel.api.rematchVoiceprints(pair.connection, pair.credential)
-                                }
-                                busyMessage = context.getString(R.string.speakers_rematch_done, summary.updatedSpans)
-                                viewModel.contextStore?.loadSources()
-                            } catch (e: Exception) {
-                                error = e.message
-                                busyMessage = null
-                            }
+                        requests.launch({ error = context.getString(it); busyMessage = null }) {
+                            busyMessage = context.getString(R.string.speakers_rematch_done, rematch())
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -614,22 +566,14 @@ fun SpeakerProfilesScreen(
             confirmLabel = stringResource(R.string.manual_save),
             dismissLabel = stringResource(R.string.settings_cancel),
             onConfirm = {
-                val pair = saved ?: return@GlassDialog
                 val trimmed = newName.trim()
                 if (trimmed.isEmpty()) return@GlassDialog
                 showCreate = false
-                scope.launch {
-                    try {
-                        val created = withContext(Dispatchers.IO) {
-                            viewModel.api.createVoiceprintProfile(pair.connection, pair.credential, name = trimmed, isOwner = newIsOwner)
-                        }
-                        newName = ""
-                        newIsOwner = false
-                        selected = created
-                        reload()
-                    } catch (e: Exception) {
-                        error = e.message
-                    }
+                requests.launch({ error = context.getString(it) }) {
+                    selected = create(trimmed, newIsOwner)
+                    newName = ""
+                    newIsOwner = false
+                    reload()
                 }
             },
         ) {
@@ -659,74 +603,32 @@ fun ConnectorsScreen(
     BackHandler(onBack = onBack)
     val palette = LocalMoMoPalette.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val saved = viewModel.storedPairing
-    var loading by remember { mutableStateOf(true) }
-    var snapshot by remember { mutableStateOf<ConnectorsStatusSnapshot?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val connectors = settingsViewModel { ConnectorSettings(viewModel) }
+    val snapshot = connectors.snapshot
+    val busy = connectors.busy
     var showKeyDialog by rememberSaveable { mutableStateOf(false) }
-    var apiKeyInput by rememberSaveable { mutableStateOf("") }
+    var apiKeyInput by remember { mutableStateOf("") }
 
-    fun reload() {
-        val pair = saved ?: return
-        loading = true
-        error = null
-        scope.launch {
-            try {
-                val res = withContext(Dispatchers.IO) {
-                    viewModel.api.connectorsStatus(pair.connection, pair.credential)
-                }
-                snapshot = res
-                loading = false
-            } catch (e: Exception) {
-                error = e.message
-                loading = false
-            }
+    LaunchedEffect(viewModel.storedPairing?.credential) { connectors.reload() }
+    LaunchedEffect(connectors.authorizationUrl) {
+        val url = connectors.authorizationUrl ?: return@LaunchedEffect
+        val opened = try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
         }
+        connectors.browserOpened(opened)
     }
-
-    fun startOAuth(provider: String) {
-        val pair = saved ?: return
-        busy = true
-        error = null
-        scope.launch {
-            try {
-                val authUrl = withContext(Dispatchers.IO) {
-                    viewModel.api.startEmailConnectorOAuth(pair.connection, pair.credential, provider)
-                }
-                if (authUrl.isNotBlank()) {
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, authUrl.toUri())) }
-                    notice = context.getString(R.string.connectors_oauth_opened)
-                    repeat(12) {
-                        delay(4_000L)
-                        val check = runCatching {
-                            withContext(Dispatchers.IO) { viewModel.api.checkEmailConnectorOAuth(pair.connection, pair.credential) }
-                        }.getOrNull()
-                        if (check != null && check.connected) {
-                            notice = context.getString(R.string.connectors_connected)
-                            reload()
-                            return@launch
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                error = e.message
-            } finally {
-                busy = false
-            }
-        }
-    }
-
-    LaunchedEffect(saved) { reload() }
 
     Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
         SubSettingsTopBar(
             title = stringResource(R.string.settings_connectors),
             onBack = onBack,
             trailing = {
-                IconButton(onClick = ::reload) {
+                IconButton(onClick = connectors::reload, enabled = !busy) {
                     Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.memory_refresh), tint = palette.ink)
                 }
             },
@@ -738,9 +640,9 @@ fun ConnectorsScreen(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            error?.let { Text(it, style = MoMoType.caption, color = palette.failure) }
-            notice?.let { Text(it, style = MoMoType.caption, color = palette.muted) }
-            if (loading && snapshot == null) {
+            connectors.error?.let { Text(stringResource(it), style = MoMoType.caption, color = palette.failure) }
+            connectors.notice?.let { Text(stringResource(it), style = MoMoType.caption, color = palette.muted) }
+            if (busy && snapshot == null) {
                 Box(Modifier.fillMaxWidth().padding(40.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.muted)
                 }
@@ -761,7 +663,7 @@ fun ConnectorsScreen(
                                 color = palette.muted,
                             )
                             email.lastError?.takeIf { it.isNotBlank() }?.let {
-                                Text(it, style = MoMoType.caption, color = palette.failure)
+                                Text(stringResource(R.string.task_hint_failed), style = MoMoType.caption, color = palette.failure)
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (!email.hasApiKey) {
@@ -769,10 +671,10 @@ fun ConnectorsScreen(
                                         Text(stringResource(R.string.connectors_set_api_key))
                                     }
                                 } else if (!email.connected) {
-                                    Button(onClick = { startOAuth("gmail") }, enabled = !busy) {
+                                    Button(onClick = { connectors.startOAuth("gmail") }, enabled = !busy) {
                                         Text("Gmail")
                                     }
-                                    OutlinedButton(onClick = { startOAuth("outlook") }, enabled = !busy) {
+                                    OutlinedButton(onClick = { connectors.startOAuth("outlook") }, enabled = !busy) {
                                         Text("Outlook")
                                     }
                                     TextButton(onClick = { showKeyDialog = true }, enabled = !busy) {
@@ -780,41 +682,13 @@ fun ConnectorsScreen(
                                     }
                                 } else {
                                     Button(
-                                        onClick = {
-                                            val pair = saved ?: return@Button
-                                            busy = true
-                                            scope.launch {
-                                                try {
-                                                    val err = withContext(Dispatchers.IO) {
-                                                        viewModel.api.syncConnector(pair.connection, pair.credential, "email")
-                                                    }
-                                                    if (!err.isNullOrBlank()) error = err else notice = context.getString(R.string.connectors_synced)
-                                                    reload()
-                                                } catch (e: Exception) {
-                                                    error = e.message
-                                                } finally {
-                                                    busy = false
-                                                }
-                                            }
-                                        },
+                                        onClick = { connectors.sync("email") },
                                         enabled = !busy,
                                     ) {
                                         Text(stringResource(R.string.connectors_sync_now))
                                     }
                                     TextButton(
-                                        onClick = {
-                                            val pair = saved ?: return@TextButton
-                                            busy = true
-                                            scope.launch {
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        viewModel.api.disconnectConnector(pair.connection, pair.credential, "email")
-                                                    }
-                                                    reload()
-                                                }.onFailure { error = it.message }
-                                                busy = false
-                                            }
-                                        },
+                                        onClick = { connectors.disconnect("email") },
                                         enabled = !busy,
                                     ) {
                                         Text(stringResource(R.string.connectors_disconnect), color = palette.failure)
@@ -838,46 +712,18 @@ fun ConnectorsScreen(
                                 color = palette.muted,
                             )
                             feishu.lastError?.takeIf { it.isNotBlank() }?.let {
-                                Text(it, style = MoMoType.caption, color = palette.failure)
+                                Text(stringResource(R.string.task_hint_failed), style = MoMoType.caption, color = palette.failure)
                             }
                             if (feishu.connected) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
-                                        onClick = {
-                                            val pair = saved ?: return@Button
-                                            busy = true
-                                            scope.launch {
-                                                try {
-                                                    val err = withContext(Dispatchers.IO) {
-                                                        viewModel.api.syncConnector(pair.connection, pair.credential, "feishu")
-                                                    }
-                                                    if (!err.isNullOrBlank()) error = err else notice = context.getString(R.string.connectors_synced)
-                                                    reload()
-                                                } catch (e: Exception) {
-                                                    error = e.message
-                                                } finally {
-                                                    busy = false
-                                                }
-                                            }
-                                        },
+                                        onClick = { connectors.sync("feishu") },
                                         enabled = !busy,
                                     ) {
                                         Text(stringResource(R.string.connectors_sync_now))
                                     }
                                     TextButton(
-                                        onClick = {
-                                            val pair = saved ?: return@TextButton
-                                            busy = true
-                                            scope.launch {
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        viewModel.api.disconnectConnector(pair.connection, pair.credential, "feishu")
-                                                    }
-                                                    reload()
-                                                }.onFailure { error = it.message }
-                                                busy = false
-                                            }
-                                        },
+                                        onClick = { connectors.disconnect("feishu") },
                                         enabled = !busy,
                                     ) {
                                         Text(stringResource(R.string.connectors_disconnect), color = palette.failure)
@@ -895,30 +741,21 @@ fun ConnectorsScreen(
 
     if (showKeyDialog) {
         GlassDialog(
-            onDismiss = { showKeyDialog = false },
+            onDismiss = { showKeyDialog = false; apiKeyInput = "" },
             title = stringResource(R.string.connectors_set_api_key),
             confirmLabel = stringResource(R.string.manual_save),
             dismissLabel = stringResource(R.string.settings_cancel),
             onConfirm = {
-                val pair = saved ?: return@GlassDialog
                 val key = apiKeyInput.trim()
                 if (key.isEmpty()) return@GlassDialog
                 showKeyDialog = false
-                busy = true
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            viewModel.api.updateEmailConnectorKey(pair.connection, pair.credential, key)
-                        }
-                        apiKeyInput = ""
-                        reload()
-                    }.onFailure { error = it.message }
-                    busy = false
-                }
+                apiKeyInput = ""
+                connectors.updateKey(key)
             },
         ) {
             OutlinedTextField(
                 value = apiKeyInput,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 onValueChange = { apiKeyInput = it },
                 placeholder = { Text("Composio API Key") },
                 singleLine = true,
@@ -937,12 +774,13 @@ fun StorageUsageScreen(
     BackHandler(onBack = onBack)
     val palette = LocalMoMoPalette.current
     val scope = rememberCoroutineScope()
+    val requests = remember(viewModel, scope) { SettingsRequests(viewModel, scope) }
     var stats by remember { mutableStateOf<AppViewModel.LocalStorageStats?>(null) }
+    var error by remember { mutableStateOf<Int?>(null) }
 
     fun refresh() {
-        scope.launch {
-            stats = withContext(Dispatchers.IO) { viewModel.computeLocalStorageStats() }
-        }
+        error = null
+        requests.launch({ error = it }) { stats = storage() }
     }
 
     LaunchedEffect(Unit) { refresh() }
@@ -965,7 +803,10 @@ fun StorageUsageScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val s = stats
-            if (s == null) {
+            val failure = error
+            if (failure != null) {
+                Text(stringResource(failure), style = MoMoType.caption, color = palette.failure)
+            } else if (s == null) {
                 Box(Modifier.fillMaxWidth().padding(40.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.muted)
                 }

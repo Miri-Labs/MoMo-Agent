@@ -2,24 +2,47 @@ package com.momoagent.android.remote
 
 import com.momoagent.android.data.AgentApi
 import com.momoagent.android.data.AgentConnection
-import com.momoagent.android.data.AgentHttpException
+import com.momoagent.android.data.AudioChunkBatchStatusResponse
 import com.momoagent.android.data.ChunkLedgerStore
 import com.momoagent.android.data.LocalAudioChunk
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+internal fun applyVerifiedStatuses(
+    ledger: ChunkLedgerStore,
+    chunks: List<LocalAudioChunk>,
+    response: AudioChunkBatchStatusResponse,
+): Boolean {
+    // Older servers cannot prove file presence. Neither requeue nor authorize deletion.
+    if (!response.filesVerified) return false
+    val entries = response.statuses.mapKeys { it.key.lowercase() }
+    var settled = false
+    for (chunk in chunks) {
+        val entry = entries[chunk.chunkID.lowercase()]
+        val verified = entry != null && entry.uploaded && entry.verifiedSourceID == chunk.sourceID &&
+            entry.sha256.equals(chunk.sha256, ignoreCase = true)
+        val status = if (verified) entry?.transcriptionStatus ?: "pending" else "pending"
+        ledger.updateTranscriptionStatus(chunk.chunkID, status, verified)
+        if (status == "done" || status == "silent") settled = true
+    }
+    return settled
+}
 
 data class AudioUploadState(
     val pendingCount: Int = 0,
@@ -57,16 +80,25 @@ class AudioUploadCoordinator(
     private var fastLinkProven = false
     private var lastStatusCheckAtMs = 0L
 
+    private val retryRequested = AtomicBoolean()
+
     fun start() {
         if (loopJob?.isActive == true) {
-            wake()
+            wake(resetBackoff = false)
             return
         }
+        val previous = loopJob
         loopJob = scope.launch(Dispatchers.IO) {
-            refreshCounts()
+            previous?.join()
+            var verification: Job? = null
             while (isActive) {
-                runUploadPass()
-                verifyUnsettledChunks()
+                guardPass {
+                    if (retryRequested.getAndSet(false)) ledger.resetRetryDeadlines()
+                    runUploadPass()
+                }
+                if (verification?.isActive != true) {
+                    verification = launch { guardPass { verifyUnsettledChunks() } }
+                }
                 val idle = _state.value.pendingCount == 0 && _state.value.unsettledCount == 0
                 val sleepMs = if (idle) IDLE_POLL_MS else ACTIVE_POLL_MS
                 withTimeoutOrNull(sleepMs) { wakeSignal.receive() }
@@ -74,13 +106,28 @@ class AudioUploadCoordinator(
         }
     }
 
+    private suspend fun guardPass(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            _state.update { it.copy(lastError = ledger.uploadFailureMessage) }
+        }
+    }
+
     fun stop() {
         loopJob?.cancel()
-        loopJob = null
         _state.update { it.copy(isUploading = false) }
     }
 
-    fun wake() {
+    suspend fun stopAndAwait() {
+        stop()
+        loopJob?.join()
+    }
+
+    fun wake(resetBackoff: Boolean = true) {
+        if (resetBackoff) retryRequested.set(true)
         wakeSignal.trySend(Unit)
     }
 
@@ -99,7 +146,8 @@ class AudioUploadCoordinator(
         try {
             if (canBatch) {
                 val batch = selectBatch(ready)
-                val items = loadBytes(batch)
+                val items = batch.mapNotNull { chunk -> loadBytes(chunk)?.let { chunk to it } }
+                if (items.size != batch.size) firstBlockingError = ledger.uploadFailureMessage
                 if (items.isNotEmpty()) {
                     val started = System.nanoTime()
                     try {
@@ -133,19 +181,19 @@ class AudioUploadCoordinator(
                     } catch (error: Exception) {
                         fastLinkProven = false
                         hitTransportOutage = true
-                        val errMsg = error.message ?: "Batch upload failed"
+                        val errMsg = ledger.uploadFailureMessage
                         firstBlockingError = firstBlockingError ?: errMsg
-                        batch.forEach { scheduleRetry(it, errMsg) }
+                        items.forEach { (chunk, _) -> scheduleRetry(chunk, errMsg) }
                     }
                 }
             } else {
                 for (chunk in ready) {
-                    val file = File(chunk.filePath)
-                    if (!file.exists()) {
-                        ledger.markMissing(chunk.chunkID, "Missing local file")
+                    currentCoroutineContext().ensureActive()
+                    val bytes = loadBytes(chunk)
+                    if (bytes == null) {
+                        firstBlockingError = ledger.uploadFailureMessage
                         continue
                     }
-                    val bytes = file.readBytes()
                     val started = System.nanoTime()
                     try {
                         val res = api.uploadAudioChunk(conn, credential, chunk.toUploadMeta(), bytes)
@@ -175,26 +223,26 @@ class AudioUploadCoordinator(
                     } catch (error: Exception) {
                         fastLinkProven = false
                         hitTransportOutage = true
-                        val errMsg = error.message ?: "Upload failed"
+                        val errMsg = ledger.uploadFailureMessage
                         firstBlockingError = firstBlockingError ?: errMsg
                         scheduleRetry(chunk, errMsg)
-                        if (error is AgentHttpException && error.status == 401) break
                         break
                     }
                 }
             }
-        } finally {
-            val nextPending = ledger.pendingCount()
-            val nextUnsettled = ledger.uploadedUnsettled(24).size
+            refreshCounts()
             _state.update { current ->
                 current.copy(
-                    pendingCount = nextPending,
-                    unsettledCount = nextUnsettled,
-                    isUploading = false,
                     fastLinkMode = fastLinkProven,
-                    lastError = if (!hitTransportOutage && firstBlockingError == null) null else (firstBlockingError ?: current.lastError),
+                    lastError = when {
+                        hitTransportOutage || firstBlockingError != null -> ledger.uploadFailureMessage
+                        current.pendingCount > 0 -> current.lastError
+                        else -> null
+                    },
                 )
             }
+        } finally {
+            _state.update { it.copy(isUploading = false) }
         }
     }
 
@@ -208,37 +256,16 @@ class AudioUploadCoordinator(
             if (unsettled.isNotEmpty()) {
                 val ids = unsettled.map { it.chunkID }
                 val res = api.audioChunkBatchStatus(conn, credential, ids, verifyFiles = true)
-                var newlySettled = false
-                val byLower = res.statuses.entries.associate { (k, v) -> k.lowercase() to v }
-                for (chunk in unsettled) {
-                    val entry = res.statuses[chunk.chunkID] ?: byLower[chunk.chunkID.lowercase()]
-                    if (entry == null) {
-                        // Mac has no record of this chunk — heal by rolling back to pending.
-                        ledger.updateTranscriptionStatus(chunk.chunkID, "pending", verifiedFile = false)
-                        continue
-                    }
-                    val txStatus = entry.transcriptionStatus ?: "pending"
-                    val verified = entry.uploaded && entry.verifiedSourceID == chunk.sourceID &&
-                        entry.sha256.equals(chunk.sha256, ignoreCase = true)
-                    ledger.updateTranscriptionStatus(chunk.chunkID, txStatus, verified)
-                    if (verified && txStatus in setOf("done", "silent")) {
-                        newlySettled = true
-                    }
-                }
-                val reclaimed = ledger.reclaimSettledFiles(maxBytesToKeep = 64L * 1024L * 1024L)
-                if (newlySettled || reclaimed > 0) {
-                    onTranscriptsSettled()
+                currentCoroutineContext().ensureActive()
+                if (res.filesVerified) {
+                    val newlySettled = applyVerifiedStatuses(ledger, unsettled, res)
+                    val reclaimed = ledger.reclaimSettledFiles()
+                    if (newlySettled || reclaimed > 0) onTranscriptsSettled()
                 }
             }
-            val macStatus = runCatching { api.transcriptionStatus(conn, credential) }.getOrNull()
-            val queueActive = macStatus?.queue?.let { it.pending + it.processing } ?: _state.value.macQueuePending
-            _state.update {
-                it.copy(
-                    pendingCount = ledger.pendingCount(),
-                    unsettledCount = ledger.uploadedUnsettled(24).size,
-                    macQueuePending = queueActive,
-                )
-            }
+            refreshCounts()
+            val queue = api.transcriptionStatus(conn, credential).queue
+            _state.update { it.copy(macQueuePending = queue.pending + queue.processing) }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -267,11 +294,22 @@ class AudioUploadCoordinator(
         return selected
     }
 
-    private fun loadBytes(chunks: List<LocalAudioChunk>): List<Pair<LocalAudioChunk, ByteArray>> =
-        chunks.mapNotNull { chunk ->
-            val file = File(chunk.filePath)
-            if (file.exists()) chunk to file.readBytes() else null
+    private fun loadBytes(chunk: LocalAudioChunk): ByteArray? {
+        val file = File(chunk.filePath)
+        try {
+            if (file.isFile) {
+                val bytes = file.readBytes()
+                if (bytes.isNotEmpty()) return bytes
+            }
+            ledger.markMissing(chunk.chunkID, "Missing or empty recording")
+        } catch (_: IOException) {
+            if (!file.exists()) ledger.markMissing(chunk.chunkID)
+            else scheduleRetry(chunk, ledger.uploadFailureMessage)
+        } catch (_: SecurityException) {
+            scheduleRetry(chunk, ledger.uploadFailureMessage)
         }
+        return null
+    }
 
     private fun scheduleRetry(chunk: LocalAudioChunk, error: String) {
         val nextAttempt = chunk.retryCount + 1

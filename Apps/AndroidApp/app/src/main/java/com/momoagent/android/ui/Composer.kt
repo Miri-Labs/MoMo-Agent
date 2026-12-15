@@ -38,7 +38,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.momoagent.android.remote.ConversationStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,7 +59,7 @@ import com.momoagent.android.data.AgentAttachment
 
 @Composable
 fun Composer(
-    draft: String,
+    store: ConversationStore,
     attachments: List<AgentAttachment>,
     onDraftChange: (String) -> Unit,
     onAdd: () -> Unit,
@@ -64,6 +70,7 @@ fun Composer(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalMoMoPalette.current
+    val draft = store.draft.collectAsStateWithLifecycle(initialValue = "").value
     val canSend = draft.isNotBlank() || attachments.isNotEmpty()
     GlassSurface(
         modifier = modifier
@@ -144,7 +151,11 @@ private fun AttachmentChip(
     onRemove: () -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
-    val image = remember(item.preview) { decodePreview(item.preview) }
+    val image = key(item.preview) {
+        produceState<Bitmap?>(initialValue = null) {
+            value = withContext(Dispatchers.Default) { decodePreview(item.preview) }
+        }.value
+    }
     if (image != null) {
         Box(modifier = Modifier.size(56.dp)) {
             Image(

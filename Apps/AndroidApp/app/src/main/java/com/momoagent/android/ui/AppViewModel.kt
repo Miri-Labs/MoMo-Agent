@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -34,7 +35,11 @@ import com.momoagent.android.remote.PairingManager
 import com.momoagent.android.remote.TodayStore
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +48,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
+
+internal class ForegroundRefresh(private val intervalMs: Long = 60_000L) {
+    private var lastRefreshMs: Long? = null
+
+    fun shouldRefresh(nowMs: Long, force: Boolean = false): Boolean {
+        val previous = lastRefreshMs
+        if (!force && previous != null && nowMs - previous < intervalMs) return false
+        lastRefreshMs = nowMs
+        return true
+    }
+}
 
 enum class SetupStep { Welcome, Connect, Completed, Deferred }
 
@@ -86,6 +102,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var routeProbeMessage by mutableStateOf<String?>(null)
         private set
 
+    private var sessionRoot = SupervisorJob(viewModelScope.coroutineContext[Job])
+    private var sessionScope: CoroutineScope? = null
+    private var removing = false
+    private var localWipePending = false
+    private var contextRefresh = ForegroundRefresh()
     private var routeCatalog: ConnectionRouteCatalog? = null
     private var promotionJob: Job? = null
     private var networkCallbackRegistered = false
@@ -121,22 +142,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var foreground = false
+
     fun onStart() {
-        val saved = storedPairing
-        if (saved != null) {
-            conversationStore?.start()
-            todayStore?.refresh(force = false)
-            todayStore?.flushOutboxAsync()
-            contextStore?.loadAll()
-            audioUploadCoordinator?.start()
-            deviceTelemetry?.syncIfDue()
-            startBetterRoutePromotionLoop()
+        foreground = true
+        if (removing || localWipePending) return
+        if (storedPairing != null) {
+            startSession()
         } else if (setup == SetupStep.Connect) {
             pairing.resume(deviceName())
         }
     }
 
+    private fun startSession() {
+        conversationStore?.start()
+        todayStore?.refresh(force = false)
+        todayStore?.flushOutboxAsync()
+        if (contextRefresh.shouldRefresh(SystemClock.elapsedRealtime())) contextStore?.loadAll()
+        audioUploadCoordinator?.start()
+        deviceTelemetry?.syncIfDue()
+        startBetterRoutePromotionLoop()
+    }
+
     fun onStop() {
+        foreground = false
         promotionJob?.cancel()
         promotionJob = null
         conversationStore?.stop()
@@ -157,6 +186,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDayStartHour(hour: Int) {
+        if (removing || localWipePending) return
         val clamped = hour.coerceIn(0, 23)
         dayStartHour = clamped
         store.saveDayStartHour(clamped)
@@ -190,21 +220,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCapture() {
+        if (removing || localWipePending) return
         CaptureController.start(getApplication())
         audioUploadCoordinator?.start()
     }
 
     fun stopCapture() {
         CaptureController.stop(getApplication())
-        audioUploadCoordinator?.wake()
+        audioUploadCoordinator?.wake(resetBackoff = false)
     }
 
     fun retryAudioUploads() {
+        if (removing || localWipePending) return
         audioUploadCoordinator?.start()
-        audioUploadCoordinator?.wake()
+        audioUploadCoordinator?.wake(resetBackoff = true)
     }
 
     fun advance(step: SetupStep) {
+        if (removing || localWipePending) return
         setup = step
         store.saveSetupStep(
             when (step) {
@@ -224,10 +257,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun scan(payload: String) {
+        if (removing || localWipePending || manualConnecting) return
         pairing.scan(payload, deviceName())
     }
 
     fun retryPairing() {
+        if (removing || localWipePending || manualConnecting) return
         pairing.resume(deviceName())
     }
 
@@ -237,20 +272,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reconnect() {
         routeCatalog?.resetSilentBackoff()
-        conversationStore?.refresh()
-        todayStore?.refresh(force = true)
-        todayStore?.flushOutboxAsync()
-        contextStore?.loadAll()
-        audioUploadCoordinator?.wake()
+        refreshAll()
     }
 
     fun probeBestRoute() {
-        if (probingRoutes) return
+        if (probingRoutes || removing || localWipePending) return
+        val scope = sessionScope ?: return
         val current = storedPairing ?: return
         val catalog = ensureRouteCatalog(current.connection) ?: return
         probingRoutes = true
         routeProbeMessage = null
-        viewModelScope.launch {
+        scope.launch {
             try {
                 catalog.resetSilentBackoff()
                 val candidates = catalog.routes
@@ -268,7 +300,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     catalog.promote(winner)
                     val updated = winner.toConnection(current.connection, catalog.alternates())
                     if (switched || updated != current.connection) {
-                        applyPromotedConnection(updated)
+                        if (!applyPromotedConnection(updated)) return@launch
                     }
                     val app = getApplication<Application>()
                     routeProbeMessage = if (switched) {
@@ -282,8 +314,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                routeProbeMessage = error.message
-                    ?: getApplication<Application>().getString(R.string.settings_probe_failed)
+                routeProbeMessage = getApplication<Application>().getString(R.string.settings_probe_failed)
             } finally {
                 probingRoutes = false
             }
@@ -323,54 +354,67 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshAll() {
+        if (removing || localWipePending) return
         conversationStore?.refresh()
         todayStore?.refresh(force = true)
         todayStore?.flushOutboxAsync()
+        contextRefresh.shouldRefresh(SystemClock.elapsedRealtime(), force = true)
         contextStore?.loadAll()
-        audioUploadCoordinator?.wake()
+        audioUploadCoordinator?.wake(resetBackoff = true)
     }
 
-    fun unpair() {
-        val saved = storedPairing
-        if (saved == null) {
-            clearLocal()
-            return
-        }
+    fun unpair() = removePairing(forceLocal = false)
+
+    fun forceUnpair() = removePairing(forceLocal = true)
+
+    private fun removePairing(forceLocal: Boolean) {
+        if (removing || manualConnecting) return
+        removing = true
         unpairFailed = false
+        pairing.cancel()
         viewModelScope.launch {
-            val revoked = try {
-                withContext(Dispatchers.IO) { api.revoke(saved.connection, saved.credential) }
-                true
-            } catch (error: AgentHttpException) {
-                error.status == 401 || error.status == 404
+            try {
+                val saved = storedPairing
+                if (!forceLocal && !localWipePending && saved != null) {
+                    // An unsupported endpoint (including 404) does not revoke the bearer token.
+                    withContext(Dispatchers.IO) { api.revoke(saved.connection, saved.credential) }
+                }
+                localWipePending = true
+                withContext(NonCancellable) { clearLocal() }
+                localWipePending = false
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                false
-            }
-            if (!revoked) {
                 unpairFailed = true
-                return@launch
+            } finally {
+                removing = false
             }
-            clearLocal()
         }
     }
 
-    fun forceUnpair() {
-        unpairFailed = false
-        clearLocal()
-    }
-
-    private fun clearLocal() {
-        promotionJob?.cancel()
-        promotionJob = null
-        CaptureController.stop(getApplication())
+    private suspend fun clearLocal() {
+        val app = getApplication<Application>()
         CaptureController.onChunkSealed = null
+        sessionScope = null
+        sessionRoot.cancel()
         audioUploadCoordinator?.stop()
         conversationStore?.stop()
         audioPlayback?.stop()
+        CaptureController.stopAndAwait(app)
+        sessionRoot.join()
         api.closeTransports()
+        clearBrowserData(app)
+        withContext(Dispatchers.IO) {
+            wipePairingFiles(app.filesDir, app.cacheDir)
+            ledger.clearAll()
+            store.clear()
+        }
+        sessionRoot = SupervisorJob(viewModelScope.coroutineContext[Job])
+        promotionJob = null
         routeCatalog = null
+        routeProbeMessage = null
+        manualFailure = null
+        dayStartHour = store.loadDayStartHour()
         audioUploadCoordinator = null
         deviceTelemetry = null
         conversationStore = null
@@ -378,29 +422,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         contextStore = null
         audioPlayback = null
         storedPairing = null
-        store.clear()
-        pairing.clear()
-        // Wipe local recordings, ledger, and cached Mac data so re-pairing a different Mac never mixes accounts.
-        val app = getApplication<Application>()
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { ledger.clearAll() }
-            runCatching { File(app.filesDir, "recordings").deleteRecursively() }
-            runCatching {
-                app.cacheDir.listFiles()?.forEach { child ->
-                    if (child.name.startsWith("today-cache-") ||
-                        child.name.startsWith("context-cache-") ||
-                        child.name in setOf("audio-cache", "shares", "camera")
-                    ) {
-                        child.deleteRecursively()
-                    }
-                }
-            }
-        }
-        advance(SetupStep.Connect)
+        setup = SetupStep.Connect
+        store.saveSetupStep("connect")
     }
 
     fun manualConnect(configuration: String, credential: String) {
-        if (manualConnecting) return
+        if (manualConnecting || removing || localWipePending) return
+        pairing.cancel()
         manualFailure = null
         manualConnecting = true
         viewModelScope.launch {
@@ -425,7 +453,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         throw IllegalArgumentException("Mac context identity mismatch")
                     }
                 }
-                store.save(connection, key)
+                check(store.save(connection, key)) { "Pairing persistence failed" }
+                store.clearPending()
                 store.saveSetupStep("completed")
                 storedPairing = StoredPairing(connection, key)
                 setup = SetupStep.Completed
@@ -434,7 +463,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                manualFailure = error.message ?: "connection failed"
+                val message = when {
+                    error is AgentHttpException && error.status in setOf(401, 403) -> R.string.connect_rejected
+                    error is IllegalArgumentException -> R.string.connect_invalid_code
+                    else -> R.string.connect_unavailable
+                }
+                manualFailure = getApplication<Application>().getString(message)
             } finally {
                 manualConnecting = false
             }
@@ -442,6 +476,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun createStores(saved: StoredPairing) {
+        sessionScope?.cancel()
+        val scope = CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(sessionRoot))
+        sessionScope = scope
+        contextRefresh = ForegroundRefresh()
         promotionJob?.cancel()
         audioUploadCoordinator?.stop()
         conversationStore?.stop()
@@ -456,14 +494,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         val ctxStore = ContextStore(
             api = api,
-            scope = viewModelScope,
+            scope = scope,
             connection = saved.connection,
             credential = saved.credential,
             cacheFile = contextCache,
         )
         val tdStore = TodayStore(
             api = api,
-            scope = viewModelScope,
+            scope = scope,
             connectionProvider = { storedPairing?.connection ?: saved.connection },
             credential = saved.credential,
             cacheFile = todayCache,
@@ -471,14 +509,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val player = AudioPlaybackManager(
             context = getApplication(),
             api = api,
-            scope = viewModelScope,
+            scope = scope,
             connectionProvider = { storedPairing?.connection ?: saved.connection },
             credential = saved.credential,
         )
         val uploader = AudioUploadCoordinator(
             api = api,
             ledger = ledger,
-            scope = viewModelScope,
+            scope = scope,
             connectionProvider = { storedPairing?.connection ?: saved.connection },
             credential = saved.credential,
             onTranscriptsSettled = { ctxStore.loadSources() },
@@ -486,18 +524,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val telemetry = DeviceTelemetrySync(
             context = getApplication(),
             api = api,
-            scope = viewModelScope,
+            scope = scope,
             connectionProvider = { storedPairing?.connection ?: saved.connection },
             credential = saved.credential,
             deviceID = store.deviceID(),
             initialEnabled = store.loadDeviceTelemetryEnabled(),
-            onPersistEnabled = { store.saveDeviceTelemetryEnabled(it) },
+            onPersistEnabled = { if (scope.isActive) store.saveDeviceTelemetryEnabled(it) },
         )
-        CaptureController.onChunkSealed = { uploader.wake() }
+        CaptureController.onChunkSealed = { uploader.wake(resetBackoff = false) }
 
         val convStore = ConversationStore(
             api = api,
-            scope = viewModelScope,
+            scope = scope,
             connection = saved.connection,
             credential = saved.credential,
             pendingSends = { store.pendingSends(storedPairing?.connection ?: saved.connection) },
@@ -513,14 +551,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             },
             onConnectionUpdated = { updated ->
-                val current = storedPairing ?: saved
-                if (current.connection != updated) {
+                val current = storedPairing
+                if (scope.isActive && current != null && current.connection != updated && store.save(updated, current.credential)) {
                     storedPairing = current.copy(connection = updated)
-                    store.save(updated, current.credential)
                     ctxStore.updateConnection(updated)
                     syncCatalogWith(updated)
                     tdStore.flushOutboxAsync()
-                    uploader.wake()
+                    uploader.wake(resetBackoff = false)
                 }
             },
             onFailoverRequested = { attemptRouteFailover() },
@@ -531,17 +568,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         audioUploadCoordinator = uploader
         deviceTelemetry = telemetry
         conversationStore = convStore
-        convStore.start()
-        tdStore.refresh(force = false)
-        ctxStore.loadAll()
-        uploader.start()
-        telemetry.syncIfDue()
-        startBetterRoutePromotionLoop()
+        if (foreground) startSession()
     }
 
     private fun startBetterRoutePromotionLoop() {
         promotionJob?.cancel()
-        promotionJob = viewModelScope.launch {
+        promotionJob = sessionScope?.launch {
             while (isActive) {
                 delay(BETTER_ROUTE_INTERVAL_MS)
                 attemptBetterRoutePromotion()
@@ -605,14 +637,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(false)
     }
 
-    private fun applyPromotedConnection(updated: AgentConnection) {
-        val current = storedPairing ?: return
+    private fun applyPromotedConnection(updated: AgentConnection): Boolean {
+        val current = storedPairing ?: return false
+        if (!store.save(updated, current.credential)) {
+            routeProbeMessage = getApplication<Application>().getString(R.string.settings_probe_failed)
+            return false
+        }
         storedPairing = current.copy(connection = updated)
-        store.save(updated, current.credential)
         contextStore?.updateConnection(updated)
         conversationStore?.updateConnection(updated)
         todayStore?.flushOutboxAsync()
-        audioUploadCoordinator?.wake()
+        audioUploadCoordinator?.wake(resetBackoff = false)
+        return true
     }
 
     private fun ensureRouteCatalog(connection: AgentConnection): ConnectionRouteCatalog? {
@@ -652,11 +688,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun onNetworkChanged() {
-        routeCatalog?.resetSilentBackoff()
         viewModelScope.launch {
-            todayStore?.flushOutbox()
-            audioUploadCoordinator?.wake()
-            attemptBetterRoutePromotion()
+            if (removing || localWipePending) return@launch
+            sessionScope?.launch {
+                routeCatalog?.resetSilentBackoff()
+                todayStore?.flushOutbox()
+                audioUploadCoordinator?.wake(resetBackoff = false)
+                attemptBetterRoutePromotion()
+            }
         }
     }
 

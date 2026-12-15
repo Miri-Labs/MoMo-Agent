@@ -8,9 +8,7 @@ import android.content.IntentFilter
 import android.graphics.Color as AndroidColor
 import android.os.PowerManager
 import android.view.View
-import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -161,7 +159,7 @@ fun AvatarView(
                         isClickable = false
                         isFocusable = false
                         settings.javaScriptEnabled = true
-                        settings.allowFileAccess = true
+                        settings.allowFileAccess = false
                         settings.allowContentAccess = false
                         settings.blockNetworkLoads = true
                         settings.mediaPlaybackRequiresUserGesture = false
@@ -171,23 +169,13 @@ fun AvatarView(
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
                         setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView, url: String) {
-                                if (controller.web !== view) return
+                        controller.web = this
+                        loadChatAsset("agent-avatar.html", onLoaded = { view ->
+                            if (controller.web === view) {
                                 controller.attach(view)
                                 controller.applyPending()
                             }
-
-                            override fun onRenderProcessGone(
-                                view: WebView,
-                                detail: RenderProcessGoneDetail,
-                            ): Boolean {
-                                controller.markUnavailable(view)
-                                return true
-                            }
-                        }
-                        controller.web = this
-                        loadUrl("file:///android_asset/chat/agent-avatar.html")
+                        }) { controller.markUnavailable(this) }
                     }
                 },
                 update = { controller.render(appearance) },

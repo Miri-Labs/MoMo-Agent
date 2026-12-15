@@ -7,13 +7,19 @@ import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.webkit.WebViewAssetLoader
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -39,6 +45,20 @@ fun ChatWebView(
     onEvent: (type: String, value: JSONObject) -> Unit,
     onLongPressBubble: (PressedBubbleInfo) -> Unit = {},
     modifier: Modifier = Modifier,
+) {
+    var generation by remember { mutableIntStateOf(0) }
+    key(generation) {
+        ChatRenderer(frame, onEvent, onLongPressBubble, modifier) { generation++ }
+    }
+}
+
+@Composable
+private fun ChatRenderer(
+    frame: ConversationStore.RenderFrame,
+    onEvent: (String, JSONObject) -> Unit,
+    onLongPressBubble: (PressedBubbleInfo) -> Unit,
+    modifier: Modifier,
+    onRendererGone: () -> Unit,
 ) {
     val currentEvent = rememberUpdatedState(onEvent)
     val currentLongPress = rememberUpdatedState(onLongPressBubble)
@@ -71,11 +91,7 @@ fun ChatWebView(
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
-                settings.javaScriptEnabled = true
-                settings.allowFileAccess = true
-                settings.allowContentAccess = false
-                settings.blockNetworkLoads = true
-                settings.domStorageEnabled = false
+                configureSandbox(enableScripts = true)
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.setSupportZoom(false)
                 settings.builtInZoomControls = false
@@ -87,25 +103,54 @@ fun ChatWebView(
                 setOnLongClickListener {
                     controller.triggerLongPress()
                 }
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
-
-                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                        controller.handleRenderProcessGone()
-                        return true
-                    }
-                }
                 controller.web = this
-                loadUrl("file:///android_asset/chat/index.html")
+                loadChatAsset("index.html") {
+                    controller.web = null
+                    onRendererGone()
+                }
             }
         },
         update = { controller.render(frame) },
+        onRelease = { view ->
+            controller.web = null
+            view.destroy()
+        },
         modifier = modifier,
     )
+}
 
-    DisposableEffect(controller) {
-        onDispose { controller.destroy() }
+internal fun WebView.configureSandbox(enableScripts: Boolean) {
+    settings.javaScriptEnabled = enableScripts
+    settings.allowFileAccess = false
+    settings.allowContentAccess = false
+    settings.blockNetworkLoads = true
+    settings.domStorageEnabled = false
+}
+
+internal fun WebView.loadChatAsset(
+    page: String,
+    onLoaded: ((WebView) -> Unit)? = null,
+    onRendererGone: () -> Unit,
+) {
+    val loader = WebViewAssetLoader.Builder()
+        .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context.applicationContext))
+        .build()
+    webViewClient = object : WebViewClient() {
+        override fun onPageFinished(view: WebView, url: String) {
+            onLoaded?.invoke(view)
+        }
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
+            loader.shouldInterceptRequest(request.url) ?: WebResourceResponse(null, null, null)
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            onRendererGone()
+            return true
+        }
     }
+    loadUrl("https://${WebViewAssetLoader.DEFAULT_DOMAIN}/assets/chat/$page")
 }
 
 private class AndroidChatBridge(private val controller: ChatWebController) {
@@ -203,7 +248,7 @@ private class ChatWebController {
         if (type in setOf("bubbleRegions", "syncEntryScroll", "cancelEntryScroll")) {
             return
         }
-        Handler(Looper.getMainLooper()).post { onEvent?.invoke(type, value) }
+        Handler(Looper.getMainLooper()).post { if (web != null) onEvent?.invoke(type, value) }
     }
 
     private fun flush(forceFull: Boolean = false) {
@@ -220,7 +265,7 @@ private class ChatWebController {
             w.evaluateJavascript(
                 "window.MoMoChat && window.MoMoChat.patchTailMessage ? window.MoMoChat.patchTailMessage($tail) : false",
             ) { result ->
-                if (result != "true") {
+                if (web === w && pendingFrame === frame && result != "true") {
                     renderedStructureKey = frame.structureKey
                     w.evaluateJavascript("window.MoMoChat && window.MoMoChat.render($fallbackFull)", null)
                 }
@@ -230,28 +275,5 @@ private class ChatWebController {
         renderedStructureKey = frame.structureKey
         lastFullPayload = frame.fullPayload
         w.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(${frame.fullPayload})", null)
-    }
-
-    fun handleRenderProcessGone() {
-        val old = web
-        web = null
-        ready = false
-        opened = false
-        renderedStructureKey = null
-        lastFullPayload = null
-        runCatching { old?.destroy() }
-    }
-
-    fun destroy() {
-        web?.removeJavascriptInterface("AndroidChat")
-        web?.stopLoading()
-        web?.destroy()
-        web = null
-        ready = false
-        opened = false
-        suspended = false
-        renderedStructureKey = null
-        lastFullPayload = null
-        lastPressed = null
     }
 }

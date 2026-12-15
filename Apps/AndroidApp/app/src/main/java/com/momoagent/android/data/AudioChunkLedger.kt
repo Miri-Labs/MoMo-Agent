@@ -57,6 +57,8 @@ interface ChunkLedgerStore {
     fun insert(chunk: LocalAudioChunk)
     fun readyToUpload(nowMs: Long, limit: Int = 24): List<LocalAudioChunk>
     fun pendingCount(): Int
+    fun resetRetryDeadlines() = Unit
+    val uploadFailureMessage: String get() = "Upload paused"
     fun uploadedUnsettled(limit: Int = 24): List<LocalAudioChunk>
     fun markUploaded(chunkID: String, remoteSHA256: String, transcriptionStatus: String)
     fun markRetry(chunkID: String, retryCount: Int, nextRetryAtMs: Long, error: String)
@@ -101,6 +103,7 @@ class AudioChunkLedger(context: Context) :
                 sha256 TEXT NOT NULL,
                 upload_state TEXT NOT NULL DEFAULT 'pending',
                 remote_sha256 TEXT,
+                file_verified INTEGER NOT NULL DEFAULT 0,
                 transcription_status TEXT NOT NULL DEFAULT 'pending',
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 next_retry_at INTEGER NOT NULL DEFAULT 0,
@@ -108,15 +111,36 @@ class AudioChunkLedger(context: Context) :
             )
             """.trimIndent(),
         )
-        db.execSQL(
-            "CREATE INDEX idx_chunks_upload ON audio_chunks (upload_state, next_retry_at, recorded_at)",
-        )
-        db.execSQL(
-            "CREATE INDEX idx_chunks_reclaim ON audio_chunks (upload_state, transcription_status, recorded_at)",
-        )
+        createIndexes(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE audio_chunks ADD COLUMN file_verified INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("DROP INDEX IF EXISTS idx_chunks_upload")
+            db.execSQL("DROP INDEX IF EXISTS idx_chunks_reclaim")
+            createIndexes(db)
+        }
+    }
+
+    private fun createIndexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX idx_chunks_path ON audio_chunks(file_path)")
+        db.execSQL("CREATE INDEX idx_chunks_upload ON audio_chunks(upload_state, recorded_at, next_retry_at)")
+        db.execSQL("CREATE INDEX idx_chunks_verify ON audio_chunks(upload_state, recorded_at) WHERE $UNSETTLED")
+        db.execSQL("CREATE INDEX idx_chunks_reclaim ON audio_chunks(upload_state, recorded_at DESC) WHERE $RECLAIMABLE")
+    }
+
+    private val appContext = context.applicationContext
+    override val uploadFailureMessage: String
+        get() = appContext.getString(com.momoagent.android.R.string.capture_sync_retry_hint)
+
+    fun containsPath(path: String): Boolean = readableDatabase.rawQuery(
+        "SELECT 1 FROM audio_chunks WHERE file_path = ? LIMIT 1", arrayOf(path),
+    ).use { it.moveToFirst() }
+
+    override fun resetRetryDeadlines() {
+        writableDatabase.execSQL("UPDATE audio_chunks SET next_retry_at = 0 WHERE upload_state = 'pending' AND next_retry_at > 0")
+    }
 
     override fun insert(chunk: LocalAudioChunk) {
         val values = ContentValues().apply {
@@ -165,7 +189,7 @@ class AudioChunkLedger(context: Context) :
         readableDatabase.query(
             "audio_chunks",
             null,
-            "upload_state = ? AND transcription_status NOT IN ('done', 'silent', 'failed')",
+            "upload_state = ? AND $UNSETTLED",
             arrayOf(LocalAudioChunk.STATE_UPLOADED),
             null,
             null,
@@ -176,7 +200,8 @@ class AudioChunkLedger(context: Context) :
     override fun markUploaded(chunkID: String, remoteSHA256: String, transcriptionStatus: String) {
         val values = ContentValues().apply {
             put("upload_state", LocalAudioChunk.STATE_UPLOADED)
-            put("remote_sha256", remoteSHA256)
+            put("remote_sha256", remoteSHA256.lowercase())
+            put("file_verified", 0)
             put("transcription_status", transcriptionStatus)
             put("last_error", null as String?)
         }
@@ -202,14 +227,15 @@ class AudioChunkLedger(context: Context) :
 
     override fun updateTranscriptionStatus(chunkID: String, transcriptionStatus: String, verifiedFile: Boolean) {
         val values = ContentValues().apply {
-            put("transcription_status", transcriptionStatus)
-            if (!verifiedFile && transcriptionStatus in setOf("pending", "failed")) {
-                // Mac lost the file on disk before transcribing — heal by re-uploading.
+            put("file_verified", if (verifiedFile) 1 else 0)
+            put("transcription_status", if (verifiedFile) transcriptionStatus else "pending")
+            if (!verifiedFile) {
+                putNull("remote_sha256")
                 put("upload_state", LocalAudioChunk.STATE_PENDING)
                 put("next_retry_at", 0L)
             }
         }
-        writableDatabase.update("audio_chunks", values, "chunk_id = ?", arrayOf(chunkID))
+        writableDatabase.update("audio_chunks", values, "chunk_id = ? AND upload_state = 'uploaded'", arrayOf(chunkID))
     }
 
     /**
@@ -221,7 +247,7 @@ class AudioChunkLedger(context: Context) :
         val candidates = readableDatabase.query(
             "audio_chunks",
             null,
-            "upload_state = ? AND remote_sha256 = sha256 AND LENGTH(remote_sha256) = 64 AND transcription_status IN ('done', 'silent')",
+            "upload_state = ? AND $RECLAIMABLE",
             arrayOf(LocalAudioChunk.STATE_UPLOADED),
             null,
             null,
@@ -292,7 +318,9 @@ class AudioChunkLedger(context: Context) :
 
     companion object {
         private const val DB_NAME = "momo_audio_ledger.sqlite"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
+        private const val UNSETTLED = "(file_verified = 0 OR transcription_status NOT IN ('done', 'silent', 'failed'))"
+        private const val RECLAIMABLE = "file_verified = 1 AND remote_sha256 = sha256 AND LENGTH(remote_sha256) = 64 AND transcription_status IN ('done', 'silent')"
 
         @Volatile
         private var instance: AudioChunkLedger? = null

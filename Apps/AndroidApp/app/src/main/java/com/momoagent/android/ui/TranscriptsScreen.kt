@@ -107,7 +107,8 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
-import java.time.ZonedDateTime
+import java.time.LocalDateTime
+import com.momoagent.android.remote.hasTranscriptContent
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
@@ -291,7 +292,7 @@ fun TranscriptsScreen(
                 state.sourcesLoading && windows.isEmpty() -> Loading()
                 state.sourcesFailure != null && windows.isEmpty() -> EmptyPanel(
                     title = stringResource(R.string.transcripts_failed),
-                    body = state.sourcesFailure.orEmpty(),
+                    body = stringResource(R.string.connect_transient_failure),
                     action = stringResource(R.string.chat_retry),
                     onAction = { contextStore.loadSources() },
                 )
@@ -402,16 +403,6 @@ fun TranscriptsScreen(
                 sharingDay = true
                 scope.launch {
                     try {
-                        val zone = ZoneId.systemDefault()
-                        val startSec = ZonedDateTime.of(startDate, startTime, zone).toEpochSecond().toDouble()
-                        val endSec = ZonedDateTime.of(endDate, endTime, zone).toEpochSecond().toDouble()
-                        val matchingSources = windows
-                            .filter { item ->
-                                val wEnd = item.end.takeIf { it > item.start } ?: item.start
-                                wEnd >= startSec && item.start <= endSec
-                            }
-                            .map { it.source }
-                            .distinctBy { it.id }
                         val titleLabel = if (startDate == endDate) {
                             "$startDate ${startTime.format(DateTimeFormatter.ofPattern("HH:mm"))}–${endTime.format(DateTimeFormatter.ofPattern("HH:mm"))}"
                         } else {
@@ -424,13 +415,19 @@ fun TranscriptsScreen(
                         }
                         val markdown = contextStore.buildRangeTranscriptMarkdown(
                             titleLabel = titleLabel,
-                            startEpochSec = startSec,
-                            endEpochSec = endSec,
-                            sources = matchingSources,
+                            startEpochSec = null,
+                            endEpochSec = null,
+                            localStart = LocalDateTime.of(startDate, startTime),
+                            localEndExclusive = LocalDateTime.of(endDate, endTime).plusMinutes(1),
+                            sources = state.sources,
                             meLabel = meLabel,
                         )
-                        showShareDialog = false
                         shareMarkdownFile(context, filename, markdown)
+                        showShareDialog = false
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        android.widget.Toast.makeText(context, R.string.transcripts_failed, android.widget.Toast.LENGTH_LONG).show()
                     } finally {
                         sharingDay = false
                     }
@@ -489,9 +486,9 @@ private fun CaptureSyncStrip(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                uploadState.lastError?.let { err ->
+                if (uploadState.lastError != null) {
                     Text(
-                        text = err,
+                        text = stringResource(R.string.capture_sync_retry_hint),
                         style = MoMoType.caption,
                         color = palette.failure,
                         maxLines = 1,
@@ -668,7 +665,7 @@ private fun TranscriptSearchField(query: String, onQueryChange: (String) -> Unit
 private fun SearchResults(
     hits: List<TranscriptSearchHit>,
     loading: Boolean,
-    failure: String?,
+    failure: com.momoagent.android.remote.ContextFailure?,
     onOpen: (TranscriptSearchHit) -> Unit,
     onRetry: () -> Unit,
 ) {
@@ -686,7 +683,7 @@ private fun SearchResults(
         }
         failure != null && hits.isEmpty() -> EmptyPanel(
             title = stringResource(R.string.transcripts_search_failed),
-            body = failure,
+            body = stringResource(R.string.connect_transient_failure),
             action = stringResource(R.string.chat_retry),
             onAction = onRetry,
         )
@@ -766,7 +763,7 @@ private fun TranscriptDetailView(
     audioPlayback: AudioPlaybackManager?,
     detail: TranscriptDetail,
     loading: Boolean,
-    failure: String?,
+    failure: com.momoagent.android.remote.ContextFailure?,
     meLabel: String,
     onBack: () -> Unit,
     onSettings: () -> Unit,
@@ -789,20 +786,21 @@ private fun TranscriptDetailView(
     }
     BackHandler(onBack = onBack)
     val listState = rememberLazyListState()
-    val windowKey = detail.source.id + "@" + (detail.window?.id ?: "")
+    val windowKey = detail.summaryKey
     var scrolledKey by remember { mutableStateOf<String?>(null) }
-    val spans = detail.spans
+    val spans = remember(detail.spans) { detail.spans.filter { it.text.hasTranscriptContent() } }
     val citations = remember(detail) { citationsForWindow(detail) }
     val windowStart = detail.window?.recordedAt ?: detail.source.recordedAt ?: 0.0
     val windowEnd = detail.window?.endAt ?: detail.window?.recordedAt ?: windowStart
-    val resolvedSummary = detail.window?.id?.let { ctxState.windowSummaries[it] }
+    val resolvedSummary = ctxState.windowSummaries[windowKey]
         ?: detail.window?.summary?.takeIf { it.isNotBlank() }
-        ?: detail.source.summary?.takeIf { it.isNotBlank() }
+        ?: detail.source.summary?.takeIf { detail.window == null && it.isNotBlank() }
 
-    LaunchedEffect(windowKey) {
-        store.lookupWindowSummary(detail)
-        store.loadVoiceprintProfiles()
+    LaunchedEffect(windowKey, detail.complete) {
+        if (detail.complete) store.lookupWindowSummary(detail)
     }
+    LaunchedEffect(windowKey) { store.loadVoiceprintProfiles() }
+    val actionFailed = stringResource(R.string.task_hint_failed)
     val referenceName = stringResource(
         R.string.transcripts_reference_name,
         formatDay(naturalDayFor(detail.window, windowStart)) + " · " + formatTimeRange(windowStart, windowEnd),
@@ -830,7 +828,7 @@ private fun TranscriptDetailView(
             spans.isEmpty() && detail.text.isEmpty() && loading -> Loading()
             spans.isEmpty() && detail.text.isEmpty() && failure != null -> EmptyPanel(
                 title = stringResource(R.string.transcripts_detail_failed),
-                body = failure,
+                body = stringResource(R.string.connect_transient_failure),
                 action = stringResource(R.string.chat_retry),
                 onAction = { store.retryDetail() },
             )
@@ -844,6 +842,11 @@ private fun TranscriptDetailView(
                     item(key = "detail-header") {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             TranscriptDetailHeader(detail, resolvedSummary)
+                            if (ctxState.summaryLookupFailed && resolvedSummary == null) {
+                                TextButton(onClick = { store.lookupWindowSummary(detail) }) {
+                                    Text(stringResource(R.string.chat_retry))
+                                }
+                            }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (detail.window != null && detail.complete) {
                                     AssistChip(
@@ -856,7 +859,7 @@ private fun TranscriptDetailView(
                                                 summarizing = false
                                                 actionStatus = res.fold(
                                                     onSuccess = { summaryQueuedLabel },
-                                                    onFailure = { it.message },
+                                                    onFailure = { actionFailed },
                                                 )
                                             }
                                         },
@@ -883,7 +886,7 @@ private fun TranscriptDetailView(
                                             retranscribing = false
                                             actionStatus = res.fold(
                                                 onSuccess = { retranscribeQueuedLabel },
-                                                onFailure = { it.message },
+                                                onFailure = { actionFailed },
                                             )
                                         }
                                     },
@@ -919,7 +922,7 @@ private fun TranscriptDetailView(
                                 },
                             )
                         }
-                    } else {
+                    } else if (detail.spans.isEmpty() && detail.text.hasTranscriptContent()) {
                         item(key = "detail-text") {
                             SelectionContainer {
                                 Text(detail.text, style = MoMoType.body, color = palette.ink)
@@ -1006,7 +1009,7 @@ private fun TranscriptDetailView(
                     val res = store.bindTranscriptSpeaker(req)
                     actionStatus = res.fold(
                         onSuccess = { context.getString(R.string.speaker_updated) },
-                        onFailure = { it.message },
+                        onFailure = { actionFailed },
                     )
                     speakerEditSpan = null
                 }
@@ -1016,7 +1019,7 @@ private fun TranscriptDetailView(
                     val res = store.rejectTranscriptSpeaker(req)
                     actionStatus = res.fold(
                         onSuccess = { context.getString(R.string.speaker_rejected) },
-                        onFailure = { it.message },
+                        onFailure = { actionFailed },
                     )
                     speakerEditSpan = null
                 }
@@ -1559,9 +1562,13 @@ private val SPEAKER_PREFIX = Regex("^\\[([^\\]\\r\\n]{1,32})\\]\\s+")
 private fun spanIndexForWindow(detail: TranscriptDetail): Int? {
     val window = detail.window ?: return null
     var offset = 0
-    detail.spans.forEachIndexed { index, span ->
+    var index = 0
+    detail.spans.forEach { span ->
         val length = span.text.codePointCount(0, span.text.length)
-        if (offset + length > window.offset && offset < window.end) return index
+        if (span.text.hasTranscriptContent()) {
+            if (offset + length > window.offset && offset < window.end) return index
+            index++
+        }
         offset += length + 1
     }
     return null
@@ -1573,7 +1580,7 @@ private fun citationsForWindow(detail: TranscriptDetail): List<String> {
     var offset = 0
     for (span in detail.spans) {
         val length = span.text.codePointCount(0, span.text.length)
-        if (offset + length > window.offset && offset < window.end) {
+        if (offset + length > window.offset && offset < window.end && span.text.hasTranscriptContent()) {
             span.citationURL?.let { result.add(it) }
         }
         offset += length + 1

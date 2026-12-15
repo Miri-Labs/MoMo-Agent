@@ -261,8 +261,8 @@ fun SettingsScreen(
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(stringResource(R.string.settings_device_telemetry), style = MoMoType.menu, color = palette.ink)
-                                telemetryState.lastError?.let { err ->
-                                    Text(err, style = MoMoType.caption, color = palette.failure)
+                                if (telemetryState.lastError != null) {
+                                    Text(stringResource(R.string.task_hint_failed), style = MoMoType.caption, color = palette.failure)
                                 }
                             }
                             Switch(
@@ -334,7 +334,7 @@ fun SettingsScreen(
                             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(stringResource(R.string.settings_illustrations_interval), style = MoMoType.caption, color = palette.muted)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    listOf(1, 2, 3, 4, 6).forEach { hours ->
+                                    com.momoagent.android.remote.illustrationIntervals.forEach { hours ->
                                         FilterChip(
                                             selected = illSettings.intervalHours == hours,
                                             onClick = { contextStore.updateIllustrationInterval(hours) },
@@ -342,6 +342,9 @@ fun SettingsScreen(
                                         )
                                     }
                                 }
+                            }
+                            if (ctxState?.illustrationFailure == true) {
+                                Text(stringResource(R.string.task_hint_failed), color = palette.failure, modifier = Modifier.padding(16.dp))
                             }
                             if (illSettings.retryableCount > 0) {
                                 Divider()
