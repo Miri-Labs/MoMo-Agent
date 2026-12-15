@@ -113,12 +113,30 @@ def main() -> int:
 
     build_obj = None
     for attempt in range(40):
-        res = api("GET", f"/v1/builds?filter[app]={APP_ID}&filter[version]={build}&limit=5")
+        res = api(
+            "GET",
+            f"/v1/builds?filter[app]={APP_ID}&filter[version]={build}&include=buildBetaDetail,preReleaseVersion&limit=5",
+        )
         items = res.get("data", [])
         if items:
             build_obj = items[0]
             state = build_obj["attributes"].get("processingState")
-            print(f"[attempt {attempt + 1}] build {build} id={build_obj['id']} state={state}", flush=True)
+            included = res.get("included", [])
+            included_summary = [
+                {"type": inc.get("type"), "id": inc.get("id"), "attributes": inc.get("attributes")}
+                for inc in included
+            ]
+            print(
+                f"[attempt {attempt + 1}] build {build} count={len(items)} id={build_obj['id']} "
+                f"state={state} expired={build_obj['attributes'].get('expired')} "
+                f"attrs={json.dumps(build_obj['attributes'], sort_keys=True)}",
+                flush=True,
+            )
+            if included_summary:
+                print(
+                    f"[attempt {attempt + 1}] included={json.dumps(included_summary, sort_keys=True)}",
+                    flush=True,
+                )
             if state == "VALID":
                 break
             if state in ("FAILED", "INVALID"):
@@ -185,6 +203,13 @@ def main() -> int:
             flush=True,
         )
 
+    # Inspect target beta group and existing builds for diagnostics.
+    try:
+        group_info = api("GET", f"/v1/betaGroups/{BETA_GROUP_ID}").get("data", {})
+        print(f"Beta group attrs: {json.dumps(group_info.get('attributes', {}), sort_keys=True)}", flush=True)
+    except urllib.error.HTTPError as exc:
+        print(f"Beta group lookup status {exc.code}: {exc.read().decode(errors='replace')}", flush=True)
+
     # Add only the new build. Earlier builds must remain available during review.
     def group_builds() -> dict[str, str]:
         path = f"/v1/betaGroups/{BETA_GROUP_ID}/builds?limit=20"
@@ -199,31 +224,61 @@ def main() -> int:
         return builds
 
     previous = group_builds()
+    if previous:
+        try:
+            details = api(
+                "GET",
+                f"/v1/buildBetaDetails?filter[build]={','.join(previous.keys())}&limit=50",
+            ).get("data", [])
+            summary = {
+                previous.get(d["id"], d["id"]): d.get("attributes", {}).get("externalBuildState")
+                for d in details
+            }
+            print(f"Existing group externalBuildStates: {json.dumps(summary, sort_keys=True)}", flush=True)
+        except urllib.error.HTTPError as exc:
+            print(f"Existing group detail status {exc.code}: {exc.read().decode(errors='replace')}", flush=True)
+
     if build_id in previous:
         print(f"Build {build} ({build_id}) is already in public beta group", flush=True)
     else:
-        for attach_attempt in range(1, 9):
-            try:
-                api(
-                    "POST",
-                    f"/v1/betaGroups/{BETA_GROUP_ID}/relationships/builds",
-                    {"data": [{"type": "builds", "id": build_id}]},
-                )
-                print(
-                    f"Attached build {build} ({build_id}) to public beta group (attempt {attach_attempt})",
-                    flush=True,
-                )
+        attached = False
+        attach_endpoints = [
+            (
+                "builds->betaGroups",
+                f"/v1/builds/{build_id}/relationships/betaGroups",
+                {"data": [{"type": "betaGroups", "id": BETA_GROUP_ID}]},
+            ),
+            (
+                "betaGroups->builds",
+                f"/v1/betaGroups/{BETA_GROUP_ID}/relationships/builds",
+                {"data": [{"type": "builds", "id": build_id}]},
+            ),
+        ]
+        for attach_attempt in range(1, 5):
+            retryable = False
+            for label, endpoint, payload in attach_endpoints:
+                try:
+                    api("POST", endpoint, payload)
+                    print(
+                        f"Attached build {build} ({build_id}) to public beta group via {label} (attempt {attach_attempt})",
+                        flush=True,
+                    )
+                    attached = True
+                    break
+                except urllib.error.HTTPError as exc:
+                    detail = exc.read().decode(errors="replace")
+                    print(
+                        f"Beta group attach via {label} attempt {attach_attempt} status {exc.code}: {detail}",
+                        flush=True,
+                    )
+                    if exc.code in RETRYABLE_ATTACH_STATUSES:
+                        retryable = True
+            if attached:
                 break
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode(errors="replace")
-                print(
-                    f"Beta group attach attempt {attach_attempt} status {exc.code}: {detail}",
-                    flush=True,
-                )
-                if exc.code in RETRYABLE_ATTACH_STATUSES and attach_attempt < 8:
-                    time.sleep(10)
-                    continue
-                break
+            if retryable and attach_attempt < 4:
+                time.sleep(8)
+                continue
+            break
 
     try:
         api(
