@@ -488,6 +488,129 @@ def build(self, workspace):
             [],
         )
 
+    def test_relay_host_parity_guard_is_falsifiable(self) -> None:
+        base_py = """
+class RelayTunnel:
+    MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+    MAX_REQUEST_CHUNK_BYTES = 64 * 1024
+    MAX_PENDING_UPLOADS_PER_ROOM = 8
+
+    async def forward(self, socket, session, room_id, room, request):
+        allowed = {'authorization', 'content-type', 'idempotency-key'}
+        outgoing = {
+            k.lower(): v for k, v in response.headers.items()
+            if k.lower() in ('content-type', 'retry-after')
+        }
+        return allowed, outgoing
+"""
+        base_swift = """
+public actor NativeRelayHost {
+    static let maxPendingUploadsPerRoom = 8
+    static let maxRequestBodyBytes = 8 * 1024 * 1024
+    static let maxRequestChunkBytes = 64 * 1024
+    // Comment mentioning "x-fake-header" must be ignored
+    static let allowedRequestHeaders: Set<String> = [
+        "authorization", "content-type", "idempotency-key",
+    ]
+    static let allowedResponseHeaders: Set<String> = [
+        "content-type", "retry-after",
+    ]
+}
+"""
+        self.assertEqual(INV._find_relay_host_parity_violations(base_py, base_swift), [])
+
+        # Mutation 1: Python adds a request header without updating Swift NativeRelayHost (PR #317 shape)
+        py_extra_req = base_py.replace(
+            "'idempotency-key'",
+            "'idempotency-key', 'x-momo-connection-attempt'",
+        )
+        v_req = INV._find_relay_host_parity_violations(py_extra_req, base_swift)
+        self.assertEqual(len(v_req), 1, v_req)
+        self.assertIn("x-momo-connection-attempt", v_req[0])
+
+        # Mutation 2: Swift adds a response header without updating Python RelayTunnel
+        sw_extra_res = base_swift.replace('"retry-after"', '"retry-after", "x-momo-extra"')
+        v_res = INV._find_relay_host_parity_violations(base_py, sw_extra_res)
+        self.assertEqual(len(v_res), 1, v_res)
+        self.assertIn("x-momo-extra", v_res[0])
+
+        # Mutation 3: Body size limit drifts
+        sw_limit_drift = base_swift.replace("8 * 1024 * 1024", "4 * 1024 * 1024")
+        v_lim = INV._find_relay_host_parity_violations(base_py, sw_limit_drift)
+        self.assertEqual(len(v_lim), 1, v_lim)
+        self.assertIn("MAX_REQUEST_BODY_BYTES", v_lim[0])
+
+    def test_life_pulse_engagement_exhaustiveness_guard_is_falsifiable(self) -> None:
+        compliant = """
+def compute_proactive_engagement_records(data_dir):
+    if cond:
+        engagement = "replied"
+    elif pending:
+        engagement = "pending"
+    else:
+        engagement = "unopened"
+    return [{"engagement": engagement}]
+
+def compute_proactive_engagement_feedback(data_dir):
+    settled = [r for r in records if r["engagement"] != "pending"]
+    replied = [r for r in settled if r["engagement"] == "replied"]
+    unopened = [r for r in settled if r["engagement"] == "unopened"]
+    return {"replied": len(replied), "unopened": len(unopened)}
+"""
+        self.assertEqual(INV._find_life_pulse_engagement_exhaustiveness_violations(compliant), [])
+
+        # Mutation: producer emits "thumbs_down" without aggregator handling it (PR #340 regression shape)
+        missing_in_aggregator = compliant.replace(
+            'engagement = "unopened"',
+            'engagement = "thumbs_down" if disliked else "unopened"',
+        )
+        v = INV._find_life_pulse_engagement_exhaustiveness_violations(missing_in_aggregator)
+        self.assertEqual(len(v), 1, v)
+        self.assertIn("thumbs_down", v[0])
+
+        # Docstring mention alone must NOT satisfy the check.
+        docstring_only = missing_in_aggregator.replace(
+            'def compute_proactive_engagement_feedback(data_dir):',
+            'def compute_proactive_engagement_feedback(data_dir):\n    """Handles thumbs_down."""',
+        )
+        v_doc = INV._find_life_pulse_engagement_exhaustiveness_violations(docstring_only)
+        self.assertEqual(len(v_doc), 1, v_doc)
+
+    def test_lossy_float_timestamp_cursor_guard_is_falsifiable(self) -> None:
+        swift_buggy = """
+        func fetchFeedback(afterTs: Double?) {
+            if let afterTs {
+                query.append(URLQueryItem(name: "after_ts", value: String(format: "%.6f", afterTs)))
+            }
+        }
+        """
+        v_sw = INV._find_lossy_float_timestamp_cursor_violations(swift_buggy, "SharedConversation.swift")
+        self.assertEqual(len(v_sw), 1, v_sw)
+
+        kotlin_buggy = """
+        fun fetchFeedback(afterTs: Double?) {
+            builder.appendQueryParameter(
+                "after_ts",
+                String.format(Locale.US, "%.6f", cursor)
+            )
+        }
+        """
+        v_kt = INV._find_lossy_float_timestamp_cursor_violations(kotlin_buggy, "AgentApi.kt")
+        self.assertEqual(len(v_kt), 1, v_kt)
+
+        # Safe cases: full precision (%.9f / String(afterTs)), audio seek `at` (%.3f), UI formatting, comments
+        safe_code = """
+        // String(format: "%.6f", afterTs)
+        query.append(URLQueryItem(name: "after_ts", value: String(format: "%.9f", afterTs)))
+        query.append(URLQueryItem(name: "since_ts", value: String(sinceTs)))
+        query.append(URLQueryItem(name: "at", value: String(format: "%.3f", atTimestamp)))
+        let label = String(format: "%.1f MB", sizeMb)
+        """
+        self.assertEqual(
+            INV._find_lossy_float_timestamp_cursor_violations(safe_code, "SafeClient.swift"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
