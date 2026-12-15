@@ -1056,6 +1056,7 @@ const REASONS = {
 	startedTicket: "Already started ticket {ticket}",
 	acceptedBefore: "Trigger {trigger} was accepted before",
 	routed: "Routed to ticket {ticket}",
+	coveredBy: "Covered by {trigger}",
 	explicitRouted: "Explicit request from an allowed sender routed by the orchestrator",
 	humanStop: "Human asked to stop",
 	legacyImport: "Imported from the pre-domain-model task record",
@@ -1751,13 +1752,22 @@ var Replies = class extends EnginePart {
 		if (!trigger) throw new UserError("unknownTrigger");
 		if (!this.reaches(ticket, trigger, false)) throw new UserError("notReached");
 		if (trigger.parentTriggerId) {
-			const input = ticket.inputs.find((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			const input = ticket.inputs.findLast((item) => item.kind === "trigger" && item.triggerId === trigger.id);
 			if (input?.kind !== "trigger" || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError("notReached");
 			input.acceptedSteer = true;
 			const currentTurn = resultTriggerId(ticket);
 			if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
 			if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
 			this.repo.tickets.save(ticket);
+		} else if (trigger.human && this.isMomoChat(trigger.channel) && trigger.id !== resultTriggerId(ticket)) {
+			const input = ticket.inputs.findLast((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			if (input?.kind === "trigger" && input.readAt && this.owners(trigger).includes(ticket.id)) {
+				input.acceptedSteer = true;
+				const currentTurn = resultTriggerId(ticket);
+				if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
+				if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
+				this.repo.tickets.save(ticket);
+			}
 		}
 		if (!trigger.channel) throw new UserError("ackNoChannel");
 		const id = key("ack", trigger.id);
@@ -3535,6 +3545,11 @@ function transcriptEntry(event) {
 	};
 }
 //#endregion
+//#region src/skill-name.ts
+/** Use the exact same invocation name in DSH, prompt discovery and the editor. */
+const SKILL_PREFIX = "dsh-superagent-";
+const skillName = (key, prefix = SKILL_PREFIX) => key === "connectors" ? key : prefix + key;
+//#endregion
 //#region src/app/views/text.ts
 /** Text sanitization and formatting helpers for plain-text previews and HTML-free Markdown in views. */
 const ENTITIES = {
@@ -3955,7 +3970,16 @@ async function candidateCard(host, candidate) {
 	})));
 	const others = candidate.triggers.filter((trigger) => trigger.id !== primary.id);
 	const isSingleMomoTranscript = others.length === 0 && primary.source === "momo" && primary.meta.stream === "transcripts";
-	const message = triggerMessage(primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
+	let previousDate = "";
+	const compact = isSingleMomoTranscript && primary.text.startsWith("[MoMo 同步录音转写 |") ? primary.text.replace(/^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\] /gm, (stamp, date, clock) => {
+		if (previousDate === date) return `[${clock}] `;
+		previousDate = date;
+		return stamp;
+	}) : primary.text;
+	const message = triggerMessage(compact.length <= 2400 ? {
+		...primary,
+		text: compact
+	} : primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
 	const cardComplete = !("chars" in message || "read" in message) && others.length === 0;
 	return {
 		...message,
@@ -4224,8 +4248,6 @@ const TEAM_HEADINGS = {
 	delivery: "Delivery requirements"
 };
 const SKILL_NAME = /^[a-z][a-z0-9-]*$/;
-/** Prefix prepended to skill names when registering them in DSH Sessions. */
-const SKILL_PREFIX = "dsh-superagent-";
 const SkillNameSchema = z.string().regex(SKILL_NAME).refine((name) => !Object.keys(sourceSkills).includes(name), "This name belongs to a built-in skill");
 /** A team's text for a built-in part, and `base`, the key of the built-in text it was edited from. */
 const OverrideSchema = z.object({
@@ -4584,6 +4606,7 @@ async function savePrompts(host, config, baseRevision, origin) {
 }
 //#endregion
 //#region src/app/resources.ts
+/** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 const RESOURCES = [
 	{
@@ -4853,8 +4876,8 @@ const ROUTES = [
 				revision: session.revision
 			})),
 			skills: {
-				built_in: skills.filter((name) => !(name in current.config.skills)).map((name) => `dsh-superagent-${name}`),
-				team: Object.keys(current.config.skills).map((name) => `dsh-superagent-${name}`)
+				built_in: skills.filter((name) => !(name in current.config.skills)).map((name) => skillName(name)),
+				team: Object.keys(current.config.skills).map((name) => skillName(name))
 			},
 			items: history.revisions.map(({ previousRevision, savedAt, ...version }) => ({
 				...version,
@@ -10650,6 +10673,51 @@ var RetryHealth = class {
 };
 //#endregion
 //#region src/app/sessions.ts
+/** Only count consecutive, completed observations within the same turn. */
+function momoWorkLimit(events, inferred) {
+	let previous;
+	let result;
+	let repeats = 0;
+	for (let i = events.length - 1; i >= 0; i--) {
+		const event = events[i];
+		if (event.type === "turn/start") break;
+		if (event.type === "user/message" && !["runtime-context", "skill-catalog"].includes(event.data.source.kind)) break;
+		if (event.type === "tool/result") {
+			if (result) break;
+			result = event.data.message;
+		}
+		if (event.type !== "tool/call") continue;
+		const call = event.data;
+		if (!result || result.toolCallId !== call.callId) break;
+		const connector = call.name === "bash";
+		if (connector) {
+			let command;
+			try {
+				command = JSON.parse(call.arguments)?.command;
+			} catch {
+				break;
+			}
+			if (typeof command !== "string" || !/^\s*"?\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors(?:\s+--action(?:=|\s+)status)?(?:\s+2>&1)?\s*$/.test(command)) break;
+		} else if (!inferred || ![
+			"read",
+			"glob",
+			"grep",
+			"search_memory",
+			"read_recording",
+			"search_recordings",
+			"read_memory_evidence"
+		].includes(call.name)) break;
+		const key = JSON.stringify([
+			call.name,
+			call.arguments,
+			result.content
+		]);
+		if (previous !== void 0 && previous !== key) break;
+		if (++repeats >= 3) return connector ? "连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。" : "主动任务连续三次读取相同内容，已停止重复查询。";
+		previous = key;
+		result = void 0;
+	}
+}
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 const WORKER_PRESET = "dsh-superagent-worker";
 const ROUTER_PRESET = "dsh-superagent-router";
@@ -11372,7 +11440,17 @@ var Sessions = class {
 				"job_kill"
 			].filter((name) => agent.ctx.tools.get(name, parent));
 			binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installOrchestratorContextCap(agent));
-		} else binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+		} else {
+			binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+			if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === "momo") binding.disposers.push(agent.ctx.on("agent/pre-step", async ({ step, messages }, next) => {
+				if (step > 1 && !messages.length) {
+					const current = host.store.tickets.get(ticket.id);
+					const reason = momoWorkLimit(agent.session.snapshotEvents(), current?.mandate.strength === "inferred");
+					if (reason) throw new Error(reason);
+				}
+				return next();
+			}));
+		}
 	}
 	/**
 	* Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
@@ -11523,7 +11601,7 @@ var Sessions = class {
 			const body = version.config.skills[name] ?? "";
 			const description = bundled?.description ?? (body.replace(/\s+/g, " ").slice(0, 120) || "Custom dsh-superagent operational skill.");
 			disposers.push(scope.skills.register({
-				name: `${SKILL_PREFIX}${name}`,
+				name: skillName(name),
 				description,
 				content,
 				source: "runtime",
@@ -12198,7 +12276,8 @@ const RouteItemSchema = z.object({
 	acknowledgement: z.string().nullish().describe(`accept and MoMo chat attach: one brief sentence of at most 100 words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
 	note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ""}`),
 	supersedes_ticket_ids: z.array(z.string().min(1)).max(10).nullish().describe("accept: optional open ticket IDs superseded and dropped."),
-	reason: z.string().nullish().describe("ignore and stop: why, at most 500 characters; an ignore needs it.")
+	reason: z.string().nullish().describe("ignore and stop: why, at most 500 characters; an ignore needs it."),
+	covered_by_trigger_id: z.string().min(1).nullish().describe("ignore (MoMo chat only): sibling trigger_id of a recent replied/accepted MoMo chat message that already covered this same-batch greeting or duplicate.")
 }).strict();
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS = {
@@ -12236,6 +12315,11 @@ const FIELDS = {
 		check: z.string().max(500),
 		reads: ["ignore", "stop"],
 		needs: ["ignore"]
+	},
+	covered_by_trigger_id: {
+		check: z.string().min(1),
+		reads: ["ignore"],
+		needs: []
 	}
 };
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
@@ -12323,6 +12407,27 @@ function route(host, item, decided) {
 			};
 		}
 		case "ignore": {
+			const incoming = host.store.triggers.get(item.trigger_id);
+			if (Boolean(incoming?.source === "momo" && incoming.meta.stream === "chat" && incoming.human && incoming.addressed === "direct" && incoming.channel) && incoming?.channel && !host.store.receipts.replied(incoming.channel)) {
+				const coveredById = item.covered_by_trigger_id?.trim();
+				if (!coveredById) return { refused: "Direct MoMo chat messages cannot be ignored without a reply: call orchestrator_reply(purpose=\"answer\", trigger_id=...) first, accept/attach it to a ticket, or pass covered_by_trigger_id naming a recent replied/accepted MoMo chat message that already covered it." };
+				if (coveredById === incoming.id) return { refused: "covered_by_trigger_id must name a different sibling MoMo chat trigger." };
+				const sibling = host.store.triggers.get(coveredById);
+				const siblingIsMomoChat = Boolean(sibling?.source === "momo" && sibling.meta.stream === "chat" && sibling.human && sibling.addressed === "direct" && sibling.channel);
+				const deltaMs = sibling ? Math.abs(Date.parse(incoming.at) - Date.parse(sibling.at)) : Number.POSITIVE_INFINITY;
+				if (!Boolean(sibling && siblingIsMomoChat && Number.isFinite(deltaMs) && deltaMs <= 12e4 && (sibling.channel && host.store.receipts.replied(sibling.channel) || host.store.tickets.list().some((t) => t.origin.triggerId === sibling.id || t.origin.triggerIds.includes(sibling.id) || t.inputs.some((input) => input.kind === "trigger" && input.triggerId === sibling.id))))) return { refused: "covered_by_trigger_id must name a recent MoMo chat user trigger (within 120s) that already has a reply or accepted ticket." };
+				const decision = host.engine.decide(item.trigger_id, {
+					kind: "ignore",
+					reason: {
+						code: "coveredBy",
+						values: { trigger: coveredById }
+					}
+				});
+				return {
+					...fromDecision(decision),
+					triggerIds: decision.triggerIds
+				};
+			}
 			const decision = host.engine.decide(item.trigger_id, {
 				kind: "ignore",
 				reason: item.reason
@@ -12875,13 +12980,15 @@ function executorTools(host, ticket) {
 					if (explicitChat && args.state === "ready" && active.attention && args.human_action !== null) throw new Error("Approval is still pending. Resolve the question explicitly before reporting ready.");
 					if (explicitChat && args.state === "failed" && !waiting && !chatResult && answer !== resultTriggerId(active)) throw new Error("Use result_text for the original task failure and reply_to_trigger_id for the follow-up.");
 					if (followup && (!active.inputs.some((input) => input.kind === "trigger" && input.triggerId === answer && input.human && !input.context && input.readAt) || host.store.triggers.disposition(answer)?.handbacks?.some((item) => item.ticketId === ticketId))) throw new Error("reply_to_trigger_id must identify a follow-up read by this worker");
+					const autoWaitingAnswer = explicitChat && args.state === "waiting" && !waiting && !answer ? resultTriggerId(active) : void 0;
+					const effectiveAnswer = answer ?? autoWaitingAnswer;
 					const report = {
 						state: args.state,
 						summary: args.summary,
 						...args.human_action !== void 0 ? { question: args.human_action } : {},
 						...chatResult && args.state === "failed" ? { finalFailure: true } : {},
 						...args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {},
-						...answer && (!chatResult || separate) ? { answers: answer } : {}
+						...effectiveAnswer && (!chatResult || separate) ? { answers: effectiveAnswer } : {}
 					};
 					const updated = host.engine.report(ticketId, report);
 					if (args.result_text) {

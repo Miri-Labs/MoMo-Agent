@@ -2035,6 +2035,48 @@ private struct DesktopActiveTasksBadgeButton: View {
     }
 }
 
+private struct RecordingScreeningSettings: View {
+    let model: DesktopModel
+    @State private var draft = ""
+    private var limit: Int? { model.lifePulseConfig.recordingTokenLimit }
+    private var value: Int? { Int(draft.trimmingCharacters(in: .whitespaces)) }
+    private var valid: Bool { draft.isEmpty || (value ?? 0) > 0 }
+
+    var body: some View {
+        Toggle("录音初筛", isOn: Binding(
+            get: { limit != 0 },
+            set: { save($0 ? nil : 0) }
+        ))
+        .onChange(of: limit, initial: true) { _, current in
+            draft = current.flatMap { $0 > 0 ? String($0) : nil } ?? ""
+        }
+        if limit != 0 {
+            HStack {
+                Text("每 24 小时初筛用量上限")
+                Spacer()
+                TextField("不限", text: $draft)
+                    .frame(width: 110)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("settings.recordingTokenLimit")
+                    .onSubmit { if valid { save(value) } }
+                Text("Token")
+                Button("保存") { save(value) }
+                    .disabled(!valid || value == limit)
+            }
+            Text(valid ? "留空即可取消上限。手动设限后，剩余额度不足时将暂停初筛，可能延迟或错过提醒。转交主助手后的用量另计。" : "请输入正整数，或留空取消上限。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func save(_ newLimit: Int?) {
+        var next = model.lifePulseConfig
+        next.recordingTokenLimit = newLimit
+        model.updateLifePulseConfiguration(next)
+        guard model.lifePulseSaveError == nil else { return }
+        draft = limit.flatMap { $0 > 0 ? String($0) : nil } ?? ""
+    }
+}
+
 struct DesktopSettings: View {
     private enum Page: String, CaseIterable, Identifiable {
         case general = "通用", model = "模型", speech = "声纹与转录", pairing = "设备", connectors = "连接器", controls = "电脑控制", runtime = "运行环境"
@@ -2244,10 +2286,16 @@ struct DesktopSettings: View {
 
     @ViewBuilder private var dailyPreferences: some View {
         Section("主动守护") {
+            if let error = model.lifePulseSaveError {
+                Text(error).foregroundStyle(.red)
+            }
+            if model.modelProvider != .agy {
+                RecordingScreeningSettings(model: model)
+            }
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("触发频率").font(.system(size: 14))
-                    Text("MoMo 后台综合日程、录音、飞书与状态主动评估的间隔。")
+                    Text("定时检查日程、录音和飞书的间隔。新录音的初筛单独运行。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 16)
@@ -2431,6 +2479,16 @@ struct DesktopSettings: View {
                 Text(activeEngineIsAgy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
             }
             if let snap = model.proactiveSnapshot {
+                if let usage = snap.recordingUsage {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("录音初筛 · 近 24 小时")
+                        Text("\(usage.tokens) Token · \(usage.calls) 次初筛 · 转交主助手 \(usage.handoffs) 次")
+                        if let limit = usage.limit, limit > 0 { Text("初筛上限 \(limit) Token") }
+                        if usage.estimated_calls > 0 { Text("含 \(usage.estimated_calls) 次估算用量") }
+                        if usage.paused { Text("初筛已暂停，待处理 \(usage.pending) 段") }
+                        if usage.failures > 0 { Text("初筛失败 \(usage.failures) 次，请检查模型服务。") }
+                    }.font(.callout)
+                }
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("引擎状态").font(.system(size: 14))

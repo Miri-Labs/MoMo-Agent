@@ -217,22 +217,33 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
     span_minutes = span_seconds / 60.0
 
     started: dict[str, tuple[float, str]] = {}
+    receive_body_attempts: set[str] = set()
     route_counts: dict[str, int] = defaultdict(int)
     route_latencies_ms: dict[str, list[float]] = defaultdict(list)
     status_5xx: dict[str, int] = defaultdict(int)
+    client_body_drops: dict[str, int] = defaultdict(int)
 
     for ts, attempt, kind, val in recent:
         if kind == "received":
             started[attempt] = (ts, val)
             route_counts[val] += 1
+        elif kind == "upload-failure":
+            if val == "receive-body":
+                receive_body_attempts.add(attempt)
         elif kind == "response":
             info = started.pop(attempt, None)
+            dropped_body = attempt in receive_body_attempts
+            receive_body_attempts.discard(attempt)
             if info:
                 start_ts, route = info
                 if ts >= start_ts:
                     route_latencies_ms[route].append((ts - start_ts) * 1000.0)
-                if val.isdigit() and int(val) >= 500:
-                    status_5xx[route] += 1
+                if val.isdigit():
+                    code = int(val)
+                    if dropped_body or code == 408:
+                        client_body_drops[route] += 1
+                    elif code >= 500:
+                        status_5xx[route] += 1
 
     route_stats = {}
     storm_routes: list[str] = []
@@ -248,6 +259,7 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             "p50_ms": p50,
             "p95_ms": p95,
             "errors_5xx": status_5xx.get(route, 0),
+            "client_body_drops": client_body_drops.get(route, 0),
         }
         # Flag sustained idle/foreground polling storms (>6 req/min over >=2m).
         if route in POLL_CHECK_ROUTES and span_minutes >= 2.0 and count >= 12 and rpm > 6.0:
@@ -256,10 +268,12 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             slow_routes.append(f"{route} (p95={p95}ms)")
 
     total_5xx = sum(status_5xx.values())
+    total_body_drops = sum(client_body_drops.values())
     details = {
         "window_span_minutes": round(span_minutes, 1),
         "total_requests": sum(route_counts.values()),
         "total_5xx": total_5xx,
+        "total_client_body_drops": total_body_drops,
         "polling_storms": storm_routes,
         "slow_read_routes": slow_routes,
         "routes": route_stats,
@@ -271,7 +285,7 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             f"{total_5xx} HTTP 5xx error(s) in recent {round(span_minutes, 1)}m window",
             details,
         )
-    if storm_routes or slow_routes or total_5xx > 0:
+    if storm_routes or slow_routes or total_5xx > 0 or total_body_drops >= 3:
         parts = []
         if storm_routes:
             parts.append("polling storm: " + ", ".join(storm_routes))
@@ -279,11 +293,14 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             parts.append("slow Mac handler: " + ", ".join(slow_routes))
         if total_5xx:
             parts.append(f"5xx={total_5xx}")
+        if total_body_drops:
+            parts.append(f"client_body_drops={total_body_drops}")
         return CheckResult("phone_link_traffic", "WARN", "; ".join(parts), details)
     return CheckResult(
         "phone_link_traffic",
         "PASS",
-        f"{sum(route_counts.values())} reqs over {round(span_minutes, 1)}m; 0 polling storms, 0 5xx",
+        f"{sum(route_counts.values())} reqs over {round(span_minutes, 1)}m; 0 polling storms, 0 5xx"
+        + (f", {total_body_drops} client body drop(s)" if total_body_drops else ""),
         details,
     )
 

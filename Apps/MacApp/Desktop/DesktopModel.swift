@@ -23,6 +23,7 @@ struct DesktopLifePulseConfig: Equatable {
     var quietEnabled: Bool
     var quietStart: String
     var quietEnd: String
+    var recordingTokenLimit: Int?
 
     static func intervalLabel(for minutes: Int) -> String {
         switch minutes {
@@ -65,6 +66,13 @@ struct DesktopProactiveSnapshot: Sendable, Equatable {
     let activeTickets: Int
     let totalDecisions: Int
     let latestSummary: String?
+    var recordingUsage: RecordingUsage?
+
+    struct RecordingUsage: Decodable, Equatable, Sendable {
+        let tokens, calls, estimated_calls, handoffs, pending, failures: Int
+        let limit: Int?
+        let paused: Bool
+    }
 }
 
 @MainActor @Observable
@@ -169,6 +177,7 @@ final class DesktopModel {
     var transcriptSnapshot: DesktopTranscriptSnapshot = .empty
     @ObservationIgnored private var transcriptVersionCounter: UInt64 = 0
     var memoryError: String?
+    var lifePulseSaveError: String?
     var memoryReviewStatus: MemoryReviewStatus?
     var transcriptMemoryNeedsReview = 0
     var contextLoading = false
@@ -1706,6 +1715,9 @@ final class DesktopModel {
             if let mins = parsed["interval_minutes"] as? Int {
                 resolved.intervalMinutes = min(360, max(15, mins))
             }
+            if let limit = parsed["recording_token_limit"] as? Int, limit >= 0 {
+                resolved.recordingTokenLimit = limit
+            }
             if let qe = parsed["quiet_enabled"] as? Bool {
                 resolved.quietEnabled = qe
             }
@@ -1724,24 +1736,27 @@ final class DesktopModel {
             intervalMinutes: min(360, max(15, next.intervalMinutes)),
             quietEnabled: next.quietEnabled,
             quietStart: next.quietStart,
-            quietEnd: next.quietEnd
+            quietEnd: next.quietEnd,
+            recordingTokenLimit: next.recordingTokenLimit
         )
         guard clamped != lifePulseConfig else { return }
         let base = liveSourceDirectory ?? dataDirectory
         let file = base.appendingPathComponent("runtime/life-pulse.json")
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "interval_minutes": clamped.intervalMinutes,
                 "quiet_enabled": clamped.quietEnabled,
                 "quiet_start": clamped.quietStart,
                 "quiet_end": clamped.quietEnd,
             ]
+            payload["recording_token_limit"] = clamped.recordingTokenLimit
             let encoded = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
             try privateWrite(encoded, to: file)
             lifePulseConfig = clamped
+            lifePulseSaveError = nil
         } catch {
-            memoryError = String(localized: "主动守护设置未保存，请重试。")
+            lifePulseSaveError = String(localized: "主动守护设置未保存，请重试。")
         }
     }
 
@@ -1789,7 +1804,11 @@ final class DesktopModel {
             dshReady: ready,
             activeTickets: activeCount,
             totalDecisions: decisions.count,
-            latestSummary: latest
+            latestSummary: latest,
+            recordingUsage: (json["recording_usage"] as? [String: Any]).flatMap { value in
+                guard let encoded = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+                return try? JSONDecoder().decode(DesktopProactiveSnapshot.RecordingUsage.self, from: encoded)
+            }
         )
     }
 

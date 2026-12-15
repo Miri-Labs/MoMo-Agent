@@ -8,7 +8,6 @@
 
 /* Begin PBXBuildFile section */
 		011A96E1CF0C15DBA88B1BE7 /* ChatRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 591E8C361804EFE98A3F7889 /* ChatRendererTests.swift */; };
-		01367769C36D7EED19B53CB3 /* HealthKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7C769EABD78F2A466F4F5BAE /* HealthKit.framework */; };
 		018D32F2549A278726927741 /* DesktopModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 445931A655B93680C3035A77 /* DesktopModel.swift */; };
 		020824B52EF19A0E84B00A0D /* MoMoContracts in Frameworks */ = {isa = PBXBuildFile; productRef = 00AFD157942621EBF650BF95 /* MoMoContracts */; };
 		020D4097EBEC71229ECF0C63 /* PhonePlayerVoiceOverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9709D965B0651CB3DE0640E /* PhonePlayerVoiceOverTests.swift */; };
@@ -784,7 +783,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				01367769C36D7EED19B53CB3 /* HealthKit.framework in Frameworks */,
 				F136A1C386B4F8997A8F6988 /* MoMoContracts in Frameworks */,
 				9CCA3B7CA1A680D9C29F36A7 /* MoMoRecording in Frameworks */,
 				9FF3B170D72DAF11B8F20065 /* MoMoLink in Frameworks */,
