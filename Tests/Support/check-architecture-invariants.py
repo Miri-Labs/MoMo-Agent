@@ -1165,6 +1165,359 @@ def _find_core_memory_mcp_schema_violations(source: str) -> list[str]:
     return violations
 
 
+def _strip_c_comments(source: str) -> str:
+    """Replace // and /* ... */ comments with spaces while keeping strings and line numbers intact."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append('"""')
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append('"""')
+                    i += 3
+                    break
+                out.append(source[i])
+                i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _eval_int_ast(node: ast.AST) -> int | None:
+    """Evaluate simple integer constant / arithmetic AST nodes (e.g. `8 * 1024 * 1024`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        val = _eval_int_ast(node.operand)
+        return -val if val is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Add, ast.Sub)):
+        left = _eval_int_ast(node.left)
+        right = _eval_int_ast(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Add):
+            return left + right
+        return left - right
+    return None
+
+
+def _extract_str_literal_collection(node: ast.AST) -> set[str] | None:
+    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+        items: set[str] = set()
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            items.add(elt.value.lower())
+        return items
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"set", "frozenset", "tuple", "list"}
+        and len(node.args) == 1
+    ):
+        return _extract_str_literal_collection(node.args[0])
+    return None
+
+
+def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift: str) -> list[str]:
+    """Verify Python RelayTunnel and Swift NativeRelayHost enforce identical header allowlists and limits."""
+    violations: list[str] = []
+    try:
+        py_tree = ast.parse(relay_access_py, filename="relay_access.py")
+    except SyntaxError as exc:
+        return [f"relay_access.py: SyntaxError ({exc})"]
+
+    relay_cls = next(
+        (n for n in py_tree.body if isinstance(n, ast.ClassDef) and n.name == "RelayTunnel"),
+        None,
+    )
+    if relay_cls is None:
+        return ["relay_access.py: missing class RelayTunnel"]
+
+    py_limits: dict[str, int] = {}
+    py_forward: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for child in relay_cls.body:
+        if isinstance(child, ast.Assign):
+            val = _eval_int_ast(child.value)
+            if val is not None:
+                for tgt in child.targets:
+                    if isinstance(tgt, ast.Name):
+                        py_limits[tgt.id] = val
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "forward":
+            py_forward = child
+
+    if py_forward is None:
+        return ["relay_access.py: missing RelayTunnel.forward"]
+
+    py_req_headers: set[str] | None = None
+    py_res_headers: set[str] | None = None
+    for node in ast.walk(py_forward):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "allowed" for t in node.targets
+        ):
+            extracted = _extract_str_literal_collection(node.value)
+            if extracted is not None:
+                py_req_headers = extracted
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "outgoing" for t in node.targets
+        ):
+            if isinstance(node.value, ast.DictComp):
+                for gen in node.value.generators:
+                    for cond in gen.ifs:
+                        if isinstance(cond, ast.Compare) and any(isinstance(op, ast.In) for op in cond.ops):
+                            for comp in cond.comparators:
+                                extracted = _extract_str_literal_collection(comp)
+                                if extracted is not None:
+                                    py_res_headers = extracted
+
+    if py_req_headers is None:
+        violations.append("relay_access.py: could not extract RelayTunnel.forward request header allowlist `allowed`")
+    if py_res_headers is None:
+        violations.append("relay_access.py: could not extract RelayTunnel.forward response header allowlist `outgoing`")
+
+    swift_clean = _strip_c_comments(native_relay_swift)
+
+    def _extract_swift_str_set(ident: str) -> set[str] | None:
+        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=]*=\s*\[([\s\S]*?)\]", swift_clean)
+        if not m:
+            return None
+        return {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
+
+    def _extract_swift_int(ident: str) -> int | None:
+        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", swift_clean)
+        if not m:
+            return None
+        expr_text = m.group(1).strip().replace("_", "")
+        try:
+            expr_ast = ast.parse(expr_text, mode="eval").body
+        except SyntaxError:
+            return None
+        return _eval_int_ast(expr_ast)
+
+    sw_req_headers = _extract_swift_str_set("allowedRequestHeaders")
+    sw_res_headers = _extract_swift_str_set("allowedResponseHeaders")
+    if sw_req_headers is None:
+        violations.append("NativeRelayHost.swift: missing `static let allowedRequestHeaders`")
+    if sw_res_headers is None:
+        violations.append("NativeRelayHost.swift: missing `static let allowedResponseHeaders`")
+
+    if py_req_headers is not None and sw_req_headers is not None and py_req_headers != sw_req_headers:
+        only_py = sorted(py_req_headers - sw_req_headers)
+        only_sw = sorted(sw_req_headers - py_req_headers)
+        violations.append(
+            f"Relay request header allowlist drift between relay_access.py and NativeRelayHost.swift "
+            f"(only_in_python={only_py}, only_in_swift={only_sw})"
+        )
+    if py_res_headers is not None and sw_res_headers is not None and py_res_headers != sw_res_headers:
+        only_py = sorted(py_res_headers - sw_res_headers)
+        only_sw = sorted(sw_res_headers - py_res_headers)
+        violations.append(
+            f"Relay response header allowlist drift between relay_access.py and NativeRelayHost.swift "
+            f"(only_in_python={only_py}, only_in_swift={only_sw})"
+        )
+
+    for py_name, sw_name in (
+        ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
+        ("MAX_REQUEST_CHUNK_BYTES", "maxRequestChunkBytes"),
+        ("MAX_PENDING_UPLOADS_PER_ROOM", "maxPendingUploadsPerRoom"),
+    ):
+        py_val = py_limits.get(py_name)
+        sw_val = _extract_swift_int(sw_name)
+        if py_val is None or sw_val is None:
+            violations.append(
+                f"Relay limit extraction failed for {py_name}={py_val!r} vs {sw_name}={sw_val!r}"
+            )
+        elif py_val != sw_val:
+            violations.append(
+                f"Relay limit drift: relay_access.py {py_name}={py_val} != NativeRelayHost.swift {sw_name}={sw_val}"
+            )
+
+    return violations
+
+
+def _find_life_pulse_engagement_exhaustiveness_violations(life_pulse_py: str) -> list[str]:
+    """Verify every settled `engagement` tag emitted in `life_pulse.py` is aggregated in feedback summary."""
+    try:
+        tree = ast.parse(life_pulse_py, filename="life_pulse.py")
+    except SyntaxError as exc:
+        return [f"life_pulse.py: SyntaxError ({exc})"]
+
+    funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    producer = funcs.get("compute_proactive_engagement_records")
+    aggregator = funcs.get("compute_proactive_engagement_feedback")
+    if producer is None:
+        return ["life_pulse.py: missing compute_proactive_engagement_records"]
+    if aggregator is None:
+        return ["life_pulse.py: missing compute_proactive_engagement_feedback"]
+
+    def _collect_assigned_strs(expr: ast.AST) -> set[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value}
+        if isinstance(expr, ast.IfExp):
+            return _collect_assigned_strs(expr.body) | _collect_assigned_strs(expr.orelse)
+        return set()
+
+    emitted: set[str] = set()
+    for node in ast.walk(producer):
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "engagement" for t in node.targets):
+                emitted |= _collect_assigned_strs(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "engagement":
+            if node.value is not None:
+                emitted |= _collect_assigned_strs(node.value)
+
+    settled_tags = sorted(tag for tag in emitted if tag and tag != "pending")
+    if not settled_tags:
+        return ["life_pulse.py: no settled `engagement` tags found in compute_proactive_engagement_records"]
+
+    doc_ids = _collect_docstring_ids(aggregator)
+    handled_strs = {
+        sub.value
+        for sub in ast.walk(aggregator)
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in doc_ids
+    }
+    violations: list[str] = []
+    for tag in settled_tags:
+        if tag not in handled_strs:
+            violations.append(
+                f"life_pulse.py: settled engagement tag '{tag}' emitted by compute_proactive_engagement_records "
+                "is not aggregated in compute_proactive_engagement_feedback"
+            )
+    return violations
+
+
+_TIMESTAMP_CURSOR_IDENT_RE = re.compile(
+    r"\b(?:after_ts|since_ts|before_ts|cursor_ts|watermark_ts|afterTs|sinceTs|beforeTs|cursorTs|watermarkTs)\b"
+)
+_TIMESTAMP_CURSOR_QUERY_KEY_RE = re.compile(
+    r'"(?:after_ts|since_ts|before_ts|cursor_ts|watermark_ts)"'
+)
+_LOSSY_FLOAT_FORMAT_RE = re.compile(r'"%[^"\n]*\.[0-6][fF]"')
+_STRING_FORMAT_CALL_RE = re.compile(r"\bString\s*(?:\(\s*format\s*:|\.format\s*\()")
+
+
+def _find_lossy_float_timestamp_cursor_violations(source: str, rel_path: str) -> list[str]:
+    """Catch lossy <=6-decimal float formatting on Unix-epoch timestamp pagination cursors (Swift & Kotlin)."""
+    cleaned = _strip_c_comments(source)
+    violations: list[str] = []
+    n = len(cleaned)
+    for match in _STRING_FORMAT_CALL_RE.finditer(cleaned):
+        paren_idx = cleaned.find("(", match.start())
+        if paren_idx == -1:
+            continue
+        depth = 0
+        i = paren_idx
+        end_idx = -1
+        while i < n:
+            ch = cleaned[i]
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if cleaned[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if cleaned[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+            i += 1
+        if end_idx == -1:
+            continue
+        call_args = cleaned[paren_idx : end_idx + 1]
+        if not _LOSSY_FLOAT_FORMAT_RE.search(call_args):
+            continue
+        enclosing_prefix = ""
+        back_depth = 0
+        j = match.start() - 1
+        stop_at = max(0, match.start() - 240)
+        in_str = False
+        while j >= stop_at:
+            ch = cleaned[j]
+            if ch == '"' and (j == 0 or cleaned[j - 1] != "\\"):
+                in_str = not in_str
+                j -= 1
+                continue
+            if not in_str:
+                if ch == ")":
+                    back_depth += 1
+                elif ch == "(":
+                    if back_depth == 0:
+                        enclosing_prefix = cleaned[j + 1 : match.start()]
+                        break
+                    back_depth -= 1
+                elif back_depth == 0 and ch in ";{}":
+                    break
+            j -= 1
+        if _TIMESTAMP_CURSOR_IDENT_RE.search(call_args) or _TIMESTAMP_CURSOR_QUERY_KEY_RE.search(enclosing_prefix):
+            line_no = cleaned.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{rel_path}:{line_no}: lossy fixed-decimal float format (<= 6 decimals) on timestamp delta cursor; "
+                "preserve full IEEE-754 precision (e.g. %.9f / unrounded decimal) or use integer microseconds/seq"
+            )
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -3138,6 +3491,39 @@ def main() -> int:
         and "path.status == .satisfied && !self.isSuspended" in embedded_tailnet,
         f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
     )
+
+    # 46. Python RelayTunnel <-> Swift NativeRelayHost wire-protocol parity (headers & body/chunk/upload limits)
+    relay_access_py = read("Apps/MacApp/Access/relay_access.py")
+    native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    for violation in _find_relay_host_parity_violations(relay_access_py, native_relay_swift):
+        FAILURES.append(f"Relay host parity: {violation}")
+
+    # 47. Life Pulse proactive engagement producer <-> aggregator exhaustiveness guard
+    life_pulse_py = read("Apps/MacApp/Context/life_pulse.py")
+    for violation in _find_life_pulse_engagement_exhaustiveness_violations(life_pulse_py):
+        FAILURES.append(f"Life Pulse engagement exhaustiveness: {violation}")
+
+    # 48. Repo-wide Swift & Kotlin lossy float timestamp-cursor formatting sweep (<=6 decimals breaks delta sync)
+    cursor_format_violations: list[str] = []
+    for client_root, ext in (
+        (ROOT / "Apps", "*.swift"),
+        (ROOT / "Packages", "*.swift"),
+        (ROOT / "Apps" / "AndroidApp" / "app" / "src" / "main", "*.kt"),
+    ):
+        if not client_root.is_dir():
+            continue
+        for src_file in sorted(client_root.rglob(ext)):
+            if ".build" in src_file.parts:
+                continue
+            rel_path = src_file.relative_to(ROOT).as_posix()
+            cursor_format_violations.extend(
+                _find_lossy_float_timestamp_cursor_violations(
+                    src_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in cursor_format_violations:
+        FAILURES.append(f"Timestamp cursor precision: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
