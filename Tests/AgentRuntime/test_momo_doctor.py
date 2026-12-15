@@ -137,6 +137,28 @@ class MoMoDoctorTests(unittest.TestCase):
             serialized = json.dumps({"summary": res.summary, "details": res.details})
             self.assertNotIn("203.0.113.42", serialized)
 
+    def test_distinguishes_receive_body_client_drops_from_mac_upstream_5xx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "access" / "phone-link.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            t0 = 1_797_265_000.0
+            lines = []
+            # 3 new-format 408 receive-body drops + 2 legacy 503 receive-body drops = 5 client_body_drops, 0 Mac 5xx
+            for i in range(5):
+                ts = t0 + i * 10.0
+                aid = f"00000000-0000-0000-0000-{i:012d}"
+                route = "/momo/v1/conversation/messages" if i < 3 else "/context/v1/audio/chunks"
+                code = 408 if i < 3 else 503
+                lines.append(f"{ts:.3f} {aid} received {route}")
+                lines.append(f"{ts + 3.0:.3f} {aid} upload-failure receive-body ConnectionResetError")
+                lines.append(f"{ts + 3.001:.3f} {aid} response {code}")
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            res = momo_doctor.check_phone_link_log(root, window_minutes=30)
+            self.assertEqual(res.status, "WARN")
+            self.assertEqual(res.details["total_5xx"], 0)
+            self.assertEqual(res.details["total_client_body_drops"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

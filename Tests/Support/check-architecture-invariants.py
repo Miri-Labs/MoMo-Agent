@@ -208,6 +208,242 @@ def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: s
     return violations
 
 
+def _extract_python_function(
+    source: str,
+    func_name: str,
+    *,
+    class_name: str | None = None,
+) -> str | None:
+    """Return exact source text of a Python `def`/`async def` using AST line bounds.
+
+    Prefer this over `re.search(r"def foo\\([\\s\\S]{0,N}?\\ndef bar\\(")` adjacency regexes so
+    invariants stay immune to function reordering, helper insertion, or fixed char windows.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    lines = source.splitlines()
+    target: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if class_name is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name:
+                        target = child
+                        break
+                if target is not None:
+                    break
+    else:
+        for child in tree.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name:
+                target = child
+                break
+        if target is None:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+                    target = node
+                    break
+    if target is None or target.end_lineno is None:
+        return None
+    return "\n".join(lines[target.lineno - 1 : target.end_lineno])
+
+
+def _strip_swift_comments_and_strings(source: str) -> str:
+    """Replace Swift comments and string literals with spaces while preserving line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append("   ")
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(" " + ("\n" if source[i + 1] == "\n" else " "))
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append("   ")
+                    i += 3
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_swift_call_site(source: str, symbol: str) -> bool:
+    """Return True only when `symbol(` is actually invoked (never satisfied by `func symbol(`)."""
+    cleaned = _strip_swift_comments_and_strings(source)
+    pattern = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?:\s*<[^>\n]+>)?\s*\(")
+    for match in pattern.finditer(cleaned):
+        prefix = cleaned[: match.start()]
+        if re.search(r"\bfunc\s+$", prefix):
+            continue
+        return True
+    return False
+
+
+_SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
+_FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
+_MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
+
+
+def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and "schema_ready" in sub.id.lower():
+            return True
+        if isinstance(sub, ast.Attribute) and "schema_ready" in sub.attr.lower():
+            return True
+    return False
+
+
+def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return None, func.id
+    if isinstance(func, ast.Attribute):
+        owner = func.value.id if isinstance(func.value, ast.Name) else None
+        return owner, func.attr
+    return None, None
+
+
+def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[str]:
+    """Flag non-`__init__` Python helpers that open `sqlite3.connect` and run DDL without a schema cache."""
+    py_files: list[Path] = []
+    for sub in ("Context", "Runtime", "Access"):
+        sub_dir = macapp_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for path in sorted(sub_dir.rglob("*.py")):
+            if "__pycache__" in path.parts or path.name.startswith("test_"):
+                continue
+            py_files.append(path)
+
+    parsed: list[tuple[Path, ast.AST]] = []
+    cached_schema_helpers: set[str] = set()
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        parsed.append((path, tree))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _SCHEMA_HELPER_NAME_RE.match(node.name)
+                and _ast_has_schema_ready_cache(node)
+            ):
+                cached_schema_helpers.add(node.name)
+
+    violations: list[str] = []
+    for path, tree in parsed:
+        rel = str(path.relative_to(macapp_root))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name == "__init__":
+                continue
+            opens_sqlite = False
+            uncached_ddl_calls: list[str] = []
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                owner, name = _ast_call_name(sub)
+                if owner == "sqlite3" and name == "connect":
+                    opens_sqlite = True
+                elif name == "executescript":
+                    uncached_ddl_calls.append("executescript()")
+                elif name and _SCHEMA_HELPER_NAME_RE.match(name) and name not in cached_schema_helpers:
+                    uncached_ddl_calls.append(f"{name}()")
+            if opens_sqlite and uncached_ddl_calls and not _ast_has_schema_ready_cache(node):
+                joined = ", ".join(sorted(set(uncached_ddl_calls)))
+                violations.append(
+                    f"{rel}:{node.lineno}: {node.name}() opens sqlite3.connect() and invokes {joined} "
+                    "without an in-process *_SCHEMA_READY* cache (CODING_STANDARDS.md §2)"
+                )
+    return violations
+
+
+def _find_runtime_momo_choices_flat_regex_violations(runtime_root: Path) -> list[str]:
+    """Forbid flat regex parsing of `momo-choices` fenced blocks inside `Apps/MacApp/Runtime/`."""
+    if not runtime_root.is_dir():
+        return []
+    re_methods = frozenset({"compile", "search", "finditer", "findall", "sub", "match"})
+    violations: list[str] = []
+    for path in sorted(runtime_root.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name.startswith("test_"):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        rel = str(path.relative_to(runtime_root))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            owner, name = _ast_call_name(node)
+            if owner != "re" or name not in re_methods or not node.args:
+                continue
+            first_arg = node.args[0]
+            if not (isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str)):
+                continue
+            pattern = first_arg.value
+            if (
+                "momo-choices" in pattern.lower()
+                and _FENCE_TOKEN_IN_REGEX_RE.search(pattern)
+                and _MULTILINE_BODY_IN_REGEX_RE.search(pattern)
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno}: flat regex matches fenced momo-choices blocks; "
+                    "use a CommonMark line-level block scanner verified against marked.js (CODING_STANDARDS.md §6)"
+                )
+    return violations
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
@@ -1434,7 +1670,12 @@ def main() -> int:
 
     watch_runtime_swift = read("Apps/WatchApp/Application/WatchRuntime.swift")
     recover_idx = watch_runtime_swift.find("private func recoverCapture(")
-    recover_block = watch_runtime_swift[recover_idx:recover_idx + 1400] if recover_idx != -1 else ""
+    recover_end = watch_runtime_swift.find("\n    private func ", recover_idx + 1) if recover_idx != -1 else -1
+    recover_block = (
+        watch_runtime_swift[recover_idx:recover_end]
+        if recover_idx != -1 and recover_end != -1
+        else (watch_runtime_swift[recover_idx:recover_idx + 2400] if recover_idx != -1 else "")
+    )
     check(
         "preferImmediate: true" in watch_runtime_swift
         and recover_idx != -1
@@ -1505,16 +1746,74 @@ def main() -> int:
         "PhoneRootView.swift: must pass isTabSelected to Today and Transcripts tabs",
     )
 
-    # 29. Watch battery endurance (preserving HKWorkoutSession keep-alive), Today vertical scroll smoothness,
-    #     and Mac Home DERP silent brownout auto-recovery invariants
+    # 29. Watch battery endurance & Fitness-ring-safe CoreLocation continuity (no HKWorkoutSession),
+    #     Today vertical scroll smoothness, and Mac Home DERP silent brownout auto-recovery invariants
+    def strip_swift_comments(source: str) -> str:
+        return re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+
     watch_continuity_swift = read("Apps/WatchApp/Platform/WatchContinuitySession.swift")
+    watch_continuity_code = strip_swift_comments(watch_continuity_swift)
+    watch_app_code = "\n".join(
+        strip_swift_comments(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "Apps/WatchApp").rglob("*.swift"))
+    )
+    watch_info_plist = read("Apps/WatchApp/Resources/Info.plist")
+    iphone_info_plist = read("Apps/iPhoneApp/Resources/Info.plist")
+    watch_entitlements = read("Apps/WatchApp/Resources/MoMoAgentWatch.entitlements")
+    project_yml = read("project.yml")
+    iphone_target_start = project_yml.find("  MoMoAgent:\n")
+    watch_target_start = project_yml.find("  MoMoAgentWatch:\n")
+    watch_target_end = project_yml.find("  MoMoAgentWatchWidget:\n", watch_target_start) if watch_target_start != -1 else -1
+    iphone_target_yml = (
+        project_yml[iphone_target_start:watch_target_start]
+        if iphone_target_start != -1 and watch_target_start != -1
+        else ""
+    )
+    watch_target_yml = (
+        project_yml[watch_target_start:watch_target_end]
+        if watch_target_start != -1 and watch_target_end != -1
+        else ""
+    )
+    watch_bg_modes_match = re.search(
+        r"UIBackgroundModes:\s*(?:\[(?P<inline>[^\]]+)\]|(?P<block>(?:\n\s*-\s*[^\n]+)+))",
+        watch_target_yml,
+    )
+    watch_bg_modes_text = (
+        (watch_bg_modes_match.group("inline") or watch_bg_modes_match.group("block") or "")
+        if watch_bg_modes_match
+        else ""
+    )
     check(
-        "configuration.activityType = .mindAndBody" in watch_continuity_swift
-        and "configuration.locationType = .indoor" in watch_continuity_swift
-        and "HKWorkoutSession(" in watch_continuity_swift
-        and "associatedWorkoutBuilder(" not in watch_continuity_swift
-        and "HKLiveWorkoutDataSource(" not in watch_continuity_swift,
-        "WatchContinuitySession.swift: must preserve indoor .mindAndBody HKWorkoutSession keep-alive without HKLiveWorkoutBuilder/HR collection wakeups",
+        "import HealthKit" not in watch_app_code
+        and "HKWorkoutSession" not in watch_app_code
+        and "associatedWorkoutBuilder(" not in watch_app_code
+        and "HKLiveWorkoutDataSource(" not in watch_app_code
+        and "import CoreLocation" in watch_continuity_code
+        and "CLBackgroundActivitySession(" in watch_continuity_code
+        and "session.diagnostics" in watch_continuity_code
+        and "kCLLocationAccuracyThreeKilometers" in watch_continuity_code
+        and "allowsBackgroundLocationUpdates = true" in watch_continuity_code
+        and "manager.requestWhenInUseAuthorization()" in watch_continuity_code
+        and "backend.requestWhenInUseAuthorization()" in watch_continuity_code
+        and "workout-processing" not in watch_info_plist
+        and "NSHealthShareUsageDescription" not in watch_info_plist
+        and "NSHealthUpdateUsageDescription" not in watch_info_plist
+        and "NSHealthUpdateUsageDescription" not in iphone_info_plist
+        and "<string>audio</string>" in watch_info_plist
+        and "<string>location</string>" in watch_info_plist
+        and "NSLocationWhenInUseUsageDescription" in watch_info_plist
+        and "com.apple.developer.healthkit" not in watch_entitlements
+        and watch_target_yml != ""
+        and "workout-processing" not in watch_target_yml
+        and "HealthKit.framework" not in watch_target_yml
+        and "com.apple.developer.healthkit" not in watch_target_yml
+        and "NSHealthShareUsageDescription" not in watch_target_yml
+        and "NSHealthUpdateUsageDescription" not in watch_target_yml
+        and iphone_target_yml != ""
+        and "NSHealthUpdateUsageDescription" not in iphone_target_yml
+        and "audio" in watch_bg_modes_text
+        and "location" in watch_bg_modes_text,
+        "WatchContinuitySession / Watch & iPhone config: must use low-power CoreLocation continuity (3km CLBackgroundActivitySession + diagnostics) and never start HKWorkoutSession or declare workout-processing/HealthKit write permissions on Watch/iPhone (Issue #343)",
     )
     check(
         "history_audit_cursor" not in reconcile_swift
@@ -2262,7 +2561,44 @@ def main() -> int:
         "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
-    # 40. Chat feedback & preference learning invariants (P0-1, P1-5, P1-6, P1-8, P2-9, P2-15)
+    # 40. Repo-wide per-request SQLite DDL caching (§2) & runtime momo-choices parser-differential guard (§6)
+    for violation in _find_uncached_per_request_sqlite_ddl_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"SQLite DDL cache hygiene: {violation}")
+    for violation in _find_runtime_momo_choices_flat_regex_violations(ROOT / "Apps/MacApp/Runtime"):
+        FAILURES.append(f"Runtime momo-choices parser hygiene: {violation}")
+
+    # 41. DERP upload headroom, attachment lane isolation, honest receive-body 408 classification,
+    #     and direct MoMo chat ignore/unlinked-attach reply invariants
+    m_read_idle = re.search(r"ReadIdleTimeout:\s*(\d+)\s*\*\s*time\.Second", momo_bridge)
+    m_ping_timeout = re.search(r"PingTimeout:\s*(\d+)\s*\*\s*time\.Second", momo_bridge)
+    check(
+        bool(m_read_idle and int(m_read_idle.group(1)) >= 25)
+        and bool(m_ping_timeout and int(m_ping_timeout.group(1)) >= 15)
+        and '"attachments"' in momo_bridge
+        and re.search(r"\bcase\b[^\n]*\battachments\b", transport) is not None
+        and "self = .attachments" in transport,
+        "momo_client_bridge.go & EmbeddedTailnetTransport.swift: DERP HTTP/2 keepalive must allow ReadIdleTimeout >= 25s and PingTimeout >= 15s, and large chat attachment POSTs (> 32 KB) must isolate on the .attachments lane",
+    )
+    check(
+        re.search(r"""stage\s*==\s*['"]receive-body['"]""", access_py) is not None
+        and "status=408" in access_py
+        and re.search(r"""\(['"]POST['"],\s*['"]PATCH['"],\s*['"]PUT['"],\s*['"]DELETE['"]\)""", access_py) is not None
+        and "request[UPLOAD_STAGE] = 'receive-body'" in access_py,
+        "access_server.py: client disconnects during receive-body on body-bearing requests (including JSON/SSE chat messages) must log receive-body and return HTTP 408 instead of masking as 503 Mac Agent unavailable",
+    )
+    superagent_main_tools = read("Vendor/SuperAgent/src/app/tools/main.ts")
+    superagent_replies = read("Vendor/SuperAgent/src/core/replies.ts")
+    superagent_gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    check(
+        "covered_by_trigger_id" in superagent_main_tools
+        and "code: 'coveredBy'" in superagent_main_tools
+        and "def _covered_by_trigger_id(" in superagent_gateway_py
+        and "def _sibling_trigger_has_response(" in superagent_gateway_py
+        and "trigger.human && this.isMomoChat(trigger.channel)" in superagent_replies,
+        "SuperAgent & superagent_gateway.py: direct MoMo chat ignore must require a queued reply or verified covered_by_trigger_id (coveredBy), and unlinked attached MoMo chat follow-ups must record acceptedSteer after worker read + acknowledgement",
+    )
+
+    # 42. Chat feedback & preference learning invariants (P0-1, P1-5, P1-6, P1-8, P2-9, P2-15)
     chat_feedback_py = read("Apps/MacApp/Context/chat_feedback.py")
     daily_review_py = read("Apps/MacApp/Context/daily_review.py")
     life_context_py = read("Apps/MacApp/Context/life_context.py")

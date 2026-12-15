@@ -86,7 +86,7 @@ export class Replies extends EnginePart {
     // Context-only threads are read-only and cannot receive acknowledgements.
     if (!this.reaches(ticket, trigger, false)) throw new UserError('notReached')
     if (trigger.parentTriggerId) {
-      const input = ticket.inputs.find(item => item.kind === 'trigger' && item.triggerId === trigger.id)
+      const input = ticket.inputs.findLast(item => item.kind === 'trigger' && item.triggerId === trigger.id)
       if (input?.kind !== 'trigger' || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError('notReached')
       input.acceptedSteer = true
       const currentTurn = resultTriggerId(ticket)
@@ -95,6 +95,20 @@ export class Replies extends EnginePart {
       }
       if (ticket.chatResultReplyId) delete ticket.chatResultReplyId
       this.repo.tickets.save(ticket)
+    } else if (trigger.human && this.isMomoChat(trigger.channel) && trigger.id !== resultTriggerId(ticket)) {
+      // Unlinked MoMo chat follow-ups attached via orchestrator_route(attach) have no parentTriggerId;
+      // once the worker has read the input and explicitly acknowledges taking it up, mark acceptedSteer
+      // so the combined final result settles the follow-up turn without a false timeout receipt.
+      const input = ticket.inputs.findLast(item => item.kind === 'trigger' && item.triggerId === trigger.id)
+      if (input?.kind === 'trigger' && input.readAt && this.owners(trigger).includes(ticket.id)) {
+        input.acceptedSteer = true
+        const currentTurn = resultTriggerId(ticket)
+        if (ticket.failedAnswers?.includes(currentTurn)) {
+          ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== currentTurn)
+        }
+        if (ticket.chatResultReplyId) delete ticket.chatResultReplyId
+        this.repo.tickets.save(ticket)
+      }
     }
     if (!trigger.channel) throw new UserError('ackNoChannel')
     const id = key('ack', trigger.id)
