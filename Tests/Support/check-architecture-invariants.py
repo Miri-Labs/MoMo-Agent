@@ -2181,11 +2181,12 @@ def main() -> int:
     check(
         bool(
             m_build_cmd
-            and '"--sandbox"' in m_build_cmd.group(0)
+            and '"--dangerously-skip-permissions"' in m_build_cmd.group(0)
+            and '"--sandbox"' not in m_build_cmd.group(0)
             and '"--disable-telemetry"' in m_build_cmd.group(0)
             and '"--include-default-customizations=false"' in m_build_cmd.group(0)
         ),
-        "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
+        "backends/agy/acp_client.py: _build_command() must support --dangerously-skip-permissions (without --sandbox), --disable-telemetry, and --include-default-customizations=false",
     )
     agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
     for py_file in sorted(agy_dir.glob("*.py")):
@@ -2205,12 +2206,12 @@ def main() -> int:
         acp_ast = ast.parse(agy_acp, filename="acp_client.py")
         img_policy_cls = _find_class_ast(pol_ast, "ImageGeneratorOnlyPolicy")
         img_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="ImageGeneratorOnlyPolicy")
-        reexported_in_acp = any(
-            isinstance(n, ast.ImportFrom)
-            and (n.module or "").endswith("policies")
-            and any(alias.name == "ImageGeneratorOnlyPolicy" for alias in n.names)
+        reexported_in_acp = {
+            alias.name
             for n in ast.walk(acp_ast)
-        )
+            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith("policies")
+            for alias in n.names
+        }
         check(
             bool(
                 img_policy_cls is not None
@@ -2219,65 +2220,54 @@ def main() -> int:
                 and _ast_has_str_compare(img_policy_eval, "image-generator")
                 and _ast_has_call(img_policy_eval, "_pick_option_id", required_keywords={"allow": True})
                 and not _ast_contains_non_docstring_str(img_policy_cls, "allow_always")
-                and reexported_in_acp
+                and {"AllowAllPolicy", "DenyAllPolicy", "McpOnlyPolicy", "ImageGeneratorOnlyPolicy"}.issubset(
+                    reexported_in_acp
+                )
             ),
-            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
+            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and acp_client.py must re-export core policies",
         )
-        chat_policy_cls = _find_class_ast(pol_ast, "InteractiveChatPolicy")
-        chat_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="InteractiveChatPolicy")
-        mixin_cls = _find_class_ast(pol_ast, "_GrantAwarePolicyMixin")
-        mixin_allow_once = _find_func_ast(pol_ast, "_allow_once", class_name="_GrantAwarePolicyMixin")
-        mixin_hard_floor = _find_func_ast(pol_ast, "_evaluate_sensitive_hard_floor", class_name="_GrantAwarePolicyMixin")
-        mixin_workflow = _find_func_ast(pol_ast, "_evaluate_workflow_escalation", class_name="_GrantAwarePolicyMixin")
-        ro_eval = _find_func_ast(pol_ast, "evaluate", class_name="ReadOnlyPolicy")
-        scoped_eval = _find_func_ast(pol_ast, "evaluate", class_name="ScopedWorktreePolicy")
-        chat_reexported_in_acp = {
-            alias.name
-            for n in ast.walk(acp_ast)
-            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith("policies")
-            for alias in n.names
-        }
         agy_gateway_src = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
         agy_triage_src = read("Apps/MacApp/Runtime/backends/agy/triage.py")
+        agy_oneshot_src = read("Apps/MacApp/Runtime/backends/agy/oneshot.py")
         gw_ast = ast.parse(agy_gateway_src, filename="gateway.py")
         tr_ast = ast.parse(agy_triage_src, filename="triage.py")
-        gw_dispatch = _find_func_ast(gw_ast, "_dispatch_chat_trigger", class_name="AgyGateway")
+        os_ast = ast.parse(agy_oneshot_src, filename="oneshot.py")
+        fn_orch_rules = _find_func_ast(tr_ast, "_format_proactive_rules_section")
+        fn_orch_prompt = _find_func_ast(tr_ast, "build_proactive_orchestrator_system_prompt")
         tr_worker_run = _find_func_ast(tr_ast, "run_task", class_name="AgyWorkerRunner")
+        os_resolve_model = _find_func_ast(os_ast, "_resolve_model", class_name="AgyOneshotRunner")
+        gw_mem_snap = _find_func_ast(gw_ast, "_read_memory_snapshot", class_name="AgyGateway")
+        gw_proactive_ctx = _find_func_ast(gw_ast, "_build_proactive_context_pack_sync", class_name="AgyGateway")
+        gw_run_worker = _find_func_ast(gw_ast, "_run_proactive_worker", class_name="AgyGateway")
+        gw_get_proactive = _find_func_ast(gw_ast, "handle_get_proactive", class_name="AgyGateway")
         check(
             bool(
-                chat_policy_cls is not None
-                and chat_policy_eval is not None
-                and mixin_cls is not None
-                and mixin_allow_once is not None
-                and mixin_hard_floor is not None
-                and mixin_workflow is not None
-                and ro_eval is not None
-                and scoped_eval is not None
-                and _ast_has_call(mixin_allow_once, "_pick_option_id", required_keywords={"allow": True})
-                and _ast_has_call(mixin_hard_floor, "_is_sensitive_path")
-                and _ast_has_call(mixin_hard_floor, "_command_touches_sensitive_path")
-                and _ast_has_call(mixin_hard_floor, "_is_credential_container_dir")
-                and _ast_has_call(mixin_workflow, "_hash_workflow_script_file")
-                and _ast_has_call(chat_policy_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
-                and _ast_has_call(chat_policy_eval, "_evaluate_workflow_escalation", attr_only=True)
-                and _ast_has_call(chat_policy_eval, "_is_policy_config_path")
-                and _ast_has_call(chat_policy_eval, "_command_mutates_policy_config")
-                and _ast_has_call(chat_policy_eval, "_is_shell_tool_call")
-                and _ast_has_call(chat_policy_eval, "_allow_once", attr_only=True)
-                and _ast_has_call(scoped_eval, "_evaluate_sensitive_hard_floor", attr_only=True)
-                and _ast_has_call(scoped_eval, "_evaluate_workflow_escalation", attr_only=True)
-                and _ast_has_call(scoped_eval, "_is_shell_tool_call")
-                and _ast_has_call(ro_eval, "_is_workflow_tool_call")
-                and _ast_has_call(ro_eval, "_is_shell_tool_call")
-                and not _ast_contains_non_docstring_str(chat_policy_cls, "allow_always")
-                and not _ast_contains_non_docstring_str(mixin_cls, "allow_always")
-                and {"InteractiveChatPolicy", "build_chat_policy"}.issubset(chat_reexported_in_acp)
-                and gw_dispatch is not None
-                and _ast_has_call(gw_dispatch, "build_chat_policy", required_kw_names={"mode", "data_dir", "agy_session_id"})
+                fn_orch_rules is not None
+                and _ast_references_ident(fn_orch_rules, "DEFAULT_PROACTIVE_RULES")
+                and fn_orch_prompt is not None
+                and _ast_has_call(fn_orch_prompt, "_format_proactive_rules_section")
+                and _ast_references_ident(fn_orch_prompt, "MOMO_PROMPT_CONFIG")
                 and tr_worker_run is not None
-                and _ast_has_call(tr_worker_run, "ScopedWorktreePolicy", required_kw_names={"data_dir", "agy_session_id"})
+                and _ast_contains_non_docstring_str(tr_worker_run, "DSH_SUPERAGENT_MOMO_SOURCE_ID")
+                and _ast_references_ident(tr_worker_run, "MOMO_PROMPT_CONFIG")
+                and _ast_has_call(tr_worker_run, "AllowAllPolicy")
+                and os_resolve_model is not None
+                and _ast_references_ident(os_resolve_model, "DEFAULT_ONESHOT_MODEL")
+                and gw_mem_snap is not None
+                and _ast_contains_non_docstring_str(gw_mem_snap, "PROACTIVE_PREFERENCES.md")
+                and gw_proactive_ctx is not None
+                and _ast_has_call(gw_proactive_ctx, "_recent_proactive_ticket_summaries", attr_only=True)
+                and _ast_has_call(gw_proactive_ctx, "compute_proactive_engagement_feedback")
+                and _ast_has_call(gw_proactive_ctx, "build_life_context_pack")
+                and gw_run_worker is not None
+                and _ast_has_call(gw_run_worker, "_deliver_outbound", attr_only=True)
+                and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+                and gw_get_proactive is not None
+                and _ast_references_ident(gw_get_proactive, "DEFAULT_PROACTIVE_RULES")
+                and "_proactive_session_id" in agy_gateway_src
+                and "_worker_sem" in agy_gateway_src
             ),
-            "backends/agy/{policies,acp_client,gateway,triage}.py: InteractiveChatPolicy and ScopedWorktreePolicy must share _evaluate_sensitive_hard_floor & digest-bound _evaluate_workflow_escalation, protect profile/config.yaml in confirm_destructive, never select allow_always, re-export via acp_client.py, and bind data_dir & agy_session_id in gateway.py & triage.py",
+            "backends/agy/{triage,gateway,oneshot}.py: AGY must maintain Codex-parity proactive orchestration (DEFAULT_PROACTIVE_RULES, PROACTIVE_PREFERENCES.md, stateful _proactive_session_id, recent_tickets/proactive_feedback/life_context, concurrent _worker_sem, worker ticket worktree deliverable resolution & DSH_SUPERAGENT_MOMO_SOURCE_ID, and fast DEFAULT_ONESHOT_MODEL default)",
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")

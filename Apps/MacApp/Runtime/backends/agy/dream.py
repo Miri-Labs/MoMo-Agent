@@ -531,7 +531,12 @@ class AgyDreamRunner:
             client = (
                 self._client_factory(work_dir)
                 if self._client_factory
-                else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
+                else AgyAcpClient(
+                    cwd=work_dir,
+                    env=self._env,
+                    add_dirs=self._add_dirs,
+                    dangerously_skip_permissions=False,
+                )
             )
             try:
                 client.start()
