@@ -96,6 +96,8 @@ jobs:
       zip_mib: ${{ steps.publish.outputs.zip_mib }}
       dmg_sha: ${{ steps.publish.outputs.dmg_sha }}
       zip_sha: ${{ steps.publish.outputs.zip_sha }}
+      dmg_mirror_url: ${{ steps.mirror.outputs.dmg_mirror_url }}
+      zip_mirror_url: ${{ steps.mirror.outputs.zip_mirror_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -333,6 +335,31 @@ jobs:
           echo "zip_mib=${ZIP_MIB}" >> "$GITHUB_OUTPUT"
           echo "dmg_sha=${DMG_SHA}" >> "$GITHUB_OUTPUT"
           echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Mac Release to ModelScope China mirror (optional)
+        id: mirror
+        continue-on-error: true
+        env:
+          MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          DMG: ${{ steps.build.outputs.dmg }}
+          ZIP: ${{ steps.build.outputs.zip }}
+          DMG_SHA: ${{ steps.publish.outputs.dmg_sha }}
+          ZIP_SHA: ${{ steps.publish.outputs.zip_sha }}
+        run: |
+          if [ -z "$MODELSCOPE_TOKEN" ]; then
+            echo "MODELSCOPE_TOKEN secret not set; skipping ModelScope China mirror upload."
+            exit 0
+          fi
+          uv run --no-project --with modelscope python3 Scripts/upload-release-mirror.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --dmg "$DMG" \
+            --zip "$ZIP" \
+            --commit "$GITHUB_SHA" \
+            --expected-dmg-sha "$DMG_SHA" \
+            --expected-zip-sha "$ZIP_SHA"
 
       - name: Clean temporary keychain
         if: always()
@@ -782,6 +809,8 @@ jobs:
           ZIP_MIB: ${{ needs.release-mac.outputs.zip_mib }}
           DMG_SHA: ${{ needs.release-mac.outputs.dmg_sha }}
           ZIP_SHA: ${{ needs.release-mac.outputs.zip_sha }}
+          DMG_MIRROR_URL: ${{ needs.release-mac.outputs.dmg_mirror_url }}
+          ZIP_MIRROR_URL: ${{ needs.release-mac.outputs.zip_mirror_url }}
         run: |
           if [ -z "$WEB_SYNC_TOKEN" ]; then
             echo "WEB_SYNC_TOKEN secret not set; WatchMyLife-web's scheduled sync-release.yml will pick up ${TAG} automatically."
@@ -801,4 +830,6 @@ jobs:
               --arg zipMib "$ZIP_MIB" \
               --arg dmgSha "$DMG_SHA" \
               --arg zipSha "$ZIP_SHA" \
-              '{event_type: "momo-release-published", client_payload: {version: $version, tag: $tag, releaseDate: $releaseDate, dmgMib: $dmgMib, zipMib: $zipMib, dmgSha: $dmgSha, zipSha: $zipSha}}')"
+              --arg dmgMirrorUrl "$DMG_MIRROR_URL" \
+              --arg zipMirrorUrl "$ZIP_MIRROR_URL" \
+              '{event_type: "momo-release-published", client_payload: {version: $version, tag: $tag, releaseDate: $releaseDate, dmgMib: $dmgMib, zipMib: $zipMib, dmgSha: $dmgSha, zipSha: $zipSha, dmgMirrorUrl: $dmgMirrorUrl, zipMirrorUrl: $zipMirrorUrl}}')"
