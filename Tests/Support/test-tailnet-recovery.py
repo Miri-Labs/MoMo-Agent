@@ -159,6 +159,9 @@ public actor TailscaleNode {
     }
     public nonisolated static func configureProxy(mode: String, address: String = "") throws {}
     private var closed = false
+    public static func create(config: Configuration, logger: String?) async throws -> TailscaleNode {
+        try TailscaleNode(config: config, logger: logger)
+    }
     public init(config: Configuration, logger: String?) throws { Probe.opened() }
     public func up() async throws { Probe.recordUp() }
     public func close() async throws {
@@ -1225,6 +1228,30 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         await directNet.refreshStatus()
 
         print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, and NoState stall self-healing verified")
+
+        // 5. Verify large photo/file chat POSTs isolate onto `.attachments` while plain text stays `.interactive`.
+        let msgURL = URL(string: "http://100.118.16.18:8767/momo/v1/conversation/messages")!
+        var smallChat = URLRequest(url: msgURL)
+        smallChat.httpMethod = "POST"
+        smallChat.networkServiceType = .responsiveData
+        smallChat.httpBody = Data("{\"content\":\"hi\"}".utf8)
+        precondition(TailnetLane(request: smallChat, url: msgURL) == .interactive,
+                     "Small plain-text chat message must stay on .interactive lane")
+
+        var photoChat = URLRequest(url: msgURL)
+        photoChat.httpMethod = "POST"
+        photoChat.networkServiceType = .responsiveData
+        photoChat.httpBody = Data(repeating: 0x41, count: 40 * 1024)
+        precondition(TailnetLane(request: photoChat, url: msgURL) == .attachments,
+                     "Large >32 KB chat message attachment must route onto dedicated .attachments lane")
+
+        let audioURL = URL(string: "http://100.118.16.18:8767/context/v1/audio/chunks")!
+        var audioPost = URLRequest(url: audioURL)
+        audioPost.httpMethod = "POST"
+        audioPost.httpBody = Data(repeating: 0x42, count: 64 * 1024)
+        precondition(TailnetLane(request: audioPost, url: audioURL) == .bulk,
+                     "Audio chunk upload must stay on .bulk lane")
+        print("PASS: Large chat attachment lane isolation (.attachments vs .interactive vs .bulk) verified")
     }
 }
 

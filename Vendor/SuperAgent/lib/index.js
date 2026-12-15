@@ -1056,6 +1056,7 @@ const REASONS = {
 	startedTicket: "Already started ticket {ticket}",
 	acceptedBefore: "Trigger {trigger} was accepted before",
 	routed: "Routed to ticket {ticket}",
+	coveredBy: "Covered by {trigger}",
 	explicitRouted: "Explicit request from an allowed sender routed by the orchestrator",
 	humanStop: "Human asked to stop",
 	legacyImport: "Imported from the pre-domain-model task record",
@@ -1751,13 +1752,22 @@ var Replies = class extends EnginePart {
 		if (!trigger) throw new UserError("unknownTrigger");
 		if (!this.reaches(ticket, trigger, false)) throw new UserError("notReached");
 		if (trigger.parentTriggerId) {
-			const input = ticket.inputs.find((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			const input = ticket.inputs.findLast((item) => item.kind === "trigger" && item.triggerId === trigger.id);
 			if (input?.kind !== "trigger" || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError("notReached");
 			input.acceptedSteer = true;
 			const currentTurn = resultTriggerId(ticket);
 			if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
 			if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
 			this.repo.tickets.save(ticket);
+		} else if (trigger.human && this.isMomoChat(trigger.channel) && trigger.id !== resultTriggerId(ticket)) {
+			const input = ticket.inputs.findLast((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			if (input?.kind === "trigger" && input.readAt && this.owners(trigger).includes(ticket.id)) {
+				input.acceptedSteer = true;
+				const currentTurn = resultTriggerId(ticket);
+				if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
+				if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
+				this.repo.tickets.save(ticket);
+			}
 		}
 		if (!trigger.channel) throw new UserError("ackNoChannel");
 		const id = key("ack", trigger.id);
@@ -12266,7 +12276,8 @@ const RouteItemSchema = z.object({
 	acknowledgement: z.string().nullish().describe(`accept and MoMo chat attach: one brief sentence of at most 100 words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
 	note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ""}`),
 	supersedes_ticket_ids: z.array(z.string().min(1)).max(10).nullish().describe("accept: optional open ticket IDs superseded and dropped."),
-	reason: z.string().nullish().describe("ignore and stop: why, at most 500 characters; an ignore needs it.")
+	reason: z.string().nullish().describe("ignore and stop: why, at most 500 characters; an ignore needs it."),
+	covered_by_trigger_id: z.string().min(1).nullish().describe("ignore (MoMo chat only): sibling trigger_id of a recent replied/accepted MoMo chat message that already covered this same-batch greeting or duplicate.")
 }).strict();
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS = {
@@ -12304,6 +12315,11 @@ const FIELDS = {
 		check: z.string().max(500),
 		reads: ["ignore", "stop"],
 		needs: ["ignore"]
+	},
+	covered_by_trigger_id: {
+		check: z.string().min(1),
+		reads: ["ignore"],
+		needs: []
 	}
 };
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
@@ -12391,6 +12407,27 @@ function route(host, item, decided) {
 			};
 		}
 		case "ignore": {
+			const incoming = host.store.triggers.get(item.trigger_id);
+			if (Boolean(incoming?.source === "momo" && incoming.meta.stream === "chat" && incoming.human && incoming.addressed === "direct" && incoming.channel) && incoming?.channel && !host.store.receipts.replied(incoming.channel)) {
+				const coveredById = item.covered_by_trigger_id?.trim();
+				if (!coveredById) return { refused: "Direct MoMo chat messages cannot be ignored without a reply: call orchestrator_reply(purpose=\"answer\", trigger_id=...) first, accept/attach it to a ticket, or pass covered_by_trigger_id naming a recent replied/accepted MoMo chat message that already covered it." };
+				if (coveredById === incoming.id) return { refused: "covered_by_trigger_id must name a different sibling MoMo chat trigger." };
+				const sibling = host.store.triggers.get(coveredById);
+				const siblingIsMomoChat = Boolean(sibling?.source === "momo" && sibling.meta.stream === "chat" && sibling.human && sibling.addressed === "direct" && sibling.channel);
+				const deltaMs = sibling ? Math.abs(Date.parse(incoming.at) - Date.parse(sibling.at)) : Number.POSITIVE_INFINITY;
+				if (!Boolean(sibling && siblingIsMomoChat && Number.isFinite(deltaMs) && deltaMs <= 12e4 && (sibling.channel && host.store.receipts.replied(sibling.channel) || host.store.tickets.list().some((t) => t.origin.triggerId === sibling.id || t.origin.triggerIds.includes(sibling.id) || t.inputs.some((input) => input.kind === "trigger" && input.triggerId === sibling.id))))) return { refused: "covered_by_trigger_id must name a recent MoMo chat user trigger (within 120s) that already has a reply or accepted ticket." };
+				const decision = host.engine.decide(item.trigger_id, {
+					kind: "ignore",
+					reason: {
+						code: "coveredBy",
+						values: { trigger: coveredById }
+					}
+				});
+				return {
+					...fromDecision(decision),
+					triggerIds: decision.triggerIds
+				};
+			}
 			const decision = host.engine.decide(item.trigger_id, {
 				kind: "ignore",
 				reason: item.reason

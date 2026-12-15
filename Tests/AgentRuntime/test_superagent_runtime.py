@@ -905,6 +905,73 @@ class ChatResultTests(unittest.IsolatedAsyncioTestCase):
             "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq DESC", (query["run_id"],)
         ).fetchone()[0], "这条补充消息没有收到单独答复。")
 
+    async def test_unlinked_routed_followup_settles_completed_when_worker_accepts_steer(self):
+        parent = await self.submit(content="排查邮件")
+        followup = await self.submit(content="补充：也查一下昨天的邮件")
+        self.send(parent, id="ack-parent", kind="acknowledgement", text="我去查邮件。")
+        self.send(followup, id="ack-followup", kind="acknowledgement", text="好，一起查昨天的邮件。")
+        self.send(parent, id="result-parent", result_outcome="completed", text="都核查完了。")
+        ticket = {
+            "id": "check",
+            "state": "ended",
+            "ended": {"outcome": "completed"},
+            "resultDelivery": "sent",
+            "chatOriginTriggerId": parent["id"],
+            "acceptedSteerTriggerIds": [followup["id"]],
+        }
+        decisions = [
+            {"kind": "ignore", "triggerIds": [followup["id"]], "reason": [{"code": "routed", "values": {"ticket": "check"}}]},
+        ]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], decisions)
+        self.assertEqual([self.status(t) for t in (parent, followup)], ["completed", "completed"])
+        assistant_texts = [
+            row[0]
+            for row in self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                (followup["run_id"],),
+            ).fetchall()
+        ]
+        self.assertNotIn("这条补充消息没有收到单独答复。", assistant_texts)
+
+    async def test_covered_by_ignore_settles_only_when_sibling_has_verified_response(self):
+        concrete = await self.submit(content="帮我看看这张截图")
+        greeting = await self.submit(content="嗨？")
+        self.send(concrete, id="ans-concrete", ticket_id=None, text="我在，截图我看完了。")
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        decisions = [
+            {"kind": "ignore", "triggerIds": [concrete["id"]], "reason": [{"code": "said", "values": {"text": "Answered"}}]},
+            {"kind": "ignore", "triggerIds": [greeting["id"]], "reason": [{"code": "coveredBy", "values": {"trigger": concrete["id"]}}]},
+        ]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], decisions)
+        self.assertEqual([self.status(t) for t in (concrete, greeting)], ["completed", "completed"])
+        self.assertEqual(
+            self.gateway.store.db.execute(
+                "SELECT count(*) FROM messages WHERE role='assistant' AND run_id=?",
+                (greeting["run_id"],),
+            ).fetchone()[0],
+            0,
+        )
+
+        # Unverified or failed sibling must NOT falsely complete an unanswered greeting.
+        unreplied_sibling = await self.submit(content="另一条未回复消息")
+        orphan_greeting = await self.submit(content="在吗？")
+        bad_decisions = [
+            {"kind": "ignore", "triggerIds": [unreplied_sibling["id"]], "reason": [{"code": "said", "values": {"text": "No reply"}}]},
+            {"kind": "ignore", "triggerIds": [orphan_greeting["id"]], "reason": [{"code": "coveredBy", "values": {"trigger": unreplied_sibling["id"]}}]},
+        ]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], bad_decisions)
+        self.assertEqual([self.status(t) for t in (unreplied_sibling, orphan_greeting)], ["failed", "failed"])
+        self.assertEqual(
+            self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                (orphan_greeting["run_id"],),
+            ).fetchone()[0],
+            "这条请求未能确认受理，请重新发送。",
+        )
+
     async def test_progress_and_later_question_do_not_close_or_redirect_the_task(self):
         parent = await self.submit()
         self.send(parent, id="progress", intermediate=True, text="已完成初稿，等待审阅。")

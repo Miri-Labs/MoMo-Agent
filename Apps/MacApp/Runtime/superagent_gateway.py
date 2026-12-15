@@ -2072,7 +2072,12 @@ class SuperAgentGateway:
                 # Routing and delivery are independent. A routing decision alone cannot settle a chat turn,
                 # and an acknowledgement receipt alone must never prematurely settle a turn.
                 has_reply = self._has_non_ack_reply(row["run_id"])
-                if has_reply:
+                covered_by = (
+                    self._covered_by_trigger_id(dec, trig_id)
+                    if (not has_reply and trig_id and row["intent"] != "steer")
+                    else None
+                )
+                if has_reply or (covered_by and self._sibling_trigger_has_response(covered_by)):
                     new_status = "completed"
                     wait_reason = None
                 else:
@@ -2410,6 +2415,39 @@ class SuperAgentGateway:
                 if isinstance(vals, dict) and vals.get("ticket"):
                     return str(vals["ticket"])
         return None
+
+    @staticmethod
+    def _covered_by_trigger_id(dec: dict, trigger_id: str) -> str | None:
+        if dec.get("kind") != "ignore":
+            return None
+        reasons = dec.get("reason")
+        if not isinstance(reasons, list):
+            return None
+        for item in reasons:
+            if isinstance(item, dict) and item.get("code") == "coveredBy":
+                if "triggerId" in item and item.get("triggerId") != trigger_id:
+                    continue
+                vals = item.get("values")
+                sibling = vals.get("trigger") if isinstance(vals, dict) else None
+                if isinstance(sibling, str) and sibling and sibling != trigger_id:
+                    return sibling
+        return None
+
+    def _sibling_trigger_has_response(self, sibling_trigger_id: str) -> bool:
+        sib = self.bridge.db.execute(
+            "SELECT run_id, status, ticket_id FROM chat_runs WHERE trigger_id=?",
+            (sibling_trigger_id,),
+        ).fetchone()
+        if not sib or sib["status"] == "failed":
+            return False
+        if sib["ticket_id"]:
+            return True
+        return self._has_non_ack_reply(sib["run_id"]) or bool(
+            self.store.db.execute(
+                "SELECT 1 FROM messages WHERE run_id=? AND role='assistant' LIMIT 1",
+                (sib["run_id"],),
+            ).fetchone()
+        )
 
     def _sync_confirmation_episode(self, ticket: dict) -> int | None:
         attention = active_attention(ticket) if ticket_strength(ticket) != "inferred" else None

@@ -52,6 +52,7 @@ declare const REASONS: {
   readonly startedTicket: "Already started ticket {ticket}";
   readonly acceptedBefore: "Trigger {trigger} was accepted before";
   readonly routed: "Routed to ticket {ticket}";
+  readonly coveredBy: "Covered by {trigger}";
   readonly explicitRouted: "Explicit request from an allowed sender routed by the orchestrator";
   readonly humanStop: "Human asked to stop";
   readonly legacyImport: "Imported from the pre-domain-model task record";
