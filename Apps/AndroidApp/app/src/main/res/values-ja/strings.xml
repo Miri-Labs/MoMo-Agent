@@ -136,6 +136,7 @@
 
     <string name="task_hint_waiting_computer">コンピュータの返却を待機中</string>
     <string name="task_hint_waiting_confirm">確認待ち</string>
+    <string name="task_hint_waiting_external">外部からの更新待ち</string>
     <string name="task_hint_queued">待機中</string>
     <string name="task_hint_finalizing">結果を整理中</string>
     <string name="task_hint_needs_review">確認が必要</string>

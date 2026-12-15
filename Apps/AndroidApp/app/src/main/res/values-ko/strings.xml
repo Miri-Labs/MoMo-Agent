@@ -136,6 +136,7 @@
 
     <string name="task_hint_waiting_computer">컴퓨터 반환 대기 중</string>
     <string name="task_hint_waiting_confirm">확인 대기 중</string>
+    <string name="task_hint_waiting_external">외부 업데이트 대기 중</string>
     <string name="task_hint_queued">대기열</string>
     <string name="task_hint_finalizing">결과 정리 중</string>
     <string name="task_hint_needs_review">검토 필요</string>
@@ -410,7 +411,7 @@
     <string name="desktop_trackpad_mode">트랙패드</string>
 
     <string name="illustrations_delete_confirm">이 일일 스티커를 영구적으로 삭제할까요?</string>
-    <string name="memory_ask_momo_prompt">이 메모리(%1$s)를 수정해 주세요: </string>
+    <string name="memory_ask_momo_prompt">"이 메모리(%1$s)를 수정해 주세요: "</string>
 
     <string name="settings_connectors">외부 커넥터</string>
     <string name="settings_day_start_all">00:00 (하루 전체)</string>
