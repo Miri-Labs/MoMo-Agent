@@ -440,6 +440,290 @@ def _find_playback_dsp_safety_violations(
     return violations
 
 
+def _find_swift_private_stored_memberwise_init_violations(source: str, rel_path: str) -> list[str]:
+    """Flag Swift structs whose plain `private var/let` stored properties make the synthesized
+    memberwise `init` inaccessible to callers outside the struct under Swift 6.2 (Xcode 26.6).
+
+    Xcode 27.0+ (Swift 6.3) relaxes memberwise init synthesis when private stored properties have
+    default values, masking errors that break CI Release archives on Xcode 26.6.
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    violations: list[str] = []
+    struct_re = re.compile(
+        r"\b(?:(?:public|internal|fileprivate|private|open|nonisolated|indirect)\s+)*struct\s+([A-Za-z_]\w*)\b"
+    )
+    prop_wrapper_re = re.compile(r"@\w+(?:\([^)]*\))?\s*$")
+
+    for match in struct_re.finditer(stripped):
+        name = match.group(1)
+        brace_open = stripped.find("{", match.end())
+        if brace_open == -1:
+            continue
+        # Ensure we didn't jump past a semicolon/newline into an unrelated block.
+        header = stripped[match.end():brace_open]
+        if ";" in header:
+            continue
+        depth = 0
+        brace_close = -1
+        for idx in range(brace_open, len(stripped)):
+            ch = stripped[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_close = idx
+                    break
+        if brace_close == -1:
+            continue
+
+        body = stripped[brace_open + 1:brace_close]
+        # Walk direct members at brace depth 0 inside the struct body.
+        has_explicit_init = False
+        private_stored_props: list[str] = []
+        member_depth = 0
+        paren_depth = 0
+        stmt_chars: list[str] = []
+        # Collect direct-level statements delimited by newlines or semicolons at depth 0.
+        direct_lines: list[str] = []
+        for ch in body:
+            if ch == "(":
+                paren_depth += 1
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+            elif ch == "{":
+                if member_depth == 0:
+                    stmt_chars.append("{")
+                member_depth += 1
+            elif ch == "}":
+                member_depth = max(0, member_depth - 1)
+                if member_depth == 0:
+                    stmt_chars.append("}")
+                    direct_lines.append("".join(stmt_chars))
+                    stmt_chars = []
+            elif ch in ("\n", ";") and member_depth == 0 and paren_depth == 0:
+                if stmt_chars:
+                    direct_lines.append("".join(stmt_chars))
+                    stmt_chars = []
+            else:
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+        if stmt_chars:
+            direct_lines.append("".join(stmt_chars))
+
+        prev_attr_only = False
+        for raw_stmt in direct_lines:
+            stmt = raw_stmt.strip()
+            if not stmt:
+                continue
+            if re.match(r"^(?:@\w+(?:\([^)]*\))?\s*)+$", stmt):
+                prev_attr_only = True
+                continue
+            if re.match(
+                r"^(?:(?:@\w+(?:\([^)]*\))?|public|internal|fileprivate|private|open|nonisolated|convenience|required|override)\s+)*init\s*[?!]?\s*(?:<[^>]+>)?\s*\(",
+                stmt,
+            ):
+                has_explicit_init = True
+                prev_attr_only = False
+                continue
+            # Check for plain (non-static, non-property-wrapped) `private var/let` stored property.
+            m_priv = re.match(
+                r"^(?P<prefix>(?:@\w+(?:\([^)]*\))?\s+)*)"
+                r"(?:(?:nonisolated|lazy|weak|unowned)\s+)*"
+                r"private\s+(?:(?:lazy|weak|unowned)\s+)*"
+                r"(var|let)\s+([A-Za-z_]\w*)\b(?P<rest>.*)$",
+                stmt,
+            )
+            if m_priv:
+                prefix = m_priv.group("prefix").strip()
+                decl_kind = m_priv.group(2)  # "var" or "let"
+                prop_name = m_priv.group(3)
+                rest = m_priv.group("rest").strip()
+                is_wrapped = prev_attr_only or bool(prefix and prop_wrapper_re.search(prefix))
+                # Computed property: has `{` without an `=` initializer before `{`.
+                eq_pos = rest.find("=")
+                brace_pos = rest.find("{")
+                is_computed = brace_pos != -1 and (eq_pos == -1 or brace_pos < eq_pos)
+                # Initialized `private let x = ...` is omitted from Swift's synthesized memberwise init.
+                is_initialized_let = decl_kind == "let" and eq_pos != -1 and not is_computed
+                if not is_wrapped and not is_computed and not is_initialized_let:
+                    private_stored_props.append(prop_name)
+            prev_attr_only = False
+
+        if has_explicit_init or not private_stored_props:
+            continue
+
+        # Check if constructed via non-empty `StructName(arg...)` outside the struct's own body.
+        # Empty `StructName()` invokes Swift's default `init()` (when all properties have defaults),
+        # whereas passing any argument invokes the synthesized memberwise `init`, which is `private` in Swift 6.2.
+        outside = stripped[:match.start()] + "\n" + stripped[brace_close + 1:]
+        if re.search(rf"(?<!\.)\b{re.escape(name)}\s*\(\s*[^)\s]", outside):
+            props = ", ".join(private_stored_props)
+            violations.append(
+                f"{rel_path}: struct `{name}` has plain private stored propert(ies) ({props}) "
+                f"without an explicit `init(...)` but is constructed outside its body — Swift 6.2 "
+                f"(Xcode 26.6) synthesizes a `private` memberwise init and fails Release archive"
+            )
+
+    return violations
+
+
+def _find_unguarded_macos_lazy_text_selection_violations(source: str, rel_path: str) -> list[str]:
+    """Flag `.textSelection(.enabled)` reachable on macOS inside any SwiftUI Lazy*Stack/Lazy*Grid.
+
+    On macOS 26, AppKit SelectionOverlay inside a SwiftUI Lazy container can trigger an infinite
+    `invalidateIntrinsicContentSize -> GraphHost.flushTransactions()` RunLoop livelock and
+    unbounded `@autoreleasepool` growth. Guard every such modifier with `#if !os(macOS)` /
+    `#if os(iOS)` (or `#if os(macOS) ... #else ... #endif`).
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    violations: list[str] = []
+    # Stack entries: (is_macos_branch_active, invert_on_else)
+    if_stack: list[tuple[bool, bool]] = []
+    brace_depth = 0
+    lazy_depths: list[int] = []
+    pending_lazy = False
+    lazy_re = re.compile(r"\bLazy(?:V|H)(?:Stack|Grid)\b")
+
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        s = line.strip()
+        if s.startswith("#if "):
+            cond = s[4:].strip()
+            if re.search(r"!\s*os\s*\(\s*macOS\s*\)", cond) or re.search(
+                r"\bos\s*\(\s*(?:iOS|watchOS|tvOS|visionOS)\s*\)", cond
+            ):
+                if_stack.append((False, True))
+            elif re.search(r"\bos\s*\(\s*macOS\s*\)", cond):
+                if_stack.append((True, True))
+            else:
+                if_stack.append((True, False))
+            continue
+        if s.startswith("#elseif "):
+            cond = s[8:].strip()
+            if if_stack:
+                if_stack.pop()
+            if re.search(r"!\s*os\s*\(\s*macOS\s*\)", cond) or re.search(
+                r"\bos\s*\(\s*(?:iOS|watchOS|tvOS|visionOS)\s*\)", cond
+            ):
+                if_stack.append((False, True))
+            elif re.search(r"\bos\s*\(\s*macOS\s*\)", cond):
+                if_stack.append((True, True))
+            else:
+                if_stack.append((True, False))
+            continue
+        if s.startswith("#else"):
+            if if_stack:
+                active, invert = if_stack.pop()
+                if_stack.append((not active if invert else active, False))
+            continue
+        if s.startswith("#endif"):
+            if if_stack:
+                if_stack.pop()
+            continue
+
+        macos_active = all(active for active, _ in if_stack)
+        if macos_active and lazy_re.search(line):
+            pending_lazy = True
+
+        # Update brace depth character-by-character so same-line `{ ... }` stays exact.
+        for ch in line:
+            if ch == "{":
+                brace_depth += 1
+                if pending_lazy:
+                    lazy_depths.append(brace_depth)
+                    pending_lazy = False
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                while lazy_depths and brace_depth < lazy_depths[-1]:
+                    lazy_depths.pop()
+
+        if macos_active and lazy_depths and ".textSelection(.enabled)" in line:
+            violations.append(
+                f"{rel_path}:{lineno}: unguarded `.textSelection(.enabled)` inside macOS Lazy container "
+                f"(guard inside `#if !os(macOS)` to prevent macOS 26 SelectionOverlay livelock and memory leak)"
+            )
+
+    return violations
+
+
+def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -> list[str]:
+    """Flag GitHub Actions `run:` blocks that pipe `xcodebuild` without enabling `pipefail`."""
+    violations: list[str] = []
+    lines = yaml_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        m_run = re.match(r"^(\s*)(?:-\s+)?run:\s*(\|[+-]?|>[+-]?)?\s*(.*)$", line)
+        if not m_run:
+            idx += 1
+            continue
+        base_indent = len(m_run.group(1))
+        block_indicator = m_run.group(2)
+        inline_cmd = m_run.group(3).strip()
+        start_lineno = idx + 1
+        block_lines: list[str] = []
+        if block_indicator:
+            idx += 1
+            content_indent: int | None = None
+            while idx < len(lines):
+                cur = lines[idx]
+                if not cur.strip():
+                    block_lines.append("")
+                    idx += 1
+                    continue
+                cur_indent = len(cur) - len(cur.lstrip(" "))
+                if content_indent is None:
+                    if cur_indent <= base_indent:
+                        break
+                    content_indent = cur_indent
+                if cur_indent < content_indent:
+                    break
+                block_lines.append(cur[content_indent:])
+                idx += 1
+        else:
+            if inline_cmd:
+                block_lines.append(inline_cmd)
+            idx += 1
+
+        # Rejoin backslash-continued logical commands inside this run block.
+        logical_cmds: list[str] = []
+        buf = ""
+        for bl in block_lines:
+            stripped_bl = bl.strip()
+            if not stripped_bl or stripped_bl.startswith("#"):
+                if buf:
+                    logical_cmds.append(buf)
+                    buf = ""
+                continue
+            if stripped_bl.endswith("\\"):
+                buf += " " + stripped_bl[:-1].strip()
+            else:
+                buf = (buf + " " + stripped_bl).strip() if buf else stripped_bl
+                logical_cmds.append(buf)
+                buf = ""
+        if buf:
+            logical_cmds.append(buf)
+
+        pipefail_enabled = False
+        for cmd in logical_cmds:
+            if re.search(r"\bset\s+[^\n]*-o\s+pipefail\b", cmd) or re.search(r"\bset\s+-[A-Za-z]*o\s+pipefail\b", cmd):
+                pipefail_enabled = True
+            # Match a real pipe `|` (not logical OR `||`) after `xcodebuild`.
+            if re.search(r"\bxcodebuild\b", cmd) and re.search(r"(?<!\|)\|(?!\|)", cmd):
+                if not pipefail_enabled:
+                    violations.append(
+                        f"{rel_path}:{start_lineno}: `run:` block pipes `xcodebuild` without `set -o pipefail` "
+                        f"(masks compile failures as exit 0; enable `set -euo pipefail` or capture log file)"
+                    )
+                    break
+
+    return violations
+
+
 _SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
 _FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
 _MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
@@ -2778,27 +3062,55 @@ def main() -> int:
         "WatchAudioSession: playback DSP must never alter Watch .default capture mode",
     )
 
-    # 39. macOS 26 SwiftUI SelectionOverlay + LazyVStack livelock & @autoreleasepool memory-leak guard:
-    #     ChatRendererView.plainTranscript uses LazyVStack; every .textSelection(.enabled) inside it
-    #     MUST be guarded with `#if !os(macOS)` so AppKit SelectionOverlay never triggers infinite
-    #     NSTextFieldCell.invalidateIntrinsicContentSize -> GraphHost.flushTransactions() loops.
-    plain_transcript_body = chat_renderer.split("private var plainTranscript: some View {", 1)[1].split(
-        "private func placeNativeChat(", 1
-    )[0]
-    unguarded_text_sel = 0
-    in_not_macos = False
-    for line in plain_transcript_body.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#if !os(macOS)") or stripped.startswith("#if os(iOS)"):
-            in_not_macos = True
-        elif stripped.startswith("#endif") or stripped.startswith("#else"):
-            in_not_macos = False
-        elif ".textSelection(.enabled)" in stripped and not stripped.startswith("//") and not in_not_macos:
-            unguarded_text_sel += 1
-    check(
-        unguarded_text_sel == 0,
-        f"ChatRendererView.swift: plainTranscript must guard all .textSelection(.enabled) inside #if !os(macOS) to prevent macOS 26 LazyVStack SelectionOverlay RunLoop livelock and unbounded @autoreleasepool leak (found {unguarded_text_sel} unguarded)",
-    )
+    # 39. macOS 26 SwiftUI SelectionOverlay + Lazy*Stack/Lazy*Grid livelock & @autoreleasepool memory-leak guard:
+    #     Every `.textSelection(.enabled)` reachable on macOS inside any SwiftUI Lazy container across
+    #     Apps/ClientUI/ and Apps/MacApp/ MUST be guarded with `#if !os(macOS)` / `#if os(iOS)`.
+    lazy_text_sel_violations: list[str] = []
+    for swift_root in (ROOT / "Apps" / "ClientUI", ROOT / "Apps" / "MacApp"):
+        for swift_file in sorted(swift_root.rglob("*.swift")):
+            rel_path = swift_file.relative_to(ROOT).as_posix()
+            lazy_text_sel_violations.extend(
+                _find_unguarded_macos_lazy_text_selection_violations(
+                    swift_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in lazy_text_sel_violations:
+        FAILURES.append(violation)
+
+    # 44. Swift 6.2 / Xcode 26.6 memberwise-init compatibility sweep across Apps/ and Packages/:
+    #     Plain `private var/let` stored properties without an explicit `init(...)` synthesize a `private`
+    #     memberwise init on Xcode 26.6 (Swift 6.2) even when local Xcode 27.0+ accepts default values.
+    swift_init_violations: list[str] = []
+    for swift_root in (ROOT / "Apps", ROOT / "Packages"):
+        for swift_file in sorted(swift_root.rglob("*.swift")):
+            if ".build" in swift_file.parts:
+                continue
+            rel_path = swift_file.relative_to(ROOT).as_posix()
+            swift_init_violations.extend(
+                _find_swift_private_stored_memberwise_init_violations(
+                    swift_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in swift_init_violations:
+        FAILURES.append(violation)
+
+    # 45. GitHub Actions workflow shell-safety sweep:
+    #     Any `xcodebuild` command piped through `tail`/`grep`/`tee` must enable `pipefail`.
+    workflow_pipe_violations: list[str] = []
+    workflows_dir = ROOT / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for wf_file in sorted(workflows_dir.glob("*.yml")):
+            rel_path = wf_file.relative_to(ROOT).as_posix()
+            workflow_pipe_violations.extend(
+                _find_unprotected_workflow_xcodebuild_pipes(
+                    wf_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in workflow_pipe_violations:
+        FAILURES.append(violation)
 
     # 40. TailscaleKit iOS WaitPool/watchdog SIGABRT fix, bounded cgo OS thread concurrency,
     #     Go crash-output persistence, and iOS background suspension hygiene:
