@@ -121,6 +121,36 @@
         }
       }
     },
+    "NSHealthUpdateUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent 仅按你的选择只读同步「健康」数据以理解作息与身体状态，不会向「健康」写入或修改任何健康记录。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent only reads the Health data you choose to understand your sleep and activity patterns and never writes or modifies any Health records."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent は、選択したヘルスケアデータを読み取り専用で参照し、睡眠や活動パターンの理解にのみ利用します。ヘルスケア記録の書き込みや変更は行いません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent는 선택한 건강 데이터를 읽기 전용으로만 확인하여 수면 및 활동 패턴을 이해하며, 건강 기록을 쓰거나 수정하지 않습니다."
+          }
+        }
+      }
+    },
     "NSMotionUsageDescription": {
       "extractionState": "manual",
       "generatesSymbol": false,

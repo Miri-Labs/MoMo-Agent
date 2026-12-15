@@ -1709,6 +1709,8 @@ def main() -> int:
     )
     watch_info_plist = read("Apps/WatchApp/Resources/Info.plist")
     iphone_info_plist = read("Apps/iPhoneApp/Resources/Info.plist")
+    iphone_entitlements = read("Apps/iPhoneApp/Resources/MoMoAgent.entitlements")
+    iphone_health_reader = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneHealthReader.swift")
     watch_entitlements = read("Apps/WatchApp/Resources/MoMoAgentWatch.entitlements")
     project_yml = read("project.yml")
     iphone_target_start = project_yml.find("  MoMoAgent:\n")
@@ -1733,6 +1735,7 @@ def main() -> int:
         if watch_bg_modes_match
         else ""
     )
+    iphone_has_healthkit = "com.apple.developer.healthkit" in iphone_entitlements
     check(
         "import HealthKit" not in watch_app_code
         and "HKWorkoutSession" not in watch_app_code
@@ -1748,7 +1751,6 @@ def main() -> int:
         and "workout-processing" not in watch_info_plist
         and "NSHealthShareUsageDescription" not in watch_info_plist
         and "NSHealthUpdateUsageDescription" not in watch_info_plist
-        and "NSHealthUpdateUsageDescription" not in iphone_info_plist
         and "<string>audio</string>" in watch_info_plist
         and "<string>location</string>" in watch_info_plist
         and "NSLocationWhenInUseUsageDescription" in watch_info_plist
@@ -1760,10 +1762,17 @@ def main() -> int:
         and "NSHealthShareUsageDescription" not in watch_target_yml
         and "NSHealthUpdateUsageDescription" not in watch_target_yml
         and iphone_target_yml != ""
-        and "NSHealthUpdateUsageDescription" not in iphone_target_yml
+        and (
+            not iphone_has_healthkit
+            or (
+                "NSHealthUpdateUsageDescription" in iphone_info_plist
+                and "NSHealthUpdateUsageDescription" in iphone_target_yml
+                and "requestAuthorization(toShare: [], read:" in iphone_health_reader
+            )
+        )
         and "audio" in watch_bg_modes_text
         and "location" in watch_bg_modes_text,
-        "WatchContinuitySession / Watch & iPhone config: must use low-power CoreLocation continuity (3km CLBackgroundActivitySession + diagnostics) and never start HKWorkoutSession or declare workout-processing/HealthKit write permissions on Watch/iPhone (Issue #343)",
+        "WatchContinuitySession / Watch & iPhone config: Watch must use low-power CoreLocation continuity without HealthKit/workout-processing (Issue #343), while iPhone with com.apple.developer.healthkit must stay read-only (toShare: []) yet keep NSHealthUpdateUsageDescription for App Store Connect ITMS-90683 validation",
     )
     check(
         "history_audit_cursor" not in reconcile_swift
