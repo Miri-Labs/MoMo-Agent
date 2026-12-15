@@ -188,6 +188,11 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         private var entries: [(key: EnhancedChunkCacheKey, data: Data)] = []
         private var totalBytes: Int = 0
 
+        init(maxEntries: Int, maxTotalBytes: Int) {
+            self.maxEntries = maxEntries
+            self.maxTotalBytes = maxTotalBytes
+        }
+
         func contains(_ key: EnhancedChunkCacheKey) -> Bool {
             entries.contains(where: { $0.key == key })
         }
