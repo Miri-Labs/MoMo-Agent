@@ -1237,6 +1237,7 @@ class InterestReadingStore:
         *,
         detail: str = "",
         due: str = "",
+        idempotency_key: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         cat = str(category or "").strip().lower()
@@ -1249,8 +1250,17 @@ class InterestReadingStore:
         clean_day = str(day or logical_today_day(self.data_dir, now=ts)).strip()
         clean_detail = _clean_single_line(detail)[:180]
         clean_due = _clean_single_line(due)[:40]
-        tid = "tdm_" + hashlib.sha256(f"{clean_day}|{cat}|{clean_title}|{ts}".encode("utf-8")).hexdigest()[:16]
+        identity = f"{clean_day}|{cat}|{clean_title}|{ts}"
+        if idempotency_key:
+            identity = json.dumps([clean_day, cat, clean_title, clean_detail, clean_due, idempotency_key])
+        tid = "tdm_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
         with closing(self._connect()) as conn:
+            if idempotency_key:
+                # Serialize concurrent retries before recording feedback or assigning a sort order.
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute("SELECT * FROM today_todos WHERE id=?", (tid,)).fetchone()
+                if existing is not None:
+                    return self._serialize_todo_row(existing)
             max_order = conn.execute(
                 "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",
                 (clean_day, cat),
