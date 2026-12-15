@@ -29,6 +29,7 @@ class DesktopCheck:
     name: str
     sources: tuple[str, ...]
     needs_agent_client: bool = False
+    needs_audio_dsp: bool = False
     frameworks: tuple[str, ...] = ()
     defines: tuple[str, ...] = ()
 
@@ -65,7 +66,8 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
             "Tests/MacDesktop/DesktopAudioTimelineChecks.swift",
         ),
         needs_agent_client=True,
-        frameworks=("AVFoundation", "SwiftUI"),
+        needs_audio_dsp=True,
+        frameworks=("AVFoundation", "Accelerate", "SwiftUI"),
         defines=("MOMO_STANDALONE_AUDIO_TESTS",),
     ),
 )
@@ -109,6 +111,36 @@ def _build_agent_client(scratch_path: Path, cache_path: Path) -> Path:
         check=True,
     )
     return Path(bin_path_proc.stdout.strip())
+
+
+def _build_audio_dsp(tmp_root: Path) -> tuple[Path, Path]:
+    """Compile pure-Swift MoMoAudioDSP into a standalone static library without needing SherpaOnnx binaries."""
+    dsp_dir = tmp_root / "momo-audio-dsp"
+    dsp_dir.mkdir(parents=True, exist_ok=True)
+    dsp_sources = sorted((ROOT / "Packages/MoMoAgentKit/Sources/MoMoAudioDSP").glob("*.swift"))
+    if not dsp_sources:
+        print("ERROR: Missing MoMoAudioDSP Swift sources", file=sys.stderr)
+        raise SystemExit(1)
+    lib_path = dsp_dir / "libMoMoAudioDSP.a"
+    mod_path = dsp_dir / "MoMoAudioDSP.swiftmodule"
+    cmd = [
+        "swiftc",
+        "-swift-version",
+        "6",
+        "-parse-as-library",
+        "-module-name",
+        "MoMoAudioDSP",
+        "-emit-library",
+        "-static",
+        "-emit-module",
+        "-emit-module-path",
+        str(mod_path),
+        "-o",
+        str(lib_path),
+        *(str(p) for p in dsp_sources),
+    ]
+    _run(cmd)
+    return dsp_dir, lib_path
 
 
 def _resolve_agent_client_link_inputs(bin_path: Path, scratch_path: Path) -> tuple[list[Path], list[Path]]:
@@ -188,6 +220,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
 
+        audio_dsp_include: Path | None = None
+        audio_dsp_obj: Path | None = None
+        if any(c.needs_audio_dsp for c in selected):
+            audio_dsp_include, audio_dsp_obj = _build_audio_dsp(tmp_root)
+
         for check in selected:
             out_bin = tmp_root / check.name
             cmd = ["swiftc", "-parse-as-library", "-o", str(out_bin)]
@@ -195,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
                 for inc in agent_client_includes:
                     cmd.extend(["-I", str(inc)])
                 cmd.extend(str(p) for p in agent_client_links)
+            if check.needs_audio_dsp and audio_dsp_include is not None and audio_dsp_obj is not None:
+                cmd.extend(["-I", str(audio_dsp_include), str(audio_dsp_obj)])
             for fw in check.frameworks:
                 cmd.extend(["-framework", fw])
             for flag in check.defines:

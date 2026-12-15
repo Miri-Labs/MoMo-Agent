@@ -327,6 +327,119 @@ def _has_swift_call_site(source: str, symbol: str) -> bool:
     return False
 
 
+def _extract_swift_functions(source: str) -> list[tuple[str, str, str]]:
+    """Extract `(name, signature_params, body)` tuples for top-level/member Swift `func` declarations.
+
+    Balances parentheses across parameter lists (including default closure arguments like `= {}`)
+    before extracting the body with `_extract_brace_block`.
+    """
+    cleaned = _strip_swift_comments_and_strings(source)
+    funcs: list[tuple[str, str, str]] = []
+    n = len(cleaned)
+    for match in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\n]+>)?\s*\(", cleaned):
+        name = match.group(1)
+        paren_start = match.end() - 1
+        depth = 0
+        i = paren_start
+        while i < n:
+            ch = cleaned[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0:
+            continue
+        params = cleaned[paren_start : i + 1]
+        brace_idx = cleaned.find("{", i + 1)
+        # Skip protocol / abstract declarations that end before any `{` (or start another `func`).
+        next_func = cleaned.find("func ", i + 1)
+        if brace_idx == -1 or (next_func != -1 and next_func < brace_idx):
+            continue
+        extracted = _extract_brace_block(cleaned, brace_idx)
+        if not extracted:
+            continue
+        body, _ = extracted
+        funcs.append((name, params, body))
+    return funcs
+
+
+def _find_playback_dsp_safety_violations(
+    dsp_renderer_swift: str,
+    playback_pcm_reader_swift: str,
+    desktop_audio_player_swift: str,
+) -> list[str]:
+    """Verify structural write-target isolation and multi-line temp-file cleanup for playback DSP."""
+    violations: list[str] = []
+    defer_remove_re = re.compile(r"\bdefer\s*\{[\s\S]*?removeItem\s*\(\s*at:")
+    for_writing_re = re.compile(r"AVAudioFile\s*\(\s*forWriting:\s*([^,\n)]+)")
+
+    # 1. EnhancedPlaybackAudioRenderer: AVAudioFile(forWriting:) is ONLY permitted inside renderEnhancedCAF,
+    #    and both renderEnhancedWAV(fromData:) and renderEnhancedCAF must clean temp files via defer removeItem.
+    cleaned_renderer = _strip_swift_comments_and_strings(dsp_renderer_swift)
+    renderer_funcs = _extract_swift_functions(dsp_renderer_swift)
+    caf_bodies = [body for name, _, body in renderer_funcs if name == "renderEnhancedCAF"]
+    from_data_bodies = [
+        body for name, params, body in renderer_funcs
+        if name == "renderEnhancedWAV" and "fromData" in params
+    ]
+
+    total_renderer_writes = len(for_writing_re.findall(cleaned_renderer))
+    caf_writes = sum(len(for_writing_re.findall(body)) for body in caf_bodies)
+    if caf_writes == 0:
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: renderEnhancedCAF must stream to a destination AVAudioFile(forWriting:)"
+        )
+    if total_renderer_writes != caf_writes:
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: AVAudioFile(forWriting:) is forbidden outside renderEnhancedCAF"
+        )
+    if not from_data_bodies or not any(defer_remove_re.search(body) for body in from_data_bodies):
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: renderEnhancedWAV(fromData:) must clean temporary decode files via defer removeItem(at:)"
+        )
+    if not caf_bodies or not any(defer_remove_re.search(body) for body in caf_bodies):
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: renderEnhancedCAF must clean partial output files via defer removeItem(at:)"
+        )
+
+    # 2. PlaybackPCMReader: AVAudioFile(forWriting:) is ONLY permitted inside writeClip(to:...)
+    #    and must target its explicit destination parameter (never sourceURL / lease audioURL).
+    cleaned_reader = _strip_swift_comments_and_strings(playback_pcm_reader_swift)
+    reader_funcs = _extract_swift_functions(playback_pcm_reader_swift)
+    write_clip_entries = [(params, body) for name, params, body in reader_funcs if name == "writeClip"]
+    total_reader_writes = len(for_writing_re.findall(cleaned_reader))
+    write_clip_writes = sum(len(for_writing_re.findall(body)) for _, body in write_clip_entries)
+    if total_reader_writes != write_clip_writes:
+        violations.append(
+            "PlaybackPCMReader.swift: AVAudioFile(forWriting:) is forbidden outside writeClip(to:)"
+        )
+    for params, body in write_clip_entries:
+        m_param = re.search(r"\bto\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*URL\b", params)
+        allowed_param = m_param.group(1) if m_param else None
+        for w_match in for_writing_re.finditer(body):
+            target_expr = w_match.group(1).strip()
+            if not allowed_param or target_expr != allowed_param:
+                violations.append(
+                    f"PlaybackPCMReader.swift: writeClip AVAudioFile(forWriting: {target_expr}) must target its output parameter '{allowed_param}'"
+                )
+
+    # 3. DesktopAudioPlayer.renderPreparedChunkOffMain: must delete .enhancedTempCAF on cancellation boundary.
+    desktop_funcs = _extract_swift_functions(desktop_audio_player_swift)
+    off_main_bodies = [body for name, _, body in desktop_funcs if name == "renderPreparedChunkOffMain"]
+    if not off_main_bodies or not any(
+        "enhancedTempCAF" in body and re.search(r"removeItem\s*\(\s*at:", body)
+        for body in off_main_bodies
+    ):
+        violations.append(
+            "DesktopAudioPlayer.swift: renderPreparedChunkOffMain must remove .enhancedTempCAF files on cancellation/error exits"
+        )
+
+    return violations
+
+
 _SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
 _FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
 _MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
@@ -2572,6 +2685,107 @@ def main() -> int:
         and "Scripts/upload-release-mirror.py" in release_workflow
         and "verify_anonymous_download(" in mirror_upload_script,
         "DesktopUpdater & release.yml: Mac auto-updater must support ModelScope mirror-first download + latest.json fallback with host/SHA-256 verification and automatic GitHub fallback, wired to Scripts/upload-release-mirror.py",
+    )
+
+    # 43. Playback speech-leveling DSP invariants (Issue #335):
+    #     - MoMoAudioDSP must remain pure-Swift/Accelerate/AVFoundation and linked ONLY by Mac & iOS apps (never Watch targets)
+    #     - Mac & iPhone original audio playback and voiceprint sample previews must route through MoMoAudioDSP
+    #     - Playback DSP must never mutate original on-disk audio archives or Watch capture mode
+    kit_pkg_swift = read("Packages/MoMoAgentKit/Package.swift")
+    project_yml = read("project.yml")
+    pbxproj = read("MoMoAgent.xcodeproj/project.pbxproj")
+    check(
+        '.library(name: "MoMoAudioDSP", targets: ["MoMoAudioDSP"])' in kit_pkg_swift
+        and bool(re.search(r'\.target\s*\(\s*name:\s*"MoMoAudioDSP"\s*\)', kit_pkg_swift)),
+        "Packages/MoMoAgentKit/Package.swift: MoMoAudioDSP must be exported as a zero-third-party-dependency library product",
+    )
+
+    def _yaml_target_section(yml_text: str, target_name: str) -> str:
+        m = re.search(rf"^  {re.escape(target_name)}:\n([\s\S]*?)(?=^  [A-Za-z0-9_]+:\n|^schemes:\n|\Z)", yml_text, re.M)
+        return m.group(1) if m else ""
+
+    def _pbx_target_block(pbx_text: str, target_name: str) -> str:
+        m = re.search(rf"/\* {re.escape(target_name)} \*/ = \{{", pbx_text)
+        if not m:
+            return ""
+        extracted = _extract_brace_block(pbx_text, m.end() - 1)
+        return extracted[0] if extracted else ""
+
+    for app_target in ("MoMoAgentMac", "MoMoAgent"):
+        yml_sec = _yaml_target_section(project_yml, app_target)
+        pbx_blk = _pbx_target_block(pbxproj, app_target)
+        check(
+            "product: MoMoAudioDSP" in yml_sec and "/* MoMoAudioDSP */" in pbx_blk,
+            f"project.yml & project.pbxproj: {app_target} must link MoMoAudioDSP",
+        )
+    for watch_target in ("MoMoAgentWatch", "MoMoAgentWatchWidget"):
+        yml_sec = _yaml_target_section(project_yml, watch_target)
+        pbx_blk = _pbx_target_block(pbxproj, watch_target)
+        check(
+            bool(yml_sec) and bool(pbx_blk)
+            and "MoMoAudioDSP" not in yml_sec
+            and "MoMoAudioDSP" not in pbx_blk,
+            f"project.yml & project.pbxproj: {watch_target} must NEVER link MoMoAudioDSP",
+        )
+    watch_dsp_imports = [
+        str(p.relative_to(ROOT))
+        for watch_dir in ("Apps/WatchApp", "Apps/WatchWidget", "Apps/WatchShared")
+        for p in sorted((ROOT / watch_dir).rglob("*.swift"))
+        if re.search(r"^\s*import\s+MoMoAudioDSP\b", p.read_text(encoding="utf-8"), re.M)
+    ]
+    check(
+        not watch_dsp_imports,
+        f"Watch sources must NEVER import MoMoAudioDSP (found in: {watch_dsp_imports})",
+    )
+
+    desktop_audio_player_swift = read("Apps/MacApp/Desktop/DesktopAudioPlayer.swift")
+    desktop_voiceprints_swift = read("Apps/MacApp/Desktop/DesktopVoiceprints.swift")
+    playback_session_swift = read("Apps/iPhoneApp/Platform/AudioPlayback/PlaybackAudioSession.swift")
+    playback_pcm_reader_swift = read("Apps/iPhoneApp/Platform/AudioPlayback/PlaybackPCMReader.swift")
+    speaker_profiles_swift = read("Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift")
+    settings_view_swift = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
+    dsp_renderer_swift = read("Packages/MoMoAgentKit/Sources/MoMoAudioDSP/EnhancedPlaybackAudioRenderer.swift")
+    watch_audio_session_swift = read("Apps/WatchApp/Platform/WatchAudioSession.swift")
+    check(
+        "import MoMoAudioDSP" in desktop_audio_player_swift
+        and _has_swift_call_site(desktop_audio_player_swift, "renderEnhancedWAV")
+        and _has_swift_call_site(desktop_audio_player_swift, "renderEnhancedCAF")
+        and "SpeechPlaybackPipeline.isEnhancementEnabled" in desktop_audio_player_swift
+        and bool(re.search(r"\bwithTaskCancellationHandler\s*[\(\{]", _strip_swift_comments_and_strings(desktop_audio_player_swift)))
+        and "import MoMoAudioDSP" in desktop_voiceprints_swift
+        and _has_swift_call_site(desktop_voiceprints_swift, "makeEnhancedAudioPlayer")
+        and "playGeneration" in desktop_voiceprints_swift
+        and bool(re.search(r"\bwithTaskCancellationHandler\s*[\(\{]", _strip_swift_comments_and_strings(dsp_renderer_swift))),
+        "DesktopAudioPlayer.swift & DesktopVoiceprints.swift: Mac transcript and voiceprint playback must route through MoMoAudioDSP with detached cancellation forwarding and generation fencing",
+    )
+    check(
+        "import MoMoAudioDSP" in playback_session_swift
+        and "SpeechPlaybackPipeline.isEnhancementEnabled" in playback_session_swift
+        and "enhancedWAVCache" in playback_session_swift
+        and _has_swift_call_site(playback_session_swift, "enhancedWAVData")
+        and _has_swift_call_site(playback_session_swift, "writeEnhancedClip")
+        and "import MoMoAudioDSP" in playback_pcm_reader_swift
+        and _has_swift_call_site(playback_pcm_reader_swift, "renderEnhancedWAV")
+        and _has_swift_call_site(playback_pcm_reader_swift, "renderEnhancedCAF")
+        and "import MoMoAudioDSP" in speaker_profiles_swift
+        and _has_swift_call_site(speaker_profiles_swift, "makeEnhancedAudioPlayer")
+        and "VoiceprintSamplePlaybackCoordinator" in speaker_profiles_swift
+        and "PlaybackEarphoneLeaseBridge" in _strip_swift_comments_and_strings(phone_runtime)
+        and _has_swift_call_site(phone_runtime, "acquireAudioSessionLease")
+        and _has_swift_call_site(phone_runtime, "releaseAudioSessionLease")
+        and _has_swift_call_site(settings_view_swift, "acquireAudioSessionLease")
+        and _has_swift_call_site(settings_view_swift, "releaseAudioSessionLease"),
+        "PlaybackAudioSession / PlaybackPCMReader / SpeakerProfilesView / PhoneRuntime / SettingsView: iPhone playback and voiceprint previews must route through MoMoAudioDSP with WAV caching and wired UUID-leased audio-session call sites",
+    )
+    for dsp_violation in _find_playback_dsp_safety_violations(
+        dsp_renderer_swift, playback_pcm_reader_swift, desktop_audio_player_swift
+    ):
+        FAILURES.append(dsp_violation)
+    check(
+        "mode: .default" in watch_audio_session_swift
+        and "mode: .voiceChat" not in watch_audio_session_swift
+        and "mode: .videoChat" not in watch_audio_session_swift,
+        "WatchAudioSession: playback DSP must never alter Watch .default capture mode",
     )
 
     if FAILURES:

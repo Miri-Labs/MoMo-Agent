@@ -12,6 +12,7 @@ struct SettingsView: View {
     var earphone: EarphoneCaptureRuntime? = nil
     var updater: PhoneUpdater? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
+    var onBeforePreviewPlayback: (() async -> Void)? = nil
     @State private var versionTapCount = 0
     @State private var previewingWelcome = false
 
@@ -83,7 +84,10 @@ struct SettingsView: View {
                         archive: archive,
                         remoteAgent: remoteAgent,
                         uploader: uploader,
-                        onSpeakersChanged: onSpeakersChanged
+                        onSpeakersChanged: onSpeakersChanged,
+                        onBeforePreviewPlayback: onBeforePreviewPlayback,
+                        acquireAudioSessionLease: earphone.map { runtime in { await runtime.acquireAudioSessionLease() } },
+                        releaseAudioSessionLease: earphone.map { runtime in { runtime.releaseAudioSessionLease($0) } }
                     )
                 }
             }
