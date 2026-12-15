@@ -199,13 +199,6 @@ final class EarphoneCaptureRuntime {
         evaluate(trigger: "reclaim")
     }
 
-    /// Awaits any in-flight yield shutdown without acquiring an additional lease.
-    func awaitPendingAudioSessionYield() async {
-        if let activeYieldOperation {
-            await activeYieldOperation.value
-        }
-    }
-
     /// Recording playback and chat dictation reconfigure the shared session; capture steps aside until they end.
     /// Idempotent compatibility wrapper backed by a dedicated legacy lease ID.
     func yieldAudioSession() async {

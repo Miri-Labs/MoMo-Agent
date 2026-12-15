@@ -6,27 +6,6 @@ import MoMoAgentClient
 import MoMoAudioDSP
 import MoMoMacSpeech
 
-private func makeEnhancedVoiceprintPlayer(rawData: Data) async throws -> AVAudioPlayer {
-    try Task.checkCancellation()
-    guard SpeechPlaybackPipeline.isEnhancementEnabled else {
-        return try AVAudioPlayer(data: rawData)
-    }
-    let job = Task.detached(priority: .userInitiated) { () -> Data? in
-        guard !Task.isCancelled else { return nil }
-        return try? EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData: rawData, pipeline: .speechClarity())
-    }
-    let enhanced = await withTaskCancellationHandler {
-        await job.value
-    } onCancel: {
-        job.cancel()
-    }
-    try Task.checkCancellation()
-    if let enhanced, let player = try? AVAudioPlayer(data: enhanced, fileTypeHint: AVFileType.wav.rawValue) {
-        return player
-    }
-    return try AVAudioPlayer(data: rawData)
-}
-
 private final class MacSampleClipDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     var onFinish: (@Sendable () -> Void)?
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -485,7 +464,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
             do {
                 let data = try await model.fetchVoiceprintSampleAudio(profileID: profileID, sampleID: sampleID)
                 guard !Task.isCancelled, generation == playGeneration else { return }
-                let p = try await makeEnhancedVoiceprintPlayer(rawData: data)
+                let p = try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: data)
                 guard !Task.isCancelled, generation == playGeneration else { return }
                 let pid = profileID
                 clipDelegate.onFinish = {
@@ -717,7 +696,7 @@ private struct EditVoiceprintProfileSheet: View {
             do {
                 let data = try await model.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sid)
                 guard !Task.isCancelled, generation == playGeneration else { return }
-                let p = try await makeEnhancedVoiceprintPlayer(rawData: data)
+                let p = try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: data)
                 guard !Task.isCancelled, generation == playGeneration else { return }
                 clipDelegate.onFinish = {
                     Task { @MainActor in

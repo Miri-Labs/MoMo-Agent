@@ -105,6 +105,9 @@ final class PlaybackAudioSession: @unchecked Sendable {
 
     func deactivateHardwareImmediately() {
         hardwareSession?.deactivateImmediately()
+    }
+
+    func clearEnhancedWAVCache() {
         clearEnhancedWAVCacheAsync()
     }
 
@@ -350,7 +353,8 @@ private nonisolated final class PlaybackCompletion: NSObject, AVAudioPlayerDeleg
 /// Keeps `AVAudioSession` warm across consecutive clip plays to avoid 500–2000 ms route churn,
 /// while releasing the session after an idle grace window or immediately upon background/capture handoff.
 private nonisolated final class PlaybackHardwareSessionCoordinator: @unchecked Sendable {
-    private static let idleGraceSeconds: TimeInterval = 15
+    private static let defaultIdleGraceSeconds: TimeInterval = 15
+    private let idleGraceSeconds: TimeInterval
     private let queue = DispatchQueue(label: "MoMoAgent.playback-hardware-session", qos: .userInitiated)
     private var isActive = false
     private var idleGeneration: UInt64 = 0
@@ -363,7 +367,8 @@ private nonisolated final class PlaybackHardwareSessionCoordinator: @unchecked S
         }
     }
 
-    init() {
+    init(idleGraceSeconds: TimeInterval = defaultIdleGraceSeconds) {
+        self.idleGraceSeconds = idleGraceSeconds
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -403,7 +408,7 @@ private nonisolated final class PlaybackHardwareSessionCoordinator: @unchecked S
             idleGeneration &+= 1
             let expected = idleGeneration
             guard isActive else { return }
-            queue.asyncAfter(deadline: .now() + Self.idleGraceSeconds) { [weak self] in
+            queue.asyncAfter(deadline: .now() + idleGraceSeconds) { [weak self] in
                 guard let self, self.idleGeneration == expected, self.isActive else { return }
                 self.isActive = false
                 let callback = self.onIdleDeactivated

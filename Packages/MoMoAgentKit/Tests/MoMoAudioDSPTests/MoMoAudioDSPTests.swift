@@ -819,4 +819,87 @@ struct MoMoAudioDSPTests {
         #expect(extremePipeFinite)
         #expect(Self.peakDb(extremePipelineInput) <= -0.9)
     }
+
+    // MARK: - 11. Upstream Review Regressions (B1 & NB1)
+
+    @Test("Regression B1: Digital-zero dropouts (>=5%) in clip or ±2.5s context do not collapse noiseFloorDb or break -34 dBFS cafe ceiling")
+    func digitalZeroFramesDoNotCollapseNoisyCafeFloor() throws {
+        let fs = 16_000.0
+        // 150 ms digital zero (7% of clip) + 2.0 s noisy cafe (-38 dBFS floor + 0.8 s -30 dBFS speech)
+        let digitalZeros = [Float](repeating: 0.0, count: Int(0.15 * fs))
+        var cafe = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 2.0, targetRmsDb: -38.0, seed: 2101)
+        let speech = Self.makeSyntheticSpeech(sampleRate: fs, durationSec: 0.8, targetRmsDb: -30.0, f0Hz: 185.0)
+        for i in 0..<speech.count { cafe[Int(1.0 * fs) + i] += speech[i] }
+
+        var signal = digitalZeros + cafe
+        let analysis = AudioSignalAnalyzer.analyze(samples: signal, sampleRate: fs)
+        // Must accurately track the -38 dBFS cafe floor (never collapse to -75 dBFS!)
+        #expect(analysis.noiseFloorDb >= -41.0 && analysis.noiseFloorDb <= -35.0)
+
+        var output = signal
+        var pipeline = SpeechPlaybackPipeline.speechClarity()
+        pipeline.processBuffer(&output, sampleRate: fs)
+        let noiseOnlyOutDb = Self.rmsDb(output[Int(0.30 * fs)..<Int(1.05 * fs)])
+        #expect(noiseOnlyOutDb <= -33.5) // Strictly bounded near -34 dBFS ceiling (never blasted to -15 dBFS)
+
+        // Sub-range ±2.5 s context containing digital-zero padding outside the slice also preserves the -38 dBFS floor.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoAudioDSP-B1-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let contextLeadingZeros = [Float](repeating: 0.0, count: Int(1.0 * fs))
+        let fileSignal = contextLeadingZeros + cafe + contextLeadingZeros
+        let wavURL = tmpDir.appendingPathComponent("zero_padded_cafe.wav")
+        try Self.writePCM16WAV(channels: [fileSignal], sampleRate: Int(fs), to: wavURL)
+
+        let sliceStart = Int64(1.0 * fs)
+        let sliceEnd = Int64(3.0 * fs)
+        let probe = try AVAudioFile(forReading: wavURL, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let ctxAnalysis = try AudioSignalAnalyzer.analyze(
+            file: probe,
+            startFrame: sliceStart,
+            endFrame: sliceEnd,
+            contextStartFrame: 0,
+            contextEndFrame: probe.length
+        )
+        #expect(ctxAnalysis.noiseFloorDb >= -41.0 && ctxAnalysis.noiseFloorDb <= -35.0)
+
+        let enhancedWAV = try EnhancedPlaybackAudioRenderer.renderEnhancedWAV(
+            fromFile: wavURL,
+            startFrame: sliceStart,
+            endFrame: sliceEnd,
+            pipeline: .speechClarity()
+        )
+        let outURL = tmpDir.appendingPathComponent("zero_padded_cafe_out.wav")
+        try enhancedWAV.write(to: outURL)
+        let (decoded, _) = try Self.readFloatChannels(from: outURL)
+        let subrangeNoiseOutDb = Self.rmsDb(decoded[0][Int(0.15 * fs)..<Int(0.90 * fs)])
+        #expect(subrangeNoiseOutDb <= -33.5)
+
+        // Pure all-zero digital silence must still stay effectively silent with zero noise injection.
+        var pureZeros = [Float](repeating: 0.0, count: Int(1.0 * fs))
+        let zeroAnalysis = AudioSignalAnalyzer.analyze(samples: pureZeros, sampleRate: fs)
+        #expect(zeroAnalysis.isEffectivelySilent)
+        pipeline.processBuffer(&pureZeros, sampleRate: fs)
+        #expect(Self.peakDb(pureZeros) <= -100.0)
+    }
+
+    @Test("Regression NB1: Quiet (-65 dBFS) into loud steady street/subway noise (-30 dBFS) recovers upward to ceiling without blasting")
+    func loudSteadyAmbientNoiseDoesNotDeadlockAndBlast() {
+        let fs = 16_000.0
+        let quiet = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 2.0, targetRmsDb: -65.0, seed: 2201)
+        let loudSteady = Self.makeStationaryRoomNoise(sampleRate: fs, durationSec: 3.0, targetRmsDb: -30.0, seed: 2202)
+        var output = quiet + loudSteady
+
+        var pipeline = SpeechPlaybackPipeline.speechClarity()
+        pipeline.processBuffer(&output, sampleRate: fs)
+
+        // Once the 1.8 s low-modulation window fills inside the -30 dBFS street/subway segment (t = 2.0..5.0s),
+        // noiseFloorDb must lift up to the -35 dBFS cap so steady loud noise stays near its original -30 dBFS
+        // (never boosted toward -15 dBFS).
+        let loudTailDb = Self.rmsDb(output[Int(4.25 * fs)..<Int(4.95 * fs)])
+        #expect(loudTailDb <= -26.0)
+        #expect(Self.peakDb(output) <= -0.9)
+    }
 }

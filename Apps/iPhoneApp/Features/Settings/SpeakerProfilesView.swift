@@ -6,26 +6,6 @@ import MoMoAgentClient
 import MoMoArchive
 import MoMoAudioDSP
 
-private func makeEnhancedVoiceprintPlayer(rawData: Data) async throws -> AVAudioPlayer {
-    guard SpeechPlaybackPipeline.isEnhancementEnabled else {
-        return try AVAudioPlayer(data: rawData)
-    }
-    let job = Task.detached(priority: .userInitiated) { () -> Data? in
-        guard !Task.isCancelled else { return nil }
-        return try? EnhancedPlaybackAudioRenderer.renderEnhancedWAV(fromData: rawData, pipeline: .speechClarity())
-    }
-    let enhanced = await withTaskCancellationHandler {
-        await job.value
-    } onCancel: {
-        job.cancel()
-    }
-    try Task.checkCancellation()
-    if let enhanced, let player = try? AVAudioPlayer(data: enhanced, fileTypeHint: AVFileType.wav.rawValue) {
-        return player
-    }
-    return try AVAudioPlayer(data: rawData)
-}
-
 private final class SampleClipPlayerDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     var onFinish: (@Sendable () -> Void)?
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -68,10 +48,15 @@ final class VoiceprintSamplePlaybackCoordinator {
     @ObservationIgnored private let delegate = SampleClipPlayerDelegate()
     @ObservationIgnored private let notificationTokens = NotificationTokenBag()
 
+    private nonisolated static let audioSessionQueue = DispatchQueue(
+        label: "MoMoAgent.voiceprint-preview-audio-session",
+        qos: .userInitiated
+    )
+
     @ObservationIgnored var onBeforeActivate: (() async -> Void)?
     @ObservationIgnored var acquireLease: (() async -> UUID?)?
     @ObservationIgnored var releaseLease: ((UUID) -> Void)?
-    @ObservationIgnored private let activateSession: () throws -> Void
+    @ObservationIgnored private let activateSession: () async throws -> Void
     @ObservationIgnored private let deactivateSession: () -> Void
     @ObservationIgnored private let makePlayer: (Data) async throws -> AVAudioPlayer
     @ObservationIgnored private let startPlayer: (AVAudioPlayer) -> Bool
@@ -80,15 +65,30 @@ final class VoiceprintSamplePlaybackCoordinator {
         onBeforeActivate: (() async -> Void)? = nil,
         acquireLease: (() async -> UUID?)? = nil,
         releaseLease: ((UUID) -> Void)? = nil,
-        activateSession: @escaping () throws -> Void = {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
+        activateSession: @escaping () async throws -> Void = {
+            try await withCheckedThrowingContinuation { continuation in
+                VoiceprintSamplePlaybackCoordinator.audioSessionQueue.async {
+                    do {
+                        let session = AVAudioSession.sharedInstance()
+                        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                        try session.setActive(true)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
         },
         deactivateSession: @escaping () -> Void = {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            VoiceprintSamplePlaybackCoordinator.audioSessionQueue.async {
+                let session = AVAudioSession.sharedInstance()
+                guard session.category == .playback else { return }
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
         },
-        makePlayer: @escaping (Data) async throws -> AVAudioPlayer = { try await makeEnhancedVoiceprintPlayer(rawData: $0) },
+        makePlayer: @escaping (Data) async throws -> AVAudioPlayer = {
+            try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: $0)
+        },
         startPlayer: @escaping (AVAudioPlayer) -> Bool = { $0.play() }
     ) {
         self.onBeforeActivate = onBeforeActivate
@@ -130,9 +130,9 @@ final class VoiceprintSamplePlaybackCoordinator {
                 guard self.playAttempt == attempt, !Task.isCancelled else { return }
                 let builtPlayer = try await self.makePlayer(data)
                 guard self.playAttempt == attempt, !Task.isCancelled else { return }
-                await self.onBeforeActivate?()
-                guard self.playAttempt == attempt, !Task.isCancelled else { return }
 
+                // Acquire the voiceprint lease BEFORE stopping main playback so earphone.audioSessionLeases
+                // transitions smoothly {playback} -> {playback, vp} -> {vp} without dropping to 0 and churning HFP.
                 let lease = await self.acquireLease?()
                 guard self.playAttempt == attempt, !Task.isCancelled else {
                     if let lease { self.releaseLease?(lease) }
@@ -141,7 +141,13 @@ final class VoiceprintSamplePlaybackCoordinator {
                 acquiredLease = lease
                 self.activeLeaseID = lease
 
-                try self.activateSession()
+                await self.onBeforeActivate?()
+                guard self.playAttempt == attempt, !Task.isCancelled else {
+                    self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: false)
+                    return
+                }
+
+                try await self.activateSession()
                 activatedAudioSession = true
                 guard self.playAttempt == attempt, !Task.isCancelled else {
                     self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: true)
@@ -203,10 +209,8 @@ final class VoiceprintSamplePlaybackCoordinator {
         if deactivateAudio {
             deactivateSession()
         }
-        if let lease {
-            if activeLeaseID == lease {
-                activeLeaseID = nil
-            }
+        if let lease, activeLeaseID == lease {
+            activeLeaseID = nil
             releaseLease?(lease)
         }
     }
@@ -916,6 +920,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
     }
 
     private func deleteSample(_ sample: VoiceprintSample) async {
+        samplePreview.stop()
         saving = true; error = nil
         defer { saving = false }
         do {

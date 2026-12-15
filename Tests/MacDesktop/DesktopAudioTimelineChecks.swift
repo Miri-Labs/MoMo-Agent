@@ -379,6 +379,43 @@ enum DesktopAudioTimelineChecks {
             protectPlayer.stop()
         }
 
+        // 6. B2 regression: cancelling right after chunkRenderWork produces .enhancedTempCAF deletes the temp CAF on disk
+        do {
+            let cafCancelProbe = RenderProbeBox()
+            let leakedTempCAF = tmpDir.appendingPathComponent("b2-cancel-boundary-\(UUID().uuidString).caf")
+            let cafCancelPlayer = DesktopRecordingAudioPlayer()
+            cafCancelPlayer.chunkRenderWork = { _, _, allowTempCAF in
+                guard allowTempCAF else { throw CancellationError() }
+                // Write a real temporary CAF file on disk and wait until cancellation arrives,
+                // then return .enhancedTempCAF(leakedTempCAF) to deterministically hit the post-work cancellation boundary.
+                try Data("caf-placeholder".utf8).write(to: leakedTempCAF)
+                _ = cafCancelProbe.recordStart()
+                defer { cafCancelProbe.markFinished() }
+                for _ in 0..<200 {
+                    if Task.isCancelled {
+                        cafCancelProbe.markCancelled()
+                        return .enhancedTempCAF(leakedTempCAF)
+                    }
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                return .enhancedTempCAF(leakedTempCAF)
+            }
+            cafCancelPlayer.load(sourceID: "b2-temp-caf", chunks: [liveChunk])
+            cafCancelPlayer.togglePlayPause()
+            try await waitUntil("B2 temp CAF render started") { cafCancelProbe.snapshot.started }
+            precondition(FileManager.default.fileExists(atPath: leakedTempCAF.path))
+
+            // Cancel while detached work is about to return .enhancedTempCAF(leakedTempCAF)
+            cafCancelPlayer.pause()
+            try await waitUntil("B2 temp CAF render finished") { cafCancelProbe.snapshot.finished }
+            try await waitUntil("B2 temp CAF deleted after cancellation") {
+                !FileManager.default.fileExists(atPath: leakedTempCAF.path)
+            }
+            precondition(cafCancelProbe.snapshot.cancelled)
+            precondition(!FileManager.default.fileExists(atPath: leakedTempCAF.path), "Cancelled .enhancedTempCAF must be deleted")
+            cafCancelPlayer.stop()
+        }
+
         print("Desktop audio timeline and per-span playback checks passed")
     }
 }

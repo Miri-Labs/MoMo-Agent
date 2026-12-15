@@ -159,11 +159,13 @@ public enum EnhancedPlaybackAudioRenderer {
     }
 
     /// Renders in-memory audio data (M4A, AAC, WAV, CAF, MP3, etc.) into an enhanced 16-bit PCM WAV `Data` buffer.
-    /// Guarantees zero temporary file leaks even on decode errors.
+    /// Guarantees zero temporary file leaks even on decode errors or cancellation.
     public static func renderEnhancedWAV(
         fromData data: Data,
-        pipeline: SpeechPlaybackPipeline = .defaultForPlayback()
+        pipeline: SpeechPlaybackPipeline = .defaultForPlayback(),
+        cancellationCheck: () throws -> Void = {}
     ) throws -> Data {
+        try cancellationCheck()
         guard !data.isEmpty else {
             throw EnhancedPlaybackAudioRendererError.emptyAudio
         }
@@ -172,7 +174,38 @@ public enum EnhancedPlaybackAudioRenderer {
             .appendingPathComponent("MoMoDSP-clip-\(UUID().uuidString).\(ext)")
         try data.write(to: tempURL, options: .atomic)
         defer { try? FileManager.default.removeItem(at: tempURL) }
-        return try renderEnhancedWAV(fromFile: tempURL, pipeline: pipeline)
+        return try renderEnhancedWAV(fromFile: tempURL, pipeline: pipeline, cancellationCheck: cancellationCheck)
+    }
+
+    /// Renders in-memory audio data off the caller's executor with detached cancellation propagation and builds
+    /// an `AVAudioPlayer`, falling back to `rawData` if enhancement is disabled or rendering fails.
+    public static func makeEnhancedAudioPlayer(
+        fromRawData rawData: Data,
+        pipeline: SpeechPlaybackPipeline = .speechClarity(),
+        enhancementEnabled: Bool = SpeechPlaybackPipeline.isEnhancementEnabled
+    ) async throws -> sending AVAudioPlayer {
+        try Task.checkCancellation()
+        guard enhancementEnabled, !pipeline.isPassthrough else {
+            return try AVAudioPlayer(data: rawData)
+        }
+        let job = Task.detached(priority: .userInitiated) { () -> Data? in
+            guard !Task.isCancelled else { return nil }
+            return try? renderEnhancedWAV(
+                fromData: rawData,
+                pipeline: pipeline,
+                cancellationCheck: { try Task.checkCancellation() }
+            )
+        }
+        let enhanced = await withTaskCancellationHandler {
+            await job.value
+        } onCancel: {
+            job.cancel()
+        }
+        try Task.checkCancellation()
+        if let enhanced, let player = try? AVAudioPlayer(data: enhanced, fileTypeHint: AVFileType.wav.rawValue) {
+            return player
+        }
+        return try AVAudioPlayer(data: rawData)
     }
 
     /// Streams an audio file (or frame slice) through `pipeline` into a Float32 `.caf` file with O(1) memory usage.
@@ -230,9 +263,13 @@ public enum EnhancedPlaybackAudioRenderer {
         try cancellationCheck()
         let readFile = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         readFile.framePosition = start
+        // CoreAudio audio files are always interleaved on disk; clear AVLinearPCMIsNonInterleaved
+        // while keeping the processing buffer deinterleaved to avoid runtime warnings on stereo CAF output.
+        var fileSettings = outputFormat.settings
+        fileSettings[AVLinearPCMIsNonInterleaved] = false
         let writeFile = try AVAudioFile(
             forWriting: destinationURL,
-            settings: outputFormat.settings,
+            settings: fileSettings,
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )

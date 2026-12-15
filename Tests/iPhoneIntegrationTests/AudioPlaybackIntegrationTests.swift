@@ -620,6 +620,74 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
         XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
     }
 
+    func testVoiceprintPreviewHandoverFromMainPlaybackNeverDropsEarphoneLeaseToZero() async throws {
+        let fixture = try await makeRecording()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MoMoNB2Handover-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try RecordingStore(rootURL: root.appendingPathComponent("Recording", isDirectory: true))
+        let suiteName = "com.momoagent.tests.nb2.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let earphone = EarphoneCaptureRuntime(
+            store: store,
+            archive: fixture.archive,
+            deviceID: UUID(),
+            sourceBuild: "nb2-handover-test",
+            directory: root.appendingPathComponent("Earphone", isDirectory: true),
+            settings: CaptureDeviceSettings(defaults: defaults)
+        )
+
+        let probe = PlaybackSessionProbe()
+        let playback = AudioPlaybackController(archive: fixture.archive, audioSession: probe.owner())
+        let bridge = PlaybackEarphoneLeaseBridge()
+        bridge.bind(playback: playback, earphone: earphone)
+        addTeardownBlock { await playback.stop(deactivateImmediately: true) }
+
+        try await playback.play(.transcript(fixture.source))
+        XCTAssertTrue(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        var leaseCountsDuringHandover: [Int] = []
+        var yieldedDuringHandover: [Bool] = []
+        let wavData = Self.makeTinyTestWAVData(durationSec: 1.0)
+        let vpCoordinator = VoiceprintSamplePlaybackCoordinator(
+            onBeforeActivate: {
+                // Before stopping main playback, voiceprint must ALREADY hold its own lease (count == 2).
+                leaseCountsDuringHandover.append(earphone.activeAudioSessionLeaseCount)
+                yieldedDuringHandover.append(earphone.isAudioSessionYielded)
+                await playback.stop(deactivateImmediately: true)
+                // After stopping main playback, voiceprint lease still keeps count == 1 (never 0!).
+                leaseCountsDuringHandover.append(earphone.activeAudioSessionLeaseCount)
+                yieldedDuringHandover.append(earphone.isAudioSessionYielded)
+            },
+            acquireLease: { await earphone.acquireAudioSessionLease() },
+            releaseLease: { earphone.releaseAudioSessionLease($0) },
+            activateSession: {},
+            deactivateSession: {},
+            makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
+            startPlayer: { _ in true }
+        )
+        addTeardownBlock { vpCoordinator.stop() }
+
+        vpCoordinator.toggle(id: "vp-handover", fetchAudio: { wavData }, onFailure: { XCTFail($0) })
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while vpCoordinator.playingID != "vp-handover" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vpCoordinator.playingID, "vp-handover")
+        XCTAssertEqual(leaseCountsDuringHandover, [2, 1], "Lease count must transition 1 -> 2 -> 1 without ever hitting 0")
+        XCTAssertEqual(yieldedDuringHandover, [true, true])
+        XCTAssertTrue(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+
+        vpCoordinator.stop()
+        XCTAssertFalse(earphone.isAudioSessionYielded)
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
+    }
+
     func testVoiceprintCoordinatorLifecycleRacesBackgroundAndInterruptionsReleaseLease() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("MoMoVoiceprintCoord-\(UUID())", isDirectory: true)
@@ -774,16 +842,28 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
         let rendersAfterSeek = await sessionOn.enhancedRenderCount()
         XCTAssertEqual(rendersAfterSeek, 1, "seek within same segment must hit WAV cache")
 
-        // Immediate hardware deactivation clears the WAV cache cleanly.
-        await playbackOn.stop(deactivateImmediately: true)
-        let cachedAfterDeactivate = await sessionOn.cachedEnhancedWAVCount()
-        XCTAssertEqual(cachedAfterDeactivate, 0, "deactivateHardwareImmediately must clear WAV cache")
+        // NB4: Releasing hardware AVAudioSession immediately (e.g. pause/seek while Bluetooth earphone capture is active)
+        // must NOT evict the in-memory WAV cache so resuming/seeking the same segment remains a cache hit.
+        await playbackOn.pause()
+        playbackOn.deactivateHardwareSessionImmediately()
+        let cachedAfterHardwareDeactivate = await sessionOn.cachedEnhancedWAVCount()
+        XCTAssertEqual(cachedAfterHardwareDeactivate, 1, "deactivateHardwareSessionImmediately must keep WAV cache warm")
+        try await playbackOn.resume()
+        let rendersAfterHardwareReclaimResume = await sessionOn.enhancedRenderCount()
+        XCTAssertEqual(rendersAfterHardwareReclaimResume, 1, "resume after hardware session release must still hit WAV cache")
 
-        // Replaying after cache clear renders fresh once.
+        // Explicit cache clear / full stop(deactivateImmediately: true) releases the WAV cache cleanly.
+        sessionOn.clearEnhancedWAVCache()
+        let cachedAfterExplicitClear = await sessionOn.cachedEnhancedWAVCount()
+        XCTAssertEqual(cachedAfterExplicitClear, 0, "clearEnhancedWAVCache must clear WAV cache")
+
+        // Replaying after cache clear renders fresh once, and stop(deactivateImmediately: true) also clears cache.
         try await playbackOn.play(.transcript(fixture.source))
         let rendersAfterClearAndReplay = await sessionOn.enhancedRenderCount()
         XCTAssertEqual(rendersAfterClearAndReplay, 2)
         await playbackOn.stop(deactivateImmediately: true)
+        let cachedAfterFullStop = await sessionOn.cachedEnhancedWAVCount()
+        XCTAssertEqual(cachedAfterFullStop, 0, "stop(deactivateImmediately: true) must clear WAV cache")
 
         // 2. Enhancement disabled override: plays raw audio cleanly with zero DSP renders and zero WAV cache usage.
         let probeOff = PlaybackSessionProbe(enhancementEnabled: false)

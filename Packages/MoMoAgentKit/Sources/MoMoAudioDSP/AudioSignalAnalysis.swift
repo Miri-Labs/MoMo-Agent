@@ -328,17 +328,28 @@ public enum AudioSignalAnalyzer {
             }
         }
 
-        mutating func estimateNoiseFloorDb() -> Float? {
-            flushPendingFrameIfNeeded()
-            guard !frameDb.isEmpty else { return nil }
-            let sorted = frameDb.sorted()
+        private static func noiseFloorFromFrames(_ frames: [Float]) -> Float {
+            // Exclude digital-zero frames (<= -85 dBFS, e.g. Bluetooth HFP dropouts or AAC priming)
+            // so >=5% zero-fill never collapses the floor to -75 dBFS and breaks the -34 dBFS noise ceiling.
+            // Fall back to all frames only when the entire clip is pure digital silence.
+            let audible = frames.filter { $0 > -85.0 }
+            let pool = audible.isEmpty ? frames : audible
+            let sorted = pool.sorted()
             let count = sorted.count
             let p05 = sorted[min(count - 1, Int(Double(count - 1) * 0.05))]
             let p15 = sorted[min(count - 1, Int(Double(count - 1) * 0.15))]
             let p25 = sorted[min(count - 1, Int(Double(count - 1) * 0.25))]
+            // Use exact P15 whenever a flat background floor is present (stationary noise or recordings with pauses);
+            // fall back to P05 on tightly trimmed 1–3 s speech-only clips where P15 lands inside active speech.
             let hasFlatNoiseFloor = (p15 - p05) <= 2.0 && (p25 - p05) <= 3.5
             let rawFloor = hasFlatNoiseFloor ? p15 : p05
             return min(maxNoiseFloorDb, max(minNoiseFloorDb, rawFloor))
+        }
+
+        mutating func estimateNoiseFloorDb() -> Float? {
+            flushPendingFrameIfNeeded()
+            guard !frameDb.isEmpty else { return nil }
+            return Self.noiseFloorFromFrames(frameDb)
         }
 
         private mutating func flushPendingFrameIfNeeded() {
@@ -365,16 +376,9 @@ public enum AudioSignalAnalyzer {
 
             let sorted = frameDb.sorted()
             let count = sorted.count
-            let p05 = sorted[min(count - 1, Int(Double(count - 1) * 0.05))]
-            let p15 = sorted[min(count - 1, Int(Double(count - 1) * 0.15))]
-            let p25 = sorted[min(count - 1, Int(Double(count - 1) * 0.25))]
             let p90 = sorted[min(count - 1, Int(Double(count - 1) * 0.90))]
 
-            // Use exact P15 whenever a flat background floor is present (stationary noise or recordings with pauses);
-            // fall back to P05 on tightly trimmed 1–3 s speech-only clips where P15 lands inside active speech.
-            let hasFlatNoiseFloor = (p15 - p05) <= 2.0 && (p25 - p05) <= 3.5
-            let rawFloor = hasFlatNoiseFloor ? p15 : p05
-            let targetFloorDb = min(maxNoiseFloorDb, max(minNoiseFloorDb, rawFloor))
+            let targetFloorDb = Self.noiseFloorFromFrames(frameDb)
             let noiseFloorDb: Float
             if let contextNoiseFloorDb {
                 noiseFloorDb = min(targetFloorDb, min(maxNoiseFloorDb, max(minNoiseFloorDb, contextNoiseFloorDb)))

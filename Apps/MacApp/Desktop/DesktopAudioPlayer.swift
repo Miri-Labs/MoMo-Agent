@@ -161,7 +161,13 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var temporaryRenderedCAF: TemporaryCAFHandle?
     @ObservationIgnored private var activeEnhancedCacheKey: EnhancedChunkCacheKey?
     @ObservationIgnored private var enhancedCache = EnhancedChunkLRUCache(maxEntries: 2, maxTotalBytes: 32 * 1024 * 1024)
-    @ObservationIgnored var chunkRenderWork: ChunkRenderWork = DesktopRecordingAudioPlayer.defaultRenderPreparedChunkSync
+    @ObservationIgnored var chunkRenderWork: ChunkRenderWork = { @Sendable url, enhancementEnabled, allowTempCAF in
+        try DesktopRecordingAudioPlayer.defaultRenderPreparedChunkSync(
+            url: url,
+            enhancementEnabled: enhancementEnabled,
+            allowTempCAF: allowTempCAF
+        )
+    }
 
     private final class TemporaryCAFHandle: Sendable {
         let url: URL
@@ -661,14 +667,27 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     ) async -> PreparedChunkAudio? {
         guard enhancementEnabled else { return .rawFile(url) }
         let job = Task.detached(priority: .userInitiated) { () -> PreparedChunkAudio? in
+            var prepared: PreparedChunkAudio?
             do {
                 try Task.checkCancellation()
-                let prepared = try work(url, enhancementEnabled, allowTempCAF)
-                try Task.checkCancellation()
-                return prepared
+                let result = try work(url, enhancementEnabled, allowTempCAF)
+                prepared = result
+                if Task.isCancelled {
+                    if case .enhancedTempCAF(let tempURL) = result {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                    return nil
+                }
+                return result
             } catch is CancellationError {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
                 return nil
             } catch {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
                 return .rawFile(url)
             }
         }

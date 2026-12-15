@@ -220,9 +220,13 @@ public struct AdaptiveSpeechLevelerProcessor: AudioSignalProcessor, Sendable, Eq
                 }
                 let windowSpreadDb = windowMaxDb - windowMinDb
                 // Low-modulation stationary background noise over the full 1.8 s window.
-                if windowSpreadDb <= 4.5 && windowMinDb > noiseFloorDb + 1.5 && windowMinDb <= -35.0 {
+                // Clamp upward target at -35 dBFS so transitioning from quiet (-65 dBFS) into loud
+                // steady street/subway noise (-30 dBFS) still lifts noiseFloorDb to the -35 dBFS cap
+                // instead of deadlocking below -35 dBFS and boosting steady noise toward -15 dBFS.
+                let targetFloor = min(-35.0, windowMinDb)
+                if windowSpreadDb <= 4.5 && targetFloor > noiseFloorDb + 1.5 && windowMinDb <= -24.0 {
                     let recoverCoeff = 1.0 - exp(-dt / 0.12)
-                    noiseFloorDb += recoverCoeff * (windowMinDb - noiseFloorDb)
+                    noiseFloorDb += recoverCoeff * (targetFloor - noiseFloorDb)
                 }
             }
             noiseFloorDb = min(-35.0, max(minTrackedNoiseFloorDb, noiseFloorDb))

@@ -238,6 +238,85 @@ def build(self, workspace):
         self.assertTrue(INV._find_unsafe_add_dir_violations(buggy, "backends/agy/x.py"))
         self.assertEqual(INV._find_unsafe_add_dir_violations(clean, "backends/agy/x.py"), [])
 
+    def test_playback_dsp_safety_guard_is_falsifiable_across_mutations(self) -> None:
+        good_renderer = """
+        public enum EnhancedPlaybackAudioRenderer {
+            public static func renderEnhancedWAV(
+                fromData data: Data,
+                cancellationCheck: () throws -> Void = {}
+            ) throws -> Data {
+                let tmp = URL(fileURLWithPath: "/tmp/a.m4a")
+                defer {
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+                return Data()
+            }
+            public static func renderEnhancedCAF(
+                fromFile url: URL,
+                to destinationURL: URL,
+                cancellationCheck: () throws -> Void = {}
+            ) throws {
+                defer {
+                    try? FileManager.default.removeItem(at: destinationURL)
+                }
+                _ = try AVAudioFile(forWriting: destinationURL, settings: [:])
+            }
+        }
+        """
+        good_reader = """
+        final class PlaybackPCMReader {
+            func writeClip(to outURL: URL, check: () throws -> Void) throws {
+                _ = try AVAudioFile(forWriting: outURL, settings: [:])
+            }
+        }
+        """
+        good_desktop = """
+        final class DesktopRecordingAudioPlayer {
+            private nonisolated static func renderPreparedChunkOffMain(url: URL) async -> PreparedChunkAudio? {
+                if case .enhancedTempCAF(let tempURL) = result {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                return nil
+            }
+        }
+        """
+        self.assertEqual(
+            INV._find_playback_dsp_safety_violations(good_renderer, good_reader, good_desktop),
+            [],
+        )
+
+        # Mutation 1: writing back to source audio inside renderEnhancedWAV (any variable name) must FAIL.
+        bad_write_in_wav = good_renderer.replace(
+            "return Data()",
+            "_ = try AVAudioFile(forWriting: inputArchiveFile, settings: [:])\nreturn Data()",
+        )
+        v1 = INV._find_playback_dsp_safety_violations(bad_write_in_wav, good_reader, good_desktop)
+        self.assertTrue(any("forbidden outside renderEnhancedCAF" in v for v in v1), v1)
+
+        # Mutation 2: dropping defer cleanup in renderEnhancedCAF must FAIL.
+        bad_no_caf_defer = good_renderer.replace(
+            "try? FileManager.default.removeItem(at: destinationURL)",
+            "break",
+        )
+        v2 = INV._find_playback_dsp_safety_violations(bad_no_caf_defer, good_reader, good_desktop)
+        self.assertTrue(any("renderEnhancedCAF must clean" in v for v in v2), v2)
+
+        # Mutation 3: PlaybackPCMReader writing to sourceURL instead of its output parameter must FAIL.
+        bad_reader_target = good_reader.replace("forWriting: outURL", "forWriting: sourceURL")
+        v3 = INV._find_playback_dsp_safety_violations(good_renderer, bad_reader_target, good_desktop)
+        self.assertTrue(any("must target its output parameter" in v for v in v3), v3)
+
+        # Mutation 4: DesktopAudioPlayer omitting .enhancedTempCAF cancellation cleanup must FAIL.
+        bad_desktop = """
+        final class DesktopRecordingAudioPlayer {
+            private nonisolated static func renderPreparedChunkOffMain(url: URL) async -> PreparedChunkAudio? {
+                return nil
+            }
+        }
+        """
+        v4 = INV._find_playback_dsp_safety_violations(good_renderer, good_reader, bad_desktop)
+        self.assertTrue(any("renderPreparedChunkOffMain must remove" in v for v in v4), v4)
+
 
 if __name__ == "__main__":
     unittest.main()
