@@ -563,4 +563,138 @@ test('marked.js + parseChoiceSpec ignore nested/indented example fences and non-
   assert.equal(bqCards[0].kind, 'action_confirm');
   assert.equal(core.resolveChoiceCardKey(bqCards[0], 0), 'action-confirm-0123456789ab');
 });
+test('collectBubbleRegions reports tapback chipRect and setBubbleHidden hides both bubble and tapback chip', () => {
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  const chatCSS = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+
+  assert.ok(chatCSS.includes('[data-context-hidden="true"] { opacity: 0 !important; visibility: hidden !important; }'),
+    'chat.css must hide data-context-hidden elements with opacity: 0 and visibility: hidden');
+  assert.ok(chatJS.includes('const chipRect = measureTapbackChipRect(bubble, docRect.left, docRect.top);'),
+    'pointerdown pressedBubble must also report chipRect so fast iOS long-press includes the floating chip');
+  assert.ok(chatJS.includes('item.chipRect ? [Math.round(item.chipRect.x)'),
+    'flushBubbleRegions signature must include chipRect so adding/removing a reaction flushes updated bounds');
+
+  function extractFunction(src, name) {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `missing function ${name} in chat.js`);
+    let i = src.indexOf('{', start);
+    assert.ok(i >= 0, `missing body for ${name}`);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`unterminated function ${name}`);
+  }
+
+  function makeFakeNode({ bubbleId, messageId, copyText, isUser = false, rect, chip = null }) {
+    const attrs = new Map();
+    const wrap = isUser ? null : {
+      querySelector(sel) { return sel === '.momo-tapback-chip' ? chip : null; }
+    };
+    return {
+      dataset: { bubbleId, messageId, copyText },
+      classList: { contains(cls) { return cls === 'user-bubble' ? isUser : false; } },
+      getBoundingClientRect() { return rect; },
+      querySelectorAll() { return []; },
+      closest(sel) { return sel === '.assistant-bubble-wrap' ? wrap : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; }
+    };
+  }
+
+  function makeFakeChip(rect, hidden = false) {
+    const attrs = new Map();
+    return {
+      hidden,
+      getBoundingClientRect() { return rect; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; }
+    };
+  }
+
+  const visibleChip = makeFakeChip({ left: 315, top: 259, right: 344, bottom: 284, width: 29, height: 25 });
+  const hiddenChip = makeFakeChip({ left: 315, top: 500, right: 344, bottom: 525, width: 29, height: 25 }, true);
+  const bubbleWithChip = makeFakeNode({
+    bubbleId: 'm2:reply:body',
+    messageId: 'm2',
+    copyText: '周三下午空闲',
+    rect: { left: 28, top: 270, right: 354, bottom: 490, width: 326, height: 220 },
+    chip: visibleChip
+  });
+  const bubbleWithoutChip = makeFakeNode({
+    bubbleId: 'm3:reply:body',
+    messageId: 'm3',
+    copyText: '无角标消息',
+    rect: { left: 28, top: 511, right: 300, bottom: 580, width: 272, height: 69 },
+    chip: hiddenChip
+  });
+  const userBubble = makeFakeNode({
+    bubbleId: 'u1:user',
+    messageId: '',
+    copyText: '核对周三周会',
+    isUser: true,
+    rect: { left: 120, top: 180, right: 360, bottom: 224, width: 240, height: 44 }
+  });
+  const nodesById = new Map([
+    [bubbleWithChip.dataset.bubbleId, bubbleWithChip],
+    [bubbleWithoutChip.dataset.bubbleId, bubbleWithoutChip],
+    [userBubble.dataset.bubbleId, userBubble]
+  ]);
+  const fakeRows = [
+    { getBoundingClientRect: () => ({ top: 180, bottom: 224 }), querySelectorAll: () => [userBubble] },
+    { getBoundingClientRect: () => ({ top: 259, bottom: 490 }), querySelectorAll: () => [bubbleWithChip] },
+    { getBoundingClientRect: () => ({ top: 511, bottom: 580 }), querySelectorAll: () => [bubbleWithoutChip] }
+  ];
+  const harness = vm.createContext({
+    latest: { sessionID: 'test' },
+    window: { innerHeight: 844 },
+    document: { documentElement: { getBoundingClientRect: () => ({ left: 0, top: -120 }) } },
+    CSS: { escape: s => s },
+    root: {
+      children: fakeRows,
+      querySelector(sel) {
+        const m = /^\[data-bubble-id="(.+)"\]$/.exec(sel);
+        return m ? (nodesById.get(m[1]) || null) : null;
+      }
+    },
+    firstVisibleTurnIndex: () => 0
+  });
+  const snippet = [
+    extractFunction(chatJS, 'measureTapbackChipRect'),
+    extractFunction(chatJS, 'collectBubbleRegions'),
+    extractFunction(chatJS, 'setBubbleHidden'),
+    '({ collectBubbleRegions, setBubbleHidden })'
+  ].join('\n');
+  const { collectBubbleRegions, setBubbleHidden } = vm.runInContext(snippet, harness, { filename: 'chat-bubble-harness.js' });
+
+  const regions = collectBubbleRegions();
+  assert.equal(regions.length, 3);
+  assert.equal(regions[0].chipRect, null, 'User bubble never reports chipRect');
+  assert.deepEqual({ ...regions[1].chipRect }, {
+    x: 313,
+    y: 257,
+    docX: 313,
+    docY: 377,
+    w: 33,
+    h: 29
+  }, 'Assistant bubble with visible tapback chip reports viewport & doc chipRect with 2px paper-ring padding');
+  assert.equal(regions[2].chipRect, null, 'Hidden tapback chip must not report chipRect');
+
+  setBubbleHidden('m2:reply:body', true);
+  assert.equal(bubbleWithChip.getAttribute('data-context-hidden'), 'true');
+  assert.equal(visibleChip.getAttribute('data-context-hidden'), 'true',
+    'setBubbleHidden(true) must hide sibling .momo-tapback-chip alongside .prose');
+
+  setBubbleHidden('m2:reply:body', false);
+  assert.equal(bubbleWithChip.getAttribute('data-context-hidden'), null);
+  assert.equal(visibleChip.getAttribute('data-context-hidden'), null,
+    'setBubbleHidden(false) must restore both .prose and sibling .momo-tapback-chip');
+});
 console.log(`${passed} renderer core tests passed`);

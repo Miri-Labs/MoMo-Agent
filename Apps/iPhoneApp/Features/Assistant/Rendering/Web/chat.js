@@ -597,6 +597,7 @@
     const target = findFeedbackTargetForMessage(messageID);
     if (target) {
       syncTapbackChip(target.piece, target.view.node, messageID, true, normalized, pop && Boolean(normalized));
+      syncBubbleRegions();
     }
     post('messageFeedback', { sessionID: session, messageID, reaction: normalized });
   }
@@ -1592,6 +1593,21 @@
       });
     }
   }
+  function measureTapbackChipRect(node, ox, oy) {
+    const chip = node.closest('.assistant-bubble-wrap')?.querySelector('.momo-tapback-chip');
+    if (!chip || chip.hidden) return null;
+    const cr = chip.getBoundingClientRect();
+    if (cr.width <= 0 || cr.height <= 0) return null;
+    const pad = 2;
+    return {
+      x: cr.left - pad,
+      y: cr.top - pad,
+      docX: cr.left - ox - pad,
+      docY: cr.top - oy - pad,
+      w: cr.width + pad * 2,
+      h: cr.height + pad * 2
+    };
+  }
   function collectBubbleRegions() {
     if (!latest) return [];
     const vh = window.innerHeight;
@@ -1625,6 +1641,7 @@
             links.push({ x: lr.left - ox, y: lr.top - oy, vpX: lr.left, vpY: lr.top, width: lr.width, height: lr.height });
           }
         }
+        const chipRect = measureTapbackChipRect(node, ox, oy);
         regions.push({
           id: node.dataset.bubbleId || '',
           messageID: node.dataset.messageId || '',
@@ -1635,6 +1652,7 @@
           vpY: r.top,
           width: r.width,
           height: r.height,
+          chipRect,
           copyText,
           codeBlocks,
           links
@@ -1646,7 +1664,15 @@
   function flushBubbleRegions() {
     if (!latest || isAndroidPlatform()) return;
     const regions = collectBubbleRegions();
-    const sig = JSON.stringify(regions.map(item => [item.id, Math.round(item.vpX), Math.round(item.vpY), Math.round(item.width), Math.round(item.height), item.copyText.length]));
+    const sig = JSON.stringify(regions.map(item => [
+      item.id,
+      Math.round(item.vpX),
+      Math.round(item.vpY),
+      Math.round(item.width),
+      Math.round(item.height),
+      item.chipRect ? [Math.round(item.chipRect.x), Math.round(item.chipRect.y), Math.round(item.chipRect.w), Math.round(item.chipRect.h)] : null,
+      item.copyText.length
+    ]));
     if (sig !== lastBubbleRegionsSig) {
       lastBubbleRegionsSig = sig;
       post('bubbleRegions', regions);
@@ -1671,8 +1697,14 @@
     const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"');
     const node = root.querySelector(`[data-bubble-id="${escaped}"]`);
     if (node) {
-      if (hidden) node.setAttribute('data-context-hidden', 'true');
-      else node.removeAttribute('data-context-hidden');
+      const chip = node.closest('.assistant-bubble-wrap')?.querySelector('.momo-tapback-chip');
+      if (hidden) {
+        node.setAttribute('data-context-hidden', 'true');
+        chip?.setAttribute('data-context-hidden', 'true');
+      } else {
+        node.removeAttribute('data-context-hidden');
+        chip?.removeAttribute('data-context-hidden');
+      }
     }
   }
   function extractBubbleSelectionLayout(id) {
@@ -1780,6 +1812,7 @@
     }
     const docRect = document.documentElement.getBoundingClientRect();
     const r = bubble.getBoundingClientRect();
+    const chipRect = measureTapbackChipRect(bubble, docRect.left, docRect.top);
     post('pressedBubble', {
       hit: true,
       id: bubble.dataset.bubbleId || '',
@@ -1794,6 +1827,7 @@
       vpY: r.top,
       width: r.width,
       height: r.height,
+      chipRect,
       copyText: bubble.dataset.copyText || '',
       codeText: target.closest('.code-wrap')?.querySelector('code')?.textContent || '',
       selectedText: (window.getSelection()?.toString() || '').trim()

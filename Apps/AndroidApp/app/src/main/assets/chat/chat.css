@@ -304,6 +304,7 @@ button[hidden], [hidden] { display: none !important; }
 }
 .assistant-bubble-wrap:has(> [data-context-hidden="true"]) > .momo-tapback-chip {
   opacity: 0 !important;
+  visibility: hidden !important;
 }
 .assistant > .assistant-attachments { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; max-width: min(620px, calc(100% - 36px)); margin-top: 10px; }
 .assistant-attachment {
@@ -868,7 +869,7 @@ input[type=checkbox] { accent-color: var(--ink); }
     inset: -8px;
   }
 }
-[data-context-hidden="true"] { opacity: 0 !important; }
+[data-context-hidden="true"] { opacity: 0 !important; visibility: hidden !important; }
 .end-status { font: .75rem/1.5 var(--ui); color: var(--muted); }
 #response-slot { display:flow-root; }
 #response-slot[data-reserved=true] { min-height:64px; }

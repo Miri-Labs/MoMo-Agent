@@ -329,6 +329,8 @@ struct ChatBubbleRegion: Sendable {
     let isUser: Bool
     let docRect: CGRect
     let viewportRect: CGRect
+    let chipDocRect: CGRect?
+    let chipViewportRect: CGRect?
     let copyText: String
     let codeBlocks: [CodeBlock]
     let interactiveDocRects: [CGRect]
@@ -345,8 +347,12 @@ fileprivate struct PressedBubbleState: Sendable {
     let docY: CGFloat
     let dx: CGFloat
     let dy: CGFloat
+    let vpX: CGFloat
+    let vpY: CGFloat
     let width: CGFloat
     let height: CGFloat
+    let chipDocRect: CGRect?
+    let chipViewportRect: CGRect?
     let copyText: String
     let codeText: String
     let selectedText: String
@@ -639,6 +645,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     fileprivate weak var activePreviewHost: UIView?
     fileprivate var activeContextBubbleID: String?
     fileprivate var activeContextBubbleRect: CGRect?
+    fileprivate var activeContextChipRect: CGRect?
+    fileprivate var activeContextPreviewRect: CGRect?
+    fileprivate var activeContextPreviewPath: UIBezierPath?
     fileprivate weak var activeBubbleSelectionView: TelegramBubbleSelectionView?
     fileprivate var cachedSelectionRawLayout: RawExtractedBubbleLayout?
     fileprivate var selectionPrefetchGeneration = 0
@@ -1185,6 +1194,31 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         #endif
     }
 
+    private static func parseChipRects(_ raw: Any?, bubbleDocRect: CGRect, bubbleViewportRect: CGRect) -> (doc: CGRect, viewport: CGRect)? {
+        guard let dict = raw as? [String: Any],
+              let vpX = (dict["x"] as? NSNumber)?.doubleValue,
+              let vpY = (dict["y"] as? NSNumber)?.doubleValue,
+              let w = (dict["w"] as? NSNumber)?.doubleValue,
+              let h = (dict["h"] as? NSNumber)?.doubleValue,
+              vpX.isFinite, vpY.isFinite, w.isFinite, h.isFinite,
+              w > 0, h > 0 else { return nil }
+        let vpRect = CGRect(x: vpX, y: vpY, width: w, height: h)
+        let docRect: CGRect
+        if let docX = (dict["docX"] as? NSNumber)?.doubleValue,
+           let docY = (dict["docY"] as? NSNumber)?.doubleValue,
+           docX.isFinite, docY.isFinite {
+            docRect = CGRect(x: docX, y: docY, width: w, height: h)
+        } else {
+            docRect = CGRect(
+                x: bubbleDocRect.minX + (vpRect.minX - bubbleViewportRect.minX),
+                y: bubbleDocRect.minY + (vpRect.minY - bubbleViewportRect.minY),
+                width: w,
+                height: h
+            )
+        }
+        return (doc: docRect, viewport: vpRect)
+    }
+
     private func receiveBubbleRegions(_ raw: [[String: Any]]) {
         func rect(_ dict: [String: Any], xKey: String, yKey: String) -> CGRect? {
             guard let x = dict[xKey] as? Double, let y = dict[yKey] as? Double,
@@ -1197,6 +1231,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                   let copyText = item["copyText"] as? String, !copyText.isEmpty,
                   let docRect = rect(item, xKey: "x", yKey: "y"),
                   let vpRect = rect(item, xKey: "vpX", yKey: "vpY") else { return nil }
+            let chipRects = Self.parseChipRects(item["chipRect"], bubbleDocRect: docRect, bubbleViewportRect: vpRect)
             let codeBlocks: [ChatBubbleRegion.CodeBlock] = ((item["codeBlocks"] as? [[String: Any]]) ?? []).compactMap { cb in
                 guard let text = cb["text"] as? String, !text.isEmpty,
                       let cDoc = rect(cb, xKey: "x", yKey: "y"),
@@ -1210,6 +1245,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 isUser: (item["isUser"] as? Bool) ?? false,
                 docRect: docRect,
                 viewportRect: vpRect,
+                chipDocRect: chipRects?.doc,
+                chipViewportRect: chipRects?.viewport,
                 copyText: copyText,
                 codeBlocks: codeBlocks,
                 interactiveDocRects: linksRaw.compactMap { rect($0, xKey: "x", yKey: "y") },
@@ -1220,18 +1257,33 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
     private func receivePressedBubble(_ dict: [String: Any]) {
         let hit = (dict["hit"] as? Bool) ?? false
+        let docX = CGFloat((dict["docX"] as? Double) ?? 0)
+        let docY = CGFloat((dict["docY"] as? Double) ?? 0)
+        let vpX = CGFloat((dict["vpX"] as? Double) ?? 0)
+        let vpY = CGFloat((dict["vpY"] as? Double) ?? 0)
+        let width = CGFloat((dict["width"] as? Double) ?? 0)
+        let height = CGFloat((dict["height"] as? Double) ?? 0)
+        let chipRects = Self.parseChipRects(
+            dict["chipRect"],
+            bubbleDocRect: CGRect(x: docX, y: docY, width: width, height: height),
+            bubbleViewportRect: CGRect(x: vpX, y: vpY, width: width, height: height)
+        )
         pressedBubble = PressedBubbleState(
             hit: hit,
             id: (dict["id"] as? String) ?? "",
             messageID: (dict["messageID"] as? String) ?? "",
             isUser: (dict["isUser"] as? Bool) ?? false,
             isLink: (dict["isLink"] as? Bool) ?? false,
-            docX: CGFloat((dict["docX"] as? Double) ?? 0),
-            docY: CGFloat((dict["docY"] as? Double) ?? 0),
+            docX: docX,
+            docY: docY,
             dx: CGFloat((dict["dx"] as? Double) ?? 0),
             dy: CGFloat((dict["dy"] as? Double) ?? 0),
-            width: CGFloat((dict["width"] as? Double) ?? 0),
-            height: CGFloat((dict["height"] as? Double) ?? 0),
+            vpX: vpX,
+            vpY: vpY,
+            width: width,
+            height: height,
+            chipDocRect: chipRects?.doc,
+            chipViewportRect: chipRects?.viewport,
             copyText: (dict["copyText"] as? String) ?? "",
             codeText: (dict["codeText"] as? String) ?? "",
             selectedText: (dict["selectedText"] as? String) ?? "",
@@ -1246,7 +1298,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         completionHandler(nil)
     }
 
-    func resolveBubbleHit(at location: CGPoint, in webView: WKWebView) -> (id: String, messageID: String, isUser: Bool, rectInWebView: CGRect, copyText: String, codeText: String?)? {
+    func resolveBubbleHit(at location: CGPoint, in webView: WKWebView) -> (id: String, messageID: String, isUser: Bool, rectInWebView: CGRect, chipRectInWebView: CGRect?, copyText: String, codeText: String?)? {
         guard activeBubbleSelectionView == nil else { return nil }
         let contentView = Self.findWKContentView(in: webView)
         if let pressed = pressedBubble, pressed.timestamp.duration(to: .now) < .milliseconds(700) {
@@ -1255,7 +1307,19 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 let docRect = CGRect(x: pressed.docX, y: pressed.docY, width: pressed.width, height: pressed.height)
                 let rect = contentView.map { webView.convert(docRect, from: $0) } ?? CGRect(x: location.x + pressed.dx, y: location.y + pressed.dy, width: pressed.width, height: pressed.height)
                 if rect.width > 0, rect.height > 0, !pressed.copyText.isEmpty {
-                    return (pressed.id, pressed.messageID, pressed.isUser, rect, pressed.copyText, pressed.codeText.isEmpty ? nil : pressed.codeText)
+                    let chipRectInWeb: CGRect? = if let chipDoc = pressed.chipDocRect, let contentView {
+                        webView.convert(chipDoc, from: contentView)
+                    } else if let chipVp = pressed.chipViewportRect {
+                        CGRect(
+                            x: rect.minX + (chipVp.minX - pressed.vpX),
+                            y: rect.minY + (chipVp.minY - pressed.vpY),
+                            width: chipVp.width,
+                            height: chipVp.height
+                        )
+                    } else {
+                        nil
+                    }
+                    return (pressed.id, pressed.messageID, pressed.isUser, rect, chipRectInWeb, pressed.copyText, pressed.codeText.isEmpty ? nil : pressed.codeText)
                 }
             }
         }
@@ -1275,7 +1339,12 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 let cbRect = contentView.map { webView.convert(cb.docRect, from: $0) } ?? cb.viewportRect
                 if cbRect.contains(location) { hitCode = cb.text; break }
             }
-            return (region.id, region.messageID, region.isUser, rectInWeb, region.copyText, hitCode)
+            let chipRectInWeb: CGRect? = if let chipDoc = region.chipDocRect, let contentView {
+                webView.convert(chipDoc, from: contentView)
+            } else {
+                region.chipViewportRect
+            }
+            return (region.id, region.messageID, region.isUser, rectInWeb, chipRectInWeb, region.copyText, hitCode)
         }
         return nil
     }
@@ -1506,6 +1575,9 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         activePreviewHost = nil
         activeContextBubbleID = hit.id
         activeContextBubbleRect = hit.rectInWebView
+        activeContextChipRect = hit.chipRectInWebView
+        activeContextPreviewRect = nil
+        activeContextPreviewPath = nil
         pendingSelectionRequest = nil
 
         let hitID = hit.id
@@ -1586,28 +1658,65 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         }
     }
 
+    private static func contextPreviewPath(bubbleRect: CGRect, chipRect: CGRect?) -> UIBezierPath {
+        let bubblePath = UIBezierPath(roundedRect: bubbleRect, cornerRadius: 18)
+        guard let chipRect, !chipRect.isNull, chipRect.width >= 4, chipRect.height >= 4 else {
+            return bubblePath
+        }
+        let chipRadius = min(chipRect.width, chipRect.height) / 2
+        let chipPath = UIBezierPath(roundedRect: chipRect, cornerRadius: chipRadius)
+        let combined = bubblePath.cgPath.union(chipPath.cgPath, using: .winding)
+        let path: UIBezierPath
+        if combined.isEmpty {
+            let fallback = UIBezierPath(cgPath: bubblePath.cgPath)
+            fallback.append(chipPath)
+            path = fallback
+        } else {
+            path = UIBezierPath(cgPath: combined)
+        }
+        path.usesEvenOddFillRule = false
+        return path
+    }
+
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                 previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
         guard let webView,
               let bubbleRect = activeContextBubbleRect,
               let bubbleID = activeContextBubbleID else { return nil }
-        let visibleRect = bubbleRect.intersection(webView.bounds)
-        guard visibleRect.width >= 16, visibleRect.height >= 16,
-              let snapshot = webView.resizableSnapshotView(from: visibleRect, afterScreenUpdates: false, withCapInsets: .zero) else {
+        let bubbleVisible = bubbleRect.intersection(webView.bounds)
+        guard !bubbleVisible.isNull, bubbleVisible.width >= 16, bubbleVisible.height >= 16 else {
             return nil
         }
-        let host = UIView(frame: visibleRect)
+        let chipVisible: CGRect? = activeContextChipRect.flatMap { rawChip in
+            let clipped = rawChip.intersection(webView.bounds)
+            return (!clipped.isNull && clipped.width >= 4 && clipped.height >= 4) ? clipped : nil
+        }
+        let unionRect = chipVisible.map { bubbleVisible.union($0) } ?? bubbleVisible
+        guard unionRect.width >= 16, unionRect.height >= 16,
+              let snapshot = webView.resizableSnapshotView(from: unionRect, afterScreenUpdates: false, withCapInsets: .zero) else {
+            return nil
+        }
+        let host = UIView(frame: unionRect)
         host.backgroundColor = .clear
         host.isUserInteractionEnabled = false
         snapshot.frame = host.bounds
         host.addSubview(snapshot)
         webView.addSubview(host)
         activePreviewHost = host
+        activeContextPreviewRect = unionRect
         setDOMBubbleHidden(bubbleID, hidden: true)
 
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        let path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        let path: UIBezierPath
+        if let chipVisible {
+            let bubbleLocal = bubbleVisible.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
+            let chipLocal = chipVisible.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
+            path = Self.contextPreviewPath(bubbleRect: bubbleLocal, chipRect: chipLocal)
+        } else {
+            path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        }
+        activeContextPreviewPath = path
         parameters.visiblePath = path
         parameters.shadowPath = path
         return UITargetedPreview(view: host, parameters: parameters)
@@ -1618,13 +1727,21 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         if pendingSelectionRequest != nil {
             return nil
         }
-        guard let host = activePreviewHost, host.superview != nil else { return nil }
+        guard let webView,
+              webView.window != nil,
+              let host = activePreviewHost,
+              host.superview != nil else { return nil }
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        let path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        let path = activeContextPreviewPath ?? UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
         parameters.visiblePath = path
         parameters.shadowPath = path
-        return UITargetedPreview(view: host, parameters: parameters)
+        let targetCenter = activeContextPreviewRect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? host.center
+        return UITargetedPreview(
+            view: host,
+            parameters: parameters,
+            target: UIPreviewTarget(container: webView, center: targetCenter)
+        )
     }
 
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
@@ -1636,6 +1753,9 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         activePreviewHost = nil
         activeContextBubbleID = nil
         activeContextBubbleRect = nil
+        activeContextChipRect = nil
+        activeContextPreviewRect = nil
+        activeContextPreviewPath = nil
         pendingSelectionRequest = nil
 
         if hadSelectionRequest {
