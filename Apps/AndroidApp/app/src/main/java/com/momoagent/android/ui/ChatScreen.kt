@@ -95,6 +95,7 @@ import com.momoagent.android.data.AgentLink
 import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ConversationWork
+import com.momoagent.android.data.normalizeMessageReaction
 import com.momoagent.android.data.parseAgentLink
 import com.momoagent.android.remote.ConnectionState
 import com.momoagent.android.remote.ContextStore
@@ -306,8 +307,12 @@ fun ChatScreen(
                         messageID.isNotEmpty() &&
                         state.messages.any { it.id == messageID && it.role == "assistant" }
                     ) {
-                        val reaction = if (value.isNull("reaction")) null else value.optString("reaction").takeIf { it == "thumbs_up" }
-                        store.setMessageFeedback(messageID, reaction)
+                        val rawReaction = if (value.isNull("reaction")) null else value.optString("reaction").trim().takeIf { it.isNotEmpty() }
+                        if (rawReaction == null) {
+                            store.setMessageFeedback(messageID, null)
+                        } else {
+                            normalizeMessageReaction(rawReaction)?.let { store.setMessageFeedback(messageID, it) }
+                        }
                     }
                 }
                 "choiceDecision" -> {

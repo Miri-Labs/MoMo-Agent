@@ -135,7 +135,7 @@ struct LearnedPreferencesView: View {
             #endif
         }
         .background(MoMoPalette.canvas)
-        .task(id: refreshTrigger) {
+        .task(id: "\(store.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(refreshTrigger)") {
             await loadPreferences(silent: hasLoadedOnce)
         }
         #if os(iOS)

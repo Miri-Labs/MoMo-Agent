@@ -51,8 +51,25 @@
   let referenceNowMs = Date.now(), previousTurnCount = -1;
   const choiceSpecs = new Map(), choiceUiStates = new Map(), choiceCardContext = new Map();
   const optimisticReactions = new Map();
-  const SVG_THUMB_OUTLINE = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M7 10v12" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  const SVG_THUMB_SOLID = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><rect x="2" y="10" width="4.2" height="12" rx="1.6" fill="currentColor"/><path d="M8.2 10.1a1.6 1.6 0 0 0 .5-.66L12 2.4a2.85 2.85 0 0 1 3.15 3.4L14.2 10h5.63a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H8.2V10.1Z" fill="currentColor"/></svg>';
+  const REACTION_ORDER = ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile'];
+  const VALID_REACTIONS = new Set(REACTION_ORDER);
+  const PILL_ICONS = {
+    thumbs_up: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M7.8 10.6L11.2 4.3C11.7 3.4 12.9 3.1 13.75 3.6C14.45 4 14.8 4.8 14.6 5.6L13.9 9.2H18.1C19.5 9.2 20.55 10.45 20.25 11.85L19.15 17.35C18.9 18.6 17.8 19.5 16.5 19.5H9.5C8.55 19.5 7.8 18.75 7.8 17.8V10.6Z" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/><rect x="3.2" y="10.4" width="3.1" height="9" rx="1.45" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.7"/></svg>',
+    heart: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M12 20.1C11.65 20.1 11.3 19.95 11 19.7C6.8 16.3 3.5 13.35 3.5 9.45C3.5 6.45 5.8 4.2 8.65 4.2C10.25 4.2 11.45 5.0 12 5.9C12.55 5.0 13.75 4.2 15.35 4.2C18.2 4.2 20.5 6.45 20.5 9.45C20.5 13.35 17.2 16.3 13 19.7C12.7 19.95 12.35 20.1 12 20.1Z" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/></svg>',
+    thumbs_down: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M7.8 13.4L11.2 19.7C11.7 20.6 12.9 20.9 13.75 20.4C14.45 20 14.8 19.2 14.6 18.4L13.9 14.8H18.1C19.5 14.8 20.55 13.55 20.25 12.15L19.15 6.65C18.9 5.4 17.8 4.5 16.5 4.5H9.5C8.55 4.5 7.8 5.25 7.8 6.2V13.4Z" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/><rect x="3.2" y="4.6" width="3.1" height="9" rx="1.45" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.7"/></svg>',
+    spark: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M12 3.2C12.4 7.7 15.3 10.6 19.8 11C15.3 11.4 12.4 14.3 12 18.8C11.6 14.3 8.7 11.4 4.2 11C8.7 10.6 11.6 7.7 12 3.2Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M18.2 16.5V20.1M16.4 18.3H20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+    smile: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M7.6 5.4C8.4 3.8 10.5 3.9 11.2 5.7C12.4 5.5 13.9 5.7 15.0 6.3C16.0 4.7 18.2 5.1 18.5 7.0C20.6 8.4 21.6 10.8 21.4 13.6C21.1 17.5 18.0 20.0 12.2 20.1C6.4 20.2 2.9 17.7 2.6 13.8C2.3 10.5 4.3 7.2 7.6 5.4Z" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8.5 12.1C8.9 11.4 9.7 11.4 10.1 12.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M13.9 12.1C14.3 11.4 15.1 11.4 15.5 12.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M9.6 15.0C10.4 16.1 13.6 16.1 14.4 15.0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
+  };
+  const CHIP_ICONS = {
+    thumbs_up: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><rect x="2.8" y="10.4" width="3.4" height="9.2" rx="1.5"/><path d="M7.9 10.7L11.4 4.1C11.9 3.2 13.1 2.9 13.95 3.4C14.65 3.8 15 4.6 14.8 5.45L14.05 9.2H18.2C19.65 9.2 20.75 10.5 20.45 11.95L19.3 17.6C19.05 18.85 17.9 19.7 16.6 19.7H9.5C8.6 19.7 7.9 19 7.9 18.1V10.7Z"/></svg>',
+    heart: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M12 20.4C11.6 20.4 11.2 20.25 10.9 20C6.55 16.45 3.2 13.45 3.2 9.4C3.2 6.35 5.55 4 8.5 4C10.15 4 11.4 4.85 12 5.75C12.6 4.85 13.85 4 15.5 4C18.45 4 20.8 6.35 20.8 9.4C20.8 13.45 17.45 16.45 13.1 20C12.8 20.25 12.4 20.4 12 20.4Z"/></svg>',
+    thumbs_down: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><rect x="2.8" y="4.4" width="3.4" height="9.2" rx="1.5"/><path d="M7.9 13.3L11.4 19.9C11.9 20.8 13.1 21.1 13.95 20.6C14.65 20.2 15 19.4 14.8 18.55L14.05 14.8H18.2C19.65 14.8 20.75 13.5 20.45 12.05L19.3 6.4C19.05 5.15 17.9 4.3 16.6 4.3H9.5C8.6 4.3 7.9 5 7.9 5.9V13.3Z"/></svg>',
+    spark: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.8C12.45 7.8 15.2 10.55 20.2 11C15.2 11.45 12.45 14.2 12 19.2C11.55 14.2 8.8 11.45 3.8 11C8.8 10.55 11.55 7.8 12 2.8Z"/><circle cx="18.6" cy="18.6" r="1.7"/></svg>',
+    smile: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M7.6 5.2C8.4 3.6 10.5 3.7 11.2 5.5C12.4 5.3 13.9 5.5 15.0 6.1C16.0 4.5 18.2 4.9 18.5 6.8C20.6 8.2 21.6 10.6 21.4 13.4C21.1 17.4 18.0 20.0 12.2 20.1C6.4 20.2 2.9 17.6 2.6 13.6C2.3 10.3 4.3 7.0 7.6 5.2ZM9.4 11.5a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2Zm5.2 0a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2Zm-4.9 3.6a.8.8 0 0 1 1.1.1c.6.6 1.8.6 2.4 0a.8.8 0 1 1 1.2 1.1c-1.2 1.2-3.6 1.2-4.8 0a.8.8 0 0 1 .1-1.2Z"/></svg>'
+  };
+  const SVG_REACTION_TRIGGER = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.8"/><path d="M9 14.2s1.1 1.5 3 1.5 3-1.5 3-1.5"/><circle cx="9.3" cy="10.2" r="0.8" fill="currentColor" stroke="none"/><circle cx="14.7" cy="10.2" r="0.8" fill="currentColor" stroke="none"/></svg>';
+  const SVG_POPOVER_COPY = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2.2"/><path d="M5 15H4.2A2.2 2.2 0 0 1 2 12.8V4.2A2.2 2.2 0 0 1 4.2 2h8.6A2.2 2.2 0 0 1 15 4.2V5"/></svg>';
+  let openReactionPopover = null;
   const SVG_CHECK = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5 6.5 11.5 12.5 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_CHECK_CIRCLE = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="var(--paper)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_PENCIL = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L5.6 12.4 2.5 13.5l1.1-3.1 7.7-7.9Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -197,8 +214,12 @@
     if (state.status === 'submitted') {
       const done = element('div', 'momo-choice-done');
       done.append(element('span', 'momo-choice-done-badge', spec.doneSubmitBadge));
-      const summary = state.doneText || spec.title || spec.submitLabel;
-      if (summary) done.append(element('span', 'momo-choice-done-text', summary.replace(/\n+/g, ' · ')));
+      const rawSummary = String(state.doneText || (spec.mode === 'binary' ? '' : (spec.title || spec.submitLabel)) || '').trim();
+      const titleText = String(spec.title || '').trim();
+      const omitDuplicate = spec.mode === 'binary' && (!rawSummary || rawSummary === titleText);
+      if (rawSummary && !omitDuplicate) {
+        done.append(element('span', 'momo-choice-done-text', rawSummary.replace(/\n+/g, ' · ')));
+      }
       card.append(done);
       return;
     }
@@ -383,12 +404,25 @@
       && !mid.startsWith('local-')
       && !mid.endsWith(':streaming');
   }
-  function resolvedReactionForMessage(turn) {
-    const mid = String(turn?.messageID || '');
+  function reactionLabel(rid) {
+    return ({
+      thumbs_up: t('赞成'),
+      heart: t('喜欢'),
+      thumbs_down: t('不太对'),
+      spark: t('有启发'),
+      smile: t('开心')
+    })[rid] || t('表态');
+  }
+  function normalizeReaction(raw) {
+    const val = typeof raw === 'string' ? raw.trim() : '';
+    return VALID_REACTIONS.has(val) ? val : null;
+  }
+  function resolvedReactionForMessageID(mid, fallbackReaction = null) {
     if (!mid) return null;
-    const serverVal = (latest?.messageFeedback && Object.prototype.hasOwnProperty.call(latest.messageFeedback, mid))
+    const rawServer = (latest?.messageFeedback && Object.prototype.hasOwnProperty.call(latest.messageFeedback, mid))
       ? latest.messageFeedback[mid]
-      : (turn.reaction || null);
+      : fallbackReaction;
+    const serverVal = normalizeReaction(rawServer);
     const opt = optimisticReactions.get(mid);
     if (opt) {
       const currentEpoch = Number(latest?.feedbackSyncEpoch || 0);
@@ -400,22 +434,171 @@
     }
     return serverVal;
   }
-  function applyThumbVisual(thumbBtn, actionsEl, liked, pop = false) {
-    const nextStr = String(Boolean(liked));
-    if (thumbBtn.dataset.liked !== nextStr) {
-      thumbBtn.dataset.liked = nextStr;
-      thumbBtn.classList.toggle('active', Boolean(liked));
-      thumbBtn.setAttribute('aria-pressed', nextStr);
-      thumbBtn.setAttribute('aria-label', liked ? t('取消赞成') : t('赞成'));
+  function resolvedReactionForMessage(turn) {
+    return resolvedReactionForMessageID(String(turn?.messageID || ''), turn?.reaction || null);
+  }
+  function closeReactionPopover() {
+    if (!openReactionPopover) return;
+    const current = openReactionPopover;
+    openReactionPopover = null;
+    current.node?.remove();
+    current.row?.classList.remove('popover-open');
+    current.turnNode?.classList.remove('popover-open');
+  }
+  function positionReactionPopover(stack, wrap) {
+    if (!stack || !wrap) return;
+    const wrapRect = wrap.getBoundingClientRect();
+    const stackRect = stack.getBoundingClientRect();
+    const pillWidth = Math.max(196, stackRect.width || 0);
+    const stackHeight = Math.max(92, stackRect.height || 0);
+    stack.classList.toggle('align-left', (wrapRect.right - 6 - pillWidth) < 12);
+    const visBottom = visibleViewportBottom();
+    const visTop = headerInset() + 8;
+    const spaceBelow = visBottom - (wrapRect.bottom - 10);
+    const spaceAbove = (wrapRect.top + 10) - visTop;
+    if (spaceBelow < stackHeight + 10 && spaceAbove >= spaceBelow) {
+      stack.classList.add('flip-up');
+      if (wrapRect.bottom > visBottom - 8) {
+        const extraBottom = Math.min(Math.max(8, wrapRect.height - 44), Math.round(wrapRect.bottom - visBottom + 14));
+        stack.style.bottom = `${extraBottom}px`;
+      } else {
+        stack.style.bottom = '';
+      }
+    } else {
+      stack.classList.remove('flip-up');
+      stack.style.bottom = '';
+    }
+  }
+  function syncOpenPopoverSelection(messageID, currentReaction) {
+    if (!openReactionPopover || openReactionPopover.messageID !== messageID) return;
+    openReactionPopover.node.querySelectorAll('.react-slot[data-rid]').forEach(slot => {
+      const selected = slot.dataset.rid === currentReaction;
+      slot.classList.toggle('selected', selected);
+      slot.setAttribute('aria-pressed', String(selected));
+    });
+  }
+  function openReactionPopoverFor(messageID, row, wrap, turnNode, copyText) {
+    if (!messageID || !row || !wrap || latest?.chatFeedbackSupported === false) return;
+    closeReactionPopover();
+    const currentReaction = resolvedReactionForMessageID(messageID);
+    const stack = element('div', 'momo-float-stack anim-pop');
+    stack.dataset.reactionPopover = 'true';
+    stack.dataset.messageId = messageID;
+    stack.setAttribute('data-markdown-copy', 'exclude');
+    const pill = element('div', 'momo-pill-bar');
+    pill.setAttribute('role', 'toolbar');
+    pill.setAttribute('aria-label', t('表态'));
+    for (const rid of REACTION_ORDER) {
+      const slot = element('button', currentReaction === rid ? 'react-slot selected' : 'react-slot');
+      slot.type = 'button';
+      slot.dataset.action = 'pickReaction';
+      slot.dataset.messageId = messageID;
+      slot.dataset.reaction = rid;
+      slot.dataset.rid = rid;
+      const label = reactionLabel(rid);
+      slot.setAttribute('aria-label', label);
+      slot.setAttribute('aria-pressed', String(currentReaction === rid));
+      slot.title = label;
       // Bundled static icon, never model HTML.
-      thumbBtn.innerHTML = liked ? SVG_THUMB_SOLID : SVG_THUMB_OUTLINE;
+      slot.innerHTML = PILL_ICONS[rid];
+      pill.append(slot);
     }
-    actionsEl.classList.toggle('active', Boolean(liked));
+    stack.append(pill);
+    if (copyText) {
+      const card = element('div', 'momo-action-card');
+      card.setAttribute('role', 'menu');
+      const copyItem = element('button', 'menu-item');
+      copyItem.type = 'button';
+      copyItem.dataset.action = 'popoverCopy';
+      copyItem.dataset.messageId = messageID;
+      copyItem.dataset.copyText = copyText;
+      copyItem.setAttribute('role', 'menuitem');
+      const iconWrap = element('span');
+      iconWrap.innerHTML = SVG_POPOVER_COPY;
+      copyItem.append(iconWrap.firstChild, element('span', '', t('复制')));
+      card.append(copyItem);
+      stack.append(card);
+    }
+    wrap.append(stack);
+    row.classList.add('popover-open');
+    turnNode?.classList.add('popover-open');
+    openReactionPopover = { messageID, node: stack, row, wrap, turnNode };
+    positionReactionPopover(stack, wrap);
+  }
+  function syncTapbackChip(piece, turnNode, messageID, canReact, reaction, pop = false) {
+    const valid = canReact ? normalizeReaction(reaction) : null;
+    turnNode?.classList.toggle('has-reaction', Boolean(valid));
+    if (!valid) {
+      if (piece.chip) {
+        piece.chip.remove();
+        piece.chip = null;
+      }
+      return;
+    }
+    if (!piece.chip) {
+      const chip = element('button', 'momo-tapback-chip');
+      chip.type = 'button';
+      chip.dataset.action = 'tapbackChip';
+      chip.setAttribute('data-markdown-copy', 'exclude');
+      piece.wrap.append(chip);
+      piece.chip = chip;
+    }
+    piece.chip.dataset.messageId = messageID;
+    if (piece.chip.dataset.rid !== valid) {
+      piece.chip.dataset.rid = valid;
+      piece.chip.setAttribute('aria-label', t('取消表态'));
+      piece.chip.title = `${reactionLabel(valid)} · ${t('取消表态')}`;
+      // Bundled static icon, never model HTML.
+      piece.chip.innerHTML = CHIP_ICONS[valid];
+    }
     if (pop) {
-      thumbBtn.classList.remove('pop');
-      void thumbBtn.offsetWidth;
-      thumbBtn.classList.add('pop');
+      piece.chip.classList.remove('anim-pop');
+      void piece.chip.offsetWidth;
+      piece.chip.classList.add('anim-pop');
+    } else {
+      piece.chip.classList.remove('anim-pop');
     }
+  }
+  function syncSideTrigger(piece, messageID, canReact, copyText) {
+    if (!canReact) {
+      if (piece.trigger) {
+        piece.trigger.remove();
+        piece.trigger = null;
+      }
+      return;
+    }
+    if (!piece.trigger) {
+      const trigger = element('button', 'side-trigger');
+      trigger.type = 'button';
+      trigger.dataset.action = 'openReactionPopover';
+      trigger.setAttribute('aria-label', t('表态'));
+      trigger.setAttribute('data-markdown-copy', 'exclude');
+      // Bundled static icon, never model HTML.
+      trigger.innerHTML = SVG_REACTION_TRIGGER;
+      piece.row.append(trigger);
+      piece.trigger = trigger;
+    }
+    piece.trigger.dataset.messageId = messageID;
+    piece.trigger.dataset.copyText = copyText || '';
+    piece.trigger.title = t('表态');
+  }
+  function findFeedbackTargetForMessage(messageID) {
+    for (const view of views.values()) {
+      if (!view.feedbackPiece || view.feedbackMessageID !== messageID) continue;
+      return { view, piece: view.feedbackPiece };
+    }
+    return null;
+  }
+  function applyMessageReaction(messageID, nextReaction, pop = true) {
+    if (!messageID || latest?.chatFeedbackSupported === false) return;
+    const normalized = normalizeReaction(nextReaction);
+    optimisticReactions.set(messageID, { value: normalized, epoch: Number(latest?.feedbackSyncEpoch || 0) });
+    closeReactionPopover();
+    const target = findFeedbackTargetForMessage(messageID);
+    if (target) {
+      syncTapbackChip(target.piece, target.view.node, messageID, true, normalized, pop && Boolean(normalized));
+    }
+    post('messageFeedback', { sessionID: session, messageID, reaction: normalized });
   }
   function sanitized(html) {
     const template = document.createElement('template');
@@ -532,7 +715,12 @@
     view.lastText = text; view.lastStreaming = streaming;
   }
   function makeProse(part, hydrated) {
-    return { node:element('section','prose'), document:new core.MarkdownStream(marked), chunks:new Map(),
+    const row = element('div', 'assistant-bubble-row');
+    const wrap = element('div', 'assistant-bubble-wrap');
+    const node = element('section', 'prose');
+    wrap.append(node);
+    row.append(wrap);
+    return { container: row, row, wrap, node, chip: null, trigger: null, document:new core.MarkdownStream(marked), chunks:new Map(),
       target:part.text, shown:hydrated || !part.streaming ? part.text : '', streaming:part.streaming,
       lastText:null, lastStreaming:null };
   }
@@ -808,7 +996,11 @@
       }
       if (root.children[index] !== view.node) root.insertBefore(view.node,root.children[index] || null);
     });
-    for (const [id,view] of views) if (!kept.has(id)) { view.node.remove(); views.delete(id); }
+    for (const [id,view] of views) if (!kept.has(id)) {
+      if (openReactionPopover?.turnNode === view.node) closeReactionPopover();
+      view.node.remove();
+      views.delete(id);
+    }
     cachedScrollHeight = 0;
     if ((collapsed || prepending || loaderWillChange) && anchor?.isConnected) {
       const top = scrollY + anchor.getBoundingClientRect().top - anchorTop;
@@ -875,11 +1067,45 @@
         const toolStillRunning = part.steps.some(step => step.tool && ['running','pending'].includes(step.tool.state));
         collapsed = updateProcess(piece,part,busy && (position === turn.parts.length - 1 || toolStillRunning),completed) || collapsed;
       }
-      if (view.parts.children[position] !== piece.node) view.parts.insertBefore(piece.node,view.parts.children[position] || null);
+      const mount = piece.container || piece.node;
+      if (view.parts.children[position] !== mount) view.parts.insertBefore(mount,view.parts.children[position] || null);
       piece.node.dataset.sourceMessage = part.messageID || '';
     });
-    for (const [id,piece] of view.pieces) if (!ids.has(id)) { piece.node.remove(); view.pieces.delete(id); }
+    for (const [id,piece] of view.pieces) if (!ids.has(id)) {
+      if (openReactionPopover?.row === piece.row) closeReactionPopover();
+      (piece.container || piece.node).remove();
+      view.pieces.delete(id);
+    }
     syncChoiceCardsForTurn(view, turn);
+    const canReact = isFeedbackEligibleMessage(turn);
+    const activeReaction = canReact ? resolvedReactionForMessage(turn) : null;
+    let feedbackPiece = null;
+    if (canReact) {
+      for (let i = turn.parts.length - 1; i >= 0; i--) {
+        if (turn.parts[i].type === 'text') {
+          feedbackPiece = view.pieces.get(turn.parts[i].id) || null;
+          break;
+        }
+      }
+    }
+    view.feedbackPiece = feedbackPiece;
+    view.feedbackMessageID = feedbackPiece ? turn.messageID : null;
+    for (const piece of view.pieces.values()) {
+      if (piece.type !== 'text') continue;
+      if (piece === feedbackPiece) {
+        syncTapbackChip(piece, view.node, turn.messageID, true, activeReaction, false);
+        syncSideTrigger(piece, turn.messageID, true, turn.text);
+      } else {
+        if (piece.chip) { piece.chip.remove(); piece.chip = null; }
+        if (piece.trigger) { piece.trigger.remove(); piece.trigger = null; }
+      }
+    }
+    if (!feedbackPiece) {
+      view.node.classList.remove('has-reaction');
+      if (openReactionPopover?.turnNode === view.node) closeReactionPopover();
+    } else if (openReactionPopover?.messageID === turn.messageID) {
+      syncOpenPopoverSelection(turn.messageID, activeReaction);
+    }
     if (turn.attachments.length) {
       const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));
       if (view.attachmentSignature !== attachmentSignature) {
@@ -919,33 +1145,23 @@
     }
     if (!view.actions) {
       view.actions = element('div','actions');
-      const thumbBtn = replyButton(t("赞成"), 'feedbackThumbUp', SVG_THUMB_OUTLINE);
-      thumbBtn.classList.add('thumb-btn');
-      thumbBtn.setAttribute('aria-pressed', 'false');
-      thumbBtn.dataset.liked = 'false';
       const copyBtn = replyButton(t("复制回复"), 'copy', SVG_COPY);
       copyBtn.classList.add('copy-btn');
       copyBtn.hidden = !isAndroidPlatform();
       view.actions.append(
-        thumbBtn,
         copyBtn,
         replyButton(t("重新生成回复"),'regenerate','<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="M16 7a6.3 6.3 0 1 0 .2 5M16 3.5V7h-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'),
         element('span','end-status')
       );
       view.node.append(view.actions);
     }
-    const canThumb = isFeedbackEligibleMessage(turn);
     const showCopy = isAndroidPlatform();
     const showRegenerate = latest.canRegenerate !== false;
     const hasStatus = ['failed','truncated'].includes(turn.state);
-    const isLiked = canThumb && resolvedReactionForMessage(turn) === 'thumbs_up';
-    const thumbBtn = view.actions.querySelector('[data-action=feedbackThumbUp]');
-    thumbBtn.hidden = !canThumb;
-    applyThumbVisual(thumbBtn, view.actions, isLiked, false);
     const copyBtn = view.actions.querySelector('[data-action=copy]');
     if (copyBtn) copyBtn.hidden = !showCopy;
     view.actions.classList.toggle('has-status', hasStatus);
-    view.actions.hidden = turn.state === 'streaming' || !turn.text || (!canThumb && !showCopy && !showRegenerate && !hasStatus);
+    view.actions.hidden = turn.state === 'streaming' || !turn.text || (!showCopy && !showRegenerate && !hasStatus);
     view.actions.querySelector('[data-action=regenerate]').disabled = latest.busy;
     view.actions.querySelector('[data-action=regenerate]').hidden = !showRegenerate;
     view.actions.dataset.message = turn.messageID;
@@ -1290,6 +1506,7 @@
       root.setAttribute('aria-label', t('聊天记录'));
       lastJumpAria = t('回到最新消息');
       jump.setAttribute('aria-label', lastJumpAria);
+      closeReactionPopover();
       views.clear(); root.replaceChildren();
       choiceSpecs.clear(); choiceCardContext.clear();
       cachedScrollHeight = 0;
@@ -1308,6 +1525,7 @@
       loadingOlder = false; clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
       clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
       pendingPrependAnchor = null;
+      closeReactionPopover();
       session = snapshot.sessionID; views.clear(); root.replaceChildren(); pin.reset(); first = true; focusedRequest = null;
       choiceSpecs.clear(); choiceUiStates.clear(); choiceCardContext.clear(); optimisticReactions.clear();
       previousTurnCount = -1; referenceNowMs = Date.now();
@@ -1587,6 +1805,9 @@
     if (activeInput && (!(target instanceof Element) || !target.closest('.pill-composer'))) {
       blurDeclineReasonInput(activeInput);
     }
+    if (openReactionPopover && (!(target instanceof Element) || (!target.closest('[data-reaction-popover]') && !target.closest('[data-action="openReactionPopover"]')))) {
+      closeReactionPopover();
+    }
     if (!(target instanceof Element)) return;
     const anchor = target.closest('a');
     if (anchor) { event.preventDefault(); post('link',anchor.getAttribute('href')); return; }
@@ -1629,16 +1850,39 @@
       }
       return;
     }
-    if (action.dataset.action === 'feedbackThumbUp') {
+    if (action.dataset.action === 'openReactionPopover') {
       if (latest?.chatFeedbackSupported === false) return;
-      const actionsEl = action.closest('.actions');
-      const messageID = actionsEl?.dataset.message || '';
+      const messageID = action.dataset.messageId || '';
       if (!messageID) return;
-      const currentlyLiked = action.dataset.liked === 'true';
-      const nextReaction = currentlyLiked ? null : 'thumbs_up';
-      optimisticReactions.set(messageID, { value: nextReaction, epoch: Number(latest?.feedbackSyncEpoch || 0) });
-      applyThumbVisual(action, actionsEl, nextReaction === 'thumbs_up', true);
-      post('messageFeedback', { sessionID: session, messageID, reaction: nextReaction });
+      if (openReactionPopover?.messageID === messageID) {
+        closeReactionPopover();
+        return;
+      }
+      const row = action.closest('.assistant-bubble-row');
+      const wrap = row?.querySelector('.assistant-bubble-wrap');
+      const turnNode = action.closest('.turn');
+      openReactionPopoverFor(messageID, row, wrap, turnNode, action.dataset.copyText || '');
+      return;
+    }
+    if (action.dataset.action === 'pickReaction') {
+      const messageID = action.dataset.messageId || '';
+      const rid = normalizeReaction(action.dataset.reaction);
+      if (!messageID || !rid) return;
+      const current = resolvedReactionForMessageID(messageID);
+      const nextReaction = current === rid ? null : rid;
+      applyMessageReaction(messageID, nextReaction, true);
+      return;
+    }
+    if (action.dataset.action === 'tapbackChip') {
+      const messageID = action.dataset.messageId || '';
+      if (!messageID) return;
+      applyMessageReaction(messageID, null, false);
+      return;
+    }
+    if (action.dataset.action === 'popoverCopy') {
+      const value = action.dataset.copyText || '';
+      if (value) post('copy', value);
+      closeReactionPopover();
       return;
     }
     if (action.dataset.action === 'regenerate') {
@@ -1744,6 +1988,11 @@
     if (saveBtn) saveBtn.disabled = !target.value.trim();
   });
   document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && openReactionPopover) {
+      event.preventDefault();
+      closeReactionPopover();
+      return;
+    }
     const target = event.target;
     if (!(target instanceof HTMLInputElement) || !target.dataset.declineReason) return;
     const sk = target.dataset.declineReason;
@@ -1835,6 +2084,7 @@
   }
   window.addEventListener('scroll',() => {
     if (internalScrollDepth > 0 || restoring || jumpMotion) return;
+    if (openReactionPopover) closeReactionPopover();
     if (entryGuard) {
       if (!userScrolling && !wheelScrolling) follow();
       return;
@@ -1853,7 +2103,7 @@
     scheduleLoadOlderIfNeeded();
   },{ passive:true });
   window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
-  window.addEventListener('wheel',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('wheel',() => { closeReactionPopover(); pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
   window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
   window.addEventListener('keydown',event => {
     if (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable]')) return;
@@ -1907,6 +2157,7 @@
   });
   motionPreference.addEventListener('change',syncActivityMotion);
   function suspend() {
+    closeReactionPopover();
     pageSuspended = true;
     jumpMotion = null;
     if (bubbleSyncTimer !== null) { clearTimeout(bubbleSyncTimer); bubbleSyncTimer = null; }

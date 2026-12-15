@@ -3044,6 +3044,233 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
                 gw.store.db.close()
                 gw.bridge.db.close()
 
+    async def test_five_momo_reactions_http_switching_polarity_and_smile_isolation(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        import life_pulse
+
+        def _seed_pair(store: ProductStore, user_text: str, assistant_text: str, ts: float) -> str:
+            uop = str(uuid.uuid4())
+            uid = f"user-{uop}"
+            rid = "run_momo_" + uop.replace("-", "")
+            with store.db:
+                store.db.execute(
+                    "INSERT INTO messages(id, role, content, created_at, operation_id, run_id) VALUES(?,?,?,?,?,?)",
+                    (uid, "user", user_text, ts - 5.0, uop, rid),
+                )
+            return store.append_assistant(f"test-asst:{uuid.uuid4().hex}", assistant_text, ts, run_id=rid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            headers = {"Authorization": f"Bearer {gw.api_key}", "X-MoMo-Device": "mac-1"}
+            try:
+                _, asst_id = _seed_messages(gw.store)
+
+                # 1. Invalid reaction enum -> structured JSON 400.
+                for bad in ("fire", "laugh", "100", "thumbs-up"):
+                    r_bad = await client.post(
+                        "/momo/v1/conversation/feedback",
+                        headers={**headers, "Idempotency-Key": f"op-bad-{bad}"},
+                        json={"message_id": asst_id, "reaction": bad},
+                    )
+                    self.assertEqual(r_bad.status, 400, bad)
+                    bad_body = await r_bad.json()
+                    self.assertEqual(bad_body["error"]["code"], "invalid_request")
+
+                # 2. All 5 reactions accepted; switching atomically replaces single active reaction.
+                ordered = ("thumbs_up", "heart", "thumbs_down", "spark", "smile")
+                prev_ts = 0.0
+                for idx, reaction in enumerate(ordered):
+                    r = await client.post(
+                        "/momo/v1/conversation/feedback",
+                        headers={**headers, "Idempotency-Key": f"op-rx-{idx}"},
+                        json={"message_id": asst_id, "reaction": reaction},
+                    )
+                    self.assertEqual(r.status, 200, reaction)
+                    body = await r.json()
+                    self.assertTrue(body["ok"])
+                    self.assertTrue(body["changed"])
+                    self.assertEqual(body["reaction"], reaction)
+
+                    # Reusing same operation_id with a different reaction -> 409 operation_conflict.
+                    other = ordered[(idx + 1) % len(ordered)]
+                    r_conf = await client.post(
+                        "/momo/v1/conversation/feedback",
+                        headers={**headers, "Idempotency-Key": f"op-rx-{idx}"},
+                        json={"message_id": asst_id, "reaction": other},
+                    )
+                    self.assertEqual(r_conf.status, 409)
+
+                    # Incremental sync sees the switched reaction (never stale prior reaction).
+                    r_inc = await client.get(
+                        f"/momo/v1/conversation/feedback?after_ts={prev_ts:.6f}",
+                        headers=headers,
+                    )
+                    self.assertEqual(r_inc.status, 200)
+                    inc_body = await r_inc.json()
+                    self.assertEqual(inc_body["message_feedback"].get(asst_id), reaction)
+                    self.assertNotIn(asst_id, inc_body["cleared_message_ids"])
+                    prev_ts = max(prev_ts, float(inc_body["server_ts"]) - 0.001)
+
+                # Exactly 1 row in chat_message_reactions for this message.
+                cnt = gw.store.db.execute(
+                    "SELECT COUNT(*) FROM chat_message_reactions WHERE message_id=?",
+                    (asst_id,),
+                ).fetchone()[0]
+                self.assertEqual(cnt, 1)
+
+                # Clicking active reaction clears it cleanly.
+                r_clr = await client.post(
+                    "/momo/v1/conversation/feedback",
+                    headers={**headers, "Idempotency-Key": "op-rx-clear"},
+                    json={"message_id": asst_id, "reaction": None},
+                )
+                self.assertEqual(r_clr.status, 200)
+                self.assertIsNone((await r_clr.json())["reaction"])
+                r_inc_clr = await client.get(
+                    f"/momo/v1/conversation/feedback?after_ts={prev_ts:.6f}",
+                    headers=headers,
+                )
+                inc_clr = await r_inc_clr.json()
+                self.assertIn(asst_id, inc_clr["cleared_message_ids"])
+                self.assertNotIn(asst_id, inc_clr["message_feedback"])
+            finally:
+                await client.close()
+                gw.store.db.close()
+                gw.bridge.db.close()
+
+        # 3. Learning polarity, net-settlement across switches, smile exclusion, and life_pulse symmetry.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                day1 = 1734100000.0
+                day2 = day1 + 86400.0
+                day3 = day2 + 86400.0
+                now = day3 + 3600.0
+
+                # Message A: switched thumbs_up -> heart on same message -> net-settled to ONLY 1 signal (heart, positive).
+                m_a = _seed_pair(store, "整理日程", "日程已整理完毕。", day1 - 10)
+                store.record_message_feedback("op-a-1", m_a, "thumbs_up", now=day1)
+                store.record_message_feedback("op-a-2", m_a, "heart", now=day1 + 60)
+
+                # Message B: spark on day 2 on same schedule topic -> positive bucket reaches 2 days / 2 hits.
+                m_b = _seed_pair(store, "周会日程", "周会日程已安排。", day2 - 10)
+                store.record_message_feedback("op-b-1", m_b, "spark", now=day2)
+
+                # Message C: switched thumbs_up -> smile -> ZERO learning signals!
+                m_c = _seed_pair(store, "讲个冷笑话", "哈哈好的。", day1 + 100)
+                store.record_message_feedback("op-c-1", m_c, "thumbs_up", now=day1 + 120)
+                store.record_message_feedback("op-c-2", m_c, "smile", now=day2 + 120)
+
+                # Message D & E: thumbs_down on same schedule topic across 2 days -> separate negative bucket.
+                m_d = _seed_pair(store, "会议日程", "帮你把日程改到明早。", day1 + 250)
+                m_e = _seed_pair(store, "项目日程", "日程改期已更新。", day2 + 250)
+                store.record_message_feedback("op-d-1", m_d, "thumbs_down", now=day1 + 300)
+                store.record_message_feedback("op-e-1", m_e, "thumbs_down", now=day2 + 300)
+
+                # Single thumbs_down on a distinct topic stays observing_only (never promotes directly).
+                m_single_down = _seed_pair(store, "写一段 Python 代码", "```python\nprint(1)\n```", day3 - 10)
+                store.record_message_feedback("op-sd-1", m_single_down, "thumbs_down", now=day3)
+
+                sigs = chat_feedback.ChatFeedbackSource().collect(data, since_ts=day1 - 3600, now_ts=now)
+                by_mid = {s.message_id: s for s in sigs}
+
+                # Net settlement & smile exclusion checks:
+                self.assertEqual(len(sigs), 5)
+                self.assertNotIn(m_c, by_mid, "smile reaction must never enter learning signal pipeline")
+                self.assertEqual(by_mid[m_a].signal_type, "heart")
+                self.assertEqual(by_mid[m_a].disposition, "positive")
+                self.assertEqual(by_mid[m_b].signal_type, "spark")
+                self.assertEqual(by_mid[m_b].disposition, "positive")
+                self.assertEqual(by_mid[m_d].signal_type, "thumbs_down")
+                self.assertEqual(by_mid[m_d].disposition, "negative")
+                self.assertEqual(by_mid[m_e].signal_type, "thumbs_down")
+                self.assertEqual(by_mid[m_e].disposition, "negative")
+
+                # Aggregator strict polarity bucketing:
+                report = chat_feedback.FeedbackAggregator().aggregate(sigs, now_ts=now, since_ts=day1 - 3600)
+                promo_by_key = {b.key: b for b in report.promotion_candidates}
+                pos_key = "chat:thumb:positive:thumb:chat:schedule:concise"
+                neg_key = "chat:thumb:negative:thumb:chat:schedule:concise"
+                self.assertIn(pos_key, promo_by_key)
+                self.assertIn(neg_key, promo_by_key)
+                self.assertEqual(promo_by_key[pos_key].hit_count, 2)
+                self.assertEqual(promo_by_key[pos_key].distinct_days, 2)
+                self.assertEqual(promo_by_key[pos_key].direction, "positive")
+                self.assertEqual(promo_by_key[neg_key].hit_count, 2)
+                self.assertEqual(promo_by_key[neg_key].distinct_days, 2)
+                self.assertEqual(promo_by_key[neg_key].direction, "negative")
+                self.assertEqual(promo_by_key[neg_key].disposition, "thumbs_down")
+
+                # Single thumbs_down must stay in observing_items, never promotion_candidates.
+                obs_keys = {b.key for b in report.observing_items}
+                self.assertIn("chat:thumb:negative:thumb:chat:code:code_block", obs_keys)
+                self.assertNotIn("chat:thumb:negative:thumb:chat:code:code_block", promo_by_key)
+
+                # Polarity guard: negative thumbs_down bucket cannot strengthen a positive rule or bump its timestamp.
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_sched_pos', ?, '日程汇报保持简洁', 'LEARNINGS.md', 'thumb', 'active',
+                                    '来自多次赞成', '', 2, 2, 1000.0, 0, 40, 'thumb:chat:schedule:concise', 'positive', 1000.0, 1000.0)""",
+                        (chat_feedback.rule_signature("LEARNINGS.md", "日程汇报保持简洁"),),
+                    )
+                neg_only_report = chat_feedback.FeedbackAggregator().aggregate([by_mid[m_d], by_mid[m_e]], now_ts=now)
+                self.assertEqual(
+                    chat_feedback.FeedbackConsolidator._refresh_active_rule_evidence_timestamps(store.db, neg_only_report),
+                    0,
+                )
+                consolidator = chat_feedback.FeedbackConsolidator()
+                stats = consolidator._apply_operations(
+                    data,
+                    operations=[{"op": "strengthen_rule", "bucket_key": neg_key, "rule_id": "r_sched_pos"}],
+                    report=neg_only_report,
+                    revoked_sigs=set(),
+                    now_ts=now,
+                )
+                self.assertEqual(stats["rules_updated"], 0)
+                self.assertEqual(stats["skipped_guardrail"], 1)
+
+                # Life pulse engagement symmetry: heart/spark -> thumbs_up, thumbs_down -> thumbs_down, smile -> not thumbs_up.
+                base_pro = now - 7200
+                m_heart = store.append_assistant("proactive:heart", "晨报已整理好", base_pro, run_id="run_proactive_h1")
+                m_down = store.append_assistant("proactive:down", "另一条推送", base_pro + 10, run_id="run_proactive_d1")
+                m_smile = store.append_assistant("proactive:smile", "轻松一句", base_pro + 20, run_id="run_proactive_s1")
+                store.record_message_feedback("op-lp-h", m_heart, "heart", now=base_pro + 30)
+                store.record_message_feedback("op-lp-d", m_down, "thumbs_down", now=base_pro + 40)
+                store.record_message_feedback("op-lp-s", m_smile, "smile", now=base_pro + 50)
+                records = {r["message_id"]: r for r in life_pulse.compute_proactive_engagement_records(data, now_ts=now, lookback_days=7)}
+                self.assertEqual(records[m_heart]["engagement"], "thumbs_up")
+                self.assertTrue(records[m_heart]["thumbs_up"])
+                self.assertEqual(records[m_down]["engagement"], "thumbs_down")
+                self.assertFalse(records[m_down]["thumbs_up"])
+                self.assertFalse(records[m_smile]["thumbs_up"])
+                self.assertEqual(records[m_smile]["reaction"], "smile")
+            finally:
+                store.db.close()
+
+        # 4. Pure smile-only DB must never trigger idle consolidation should_run().
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734400000.0
+                for i in range(6):
+                    mid = _seed_pair(store, f"你好 {i}", f"开心 {i}", now - 7200 + i)
+                    store.record_message_feedback(f"op-smile-only-{i}", mid, "smile", now=now - 7100 + i)
+                self.assertFalse(chat_feedback.FeedbackConsolidator().should_run(data, now_ts=now))
+            finally:
+                store.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

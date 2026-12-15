@@ -14,6 +14,7 @@ import com.momoagent.android.data.ConversationMessage
 import com.momoagent.android.data.ConversationSnapshot
 import com.momoagent.android.data.ConversationWork
 import com.momoagent.android.data.ProviderServiceNotice
+import com.momoagent.android.data.normalizeMessageReaction
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.min
@@ -279,7 +280,15 @@ class ConversationStore(
             _state.update { it.copy(feedbackSyncEpoch = it.feedbackSyncEpoch + 1) }
             return
         }
-        val normalized = if (reaction == "thumbs_up") "thumbs_up" else null
+        val trimmedReaction = reaction?.trim().orEmpty()
+        val normalized = if (trimmedReaction.isEmpty()) {
+            null
+        } else {
+            normalizeMessageReaction(trimmedReaction) ?: run {
+                _state.update { it.copy(feedbackSyncEpoch = it.feedbackSyncEpoch + 1) }
+                return
+            }
+        }
         val previous = _state.value.messageFeedback[trimmedID]
         feedbackMutationSeq += 1
         val token = feedbackMutationSeq

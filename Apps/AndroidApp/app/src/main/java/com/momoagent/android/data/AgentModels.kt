@@ -99,6 +99,19 @@ data class ChatChoiceState(
     @SerialName("updated_at") val updatedAt: Double? = null,
 )
 
+val SUPPORTED_MESSAGE_REACTIONS: Set<String> = setOf(
+    "thumbs_up",
+    "heart",
+    "thumbs_down",
+    "spark",
+    "smile",
+)
+
+fun normalizeMessageReaction(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    return trimmed.takeIf { it in SUPPORTED_MESSAGE_REACTIONS }
+}
+
 @Serializable
 data class MessageFeedbackBody(
     @SerialName("operation_id") val operationID: String,

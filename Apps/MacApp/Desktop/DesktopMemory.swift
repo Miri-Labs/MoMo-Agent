@@ -253,7 +253,7 @@ struct DesktopMemory: View {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 8)
         }
-        .task(id: "\(isActive)|\(model.learnedPreferencesRefreshToken)") {
+        .task(id: "\(isActive)|\(model.taskStore.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(model.learnedPreferencesRefreshToken)") {
             guard isActive, let store = model.taskStore else { return }
             if let fetched = try? await store.fetchLearnedPreferences() {
                 learnedPreferencesActiveCount = fetched.counts.active

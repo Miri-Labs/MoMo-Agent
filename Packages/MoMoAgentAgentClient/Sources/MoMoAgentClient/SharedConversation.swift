@@ -202,6 +202,23 @@ public struct ChatChoiceDecisionRequest: Sendable, Equatable {
     }
 }
 
+public enum ChatMessageReaction: String, CaseIterable, Sendable, Codable {
+    case thumbsUp = "thumbs_up"
+    case heart = "heart"
+    case thumbsDown = "thumbs_down"
+    case spark = "spark"
+    case smile = "smile"
+
+    public static func normalize(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let parsed = ChatMessageReaction(rawValue: trimmed) else {
+            return nil
+        }
+        return parsed.rawValue
+    }
+}
+
 public struct MessageFeedbackResponse: Codable, Sendable, Equatable {
     public let ok: Bool
     public let idempotent: Bool

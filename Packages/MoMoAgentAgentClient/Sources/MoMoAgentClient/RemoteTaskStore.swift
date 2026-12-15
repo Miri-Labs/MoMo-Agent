@@ -2073,7 +2073,16 @@ public final class RemoteTaskStore {
             feedbackSyncEpoch &+= 1
             return false
         }
-        let normalized: String? = (reaction == "thumbs_up") ? "thumbs_up" : nil
+        let trimmedReaction = reaction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalized: String?
+        if trimmedReaction.isEmpty {
+            normalized = nil
+        } else if let valid = ChatMessageReaction.normalize(trimmedReaction) {
+            normalized = valid
+        } else {
+            feedbackSyncEpoch &+= 1
+            return false
+        }
         let previous = messageFeedback[trimmedID]
         feedbackMutationCounter &+= 1
         let token = feedbackMutationCounter

@@ -251,4 +251,29 @@ class AgentApiTest {
         assertEquals(null, pageChoice.replyMessageID)
         assertEquals("submitted", pageChoice.status)
     }
+
+    @Test
+    fun setMessageFeedbackSupportsAllFiveMoMoReactionsAndClear() = runBlocking {
+        for (reaction in listOf("thumbs_up", "heart", "thumbs_down", "spark", "smile")) {
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ok":true,"idempotent":false,"changed":true,"message_id":"assistant-5","reaction":"$reaction","updated_at":1734169250.0}"""),
+            )
+            val res = api.setMessageFeedback(connection(), "credential", "assistant-5", reaction, "op-rx-$reaction")
+            assertEquals(reaction, res.reaction)
+            val req = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertTrue(req.body.readUtf8().contains("\"reaction\":\"$reaction\""))
+        }
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"idempotent":false,"changed":true,"message_id":"assistant-5","reaction":null,"updated_at":1734169260.0}"""),
+        )
+        val cleared = api.setMessageFeedback(connection(), "credential", "assistant-5", null, "op-rx-clear")
+        assertEquals(null, cleared.reaction)
+        val clearReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertTrue(clearReq.body.readUtf8().contains("\"reaction\":\"\""))
+    }
 }

@@ -151,6 +151,9 @@ final class DesktopModel {
     var learnedPreferencesRefreshToken = 0
     var taskStore: RemoteTaskStore? {
         didSet {
+            if taskStore != nil, taskStore !== oldValue {
+                learnedPreferencesRefreshToken &+= 1
+            }
             taskStore?.onRunSettled = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }

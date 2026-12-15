@@ -240,4 +240,89 @@ class ConversationStoreAttachmentTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun fiveMoMoReactionsOptimisticSwitchAndErrorRollback() = runBlocking {
+        val failNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody(
+                    """
+                    {
+                      "conversation_id": "c1",
+                      "cursor": 1,
+                      "feedback_server_ts": 1734169100.0,
+                      "message_feedback": {"m1": "heart"},
+                      "messages": {
+                        "data": [
+                          {"id": "m1", "seq": 1, "role": "assistant", "content": "hi", "created_at": 1796966100.0}
+                        ],
+                        "next_cursor": 1,
+                        "has_more": false,
+                        "message_feedback": {"m1": "heart"}
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                "/momo/v1/conversation/feedback" -> {
+                    if (failNext.getAndSet(false)) {
+                        MockResponse().setResponseCode(500).setBody("""{"error":{"code":"boom"}}""")
+                    } else {
+                        val body = request.body.readUtf8()
+                        val rx = Regex("\"reaction\":\"([^\"]*)\"").find(body)?.groupValues?.get(1).orEmpty()
+                        val rxJson = if (rx.isEmpty()) "null" else "\"$rx\""
+                        MockResponse().setBody("""{"ok":true,"changed":true,"message_id":"m1","reaction":$rxJson,"updated_at":1734169200.0}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.start()
+            val loaded = withTimeout(5_000) { store.state.first { !it.loading && it.messageFeedback["m1"] == "heart" } }
+            assertEquals("heart", loaded.messageFeedback["m1"])
+
+            // Switch to spark -> confirmed.
+            val epochBefore = store.state.value.feedbackSyncEpoch
+            store.setMessageFeedback("m1", "spark")
+            val afterSpark = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epochBefore } }
+            assertEquals("spark", afterSpark.messageFeedback["m1"])
+
+            // Switch to thumbs_down fails -> rolls back to spark.
+            failNext.set(true)
+            val epochFail = afterSpark.feedbackSyncEpoch
+            store.setMessageFeedback("m1", "thumbs_down")
+            val afterFail = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epochFail } }
+            assertEquals("spark", afterFail.messageFeedback["m1"])
+
+            // Unsupported reaction is rejected cleanly without mutating state.
+            val epochInvalid = afterFail.feedbackSyncEpoch
+            store.setMessageFeedback("m1", "fire")
+            val afterInvalid = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epochInvalid } }
+            assertEquals("spark", afterInvalid.messageFeedback["m1"])
+
+            // Switch to smile and then clear.
+            val epochSmile = afterInvalid.feedbackSyncEpoch
+            store.setMessageFeedback("m1", "smile")
+            val afterSmile = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epochSmile } }
+            assertEquals("smile", afterSmile.messageFeedback["m1"])
+
+            val epochClear = afterSmile.feedbackSyncEpoch
+            store.setMessageFeedback("m1", null)
+            val afterClear = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epochClear } }
+            assertEquals(null, afterClear.messageFeedback["m1"])
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
 }

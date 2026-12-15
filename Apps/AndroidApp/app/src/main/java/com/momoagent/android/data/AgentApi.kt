@@ -149,7 +149,7 @@ class AgentApi {
         reaction: String?,
         operationID: String,
     ): MessageFeedbackResponse {
-        val normalized = if (reaction == "thumbs_up") "thumbs_up" else ""
+        val normalized = normalizeMessageReaction(reaction) ?: ""
         val body = json.encodeToString(
             MessageFeedbackBody(
                 operationID = operationID,

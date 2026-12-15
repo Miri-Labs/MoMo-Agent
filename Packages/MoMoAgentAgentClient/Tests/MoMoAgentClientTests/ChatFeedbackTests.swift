@@ -522,6 +522,61 @@ final class ChatFeedbackTests: XCTestCase {
         XCTAssertEqual(reopened.messageFeedback["assistant-old-z1"], "thumbs_up")
         XCTAssertEqual(reopened.feedbackServerTs, 1734169800.0)
     }
+
+    func testFiveMoMoReactionsSwitchClearRejectInvalidAndIncrementalSync() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        await wire.seedSnapshot(
+            messages: [[
+                "id": "assistant-rx-1",
+                "seq": 1,
+                "role": "assistant",
+                "content": "帮你核对好了露营清单",
+                "created_at": 1734169100.0
+            ]],
+            hasMore: false,
+            messageFeedback: ["assistant-rx-1": "thumbs_up"],
+            feedbackServerTs: 1734169100.0
+        )
+
+        _ = try await store.refreshInboxInBackground()
+        XCTAssertEqual(store.messageFeedback["assistant-rx-1"], "thumbs_up")
+
+        // Switch through all 5 MoMo reactions cleanly.
+        for reaction in ["heart", "thumbs_down", "spark", "smile", "thumbs_up"] {
+            let ok = await store.setMessageFeedback(messageID: "assistant-rx-1", reaction: reaction)
+            XCTAssertTrue(ok, "Expected reaction \(reaction) to succeed")
+            XCTAssertEqual(store.messageFeedback["assistant-rx-1"], reaction)
+        }
+
+        // Unsupported reaction string is rejected without mutating stored reaction.
+        let invalidOk = await store.setMessageFeedback(messageID: "assistant-rx-1", reaction: "fire")
+        XCTAssertFalse(invalidOk)
+        XCTAssertEqual(store.messageFeedback["assistant-rx-1"], "thumbs_up")
+
+        // Rollback restores previous non-thumbs_up reaction (e.g. heart) on HTTP failure.
+        let setHeartOk = await store.setMessageFeedback(messageID: "assistant-rx-1", reaction: "heart")
+        XCTAssertTrue(setHeartOk)
+        await wire.setFailNextFeedback(true)
+        let failedSwitch = await store.setMessageFeedback(messageID: "assistant-rx-1", reaction: "spark")
+        XCTAssertFalse(failedSwitch)
+        XCTAssertEqual(store.messageFeedback["assistant-rx-1"], "heart")
+
+        // Incremental sync updates to new reaction (smile) and then clears it.
+        await wire.setIncrementalFeedback(
+            messageFeedback: ["assistant-rx-1": "smile"],
+            clearedMessageIDs: [],
+            choiceStates: [:],
+            serverTs: 1734169600.0
+        )
+        await store.refreshConversationFeedbackIncremental()
+        XCTAssertEqual(store.messageFeedback["assistant-rx-1"], "smile")
+
+        // Clear reaction explicitly.
+        let clearOk = await store.setMessageFeedback(messageID: "assistant-rx-1", reaction: nil)
+        XCTAssertTrue(clearOk)
+        XCTAssertNil(store.messageFeedback["assistant-rx-1"])
+    }
 }
 
 private actor FeedbackTestWire: AgentTransport {

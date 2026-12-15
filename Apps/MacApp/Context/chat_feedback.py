@@ -38,11 +38,16 @@ from chat_feedback_sources import (
     HALF_LIFE_DAYS,
     IDLE_CONSOLIDATE_MAX_AGE_SECONDS,
     IDLE_CONSOLIDATE_MIN_EVENTS,
+    LEARNING_REACTIONS,
     LEARNINGS_HOT_MAX_CHARS,
     LOOKBACK_DAYS_DEFAULT,
+    NEGATIVE_LEARNING_REACTIONS,
+    POSITIVE_LEARNING_REACTIONS,
     PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
     RULE_PRIORITY,
     SIGNAL_PRIORITY,
+    SOCIAL_ONLY_REACTIONS,
+    SUPPORTED_MESSAGE_REACTIONS,
     THUMBS_UP_PROMOTE_MIN_DAYS,
     THUMBS_UP_PROMOTE_MIN_HITS,
     AggregatedBucket,
@@ -767,6 +772,14 @@ class FeedbackConsolidator:
             rid = str(item.get("rule_id") or "").strip()
             row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
             if row is None or row["status"] == "revoked":
+                stats["skipped_guardrail"] += 1
+                return
+            existing_dir = _resolve_rule_direction(row)
+            if (
+                bucket.direction in ("positive", "negative")
+                and existing_dir in ("positive", "negative")
+                and bucket.direction != existing_dir
+            ):
                 stats["skipped_guardrail"] += 1
                 return
             existing_map = _parse_evidence_map(row["evidence_seqs_json"])

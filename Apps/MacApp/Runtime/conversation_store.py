@@ -94,6 +94,7 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FEEDBACK_CONTEXT_MAX_CHARS = 400
 _FEEDBACK_SINCE_DEFAULT_LIMIT = 500
 _FEEDBACK_SINCE_MAX_LIMIT = 1000
+SUPPORTED_MESSAGE_REACTIONS = frozenset({"thumbs_up", "heart", "thumbs_down", "spark", "smile"})
 _CONVERSATION_SCHEMA_LOCK = threading.Lock()
 _CONVERSATION_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
 _CHAT_FEEDBACK_SCHEMA_LOCK = threading.Lock()
@@ -1106,8 +1107,8 @@ class ProductStore:
         norm_reaction: str | None
         if reaction is None or reaction == '':
             norm_reaction = None
-        elif isinstance(reaction, str) and reaction.strip() == 'thumbs_up':
-            norm_reaction = 'thumbs_up'
+        elif isinstance(reaction, str) and reaction.strip() in SUPPORTED_MESSAGE_REACTIONS:
+            norm_reaction = reaction.strip()
         else:
             raise ValueError('Unsupported reaction')
         clean_note = _redact_grant_tokens(str(note or '').strip())[:400]
@@ -1125,6 +1126,7 @@ class ProductStore:
                 if (
                     existing_event['message_id'] != mid
                     or existing_event['event_type'] != target_event_type
+                    or existing_event['disposition'] != target_disposition
                 ):
                     raise ConversationConflictError('operation_conflict')
                 cur = self.db.execute(

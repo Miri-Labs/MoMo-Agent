@@ -296,7 +296,7 @@ struct RemoteMemoryView: View {
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery)) {
             await projection.update(.init(memories: sync.memories, query: trimmedQuery))
         }
-        .task(id: learnedPreferencesRefreshToken) {
+        .task(id: "\(taskStore.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(learnedPreferencesRefreshToken)") {
             guard allowsAutoRefresh(), let store = taskStore else { return }
             if let fetched = try? await store.fetchLearnedPreferences() {
                 learnedPreferencesActiveCount = fetched.counts.active

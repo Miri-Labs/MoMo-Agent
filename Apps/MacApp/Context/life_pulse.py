@@ -322,7 +322,7 @@ def compute_proactive_engagement_records(
             except Exception:
                 choice_labels = []
         reaction = reactions_by_msg.get(msg_id)
-        thumbs_up = reaction == "thumbs_up"
+        thumbs_up = reaction in ("thumbs_up", "heart", "spark")
 
         replied_row = claimed_reply_by_idx.get(idx)
         if replied_row is None and choice_disposition not in ("decline", "defer"):
@@ -363,6 +363,8 @@ def compute_proactive_engagement_records(
             reply_excerpt = sanitize_prompt_grant_text(replied_row["content"] or "")[:70] or None
         elif thumbs_up:
             engagement = "thumbs_up"
+        elif reaction == "thumbs_down":
+            engagement = "thumbs_down"
         elif age_seconds < 1800:
             engagement = "pending"
         elif max_read_seq >= seq:

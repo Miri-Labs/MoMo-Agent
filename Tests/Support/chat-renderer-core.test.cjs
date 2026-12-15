@@ -414,6 +414,26 @@ test('dual-form momo-choices supports binary decision cards, stable cardKey, and
   assert.ok(chatJS.includes("scrollIntoView({ block: 'center', behavior })"), 'focusing decline input must smoothly scroll into center view');
   assert.ok(chatJS.includes('blurDeclineReasonInput('), 'outside tap/click must blur focused decline reason input');
 
+  // v9 MoMo Pebble Paper & Ink iMessage Tapback Redesign + Mac Bug #1/#3 contracts:
+  assert.ok(!chatJS.includes('feedbackThumbUp'), 'v9: legacy bottom AI-toolbar thumbs-up button must be removed');
+  assert.ok(!chatJS.includes('data-reply') && !chatJS.includes("t('回复')"), 'v9: floating action card must not render a fake reply button');
+  for (const rid of ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile']) {
+    assert.ok(chatJS.includes(`'${rid}'`) || chatJS.includes(`${rid}:`), `v9: reaction ${rid} must be registered in chat.js`);
+    assert.ok(chatCSS.includes(`[data-rid="${rid}"]`), `v9: reaction ${rid} duotone tint must be styled in chat.css`);
+  }
+  assert.ok(chatCSS.includes('.momo-tapback-chip') && chatCSS.includes('top: -11px;') && chatCSS.includes('right: 10px;'), 'v9: Pebble Tapback Chip positioned top-right');
+  assert.ok(chatCSS.includes('.momo-float-stack') && chatCSS.includes('.momo-float-stack.flip-up') && chatCSS.includes('.turn.popover-open'), 'v9: zero-reflow split floating overlay with flip-up and stacking lift');
+  assert.ok(chatCSS.includes('.react-slot:hover svg { transform: scale(1.22) translateY(-1px); }'), 'v9: hover zero-clipping scales only inner SVG, never the 34x34 circular slot');
+  assert.ok(chatJS.includes("action.dataset.action === 'openReactionPopover'") && chatJS.includes("action.dataset.action === 'pickReaction'") && chatJS.includes("action.dataset.action === 'tapbackChip'") && chatJS.includes("action.dataset.action === 'popoverCopy'"), 'v9: side-trigger, reaction picker, chip toggle, and real copy actions wired');
+  // Mac Bug #1: standalone choice card decline input must expand full width outside @media (pointer: coarse).
+  const declineFullWidthRule = '.assistant .prose:has(.pill-composer) { width: 100%; }';
+  const declineFullWidthIdx = chatCSS.indexOf(declineFullWidthRule);
+  const declineCoarseMediaIdx = chatCSS.indexOf('@media (pointer: coarse)', basePillInputIdx);
+  assert.ok(declineFullWidthIdx > 0 && declineFullWidthIdx < declineCoarseMediaIdx, 'Mac Bug #1: .assistant .prose:has(.pill-composer) must be in common scope before @media (pointer: coarse)');
+  assert.ok(chatCSS.includes('.assistant-bubble-wrap:has(.pill-composer)'), 'Mac Bug #1: .assistant-bubble-wrap must also expand when containing .pill-composer');
+  // Observation #3: binary choice card proceed must omit duplicate doneText matching spec.title.
+  assert.ok(chatJS.includes("const omitDuplicate = spec.mode === 'binary' && (!rawSummary || rawSummary === titleText);"), 'Observation #3: binary card proceed omits duplicate title text');
+
   const multiChoice = core.parseChoiceSpec(JSON.stringify({
     topic: 'release',
     title: '要怎么处理这条待办？',
@@ -450,15 +470,17 @@ test('memory note inline path matcher supports core preferences, learnings and n
   for (const invalid of ['', 'plain.md', '../MEMORY.md', './projects/a.md', '/etc/passwd.md', 'projects//a.md', 'projects/a b.md', 'projects/a.txt']) {
     assert.equal(core.isMemoryNotePath(invalid), false, invalid);
   }
-  const turns = core.turns([{
-    id: 'assistant-9',
-    turnID: 'run-9',
-    role: 'assistant',
-    state: 'complete',
-    reaction: 'thumbs_up',
-    blocks: [{ id: 'b9', type: 'text', text: '已记录' }]
-  }]);
-  assert.equal(turns[0].reaction, 'thumbs_up');
+  for (const reaction of ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile']) {
+    const turns = core.turns([{
+      id: `assistant-${reaction}`,
+      turnID: `run-${reaction}`,
+      role: 'assistant',
+      state: 'complete',
+      reaction,
+      blocks: [{ id: `b-${reaction}`, type: 'text', text: '已记录' }]
+    }]);
+    assert.equal(turns[0].reaction, reaction);
+  }
 });
 test('marked.js + parseChoiceSpec ignore nested/indented example fences and non-card JSON when assigning card order', () => {
   const iso = vm.createContext({ Intl, console });

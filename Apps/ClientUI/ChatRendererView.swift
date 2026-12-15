@@ -648,7 +648,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     #else
     fileprivate var pendingMacCopyText: String?
     fileprivate var pendingMacCodeText: String?
-    fileprivate var pendingMacFeedbackTarget: (messageID: String, nextReaction: String?)?
+    fileprivate var pendingMacFeedbackMessageID: String?
     #endif
     fileprivate var lastAppliedDark: Bool?
     #if os(iOS)
@@ -1008,9 +1008,13 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                let snapshot = pending?.snapshot ?? sent?.snapshot,
                sessionID == snapshot.sessionID,
                snapshot.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state == "complete" }) {
-                let rawReaction = value["reaction"] as? String
-                let reaction: String? = (rawReaction == "thumbs_up") ? "thumbs_up" : nil
-                onMessageFeedback(messageID, reaction)
+                let rawReaction = (value["reaction"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let rawReaction, !rawReaction.isEmpty {
+                    guard let normalized = ChatMessageReaction.normalize(rawReaction) else { break }
+                    onMessageFeedback(messageID, normalized)
+                } else {
+                    onMessageFeedback(messageID, nil)
+                }
             }
         case "choiceDecision":
             if let value = body["value"] as? [String: Any],
@@ -1154,6 +1158,22 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             guard let self, self.webView === webView, self.documentID == document else { return }
             if error != nil || value as? Bool != true { recover(from: error ?? WKError(.javaScriptExceptionOccurred)) }
         })
+    }
+
+    private struct ReactionMenuOption {
+        let reaction: ChatMessageReaction
+        let title: String
+        let symbol: String
+    }
+
+    private static func reactionMenuOptions() -> [ReactionMenuOption] {
+        [
+            .init(reaction: .thumbsUp, title: String(localized: "赞成", bundle: AppLanguage.resourceBundle), symbol: "hand.thumbsup"),
+            .init(reaction: .heart, title: String(localized: "喜欢", bundle: AppLanguage.resourceBundle), symbol: "heart"),
+            .init(reaction: .thumbsDown, title: String(localized: "不太对", bundle: AppLanguage.resourceBundle), symbol: "hand.thumbsdown"),
+            .init(reaction: .spark, title: String(localized: "有启发", bundle: AppLanguage.resourceBundle), symbol: "sparkles"),
+            .init(reaction: .smile, title: String(localized: "开心", bundle: AppLanguage.resourceBundle), symbol: "face.smiling"),
+        ]
     }
 
     static func copyTextToPasteboard(_ text: String) {
@@ -1384,7 +1404,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             hitIsUser = region.isUser
         }
 
-        pendingMacFeedbackTarget = nil
+        pendingMacFeedbackMessageID = nil
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
         let canFeedback = !hitIsUser && !hitMessageID.isEmpty
             && (activeSnapshot?.chatFeedbackSupported != false)
@@ -1394,16 +1414,30 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             && (activeSnapshot?.messages.contains(where: { $0.id == hitMessageID && $0.role == "assistant" && $0.state == "complete" }) == true)
         let makeFeedbackMenuItem: () -> NSMenuItem? = { [weak self] in
             guard let self, canFeedback else { return nil }
-            let isLiked = activeSnapshot?.messageFeedback[hitMessageID] == "thumbs_up"
-            self.pendingMacFeedbackTarget = (hitMessageID, isLiked ? nil : "thumbs_up")
-            let item = NSMenuItem(
-                title: isLiked ? String(localized: "取消赞成", bundle: AppLanguage.resourceBundle) : String(localized: "赞成", bundle: AppLanguage.resourceBundle),
-                action: #selector(toggleMacMessageFeedback(_:)),
+            let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[hitMessageID])
+            self.pendingMacFeedbackMessageID = hitMessageID
+            let parentItem = NSMenuItem(
+                title: String(localized: "表态", bundle: AppLanguage.resourceBundle),
+                action: nil,
                 keyEquivalent: ""
             )
-            item.target = self
-            item.image = NSImage(systemSymbolName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup", accessibilityDescription: nil)
-            return item
+            parentItem.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: nil)
+            let submenu = NSMenu(title: String(localized: "表态", bundle: AppLanguage.resourceBundle))
+            for opt in Self.reactionMenuOptions() {
+                let isSelected = currentReaction == opt.reaction.rawValue
+                let item = NSMenuItem(
+                    title: opt.title,
+                    action: #selector(selectMacMessageFeedback(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = isSelected ? "" : opt.reaction.rawValue
+                item.state = isSelected ? .on : .off
+                item.image = NSImage(systemSymbolName: opt.symbol, accessibilityDescription: nil)
+                submenu.addItem(item)
+            }
+            parentItem.submenu = submenu
+            return parentItem
         }
 
         if hasNativeSelectionCopy {
@@ -1445,10 +1479,11 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         }
     }
 
-    @objc private func toggleMacMessageFeedback(_ sender: Any?) {
-        if let target = pendingMacFeedbackTarget {
-            onMessageFeedback(target.messageID, target.nextReaction)
-        }
+    @objc private func selectMacMessageFeedback(_ sender: NSMenuItem) {
+        guard let messageID = pendingMacFeedbackMessageID else { return }
+        let raw = (sender.representedObject as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextReaction = (raw?.isEmpty == false) ? ChatMessageReaction.normalize(raw) : nil
+        onMessageFeedback(messageID, nextReaction)
     }
 
     @objc private func copyMacFullMessage(_ sender: Any?) {
@@ -1486,7 +1521,7 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
             && !messageID.hasPrefix("local-")
             && !messageID.hasSuffix(":streaming")
             && (activeSnapshot?.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state == "complete" }) == true)
-        let isLiked = activeSnapshot?.messageFeedback[messageID] == "thumbs_up"
+        let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[messageID])
 
         // Pre-warm exact DOM glyph boxes while the user inspects the context menu so tapping "选择文本" activates in <1ms.
         prefetchBubbleSelectionLayout(hitID)
@@ -1494,14 +1529,21 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         return UIContextMenuConfiguration(identifier: hitID as NSString, previewProvider: nil) { [weak self] _ in
             var actions: [UIMenuElement] = []
             if canFeedback {
-                actions.append(
-                    UIAction(
-                        title: isLiked ? String(localized: "取消赞成", bundle: AppLanguage.resourceBundle) : String(localized: "赞成", bundle: AppLanguage.resourceBundle),
-                        image: UIImage(systemName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                let reactionActions = Self.reactionMenuOptions().map { opt -> UIAction in
+                    let isSelected = currentReaction == opt.reaction.rawValue
+                    return UIAction(
+                        title: opt.title,
+                        image: UIImage(systemName: opt.symbol),
+                        state: isSelected ? .on : .off
                     ) { [weak self] _ in
-                        self?.onMessageFeedback(messageID, isLiked ? nil : "thumbs_up")
+                        self?.onMessageFeedback(messageID, isSelected ? nil : opt.reaction.rawValue)
                     }
-                )
+                }
+                if #available(iOS 17.0, *) {
+                    actions.append(UIMenu(title: "", options: [.displayInline, .displayAsPalette], children: reactionActions))
+                } else {
+                    actions.append(UIMenu(title: "", options: .displayInline, children: reactionActions))
+                }
             }
             actions.append(
                 UIAction(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),

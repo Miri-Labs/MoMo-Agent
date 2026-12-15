@@ -61,6 +61,22 @@ PROACTIVE_PREFERENCES_HOT_MAX_CHARS = 1800
 ALLOWED_TARGET_FILES = frozenset({"PROACTIVE_PREFERENCES.md", "LEARNINGS.md", "USER.md"})
 ALLOWED_CATEGORIES = frozenset({"decision", "thumb", "observing"})
 
+# Reaction taxonomy:
+# - Positive learning reactions feed positive style/insight preference buckets.
+# - Negative learning reactions feed separate negative boundary buckets (strict polarity isolation).
+# - Social-only reactions (`smile`) persist and sync across devices without entering rule distillation.
+POSITIVE_LEARNING_REACTIONS = frozenset({"thumbs_up", "heart", "spark"})
+NEGATIVE_LEARNING_REACTIONS = frozenset({"thumbs_down"})
+SOCIAL_ONLY_REACTIONS = frozenset({"smile"})
+LEARNING_REACTIONS = POSITIVE_LEARNING_REACTIONS | NEGATIVE_LEARNING_REACTIONS
+SUPPORTED_MESSAGE_REACTIONS = LEARNING_REACTIONS | SOCIAL_ONLY_REACTIONS
+_REACTION_DEFAULT_SUMMARIES = {
+    "thumbs_up": "赞成助手回复",
+    "heart": "喜欢助手回复",
+    "spark": "助手回复有启发",
+    "thumbs_down": "助手回复不太对",
+}
+
 # Signal priority pyramid: higher priority may override lower priority; never vice versa.
 SIGNAL_PRIORITY = {
     "user_explicit": 100,
@@ -392,19 +408,26 @@ class ChatFeedbackSource:
             if ct and mid not in card_topic_by_mid:
                 card_topic_by_mid[mid] = ct
 
-        # Emit net-positive thumbs-up signals (strictly excluding cleared reactions).
+        # Emit net-settled learning reaction signals (strictly excluding cleared and social-only `smile` reactions).
         for mid, row in latest_reaction_event.items():
             if row["event_type"] != "reaction_set":
-                continue
-            if active_reactions.get(mid) != "thumbs_up":
                 continue
             try:
                 payload = json.loads(row["payload_json"] or "{}")
             except (ValueError, TypeError):
                 payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            event_reaction = str(row["disposition"] or payload.get("reaction") or "").strip()
+            if event_reaction not in LEARNING_REACTIONS:
+                continue
+            if active_reactions.get(mid) != event_reaction:
+                continue
             try:
                 ctx = json.loads(row["context_json"] or "{}")
             except (ValueError, TypeError):
+                ctx = {}
+            if not isinstance(ctx, dict):
                 ctx = {}
             origin = str(ctx.get("origin_kind") or "chat")
             assistant_ex = _redact_grant_tokens(str(ctx.get("assistant_excerpt") or ""))[:240]
@@ -420,13 +443,14 @@ class ChatFeedbackSource:
                 assistant_excerpt=assistant_ex,
                 user_excerpt=user_ex,
             )
+            reaction_disposition = "negative" if event_reaction in NEGATIVE_LEARNING_REACTIONS else "positive"
             signals.append(
                 FeedbackSignal(
                     source=self.name,
-                    signal_type="thumbs_up",
-                    disposition="positive",
+                    signal_type=event_reaction,
+                    disposition=reaction_disposition,
                     topic=thumb_topic,
-                    summary=assistant_ex[:120] or "赞成助手回复",
+                    summary=assistant_ex[:120] or _REACTION_DEFAULT_SUMMARIES.get(event_reaction, "赞成助手回复"),
                     reason=note,
                     context_excerpt=context_excerpt[:400],
                     created_at=created,
@@ -913,7 +937,7 @@ class FeedbackAggregator:
                 max_seq = sig.event_seq
             if sig.source == "chat" and sig.undistilled:
                 undistilled_effective += 1
-            if sig.source == "chat" and sig.signal_type == "thumbs_up":
+            if sig.source == "chat" and sig.signal_type in LEARNING_REACTIONS:
                 category = "thumb"
             elif sig.source == "chat" and sig.signal_type.startswith("choice_"):
                 category = "decision"
@@ -965,7 +989,7 @@ class FeedbackAggregator:
                 bucket_disposition = "auxiliary"
                 has_explicit = bool(explicit_reasons)
             elif category == "thumb":
-                bucket_disposition = "thumbs_up"
+                bucket_disposition = "thumbs_down" if direction == "negative" else "thumbs_up"
                 has_explicit = bool(explicit_reasons)
             elif direction == "negative":
                 has_decline_sig = any(x.signal_type == "choice_decline" for x in items_sorted)
