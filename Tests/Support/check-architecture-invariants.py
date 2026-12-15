@@ -2778,6 +2778,28 @@ def main() -> int:
         "WatchAudioSession: playback DSP must never alter Watch .default capture mode",
     )
 
+    # 39. macOS 26 SwiftUI SelectionOverlay + LazyVStack livelock & @autoreleasepool memory-leak guard:
+    #     ChatRendererView.plainTranscript uses LazyVStack; every .textSelection(.enabled) inside it
+    #     MUST be guarded with `#if !os(macOS)` so AppKit SelectionOverlay never triggers infinite
+    #     NSTextFieldCell.invalidateIntrinsicContentSize -> GraphHost.flushTransactions() loops.
+    plain_transcript_body = chat_renderer.split("private var plainTranscript: some View {", 1)[1].split(
+        "private func placeNativeChat(", 1
+    )[0]
+    unguarded_text_sel = 0
+    in_not_macos = False
+    for line in plain_transcript_body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#if !os(macOS)") or stripped.startswith("#if os(iOS)"):
+            in_not_macos = True
+        elif stripped.startswith("#endif") or stripped.startswith("#else"):
+            in_not_macos = False
+        elif ".textSelection(.enabled)" in stripped and not stripped.startswith("//") and not in_not_macos:
+            unguarded_text_sel += 1
+    check(
+        unguarded_text_sel == 0,
+        f"ChatRendererView.swift: plainTranscript must guard all .textSelection(.enabled) inside #if !os(macOS) to prevent macOS 26 LazyVStack SelectionOverlay RunLoop livelock and unbounded @autoreleasepool leak (found {unguarded_text_sel} unguarded)",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
