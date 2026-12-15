@@ -267,4 +267,5 @@
     <string name="learned_pref_reload">Reload</string>
     <string name="learned_pref_empty">No learned preferences yet</string>
     <string name="learned_pref_filter_empty">No preferences in this category</string>
+    <string name="learned_pref_action_failed">Action could not be completed</string>
 </resources>

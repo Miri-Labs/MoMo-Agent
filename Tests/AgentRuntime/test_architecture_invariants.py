@@ -238,6 +238,74 @@ def build(self, workspace):
         self.assertTrue(INV._find_unsafe_add_dir_violations(buggy, "backends/agy/x.py"))
         self.assertEqual(INV._find_unsafe_add_dir_violations(clean, "backends/agy/x.py"), [])
 
+    def test_chat_feedback_ast_and_js_invariants_are_falsifiable(self) -> None:
+        # 1. Hot-injected Python assignment check rejects comments and requires actual literal membership.
+        comment_only = '# hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\nhot_injected = {"USER.md"}\n'
+        self.assertEqual(INV._ast_extract_assigned_string_set(comment_only, "hot_injected"), {"USER.md"})
+        valid_py = 'hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\n'
+        self.assertEqual(
+            INV._ast_extract_assigned_string_set(valid_py, "hot_injected"),
+            {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"},
+        )
+
+        # 2. JS/TS momoMemoryPromptBlock check handles TS object params and rejects commented-out readMd calls.
+        buggy_js = """
+        // readMd('LEARNINGS.md', 8000)
+        export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {}): string {
+            const a = readMd('USER.md', 2400);
+            // const b = readMd('LEARNINGS.md', 8000);
+            if (['USER.MD'].includes(entry.name.toUpperCase())) return '';
+        }
+        """
+        r_bug, e_bug = INV._extract_js_momo_memory_hot_files(buggy_js)
+        self.assertEqual(r_bug, {"USER.md"})
+        self.assertEqual(e_bug, {"USER.MD"})
+
+        # 3. list_learned_preferences AST check survives reordering/length growth and rejects writes.
+        reordered_ok = (
+            "def list_learned_preferences(data_dir):\n"
+            + ("    _pad = 1\n" * 120)
+            + "    conn = _open_conversation_db(data_dir, readonly=True)\n"
+            + "    return conn.execute('SELECT * FROM feedback_learned_rules').fetchall()\n"
+        )
+        self.assertEqual(
+            INV._find_list_learned_preferences_read_only_violations(
+                reordered_ok,
+                "# comment mentioning mark_feedback_distilled is fine\ndef synth(): return 1\n",
+                "from chat_feedback_store import list_learned_preferences\n",
+            ),
+            [],
+        )
+        buggy_rw = (
+            "def list_learned_preferences(data_dir):\n"
+            "    conn = _open_conversation_db(data_dir, readonly=False)\n"
+            "    sync_user_markdown_deletions(data_dir)\n"
+            "    return []\n"
+        )
+        rw_violations = INV._find_list_learned_preferences_read_only_violations(
+            buggy_rw,
+            "def synth(): mark_feedback_distilled('/tmp')\n",
+            "pass\n",
+        )
+        self.assertGreaterEqual(len(rw_violations), 4, rw_violations)
+
+        # 4. android-bridge.js IGNORED_EVENTS parser rejects comment-only mentions.
+        buggy_bridge = """
+        // 'bubbleRegions', 'pressedBubble', 'syncEntryScroll'
+        const IGNORED_EVENTS = new Set(['pressedBubble']);
+        """
+        ev_bug, plat_bug = INV._extract_js_ignored_events(buggy_bridge)
+        self.assertEqual(ev_bug, {"pressedBubble"})
+        self.assertFalse(plat_bug)
+
+        ok_bridge = """
+        document.documentElement.dataset.platform = 'android';
+        const IGNORED_EVENTS = new Set(['bubbleRegions', 'pressedBubble', 'syncEntryScroll']);
+        """
+        ev_ok, plat_ok = INV._extract_js_ignored_events(ok_bridge)
+        self.assertEqual(ev_ok, {"bubbleRegions", "pressedBubble", "syncEntryScroll"})
+        self.assertTrue(plat_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

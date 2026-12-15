@@ -508,25 +508,32 @@ class ConversationStore(
 
     private suspend fun refreshFeedbackIncremental() {
         try {
-            val snap = withContext(Dispatchers.IO) {
-                api.fetchConversationFeedback(connection, credential, afterTs = feedbackServerTs)
-            }
-            _state.update { current ->
-                val nextFeedback = current.messageFeedback.toMutableMap()
-                snap.messageFeedback.forEach { (id, reaction) ->
-                    if (id !in pendingFeedbackMutations) nextFeedback[id] = reaction
+            repeat(10) {
+                val cursorBefore = feedbackServerTs
+                val snap = withContext(Dispatchers.IO) {
+                    api.fetchConversationFeedback(connection, credential, afterTs = cursorBefore)
                 }
-                snap.clearedMessageIDs.forEach { id ->
-                    if (id !in pendingFeedbackMutations) nextFeedback.remove(id)
+                _state.update { current ->
+                    val nextFeedback = current.messageFeedback.toMutableMap()
+                    snap.messageFeedback.forEach { (id, reaction) ->
+                        if (id !in pendingFeedbackMutations) nextFeedback[id] = reaction
+                    }
+                    snap.clearedMessageIDs.forEach { id ->
+                        if (id !in pendingFeedbackMutations) nextFeedback.remove(id)
+                    }
+                    val nextChoices = current.choiceStates.toMutableMap()
+                    snap.choiceStates.forEach { (key, state) ->
+                        if (key !in pendingChoiceMutations) nextChoices[key] = state
+                    }
+                    current.copy(messageFeedback = nextFeedback, choiceStates = nextChoices)
                 }
-                val nextChoices = current.choiceStates.toMutableMap()
-                snap.choiceStates.forEach { (key, state) ->
-                    if (key !in pendingChoiceMutations) nextChoices[key] = state
+                snap.serverTs?.let { ts ->
+                    feedbackServerTs = maxOf(feedbackServerTs ?: 0.0, ts)
                 }
-                current.copy(messageFeedback = nextFeedback, choiceStates = nextChoices)
-            }
-            snap.serverTs?.let { ts ->
-                feedbackServerTs = maxOf(feedbackServerTs ?: 0.0, ts)
+                val nextTs = snap.serverTs
+                if (!snap.hasMore || nextTs == null || nextTs <= (cursorBefore ?: -1.0)) {
+                    return
+                }
             }
         } catch (error: CancellationException) {
             throw error
@@ -592,14 +599,18 @@ class ConversationStore(
             val snapshot = withContext(Dispatchers.IO) { api.conversationSnapshot(connection, credential) }
             var resolvedFeedbackCap: Boolean? = null
             if (!chatFeedbackCapabilityChecked) {
-                val caps = withContext(Dispatchers.IO) {
-                    runCatching { api.capabilities(connection, credential) }.getOrNull()
-                }
-                if (caps != null) {
+                if (snapshot.feedbackServerTs != null) {
+                    // Snapshot already proves chat_feedback support; skip serial /capabilities RTT (§5).
                     chatFeedbackCapabilityChecked = true
-                    resolvedFeedbackCap = caps.features.chatFeedback == true
-                } else if (snapshot.feedbackServerTs != null) {
                     resolvedFeedbackCap = true
+                } else {
+                    val caps = withContext(Dispatchers.IO) {
+                        runCatching { api.capabilities(connection, credential) }.getOrNull()
+                    }
+                    if (caps != null) {
+                        chatFeedbackCapabilityChecked = true
+                        resolvedFeedbackCap = caps.features.chatFeedback == true
+                    }
                 }
             }
             snapshot.feedbackServerTs?.let { ts ->

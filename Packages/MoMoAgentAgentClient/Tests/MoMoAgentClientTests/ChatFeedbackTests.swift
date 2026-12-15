@@ -456,6 +456,72 @@ final class ChatFeedbackTests: XCTestCase {
         let req = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "GET")
         XCTAssertTrue(req?.url?.query?.contains("after_ts=1734169500") == true)
     }
+
+    func testZeroWatermarkSkipsEmptyReopenPollAndCatchesUpWhenFirstFeedbackArrives() async throws {
+        let wire = FeedbackTestWire()
+        let (store, file, client, connection) = try await makeStore(wire)
+
+        // Initial session with zero feedback anywhere on server -> feedbackServerTs == 0.0.
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-old-z1", "seq": 1, "role": "assistant", "content": "旧消息", "created_at": 1734169100.0],
+                ["id": "assistant-new-z2", "seq": 2, "role": "assistant", "content": "较新消息", "created_at": 1734169200.0]
+            ],
+            hasMore: false,
+            messageFeedback: [:],
+            feedbackServerTs: 0.0
+        )
+        await store.catchUpInbox()
+        XCTAssertEqual(store.feedbackServerTs, 0.0)
+        store.background()
+
+        // Cold reopen with retained message outside snapshot window, server still has zero feedback (0.0).
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        defer { reopened.background() }
+        XCTAssertEqual(reopened.feedbackServerTs, 0.0)
+
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-new-z2", "seq": 2, "role": "assistant", "content": "较新消息", "created_at": 1734169200.0],
+                ["id": "assistant-new-z3", "seq": 3, "role": "assistant", "content": "最新消息", "created_at": 1734169300.0]
+            ],
+            hasMore: true,
+            messageFeedback: [:],
+            feedbackServerTs: 0.0
+        )
+        _ = try await reopened.refreshInboxInBackground()
+        try? await Task.sleep(for: .milliseconds(80))
+        let zeroPollCount = await wire.countRequests(matching: "/momo/v1/conversation/feedback", method: "GET")
+        XCTAssertEqual(zeroPollCount, 0, "Zero-feedback cold reopen must not trigger wasted empty /feedback poll")
+
+        // Now another device reacts to retained assistant-old-z1 -> watermark advances from 0.0 to 1734169800.0.
+        await wire.seedSnapshot(
+            messages: [
+                ["id": "assistant-new-z2", "seq": 2, "role": "assistant", "content": "较新消息", "created_at": 1734169200.0],
+                ["id": "assistant-new-z3", "seq": 3, "role": "assistant", "content": "最新消息", "created_at": 1734169300.0]
+            ],
+            hasMore: true,
+            messageFeedback: [:],
+            feedbackServerTs: 1734169800.0
+        )
+        await wire.setIncrementalFeedback(
+            messageFeedback: ["assistant-old-z1": "thumbs_up"],
+            clearedMessageIDs: [],
+            choiceStates: [:],
+            serverTs: 1734169800.0
+        )
+        _ = try await reopened.refreshInboxInBackground()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if reopened.messageFeedback["assistant-old-z1"] == "thumbs_up" && reopened.feedbackServerTs == 1734169800.0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(reopened.messageFeedback["assistant-old-z1"], "thumbs_up")
+        XCTAssertEqual(reopened.feedbackServerTs, 1734169800.0)
+    }
 }
 
 private actor FeedbackTestWire: AgentTransport {

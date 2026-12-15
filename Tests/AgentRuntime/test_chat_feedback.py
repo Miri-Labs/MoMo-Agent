@@ -2181,6 +2181,869 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?limit=abc"))
         self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/conversation/feedback?after_ts=1&extra=1"))
 
+    def test_pr339_reading_todo_feedback_terminal_state_and_completed_weight(self) -> None:
+        from interest_reading import InterestReadingStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            now = 1734300000.0
+            day1 = now - 2 * 86400
+            day2 = now - 86400
+            ir = InterestReadingStore(data)
+            with closing(ir._connect()) as conn, conn:
+                # 1. Completed then cleaned up (completed=1 AND dismissed=1): MUST NOT be classified as todo_dismissed.
+                conn.execute(
+                    """INSERT INTO today_todos(id, day, category, title, source, status, completed, dismissed, created_at)
+                       VALUES('t_cleanup','2026-12-13','work','发周报','chat','confirmed',1,1,?)""",
+                    (day1,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-13','t_cleanup','work','发周报','chat','completed',?)""",
+                    (day1 + 10,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-14','t_cleanup','work','发周报','chat','dismissed',?)""",
+                    (day2 + 10,),
+                )
+
+                # 2. Dismissed then reopened (completed=0 AND dismissed=0): old dismissed row MUST NOT leak as negative.
+                conn.execute(
+                    """INSERT INTO today_todos(id, day, category, title, source, status, completed, dismissed, created_at)
+                       VALUES('t_reopen','2026-12-13','work','补录设计稿','chat','confirmed',0,0,?)""",
+                    (day1,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-13','t_reopen','work','补录设计稿','chat','dismissed',?)""",
+                    (day1 + 20,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-14','t_reopen','work','补录设计稿','chat','renewed',?)""",
+                    (day2 + 20,),
+                )
+
+                # 3. Multiple transitions on same active item -> ROW_NUMBER emits only the latest transition once.
+                conn.execute(
+                    """INSERT INTO today_todos(id, day, category, title, source, status, completed, dismissed, created_at)
+                       VALUES('t_multi','2026-12-13','work','联调接口','chat','confirmed',0,0,?)""",
+                    (day1,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-13','t_multi','work','联调接口','chat','confirmed',?)""",
+                    (day1 + 30,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-14','t_multi','work','联调接口','chat','delegated',?)""",
+                    (day2 + 30,),
+                )
+
+                # 4. Genuine dismiss (dismissed=1 AND completed=0) -> negative todo_dismissed.
+                conn.execute(
+                    """INSERT INTO today_todos(id, day, category, title, source, status, completed, dismissed, created_at)
+                       VALUES('t_dismiss','2026-12-14','life','琐碎提醒','chat','suggested',0,1,?)""",
+                    (day2,),
+                )
+                conn.execute(
+                    """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                       VALUES('2026-12-14','t_dismiss','life','琐碎提醒','chat','dismissed',?)""",
+                    (day2 + 40,),
+                )
+
+                # 5. Completed todos (completed=1 AND dismissed=0) across 3 items / 2 days -> neutral low-weight,
+                #    never promoted as a positive category preference for todo:work.
+                for idx_c, ts_c in enumerate((day1 + 50, day1 + 60, day2 + 50)):
+                    tid = f"t_done_{idx_c}"
+                    conn.execute(
+                        """INSERT INTO today_todos(id, day, category, title, source, status, completed, dismissed, created_at)
+                           VALUES(?,'2026-12-14','work',?,'chat','confirmed',1,0,?)""",
+                        (tid, f"完成事项{idx_c}", ts_c),
+                    )
+                    conn.execute(
+                        """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
+                           VALUES('2026-12-14',?,'work',?,'chat','completed',?)""",
+                        (tid, f"完成事项{idx_c}", ts_c),
+                    )
+
+            sigs = chat_feedback.ReadingTodoFeedbackSource().collect(
+                data, since_ts=now - 7 * 86400, now_ts=now
+            )
+            by_summary = {s.summary: s for s in sigs}
+            self.assertNotIn("发周报", by_summary, "completed=1 AND dismissed=1 cleanup must not emit any preference signal")
+            self.assertEqual(by_summary["补录设计稿"].signal_type, "todo_renewed")
+            self.assertEqual(by_summary["补录设计稿"].disposition, "positive")
+            multi_sigs = [s for s in sigs if s.summary == "联调接口"]
+            self.assertEqual(len(multi_sigs), 1, "Multiple transitions on same item_id must not double-count")
+            self.assertEqual(multi_sigs[0].signal_type, "todo_delegated")
+            self.assertEqual(by_summary["琐碎提醒"].signal_type, "todo_dismissed")
+            self.assertEqual(by_summary["琐碎提醒"].disposition, "negative")
+            done_sigs = [s for s in sigs if s.signal_type == "todo_completed"]
+            self.assertEqual(len(done_sigs), 3)
+            self.assertTrue(all(s.disposition == "neutral" and s.weight <= 0.25 for s in done_sigs))
+
+            report = chat_feedback.FeedbackAggregator().aggregate(sigs, now_ts=now)
+            done_buckets = [b for b in report.auxiliary_signals if b.topic == "todo_completed:work"]
+            self.assertEqual(len(done_buckets), 1)
+            self.assertFalse(done_buckets[0].promotion_eligible, "completed must never promote as a category preference")
+            pos_work_buckets = [b for b in report.auxiliary_signals if b.topic == "todo:work" and b.direction == "positive"]
+            self.assertEqual(len(pos_work_buckets), 1)
+            self.assertEqual(pos_work_buckets[0].hit_count, 2, "Only t_reopen and t_multi count toward todo:work")
+
+    def test_blocking1_commonmark_parser_differential_and_host_action_confirm_id(self) -> None:
+        from backends.agy.policies import EscalationRecord, format_escalations_as_momo_choices
+        from conversation_store import _resolve_server_card_kind
+        from momo_choices_parser import extract_momo_choices_blocks
+
+        esc = EscalationRecord(
+            tool_name="Bash",
+            kind="shell",
+            title="rm -rf /tmp/demo",
+            reason="删除工作区外路径",
+            command_or_path="rm -rf /tmp/demo",
+            grant_id="a1b2c3d4e5f6",
+        )
+        host_card_md = format_escalations_as_momo_choices([esc])
+        host_specs = extract_momo_choices_blocks(host_card_md)
+        self.assertEqual(len(host_specs), 1)
+        host_id = host_specs[0].get("id") or ""
+        self.assertTrue(host_id.startswith("action-confirm-"), host_specs[0])
+        self.assertNotIn("a1b2c3d4e5f6", host_id, "Card ID must hash grant_id rather than exposing raw token")
+
+        # 1. Outer 4-backtick block wrapping a ```momo-choices example before a host card:
+        #    CommonMark scanner skips the inner example so only the real host card is card-0.
+        outer_four_ticks = (
+            "示例写法：\n"
+            "````markdown\n"
+            "```momo-choices\n"
+            '{"kind":"decision","title":"示例卡片","reply":"示例"}\n'
+            "```\n"
+            "````\n\n"
+            + host_card_md
+        )
+        parsed_outer = extract_momo_choices_blocks(outer_four_ticks)
+        self.assertEqual(len(parsed_outer), 1)
+        self.assertEqual(parsed_outer[0]["kind"], "action_confirm")
+        # Even if a buggy client sends positional card-0 and spoofed client_kind="decision", server resolves action_confirm.
+        self.assertEqual(
+            _resolve_server_card_kind(
+                outer_four_ticks,
+                card_key="card-0",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+
+        # 2. 4-space indented code block before a host card (no explicit id on legacy host card):
+        legacy_host_no_id = (
+            "```momo-choices\n"
+            '{"kind":"action_confirm","title":"是否确认继续？","options":[{"label":"允许","reply":"我确认授权执行这一项：[#a1b2c3d4e5f6] rm"}]}\n'
+            "```"
+        )
+        indented_example = (
+            "    ```momo-choices\n"
+            '    {"kind":"decision","title":"缩进示例","reply":"示例"}\n'
+            "    ```\n\n"
+            + legacy_host_no_id
+        )
+        parsed_indented = extract_momo_choices_blocks(indented_example)
+        self.assertEqual(len(parsed_indented), 1)
+        self.assertEqual(parsed_indented[0]["kind"], "action_confirm")
+        self.assertEqual(
+            _resolve_server_card_kind(
+                indented_example,
+                card_key="card-0",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+
+        # 3. Invalid non-card JSON block before a host card must NOT shift positional card-0 index.
+        non_card_before = (
+            "```momo-choices\n"
+            '{"not_a_card": true}\n'
+            "```\n\n"
+            + legacy_host_no_id
+        )
+        self.assertEqual(len(extract_momo_choices_blocks(non_card_before)), 1)
+        self.assertEqual(
+            _resolve_server_card_kind(
+                non_card_before,
+                card_key="card-0",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+
+        # 4. Blockquoted momo-choices renders as card-0 in marked.js and must parse identically in Python.
+        blockquoted = (
+            "> ```momo-choices\n"
+            '> {"kind":"action_confirm","title":"引用确认","options":[{"label":"允许","reply":"我确认授权执行这一项：[#a1b2c3d4e5f6] rm"}]}\n'
+            "> ```"
+        )
+        bq_blocks = extract_momo_choices_blocks(blockquoted)
+        self.assertEqual(len(bq_blocks), 1)
+        self.assertEqual(bq_blocks[0]["kind"], "action_confirm")
+
+        # 5. Honest client_kind="action_confirm" is NEVER downgraded even if message has only a decision card,
+        #    and action-confirm-* card_key always fails closed to action_confirm.
+        benign_decision = '```momo-choices\n{"kind":"decision","title":"要推进吗","reply":"推进"}\n```'
+        self.assertEqual(
+            _resolve_server_card_kind(
+                benign_decision,
+                card_key="card-0",
+                card_id=None,
+                client_kind="action_confirm",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+        self.assertEqual(
+            _resolve_server_card_kind(
+                benign_decision,
+                card_key="action-confirm-deadbeef1234",
+                card_id=None,
+                client_kind="decision",
+                reply_text="",
+            ),
+            "action_confirm",
+        )
+
+        # 6. Direct cross-runtime parity against real vendor/marked.js + chat-core.js when node is available.
+        import shutil
+        import subprocess
+
+        if shutil.which("node"):
+            cases = [outer_four_ticks, indented_example, non_card_before, blockquoted, host_card_md]
+            js_probe = (
+                "const fs=require('fs'), vm=require('vm'), path=require('path');"
+                "const web=path.join(process.cwd(),'Apps/iPhoneApp/Features/Assistant/Rendering/Web');"
+                "const iso=vm.createContext({Intl,console});"
+                "vm.runInContext(fs.readFileSync(path.join(web,'vendor/marked.js'),'utf8'),iso);"
+                "vm.runInContext(fs.readFileSync(path.join(web,'chat-core.js'),'utf8'),iso);"
+                "const decode=s=>s.replace(/&quot;/g,'\"').replace(/&#39;/g,\"'\").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');"
+                "const inputs=JSON.parse(fs.readFileSync(0,'utf8'));"
+                "const out=inputs.map(md=>{"
+                "  const html=iso.marked.parse(md);"
+                "  const re=/<pre><code class=\"language-momo-choices\">([\\s\\S]*?)<\\/code><\\/pre>/g;"
+                "  const specs=[]; let m;"
+                "  while((m=re.exec(html))!==null){const s=iso.MoMoChatCore.parseChoiceSpec(decode(m[1])); if(s) specs.push(s.kind);}"
+                "  return specs;"
+                "});"
+                "process.stdout.write(JSON.stringify(out));"
+            )
+            proc = subprocess.run(
+                ["node", "-e", js_probe],
+                input=json.dumps(cases),
+                text=True,
+                capture_output=True,
+                cwd=str(ROOT),
+                check=True,
+            )
+            js_kinds = json.loads(proc.stdout)
+            py_kinds = [
+                [str(spec.get("kind") or "choice").strip().lower() for spec in extract_momo_choices_blocks(md)]
+                for md in cases
+            ]
+            self.assertEqual(py_kinds, js_kinds, "Python CommonMark scanner must match vendor/marked.js + chat-core.js 1:1")
+
+    def test_blocking2_life_pulse_excludes_action_confirm_redacts_grants_and_batches_in(self) -> None:
+        from backends.agy.policies import EscalationRecord, format_escalations_as_momo_choices
+        import life_pulse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            now = 1734300000.0
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                esc = EscalationRecord(
+                    tool_name="Bash",
+                    kind="shell",
+                    title="rm -rf /tmp/secret-dir",
+                    reason="删除外部目录",
+                    command_or_path="rm -rf /tmp/secret-dir",
+                    grant_id="a1b2c3d4e5f6",
+                )
+                host_card_md = format_escalations_as_momo_choices([esc])
+                grant_reply = f"{_CONFIRM_PREFIX}[#a1b2c3d4e5f6] rm -rf /tmp/secret-dir"
+
+                # Batching test: seed 480 earlier proactive messages (> 450 SQLite chunk boundary) first so
+                # asst-grant-1 and asst-org-2 stay in the most recent `limit=40` tail.
+                with store.db:
+                    for i in range(480):
+                        store.db.execute(
+                            "INSERT INTO messages(id, role, content, created_at, run_id, source_key) VALUES(?,?,?,?,?,?)",
+                            (f"asst-bulk-{i}", "assistant", f"常规简报 {i}", now - 5000 + i, f"run_proactive_bulk_{i}", f"superagent:bulk_{i}"),
+                        )
+
+                # Proactive message 1: has host action_confirm card + recorded chat_choice_states + user grant reply.
+                with store.db:
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, run_id, source_key) VALUES(?,?,?,?,?,?)",
+                        ("asst-grant-1", "assistant", f"发现需要清理目录：\n{host_card_md}", now - 600, "run_proactive_grant1", "superagent:grant1"),
+                    )
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, run_id, source_key) VALUES(?,?,?,?,?,?)",
+                        ("user-grant-reply-1", "user", grant_reply, now - 590, "run_momo_grant1", None),
+                    )
+                store.record_choice_decision(
+                    "op-grant-1",
+                    "asst-grant-1",
+                    "action-confirm-test1",
+                    card_kind="action_confirm",
+                    card_title="确认执行",
+                    disposition="proceed",
+                    selected_labels=["允许执行：rm -rf /tmp/secret-dir"],
+                    reply_message_id="user-grant-reply-1",
+                    reply_text=grant_reply,
+                    send_reply=True,
+                    now=now - 589,
+                )
+
+                # Proactive message 2: organic decision card whose Pass 1 reply happens to contain a raw grant token.
+                organic_card = '```momo-choices\n{"kind":"decision","title":"整理会议纪要","reply":"帮我整理纪要"}\n```'
+                with store.db:
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, run_id, source_key) VALUES(?,?,?,?,?,?)",
+                        ("asst-org-2", "assistant", f"要整理纪要吗？\n{organic_card}", now - 500, "run_proactive_org2", "superagent:org2"),
+                    )
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, run_id, source_key) VALUES(?,?,?,?,?,?)",
+                        ("user-org-reply-2", "user", "帮我整理纪要 [#deadbeef1234] 顺便发我", now - 490, "run_momo_org2", None),
+                    )
+                    store.db.execute("INSERT OR REPLACE INTO reads(device, through_seq) VALUES('local', 999999)")
+            finally:
+                store.db.close()
+
+            records = life_pulse.compute_proactive_engagement_records(data, now_ts=now, lookback_days=7, limit=40)
+            self.assertGreaterEqual(len(records), 2)
+            by_id = {r["message_id"]: r for r in records}
+            grant_rec = by_id["asst-grant-1"]
+            self.assertNotEqual(grant_rec["engagement"], "proceeded", "Host action_confirm card must not record as proceeded")
+            self.assertIsNone(grant_rec.get("choice_disposition"))
+            self.assertIsNone(grant_rec.get("user_reply_excerpt"))
+
+            fb = life_pulse.compute_proactive_engagement_feedback(data, now_ts=now, lookback_days=7)
+            prompt_text = "\n".join(life_pulse.format_proactive_feedback_lines(fb))
+            self.assertNotIn("a1b2c3d4e5f6", prompt_text)
+            self.assertNotIn("deadbeef1234", prompt_text)
+            self.assertNotIn(_CONFIRM_PREFIX, prompt_text)
+            self.assertNotIn("/tmp/secret-dir", prompt_text)
+
+    def test_blocking3_markdown_write_failure_rolls_back_db_without_false_tombstone(self) -> None:
+        from momo_memory import MoMoMemory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            now = 1734300000.0
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            store.db.close()
+
+            # Mark LEARNINGS.md deleted in notebook metadata so read_modify_write_notebook returns ok=False.
+            mem = MoMoMemory(data)
+            mem.write_notebook("LEARNINGS.md", "# MoMo 学习日志\n\n## 学到的偏好\n<!-- momo-fb:start -->\n<!-- momo-fb:end -->\n", mode="replace")
+            mem.remove_notebook(path="LEARNINGS.md", user_initiated=True)
+
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_preference_proposals(
+                           id, rule_text, target_file, category, source_tag, evidence_quote,
+                           signature, status, source_priority, bucket_topic, evidence_seqs_json, created_at
+                       ) VALUES('prop_fail','所有方案对比优先表格','LEARNINGS.md','thumb','来自点赞','quote',
+                                ?, 'pending', 40, 'thumb:chat:research:table', '{"chat:1":"2026-12-14"}', ?)""",
+                    (chat_feedback.rule_signature("LEARNINGS.md", "所有方案对比优先表格"), now),
+                )
+
+            # 1. decide_preference_proposal must fail (never return ok=True) and roll back SQLite cleanly.
+            with self.assertRaises(chat_feedback.PreferencePersistenceError):
+                chat_feedback.decide_preference_proposal(data, "prop_fail", "approve", now_ts=now + 10)
+
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                prop_status = cdb.execute("SELECT status FROM feedback_preference_proposals WHERE id='prop_fail'").fetchone()[0]
+                active_cnt = cdb.execute("SELECT COUNT(*) FROM feedback_learned_rules WHERE status='active'").fetchone()[0]
+            self.assertEqual(prop_status, "pending", "Proposal must roll back to pending on Markdown write failure")
+            self.assertEqual(active_cnt, 0, "No orphan active rule may be committed when Markdown write fails")
+
+            # Subsequent sync_user_markdown_deletions must NOT revoke or write any tombstone.
+            sync_res = chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 20)
+            self.assertEqual(sync_res["revoked"], 0)
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 0)
+
+            # 2. _upsert_active_rule must return "" and leave DB untouched when Markdown write fails.
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb:
+                rid_fail = chat_feedback.FeedbackConsolidator._upsert_active_rule(
+                    cdb,
+                    data,
+                    sig=chat_feedback.rule_signature("LEARNINGS.md", "禁止主动推送周报"),
+                    rule_text="禁止主动推送周报",
+                    target_file="LEARNINGS.md",
+                    category="decision",
+                    source_tag="来自明确拒绝",
+                    evidence_quote="周报我自己整理",
+                    now_ts=now + 30,
+                )
+                self.assertEqual(rid_fail, "")
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_learned_rules").fetchone()[0], 0)
+
+            # 3. edit_learned_preference & revoke_learned_preference(restore=True) also roll back on Markdown failure.
+            # Seed an existing active rule + revoked rule against LEARNINGS.md while it is deleted.
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_learned_rules(
+                           id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                           hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at
+                       ) VALUES('r_edit', ?, '原规则文本', 'LEARNINGS.md', 'thumb', 'active', '来自点赞', '',
+                                2, 2, ?, 0, 40, ?, ?)""",
+                    (chat_feedback.rule_signature("LEARNINGS.md", "原规则文本"), now, now, now),
+                )
+                cdb.execute(
+                    """INSERT INTO feedback_learned_rules(
+                           id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                           hit_count, distinct_days, last_evidenced_at, user_edited, source_priority, created_at, updated_at
+                       ) VALUES('r_rev', ?, '被撤销规则', 'LEARNINGS.md', 'thumb', 'revoked', '来自点赞', '',
+                                2, 2, ?, 0, 40, ?, ?)""",
+                    (chat_feedback.rule_signature("LEARNINGS.md", "被撤销规则"), now, now, now),
+                )
+            with self.assertRaises(chat_feedback.PreferencePersistenceError):
+                chat_feedback.edit_learned_preference(data, "r_edit", "修改后的规则文本", now_ts=now + 40)
+            with self.assertRaises(chat_feedback.PreferencePersistenceError):
+                chat_feedback.revoke_learned_preference(data, "r_rev", restore=True, now_ts=now + 50)
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                self.assertEqual(cdb.execute("SELECT rule_text FROM feedback_learned_rules WHERE id='r_edit'").fetchone()[0], "原规则文本")
+                self.assertEqual(cdb.execute("SELECT status FROM feedback_learned_rules WHERE id='r_rev'").fetchone()[0], "revoked")
+
+    def test_blocking4_feedback_since_multi_table_cursor_ties_and_non_finite_after_ts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                # 1. Exact reproduction from review: 5 reactions (101..105) + 1 choice (200) at limit=2.
+                mids = []
+                for idx in range(1, 6):
+                    _, aid = _seed_messages(store, now=50.0 + idx)
+                    mids.append(aid)
+                    store.record_message_feedback(f"op-rx-{idx}", aid, "thumbs_up", now=100.0 + idx)
+                _, cid = _seed_messages(store, now=60.0)
+                store.record_choice_decision(
+                    "op-ch-1",
+                    cid,
+                    "card-0",
+                    disposition="decline",
+                    card_title="测试卡片",
+                    now=200.0,
+                )
+
+                seen_rx: dict[str, str] = {}
+                seen_ch: dict[str, dict] = {}
+                cursor = 100.0
+                pages = 0
+                while True:
+                    page = store.feedback_since(after_ts=cursor, limit=2)
+                    pages += 1
+                    seen_rx.update(page["message_feedback"])
+                    seen_ch.update(page["choice_states"])
+                    self.assertGreater(page["server_ts"], cursor)
+                    cursor = page["server_ts"]
+                    if not page["has_more"]:
+                        break
+                    self.assertLess(pages, 10)
+                self.assertEqual(set(seen_rx.keys()), set(mids), "No reaction may be skipped across multi-table pages")
+                self.assertIn(f"{cid}:card-0", seen_ch, "Choice at ts=200 must arrive on final page")
+                self.assertEqual(cursor, 200.0)
+
+                # 2. Tie timestamps at truncation boundary (301, 302, 302, 305) AND all-same tie group (400, 400, 400, 405).
+                tie_mids = []
+                for idx, ts in enumerate((301.0, 302.0, 302.0, 305.0, 400.0, 400.0, 400.0, 405.0)):
+                    _, aid = _seed_messages(store, now=70.0 + idx)
+                    tie_mids.append(aid)
+                    store.record_message_feedback(f"op-tie-{idx}", aid, "thumbs_up", now=ts)
+
+                collected_ties: set[str] = set()
+                cur = 300.0
+                for _ in range(10):
+                    p = store.feedback_since(after_ts=cur, limit=2)
+                    collected_ties.update(p["message_feedback"].keys())
+                    self.assertGreater(p["server_ts"], cur)
+                    cur = p["server_ts"]
+                    if not p["has_more"]:
+                        break
+                self.assertEqual(collected_ties, set(tie_mids), "All tied-timestamp reactions must be delivered without skips")
+
+                # 3. wire_json refuses NaN / Infinity (RFC 8259 strict JSON).
+                with self.assertRaises(ValueError):
+                    ProductStore.wire_json({"server_ts": float("inf")})
+                with self.assertRaises(ValueError):
+                    ProductStore.wire_json({"server_ts": float("nan")})
+            finally:
+                store.db.close()
+
+    def test_hard1_ensure_chat_feedback_schema_cached_across_five_opens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            # First create the conversation DB via _open_conversation_db(readonly=False), then open 4 more times.
+            ddl_counts: list[int] = []
+            for _ in range(5):
+                statements: list[str] = []
+                conn = chat_feedback._open_conversation_db(data, readonly=False)
+                assert conn is not None
+                with closing(conn):
+                    # Verify schema already exists cleanly.
+                    self.assertTrue(chat_feedback._table_exists(conn, "chat_feedback_events"))
+                # Now trace a second connection through ensure_chat_feedback_schema directly to count DDL/PRAGMA queries.
+                db_path = data / "runtime" / "conversation.sqlite"
+                traced = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    traced.set_trace_callback(statements.append)
+                    from conversation_store import ensure_chat_feedback_schema
+
+                    ensure_chat_feedback_schema(traced, db_path=db_path)
+                finally:
+                    traced.close()
+                ddl_or_pragma = [
+                    s for s in statements
+                    if "CREATE TABLE" in s.upper() or "PRAGMA TABLE_INFO" in s.upper()
+                ]
+                ddl_counts.append(len(ddl_or_pragma))
+            # Because _open_conversation_db initialized & cached on open #1, all 5 subsequent traced checks run 0 DDL/PRAGMA!
+            self.assertEqual(ddl_counts, [0, 0, 0, 0, 0])
+
+            # Also verify a brand-new DB executes DDL ONLY on call 1 out of 5 consecutive ensure_chat_feedback_schema calls.
+            fresh_db = data / "runtime" / "fresh_conv.sqlite"
+            per_call_ddl: list[int] = []
+            for _ in range(5):
+                stmts: list[str] = []
+                c = sqlite3.connect(str(fresh_db), timeout=5.0)
+                try:
+                    c.set_trace_callback(stmts.append)
+                    from conversation_store import ensure_chat_feedback_schema
+
+                    ensure_chat_feedback_schema(c, db_path=fresh_db)
+                finally:
+                    c.close()
+                per_call_ddl.append(
+                    sum(1 for s in stmts if "CREATE TABLE" in s.upper() or "PRAGMA TABLE_INFO" in s.upper())
+                )
+            self.assertGreater(per_call_ddl[0], 0, "First open must initialize schema")
+            self.assertEqual(per_call_ddl[1:], [0, 0, 0, 0], f"Calls 2..5 must hit cache: {per_call_ddl}")
+
+    def test_hard2_explain_query_plan_no_scan_or_avoidable_temp_btree(self) -> None:
+        from context_store import ContextStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                def _eqp(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[str]:
+                    return [str(r[3]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()]
+
+                # 1. list_learned_preferences split indexed queries (zero SCAN, zero TEMP B-TREE).
+                for st in ("active", "observing"):
+                    plan = _eqp(
+                        store.db,
+                        "SELECT * FROM feedback_learned_rules WHERE status=? ORDER BY updated_at DESC LIMIT 100",
+                        (st,),
+                    )
+                    joined = " | ".join(plan)
+                    self.assertIn("USING INDEX feedback_learned_rules_status_updated", joined, joined)
+                    self.assertNotIn("TEMP B-TREE", joined, joined)
+                    self.assertNotIn("SCAN ", joined, joined)
+
+                # 2. ChatFeedbackSource.collect (hits chat_feedback_events_created, zero SCAN, zero TEMP B-TREE).
+                plan_chat = _eqp(
+                    store.db,
+                    "SELECT seq, operation_id, event_type, message_id, card_key, disposition, "
+                    "payload_json, context_json, created_at, distilled_at "
+                    "FROM chat_feedback_events WHERE created_at >= ? AND created_at <= ? ORDER BY created_at ASC, seq ASC",
+                    (0.0, 9999999999.0),
+                )
+                joined_chat = " | ".join(plan_chat)
+                self.assertIn("USING INDEX chat_feedback_events_created", joined_chat, joined_chat)
+                self.assertNotIn("TEMP B-TREE", joined_chat, joined_chat)
+                self.assertNotIn("SCAN ", joined_chat, joined_chat)
+
+                # 3. life_pulse.py chat_choice_states lookup (hits PRIMARY KEY, zero SCAN, zero TEMP B-TREE).
+                plan_pulse = _eqp(
+                    store.db,
+                    "SELECT message_id, card_key, card_id, disposition, status, selected_json, reason, reply_message_id, updated_at "
+                    "FROM chat_choice_states WHERE message_id IN (?, ?)",
+                    ("m1", "m2"),
+                )
+                joined_pulse = " | ".join(plan_pulse)
+                self.assertIn("USING INDEX sqlite_autoindex_chat_choice_states_1", joined_pulse, joined_pulse)
+                self.assertNotIn("TEMP B-TREE", joined_pulse, joined_pulse)
+                self.assertNotIn("SCAN ", joined_pulse, joined_pulse)
+            finally:
+                store.db.close()
+
+            # 4. SpeakerProposalFeedbackSource.collect (hits speaker_proposals_state_created, zero SCAN, zero TEMP B-TREE).
+            cstore = ContextStore(data / "context")
+            try:
+                for st in ("applied", "rejected"):
+                    plan_sp = [
+                        str(r[3])
+                        for r in cstore.db.execute(
+                            "EXPLAIN QUERY PLAN SELECT state, payload, created FROM speaker_proposals "
+                            "WHERE state = ? AND created >= ? AND created <= ? ORDER BY created DESC LIMIT 40",
+                            (st, 0.0, 9999999999.0),
+                        ).fetchall()
+                    ]
+                    joined_sp = " | ".join(plan_sp)
+                    self.assertIn("USING INDEX speaker_proposals_state_created", joined_sp, joined_sp)
+                    self.assertNotIn("TEMP B-TREE", joined_sp, joined_sp)
+                    self.assertNotIn("SCAN ", joined_sp, joined_sp)
+            finally:
+                cstore.close()
+
+    def test_non_blocking_polarity_toctou_resumed_refresh_watermark_and_observing_guard(self) -> None:
+        from backends.agy.gateway import AgyGateway
+        from momo_memory import MoMoMemory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            now = 1734300000.0
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                # NB-4: Empty feedback tables -> feedback_watermark() returns 0.0 (not time.time()).
+                self.assertEqual(store.feedback_watermark(), 0.0)
+                empty_since = store.feedback_since(None)
+                self.assertEqual(empty_since["server_ts"], 0.0)
+                self.assertFalse(empty_since["has_more"])
+
+                # NB-1: Opposite-direction signal (negative choice_decline) MUST NOT bump positive rule last_evidenced_at.
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_pos', ?, '优先帮我同步日历', 'PROACTIVE_PREFERENCES.md', 'decision', 'active',
+                                    '来自多次推进', '', 2, 2, 1000.0, 0, 60, 'calendar_sync', 'positive', 1000.0, 1000.0)""",
+                        (chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", "优先帮我同步日历"),),
+                    )
+                neg_sig = chat_feedback.FeedbackSignal(
+                    source="chat",
+                    signal_type="choice_decline",
+                    disposition="negative",
+                    topic="calendar_sync",
+                    summary="同步日历",
+                    reason="",
+                    context_excerpt="",
+                    created_at=9000.0,
+                    day_key="2026-12-14",
+                    weight=1.2,
+                    event_seq=1,
+                    undistilled=True,
+                )
+                neg_report = chat_feedback.FeedbackAggregator().aggregate([neg_sig], now_ts=9500.0)
+                refreshed_neg = chat_feedback.FeedbackConsolidator._refresh_active_rule_evidence_timestamps(
+                    store.db, neg_report
+                )
+                self.assertEqual(refreshed_neg, 0)
+                self.assertEqual(
+                    store.db.execute("SELECT last_evidenced_at FROM feedback_learned_rules WHERE id='r_pos'").fetchone()[0],
+                    1000.0,
+                )
+                pos_sig = chat_feedback.FeedbackSignal(
+                    source="chat",
+                    signal_type="choice_proceed",
+                    disposition="positive",
+                    topic="calendar_sync",
+                    summary="同步日历",
+                    reason="",
+                    context_excerpt="",
+                    created_at=9100.0,
+                    day_key="2026-12-14",
+                    weight=1.4,
+                    event_seq=2,
+                    undistilled=True,
+                )
+                pos_report = chat_feedback.FeedbackAggregator().aggregate([pos_sig], now_ts=9500.0)
+                refreshed_pos = chat_feedback.FeedbackConsolidator._refresh_active_rule_evidence_timestamps(
+                    store.db, pos_report
+                )
+                self.assertEqual(refreshed_pos, 1)
+                self.assertEqual(
+                    store.db.execute("SELECT last_evidenced_at FROM feedback_learned_rules WHERE id='r_pos'").fetchone()[0],
+                    9100.0,
+                )
+
+                # NB-5: _upsert_observing_rule must NOT mutate existing active/revoked rows on signature match.
+                active_sig = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", "优先帮我同步日历")
+                obs_ret = chat_feedback.FeedbackConsolidator._upsert_observing_rule(
+                    store.db,
+                    sig=active_sig,
+                    rule_text="优先帮我同步日历",
+                    target_file="PROACTIVE_PREFERENCES.md",
+                    source_tag="观察中",
+                    evidence_quote="q",
+                    evidence_map={"chat:99": "2026-12-15"},
+                    now_ts=9999.0,
+                )
+                self.assertEqual(obs_ret, "")
+                row_after = store.db.execute("SELECT status, hit_count, last_evidenced_at FROM feedback_learned_rules WHERE id='r_pos'").fetchone()
+                self.assertEqual(row_after["status"], "active")
+                self.assertEqual(row_after["hit_count"], 2)
+                self.assertEqual(row_after["last_evidenced_at"], 9100.0)
+            finally:
+                store.db.close()
+
+            # NB-2: decide_preference_proposal rejects conflicting second action after first commits.
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                cdb.execute(
+                    """INSERT INTO feedback_preference_proposals(
+                           id, rule_text, target_file, category, source_tag, evidence_quote,
+                           signature, status, created_at
+                       ) VALUES('prop_toctou','简洁分点回复','LEARNINGS.md','thumb','来自点赞','q',?,'pending',?)""",
+                    (chat_feedback.rule_signature("LEARNINGS.md", "简洁分点回复"), now),
+                )
+            res_ok = chat_feedback.decide_preference_proposal(data, "prop_toctou", "approve", now_ts=now + 1)
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["changed"])
+            res_idem = chat_feedback.decide_preference_proposal(data, "prop_toctou", "approve", now_ts=now + 2)
+            self.assertFalse(res_idem["changed"])
+            with self.assertRaises(ValueError):
+                chat_feedback.decide_preference_proposal(data, "prop_toctou", "reject", now_ts=now + 3)
+
+            # NB-3: AGY _build_resumed_memory_refresh emits explicit cleared notice when LEARNINGS.md is emptied/deleted.
+            mem = MoMoMemory(data)
+            mem.write_notebook("LEARNINGS.md", "# MoMo 学习日志\n\n## 学到的偏好\n- 先给结论\n", mode="replace")
+            gw = AgyGateway.__new__(AgyGateway)
+            gw.data = data
+            gw._notebook_index_cache = None
+            parts_before = gw._read_memory_snapshot_parts()
+            gw._main_mem_fingerprint = parts_before["core_fp"]
+            gw._main_mem_section_fps = dict(parts_before["section_fps"])
+
+            # Delete LEARNINGS.md completely (all core files now empty) -> must emit explicit cleared notice!
+            (mem.memories_dir / "LEARNINGS.md").unlink()
+            parts_deleted = gw._read_memory_snapshot_parts()
+            refresh_deleted = gw._build_resumed_memory_refresh(parts_deleted)
+            self.assertIn("LEARNINGS.md", refresh_deleted)
+            self.assertIn("已清空或撤销", refresh_deleted)
+
+            # Same when USER.md remains present while LEARNINGS.md only has cold archive (hot section empty).
+            (mem.memories_dir / "USER.md").write_text("# USER\n- 喜欢简洁\n", encoding="utf-8")
+            (mem.memories_dir / "LEARNINGS.md").write_text("# MoMo 学习日志\n\n## 学到的偏好\n- 规则A\n", encoding="utf-8")
+            parts_with_both = gw._read_memory_snapshot_parts()
+            gw._main_mem_fingerprint = parts_with_both["core_fp"]
+            gw._main_mem_section_fps = dict(parts_with_both["section_fps"])
+            (mem.memories_dir / "LEARNINGS.md").write_text("## 历史归档\n- 旧规则\n", encoding="utf-8")
+            parts_cleared_hot = gw._read_memory_snapshot_parts()
+            refresh_cleared_hot = gw._build_resumed_memory_refresh(parts_cleared_hot)
+            self.assertIn("LEARNINGS.md", refresh_cleared_hot)
+            self.assertIn("已清空或撤销", refresh_cleared_hot)
+
+    async def test_gateway_after_ts_non_finite_400_and_structured_json_409(self) -> None:
+        from momo_memory import MoMoMemory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            server = TestServer(app)
+            client = TestClient(server)
+            await client.start_server()
+            headers = {"Authorization": f"Bearer {gw.api_key}", "X-MoMo-Device": "iphone-1"}
+            try:
+                _, asst_id = _seed_messages(gw.store)
+
+                # Blocking #4: ?after_ts=inf / -inf / nan must return HTTP 400 with valid JSON.
+                for bad_ts in ("inf", "-inf", "nan", "Infinity"):
+                    resp = await client.get(
+                        f"/momo/v1/conversation/feedback?after_ts={bad_ts}",
+                        headers=headers,
+                    )
+                    self.assertEqual(resp.status, 400, bad_ts)
+                    body = await resp.json()
+                    self.assertEqual(body["error"]["code"], "invalid_request")
+
+                # NB-6: HTTP 409 conflicts return application/json with structured error envelope.
+                r1 = await client.post(
+                    "/momo/v1/conversation/feedback",
+                    headers={**headers, "Idempotency-Key": "op-409-fb"},
+                    json={"message_id": asst_id, "reaction": "thumbs_up"},
+                )
+                self.assertEqual(r1.status, 200)
+                r_conflict = await client.post(
+                    "/momo/v1/conversation/feedback",
+                    headers={**headers, "Idempotency-Key": "op-409-fb"},
+                    json={"message_id": asst_id, "reaction": None},
+                )
+                self.assertEqual(r_conflict.status, 409)
+                self.assertEqual(r_conflict.content_type, "application/json")
+                c_body = await r_conflict.json()
+                self.assertEqual(c_body["error"]["code"], "operation_conflict")
+
+                # Choice submit followed by update_reason -> structured JSON 409 choice_already_submitted.
+                r_sub = await client.post(
+                    "/momo/v1/conversation/choices/respond",
+                    headers={**headers, "Idempotency-Key": "op-409-ch-1"},
+                    json={
+                        "message_id": asst_id,
+                        "card_key": "card-0",
+                        "disposition": "proceed",
+                        "reply_text": "继续",
+                        "send_reply": False,
+                    },
+                )
+                self.assertEqual(r_sub.status, 200)
+                r_upd = await client.post(
+                    "/momo/v1/conversation/choices/respond",
+                    headers={**headers, "Idempotency-Key": "op-409-ch-2"},
+                    json={
+                        "message_id": asst_id,
+                        "card_key": "card-0",
+                        "disposition": "decline",
+                        "reason": "改主意了",
+                        "update_reason": True,
+                    },
+                )
+                self.assertEqual(r_upd.status, 409)
+                self.assertEqual(r_upd.content_type, "application/json")
+                u_body = await r_upd.json()
+                self.assertEqual(u_body["error"]["code"], "choice_already_submitted")
+
+                # Blocking #3 HTTP surface: deleted LEARNINGS.md causes decide/approve to return 500 structured JSON
+                # (never 200 ok=True) and rolls back DB cleanly.
+                mem = MoMoMemory(data)
+                mem.write_notebook("LEARNINGS.md", "# MoMo 学习日志\n", mode="replace")
+                mem.remove_notebook(path="LEARNINGS.md", user_initiated=True)
+                with gw.store.db:
+                    gw.store.db.execute(
+                        """INSERT INTO feedback_preference_proposals(
+                               id, rule_text, target_file, category, source_tag, evidence_quote,
+                               signature, status, created_at
+                           ) VALUES('prop_http_500','测试持久失败','LEARNINGS.md','thumb','来自点赞','q',?,'pending',?)""",
+                        (chat_feedback.rule_signature("LEARNINGS.md", "测试持久失败"), time.time()),
+                    )
+                r_500 = await client.post(
+                    "/momo/v1/memories/learned-preferences/decide",
+                    headers={**headers, "Idempotency-Key": "op-http-500"},
+                    json={"proposal_id": "prop_http_500", "action": "approve"},
+                )
+                self.assertEqual(r_500.status, 500)
+                err_body = await r_500.json()
+                self.assertEqual(err_body["error"]["code"], "persistence_failed")
+            finally:
+                await client.close()
+                gw.store.db.close()
+                gw.bridge.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -185,141 +185,18 @@ def _page_id(relative_path: str) -> str:
     return "momo-page-" + hashlib.sha256(relative_path.encode()).hexdigest()
 
 
-_MANAGED_FB_START = "<!-- momo-fb:start -->"
-_MANAGED_FB_END = "<!-- momo-fb:end -->"
-_MANAGED_FB_ARCHIVE_START = "<!-- momo-fb-archive:start -->"
-_MANAGED_FB_ARCHIVE_END = "<!-- momo-fb-archive:end -->"
-_MANAGED_FB_LINE_RE = re.compile(r"<!--\s*momo-fb:([A-Za-z0-9_.:-]+)\s*-->")
-_MANAGED_FB_HEADING_BY_FILE = {
-    "LEARNINGS.md": "## 学到的偏好",
-    "PROACTIVE_PREFERENCES.md": "## 近期学到的互动偏好",
-}
-_MANAGED_FB_ARCHIVE_HEADING = "## 历史归档"
-
-
-def _extract_marked_block(text: str, start_marker: str, end_marker: str) -> tuple[str | None, str]:
-    """Return `(block_text, heading_above)` for a delimited managed feedback block, if intact."""
-    lines = text.splitlines()
-    start_idx = next((i for i, ln in enumerate(lines) if ln.strip() == start_marker), None)
-    if start_idx is None:
-        return None, ""
-    end_idx = next((i for i in range(start_idx + 1, len(lines)) if lines[i].strip() == end_marker), None)
-    if end_idx is None:
-        return None, ""
-    heading = ""
-    for j in range(start_idx - 1, -1, -1):
-        stripped = lines[j].strip()
-        if not stripped:
-            continue
-        if stripped.startswith("## "):
-            heading = stripped
-        break
-    return "\n".join(lines[start_idx : end_idx + 1]), heading
-
-
-def _replace_or_insert_marked_block(
-    text: str,
-    block_text: str,
-    *,
-    start_marker: str,
-    end_marker: str,
-    preferred_heading: str,
-    before_heading: str = "",
-) -> str:
-    """Restore an exact managed feedback block into `text` without duplicating rule lines."""
-    lines = text.splitlines()
-    start_idx = next((i for i, ln in enumerate(lines) if ln.strip() == start_marker), None)
-    if start_idx is not None:
-        end_idx = next((i for i in range(start_idx + 1, len(lines)) if lines[i].strip() == end_marker), None)
-        if end_idx is not None:
-            merged = lines[:start_idx] + block_text.splitlines() + lines[end_idx + 1 :]
-            return "\n".join(merged).strip()
-
-    # Strip any stray copies of markers/rule IDs already covered by the restored block.
-    covered_ids = set(_MANAGED_FB_LINE_RE.findall(block_text)) - {"start", "end"}
-    cleaned_lines: list[str] = []
-    for ln in lines:
-        if ln.strip() in (start_marker, end_marker):
-            continue
-        ids_in_line = set(_MANAGED_FB_LINE_RE.findall(ln)) - {"start", "end"}
-        if ids_in_line and ids_in_line.issubset(covered_ids):
-            continue
-        cleaned_lines.append(ln)
-
-    block_lines = block_text.splitlines()
-    if preferred_heading:
-        h_idx = next((i for i, ln in enumerate(cleaned_lines) if ln.strip() == preferred_heading), None)
-        if h_idx is not None:
-            insert_at = h_idx + 1
-            while insert_at < len(cleaned_lines) and not cleaned_lines[insert_at].strip().startswith("## "):
-                insert_at += 1
-            while insert_at > h_idx + 1 and not cleaned_lines[insert_at - 1].strip():
-                insert_at -= 1
-            cleaned_lines[insert_at:insert_at] = block_lines
-            return "\n".join(cleaned_lines).strip()
-
-    if before_heading:
-        b_idx = next((i for i, ln in enumerate(cleaned_lines) if ln.strip() == before_heading), None)
-        if b_idx is not None:
-            insertion = ([preferred_heading] if preferred_heading else []) + block_lines + [""]
-            if b_idx > 0 and cleaned_lines[b_idx - 1].strip():
-                insertion = [""] + insertion
-            cleaned_lines[b_idx:b_idx] = insertion
-            return "\n".join(cleaned_lines).strip()
-
-    if cleaned_lines and cleaned_lines[-1].strip():
-        cleaned_lines.append("")
-    if preferred_heading:
-        cleaned_lines.append(preferred_heading)
-    cleaned_lines.extend(block_lines)
-    return "\n".join(cleaned_lines).strip()
-
-
-def _preserve_managed_feedback_blocks(existing: str, incoming: str, rel_posix: str = "") -> str:
-    """Force-preserve host-managed `momo-fb` blocks when Dream/agent calls `write_notebook(mode='replace')`."""
-    if not existing or "<!-- momo-fb" not in existing:
-        return incoming
-    result = incoming
-    default_heading = _MANAGED_FB_HEADING_BY_FILE.get(Path(rel_posix).name, "")
-    active_block, active_heading = _extract_marked_block(existing, _MANAGED_FB_START, _MANAGED_FB_END)
-    archive_block, archive_heading = _extract_marked_block(existing, _MANAGED_FB_ARCHIVE_START, _MANAGED_FB_ARCHIVE_END)
-
-    if active_block is not None:
-        result = _replace_or_insert_marked_block(
-            result,
-            active_block,
-            start_marker=_MANAGED_FB_START,
-            end_marker=_MANAGED_FB_END,
-            preferred_heading=active_heading or default_heading,
-            before_heading=_MANAGED_FB_ARCHIVE_HEADING,
-        )
-    else:
-        # Legacy files that have `<!-- momo-fb:rule_xxx -->` lines without explicit start/end delimiters:
-        legacy_lines = [
-            ln for ln in existing.splitlines()
-            if _MANAGED_FB_LINE_RE.search(ln)
-            and ln.strip() not in (_MANAGED_FB_START, _MANAGED_FB_END, _MANAGED_FB_ARCHIVE_START, _MANAGED_FB_ARCHIVE_END)
-        ]
-        if legacy_lines:
-            wrapped = "\n".join([_MANAGED_FB_START, *legacy_lines, _MANAGED_FB_END])
-            result = _replace_or_insert_marked_block(
-                result,
-                wrapped,
-                start_marker=_MANAGED_FB_START,
-                end_marker=_MANAGED_FB_END,
-                preferred_heading=default_heading,
-                before_heading=_MANAGED_FB_ARCHIVE_HEADING,
-            )
-
-    if archive_block is not None:
-        result = _replace_or_insert_marked_block(
-            result,
-            archive_block,
-            start_marker=_MANAGED_FB_ARCHIVE_START,
-            end_marker=_MANAGED_FB_ARCHIVE_END,
-            preferred_heading=archive_heading or _MANAGED_FB_ARCHIVE_HEADING,
-        )
-    return result
+from chat_feedback_store import (
+    ARCHIVE_BLOCK_END as _MANAGED_FB_ARCHIVE_END,
+    ARCHIVE_BLOCK_START as _MANAGED_FB_ARCHIVE_START,
+    MANAGED_BLOCK_END as _MANAGED_FB_END,
+    MANAGED_BLOCK_START as _MANAGED_FB_START,
+    _ANY_RULE_MARKER_RE as _MANAGED_FB_LINE_RE,
+    _COLD_ARCHIVE_HEADING as _MANAGED_FB_ARCHIVE_HEADING,
+    _MANAGED_HEADING_BY_FILE as _MANAGED_FB_HEADING_BY_FILE,
+    extract_marked_block as _extract_marked_block,
+    preserve_managed_feedback_blocks as _preserve_managed_feedback_blocks,
+    replace_or_insert_marked_block as _replace_or_insert_marked_block,
+)
 
 
 def _atomic_write_markdown(path: Path, text: str) -> None:

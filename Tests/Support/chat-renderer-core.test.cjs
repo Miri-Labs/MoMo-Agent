@@ -523,5 +523,15 @@ test('marked.js + parseChoiceSpec ignore nested/indented example fences and non-
   const validCards = extractRenderedCards(nonCardBeforeReal);
   assert.equal(validCards.length, 1, 'Invalid non-card JSON must not shift valid card index');
   assert.equal(validCards[0].title, 'Confirm');
+
+  const blockquotedCard = [
+    '> ```momo-choices',
+    '> {"id":"action-confirm-0123456789ab","kind":"action_confirm","title":"Host Confirm","options":[{"label":"Allow","reply":"yes"}]}',
+    '> ```',
+  ].join('\n');
+  const bqCards = extractRenderedCards(blockquotedCard);
+  assert.equal(bqCards.length, 1, 'Blockquoted momo-choices renders as card-0 in marked.js');
+  assert.equal(bqCards[0].kind, 'action_confirm');
+  assert.equal(core.resolveChoiceCardKey(bqCards[0], 0), 'action-confirm-0123456789ab');
 });
 console.log(`${passed} renderer core tests passed`);

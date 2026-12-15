@@ -192,4 +192,52 @@ class ConversationStoreAttachmentTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun coldStartSkipsCapabilitiesRttWhenSnapshotCarriesFeedbackServerTs() = runBlocking {
+        val capabilitiesCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/v1/capabilities" -> {
+                    capabilitiesCalls.incrementAndGet()
+                    MockResponse().setBody("""{"features":{"chat_feedback":true}}""")
+                }
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody(
+                    """
+                    {
+                      "conversation_id": "c1",
+                      "cursor": 1,
+                      "feedback_server_ts": 0.0,
+                      "messages": {
+                        "data": [
+                          {"id": "m1", "seq": 1, "role": "assistant", "content": "hi", "created_at": 1796966100.0}
+                        ],
+                        "next_cursor": 1,
+                        "has_more": false
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.start()
+            val settled = withTimeout(5_000) { store.state.first { !it.loading && it.messages.size == 1 } }
+            assertTrue(settled.chatFeedbackSupported)
+            assertEquals(0, capabilitiesCalls.get())
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
 }

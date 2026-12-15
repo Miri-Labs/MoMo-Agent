@@ -44,7 +44,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ProductStore, collect_deliverable_attachments, strip_delivery_directives
+from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -6465,7 +6465,7 @@ class SuperAgentGateway:
                 after_ts = None
                 if after_raw is not None and after_raw != "":
                     after_ts = float(after_raw)
-                    if after_ts < 0 or after_ts != after_ts:
+                    if not math.isfinite(after_ts) or after_ts < 0:
                         raise ValueError("Invalid after_ts")
                 limit_raw = request.query.get("limit")
                 limit_val = 500
@@ -6544,10 +6544,12 @@ class SuperAgentGateway:
                 self.push.read(device, seq)
                 return web.json_response({"through_seq": seq})
             raise web.HTTPNotFound()
+        except ConversationConflictError as exc:
+            _conflict(exc.code)
         except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404)
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
 
     @staticmethod
     def _resolve_operation_id(request: web.Request, body: dict) -> str:
@@ -6755,10 +6757,16 @@ class SuperAgentGateway:
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
             return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
         except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404)
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
 
     async def handle_edit_learned_preference(self, request: web.Request) -> web.Response:
         if (refused := self._check_bearer(request)) is not None:
@@ -6779,10 +6787,16 @@ class SuperAgentGateway:
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
             return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
         except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404)
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
 
     async def handle_revoke_learned_preference(self, request: web.Request) -> web.Response:
         if (refused := self._check_bearer(request)) is not None:
@@ -6806,10 +6820,16 @@ class SuperAgentGateway:
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
                 self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
             return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
         except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404)
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         return (
@@ -7723,16 +7743,9 @@ class SuperAgentGateway:
         """
         if not text or not deliverables:
             return text
-        from life_pulse import _CHOICE_BLOCK_RE
+        from momo_choices_parser import stash_momo_choices_blocks
 
-        saved_blocks: list[str] = []
-
-        def _stash(match: re.Match[str]) -> str:
-            idx = len(saved_blocks)
-            saved_blocks.append(match.group(0))
-            return f"__MOMO_CHOICE_BLOCK_{idx}__"
-
-        cleaned = _CHOICE_BLOCK_RE.sub(_stash, text)
+        cleaned, saved_blocks = stash_momo_choices_blocks(text)
         roots: list[str] = ["$DSH_SUPERAGENT_MOMO_WORKSPACE"]
         for root in (self.data / "workspace", self.dsh_work_dir):
             for candidate in (str(root), str(root.expanduser())):

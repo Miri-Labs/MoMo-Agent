@@ -227,6 +227,8 @@ class ContextStore:
                     source_id TEXT NOT NULL, source_stamp TEXT NOT NULL, payload TEXT NOT NULL,
                     state TEXT NOT NULL DEFAULT 'pending', result TEXT, decision_operation TEXT,
                     created REAL NOT NULL, delivered REAL);
+                CREATE INDEX IF NOT EXISTS speaker_proposals_state_created
+                    ON speaker_proposals(state, created DESC);
             """)
             self.db.execute("""CREATE TABLE IF NOT EXISTS speaker_exclusions(
                 id TEXT PRIMARY KEY, speaker TEXT NOT NULL, source_id TEXT, span_ids TEXT NOT NULL,

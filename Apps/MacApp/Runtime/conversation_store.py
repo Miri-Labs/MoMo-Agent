@@ -15,6 +15,25 @@ import time
 import uuid
 from aiohttp import web
 from conversation_events import ConversationEvents
+from momo_choices_parser import (
+    CONFIRM_PREFIX_LITERAL as _CONFIRM_PREFIX_LITERAL,
+    HOST_GRANT_TOKEN_RE as _HOST_GRANT_TOKEN_RE,
+    RAW_GRANT_TAG_RE as _RAW_GRANT_TAG_RE,
+    extract_momo_choices_blocks as _parse_momo_choices_blocks,
+    is_action_confirm_card_key as _is_action_confirm_card_key,
+    is_action_confirm_text as _is_action_confirm_text,
+    redact_grant_tokens as _redact_grant_tokens,
+    strip_momo_choices_blocks as _strip_momo_choices_blocks,
+    value_contains_action_confirm as _value_contains_action_confirm,
+)
+
+
+class ConversationConflictError(Exception):
+    """Domain conflict raised by ProductStore and translated to structured JSON 409 by gateway."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        self.code = str(code or "conflict")
+        super().__init__(message or self.code)
 
 _DELIVERABLE_DOC_TYPES = {
     '.html': 'text/html',
@@ -72,19 +91,13 @@ _DELIVERY_LINE = re.compile(
     _DELIVERY_PREFIX + r"[ \t]*(?:`([^`\r\n]+)`|\[[^\[\]\r\n]+\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))\))[ \t]*"
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_CHOICE_FENCE_CAPTURE_RE = re.compile(
-    r"(?<![`~])(?P<fence>(?P<fchar>`|~)(?P=fchar){2,})[ \t]*(?:language-)?momo-choices(?:[ \t][^\r\n]*)?\r?\n(?P<body>[\s\S]*?)(?:\r?\n[ \t]*(?P=fence)(?P=fchar)*[ \t]*(?=\r?\n|$)|\Z)",
-    re.IGNORECASE,
-)
-_CHOICE_FENCE_RE = _CHOICE_FENCE_CAPTURE_RE
-_CONFIRM_PREFIX_LITERAL = "我确认授权执行这一项："
-_HOST_GRANT_TOKEN_RE = re.compile(r"(我确认授权执行这一项：\s*)\[#[0-9a-f]{12}\]")
-_RAW_GRANT_TAG_RE = re.compile(r"\[#[0-9a-f]{12}\]")
 _FEEDBACK_CONTEXT_MAX_CHARS = 400
 _FEEDBACK_SINCE_DEFAULT_LIMIT = 500
 _FEEDBACK_SINCE_MAX_LIMIT = 1000
 _CONVERSATION_SCHEMA_LOCK = threading.Lock()
 _CONVERSATION_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
+_CHAT_FEEDBACK_SCHEMA_LOCK = threading.Lock()
+_CHAT_FEEDBACK_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
 
 _CHAT_FEEDBACK_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS chat_feedback_events(
@@ -214,16 +227,28 @@ def _conv_db_identity(db_path: Path) -> tuple[str, int, int] | None:
     return None
 
 
-def _redact_grant_tokens(text: str) -> str:
-    if not text or "我确认授权执行这一项：" not in text:
-        return text
-    return _HOST_GRANT_TOKEN_RE.sub(r"\1[#redacted]", text)
+def _resolve_conn_db_identity(
+    db: sqlite3.Connection,
+    db_path: str | Path | None = None,
+) -> tuple[str, int, int] | None:
+    if db_path is not None:
+        return _conv_db_identity(Path(db_path))
+    try:
+        for row in db.execute("PRAGMA database_list").fetchall():
+            if str(row[1]) == "main":
+                file_path = str(row[2] or "").strip()
+                if file_path:
+                    return _conv_db_identity(Path(file_path))
+                return None
+    except sqlite3.Error:
+        return None
+    return None
 
 
 def _compact_excerpt(text: str | None, *, strip_choices: bool = False, limit: int = _FEEDBACK_CONTEXT_MAX_CHARS) -> str:
     raw = str(text or "")
-    if strip_choices and "momo-choices" in raw.lower():
-        raw = _CHOICE_FENCE_RE.sub("", raw)
+    if strip_choices:
+        raw = _strip_momo_choices_blocks(raw)
     raw = _redact_grant_tokens(raw)
     compact = " ".join(raw.split()).strip()
     return compact[:limit]
@@ -241,38 +266,6 @@ def _classify_message_origin(run_id: str | None, source_key: str | None) -> str:
     return "chat"
 
 
-def _is_action_confirm_text(text: str | None) -> bool:
-    if not text:
-        return False
-    raw = str(text)
-    return _CONFIRM_PREFIX_LITERAL in raw or bool(_RAW_GRANT_TAG_RE.search(raw))
-
-
-def _value_contains_action_confirm(value) -> bool:
-    if isinstance(value, str):
-        return _is_action_confirm_text(value)
-    if isinstance(value, dict):
-        return any(_value_contains_action_confirm(k) or _value_contains_action_confirm(v) for k, v in value.items())
-    if isinstance(value, (list, tuple)):
-        return any(_value_contains_action_confirm(item) for item in value)
-    return False
-
-
-def _parse_momo_choices_blocks(content: str | None) -> list[dict]:
-    raw = str(content or "")
-    if "momo-choices" not in raw.lower():
-        return []
-    blocks: list[dict] = []
-    for match in _CHOICE_FENCE_CAPTURE_RE.finditer(raw):
-        try:
-            parsed = json.loads(match.group("body").strip())
-        except (ValueError, TypeError):
-            continue
-        if isinstance(parsed, dict):
-            blocks.append(parsed)
-    return blocks
-
-
 def _resolve_server_card_kind(
     message_content: str | None,
     *,
@@ -284,7 +277,11 @@ def _resolve_server_card_kind(
     unselected_labels: list[str] | tuple[str, ...] = (),
     card_title: str = "",
 ) -> str:
-    """Authoritative server-side card_kind resolution; never trust client claims for host grant cards."""
+    """Authoritative server-side card_kind resolution; never downgrade or misclassify host grant cards."""
+    if client_kind == "action_confirm":
+        return "action_confirm"
+    if _is_action_confirm_card_key(card_key, card_id):
+        return "action_confirm"
     if any(
         _is_action_confirm_text(val)
         for val in (reply_text, card_title, *selected_labels, *unselected_labels)
@@ -293,10 +290,14 @@ def _resolve_server_card_kind(
     has_action_confirm_block = False
     for idx, spec in enumerate(_parse_momo_choices_blocks(message_content)):
         spec_kind = str(spec.get("kind") or "").strip().lower()
-        spec_is_confirm = spec_kind == "action_confirm" or _value_contains_action_confirm(spec)
+        explicit_id = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
+        spec_is_confirm = (
+            spec_kind == "action_confirm"
+            or _is_action_confirm_card_key(explicit_id)
+            or _value_contains_action_confirm(spec)
+        )
         if spec_is_confirm:
             has_action_confirm_block = True
-        explicit_id = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
         computed_key = explicit_id or f"card-{idx}"
         if computed_key == card_key or (card_id and explicit_id and explicit_id == card_id):
             if spec_is_confirm:
@@ -312,7 +313,7 @@ def _resolve_server_card_kind(
 
 def _classify_response_shape(content: str | None) -> str:
     raw = str(content or "")
-    stripped = _CHOICE_FENCE_RE.sub("", raw).strip()
+    stripped = _strip_momo_choices_blocks(raw).strip()
     if not stripped:
         return "concise"
     if "```" in stripped:
@@ -330,8 +331,21 @@ def _classify_response_shape(content: str | None) -> str:
     return "detailed" if len(stripped) >= 260 else "concise"
 
 
-def ensure_chat_feedback_schema(db: sqlite3.Connection) -> None:
-    """Idempotently create chat feedback & preference learning tables, indexes, and additive columns."""
+def ensure_chat_feedback_schema(
+    db: sqlite3.Connection,
+    *,
+    db_path: str | Path | None = None,
+) -> None:
+    """Idempotently create chat feedback & preference learning tables, indexes, and additive columns.
+
+    Caches `(resolved_path, st_dev, st_ino)` in-process so hot HTTP write/maintenance opens never
+    re-run DDL or `PRAGMA table_info` on an already-initialized database (`CODING_STANDARDS.md §2`).
+    """
+    ident = _resolve_conn_db_identity(db, db_path)
+    if ident is not None:
+        with _CHAT_FEEDBACK_SCHEMA_LOCK:
+            if ident in _CHAT_FEEDBACK_SCHEMA_READY_KEYS:
+                return
     db.executescript(_CHAT_FEEDBACK_SCHEMA_SQL)
     migrations = (
         ("chat_choice_states", "reply_op", "TEXT"),
@@ -339,10 +353,12 @@ def ensure_chat_feedback_schema(db: sqlite3.Connection) -> None:
         ("chat_choice_states", "send_reply", "INTEGER NOT NULL DEFAULT 0"),
         ("feedback_preference_proposals", "source_priority", "INTEGER NOT NULL DEFAULT 40"),
         ("feedback_preference_proposals", "bucket_topic", "TEXT NOT NULL DEFAULT ''"),
+        ("feedback_preference_proposals", "bucket_direction", "TEXT NOT NULL DEFAULT ''"),
         ("feedback_preference_proposals", "evidence_seqs_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("feedback_learned_rules", "source_priority", "INTEGER NOT NULL DEFAULT 20"),
         ("feedback_learned_rules", "evidence_seqs_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("feedback_learned_rules", "bucket_topic", "TEXT NOT NULL DEFAULT ''"),
+        ("feedback_learned_rules", "bucket_direction", "TEXT NOT NULL DEFAULT ''"),
     )
     existing_by_table: dict[str, set[str]] = {}
     for table, col, decl in migrations:
@@ -351,6 +367,12 @@ def ensure_chat_feedback_schema(db: sqlite3.Connection) -> None:
         if col not in existing_by_table[table]:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
             existing_by_table[table].add(col)
+    final_ident = _resolve_conn_db_identity(db, db_path)
+    if final_ident is not None:
+        with _CHAT_FEEDBACK_SCHEMA_LOCK:
+            if len(_CHAT_FEEDBACK_SCHEMA_READY_KEYS) >= 256:
+                _CHAT_FEEDBACK_SCHEMA_READY_KEYS.clear()
+            _CHAT_FEEDBACK_SCHEMA_READY_KEYS.add(final_ident)
 
 
 def _reply_lines(text: str) -> Iterator[tuple[str, bool]]:
@@ -729,7 +751,7 @@ class ProductStore:
             CREATE TABLE IF NOT EXISTS computer_calls(call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,work_id TEXT NOT NULL,
                 generation INTEGER NOT NULL,state TEXT NOT NULL,wait_reason TEXT,blocking_work_id TEXT,lease_epoch INTEGER);
             ''')
-            ensure_chat_feedback_schema(self.db)
+            ensure_chat_feedback_schema(self.db, db_path=db_path)
         # No tool invocation survives a product process restart.
         self.db.execute("UPDATE computer_calls SET state='ended' WHERE state!='ended'")
         with self.db:
@@ -798,7 +820,7 @@ class ProductStore:
 
     @staticmethod
     def wire_json(value):
-        return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
     @classmethod
     def wire_size(cls, value):
@@ -916,7 +938,7 @@ class ProductStore:
         return {'message_feedback': message_feedback, 'choice_states': choice_states}
 
     def feedback_watermark(self) -> float:
-        """Indexed O(1) latest feedback timestamp so snapshots initialize incremental sync cursors cleanly."""
+        """Indexed O(1) latest feedback timestamp (0.0 when all 3 feedback tables are empty)."""
         row = self.db.execute(
             """SELECT MAX(ts) FROM (
                    SELECT MAX(updated_at) AS ts FROM chat_message_reactions
@@ -927,7 +949,7 @@ class ProductStore:
                )"""
         ).fetchone()
         max_ts = float(row[0]) if row and row[0] is not None else 0.0
-        return max_ts if max_ts > 0.0 else time.time()
+        return max_ts if max_ts > 0.0 else 0.0
 
     def feedback_since(self, after_ts: float | None = None, *, limit: int = _FEEDBACK_SINCE_DEFAULT_LIMIT) -> dict:
         """Single-connection bounded full or incremental feedback/choice snapshot for cross-device sync."""
@@ -935,50 +957,108 @@ class ProductStore:
         message_feedback: dict[str, str] = {}
         choice_states: dict[str, dict] = {}
         cleared_message_ids: list[str] = []
-        max_ts = float(after_ts or 0.0)
         if after_ts is None or float(after_ts) <= 0.0:
-            for row in self.db.execute(
+            max_ts = 0.0
+            rx_rows = self.db.execute(
                 "SELECT message_id, reaction, updated_at FROM chat_message_reactions ORDER BY updated_at DESC LIMIT ?",
-                (bounded_limit,),
-            ):
+                (bounded_limit + 1,),
+            ).fetchall()
+            rx_has_more = len(rx_rows) > bounded_limit
+            for row in rx_rows[:bounded_limit]:
                 if row['reaction']:
                     message_feedback[row['message_id']] = row['reaction']
-                if row['updated_at'] and row['updated_at'] > max_ts:
+                if row['updated_at'] and float(row['updated_at']) > max_ts:
                     max_ts = float(row['updated_at'])
-            for row in self.db.execute(
+            ch_rows = self.db.execute(
                 "SELECT * FROM chat_choice_states ORDER BY updated_at DESC LIMIT ?",
-                (bounded_limit,),
-            ):
+                (bounded_limit + 1,),
+            ).fetchall()
+            ch_has_more = len(ch_rows) > bounded_limit
+            for row in ch_rows[:bounded_limit]:
                 key = f"{row['message_id']}:{row['card_key']}"
                 choice_states[key] = self._format_choice_state(row)
-                if row['updated_at'] and row['updated_at'] > max_ts:
+                if row['updated_at'] and float(row['updated_at']) > max_ts:
                     max_ts = float(row['updated_at'])
             return {
                 'message_feedback': message_feedback,
                 'cleared_message_ids': cleared_message_ids,
                 'choice_states': choice_states,
-                'server_ts': max_ts or time.time(),
+                'server_ts': max_ts,
+                'has_more': bool(rx_has_more or ch_has_more),
             }
+
         since = float(after_ts)
-        for row in self.db.execute(
-            "SELECT message_id, reaction, updated_at FROM chat_message_reactions WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?",
-            (since, bounded_limit),
-        ):
+
+        def _fetch_bounded_asc(
+            query_gt: str,
+            query_eq: str,
+            exists_gt: str,
+            ts_col: str,
+        ) -> tuple[list[sqlite3.Row], bool, float | None]:
+            rows = self.db.execute(query_gt, (since, bounded_limit + 1)).fetchall()
+            if len(rows) <= bounded_limit:
+                return rows, False, None
+            page = rows[:bounded_limit]
+            boundary_ts = float(page[-1][ts_col])
+            next_ts = float(rows[bounded_limit][ts_col])
+            if next_ts > boundary_ts:
+                return page, True, boundary_ts
+            earlier = [float(r[ts_col]) for r in page if float(r[ts_col]) < boundary_ts]
+            if earlier:
+                safe = earlier[-1]
+                trimmed = [r for r in page if float(r[ts_col]) <= safe]
+                return trimmed, True, safe
+            tie_rows = self.db.execute(query_eq, (boundary_ts,)).fetchall()
+            more_after = self.db.execute(exists_gt, (boundary_ts,)).fetchone() is not None
+            return tie_rows, more_after, (boundary_ts if more_after else None)
+
+        rx_rows, rx_trunc, rx_safe = _fetch_bounded_asc(
+            "SELECT message_id, reaction, updated_at FROM chat_message_reactions "
+            "WHERE updated_at > ? ORDER BY updated_at ASC, message_id ASC LIMIT ?",
+            "SELECT message_id, reaction, updated_at FROM chat_message_reactions "
+            "WHERE updated_at = ? ORDER BY message_id ASC",
+            "SELECT 1 FROM chat_message_reactions WHERE updated_at > ? LIMIT 1",
+            "updated_at",
+        )
+        clr_rows, clr_trunc, clr_safe = _fetch_bounded_asc(
+            "SELECT message_id, created_at FROM chat_feedback_events "
+            "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC, message_id ASC LIMIT ?",
+            "SELECT message_id, created_at FROM chat_feedback_events "
+            "WHERE event_type='reaction_cleared' AND created_at = ? ORDER BY message_id ASC",
+            "SELECT 1 FROM chat_feedback_events WHERE event_type='reaction_cleared' AND created_at > ? LIMIT 1",
+            "created_at",
+        )
+        ch_rows, ch_trunc, ch_safe = _fetch_bounded_asc(
+            "SELECT * FROM chat_choice_states WHERE updated_at > ? ORDER BY updated_at ASC, message_id ASC, card_key ASC LIMIT ?",
+            "SELECT * FROM chat_choice_states WHERE updated_at = ? ORDER BY message_id ASC, card_key ASC",
+            "SELECT 1 FROM chat_choice_states WHERE updated_at > ? LIMIT 1",
+            "updated_at",
+        )
+
+        safe_bounds = [s for s in (rx_safe, clr_safe, ch_safe) if s is not None]
+        has_more = bool(rx_trunc or clr_trunc or ch_trunc)
+        safe_ts: float | None = min(safe_bounds) if safe_bounds else None
+
+        if safe_ts is not None:
+            rx_rows = [r for r in rx_rows if float(r['updated_at']) <= safe_ts]
+            clr_rows = [r for r in clr_rows if float(r['created_at']) <= safe_ts]
+            ch_rows = [r for r in ch_rows if float(r['updated_at']) <= safe_ts]
+
+        max_ts = since
+        for row in rx_rows:
             if row['reaction']:
                 message_feedback[row['message_id']] = row['reaction']
-            if row['updated_at'] and row['updated_at'] > max_ts:
+            if row['updated_at'] and float(row['updated_at']) > max_ts:
                 max_ts = float(row['updated_at'])
+
         cleared_candidates: list[str] = []
-        for row in self.db.execute(
-            "SELECT message_id, created_at FROM chat_feedback_events "
-            "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC LIMIT ?",
-            (since, bounded_limit),
-        ):
+        for row in clr_rows:
             mid = row['message_id']
             if mid not in message_feedback:
                 cleared_candidates.append(mid)
-            if row['created_at'] and row['created_at'] > max_ts:
+            if row['created_at'] and float(row['created_at']) > max_ts:
                 max_ts = float(row['created_at'])
+
         if cleared_candidates:
             unique_cleared = list(dict.fromkeys(cleared_candidates))
             still_active: set[str] = set()
@@ -991,19 +1071,20 @@ class ProductStore:
                 ):
                     still_active.add(r['message_id'])
             cleared_message_ids = [mid for mid in unique_cleared if mid not in still_active]
-        for row in self.db.execute(
-            "SELECT * FROM chat_choice_states WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?",
-            (since, bounded_limit),
-        ):
+
+        for row in ch_rows:
             key = f"{row['message_id']}:{row['card_key']}"
             choice_states[key] = self._format_choice_state(row)
-            if row['updated_at'] and row['updated_at'] > max_ts:
+            if row['updated_at'] and float(row['updated_at']) > max_ts:
                 max_ts = float(row['updated_at'])
+
+        server_ts = safe_ts if safe_ts is not None else max_ts
         return {
             'message_feedback': message_feedback,
             'cleared_message_ids': cleared_message_ids,
             'choice_states': choice_states,
-            'server_ts': max_ts or time.time(),
+            'server_ts': server_ts,
+            'has_more': has_more,
         }
 
     def record_message_feedback(
@@ -1045,7 +1126,7 @@ class ProductStore:
                     existing_event['message_id'] != mid
                     or existing_event['event_type'] != target_event_type
                 ):
-                    raise web.HTTPConflict(reason='operation_conflict')
+                    raise ConversationConflictError('operation_conflict')
                 cur = self.db.execute(
                     'SELECT reaction, updated_at FROM chat_message_reactions WHERE message_id=?',
                     (mid,),
@@ -1255,13 +1336,13 @@ class ProductStore:
                     or (not update_reason and existing_event['disposition'] != norm_disp)
                     or (update_reason and norm_disp and existing_event['disposition'] != norm_disp)
                 ):
-                    raise web.HTTPConflict(reason='operation_conflict')
+                    raise ConversationConflictError('operation_conflict')
                 cur = self.db.execute(
                     'SELECT * FROM chat_choice_states WHERE message_id=? AND card_key=?',
                     (mid, ckey),
                 ).fetchone()
                 if cur is None:
-                    raise web.HTTPConflict(reason='operation_conflict')
+                    raise ConversationConflictError('operation_conflict')
                 recovery = self._extract_recovery_reply(
                     cur, fallback_reply_text=raw_reply_text, fallback_send_reply=send_reply
                 )
@@ -1303,7 +1384,7 @@ class ProductStore:
                 if cur is None:
                     raise ValueError('Choice card has not been decided yet')
                 if cur['status'] != 'declined':
-                    raise web.HTTPConflict(reason='choice_already_submitted')
+                    raise ConversationConflictError('choice_already_submitted')
                 existing_selected = {}
                 try:
                     parsed = json.loads(cur['selected_json'] or '{}')

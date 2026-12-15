@@ -21,9 +21,24 @@ import re
 import secrets
 import shlex
 import stat
+import sys
 import threading
 import time
 from typing import Any, Protocol
+
+_RUNTIME_ROOT = str(Path(__file__).resolve().parents[2])
+if _RUNTIME_ROOT not in sys.path:
+    sys.path.insert(0, _RUNTIME_ROOT)
+
+from momo_choices_parser import (
+    CONFIRM_PREFIX_LITERAL,
+    leading_indent_columns as _leading_indent_columns,
+    make_action_confirm_card_id,
+    match_fence_opener as _shared_match_fence_opener,
+    normalize_fence_lang as _normalize_fence_lang,
+    scan_fenced_blocks,
+    strip_blockquote_depth as _strip_blockquote_depth,
+)
 
 
 @dataclass(frozen=True)
@@ -58,7 +73,7 @@ class PermissionPolicy(Protocol):
     ) -> PermissionDecision: ...
 
 
-_CONFIRM_PREFIX = "我确认授权执行这一项："
+_CONFIRM_PREFIX = CONFIRM_PREFIX_LITERAL
 _GRANT_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 _CONFIRM_REPLY_RE = re.compile(r"^\[#([0-9a-f]{12})\]\s+(.+)$")
 _HOST_GRANT_TOKEN_RE = re.compile(r"\[#[0-9a-f]{12}\]")
@@ -3840,86 +3855,12 @@ def build_chat_policy(
     )
 
 
-_MD_CONTAINER_MARKERS_RE = re.compile(r"^(?:[ ]{0,3}(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*")
-_MD_ANY_CONTAINER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*")
-_OPENING_FENCE_RE = re.compile(r"^(`{3,}|~{3,})[ \t]*(.*)$")
-_CM_BACKSLASH_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _RAW_HTML_PRE_CODE_RE = re.compile(r"<pre\b[^>]*>[\s\S]*?<code\b[^>]*>[\s\S]*?</pre>", re.IGNORECASE)
 
 
-def _leading_indent_columns(text: str) -> tuple[int, str]:
-    """Return `(indent_columns, rest)` measuring spaces and 4-column CommonMark tab stops."""
-    cols = 0
-    pos = 0
-    n = len(text)
-    while pos < n and text[pos] in (" ", "\t"):
-        if text[pos] == "\t":
-            cols += 4 - (cols % 4)
-        else:
-            cols += 1
-        pos += 1
-    return cols, text[pos:]
-
-
 def _match_fence_opener(line: str) -> tuple[str, str, int, str, str, str, bool] | None:
-    """Parse a Markdown fenced code block opener line with asymmetric fail-closed indent rules.
-
-    Returns `(prefix, fence_char, fence_len, info, raw_lang, decoded_lang, valid_non_choice_indent)`:
-    - Non-`momo-choices` fences ONLY open when indentation after container markers (`>`, list markers)
-      is `<= 3` columns (CommonMark: 4+ spaces or a leading tab is an indented code block, never a fence!).
-    - `momo-choices` fences match at ANY indentation (including nested list continuations at 4+ spaces)
-      so no parser differential can ever hide a real `momo-choices` block from sanitization.
-    """
-    m_strict = _MD_CONTAINER_MARKERS_RE.match(line)
-    strict_prefix = m_strict.group(0) if m_strict else ""
-    indent_cols, strict_rest = _leading_indent_columns(line[len(strict_prefix) :])
-    m_strict_open = _OPENING_FENCE_RE.match(strict_rest)
-    if m_strict_open and indent_cols <= 3:
-        fence_str = m_strict_open.group(1)
-        fence_char = fence_str[0]
-        info = m_strict_open.group(2)
-        if not (fence_char == "`" and "`" in info):
-            raw_lang, decoded_lang = _normalize_fence_lang(info)
-            return strict_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, True
-
-    m_any = _MD_ANY_CONTAINER_PREFIX_RE.match(line)
-    any_prefix = m_any.group(0) if m_any else ""
-    any_rest = line[len(any_prefix) :]
-    m_any_open = _OPENING_FENCE_RE.match(any_rest)
-    if m_any_open:
-        fence_str = m_any_open.group(1)
-        fence_char = fence_str[0]
-        info = m_any_open.group(2)
-        if not (fence_char == "`" and "`" in info):
-            raw_lang, decoded_lang = _normalize_fence_lang(info)
-            if decoded_lang in ("momo-choices", "language-momo-choices"):
-                return any_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, False
-
-    return None
-
-
-def _strip_blockquote_depth(line: str, depth: int) -> tuple[bool, str]:
-    """Strip up to `depth` leading Markdown blockquote `>` markers; returns `(matched_depth, rest)`."""
-    rest = line
-    matched = 0
-    while matched < depth:
-        m = re.match(r"^[ \t]*>[ \t]?", rest)
-        if not m:
-            return False, line
-        rest = rest[m.end() :]
-        matched += 1
-    return True, rest
-
-
-def _normalize_fence_lang(info: str) -> tuple[str, str]:
-    """Return `(raw_lang_token, decoded_lang_token)` decoding CommonMark escapes and HTML entities."""
-    raw_token = (info or "").strip().split(None, 1)[0] if (info or "").strip() else ""
-    if not raw_token:
-        return "", ""
-    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", raw_token)
-    decoded = html.unescape(decoded)
-    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", decoded).strip().lower()
-    return raw_token.lower(), decoded
+    """Delegate CommonMark fence opener parsing to shared `momo_choices_parser` in defense-in-depth mode."""
+    return _shared_match_fence_opener(line, allow_any_indent_for_choice=True)
 
 
 def _contains_confirm_prefix(value: Any) -> bool:
@@ -4003,66 +3944,27 @@ def sanitize_model_momo_choices(text: str) -> str:
     working = _RAW_HTML_PRE_CODE_RE.sub(_strip_raw_html_choice, text)
 
     lines = working.splitlines()
+    blocks = scan_fenced_blocks(working, defense_in_depth=True)
     out: list[str] = []
-    idx = 0
-    total = len(lines)
-    while idx < total:
-        line = lines[idx]
-        opened = _match_fence_opener(line)
-        if opened is None:
-            out.append(line)
-            idx += 1
+    cursor = 0
+    for block in blocks:
+        if block.start_line > cursor:
+            out.extend(lines[cursor : block.start_line])
+        cursor = block.end_line
+        if not block.is_momo_choice_or_prefixed:
+            out.extend(block.orig_lines)
             continue
-
-        prefix, fence_char, fence_len, _info, raw_lang, decoded_lang, valid_non_choice = opened
-        is_momo_choice = decoded_lang in ("momo-choices", "language-momo-choices")
-        if not is_momo_choice and not valid_non_choice:
-            out.append(line)
-            idx += 1
-            continue
-
-        bq_depth = prefix.count(">")
-        closing_re = re.compile(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
-
-        orig_block: list[str] = [line]
-        body_lines: list[str] = []
-        idx += 1
-        while idx < total:
-            cur = lines[idx]
-            if bq_depth > 0:
-                ok_bq, inner = _strip_blockquote_depth(cur, bq_depth)
-                if not ok_bq:
-                    break
-            else:
-                inner = cur
-            stripped_inner = inner.lstrip(" \t")
-            if closing_re.match(stripped_inner):
-                orig_block.append(cur)
-                idx += 1
-                break
-            if not is_momo_choice:
-                # Defense-in-depth: never allow a non-`momo-choices` fence state to swallow a line
-                # whose container-stripped decoded info string opens a `momo-choices` block.
-                nested = _match_fence_opener(cur)
-                if nested is not None and nested[5] in ("momo-choices", "language-momo-choices"):
-                    break
-            orig_block.append(cur)
-            body_lines.append(inner)
-            idx += 1
-
-        if not is_momo_choice:
-            out.extend(orig_block)
-            continue
-
-        obfuscated = raw_lang != "momo-choices"
+        obfuscated = block.raw_lang != "momo-choices"
         block_changed, replacement = _sanitize_momo_choices_block(
-            orig_block,
-            body_lines,
+            list(block.orig_lines),
+            list(block.body_lines),
             obfuscated_info=obfuscated,
         )
         if block_changed:
             modified = True
         out.extend(replacement)
+    if cursor < len(lines):
+        out.extend(lines[cursor:])
 
     if not modified:
         return text
@@ -4075,6 +3977,7 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
     if not escalations:
         return ""
     options: list[dict[str, str]] = []
+    grant_ids: list[str] = []
     seen_labels: set[str] = set()
     for esc in escalations[:3]:
         grant_id = str(esc.grant_id or "").strip()
@@ -4088,6 +3991,7 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
         if label in seen_labels:
             continue
         seen_labels.add(label)
+        grant_ids.append(grant_id)
         options.append({
             "label": label,
             "detail": esc.reason[:80],
@@ -4096,6 +4000,7 @@ def format_escalations_as_momo_choices(escalations: Sequence[EscalationRecord]) 
     if not options:
         return ""
     card = {
+        "id": make_action_confirm_card_id(grant_ids),
         "kind": "action_confirm",
         "title": "以下操作涉及工作区外改动或外部影响，是否确认继续？",
         "multi": False,

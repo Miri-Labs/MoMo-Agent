@@ -37,6 +37,7 @@ struct LearnedPreferencesView: View {
     @State private var editDraft = ""
     @State private var locallyRevokedIDs: Set<String> = []
     @State private var busyIDs: Set<String> = []
+    @State private var actionError: String? = nil
     @FocusState private var focusedRuleID: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -63,6 +64,10 @@ struct LearnedPreferencesView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+                if let actionError {
+                    inlineActionErrorBanner(actionError)
+                }
+
                 if !response.pendingProposals.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(response.pendingProposals) { proposal in
@@ -414,8 +419,52 @@ struct LearnedPreferencesView: View {
         .accessibilityLabel(label)
     }
 
+    private func inlineActionErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(verbatim: message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(MoMoPalette.failure)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                actionError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.failure)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("关闭", bundle: AppLanguage.resourceBundle))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(MoMoPalette.failureBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(MoMoPalette.failure.opacity(0.22), lineWidth: 0.75)
+        }
+    }
+
+    private func friendlyActionError(_ error: Error) -> String {
+        if let clientError = error as? AgentClientError {
+            switch clientError {
+            case let .http(_, _, message, _):
+                if let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            default:
+                break
+            }
+        }
+        return String(localized: "操作未完成", bundle: AppLanguage.resourceBundle)
+    }
+
     private func loadPreferences(silent: Bool) async {
         guard let store else { return }
+        actionError = nil
         if !silent { isLoading = true }
         defer { isLoading = false }
         do {
@@ -441,6 +490,7 @@ struct LearnedPreferencesView: View {
 
     private func decideProposal(_ proposal: LearnedPreferenceProposal, action: String) async {
         guard let store, busyIDs.insert(proposal.id).inserted else { return }
+        actionError = nil
         defer { busyIDs.remove(proposal.id) }
         do {
             let result = try await store.decideLearnedPreferenceProposal(proposalID: proposal.id, action: action)
@@ -461,13 +511,15 @@ struct LearnedPreferencesView: View {
             }
             onActiveCountChanged?(activeRuleCount)
         } catch {
-            // Keep proposal intact on failure.
+            // Keep proposal intact and surface inline mutation failure.
+            actionError = friendlyActionError(error)
         }
     }
 
     private func saveEdit(for item: LearnedPreferenceItem) async {
         let trimmed = editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let store, !trimmed.isEmpty, trimmed.count <= 400, busyIDs.insert(item.id).inserted else { return }
+        actionError = nil
         defer { busyIDs.remove(item.id) }
         do {
             let result = try await store.editLearnedPreference(ruleID: item.id, ruleText: trimmed)
@@ -489,12 +541,14 @@ struct LearnedPreferencesView: View {
             editingRuleID = nil
             focusedRuleID = nil
         } catch {
-            // Keep edit state intact so user can retry.
+            // Keep edit state intact and surface inline mutation failure (e.g. duplicate rule 400).
+            actionError = friendlyActionError(error)
         }
     }
 
     private func toggleRevoke(_ item: LearnedPreferenceItem, restore: Bool) async {
         guard let store, busyIDs.insert(item.id).inserted else { return }
+        actionError = nil
         defer { busyIDs.remove(item.id) }
         do {
             let result = try await store.revokeLearnedPreference(ruleID: item.id, restore: restore)
@@ -519,7 +573,8 @@ struct LearnedPreferencesView: View {
             }
             onActiveCountChanged?(activeRuleCount)
         } catch {
-            // Preserve current row state on failure.
+            // Preserve current row state and surface inline mutation failure.
+            actionError = friendlyActionError(error)
         }
     }
 }

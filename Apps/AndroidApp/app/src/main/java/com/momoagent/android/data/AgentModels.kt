@@ -152,6 +152,7 @@ data class ConversationFeedbackSnapshot(
     @SerialName("cleared_message_ids") val clearedMessageIDs: List<String> = emptyList(),
     @SerialName("choice_states") val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
     @SerialName("server_ts") val serverTs: Double? = null,
+    @SerialName("has_more") val hasMore: Boolean = false,
 )
 
 @Serializable

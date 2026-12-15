@@ -394,34 +394,41 @@ class AgyGateway(SuperAgentGateway):
         """Build per-section incremental memory update for resumed ACP sessions.
 
         Always prioritizes PROACTIVE_PREFERENCES.md and LEARNINGS.md within their dedicated hot budgets
-        so USER.md/MEMORY.md can never truncate learned preferences, and ignores ordinary notebook edits.
+        so USER.md/MEMORY.md can never truncate learned preferences, explicitly signals cleared/deleted
+        core files so revoked rules never linger in resumed context, and ignores ordinary notebook edits.
         """
         core_fp = str(parts.get("core_fp") or "")
         core_sections: dict[str, str] = parts.get("core_sections") or {}
         section_fps: dict[str, str] = parts.get("section_fps") or {}
-        if not core_sections:
-            return ""
         prev_fp = str(getattr(self, "_main_mem_fingerprint", "") or "")
         prev_section_fps: dict[str, str] = dict(getattr(self, "_main_mem_section_fps", None) or {})
-        if prev_fp and prev_fp == core_fp:
+        if prev_fp == core_fp:
+            return ""
+        if not prev_fp and not core_sections:
             return ""
 
         blocks: list[str] = []
         # Always include PROACTIVE_PREFERENCES.md and LEARNINGS.md first (never truncated by USER/MEMORY).
+        # If a priority file became empty or was deleted after previously existing, emit an explicit
+        # empty-section notice so revoked rules do not remain active in resumed ACP session context.
         for priority_file in ("PROACTIVE_PREFERENCES.md", "LEARNINGS.md"):
             if priority_file in core_sections:
                 blocks.append(core_sections[priority_file])
+            elif prev_fp and ((not prev_section_fps) or (priority_file in prev_section_fps)):
+                blocks.append(f"## {priority_file}\n（当前无活跃规则，此前规则已清空或撤销，请勿继续沿用旧规则）")
 
         # Include USER.md / MEMORY.md only when they changed (or if prev_fp changed without per-section map),
         # each within its own bounded section cap.
         if prev_fp:
             for aux_file, cap in (("USER.md", 1500), ("MEMORY.md", 1500)):
-                if aux_file not in core_sections:
-                    continue
                 changed = (not prev_section_fps) or (prev_section_fps.get(aux_file) != section_fps.get(aux_file))
-                if changed:
+                if not changed:
+                    continue
+                if aux_file in core_sections:
                     text = core_sections[aux_file]
                     blocks.append(text if len(text) <= cap else text[: cap - 1].rstrip() + "…")
+                elif aux_file in prev_section_fps:
+                    blocks.append(f"## {aux_file}\n（已清空，请勿继续沿用旧内容）")
         return "\n\n".join(blocks)
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
@@ -1260,7 +1267,7 @@ class AgyGateway(SuperAgentGateway):
                         self._main_chat_mode = chat_mode
                         self._work_sessions[work_id] = active_sid
                         self._persist_chat_sessions_on_loop()
-                    if mem_fp:
+                    if mem_fp or self._main_mem_fingerprint:
                         self._main_mem_fingerprint = mem_fp
                         self._main_mem_section_fps = dict(mem_parts["section_fps"])
                     if mem_parts["index_fp"]:

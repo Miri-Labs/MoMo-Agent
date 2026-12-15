@@ -444,6 +444,234 @@ def _find_runtime_momo_choices_flat_regex_violations(runtime_root: Path) -> list
     return violations
 
 
+def _strip_js_comments(source: str) -> str:
+    """Strip JS/TS `//` and `/* ... */` comments outside string literals while preserving strings."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ast_extract_assigned_string_set(
+    source: str,
+    var_name: str,
+    *,
+    func_name: str | None = None,
+) -> set[str]:
+    """Extract string literals assigned to `var_name` (supports sets/lists/tuples and tuple-of-tuples)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    scopes: list[ast.AST] = []
+    if func_name is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+                scopes.append(node)
+    else:
+        scopes.append(tree)
+
+    def _collect(expr: ast.AST) -> set[str]:
+        found: set[str] = set()
+        if isinstance(expr, (ast.Set, ast.List, ast.Tuple)):
+            for elt in expr.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    found.add(elt.value)
+                elif isinstance(elt, ast.Tuple) and elt.elts:
+                    first = elt.elts[0]
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                        found.add(first.value)
+        elif isinstance(expr, ast.Call):
+            _, cname = _ast_call_name(expr)
+            if cname in ("set", "frozenset", "tuple", "list") and expr.args:
+                found.update(_collect(expr.args[0]))
+        return found
+
+    result: set[str] = set()
+    for scope in scopes:
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                    result.update(_collect(node.value))
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == var_name and node.value is not None:
+                    result.update(_collect(node.value))
+    return result
+
+
+def _extract_js_momo_memory_hot_files(source: str) -> tuple[set[str], set[str]]:
+    """Extract `(read_md_files, vault_excluded_upper)` from `momoMemoryPromptBlock` ignoring comments."""
+    m_fn = re.search(r"\bfunction\s+momoMemoryPromptBlock\s*\(", source)
+    if not m_fn:
+        return set(), set()
+    # Skip balanced parameter list `(options: { ... } = {})` so TypeScript object types don't fool `{` matching.
+    i = m_fn.end() - 1
+    n = len(source)
+    depth = 0
+    while i < n:
+        ch = source[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                i += 1
+                break
+        i += 1
+    brace_idx = source.find("{", i)
+    if brace_idx == -1:
+        return set(), set()
+    extracted = _extract_brace_block(source, brace_idx)
+    if not extracted:
+        return set(), set()
+    body = _strip_js_comments(extracted[0])
+    read_files = {
+        m.group(2)
+        for m in re.finditer(r"""\breadMd\s*\(\s*(['"])([^'"]+\.md)\1""", body)
+    }
+    excluded_upper: set[str] = set()
+    m_excl = re.search(
+        r"""\[([^\]]+)\]\s*\.\s*includes\s*\(\s*entry\.name\.toUpperCase\s*\(\s*\)\s*\)""",
+        body,
+        re.DOTALL,
+    )
+    if m_excl:
+        excluded_upper.update(
+            m.group(2).upper()
+            for m in re.finditer(r"""(['"])([^'"]+\.md)\1""", m_excl.group(1), re.IGNORECASE)
+        )
+    return read_files, excluded_upper
+
+
+def _find_list_learned_preferences_read_only_violations(
+    store_source: str,
+    daily_review_source: str,
+    facade_source: str | None = None,
+) -> list[str]:
+    """AST-verify `list_learned_preferences` is strictly read-only and Dream never calls `mark_feedback_distilled`."""
+    violations: list[str] = []
+    forbidden_calls = frozenset({
+        "sync_user_markdown_deletions",
+        "archive_stale_rules",
+        "run_idle_maintenance",
+        "mark_feedback_distilled",
+        "_upsert_rule_in_markdown",
+        "_upsert_rule_in_markdown_detailed",
+        "_remove_rule_from_markdown",
+        "executescript",
+    })
+    write_sql_re = re.compile(r"^\s*(?:INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|REPLACE)\b", re.IGNORECASE)
+
+    try:
+        store_tree = ast.parse(store_source)
+    except SyntaxError as exc:
+        return [f"chat_feedback_store.py syntax error: {exc}"]
+
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for node in ast.walk(store_tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "list_learned_preferences":
+            fn_node = node
+            break
+    if fn_node is None:
+        violations.append("Missing def list_learned_preferences(...) in chat_feedback_store.py")
+    else:
+        saw_open_db = False
+        for sub in ast.walk(fn_node):
+            if not isinstance(sub, ast.Call):
+                continue
+            _, cname = _ast_call_name(sub)
+            if cname in forbidden_calls:
+                violations.append(f"list_learned_preferences() must not call write helper {cname}()")
+            if cname == "_open_conversation_db":
+                saw_open_db = True
+                ro_kw = next((kw for kw in sub.keywords if kw.arg == "readonly"), None)
+                if ro_kw is None or not (isinstance(ro_kw.value, ast.Constant) and ro_kw.value.value is True):
+                    violations.append("list_learned_preferences() must open conversation DB strictly with readonly=True")
+            if cname == "execute" and sub.args:
+                arg0 = sub.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and write_sql_re.match(arg0.value):
+                    violations.append("list_learned_preferences() must not execute write SQL statements")
+        if not saw_open_db:
+            violations.append("list_learned_preferences() must open conversation DB via _open_conversation_db(..., readonly=True)")
+
+    try:
+        daily_tree = ast.parse(daily_review_source)
+        for sub in ast.walk(daily_tree):
+            if isinstance(sub, ast.Call):
+                _, cname = _ast_call_name(sub)
+                if cname == "mark_feedback_distilled":
+                    violations.append("daily_review.py must not call mark_feedback_distilled() (single-writer FeedbackConsolidator)")
+                    break
+    except SyntaxError as exc:
+        violations.append(f"daily_review.py syntax error: {exc}")
+
+    if facade_source is not None:
+        try:
+            facade_tree = ast.parse(facade_source)
+            reexported = False
+            for node in ast.walk(facade_tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "chat_feedback_store":
+                    if any(alias.name == "list_learned_preferences" for alias in node.names):
+                        reexported = True
+                        break
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "list_learned_preferences":
+                    reexported = True
+                    break
+            if not reexported:
+                violations.append("chat_feedback.py must re-export list_learned_preferences from chat_feedback_store")
+        except SyntaxError as exc:
+            violations.append(f"chat_feedback.py syntax error: {exc}")
+    return violations
+
+
+def _extract_js_ignored_events(source: str) -> tuple[set[str], bool]:
+    """Parse `IGNORED_EVENTS = new Set([...])` members and android platform marker from `android-bridge.js`."""
+    cleaned = _strip_js_comments(source)
+    m_set = re.search(
+        r"\bIGNORED_EVENTS\s*=\s*new\s+Set\s*\(\s*\[([^\]]*)\]\s*\)",
+        cleaned,
+        re.DOTALL,
+    )
+    events: set[str] = set()
+    if m_set:
+        events = {
+            m.group(2)
+            for m in re.finditer(r"""(['"])([^'"]+)\1""", m_set.group(1))
+        }
+    has_platform = re.search(
+        r"""dataset\.platform\s*=\s*(['"])android\1""",
+        cleaned,
+    ) is not None
+    return events, has_platform
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
@@ -2598,8 +2826,9 @@ def main() -> int:
         "SuperAgent & superagent_gateway.py: direct MoMo chat ignore must require a queued reply or verified covered_by_trigger_id (coveredBy), and unlinked attached MoMo chat follow-ups must record acceptedSteer after worker read + acknowledgement",
     )
 
-    # 42. Chat feedback & preference learning invariants (P0-1, P1-5, P1-6, P1-8, P2-9, P2-15)
+    # 42. Chat feedback & preference learning invariants (falsifiable AST & structured checks, §6)
     chat_feedback_py = read("Apps/MacApp/Context/chat_feedback.py")
+    chat_feedback_store_py = read("Apps/MacApp/Context/chat_feedback_store.py")
     daily_review_py = read("Apps/MacApp/Context/daily_review.py")
     life_context_py = read("Apps/MacApp/Context/life_context.py")
     agy_gw_py = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
@@ -2608,31 +2837,37 @@ def main() -> int:
     android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
     android_bridge_js = read("Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js")
 
-    hot_files = ("USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
+    hot_files = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
+    hot_files_upper = {f.upper() for f in hot_files}
+    life_hot = _ast_extract_assigned_string_set(life_context_py, "hot_injected")
+    agy_core_specs = _ast_extract_assigned_string_set(agy_gw_py, "core_specs", func_name="_read_memory_snapshot_parts")
+    agy_ordered_names = _ast_extract_assigned_string_set(agy_gw_py, "ordered_names", func_name="_read_memory_snapshot_parts")
+    sa_ts_read, sa_ts_excl = _extract_js_momo_memory_hot_files(sa_sessions_ts)
+    sa_js_read, sa_js_excl = _extract_js_momo_memory_hot_files(sa_index_js)
     check(
-        all(f in life_context_py for f in hot_files)
-        and all(f in agy_gw_py for f in hot_files)
-        and all(f in sa_sessions_ts for f in hot_files)
-        and all(f in sa_index_js for f in hot_files),
-        "Hot-injected core memory file list (USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md) must remain aligned across life_context.py, agy/gateway.py, and Vendor/SuperAgent/{src/app/sessions.ts,lib/index.js}",
+        hot_files.issubset(life_hot)
+        and hot_files.issubset(agy_core_specs)
+        and hot_files.issubset(agy_ordered_names)
+        and hot_files.issubset(sa_ts_read)
+        and hot_files_upper.issubset(sa_ts_excl)
+        and hot_files.issubset(sa_js_read)
+        and hot_files_upper.issubset(sa_js_excl),
+        "Hot-injected core memory file list (USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md) must remain aligned in AST/code across life_context.py, agy/gateway.py, and Vendor/SuperAgent/{src/app/sessions.ts,lib/index.js}",
     )
-    m_list_prefs = re.search(r"def list_learned_preferences\([\s\S]{0,1800}?\ndef decide_preference_proposal\(", chat_feedback_py)
-    check(
-        bool(m_list_prefs)
-        and "sync_user_markdown_deletions" not in m_list_prefs.group(0)
-        and "archive_stale_rules" not in m_list_prefs.group(0)
-        and "readonly=True" in m_list_prefs.group(0)
-        and "mark_feedback_distilled" not in daily_review_py,
-        "chat_feedback.py / daily_review.py: list_learned_preferences must be pure read-only (no sync/archive writes) and Dream must not call mark_feedback_distilled (single-writer FeedbackConsolidator)",
-    )
+    for violation in _find_list_learned_preferences_read_only_violations(
+        chat_feedback_store_py,
+        daily_review_py,
+        chat_feedback_py,
+    ):
+        FAILURES.append(f"Learned preferences read-only / single-writer invariant: {violation}")
+
+    ignored_bridge_events, has_android_platform = _extract_js_ignored_events(android_bridge_js)
     check(
         "coerceInputValues = true" in android_agent_api
         and "coerceInputValues = true" in android_conv_store
-        and "dataset.platform = 'android'" in android_bridge_js
-        and "bubbleRegions" in android_bridge_js
-        and "pressedBubble" in android_bridge_js
-        and "syncEntryScroll" in android_bridge_js,
-        "Android client: AgentApi/ConversationStore Json must enable coerceInputValues = true and android-bridge.js must mark data-platform='android' and filter iOS-only bridge events",
+        and has_android_platform
+        and {"bubbleRegions", "pressedBubble", "syncEntryScroll"}.issubset(ignored_bridge_events),
+        "Android client: AgentApi/ConversationStore Json must enable coerceInputValues = true and android-bridge.js must mark data-platform='android' and filter iOS-only bridge events in IGNORED_EVENTS",
     )
     for asset_name in ("chat-core.js", "chat.js", "chat.css", "chat-localization.js"):
         ios_asset = read(f"Apps/iPhoneApp/Features/Assistant/Rendering/Web/{asset_name}")

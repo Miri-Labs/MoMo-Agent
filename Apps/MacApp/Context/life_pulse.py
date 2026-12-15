@@ -12,10 +12,24 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+_RUNTIME_DIR = str(Path(__file__).resolve().parents[1] / "Runtime")
+if _RUNTIME_DIR not in sys.path:
+    sys.path.insert(0, _RUNTIME_DIR)
+
 from context_store import canonical, digest
+from momo_choices_parser import (
+    contains_action_confirm_marker,
+    extract_choice_reply_texts as _shared_extract_choice_reply_texts,
+    is_action_confirm_card_key,
+    is_action_confirm_text,
+    sanitize_prompt_grant_text,
+    strip_momo_choices_blocks,
+    value_contains_action_confirm,
+)
 from momo_memory import memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span
@@ -45,8 +59,8 @@ DEFAULT_PROACTIVE_PREFERENCES_MD = """# 主动守护规则（Life Pulse）
 - 缺失记录不代表我未在线下处理，多做准备、不催问。
 """
 
-_CHOICE_BLOCK_RE = re.compile(r"```momo-choices\s*([\s\S]*?)```", re.IGNORECASE)
 _DEPOSITED_PREFIX_RE = re.compile(r"^\s*\[deposited\]", re.IGNORECASE)
+_SQL_IN_BATCH_SIZE = 450
 
 
 def is_deposited_summary(summary: str | None) -> bool:
@@ -55,42 +69,37 @@ def is_deposited_summary(summary: str | None) -> bool:
 
 
 def strip_choice_blocks(text: str | None) -> str:
-    """Remove ```momo-choices JSON blocks from prose excerpts so digests stay clean."""
-    raw = str(text or "")
-    if "momo-choices" not in raw.lower():
-        return raw.strip()
-    cleaned = _CHOICE_BLOCK_RE.sub("", raw).strip()
-    return cleaned
+    """Remove rendered `momo-choices` blocks from prose excerpts via shared CommonMark scanner."""
+    return strip_momo_choices_blocks(text)
 
 
 def extract_choice_reply_texts(text: str | None) -> list[str]:
-    """Extract possible user reply strings declared in ```momo-choices blocks."""
-    raw = str(text or "")
-    if "momo-choices" not in raw.lower():
-        return []
-    replies: list[str] = []
-    for match in _CHOICE_BLOCK_RE.finditer(raw):
+    """Extract non-escalation user reply strings declared in rendered `momo-choices` blocks."""
+    return _shared_extract_choice_reply_texts(text, exclude_action_confirm=True)
+
+
+def _is_action_confirm_choice_row(cs: dict, msg_row_by_id: dict[str, sqlite3.Row]) -> bool:
+    """Return True when a `chat_choice_states` row represents a host authorization confirmation card."""
+    if is_action_confirm_card_key(cs.get("card_key"), cs.get("card_id")):
+        return True
+    if contains_action_confirm_marker(cs.get("reason")) or contains_action_confirm_marker(cs.get("reply_text")):
+        return True
+    raw_sel = cs.get("selected_json")
+    if raw_sel:
         try:
-            spec = json.loads(match.group(1).strip())
+            parsed_sel = json.loads(raw_sel)
         except Exception:
-            continue
-        if not isinstance(spec, dict):
-            continue
-        if str(spec.get("kind") or "").strip().lower() == "decision":
-            top_reply = str(spec.get("reply") or "").strip()
-            if top_reply:
-                replies.append(top_reply)
-        options = spec.get("options")
-        if not isinstance(options, list):
-            continue
-        for entry in options[:12]:
-            if isinstance(entry, str) and entry.strip():
-                replies.append(entry.strip())
-            elif isinstance(entry, dict):
-                val = str(entry.get("reply") or entry.get("label") or entry.get("title") or "").strip()
-                if val:
-                    replies.append(val)
-    return replies
+            parsed_sel = None
+        if isinstance(parsed_sel, dict):
+            if str(parsed_sel.get("card_kind") or "").strip().lower() == "action_confirm":
+                return True
+            if value_contains_action_confirm(parsed_sel, include_redacted=True):
+                return True
+    reply_mid = cs.get("reply_message_id")
+    if reply_mid and str(reply_mid) in msg_row_by_id:
+        if contains_action_confirm_marker(msg_row_by_id[str(reply_mid)]["content"]):
+            return True
+    return False
 
 
 def compute_proactive_engagement_records(
@@ -162,24 +171,32 @@ def compute_proactive_engagement_records(
                     )
                 )
             ]
+            raw_choice_states_by_msg: dict[str, list[dict]] = {}
             if proactive_msg_ids:
-                placeholders = ",".join("?" for _ in proactive_msg_ids)
-                if "chat_message_reactions" in tables:
-                    for r in cdb.execute(
-                        f"SELECT message_id, reaction FROM chat_message_reactions WHERE message_id IN ({placeholders})",
-                        proactive_msg_ids,
-                    ).fetchall():
-                        if r["reaction"]:
-                            reactions_by_msg[str(r["message_id"])] = str(r["reaction"])
+                choice_select_cols = "message_id, card_key, card_id, disposition, status, selected_json, reason, reply_message_id, updated_at"
                 if "chat_choice_states" in tables:
-                    for r in cdb.execute(
-                        f"""SELECT message_id, card_key, disposition, status, selected_json, reason, reply_message_id, updated_at
-                            FROM chat_choice_states
-                            WHERE message_id IN ({placeholders})
-                            ORDER BY updated_at ASC""",
-                        proactive_msg_ids,
-                    ).fetchall():
-                        choice_states_by_msg.setdefault(str(r["message_id"]), []).append(dict(r))
+                    cs_cols = {row[1] for row in cdb.execute("PRAGMA table_info(chat_choice_states)").fetchall()}
+                    if "reply_text" in cs_cols:
+                        choice_select_cols += ", reply_text"
+                for start in range(0, len(proactive_msg_ids), _SQL_IN_BATCH_SIZE):
+                    batch = proactive_msg_ids[start : start + _SQL_IN_BATCH_SIZE]
+                    placeholders = ",".join("?" for _ in batch)
+                    if "chat_message_reactions" in tables:
+                        for r in cdb.execute(
+                            f"SELECT message_id, reaction FROM chat_message_reactions WHERE message_id IN ({placeholders})",
+                            batch,
+                        ).fetchall():
+                            if r["reaction"]:
+                                reactions_by_msg[str(r["message_id"])] = str(r["reaction"])
+                    if "chat_choice_states" in tables:
+                        # Avoid SQLite TEMP B-TREE FOR ORDER BY; primary key is (message_id, card_key) so sort in Python.
+                        for r in cdb.execute(
+                            f"SELECT {choice_select_cols} FROM chat_choice_states WHERE message_id IN ({placeholders})",
+                            batch,
+                        ).fetchall():
+                            raw_choice_states_by_msg.setdefault(str(r["message_id"]), []).append(dict(r))
+                for items in raw_choice_states_by_msg.values():
+                    items.sort(key=lambda item: (float(item.get("updated_at") or 0.0), str(item.get("card_key") or "")))
     except Exception:
         return []
 
@@ -199,10 +216,22 @@ def compute_proactive_engagement_records(
 
     tail_indices = proactive_indices[-max(1, int(limit)):]
     msg_row_by_id = {str(r["id"]): r for r in all_rows}
+    consumed_user_seqs: set[int] = set()
+    # Filter host action_confirm cards before Pass 0 so neither authorization cards nor grant replies leak.
+    for mid, items in raw_choice_states_by_msg.items():
+        kept_items: list[dict] = []
+        for cs in items:
+            if _is_action_confirm_choice_row(cs, msg_row_by_id):
+                reply_mid = cs.get("reply_message_id")
+                if reply_mid and str(reply_mid) in msg_row_by_id:
+                    consumed_user_seqs.add(int(msg_row_by_id[str(reply_mid)]["seq"]))
+                continue
+            kept_items.append(cs)
+        if kept_items:
+            choice_states_by_msg[mid] = kept_items
     # Pass 0: Claim explicit structured choice-card replies from chat_choice_states first.
     choice_replies_by_idx: dict[int, list[str]] = {}
     claimed_reply_by_idx: dict[int, sqlite3.Row] = {}
-    consumed_user_seqs: set[int] = set()
     for idx in tail_indices:
         row = all_rows[idx]
         mid = str(row["id"])
@@ -210,6 +239,9 @@ def compute_proactive_engagement_records(
             reply_mid = cs.get("reply_message_id")
             if reply_mid and reply_mid in msg_row_by_id:
                 reply_row = msg_row_by_id[str(reply_mid)]
+                if is_action_confirm_text(reply_row["content"]):
+                    consumed_user_seqs.add(int(reply_row["seq"]))
+                    continue
                 claimed_reply_by_idx[idx] = reply_row
                 consumed_user_seqs.add(int(reply_row["seq"]))
                 break
@@ -232,7 +264,11 @@ def compute_proactive_engagement_records(
             later_ts = float(later["created_at"] or 0.0)
             if (later_ts - created_at) > 24 * 3600:
                 break
-            later_txt = " ".join(str(later["content"] or "").split()).strip()
+            raw_later = str(later["content"] or "")
+            if is_action_confirm_text(raw_later):
+                consumed_user_seqs.add(later_seq)
+                continue
+            later_txt = " ".join(raw_later.split()).strip()
             if later_txt and any(opt in later_txt for opt in choice_replies):
                 claimed_reply_by_idx[idx] = later
                 consumed_user_seqs.add(later_seq)
@@ -247,7 +283,7 @@ def compute_proactive_engagement_records(
         raw_content = str(row["content"] or "")
         choice_replies = choice_replies_by_idx.get(idx) or []
         has_choice_card = bool(choice_replies)
-        prose = " ".join(strip_choice_blocks(raw_content).split()).strip()
+        prose = sanitize_prompt_grant_text(strip_choice_blocks(raw_content))
 
         att_names: list[str] = []
         raw_att = row["attachments_json"]
@@ -272,13 +308,17 @@ def compute_proactive_engagement_records(
         explicit_choices = choice_states_by_msg.get(msg_id) or []
         latest_choice = explicit_choices[-1] if explicit_choices else None
         choice_disposition = str(latest_choice["disposition"]) if latest_choice else None
-        choice_reason = str(latest_choice.get("reason") or "").strip() if latest_choice else ""
+        choice_reason = sanitize_prompt_grant_text(latest_choice.get("reason") or "") if latest_choice else ""
         choice_labels: list[str] = []
         if latest_choice and latest_choice.get("selected_json"):
             try:
                 parsed_sel = json.loads(latest_choice["selected_json"])
                 if isinstance(parsed_sel, dict):
-                    choice_labels = [str(x).strip() for x in (parsed_sel.get("selected_labels") or []) if str(x).strip()]
+                    choice_labels = [
+                        clean
+                        for x in (parsed_sel.get("selected_labels") or [])
+                        if (clean := sanitize_prompt_grant_text(str(x)))
+                    ]
             except Exception:
                 choice_labels = []
         reaction = reactions_by_msg.get(msg_id)
@@ -293,7 +333,11 @@ def compute_proactive_engagement_records(
                 if later_seq in consumed_user_seqs:
                     continue
                 later_ts = float(later["created_at"] or 0.0)
-                later_txt = " ".join(str(later["content"] or "").split()).strip()
+                raw_later = str(later["content"] or "")
+                if is_action_confirm_text(raw_later):
+                    consumed_user_seqs.add(later_seq)
+                    continue
+                later_txt = " ".join(raw_later.split()).strip()
                 if not later_txt:
                     continue
                 # Normal reply: user spoke before the next proactive push and within 4 hours.
@@ -309,14 +353,14 @@ def compute_proactive_engagement_records(
         if choice_disposition == "proceed":
             engagement = "proceeded"
             if replied_row is not None:
-                reply_excerpt = " ".join(str(replied_row["content"] or "").split()).strip()[:70]
+                reply_excerpt = sanitize_prompt_grant_text(replied_row["content"] or "")[:70] or None
             elif choice_labels:
-                reply_excerpt = ", ".join(choice_labels)[:70]
+                reply_excerpt = sanitize_prompt_grant_text(", ".join(choice_labels))[:70] or None
         elif choice_disposition in ("decline", "defer"):
             engagement = "declined"
         elif replied_row is not None:
             engagement = "replied"
-            reply_excerpt = " ".join(str(replied_row["content"] or "").split()).strip()[:70]
+            reply_excerpt = sanitize_prompt_grant_text(replied_row["content"] or "")[:70] or None
         elif thumbs_up:
             engagement = "thumbs_up"
         elif age_seconds < 1800:

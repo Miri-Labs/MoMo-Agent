@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Delete
@@ -92,6 +93,7 @@ fun MemoryScreen(
             onDecideProposal = { id, action -> contextStore.decideLearnedPreferenceProposal(id, action) },
             onEditRule = { id, text, onDone -> contextStore.editLearnedPreference(id, text, onDone) },
             onRevokeRule = { id, restore -> contextStore.revokeLearnedPreference(id, restore) },
+            onDismissActionError = { contextStore.clearLearnedPreferenceError() },
         )
         return
     }
@@ -384,6 +386,7 @@ private fun LearnedPreferencesPane(
     onDecideProposal: (String, String) -> Unit,
     onEditRule: (String, String, (Boolean) -> Unit) -> Unit,
     onRevokeRule: (String, Boolean) -> Unit,
+    onDismissActionError: () -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
     var filter by rememberSaveable { mutableStateOf(LearnedPreferenceFilter.All) }
@@ -438,6 +441,44 @@ private fun LearnedPreferencesPane(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            state.learnedPreferencesActionError?.let { rawError ->
+                item(key = "action_error") {
+                    val errorText = rawError.ifBlank { stringResource(R.string.learned_pref_action_failed) }
+                    Surface(
+                        color = palette.failure.copy(alpha = 0.08f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.75.dp, palette.failure.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = errorText,
+                                style = MoMoType.caption,
+                                color = palette.failure,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = onDismissActionError,
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.chat_dismiss),
+                                    tint = palette.failure,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (state.learnedPreferences.pendingProposals.isNotEmpty()) {
                 items(state.learnedPreferences.pendingProposals, key = { "proposal:${it.id}" }) { proposal ->
                     LearnedProposalCard(

@@ -2233,34 +2233,42 @@ public final class RemoteTaskStore {
     public func refreshConversationFeedbackIncremental() async {
         guard canContactServer, !serverIsThrottling else { return }
         let generation = lifetime
+        var changed = false
+        let initialTs = feedbackServerTs
         do {
-            let snap = try await request(source: "feedbackSync", bestEffort: true) {
-                try await client.fetchConversationFeedback(afterTs: feedbackServerTs)
-            }
-            guard generation == lifetime else { return }
-            var changed = false
-            for (mid, reaction) in snap.messageFeedback where pendingFeedbackMutations[mid] == nil {
-                if messageFeedback[mid] != reaction {
-                    messageFeedback[mid] = reaction
-                    changed = true
+            for _ in 0..<10 {
+                let cursorBefore = feedbackServerTs
+                let snap = try await request(source: "feedbackSync", bestEffort: true) {
+                    try await client.fetchConversationFeedback(afterTs: cursorBefore)
+                }
+                guard generation == lifetime else { return }
+                for (mid, reaction) in snap.messageFeedback where pendingFeedbackMutations[mid] == nil {
+                    if messageFeedback[mid] != reaction {
+                        messageFeedback[mid] = reaction
+                        changed = true
+                    }
+                }
+                for clearedID in snap.clearedMessageIDs where pendingFeedbackMutations[clearedID] == nil {
+                    if messageFeedback.removeValue(forKey: clearedID) != nil {
+                        changed = true
+                    }
+                }
+                for (key, state) in snap.choiceStates where pendingChoiceMutations[key] == nil {
+                    if choiceStates[key] != state {
+                        choiceStates[key] = state
+                        changed = true
+                    }
+                }
+                if let ts = snap.serverTs {
+                    feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+                }
+                guard snap.hasMore,
+                      let nextTs = snap.serverTs,
+                      nextTs > (cursorBefore ?? -1) else {
+                    break
                 }
             }
-            for clearedID in snap.clearedMessageIDs where pendingFeedbackMutations[clearedID] == nil {
-                if messageFeedback.removeValue(forKey: clearedID) != nil {
-                    changed = true
-                }
-            }
-            for (key, state) in snap.choiceStates where pendingChoiceMutations[key] == nil {
-                if choiceStates[key] != state {
-                    choiceStates[key] = state
-                    changed = true
-                }
-            }
-            let priorTs = feedbackServerTs
-            if let ts = snap.serverTs {
-                feedbackServerTs = max(feedbackServerTs ?? 0, ts)
-            }
-            if changed || feedbackServerTs != priorTs {
+            if changed || feedbackServerTs != initialTs {
                 scheduleCheckpointSave()
             }
         } catch {
@@ -3040,7 +3048,7 @@ public final class RemoteTaskStore {
             // so an incremental delta sync can replay remote clears/updates on those older messages.
             let hasRetainedOutsideSnapshot = messages.contains { !snapshotPageIDs.contains($0.id) }
             if let ts = value.feedbackServerTs {
-                if let priorTs = oldFeedbackServerTs, priorTs > 0, hasRetainedOutsideSnapshot, ts > priorTs {
+                if let priorTs = oldFeedbackServerTs, priorTs >= 0, hasRetainedOutsideSnapshot, ts > priorTs {
                     needsRetainedFeedbackDelta = true
                 } else {
                     feedbackServerTs = max(feedbackServerTs ?? 0, ts)

@@ -273,17 +273,20 @@ public struct ConversationFeedbackSnapshot: Codable, Sendable, Equatable {
     public let clearedMessageIDs: [String]
     public let choiceStates: [String: ChatChoiceState]
     public let serverTs: Double?
+    public let hasMore: Bool
 
     public init(
         messageFeedback: [String: String] = [:],
         clearedMessageIDs: [String] = [],
         choiceStates: [String: ChatChoiceState] = [:],
-        serverTs: Double? = nil
+        serverTs: Double? = nil,
+        hasMore: Bool = false
     ) {
         self.messageFeedback = messageFeedback
         self.clearedMessageIDs = clearedMessageIDs
         self.choiceStates = choiceStates
         self.serverTs = serverTs
+        self.hasMore = hasMore
     }
 
     public init(from decoder: any Decoder) throws {
@@ -292,6 +295,7 @@ public struct ConversationFeedbackSnapshot: Codable, Sendable, Equatable {
         clearedMessageIDs = try container.decodeIfPresent([String].self, forKey: .clearedMessageIDs) ?? []
         choiceStates = try container.decodeIfPresent([String: ChatChoiceState].self, forKey: .choiceStates) ?? [:]
         serverTs = try container.decodeIfPresent(Double.self, forKey: .serverTs)
+        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
     }
 
     enum CodingKeys: String, CodingKey {
@@ -299,6 +303,7 @@ public struct ConversationFeedbackSnapshot: Codable, Sendable, Equatable {
         case clearedMessageIDs = "cleared_message_ids"
         case choiceStates = "choice_states"
         case serverTs = "server_ts"
+        case hasMore = "has_more"
     }
 }
 

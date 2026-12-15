@@ -28,6 +28,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 data class TranscriptDetail(
     val source: ContextSource,
@@ -79,6 +82,7 @@ data class ContextState(
     val learnedPreferencesLoading: Boolean = false,
     val learnedPreferencesLoaded: Boolean = false,
     val learnedPreferencesFailure: String? = null,
+    val learnedPreferencesActionError: String? = null,
     val locallyRevokedPreferenceIDs: Set<String> = emptySet(),
     val busyPreferenceIDs: Set<String> = emptySet(),
 )
@@ -144,6 +148,7 @@ class ContextStore(
                         learnedPreferencesLoading = false,
                         learnedPreferencesLoaded = true,
                         learnedPreferencesFailure = null,
+                        learnedPreferencesActionError = null,
                     )
                 }
             } catch (error: CancellationException) {
@@ -159,10 +164,32 @@ class ContextStore(
         }
     }
 
+    fun clearLearnedPreferenceError() {
+        _state.update { it.copy(learnedPreferencesActionError = null) }
+    }
+
+    private fun extractPreferenceActionError(error: Exception): String {
+        if (error is AgentHttpException) {
+            val raw = error.message.orEmpty().substringAfter("HTTP ${error.status}: ", "").trim()
+            val parsed = runCatching {
+                val root = Json.parseToJsonElement(raw).jsonObject
+                root["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                    ?: root["message"]?.jsonPrimitive?.content
+            }.getOrNull()?.trim()
+            if (!parsed.isNullOrEmpty()) return parsed
+        }
+        return ""
+    }
+
     fun decideLearnedPreferenceProposal(proposalID: String, action: String) {
         if (proposalID.isBlank() || action !in setOf("approve", "reject")) return
         if (proposalID in _state.value.busyPreferenceIDs) return
-        _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs + proposalID) }
+        _state.update {
+            it.copy(
+                busyPreferenceIDs = it.busyPreferenceIDs + proposalID,
+                learnedPreferencesActionError = null,
+            )
+        }
         val operationID = UUID.randomUUID().toString().lowercase()
         scope.launch {
             try {
@@ -187,12 +214,14 @@ class ContextStore(
                     current.copy(
                         learnedPreferences = LearnedPreferencesResponse(nextProposals, nextItems, nextCounts),
                         locallyRevokedPreferenceIDs = nextRevoked,
+                        learnedPreferencesActionError = null,
                     )
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
-                // Keep proposal intact on error.
+            } catch (error: Exception) {
+                val msg = extractPreferenceActionError(error)
+                _state.update { it.copy(learnedPreferencesActionError = msg) }
             } finally {
                 _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs - proposalID) }
             }
@@ -209,7 +238,12 @@ class ContextStore(
             onDone(false)
             return
         }
-        _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs + ruleID) }
+        _state.update {
+            it.copy(
+                busyPreferenceIDs = it.busyPreferenceIDs + ruleID,
+                learnedPreferencesActionError = null,
+            )
+        }
         val operationID = UUID.randomUUID().toString().lowercase()
         scope.launch {
             var succeeded = false
@@ -225,13 +259,18 @@ class ContextStore(
                             item
                         }
                     }
-                    current.copy(learnedPreferences = current.learnedPreferences.copy(items = nextItems))
+                    current.copy(
+                        learnedPreferences = current.learnedPreferences.copy(items = nextItems),
+                        learnedPreferencesActionError = null,
+                    )
                 }
                 succeeded = true
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 succeeded = false
+                val msg = extractPreferenceActionError(error)
+                _state.update { it.copy(learnedPreferencesActionError = msg) }
             } finally {
                 _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs - ruleID) }
                 onDone(succeeded)
@@ -241,7 +280,12 @@ class ContextStore(
 
     fun revokeLearnedPreference(ruleID: String, restore: Boolean) {
         if (ruleID.isBlank() || ruleID in _state.value.busyPreferenceIDs) return
-        _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs + ruleID) }
+        _state.update {
+            it.copy(
+                busyPreferenceIDs = it.busyPreferenceIDs + ruleID,
+                learnedPreferencesActionError = null,
+            )
+        }
         val operationID = UUID.randomUUID().toString().lowercase()
         scope.launch {
             try {
@@ -265,12 +309,14 @@ class ContextStore(
                     current.copy(
                         learnedPreferences = current.learnedPreferences.copy(items = nextItems, counts = nextCounts),
                         locallyRevokedPreferenceIDs = nextRevoked,
+                        learnedPreferencesActionError = null,
                     )
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
-                // Keep previous state intact on error.
+            } catch (error: Exception) {
+                val msg = extractPreferenceActionError(error)
+                _state.update { it.copy(learnedPreferencesActionError = msg) }
             } finally {
                 _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs - ruleID) }
             }
