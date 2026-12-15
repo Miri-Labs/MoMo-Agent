@@ -1822,6 +1822,8 @@ def main() -> int:
     )
     watch_info_plist = read("Apps/WatchApp/Resources/Info.plist")
     iphone_info_plist = read("Apps/iPhoneApp/Resources/Info.plist")
+    iphone_entitlements = read("Apps/iPhoneApp/Resources/MoMoAgent.entitlements")
+    iphone_health_reader = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneHealthReader.swift")
     watch_entitlements = read("Apps/WatchApp/Resources/MoMoAgentWatch.entitlements")
     project_yml = read("project.yml")
     iphone_target_start = project_yml.find("  MoMoAgent:\n")
@@ -1846,6 +1848,7 @@ def main() -> int:
         if watch_bg_modes_match
         else ""
     )
+    iphone_has_healthkit = "com.apple.developer.healthkit" in iphone_entitlements
     check(
         "import HealthKit" not in watch_app_code
         and "HKWorkoutSession" not in watch_app_code
@@ -1861,7 +1864,6 @@ def main() -> int:
         and "workout-processing" not in watch_info_plist
         and "NSHealthShareUsageDescription" not in watch_info_plist
         and "NSHealthUpdateUsageDescription" not in watch_info_plist
-        and "NSHealthUpdateUsageDescription" not in iphone_info_plist
         and "<string>audio</string>" in watch_info_plist
         and "<string>location</string>" in watch_info_plist
         and "NSLocationWhenInUseUsageDescription" in watch_info_plist
@@ -1873,10 +1875,17 @@ def main() -> int:
         and "NSHealthShareUsageDescription" not in watch_target_yml
         and "NSHealthUpdateUsageDescription" not in watch_target_yml
         and iphone_target_yml != ""
-        and "NSHealthUpdateUsageDescription" not in iphone_target_yml
+        and (
+            not iphone_has_healthkit
+            or (
+                "NSHealthUpdateUsageDescription" in iphone_info_plist
+                and "NSHealthUpdateUsageDescription" in iphone_target_yml
+                and "requestAuthorization(toShare: [], read:" in iphone_health_reader
+            )
+        )
         and "audio" in watch_bg_modes_text
         and "location" in watch_bg_modes_text,
-        "WatchContinuitySession / Watch & iPhone config: must use low-power CoreLocation continuity (3km CLBackgroundActivitySession + diagnostics) and never start HKWorkoutSession or declare workout-processing/HealthKit write permissions on Watch/iPhone (Issue #343)",
+        "WatchContinuitySession / Watch & iPhone config: Watch must use low-power CoreLocation continuity without HealthKit/workout-processing (Issue #343), while iPhone with com.apple.developer.healthkit must stay read-only (toShare: []) yet keep NSHealthUpdateUsageDescription for App Store Connect ITMS-90683 validation",
     )
     check(
         "history_audit_cursor" not in reconcile_swift
@@ -2661,7 +2670,24 @@ def main() -> int:
         "SuperAgent & superagent_gateway.py: direct MoMo chat ignore must require a queued reply or verified covered_by_trigger_id (coveredBy), and unlinked attached MoMo chat follow-ups must record acceptedSteer after worker read + acknowledgement",
     )
 
-    # 42. Playback speech-leveling DSP invariants (Issue #335):
+    # 42. Mac release mirror fallback (ModelScope primary + GitHub fallback with full verification)
+    desktop_updater_core = read("Apps/MacApp/Desktop/DesktopUpdaterCore.swift")
+    desktop_updater = read("Apps/MacApp/Desktop/DesktopUpdater.swift")
+    release_workflow = read(".github/workflows/release.yml")
+    mirror_upload_script = read("Scripts/upload-release-mirror.py")
+    check(
+        "enum DesktopReleaseMirror" in desktop_updater_core
+        and "var orderedDownloadURLs: [URL]" in desktop_updater_core
+        and "static func parseMirrorManifest(" in desktop_updater_core
+        and "isAllowedMirrorURL(" in desktop_updater_core
+        and "release.orderedDownloadURLs" in desktop_updater
+        and "fetchLatestReleaseFromMirror()" in desktop_updater
+        and "Scripts/upload-release-mirror.py" in release_workflow
+        and "verify_anonymous_download(" in mirror_upload_script,
+        "DesktopUpdater & release.yml: Mac auto-updater must support ModelScope mirror-first download + latest.json fallback with host/SHA-256 verification and automatic GitHub fallback, wired to Scripts/upload-release-mirror.py",
+    )
+
+    # 43. Playback speech-leveling DSP invariants (Issue #335):
     #     - MoMoAudioDSP must remain pure-Swift/Accelerate/AVFoundation and linked ONLY by Mac & iOS apps (never Watch targets)
     #     - Mac & iPhone original audio playback and voiceprint sample previews must route through MoMoAudioDSP
     #     - Playback DSP must never mutate original on-disk audio archives or Watch capture mode

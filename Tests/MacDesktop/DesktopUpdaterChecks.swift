@@ -61,6 +61,51 @@ enum DesktopUpdaterChecks {
         precondition(parsed.assetName == "MoMo-Agent-Mac-Apple-Silicon-0.8.40.zip")
         precondition(parsed.expectedSHA256 == zipSHA, "Expected zip SHA, not dmg SHA: \(String(describing: parsed.expectedSHA256))")
         precondition(parsed.summaryLines == ["修复任务回执丢失与会话堆积问题", "新增 Mac 端自动更新与手动检查更新入口"])
+        precondition(
+            parsed.orderedDownloadURLs.map(\.absoluteString) == [
+                "https://www.modelscope.cn/datasets/asdjlkasjdasd/MoMo-Agent-Releases/resolve/master/v0.8.40/MoMo-Agent-Mac-Apple-Silicon-0.8.40.zip",
+                "https://github.com/Miri-Labs/MoMo-Agent/releases/download/v0.8.40/MoMo-Agent-Mac-Apple-Silicon-0.8.40.zip",
+            ],
+            "Expected ModelScope mirror first with GitHub fallback: \(parsed.orderedDownloadURLs)"
+        )
+        precondition(DesktopReleaseMirror.zipURL(tagName: "../v0.8.40", assetName: "app.zip") == nil)
+        precondition(DesktopReleaseMirror.zipURL(tagName: "v0.8.40", assetName: "a/b.zip") == nil)
+
+        // ModelScope latest.json fallback manifest parsing & host/SHA-256 validation
+        let mirrorManifestPayload: [String: Any] = [
+            "schemaVersion": 1,
+            "version": "0.8.42",
+            "tag": "v0.8.42",
+            "releaseDate": "2026-12-15",
+            "releasesUrl": "https://github.com/Miri-Labs/MoMo-Agent/releases/tag/v0.8.42",
+            "zip": [
+                "filename": "MoMo-Agent-Mac-Apple-Silicon-0.8.42.zip",
+                "size": 268_509_000,
+                "sha256": zipSHA,
+                "mirrorUrl": "https://www.modelscope.cn/datasets/asdjlkasjdasd/MoMo-Agent-Releases/resolve/master/v0.8.42/MoMo-Agent-Mac-Apple-Silicon-0.8.42.zip",
+                "githubUrl": "https://github.com/Miri-Labs/MoMo-Agent/releases/download/v0.8.42/MoMo-Agent-Mac-Apple-Silicon-0.8.42.zip",
+            ],
+        ]
+        let parsedMirror = try DesktopReleaseParser.parseMirrorManifest(try JSONSerialization.data(withJSONObject: mirrorManifestPayload))
+        precondition(parsedMirror.version == DesktopSemVer(parsing: "0.8.42")!)
+        precondition(parsedMirror.expectedSHA256 == zipSHA)
+        precondition(parsedMirror.orderedDownloadURLs.first?.host == "www.modelscope.cn")
+        precondition(parsedMirror.orderedDownloadURLs.last?.host == "github.com")
+
+        var badHostManifest = mirrorManifestPayload
+        badHostManifest["zip"] = [
+            "filename": "MoMo-Agent-Mac-Apple-Silicon-0.8.42.zip",
+            "sha256": zipSHA,
+            "mirrorUrl": "https://evil.example.com/app.zip",
+            "githubUrl": "https://github.com/Miri-Labs/MoMo-Agent/releases/download/v0.8.42/MoMo-Agent-Mac-Apple-Silicon-0.8.42.zip",
+        ]
+        var threwBadMirror = false
+        do {
+            _ = try DesktopReleaseParser.parseMirrorManifest(try JSONSerialization.data(withJSONObject: badHostManifest))
+        } catch DesktopReleaseParseError.invalidReleaseURL {
+            threwBadMirror = true
+        }
+        precondition(threwBadMirror, "Disallowed mirror host must be rejected")
 
         // Asset digest field takes precedence over markdown body
         let apiDigestSHA = String(repeating: "a", count: 64)
